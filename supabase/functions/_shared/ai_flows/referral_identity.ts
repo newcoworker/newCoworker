@@ -46,14 +46,28 @@ export function isEmptyExtracted(value: unknown): boolean {
 }
 
 /**
- * City and ZIP only. A street number (or a PO box number) makes it specific.
- * The ZIP and ZIP+4 are removed before the digit check so "Mesa, AZ 85205"
- * stays coarse and "123 Main St, Mesa, AZ 85205" does not.
+ * A trailing ZIP is coarse with or without a state, in either order, with
+ * a full state name or a trailing USA. A street number stays. "12357 N
+ * Hohokam Rd, Florence, AZ 85132" is a street (Patrick Dobbs, Oct 31 2026).
+ * "85142 AZ" is not.
  */
+const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
+const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
+const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const WORDS_THEN_ZIP = new RegExp(
+  `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
+);
+const TRAILING_ZIP = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s*$`);
+
 export function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
-  const withoutZip = value.replace(/\b\d{5}(?:-\d{4})?\b/g, " ");
-  return !/\d/.test(withoutZip);
+  let text = value.trim().replace(TRAILING_COUNTRY, "");
+  if (ZIP_ONLY.test(text)) return true;
+  text = text.replace(ZIP_THEN_STATE, "");
+  text = text.replace(WORDS_THEN_ZIP, "");
+  text = text.replace(TRAILING_ZIP, "");
+  return !/\d/.test(text);
 }
 
 /**

@@ -20,7 +20,7 @@ export type QueueHealthEmail = {
 };
 
 export function queueHealthEmail(
-  kind: "queue" | "calendar",
+  kind: "queue" | "calendar" | "reclaim",
   locale: AppLocale,
   amount: number
 ): QueueHealthEmail {
@@ -31,6 +31,15 @@ export function queueHealthEmail(
       subject: copy.queueSubject,
       heading: copy.queueHeading,
       body: copy.queueBody.replaceAll("{minutes}", value),
+      ctaLabel: copy.openFlows,
+      ctaPath: "/dashboard/aiflows"
+    };
+  }
+  if (kind === "reclaim") {
+    return {
+      subject: copy.reclaimSubject,
+      heading: copy.reclaimHeading,
+      body: copy.reclaimBody.replaceAll("{count}", value),
       ctaLabel: copy.openFlows,
       ctaPath: "/dashboard/aiflows"
     };

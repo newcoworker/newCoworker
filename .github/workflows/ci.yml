@@ -312,6 +312,13 @@ jobs:
             exit 1
           fi
           export ITEST_SERVICE_ROLE_KEY="$KEY"
+          ANON=$(supabase status --output json | jq -r '.ANON_KEY // .anon_key // .PUBLISHABLE_KEY // empty')
+          if [ -z "$ANON" ] || [ "$ANON" = "null" ]; then
+            echo "::error::could not resolve the anon key from supabase status; available keys:"
+            supabase status --output json | jq 'keys'
+            exit 1
+          fi
+          export ITEST_ANON_KEY="$ANON"
           # The fair-claim race opens a second session and takes an advisory
           # lock, which needs the session-mode database URL (port 54322).
           export ITEST_DB_URL="$(supabase status --output json | jq -r '.DB_URL // .db_url // empty')"

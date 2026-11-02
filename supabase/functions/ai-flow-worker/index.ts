@@ -40,6 +40,11 @@ import {
   recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import {
+  resolveFlowEmailScreenshot,
+  sendFlowEmailAfterScreenshot,
+  type FlowEmailScreenshot
+} from "../_shared/email_screenshot_copy.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -223,11 +228,14 @@ import {
   contactRetrySendsOwnerAlert,
   decideHomeLightContactRetry,
   findHomeLightContactEmailStep,
+  absorbHomeLightContactFacts,
+  contactExhaustedDespitePresentFacts,
   homeLightContactExhaustedLog,
   isHomeLightContactDetailsStep,
   isHomeLightDetailsNotify,
   readContactRetryState
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
+import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import {
   applyStandardLeadHeader,
@@ -1153,6 +1161,26 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     } catch (e) {
       console.error("executeRun cancel check", e);
+    }
+    // File the lead as soon as the run knows a name and a phone or email.
+    // The flow's own upsert step is often hours later, and a follow-up
+    // command cannot find a person who has no contact row. This write does
+    // not text anyone. A test run must not create a real contact.
+    if (!scope.testMode) {
+      try {
+        const sight = await saveLeadOnFirstSight(supabase, {
+          businessId: run.business_id,
+          vars: scope.vars,
+          isStaff: async (phone) => {
+            const check = await staffNumberCheck(supabase, run.business_id, [phone], null);
+            if (check.readFailed) throw new Error("staff lookup failed");
+            return check.staff;
+          }
+        });
+        if (sight.kind === "error") console.error("save lead on first sight", sight.message);
+      } catch (e) {
+        console.error("save lead on first sight", e);
+      }
     }
     // A step under an untaken (or not-yet-evaluated) branch arm never runs,
     // recorded "skipped" like a when_unmet skip, so run history shows every
@@ -5498,6 +5526,13 @@ async function tryHomeLightContactEmail(
   if (!planned || !planned.ok || planned.action.kind !== "email_extract") return;
   try {
     const outcome = await emailExtractStep(supabase, run, scope, planned.action);
+    if (outcome.kind === "ok") {
+      const found =
+        outcome.result && typeof outcome.result === "object"
+          ? (outcome.result as { vars?: Record<string, unknown> }).vars
+          : undefined;
+      absorbHomeLightContactFacts(scope.vars, found);
+    }
     if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
       throw new Error(outcome.error);
     }
@@ -5614,6 +5649,21 @@ async function runHomeLightContactDetails(
     websiteError,
     attempt: retryState.attempt
   });
+  if (contactExhaustedDespitePresentFacts(scope.vars)) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "error",
+      event: "ai_flow_homelight_contact_check_wrong",
+      message:
+        "HomeLight contact details were logged as a phone, an email, and a street, but the completeness check still failed. The check is wrong.",
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        step_index: index
+      }
+    });
+  }
   await systemLog(supabase, {
     businessId: run.business_id,
     source: "aiflow",
@@ -9236,8 +9286,9 @@ async function deliverFlowEmail(
   const SCREENSHOT_FILENAME = "lead-screenshot.jpg";
   const attachments: { filename: string; content: string }[] = [];
   // Metadata logged onto email_log.attachments so the dashboard reading pane
-  // can show + sign each attachment. References the bytes in their source
-  // bucket in place (no copy), see StoredAttachment.bucket.
+  // can show + sign each attachment. A browse screenshot is copied into
+  // email-attachments under this business before the row is written, so the
+  // email keeps its own bytes when the 90-day screenshot sweep runs.
   const attachmentMetas: {
     filename: string;
     mime_type: string;
@@ -9245,30 +9296,48 @@ async function deliverFlowEmail(
     storage_path: string;
     bucket: string;
   }[] = [];
-  if (action.attachScreenshot) {
-    // The published path only. A folder listing would also see failure and
-    // debug shots the flow never published (see screenshotMmsUrl).
-    const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
-    if (path) {
-      const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(path);
-      if (error || !data) {
-        throw new Error(`send_email: screenshot download failed: ${error?.message ?? "no data"}`);
-      }
-      const bytes = new Uint8Array(await data.arrayBuffer());
-      attachments.push({
+  // Copy (or refuse) the screenshot before any send. A copy failure throws
+  // out of this await, so the Resend fetch below does not run. The result is
+  // the return value: assigning it inside the callback would leave the outer
+  // binding narrowed to the initial "omit" for the type checker.
+  const shot: FlowEmailScreenshot = await sendFlowEmailAfterScreenshot({
+    resolve: async () => {
+      if (!action.attachScreenshot) return { action: "omit" };
+      // The published path only. A folder listing would also see failure and
+      // debug shots the flow never published (see screenshotMmsUrl).
+      const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
+      if (!path) return { action: "omit" };
+      return resolveFlowEmailScreenshot({
+        businessId: run.business_id,
+        sourcePath: path,
         filename: SCREENSHOT_FILENAME,
-        content: bytesToBase64(bytes)
+        download: async (objectPath) => {
+          const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
+          if (error) return { data: null, error: { message: error.message } };
+          if (!data) return { data: null, error: null };
+          return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+        },
+        upload: async (bucket, dest, body) => {
+          const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
+            contentType: "image/jpeg",
+            upsert: true
+          });
+          return { error: upErr ? { message: upErr.message } : null };
+        },
+        log: (message, details) => console.error(message, details)
       });
-      attachmentMetas.push({
-        filename: SCREENSHOT_FILENAME,
-        mime_type: "image/jpeg",
-        size_bytes: bytes.byteLength,
-        storage_path: path,
-        bucket: SCREENSHOT_BUCKET
-      });
-    }
-    // No screenshot in scope (static-fetch fallback or capture failure): send
-    // without the attachment rather than stranding the lead email.
+    },
+    send: async (ready) => ready
+  });
+  if (shot.action === "fail") {
+    return { kind: "fail", error: shot.error };
+  }
+  if (shot.action === "attach") {
+    attachments.push({
+      filename: shot.meta.filename,
+      content: bytesToBase64(shot.bytes)
+    });
+    attachmentMetas.push(shot.meta);
   }
   if (action.attachDocumentRef) {
     // Tenant gate: the ref must resolve to a READY document row keyed on THIS
@@ -12928,7 +12997,7 @@ async function ownerFallbackOutcome(
   // Closes late claim even while current_step is still the route step.
   // Copies offer_deadline_ms into offer_ended_at_ms when the caller has
   // not already frozen it.
-  stampOwnerFallback(routing, Date.now());
+  stampOwnerFallback(routing, Date.now(), (await ownerForwardE164(supabase, run.business_id)) ?? "");
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";

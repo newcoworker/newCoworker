@@ -51,6 +51,7 @@ describe("allMcpTools", () => {
         "get_business_knowledge",
         "get_contact",
         "get_flow",
+        "get_flow_run_captures",
         "get_flow_schema",
         "get_notification_preferences",
         "get_sms_thread",

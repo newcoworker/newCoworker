@@ -798,6 +798,14 @@ const LEAD_NAME_KEYS = [
   "buyer_first_name",
   "invitee_first_name",
   "first_name",
+  // Prod runs that never set lead_name (Oct 31 2026 audit): outreach,
+  // calendar guests, clinic clients, a captured call, and a promo subscriber.
+  "client_first_name",
+  "feedback_client_name",
+  "guest_name",
+  "prospect_name",
+  "call_name",
+  "subscriber_name",
   "name"
 ] as const;
 
@@ -811,6 +819,10 @@ export const LEAD_EMAIL_KEYS = [
   "attendee_email",
   "subscriber_email",
   "patient_email",
+  "guest_email",
+  "prospect_email",
+  "call_email",
+  "subscriber_email",
   "email"
 ] as const;
 

@@ -644,7 +644,14 @@ these standards:
   by a daily sweep (pg_cron → Edge `data-retention-sweep` → internal Next
   route → [src/lib/privacy/retention.ts](src/lib/privacy/retention.ts)) that
   prunes content history past the window, on the tenant's box too for
-  dual/vps residency tenants; contacts are exempt. Verified privacy requests
+  dual/vps residency tenants; contacts are exempt. Browse screenshots and
+  captured page source in the private `aiflow-screenshots` bucket, including
+  nested debug captures under `{business}/{run}/`, are removed by that same
+  daily sweep once they are 90 days old (Storage list and remove, independent
+  of the tenant window). Only `{uuid}/{uuid}/` prefixes are walked. A run's
+  investigate view says
+  the capture is no longer available when the object is already gone.
+  Verified privacy requests
   (PIPEDA / Law 25 / CCPA erasure) run through
   [src/lib/privacy/deletion.ts](src/lib/privacy/deletion.ts) via
   `POST /api/admin/data-deletion`: one person's rows are deleted across every
@@ -1125,7 +1132,7 @@ time an existing client must re-authorize.
   dashboard edits), AiFlow CRUD + `trigger_flow` (definitions validated by
   `parseAiFlowDefinition` + binding checks; `get_flow_schema` returns the
   authoring vocabulary; `get_flow` also returns `drip_queue`, the queued
-  count and the estimated first and last send in the flow's timezone), `repace_flow_drip` (recompute a flow's queued
+  count and the estimated first and last send in the flow's timezone), `get_flow_run_captures` (screenshots and page source a run saved, as 10-minute signed URLs from the private bucket, with optional inline page source; nested debug-max files are returned only to the platform admin), `repace_flow_drip` (recompute a flow's queued
   first-send drip slots, including enrollments from before markers
   existed), `cancel_queued_flow_runs` (cancel that flow's queued first
   sends; `include_in_flight` also cancels queued runs past step 0), agent CRUD (tier-capped), `send_whatsapp` (same

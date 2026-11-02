@@ -15,6 +15,10 @@ const FIXTURES: { body: string; vars: Record<string, unknown>; extra?: string[] 
     vars: { property_address: "3075 East Agritopia Loop North, Gilbert AZ 85296" }
   },
   { body: "Address: none", vars: {} },
+  {
+    body: "Address: Florence, AZ 85132\n\nHello",
+    vars: { lead_address: "12357 N Hohokam Rd, Florence, AZ 85132" }
+  },
   { body: "Callback: +14805550100", vars: { lead_price: "$1M", lead_email: "a@b.co" }, extra: ["price", "email", "phone"] },
   { body: "Lead type: Buyer\nLead type: Seller", vars: {} }
 ];

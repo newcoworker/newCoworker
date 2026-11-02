@@ -60,3 +60,24 @@ is admin-only and has no `business_id`; `aal1` and a missing level are
 refused before the query, and `aal2` is allowed. Every other business-scoped
 tool throws. An existing connector must be connected again after MFA
 before cross-business calls work.
+
+`get_flow_run_captures` reads the private `aiflow-screenshots` bucket for one
+run. Legacy files are `{business_id}/{run_id}/step-N.jpg` and `.html` (and
+`step-N-before`). Debug max (PR #2182) adds
+`step-N/attempt-K/action-M-before|after.jpg|.html` plus
+`step-N/attempt-K/manifest.json` (text/plain). Only a connector platform
+admin at aal2 receives those nested objects. Everyone else does not open
+the step-N or attempt-K folders, so a skipped-name count cannot reveal
+them. An admin email at aal1, or with no connector client, is in that
+everyone-else group even on a business they own. The folder walk stops
+after 64 storage list calls. With no step, step folders are opened from
+the lowest number, so a cut keeps those. Passing step opens only that
+step folder and its attempts, which is how step 23 of a long HomeLight
+run is read. Owners and managers still get the legacy files for their
+own business. Signing uses
+`signAiFlowCapturePaths` (10-minute TTL), the same helper as the dashboard
+investigate view. The service-role key stays on the server. Staff is refused
+(`manage_aiflows`). A run whose row is for a different business than the one
+the call was authorized for is "Run not found" and storage is not listed.
+Inlined page source is capped at 4 files and labeled untrusted third-party
+content. The tool is connector-only (`MCP_BRIDGE_EXCLUDED`).

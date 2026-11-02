@@ -8,7 +8,20 @@
  *
  * Schema: supabase/migrations/20260608000000_ai_flows.sql.
  */
+import {
+  AIFLOW_CAPTURE_HTML_LABEL,
+  AIFLOW_CAPTURE_HTML_MAX_BYTES,
+  AIFLOW_CAPTURE_HTML_MAX_FILES,
+  AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_COUNT,
+  AIFLOW_CAPTURE_SIGNED_URL_TTL_S
+} from "@/lib/ai-flows/capture-limits";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import {
+  AIFLOW_SCREENSHOT_BUCKET,
+  listStoredFileNames
+} from "@/lib/ai-flows/screenshot-retention";
 import {
   DASHBOARD_PAGE_SIZE,
   decodeKeysetCursor,
@@ -134,9 +147,29 @@ export type AiFlowRunStepRow = {
 };
 
 /** Private bucket the ai-flow-worker writes browse screenshots into. */
-const SCREENSHOT_BUCKET = "aiflow-screenshots";
-/** Signed-URL lifetime for dashboard screenshot viewing. */
-const SCREENSHOT_SIGNED_URL_TTL_S = 600;
+const SCREENSHOT_BUCKET = AIFLOW_SCREENSHOT_BUCKET;
+const CAPTURE_LIST_PAGE = 100;
+const CAPTURE_LIST_MAX = 500;
+const CAPTURE_SIGN_BATCH = 100;
+/** step-N/ then attempt-K/. Files live in the attempt folder. Do not go deeper. */
+const CAPTURE_LIST_MAX_DEPTH = 2;
+/**
+ * Stop the folder walk after this many storage list calls. Checked before
+ * the next call. A debug-max run costs one call for the run root, one per
+ * step folder, and one per attempt folder, so 8 was too small for a real
+ * run (step 23 never got opened). 64 covers a few dozen steps with a couple
+ * of attempts. Past that, the lowest step numbers are the ones already read.
+ */
+const CAPTURE_LIST_MAX_CALLS = 64;
+/** Debug-max directories. Tenants do not open these. */
+const CAPTURE_STEP_DIR = /^step-(\d+)$/;
+const CAPTURE_ATTEMPT_DIR = /^attempt-(\d+)$/;
+const CAPTURE_LEGACY_NAME = /^step-(\d+)(?:-([A-Za-z0-9]+))?\.(jpg|html)$/;
+const CAPTURE_NESTED_NAME =
+  /^step-(\d+)\/attempt-(\d+)\/action-(\d+)-(before|after)\.(jpg|html)$/;
+const CAPTURE_MANIFEST_NAME = /^step-(\d+)\/attempt-(\d+)\/manifest\.json$/;
+const CAPTURE_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * One column list in two shapes: the box data API takes an array of names,
@@ -731,11 +764,79 @@ export async function listAiFlowRunSteps(
 }
 
 /**
+ * Sign short-lived URLs for paths in the private screenshots bucket.
+ * Best-effort: a failed batch is skipped, and the caller leaves those URLs
+ * empty rather than failing the whole read. Shared by the dashboard run
+ * detail and `listAiFlowRunCaptures`.
+ */
+async function signAiFlowCapturePaths(
+  db: SupabaseClient,
+  paths: string[]
+): Promise<Map<string, string>> {
+  const signedByPath = new Map<string, string>();
+  const unique = [...new Set(paths)];
+  const storage = db.storage.from(SCREENSHOT_BUCKET);
+  for (let i = 0; i < unique.length; i += CAPTURE_SIGN_BATCH) {
+    const batch = unique.slice(i, i + CAPTURE_SIGN_BATCH);
+    const { data, error } = await storage.createSignedUrls(batch, AIFLOW_CAPTURE_SIGNED_URL_TTL_S);
+    if (error || !data) continue;
+    for (const entry of data) {
+      if (entry.path && entry.signedUrl) signedByPath.set(entry.path, entry.signedUrl);
+    }
+  }
+  return signedByPath;
+}
+
+/**
+ * Which stored paths are still in the bucket.
+ *
+ * Null means the list failed (or a path could not be checked): the caller
+ * signs every path rather than hiding a capture that is probably still there.
+ * A path with no folder prefix cannot be listed, so it is treated as present.
+ */
+async function presentScreenshotPaths(
+  db: SupabaseClient,
+  paths: string[]
+): Promise<Set<string> | null> {
+  const grouped = new Map<string, string[]>();
+  const present = new Set<string>();
+  for (const path of paths) {
+    const slash = path.lastIndexOf("/");
+    if (slash <= 0) {
+      present.add(path);
+      continue;
+    }
+    const prefix = path.slice(0, slash);
+    const group = grouped.get(prefix);
+    if (group) group.push(path);
+    else grouped.set(prefix, [path]);
+  }
+  for (const [prefix, wanted] of grouped) {
+    const names = await listStoredFileNames(async (folder, options) => {
+      const { data, error } = await db.storage.from(SCREENSHOT_BUCKET).list(folder, options);
+      if (error) return { data: null, error };
+      return { data, error: null };
+    }, prefix);
+    if (names === null) return null;
+    for (const path of wanted) {
+      if (names.has(path.slice(prefix.length + 1))) present.add(path);
+    }
+  }
+  return present;
+}
+
+/**
  * Sign short-lived URLs for each step that stored a browse screenshot
  * (`result.screenshot_path` / `screenshot_before_path`) and/or its paired page
  * source (`result.source_path` / `source_before_path`). The bucket is private,
- * so the dashboard can only reach either via a signed URL. Best-effort: a signing
- * failure leaves the URLs undefined rather than failing the whole run-detail read.
+ * so the dashboard can only reach either via a signed URL.
+ *
+ * Objects older than the screenshot retention window are gone. A path that is
+ * not in the bucket is left unsigned, and the investigate view says the
+ * capture is no longer available. A list failure signs anyway: hiding a live
+ * capture because the check failed is worse than a link that 404s, and the
+ * image element treats a failed load the same way. A signing failure also
+ * leaves the URLs undefined rather than failing the whole run-detail read.
  */
 async function attachScreenshotUrls(
   db: SupabaseClient,
@@ -758,15 +859,10 @@ async function attachScreenshotUrls(
     allKeys.map((k) => pathOf(s, k)).filter((p): p is string => p.length > 0)
   );
   if (paths.length === 0) return steps;
-  const signedByPath = new Map<string, string>();
-  const { data, error } = await db.storage
-    .from(SCREENSHOT_BUCKET)
-    .createSignedUrls([...new Set(paths)], SCREENSHOT_SIGNED_URL_TTL_S);
-  if (!error && data) {
-    for (const entry of data) {
-      if (entry.path && entry.signedUrl) signedByPath.set(entry.path, entry.signedUrl);
-    }
-  }
+  const present = await presentScreenshotPaths(db, paths);
+  const live = present === null ? paths : paths.filter((p) => present.has(p));
+  if (live.length === 0) return steps;
+  const signedByPath = await signAiFlowCapturePaths(db, live);
   return steps.map((s) => {
     const mainUrl = signedByPath.get(pathOf(s, "screenshot_path"));
     const beforeUrl = signedByPath.get(pathOf(s, "screenshot_before_path"));
@@ -781,6 +877,470 @@ async function attachScreenshotUrls(
       ...(sourceBeforeUrl ? { source_before_url: sourceBeforeUrl } : {})
     };
   });
+}
+
+type CaptureSlotFile = {
+  path: string;
+  size: number | null;
+  updated_at: string | null;
+};
+
+type CaptureSlot = {
+  step: number;
+  variant: string | null;
+  screenshot: CaptureSlotFile | null;
+  html: CaptureSlotFile | null;
+};
+
+function captureFileSize(metadata: unknown): number | null {
+  if (typeof metadata !== "object" || metadata === null) return null;
+  const record = metadata as { size?: unknown; contentLength?: unknown };
+  const raw = record.size ?? record.contentLength;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+type ParsedCapture = {
+  step: number;
+  attempt: number | null;
+  action: number | null;
+  phase: "before" | "after" | null;
+  variant: string | null;
+  kind: "jpg" | "html" | "manifest";
+  /** True for step-N/attempt-K/... objects. Tenants do not receive these. */
+  debugMax: boolean;
+};
+
+/**
+ * Names written by the worker.
+ *
+ * Legacy screens stay at the run root: `step-N.jpg`, `step-N.html`, and the
+ * optional `step-N-before` pair.
+ *
+ * Debug max (PR #2182) nests under the run:
+ * `step-N/attempt-K/action-M-before.jpg` (and `.html`), `action-M-after.jpg`
+ * (and `.html`), plus `step-N/attempt-K/manifest.json` stored as text/plain.
+ */
+function parseCaptureRelative(relative: string): ParsedCapture | null {
+  const nested = CAPTURE_NESTED_NAME.exec(relative);
+  if (nested) {
+    return {
+      step: Number(nested[1]),
+      attempt: Number(nested[2]),
+      action: Number(nested[3]),
+      phase: nested[4] === "after" ? "after" : "before",
+      variant: null,
+      kind: nested[5] === "html" ? "html" : "jpg",
+      debugMax: true
+    };
+  }
+  const manifest = CAPTURE_MANIFEST_NAME.exec(relative);
+  if (manifest) {
+    return {
+      step: Number(manifest[1]),
+      attempt: Number(manifest[2]),
+      action: null,
+      phase: null,
+      variant: null,
+      kind: "manifest",
+      debugMax: true
+    };
+  }
+  const legacy = CAPTURE_LEGACY_NAME.exec(relative);
+  if (!legacy) return null;
+  return {
+    step: Number(legacy[1]),
+    attempt: null,
+    action: null,
+    phase: null,
+    variant: legacy[2] ?? null,
+    kind: legacy[3] === "html" ? "html" : "jpg",
+    debugMax: false
+  };
+}
+
+function phaseRank(phase: "before" | "after" | null): number {
+  if (phase === "before") return 0;
+  if (phase === "after") return 1;
+  return 2;
+}
+
+function safeStorageName(name: unknown): string | null {
+  if (typeof name !== "string" || name.length === 0) return null;
+  if (name.includes("/") || name.includes("\\") || name === "." || name === "..") return null;
+  return name;
+}
+
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  // A cut that lands inside a multibyte character walks back to the lead byte
+  // so the returned string stays valid UTF-8. The lead byte itself is excluded.
+  while ((buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+type CaptureStorage = ReturnType<SupabaseClient["storage"]["from"]>;
+
+async function downloadCaptureBytes(storage: CaptureStorage, path: string): Promise<Buffer | null> {
+  const { data, error } = await storage.download(path);
+  if (error || !data) return null;
+  return Buffer.from(await data.arrayBuffer());
+}
+
+/**
+ * List the screenshots and page source stored for one run.
+ *
+ * Legacy screens sit at `{businessId}/{runId}/step-N.jpg` and the matching
+ * `.html` (plus `step-N-before` when a browse saved the page from before the
+ * actions). Debug max (the nested layout from the debug-max work) adds
+ * `{businessId}/{runId}/step-N/attempt-K/action-M-before.jpg` and `.html`,
+ * the same with `after`, and `step-N/attempt-K/manifest.json` (text/plain).
+ * Listing walks folders down to the attempt directory and no further.
+ * Folder rows do not count toward the 500-object cap. Files are ordered by
+ * step number before that cap, so `step-2` is not dropped in favor of
+ * `step-10`. A list error throws: an empty folder and a failed read must
+ * not look the same.
+ *
+ * `includeDebugMax` is only for a verified platform admin. Owners and
+ * managers still receive the legacy files. Nested objects are omitted
+ * entirely for everyone else, the same idea as stripping `debug_max` from
+ * a tenant's run detail.
+ */
+export async function listAiFlowRunCaptures(
+  businessId: string,
+  runId: string,
+  options?: {
+    step?: number;
+    includeHtml?: boolean;
+    includeImage?: boolean;
+    includeDebugMax?: boolean;
+  },
+  client?: SupabaseClient
+): Promise<{
+  run_id: string;
+  business_id: string;
+  expires_in_seconds: number;
+  captures: Array<{
+    step: number;
+    attempt: number | null;
+    action: number | null;
+    phase: "before" | "after" | null;
+    variant: string | null;
+    screenshot_path: string | null;
+    screenshot_size: number | null;
+    screenshot_updated_at: string | null;
+    screenshot_url: string | null;
+    html_path: string | null;
+    html_size: number | null;
+    html_updated_at: string | null;
+    html_url: string | null;
+    html?: string;
+    html_truncated?: boolean;
+    html_label?: string;
+    manifest_path: string | null;
+    manifest_size: number | null;
+    manifest_updated_at: string | null;
+    manifest_url: string | null;
+  }>;
+  image_note: string | null;
+  html_note: string | null;
+  skipped_unrecognized: number;
+  skipped_note: string | null;
+  truncated_note: string | null;
+  images: Array<{ data: string; mimeType: "image/jpeg" }>;
+}> {
+  if (!CAPTURE_ID.test(businessId) || !CAPTURE_ID.test(runId)) {
+    throw new Error("listAiFlowRunCaptures: invalid id");
+  }
+  const db = await resolveDb(client);
+  const storage = db.storage.from(SCREENSHOT_BUCKET);
+  const root = `${businessId}/${runId}`;
+  const stepFilter = options?.step;
+  const includeHtml = options?.includeHtml === true;
+  const includeImage = options?.includeImage === true;
+  const includeDebugMax = options?.includeDebugMax === true;
+
+  type ListedRow = { name?: unknown; id?: unknown; updated_at?: unknown; metadata?: unknown };
+  type Collected = { relative: string; row: ListedRow };
+
+  let skipped = 0;
+  let listCalls = 0;
+  let truncated = false;
+  const files: Collected[] = [];
+  const listPages = async (folder: string): Promise<ListedRow[]> => {
+    const out: ListedRow[] = [];
+    for (let offset = 0; ; offset += CAPTURE_LIST_PAGE) {
+      if (listCalls >= CAPTURE_LIST_MAX_CALLS) {
+        truncated = true;
+        break;
+      }
+      listCalls += 1;
+      const { data, error } = await storage.list(folder, {
+        limit: CAPTURE_LIST_PAGE,
+        offset,
+        sortBy: { column: "name", order: "asc" }
+      });
+      if (error) throw new Error(`listAiFlowRunCaptures: ${error.message}`);
+      const rows = (data ?? []) as ListedRow[];
+      out.push(...rows);
+      // A short page ends the folder. A page longer than the limit is the
+      // whole folder in one response (the API ignored limit). Either way,
+      // do not ask for the next offset.
+      if (rows.length !== CAPTURE_LIST_PAGE) break;
+    }
+    return out;
+  };
+
+  const walk = async (folder: string, relativeDir: string, depth: number): Promise<void> => {
+    const rows = await listPages(folder);
+    const pending: Array<{ name: string; index: number }> = [];
+    for (const row of rows) {
+      const name = safeStorageName(row.name);
+      // Folders have a null id. They do not consume the object cap.
+      if (row.id === null) {
+        if (!name) continue;
+        const stepDir = CAPTURE_STEP_DIR.exec(name);
+        const attemptDir = CAPTURE_ATTEMPT_DIR.exec(name);
+        const debugDir = stepDir !== null || attemptDir !== null;
+        // step-N/ and attempt-K/ are debug max. Leaving them unopened means
+        // a tenant's skipped count cannot reveal that those folders exist.
+        if (!includeDebugMax && debugDir) continue;
+        // A requested step opens only that step folder, then its attempts.
+        // The other step folders are not listed.
+        if (stepFilter !== undefined && stepDir && Number(stepDir[1]) !== stepFilter) continue;
+        if (stepFilter !== undefined && !debugDir) continue;
+        if (depth >= CAPTURE_LIST_MAX_DEPTH) continue;
+        const index = stepDir
+          ? Number(stepDir[1])
+          : attemptDir
+            ? Number(attemptDir[1])
+            : Number.MAX_SAFE_INTEGER;
+        pending.push({ name, index });
+        continue;
+      }
+      if (!name) {
+        skipped += 1;
+        continue;
+      }
+      files.push({ relative: relativeDir ? `${relativeDir}/${name}` : name, row });
+    }
+    // Text order is step-10 before step-2. Numeric order keeps the lowest
+    // steps when the call cap cuts the walk short.
+    pending.sort((a, b) => a.index - b.index);
+    for (const dir of pending) {
+      if (truncated) break;
+      const nextDir = relativeDir ? `${relativeDir}/${dir.name}` : dir.name;
+      await walk(`${folder}/${dir.name}`, nextDir, depth + 1);
+    }
+  };
+  await walk(root, "", 0);
+
+  const recognized: Array<{ parsed: ParsedCapture; relative: string; row: ListedRow }> = [];
+  for (const file of files) {
+    const parsed = parseCaptureRelative(file.relative);
+    if (!parsed) {
+      skipped += 1;
+      continue;
+    }
+    if (stepFilter !== undefined && parsed.step !== stepFilter) continue;
+    recognized.push({ parsed, relative: file.relative, row: file.row });
+  }
+  recognized.sort(
+    (a, b) =>
+      a.parsed.step - b.parsed.step ||
+      (a.parsed.attempt ?? -1) - (b.parsed.attempt ?? -1) ||
+      (a.parsed.action ?? 1_000_000) - (b.parsed.action ?? 1_000_000) ||
+      phaseRank(a.parsed.phase) - phaseRank(b.parsed.phase) ||
+      (a.parsed.variant ?? "").localeCompare(b.parsed.variant ?? "")
+  );
+  const kept = recognized.slice(0, CAPTURE_LIST_MAX);
+
+  type Slot = {
+    step: number;
+    attempt: number | null;
+    action: number | null;
+    phase: "before" | "after" | null;
+    variant: string | null;
+    screenshot: CaptureSlotFile | null;
+    html: CaptureSlotFile | null;
+    manifest: CaptureSlotFile | null;
+  };
+  const slots = new Map<string, Slot>();
+  for (const item of kept) {
+    const key = [
+      item.parsed.step,
+      item.parsed.attempt ?? "",
+      item.parsed.action ?? "",
+      item.parsed.phase ?? "",
+      item.parsed.variant ?? ""
+    ].join(":");
+    let slot = slots.get(key);
+    if (!slot) {
+      slot = {
+        step: item.parsed.step,
+        attempt: item.parsed.attempt,
+        action: item.parsed.action,
+        phase: item.parsed.phase,
+        variant: item.parsed.variant,
+        screenshot: null,
+        html: null,
+        manifest: null
+      };
+      slots.set(key, slot);
+    }
+    const stored: CaptureSlotFile = {
+      path: `${root}/${item.relative}`,
+      size: captureFileSize(item.row.metadata),
+      updated_at: typeof item.row.updated_at === "string" ? item.row.updated_at : null
+    };
+    if (item.parsed.kind === "html") slot.html = stored;
+    else if (item.parsed.kind === "manifest") slot.manifest = stored;
+    else slot.screenshot = stored;
+  }
+
+  const ordered = [...slots.values()];
+  const paths = ordered.flatMap((slot) =>
+    [slot.screenshot?.path, slot.html?.path, slot.manifest?.path].filter((path): path is string => !!path)
+  );
+  const signed = paths.length === 0 ? new Map<string, string>() : await signAiFlowCapturePaths(db, paths);
+
+  let htmlInlined = 0;
+  let htmlOmitted = false;
+  let htmlUnreadable = false;
+  let htmlSkippedSize = false;
+  const images: Array<{ data: string; mimeType: "image/jpeg" }> = [];
+  const imageNotes: string[] = [];
+  if (includeImage && stepFilter === undefined) {
+    imageNotes.push(
+      "Pass step to attach a screenshot inline. Every capture still has a signed URL."
+    );
+  }
+
+  const captures = [];
+  for (const slot of ordered) {
+    let htmlBody: { text: string; truncated: boolean } | null = null;
+    if (includeHtml && slot.html) {
+      // Four files, and never a single object over 1 MB. Step does not lift this.
+      if (htmlInlined >= AIFLOW_CAPTURE_HTML_MAX_FILES) {
+        htmlOmitted = true;
+      } else {
+        const known = slot.html.size;
+        // Unknown size, or a single object over the 1 MB budget: do not
+        // download it. A smaller file is still truncated to the per-file cap.
+        if (known == null || known > AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES) {
+          htmlSkippedSize = true;
+        } else {
+          const bytes = await downloadCaptureBytes(storage, slot.html.path);
+          if (!bytes) htmlUnreadable = true;
+          else {
+            htmlBody = truncateUtf8(bytes.toString("utf8"), AIFLOW_CAPTURE_HTML_MAX_BYTES);
+            htmlInlined += 1;
+          }
+        }
+      }
+    }
+    captures.push({
+      step: slot.step,
+      attempt: slot.attempt,
+      action: slot.action,
+      phase: slot.phase,
+      variant: slot.variant,
+      screenshot_path: slot.screenshot?.path ?? null,
+      screenshot_size: slot.screenshot?.size ?? null,
+      screenshot_updated_at: slot.screenshot?.updated_at ?? null,
+      screenshot_url: slot.screenshot ? (signed.get(slot.screenshot.path) ?? null) : null,
+      html_path: slot.html?.path ?? null,
+      html_size: slot.html?.size ?? null,
+      html_updated_at: slot.html?.updated_at ?? null,
+      html_url: slot.html ? (signed.get(slot.html.path) ?? null) : null,
+      ...(htmlBody
+        ? {
+            html: htmlBody.text,
+            html_truncated: htmlBody.truncated,
+            html_label: AIFLOW_CAPTURE_HTML_LABEL
+          }
+        : {}),
+      manifest_path: slot.manifest?.path ?? null,
+      manifest_size: slot.manifest?.size ?? null,
+      manifest_updated_at: slot.manifest?.updated_at ?? null,
+      manifest_url: slot.manifest ? (signed.get(slot.manifest.path) ?? null) : null
+    });
+  }
+
+  if (includeImage && stepFilter !== undefined) {
+    let skippedLarge = false;
+    let skippedCount = false;
+    let unreadable = false;
+    for (const slot of ordered) {
+      if (!slot.screenshot) continue;
+      if (images.length >= AIFLOW_CAPTURE_IMAGE_MAX_COUNT) {
+        skippedCount = true;
+        break;
+      }
+      const known = slot.screenshot.size;
+      // No metadata size means the object could be anything. Do not download
+      // it to find out. A known size over the cap is the same decision.
+      if (known == null || known > AIFLOW_CAPTURE_IMAGE_MAX_BYTES) {
+        skippedLarge = true;
+        continue;
+      }
+      const bytes = await downloadCaptureBytes(storage, slot.screenshot.path);
+      if (!bytes) {
+        unreadable = true;
+        continue;
+      }
+      if (bytes.length > AIFLOW_CAPTURE_IMAGE_MAX_BYTES) {
+        skippedLarge = true;
+        continue;
+      }
+      images.push({ data: bytes.toString("base64"), mimeType: "image/jpeg" });
+    }
+    if (skippedLarge) {
+      imageNotes.push("A screenshot was too large to attach inline. Use its signed URL.");
+    }
+    if (skippedCount) {
+      imageNotes.push(
+        `Only the first ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT} screenshots for that step were attached.`
+      );
+    }
+    if (unreadable) {
+      imageNotes.push("A screenshot could not be read inline. Use its signed URL.");
+    }
+  }
+
+  const htmlNotes: string[] = [];
+  if (htmlOmitted) {
+    htmlNotes.push(
+      `Page source was inlined for the first ${AIFLOW_CAPTURE_HTML_MAX_FILES} captures, up to ${AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES / (1024 * 1024)} MB total. Every capture still has an html_url.`
+    );
+  }
+  if (htmlSkippedSize) {
+    htmlNotes.push(
+      "Page source with no size, or larger than 1 MB, was left as a signed URL."
+    );
+  }
+  if (htmlUnreadable) {
+    htmlNotes.push("Page source for one capture could not be read. Its signed URL is still included.");
+  }
+
+  return {
+    run_id: runId,
+    business_id: businessId,
+    expires_in_seconds: AIFLOW_CAPTURE_SIGNED_URL_TTL_S,
+    captures,
+    image_note: imageNotes.length > 0 ? imageNotes.join(" ") : null,
+    html_note: htmlNotes.length > 0 ? htmlNotes.join(" ") : null,
+    skipped_unrecognized: skipped,
+    skipped_note:
+      skipped > 0
+        ? `${skipped} stored objects did not match a capture name and were left out.`
+        : null,
+    truncated_note: truncated
+      ? "The capture list was cut short before every folder was read."
+      : null,
+    images
+  };
 }
 
 export type ApprovalDecision = "approve" | "skip" | "bypass_quiet_hours" | "deny";
