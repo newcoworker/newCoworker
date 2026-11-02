@@ -100,6 +100,71 @@ function isOwnShortLink(url: string, base: string): boolean {
 }
 
 /**
+ * One never-shorten domain entry, normalized for matching: lowercase, no
+ * scheme, no path or query, no port, no leading www, no trailing dot.
+ * Returns null for anything that is not a dotted domain (a bare word, an
+ * IP, a URL with a userinfo part), so a malformed Settings entry can
+ * never match, or fail to match, by accident.
+ */
+export function normalizeNeverShortenDomain(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let host = value.trim().toLowerCase();
+  host = host.replace(/^https?:\/\//, "");
+  const pathAt = host.search(/[/?#]/);
+  if (pathAt >= 0) host = host.slice(0, pathAt);
+  const atAt = host.lastIndexOf("@");
+  if (atAt >= 0) host = host.slice(atAt + 1);
+  const colonAt = host.indexOf(":");
+  if (colonAt >= 0) host = host.slice(0, colonAt);
+  host = host.replace(/^www\./, "").replace(/\.+$/, "");
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+    return null;
+  }
+  const tld = host.slice(host.lastIndexOf(".") + 1);
+  if (!/^[a-z]{2,24}$/.test(tld)) return null;
+  return host;
+}
+
+/** Normalize a whole never-shorten list: valid entries only, deduped, in order. */
+export function normalizeNeverShortenDomains(values: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  for (const value of values) {
+    const domain = normalizeNeverShortenDomain(value);
+    if (domain && !seen.has(domain)) seen.add(domain);
+  }
+  return [...seen];
+}
+
+/** Host of a matched URL, scheme and www stripped, for exclusion matching. */
+function urlHostname(url: string): string {
+  let host = url.replace(/^https?:\/\//i, "");
+  const pathAt = host.search(/[/?#]/);
+  if (pathAt >= 0) host = host.slice(0, pathAt);
+  const atAt = host.lastIndexOf("@");
+  if (atAt >= 0) host = host.slice(atAt + 1);
+  const colonAt = host.indexOf(":");
+  if (colonAt >= 0) host = host.slice(0, colonAt);
+  return host.replace(/^www\./i, "").toLowerCase();
+}
+
+/**
+ * Whether a URL belongs to a never-shorten domain. An entry matches the
+ * domain itself, its www variant, and any subdomain, so "example.com"
+ * covers example.com, www.example.com, and book.example.com, but never
+ * "notexample.com" (the dot boundary is what keeps the suffix check from
+ * matching a longer domain that merely ends the same way). Entries are
+ * normalized first, so a stored "WWW.Example.COM/" still matches.
+ */
+export function isNeverShortenUrl(url: string, domains: readonly unknown[]): boolean {
+  const host = urlHostname(url);
+  if (!host) return false;
+  for (const domain of normalizeNeverShortenDomains(domains)) {
+    if (host === domain || host.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
+
+/**
  * Trim sentence punctuation from a matched URL's tail without mutilating
  * URLs that legitimately end in ")": a closing paren is only stripped while
  * the URL holds more ")" than "(", so "(see https://x.com/a)" loses the
@@ -132,10 +197,15 @@ export function trimTrailingUrlPunctuation(raw: string): string {
  * longer one first keeps the shorter replacement from corrupting it.
  *
  * Skipped: URLs already under our own /s/ prefix (never re-shorten, whether
- * typed with or without the scheme), and URLs short enough that the
- * replacement would not meaningfully shrink them.
+ * typed with or without the scheme), URLs short enough that the
+ * replacement would not meaningfully shrink them, and URLs on a
+ * never-shorten domain (the per-business exclusion list).
  */
-export function extractShortenableUrls(text: string, baseUrl: string): string[] {
+export function extractShortenableUrls(
+  text: string,
+  baseUrl: string,
+  neverShortenDomains: readonly unknown[] = []
+): string[] {
   const base = trimBase(baseUrl);
   // "/s/" + code, plus a small margin so near-ties aren't churned.
   const minLength = base.length + SHORT_CODE_LENGTH + 3 + 4;
@@ -144,9 +214,85 @@ export function extractShortenableUrls(text: string, baseUrl: string): string[] 
     const url = trimTrailingUrlPunctuation(match[0]);
     if (url.length <= minLength) continue;
     if (isOwnShortLink(url, base)) continue;
+    if (isNeverShortenUrl(url, neverShortenDomains)) continue;
     seen.add(url);
   }
   return [...seen].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * A business's short-link settings, as resolveSmsShorteningSettings reads
+ * them from businesses. Defaults (shortening on, no exclusions) are what
+ * a missing row, a read error, or a pre-migration database answers, so a
+ * settings lookup failure never blocks or changes a send on its own.
+ */
+export type SmsShorteningSettings = {
+  shorteningEnabled: boolean;
+  neverShortenDomains: string[];
+};
+
+export const DEFAULT_SMS_SHORTENING_SETTINGS: SmsShorteningSettings = {
+  shorteningEnabled: true,
+  neverShortenDomains: []
+};
+
+/** Minimal structural type for the businesses read in resolveSmsShorteningSettings. */
+export interface SmsShorteningSettingsReader {
+  from(table: string): {
+    select(columns: string): {
+      eq(
+        column: string,
+        value: string
+      ): {
+        maybeSingle(): PromiseLike<{
+          data: unknown;
+          error: { message: string } | null;
+        }>;
+      };
+    };
+  };
+}
+
+/**
+ * Read a business's short-link settings. Every caller (ai-flow-worker,
+ * sms-inbound-worker, warm_call_lead_sms, the voice-tools SMS route)
+ * resolves these once per send and passes them into shortenSmsBodyUrls,
+ * so one Settings change reaches every sender. Fail-safe like the rest
+ * of this module: any error, missing row, or malformed column answers
+ * the defaults, never throws, never blocks the send.
+ */
+export async function resolveSmsShorteningSettings(
+  db: SmsShorteningSettingsReader,
+  businessId: string
+): Promise<SmsShorteningSettings> {
+  try {
+    const { data, error } = await db
+      .from("businesses")
+      .select("sms_shortening_enabled, sms_never_shorten_domains")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (error || !data) {
+      return { shorteningEnabled: true, neverShortenDomains: [] };
+    }
+    const row = data as {
+      sms_shortening_enabled?: unknown;
+      sms_never_shorten_domains?: unknown;
+    };
+    return {
+      // Only an explicit false turns shortening off: null (a legacy row
+      // or a partial select) keeps the historical on behavior.
+      shorteningEnabled: row.sms_shortening_enabled !== false,
+      neverShortenDomains: Array.isArray(row.sms_never_shorten_domains)
+        ? normalizeNeverShortenDomains(row.sms_never_shorten_domains)
+        : []
+    };
+  } catch (err) {
+    console.warn(
+      "sms_short_links: shortening settings read threw, keeping default settings",
+      err instanceof Error ? err.message : String(err)
+    );
+    return { shorteningEnabled: true, neverShortenDomains: [] };
+  }
 }
 
 export type ShortenedLink = { shortCode: string; originalUrl: string };
@@ -175,6 +321,20 @@ export type ShortenSmsBodyOptions = {
    * lead-facing caller is unchanged.
    */
   tracked?: boolean;
+  /**
+   * Per-business off switch (businesses.sms_shortening_enabled, resolved
+   * by resolveSmsShorteningSettings). False sends every URL untouched.
+   * Defaults to true, so every existing caller that does not pass it is
+   * unchanged.
+   */
+  shorteningEnabled?: boolean;
+  /**
+   * Per-business never-shorten domains (businesses.sms_never_shorten_domains).
+   * URLs on one of these domains are sent untouched while everything else
+   * still shortens. Entries match the domain, its www variant, and any
+   * subdomain; see isNeverShortenUrl.
+   */
+  neverShortenDomains?: readonly unknown[];
   randomBytes?: RandomBytes;
 };
 
@@ -263,7 +423,12 @@ export async function shortenSmsBodyUrls(
   if (!/^https?:\/\//i.test(baseUrl)) {
     return { text: opts.text, links: [] };
   }
-  const urls = extractShortenableUrls(opts.text, baseUrl);
+  // The off switch is absolute: no link rows are minted at all, so there
+  // is nothing for the caller's failed-send cleanup to delete.
+  if (opts.shorteningEnabled === false) {
+    return { text: opts.text, links: [] };
+  }
+  const urls = extractShortenableUrls(opts.text, baseUrl, opts.neverShortenDomains ?? []);
   let text = opts.text;
   const links: ShortenedLink[] = [];
   for (const originalUrl of urls) {

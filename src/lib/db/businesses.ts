@@ -21,6 +21,7 @@ import {
 import { createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { attachProspectWhiteGloveOffersToBusiness } from "@/lib/db/white-glove-offers";
 import type { SignupAttribution } from "@/lib/marketing/signup-attribution";
+import { normalizeNeverShortenDomains } from "../../../supabase/functions/_shared/sms_short_links";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -116,6 +117,18 @@ export type BusinessRow = {
    * Instagram rows scheduled.
    */
   instagram_publish_enabled?: boolean;
+  /**
+   * Owner switch: shorten URLs in outbound SMS bodies to /s/<code>
+   * links. Default true. Off sends every URL untouched.
+   */
+  sms_shortening_enabled?: boolean;
+  /**
+   * Owner list: domains whose URLs are never shortened, even when
+   * sms_shortening_enabled is on. An entry matches the domain, its www
+   * variant, and any subdomain. Stored normalized (lowercase, no www,
+   * no scheme); see normalizeNeverShortenDomains.
+   */
+  sms_never_shorten_domains?: string[] | null;
   /**
    * Per-day open/close windows (Settings → Business profile). Shape is
    * validated app-side, see src/lib/business-profile/profile.ts. Rendered
@@ -430,6 +443,66 @@ export async function updateInstagramPublishEnabled(
     .update({ instagram_publish_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`updateInstagramPublishEnabled: ${error.message}`);
+}
+
+export type SmsShorteningSettingsRow = {
+  shorteningEnabled: boolean;
+  neverShortenDomains: string[];
+};
+
+/**
+ * A business's SMS short-link settings, for Settings and for any
+ * Next-side caller. Fail-OPEN to the defaults on a read error or a
+ * missing row: shortening is the historical behavior, and a settings
+ * lookup must never change a send on its own. Only an explicit false
+ * turns shortening off, so a null column (pre-migration row) reads on.
+ * Callers that already hold the business row should read
+ * `sms_shortening_enabled` / `sms_never_shorten_domains` on it instead
+ * of calling this.
+ */
+export async function getSmsShorteningSettings(
+  id: string,
+  client?: SupabaseClient
+): Promise<SmsShorteningSettingsRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .select("sms_shortening_enabled, sms_never_shorten_domains")
+    .eq("id", id)
+    .maybeSingle();
+  if (error || !data) return { shorteningEnabled: true, neverShortenDomains: [] };
+  const row = data as {
+    sms_shortening_enabled?: unknown;
+    sms_never_shorten_domains?: unknown;
+  };
+  return {
+    shorteningEnabled: row.sms_shortening_enabled !== false,
+    neverShortenDomains: Array.isArray(row.sms_never_shorten_domains)
+      ? normalizeNeverShortenDomains(row.sms_never_shorten_domains)
+      : []
+  };
+}
+
+/**
+ * Persist a business's SMS short-link settings from Settings. The domain
+ * list is normalized (lowercase, no www, no scheme, invalid entries
+ * dropped, deduped) before it is written, so the Edge resolvers can
+ * match stored entries without re-validating them.
+ */
+export async function updateSmsShorteningSettings(
+  id: string,
+  settings: { shorteningEnabled: boolean; neverShortenDomains: readonly unknown[] },
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({
+      sms_shortening_enabled: settings.shorteningEnabled,
+      sms_never_shorten_domains: normalizeNeverShortenDomains(settings.neverShortenDomains)
+    })
+    .eq("id", id);
+  if (error) throw new Error(`updateSmsShorteningSettings: ${error.message}`);
 }
 
 export async function getBusiness(id: string, client?: SupabaseClient): Promise<BusinessRow | null> {
