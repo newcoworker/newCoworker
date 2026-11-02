@@ -344,7 +344,8 @@ describe("leadRunBlocksProseClaim", () => {
           candidate(
             routedContext({
               owner_fallback_at_ms: AT,
-              claimed_by: OWNER
+              claimed_by: OWNER,
+              step_index: 3
             })
           )
         ],
@@ -352,14 +353,12 @@ describe("leadRunBlocksProseClaim", () => {
       }
     ]);
     expect(
-      (
-        await leadRunBlocksProseClaim(unnamed.db, {
-          businessId: "biz-1",
-          leadE164: LEAD,
-          assigneeE164: DAVE
-        })
-      ).ownerName
-    ).toBeNull();
+      await leadRunBlocksProseClaim(unnamed.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: true, ownerName: null });
 
     const blank = makeDb([{ data: [fallback(OWNER, "  ")], error: null }]);
     expect(

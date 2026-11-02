@@ -1441,6 +1441,52 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     }
   });
 
+  it("drops a blank side-effect note beside an assignment sentence", async () => {
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      message: "Prerana Mirchandani is now assigned to Dave Lane.",
+      contactName: "Prerana Mirchandani",
+      assigneeName: "Dave Lane",
+      previousOwnerName: null
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          { name: "claim_lead", args: { lead: "Prerana" } },
+          { name: "search_contacts", args: { query: "Prerana" } }
+        ],
+        modelContent: { role: "model", parts: [{ text: "" }] },
+        usage: null
+      })
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        actionToolGates: ALL_ON,
+        extraTools: {
+          declarations: [
+            {
+              name: "search_contacts",
+              description: "Find a contact.",
+              parameters: { type: "object", properties: {} }
+            }
+          ],
+          execute: vi.fn(async () => ({ ok: true })),
+          sideEffectNames: new Set(["search_contacts"]),
+          noteFor: () => ""
+        }
+      }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toBe(
+        "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
+      );
+    }
+  });
+
   it("sends a seller sentence to the model even when the roster has a Theo", async () => {
     // Bugbot Medium: "The seller is claiming..." prefix-matched Theo, so
     // the pre-parse skipped the model and tried to assign the sentence.

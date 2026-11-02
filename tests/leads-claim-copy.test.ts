@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   assignmentSentencesWithCoverage,
-  claimConfirmation
+  claimConfirmation,
+  type ToolTraceEntry
 } from "@/lib/leads/claim-copy";
+
+function assignmentText(trace: readonly ToolTraceEntry[]): string | null {
+  return assignmentSentencesWithCoverage(trace).text;
+}
 
 describe("claim copy", () => {
   it("confirms a claim in plain words", () => {
@@ -13,7 +18,7 @@ describe("claim copy", () => {
 
   it("builds the wrap-up from claim_lead and from an update_contact owner change", () => {
     expect(
-      assignmentSentencesWithCoverage([
+      assignmentText([
         {
           name: "claim_lead",
           args: { lead: "Prerana" },
@@ -24,11 +29,11 @@ describe("claim copy", () => {
             previousOwnerName: "  "
           }
         }
-      ]).text
+      ])
     ).toBe("Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before.");
 
     expect(
-      assignmentSentencesWithCoverage([
+      assignmentText([
         {
           name: "update_contact",
           args: {},
@@ -43,16 +48,16 @@ describe("claim copy", () => {
             }
           }
         }
-      ]).text
+      ])
     ).toContain("was unassigned before");
 
     expect(
-      assignmentSentencesWithCoverage([
+      assignmentText([
         { name: "send_sms", args: {}, result: { ok: true } }
-      ]).text
+      ])
     ).toBeNull();
     expect(
-      assignmentSentencesWithCoverage([
+      assignmentText([
         {
           name: "claim_lead",
           args: {},
@@ -76,11 +81,11 @@ describe("claim copy", () => {
           args: {},
           result: { ok: true, data: { changes: "nope" } }
         }
-      ]).text
+      ])
     ).toContain("was assigned to Gabby before");
 
     expect(
-      assignmentSentencesWithCoverage([
+      assignmentText([
         {
           name: "claim_lead",
           args: {},
@@ -91,7 +96,7 @@ describe("claim copy", () => {
           args: { name: "Pat" },
           result: { ok: true, data: { changes: [{ field: "name", from: "none", to: "Pat" }] } }
         }
-      ]).text
+      ])
     ).toBe("name: none -> Pat.");
   });
 
