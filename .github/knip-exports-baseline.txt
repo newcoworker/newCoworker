@@ -730,6 +730,7 @@ src/lib/dashboard-chat/mcp-bridge.ts :: McpBridgeGateKey
 src/lib/dashboard-chat/mcp-bridge.ts :: executeMcpBridgeTool
 src/lib/dashboard-chat/mcp-bridge.ts :: isMcpBridgeToolName
 src/lib/dashboard-chat/mcp-bridge.ts :: mcpBridgeDeclarations
+src/lib/dashboard-chat/mcp-bridge.ts :: mcpBridgeEffectCommitted
 src/lib/dashboard-chat/mcp-bridge.ts :: mcpBridgeSideEffectNote
 src/lib/dashboard-chat/mcp-bridge.ts :: sanitizeSchemaNode
 src/lib/dashboard-chat/memory-append.ts :: MEMORY_ARCHIVE_MD_MAX_CHARS
@@ -1090,6 +1091,7 @@ src/lib/knowledge-tools/identity-sections.ts :: appendIdentitySection
 src/lib/knowledge-tools/identity-sections.ts :: replaceIdentitySection
 src/lib/knowledge-tools/identity-sections.ts :: sectionBody
 src/lib/knowledge-tools/identity-sections.ts :: splitIdentitySections
+src/lib/knowledge-tools/removal-confirm.ts :: formatRemovedLinesDiff
 src/lib/leads/claim-stamp.ts :: CLAIM_STAMP_RUN_SCAN_LIMIT
 src/lib/leads/claim-stamp.ts :: stampRoutingClaim
 src/lib/leads/data-view.ts :: MAX_DYNAMIC_COLUMNS
@@ -1239,6 +1241,8 @@ src/lib/memory/graph-projection.ts :: noteFileName
 src/lib/memory/graph-projection.ts :: renderEntityNote
 src/lib/memory/graph-retrieval.ts :: matchGraphEntities
 src/lib/memory/graph-write.ts :: OWNER_PROVENANCE
+src/lib/memory/graph-write.ts :: ReplaceActiveLiteralFactResult
+src/lib/memory/graph-write.ts :: factRemovedLine
 src/lib/memory/graph-write.ts :: mergePatch
 src/lib/memory/graph-write.ts :: normalizeEmail
 src/lib/memory/graph-write.ts :: replaceActiveLiteralFact

@@ -59,11 +59,6 @@ export function diffRemovedLines(before: string, after: string): string[] {
   return removed;
 }
 
-/** True when the edit removes no line: a pure add, or a no-op. */
-export function isPureAdd(before: string, after: string): boolean {
-  return diffRemovedLines(before, after).length === 0;
-}
-
 /** Render removed lines as a diff block the owner can read back. */
 export function formatRemovedLinesDiff(removedLines: readonly string[]): string {
   if (removedLines.length === 0) return "";
