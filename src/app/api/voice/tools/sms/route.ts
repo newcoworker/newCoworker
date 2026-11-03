@@ -16,6 +16,7 @@ import {
   linkSmsLinksToOutboundLog,
   shortenSmsBodyUrls
 } from "../../../../../../supabase/functions/_shared/sms_short_links";
+import { getSmsShorteningSettings } from "@/lib/db/businesses";
 
 /**
  * `send_follow_up_sms`, sends an SMS to the caller (or another number the
@@ -104,12 +105,19 @@ export async function POST(request: Request) {
     // below deletes the minted rows so no live redirect survives for a text
     // nobody received.
     const linksDb = await createSupabaseServiceClient();
+    // Next-side settings read (same businesses columns the Edge workers
+    // read through resolveSmsShorteningSettings): the Edge resolver's
+    // structural reader type trips supabase-js deep-instantiation in this
+    // route, so the route uses the typed Next helper instead.
+    const voiceSmsShortening = await getSmsShorteningSettings(envelope.businessId, linksDb);
     const shortened = await shortenSmsBodyUrls(linksDb, {
       businessId: envelope.businessId,
       text: args.body,
       source: "voice_follow_up",
       baseUrl: process.env.NEXT_PUBLIC_APP_URL,
-      toE164: toPhone
+      toE164: toPhone,
+      shorteningEnabled: voiceSmsShortening.shorteningEnabled,
+      neverShortenDomains: voiceSmsShortening.neverShortenDomains
     });
     const smsBody = shortened.text;
 

@@ -25,10 +25,11 @@
     "sigstore": ">=4.1.1",
     "@sigstore/core": ">=3.2.1",
     "yeoman-environment": ">=6.0.1",
-    "minimatch": ">=10.0.3",
+    "minimatch": ">=11.0.1",
     "ip-address": "^10.7.5",
     "undici": "^6.29.1",
-    "simple-git": ">=4.0.1"
+    "simple-git": ">=4.0.1",
+    "glob": ">=14.0.2"
   },
   "devDependencies": {
     "micromatch": "file:../overrides/micromatch-picomatch",

@@ -1,15 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SHORT_CODE_LENGTH,
+  DEFAULT_SMS_SHORTENING_SETTINGS,
   deleteShortLinks,
   ensureUrlScheme,
   extractShortenableUrls,
   generateShortCode,
+  isNeverShortenUrl,
   linkSmsLinksToOutboundLog,
+  normalizeNeverShortenDomain,
+  normalizeNeverShortenDomains,
+  resolveSmsShorteningSettings,
   shortLinkUrl,
   shortenSmsBodyUrls,
   type RandomBytes,
-  type ShortLinkSupabase
+  type ShortLinkSupabase,
+  type SmsShorteningSettingsReader
 } from "../supabase/functions/_shared/sms_short_links";
 
 const BASE = "https://www.newcoworker.com";
@@ -432,5 +438,255 @@ describe("deleteShortLinks", () => {
     }
     expect(warn).toHaveBeenCalledWith("sms_short_links: cleanup delete threw", "net down");
     expect(warn).toHaveBeenCalledWith("sms_short_links: cleanup delete threw", "string failure");
+  });
+});
+
+describe("normalizeNeverShortenDomain", () => {
+  it("normalizes scheme, case, www, path, query, port, and trailing dots away", () => {
+    expect(normalizeNeverShortenDomain("https://WWW.Example.COM/path?x=1")).toBe("example.com");
+    expect(normalizeNeverShortenDomain("example.com:8080/path")).toBe("example.com");
+    expect(normalizeNeverShortenDomain("  Book.Example.com...  ")).toBe("book.example.com");
+    expect(normalizeNeverShortenDomain("user@example.com/invite")).toBe("example.com");
+    expect(normalizeNeverShortenDomain("sub-domain.example-site.co.uk")).toBe(
+      "sub-domain.example-site.co.uk"
+    );
+  });
+
+  it("rejects non-strings and anything that is not a dotted domain", () => {
+    for (const bad of [
+      123,
+      null,
+      undefined,
+      "",
+      "example",
+      "exam_ple.com",
+      "-example.com",
+      "example.com-",
+      "example..com",
+      "192.168.1.1",
+      `example.${"a".repeat(25)}`
+    ]) {
+      expect(normalizeNeverShortenDomain(bad)).toBeNull();
+    }
+  });
+});
+
+describe("normalizeNeverShortenDomains", () => {
+  it("keeps valid entries in order, deduped, and drops invalid ones", () => {
+    expect(
+      normalizeNeverShortenDomains([
+        "Example.COM",
+        "www.example.com",
+        "bad",
+        "book.example.com",
+        "example.com",
+        42
+      ])
+    ).toEqual(["example.com", "book.example.com"]);
+    expect(normalizeNeverShortenDomains([])).toEqual([]);
+  });
+});
+
+describe("isNeverShortenUrl", () => {
+  it("matches the domain, its www variant, and any subdomain, case-insensitively", () => {
+    const domains = ["example.com"];
+    expect(isNeverShortenUrl("https://example.com/a/very/long/booking/path", domains)).toBe(true);
+    expect(isNeverShortenUrl("https://www.example.com/a/very/long/booking/path", domains)).toBe(
+      true
+    );
+    expect(isNeverShortenUrl("https://book.example.com/a/very/long/booking/path", domains)).toBe(
+      true
+    );
+    expect(isNeverShortenUrl("HTTPS://WWW.BOOK.EXAMPLE.COM/a/very/long/booking/path", domains)).toBe(
+      true
+    );
+    expect(isNeverShortenUrl("book.example.com/a/very/long/booking/path", domains)).toBe(true);
+    expect(isNeverShortenUrl("https://example.com:8443/a/very/long/booking/path", domains)).toBe(
+      true
+    );
+    expect(isNeverShortenUrl("https://user@example.com/a/very/long/booking/path", domains)).toBe(
+      true
+    );
+  });
+
+  it("never matches a longer domain that merely ends the same way, or an empty host", () => {
+    expect(isNeverShortenUrl("https://notexample.com/a/very/long/booking/path", ["example.com"])).toBe(
+      false
+    );
+    expect(isNeverShortenUrl("https://other.com/a/very/long/booking/path", ["example.com"])).toBe(
+      false
+    );
+    expect(isNeverShortenUrl("https://other.com/a/very/long/booking/path", [])).toBe(false);
+    expect(isNeverShortenUrl("https://other.com/a/very/long/booking/path", ["bad"])).toBe(false);
+    expect(isNeverShortenUrl("", ["example.com"])).toBe(false);
+  });
+});
+
+describe("extractShortenableUrls with never-shorten domains", () => {
+  const excluded = "https://calendly.com/d/abc-def/30-minute-meeting?month=2026-08&utm_source=sms";
+  const kept = "https://example.com/landing-page-for-the-offer-with-extra-detail";
+
+  it("skips excluded URLs and still extracts the rest", () => {
+    expect(extractShortenableUrls(`book ${excluded} or see ${kept}`, BASE, ["calendly.com"])).toEqual([
+      kept
+    ]);
+    expect(
+      extractShortenableUrls(`book ${excluded}`, BASE, ["www.CALENDLY.com"])
+    ).toEqual([]);
+    expect(
+      extractShortenableUrls(`book ${excluded}`, BASE, ["sub.calendly.com"])
+    ).toEqual([excluded]);
+  });
+});
+
+describe("shortenSmsBodyUrls with the off switch", () => {
+  const longUrl = "https://calendly.com/d/abc-def/30-minute-meeting?month=2026-08&utm_source=sms";
+  const otherUrl = "https://example.com/landing-page-for-the-offer-with-extra-detail";
+  const staticOpts = {
+    businessId: "biz-1",
+    source: "ai_flow",
+    baseUrl: BASE
+  };
+
+  it("sends every URL untouched and mints no rows when shortening is off", async () => {
+    const { db, inserts } = stubDb([ok]);
+    const res = await shortenSmsBodyUrls(db, {
+      ...staticOpts,
+      randomBytes: bytes(0),
+      text: `go ${longUrl}`,
+      shorteningEnabled: false
+    });
+    expect(res).toEqual({ text: `go ${longUrl}`, links: [] });
+    expect(inserts).toHaveLength(0);
+  });
+
+  it("shortens normally when shortening is explicitly on", async () => {
+    const { db, inserts } = stubDb([ok]);
+    const res = await shortenSmsBodyUrls(db, {
+      ...staticOpts,
+      randomBytes: bytes(0),
+      text: `go ${longUrl}`,
+      shorteningEnabled: true
+    });
+    expect(res.links).toHaveLength(1);
+    expect(res.text).toBe(`go ${BASE}/s/abcdefgh`);
+    expect(inserts).toHaveLength(1);
+  });
+
+  it("sends excluded-domain URLs untouched while shortening everything else", async () => {
+    const { db, inserts } = stubDb([ok]);
+    const res = await shortenSmsBodyUrls(db, {
+      ...staticOpts,
+      randomBytes: bytes(0),
+      text: `book ${longUrl} or see ${otherUrl}`,
+      neverShortenDomains: ["calendly.com"]
+    });
+    expect(res.links).toHaveLength(1);
+    expect(res.links[0].originalUrl).toBe(otherUrl);
+    expect(res.text).toBe(`book ${longUrl} or see ${BASE}/s/abcdefgh`);
+    expect(inserts).toHaveLength(1);
+  });
+});
+
+describe("resolveSmsShorteningSettings", () => {
+  function reader(result: { data: unknown; error: { message: string } | null } | "throw") {
+    const calls: { table: string; columns: string; column: string; value: string }[] = [];
+    const maybeSingle = vi.fn(() => {
+      if (result === "throw") return Promise.reject(new Error("db down"));
+      return Promise.resolve(result);
+    });
+    const eq = vi.fn((column: string, value: string) => {
+      calls.push({ table: "businesses", columns: "", column, value });
+      return { maybeSingle };
+    });
+    const select = vi.fn((columns: string) => {
+      calls.push({ table: "businesses", columns, column: "", value: "" });
+      return { eq };
+    });
+    const from = vi.fn((table: string) => {
+      calls.push({ table, columns: "", column: "", value: "" });
+      return { select };
+    });
+    const db = { from } as unknown as SmsShorteningSettingsReader;
+    return { db, from, select, eq, maybeSingle, calls };
+  }
+
+  it("reads the businesses row for the right business and normalizes the list", async () => {
+    const m = reader({
+      data: {
+        sms_shortening_enabled: false,
+        sms_never_shorten_domains: ["WWW.Example.COM", "example.com", "bad", "book.example.com"]
+      },
+      error: null
+    });
+    await expect(resolveSmsShorteningSettings(m.db, "biz-1")).resolves.toEqual({
+      shorteningEnabled: false,
+      neverShortenDomains: ["example.com", "book.example.com"]
+    });
+    expect(m.from).toHaveBeenCalledWith("businesses");
+    expect(m.select).toHaveBeenCalledWith("sms_shortening_enabled, sms_never_shorten_domains");
+    expect(m.eq).toHaveBeenCalledWith("id", "biz-1");
+  });
+
+  it("keeps shortening on for true, null, and missing flags, and for non-array lists", async () => {
+    const on = reader({ data: { sms_shortening_enabled: true, sms_never_shorten_domains: ["a.com"] }, error: null });
+    await expect(resolveSmsShorteningSettings(on.db, "biz-1")).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: ["a.com"]
+    });
+    const nulled = reader({ data: { sms_shortening_enabled: null }, error: null });
+    await expect(resolveSmsShorteningSettings(nulled.db, "biz-1")).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
+    const missing = reader({ data: {}, error: null });
+    await expect(resolveSmsShorteningSettings(missing.db, "biz-1")).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
+    const nonArray = reader({
+      data: { sms_shortening_enabled: true, sms_never_shorten_domains: "example.com" },
+      error: null
+    });
+    await expect(resolveSmsShorteningSettings(nonArray.db, "biz-1")).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
+  });
+
+  it("answers the defaults on a read error or a missing row, never throwing", async () => {
+    const errored = reader({ data: null, error: { message: "denied" } });
+    await expect(resolveSmsShorteningSettings(errored.db, "biz-1")).resolves.toEqual(
+      DEFAULT_SMS_SHORTENING_SETTINGS
+    );
+    const missing = reader({ data: null, error: null });
+    await expect(resolveSmsShorteningSettings(missing.db, "biz-1")).resolves.toEqual(
+      DEFAULT_SMS_SHORTENING_SETTINGS
+    );
+  });
+
+  it("answers the defaults and warns when the read throws (Error and non-Error)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const throwing = reader("throw");
+    await expect(resolveSmsShorteningSettings(throwing.db, "biz-1")).resolves.toEqual(
+      DEFAULT_SMS_SHORTENING_SETTINGS
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "sms_short_links: shortening settings read threw, keeping default settings",
+      "db down"
+    );
+
+    const throwingDb = {
+      from: () => {
+        throw "string failure";
+      }
+    } as unknown as SmsShorteningSettingsReader;
+    await expect(resolveSmsShorteningSettings(throwingDb, "biz-1")).resolves.toEqual(
+      DEFAULT_SMS_SHORTENING_SETTINGS
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "sms_short_links: shortening settings read threw, keeping default settings",
+      "string failure"
+    );
   });
 });

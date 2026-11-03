@@ -469,3 +469,42 @@ owner prompt when more than one is fresh. Do not route the extra
 `sms_owner_reply_prompts` read out of `tryOwnerReplyRelay`: unanswered
 prompts are never purged, and that read stays on the existing central
 site. `contacts` stays a central read.
+
+## project_owner_prose_claim_is_not_a_wait
+
+Observed 2026-10-20 and 2026-10-31 on Amy Laidlaw. "David Lane will be
+claiming France Chester Brown Lead." resumed an unrelated
+`wait_for_reply` watching her number. The job was stored `done` with
+`suppress_reply`, no assistant text, and `attempt_count` 0. "DAVID is
+claiming Prerana" reached the owner turn and the model called
+`update_contact`, which writes `owner_employee_id` and skips
+`claimLeadForCaller`.
+
+**How it works now.** `parseOwnerClaimCommand` recognizes "I'm claiming
+X", "I am claiming X", and "NAME is/will be claiming X" only when that
+sentence is the whole message. A second line goes to the model. The
+owner turn calls `claim_lead` before the model only when the name is
+"I" or matches the active roster. "The seller is claiming the roof is
+new" still parses, and the model answers it. A staff wait resumes only
+for a digit or a short keyword from that sender. Any other staff or
+owner sentence, including a claim, queues a normal owner turn and is
+never stored done with no reply. Offer "1" is still handled before that
+gate. `claim_lead` wraps `claimLeadForCaller` (compare-and-swap,
+claimed_by stamp, offer and reminder stop). A text claim does not
+cancel a Needs Follow Up cadence run. Brian decided that on 2026-10-31:
+the cadence keeps running after the claim. Owners and managers may name
+a teammate. An SMS
+manager is resolved from the roster phone's email, the same lookup the
+dashboard uses. Staff may claim only for themselves. A single-word lead
+that also partially matches another contact asks back. "Ann" does not
+match "Joanne". A full 25-row name search asks instead of guessing. An
+owner's "1" after owner fallback stamps claimed_by only when the run is
+unclaimed, and a prose claim will not write the contact once that stamp
+belongs to someone else. The bridge refuses `owner_employee_id` on
+`update_contact`, including null. `claim_lead` claims an unowned lead
+only. Reassigning a lead to another teammate, or releasing it to
+unowned, is done on the dashboard. The refusal, the update_contact
+override, the tools preamble, and the claim_lead description all say
+that, so the model is not sent to claim_lead for a job it cannot do.
+An empty wrap-up retries once with no tools when the
+turn still has time, then builds the sentence from the tool result.

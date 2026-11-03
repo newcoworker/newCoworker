@@ -6,6 +6,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   CLAIM_STAMP_RUN_SCAN_LIMIT,
+  leadRunBlocksProseClaim,
   stampLeadClaimOnRun,
   stampRoutingClaim
 } from "@/lib/leads/claim-stamp";
@@ -310,5 +311,330 @@ describe("stampLeadClaimOnRun", () => {
       })
     ).toEqual({ stamped: false, runId: null });
     expect(consoleError).toHaveBeenCalled();
+  });
+});
+
+describe("leadRunBlocksProseClaim", () => {
+  const OWNER = "+16026951142";
+  const NOW = AT + 25 * 60 * 60 * 1000;
+  const fallback = (claimedBy: string, name = "Amy Laidlaw") =>
+    candidate(
+      routedContext({
+        owner_fallback_at_ms: AT,
+        claimed_by: claimedBy,
+        claimed_name: name
+      })
+    );
+
+  it("blocks a different assignee after owner fallback, and writes nothing itself", async () => {
+    const { db, from } = makeDb([{ data: [fallback(OWNER)], error: null }]);
+    expect(
+      await leadRunBlocksProseClaim(db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+    expect(from).toHaveBeenCalledTimes(1);
+    expect(from).toHaveBeenCalledWith("ai_flow_runs");
+
+    const unnamed = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              step_index: 3
+            })
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(unnamed.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: true, ownerName: null });
+
+    const blank = makeDb([{ data: [fallback(OWNER, "  ")], error: null }]);
+    expect(
+      (
+        await leadRunBlocksProseClaim(blank.db, {
+          businessId: "biz-1",
+          leadE164: LEAD,
+          assigneeE164: DAVE
+        })
+      ).ownerName
+    ).toBeNull();
+  });
+
+  it("blocks a live run even with an old stamp, and a fresh stamp even on a terminal run", async () => {
+    // A warm-call or owner-direct run has no step_index, but it is still
+    // live: status alone keeps the block, whatever the stamp's age.
+    const live = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
+            }),
+            { status: "awaiting_agent" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(live.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+
+    // A terminal run with a fresh settlement may still be finalized or
+    // acked, so it keeps blocking too.
+    const freshTerminal = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: NOW - 60 * 60 * 1000
+            }),
+            { status: "done" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(freshTerminal.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+
+    // An unknown status fails closed: it keeps blocking even with an old
+    // stamp, so a row the query could not describe never silently
+    // unblocks a live settlement.
+    const unknown = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
+            })
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(unknown.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+  });
+
+  it("does not let a terminal run's stale fallback stamp block later claims", async () => {
+    // The offer cycle is over: terminal status, and the settlement is
+    // past the 24-hour stale-offer window. The contact ownership gate
+    // owns later claims, not this stamp.
+    const stale = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
+            }),
+            { status: "done" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(stale.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    // A legacy stamp without claimed_at_ms falls back to the row's
+    // updated_at: a row untouched for over the window is stale too,
+    // because the settlement predates its last touch.
+    const legacy = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw"
+            }),
+            { status: "done", updated_at: new Date(AT).toISOString() }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(legacy.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    // updated_at that is not a timestamp cannot prove the settlement is
+    // fresh, so a terminal run stays history.
+    const unreadable = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw"
+            }),
+            { status: "done", updated_at: "not-a-date" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(unreadable.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+  });
+
+  it("allows the same assignee, an unclaimed run, a bad phone, and a failed read", async () => {
+    const same = makeDb([{ data: [fallback(DAVE)], error: null }]);
+    expect(
+      await leadRunBlocksProseClaim(same.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    const open = makeDb([{ data: [candidate(routedContext({ owner_fallback_at_ms: AT }))], error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(open.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const otherLead = makeDb([
+      {
+        data: [candidate(routedContext({ owner_fallback_at_ms: AT, claimed_by: OWNER }, { vars: { lead_phone: "+14805559999" } }))],
+        error: null
+      }
+    ]);
+    expect(
+      (await leadRunBlocksProseClaim(otherLead.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    expect(
+      await leadRunBlocksProseClaim(makeDb([]).db, {
+        businessId: "biz-1",
+        leadE164: "not-a-phone",
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    const failed = makeDb([{ data: null, error: { message: "down" } }]);
+    expect(
+      (await leadRunBlocksProseClaim(failed.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const noRouting = makeDb([
+      { data: [candidate({ vars: { lead_phone: LEAD } })], error: null }
+    ]);
+    expect(
+      (await leadRunBlocksProseClaim(noRouting.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const nullContext = makeDb([{ data: [{ id: "run-x", context: null, revision: 1 }], error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(nullContext.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const empty = makeDb([{ data: null, error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(empty.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const thrown = { from: vi.fn(() => { throw new Error("boom"); }) } as never;
+    expect(
+      (await leadRunBlocksProseClaim(thrown, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const { db } = makeDb([{ data: [], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    expect(
+      (await leadRunBlocksProseClaim(undefined, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
   });
 });
