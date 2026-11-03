@@ -510,6 +510,32 @@ describe("leadRunBlocksProseClaim", () => {
         nowMs: NOW
       })
     ).toEqual({ blocked: false, ownerName: null });
+
+    // updated_at that is not a timestamp cannot prove the settlement is
+    // fresh, so a terminal run stays history.
+    const unreadable = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw"
+            }),
+            { status: "done", updated_at: "not-a-date" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(unreadable.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: false, ownerName: null });
   });
 
   it("allows the same assignee, an unclaimed run, a bad phone, and a failed read", async () => {
