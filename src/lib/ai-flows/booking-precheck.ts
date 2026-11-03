@@ -135,6 +135,11 @@ export type BookingPrecheckDeps = AttendeeBookingDeps & {
    * and hits the provider, so the breaker records that outcome.
    */
   forceCalendarRefresh?: boolean;
+  /**
+   * Per-attempt budget for the calendar search. The route leaves this
+   * unset and the search uses its own default.
+   */
+  providerCallTimeoutMs?: number;
 };
 
 type RunRow = {
@@ -184,11 +189,57 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
  * calendarUnread instead, and the worker holds the send. A full page or a
  * connection that needs reauth does not.
  */
+/** Info lines are 1 in 20 checks. Warnings (unread, thrown) always log. */
+const PRECHECK_INFO_SAMPLE_EVERY = 20;
+
+function shouldSamplePrecheckInfo(runId: string): boolean {
+  let hash = 0;
+  for (let i = 0; i < runId.length; i += 1) {
+    hash = (hash * 33 + runId.charCodeAt(i)) >>> 0;
+  }
+  return hash % PRECHECK_INFO_SAMPLE_EVERY === 0;
+}
+
 export async function bookingPrecheckForRun(
   businessId: string,
   runId: string,
   deps: BookingPrecheckDeps = {},
   client?: SupabaseClient
+): Promise<BookingPrecheckResult> {
+  const started = Date.now();
+  const stats = { providerCalls: 0 };
+  try {
+    const result = await bookingPrecheckForRunInner(businessId, runId, deps, client, stats);
+    const fields = {
+      businessId,
+      runId,
+      latencyMs: Date.now() - started,
+      providerCalls: stats.providerCalls,
+      booked: result.booked,
+      calendarUnread: result.calendarUnread,
+      reason: result.reason
+    };
+    if (result.calendarUnread) logger.warn("booking precheck finished", fields);
+    else if (shouldSamplePrecheckInfo(runId)) logger.info("booking precheck finished", fields);
+    return result;
+  } catch (err) {
+    logger.warn("booking precheck failed", {
+      businessId,
+      runId,
+      latencyMs: Date.now() - started,
+      providerCalls: stats.providerCalls,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    throw err;
+  }
+}
+
+async function bookingPrecheckForRunInner(
+  businessId: string,
+  runId: string,
+  deps: BookingPrecheckDeps,
+  client: SupabaseClient | undefined,
+  stats: { providerCalls: number }
 ): Promise<BookingPrecheckResult> {
   const resolveConnection = deps.resolveConnection ?? resolveCalendarConnection;
   const listConnections = deps.listCalendlyConnections ?? listCalendlyCalendarConnections;
@@ -310,7 +361,11 @@ export async function bookingPrecheckForRun(
         ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
           searchWorkspaceCalendars(id, input, {
             useSnapshot: true,
-            forceRefresh: deps.forceCalendarRefresh === true
+            forceRefresh: deps.forceCalendarRefresh === true,
+            stats,
+            ...(typeof deps.providerCallTimeoutMs === "number"
+              ? { providerCallTimeoutMs: deps.providerCallTimeoutMs }
+              : {})
           }));
       const found = await search(businessId, {
         email: email.includes("@") ? email : null,

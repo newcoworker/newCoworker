@@ -12,6 +12,11 @@ The OAuth broker is gone. Do not look for `src/lib/nango`, `@nangohq/node`,
 `nangoProxyForBusiness`, or `NANGO_*` env vars. Direct Google and Microsoft
 OAuth are the only workspace transports.
 
+Calendar event search (`fetchOneCalendarLive` in
+`src/lib/calendar-tools/event-search.ts`) calls `workspaceProxyForBusiness`.
+That is a direct Google or Graph request with the stored OAuth token, not
+Nango. An analysis that still says the precheck goes through Nango is stale.
+
 `workspaceProxyForBusiness` (`src/lib/workspace/proxy.ts`) **throws** on any
 non-2xx. `directProviderRequest` throws `DirectTransportError` with
 `.response.status` and `.response.data`. A Gmail 403 or Graph 429 arrives as
