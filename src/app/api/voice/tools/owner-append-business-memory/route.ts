@@ -14,6 +14,15 @@
  *
  * Defense in depth: **refuse when `callerE164` is present** on the tool
  * envelope (voice/SMS-style tool calls that attribute a customer line).
+ *
+ * Removal confirmation: unlike the silent inline capture (which leaves
+ * the gate off because it cannot ask anyone and only archives lines),
+ * this route talks to the owner through the dashboard agent, so it
+ * opts into the removal gate. An append that would move lines out of
+ * active memory writes nothing and returns the exact removed lines with
+ * a `needs_confirmation` detail; the agent shows those lines to the
+ * owner and only calls again with `confirm_removal: true` after a clear
+ * yes. Pure adds never need confirmation.
  */
 
 import { z } from "zod";
@@ -41,7 +50,11 @@ export const runtime = "nodejs";
 export const maxDuration = 120;
 
 const argsSchema = z.object({
-  bullets: z.string().min(1).max(BULLETS_MAX_CHARS)
+  bullets: z.string().min(1).max(BULLETS_MAX_CHARS),
+  // Only on the second call, after the owner said yes to the exact
+  // removed lines returned by a needs_confirmation response. Never
+  // invent a yes: without it, a removal append writes nothing.
+  confirm_removal: z.boolean().optional()
 });
 
 export async function POST(request: Request) {
@@ -82,7 +95,37 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await appendOwnerMemoryBullets(envelope.businessId, parsed.data.bullets);
+    const result = await appendOwnerMemoryBullets(envelope.businessId, parsed.data.bullets, {
+      requireRemovalConfirmation: true,
+      ...(parsed.data.confirm_removal !== undefined
+        ? { confirmRemoval: parsed.data.confirm_removal }
+        : {})
+    });
+
+    // Gated, unconfirmed removal: nothing was written, and the agent
+    // must show the owner result.message verbatim and ask before
+    // calling again with confirm_removal: true.
+    if (result.needsConfirmation) {
+      logger.info("voice-tools/owner-append-business-memory: needs_confirmation", {
+        businessId: envelope.businessId,
+        removedLines: result.removedLines
+      });
+      return voiceToolResponse({
+        ok: false,
+        detail: "needs_confirmation",
+        message: result.message,
+        data: {
+          appended: false,
+          needsConfirmation: true,
+          removedLines: result.removedLines,
+          savedBullets: [],
+          skippedDuplicates: result.skippedDuplicates,
+          memoryChars: result.memoryChars,
+          truncated: false,
+          archivedChars: result.archivedChars
+        }
+      });
+    }
 
     // Knowledge-graph ingestion (mode-gated, off by default) runs after the
     // response like the vault sync, a graph failure can never break or slow
