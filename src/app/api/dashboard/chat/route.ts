@@ -924,7 +924,11 @@ export async function handleDashboardChatPost(
       custom_table_update_schema: customTableManageEnabled && canManageSettings,
       custom_table_delete: customTableManageEnabled && canManageSettings,
       custom_table_restore: customTableManageEnabled && canManageSettings,
-      manage_employee: manageEmployeeToolEnabled && canManageSettings
+      manage_employee: manageEmployeeToolEnabled && canManageSettings,
+      // Claiming is operate_messages: staff may take a lead for themselves.
+      // Naming a teammate is refused inside the tool unless the caller is
+      // a manager or the owner. No role means the tool is not declared.
+      claim_lead: callerRole != null
     };
 
     // MCP-bridge tools (connector parity): the Settings toggles gate the
@@ -1165,6 +1169,14 @@ export async function handleDashboardChatPost(
         maxToolSteps: 6,
         flowEditSource: "ai_edit_dashboard",
         flowEditActor: user.email ?? user.userId,
+        claimCaller: callerRole
+          ? {
+              role: callerRole,
+              email: user.email ?? null,
+              phoneE164: null,
+              name: null
+            }
+          : undefined,
         // Stops the tool loop before maxDuration. The route turns a
         // budget miss into a stored reply instead of dying at 300s.
         budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS

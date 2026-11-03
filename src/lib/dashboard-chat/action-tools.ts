@@ -89,6 +89,7 @@ import {
 import type { GeminiFunctionDeclaration } from "@/lib/gemini-chat";
 import { logger } from "@/lib/logger";
 import { OWNER_SURFACES } from "@/lib/owner-surfaces/registry";
+import { runClaimLead, type ClaimActor } from "@/lib/leads/claim-tool";
 
 /** Tool names as declared to the inline Gemini call (base keys, no prefix). */
 export const ACTION_TOOL_NAMES = [
@@ -109,6 +110,7 @@ export const ACTION_TOOL_NAMES = [
   "update_notification_preferences",
   "flag_contact_spam",
   "set_contact_reply_mode",
+  "claim_lead",
   "manage_employee",
   "custom_table_list",
   "custom_table_find_rows",
@@ -214,6 +216,12 @@ export type ActionToolGates = {
    * operate_messages-level).
    */
   set_contact_reply_mode: boolean;
+  /**
+   * Assign an unowned lead. Staff may claim only for themselves. Owners
+   * and managers may name a teammate. Inline-only: the Rowboat fallback
+   * has no verified caller, so it must not hold this tool.
+   */
+  claim_lead: boolean;
   /**
    * Roster CRUD: add a teammate, edit them, deactivate them, and set the
    * three lead-availability switches. Inline-only on verified owner surfaces
@@ -680,6 +688,27 @@ const SET_CONTACT_REPLY_MODE_DECLARATION: GeminiFunctionDeclaration = {
   }
 };
 
+const CLAIM_LEAD_DECLARATION: GeminiFunctionDeclaration = {
+  name: "claim_lead",
+  description:
+    "Claim an unowned lead for a teammate. Pass the lead's name or phone, and the teammate's name when claiming it for someone else. Owners and managers may name a teammate. Staff may claim only for themselves. Sets the owner only when the contact is unowned, and names the current owner when someone else already has it. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard. Do not use update_contact to change ownership.",
+  parameters: {
+    type: "object",
+    properties: {
+      lead: {
+        type: "string",
+        description: "The lead's name or phone number, as the owner said it."
+      },
+      teammate_name: {
+        type: "string",
+        description:
+          "The teammate who should own the lead. Omit when the speaker is claiming it for themselves."
+      }
+    },
+    required: ["lead"]
+  }
+};
+
 const MANAGE_EMPLOYEE_DECLARATION: GeminiFunctionDeclaration = {
   name: "manage_employee",
   description:
@@ -993,6 +1022,7 @@ const DECLARATIONS: Record<ActionToolName, GeminiFunctionDeclaration> = {
   update_notification_preferences: UPDATE_NOTIFICATION_PREFERENCES_DECLARATION,
   flag_contact_spam: FLAG_CONTACT_SPAM_DECLARATION,
   set_contact_reply_mode: SET_CONTACT_REPLY_MODE_DECLARATION,
+  claim_lead: CLAIM_LEAD_DECLARATION,
   manage_employee: MANAGE_EMPLOYEE_DECLARATION
 };
 
@@ -1238,6 +1268,13 @@ export type ActionToolDeps = {
    * because this executor is the owner action surface.
    */
   calendarSearchAudience?: "owner" | "customer";
+  /**
+   * Who is asking. The surface sets this from the verified speaker. The
+   * model cannot supply it. Missing means the tool refuses.
+   */
+  claimCaller?: ClaimActor;
+  /** Injectable claim core (tests). */
+  claimLead?: typeof runClaimLead;
 };
 
 /**
@@ -1295,6 +1332,7 @@ export async function executeActionTool(
   /* c8 ignore start */
   const manageRoster = deps.manageRoster ?? manageEmployee;
   const undoAiFlowEdit = deps.undoFlowEdit ?? undoAiFlowEditTool;
+  const claimLead = deps.claimLead ?? runClaimLead;
   /* c8 ignore stop */
 
   // Outbound-first recipients must exist as contacts (KYP/Ayanna, Jul 20
@@ -1760,6 +1798,26 @@ export async function executeActionTool(
         // Shared core: reply-mode write (load-bearing, fails honestly) →
         // pending-run cancels on suppress. Never throws.
         return await setReplyMode(businessId, parsed.data);
+      }
+      case "claim_lead": {
+        const lead = typeof call.args.lead === "string" ? call.args.lead.trim() : "";
+        if (!lead) return { ok: false, message: "lead is required" };
+        if (!deps.claimCaller) {
+          return {
+            ok: false,
+            message: "I can't tell who is asking, so I didn't assign anyone."
+          };
+        }
+        const teammate =
+          typeof call.args.teammate_name === "string" ? call.args.teammate_name.trim() : "";
+        return await claimLead(
+          {
+            businessId,
+            lead,
+            teammateName: teammate || null,
+            actor: deps.claimCaller
+          }
+        );
       }
       case "manage_employee": {
         const parsed = manageEmployeeArgsSchema.safeParse(call.args);

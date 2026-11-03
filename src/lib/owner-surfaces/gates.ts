@@ -70,6 +70,7 @@ export const OWNER_SURFACE_TOOL_KEYS = [
   "update_notification_preferences",
   "flag_contact_spam",
   "set_contact_reply_mode",
+  "claim_lead",
   "manage_employee",
   "custom_table_list",
   "custom_table_find_rows",
@@ -122,6 +123,9 @@ export function ownerSurfaceToolGates(
     update_notification_preferences: owned(t.update_notification_preferences),
     flag_contact_spam: owned(t.flag_contact_spam),
     set_contact_reply_mode: owned(t.set_contact_reply_mode),
+    // Staff may claim a lead for themselves. The tool refuses a staff
+    // speaker who names someone else. Owners and managers may name a teammate.
+    claim_lead: true,
     manage_employee: owned(t.manage_employee),
     // Reading and filling in a table is open to staff; BUILDING or
     // destroying one is the owner's alone. Same line the surfaces already
