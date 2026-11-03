@@ -227,7 +227,7 @@ describe("POST /api/voice/tools/owner-append-business-memory", () => {
     expect(scheduleGraphIngest).not.toHaveBeenCalled();
   });
 
-  it("rescues a restated rule whose only copy would be truncated from the head", async () => {
+  it("rescues a restated rule whose only copy would be truncated from the head, after owner confirmation", async () => {
     // Head rule, then enough filler that appending the restated rule overflows
     // the cap and tail-truncation would drop the head copy.
     const headRule = "- Always greet customers by name.";
@@ -246,17 +246,81 @@ describe("POST /api/voice/tools/owner-append-business-memory", () => {
       updated_at: ""
     });
 
-    const res = await POST(
+    // Re-appending the restated rule evicts old sections to the archive, so
+    // the removal gate stages it first: nothing written yet.
+    const staged = await POST(
       makeReq({ businessId: BIZ, args: { bullets: "Always greet customers by name." } })
+    );
+    expect(staged.status).toBe(200);
+    const stagedJson = await staged.json();
+    expect(stagedJson.detail).toBe("needs_confirmation");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+
+    // After a clear yes, the rescue lands: not dropped as a duplicate,
+    // re-appended so it survives truncation.
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        args: { bullets: "Always greet customers by name.", confirm_removal: true }
+      })
     );
     expect(res.status).toBe(200);
     const json = await res.json();
-    // Not dropped as a duplicate: re-appended so it survives truncation.
     expect(json.data.appended).toBe(true);
     expect(json.data.savedBullets).toEqual(["Always greet customers by name."]);
     expect(json.data.truncated).toBe(true);
     const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
     expect(written).toContain("- Always greet customers by name.");
+  });
+
+  it("stages a removal append: writes nothing, returns the removed lines for owner confirmation", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({ businessId: BIZ, args: { bullets: "Management is $100 a week" } })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(false);
+    expect(json.detail).toBe("needs_confirmation");
+    expect(json.message).toContain("NOTHING HAS CHANGED YET");
+    expect(json.data.needsConfirmation).toBe(true);
+    expect(json.data.removedLines).toContain("- Offer: $200 a week");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+    expect(scheduleVaultSync).not.toHaveBeenCalled();
+    expect(scheduleGraphIngest).not.toHaveBeenCalled();
+  });
+
+  it("applies the staged removal on the second call with confirm_removal: true", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        args: { bullets: "Management is $100 a week", confirm_removal: true }
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data.appended).toBe(true);
+    expect(patchBusinessConfig).toHaveBeenCalled();
+    const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
+    expect(written).not.toContain("Offer: $200 a week");
   });
 
   it("400 when bullets empty after trim", async () => {
