@@ -32,6 +32,19 @@ export type WorkspaceProxyArgs = {
   data?: unknown;
   headers?: Record<string, string>;
   params?: Record<string, string>;
+  /**
+   * Aborts the provider HTTP call and its body after this many milliseconds
+   * when `signal` is omitted. Omitted means the transport default (20s).
+   * Calendar search passes `signal` instead, so this timer does not start
+   * again after a slow token refresh.
+   */
+  timeoutMs?: number;
+  /**
+   * Cancels the provider fetch. Token refresh is not tied to this signal:
+   * a refresh already started finishes on its own cap, and a fetch is not
+   * started once the signal has aborted.
+   */
+  signal?: AbortSignal;
 };
 
 /**

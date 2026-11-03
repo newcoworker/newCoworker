@@ -9,51 +9,11 @@ import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
-  circuitViewFromRow,
-  emptyCircuit,
-  noteCircuitFailure,
-  noteCircuitSuccess,
-  noteProbeFinished,
-  type CircuitView
+  circuitRpcView,
+  type CircuitRpcDb
 } from "../../../supabase/functions/_shared/ai_flows/calendar_circuit";
 
-type QueryError = { message: string } | null;
-
-type CircuitDb = {
-  from: (table: string) => {
-    select: (columns: string) => {
-      eq: (column: string, value: string) => {
-        maybeSingle: () => Promise<{ data: unknown; error: QueryError }>;
-      };
-    };
-    upsert: (
-      row: Record<string, unknown>,
-      opts: { onConflict: string }
-    ) => Promise<{ error: QueryError }>;
-  };
-};
-
-const COLUMNS =
-  "state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key";
-
-function iso(ms: number | null): string | null {
-  return ms === null ? null : new Date(ms).toISOString();
-}
-
-function rowToWrite(businessId: string, row: CircuitView, now: Date): Record<string, unknown> {
-  return {
-    business_id: businessId,
-    state: row.state,
-    failure_count: row.failureCount,
-    window_started_at: iso(row.windowStartedAtMs),
-    opened_at: row.state === "open" ? now.toISOString() : null,
-    open_until: iso(row.openUntilMs),
-    probe_id: row.probeId,
-    probe_until: iso(row.probeUntilMs),
-    failing_key: row.failingKey,
-    updated_at: now.toISOString()
-  };
-}
+type CircuitDb = CircuitRpcDb;
 
 function configured(): boolean {
   return Boolean(
@@ -61,29 +21,28 @@ function configured(): boolean {
   );
 }
 
-async function loadRow(db: CircuitDb, businessId: string): Promise<CircuitView> {
-  const { data, error } = await db
-    .from("calendar_circuit_breakers")
-    .select(COLUMNS)
-    .eq("business_id", businessId)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  return circuitViewFromRow(data) ?? emptyCircuit();
-}
-
-async function persistCircuitOutcome(
+async function callCircuit(
   db: CircuitDb,
   businessId: string,
-  row: CircuitView,
-  now: Date,
-  opened: boolean,
-  closed: boolean
-): Promise<void> {
-  const { error } = await db
-    .from("calendar_circuit_breakers")
-    .upsert(rowToWrite(businessId, row, now), { onConflict: "business_id" });
+  op: "failure" | "success" | "probe_finish",
+  calendarKey: string,
+  now: Date
+) {
+  const { data, error } = await db.rpc("record_calendar_circuit", {
+    p_business_id: businessId,
+    p_op: op,
+    p_calendar_key: calendarKey,
+    p_now: now.toISOString()
+  });
   if (error) throw new Error(error.message);
-  if (opened) {
+  return circuitRpcView(data);
+}
+
+async function logCircuitEdge(
+  businessId: string,
+  outcome: { opened: boolean; closed: boolean; openUntil: string | null; failureCount: number }
+): Promise<void> {
+  if (outcome.opened) {
     await recordSystemLog({
       businessId,
       source: "aiflow",
@@ -91,9 +50,12 @@ async function persistCircuitOutcome(
       event: "calendar_circuit_opened",
       message:
         "Calendar checks for this business are failing, so bulk and drip runs are waiting together.",
-      payload: { open_until: iso(row.openUntilMs), failure_count: row.failureCount }
+      payload: {
+        open_until: outcome.openUntil,
+        failure_count: outcome.failureCount
+      }
     });
-  } else if (closed) {
+  } else if (outcome.closed) {
     await recordSystemLog({
       businessId,
       source: "aiflow",
@@ -115,10 +77,9 @@ export async function finishCalendarCircuitProbe(businessId: string, now = new D
   if (!configured()) return;
   try {
     const db = (await createSupabaseServiceClient()) as unknown as CircuitDb;
-    const current = await loadRow(db, businessId);
-    const next = noteProbeFinished(current);
-    if (!next.changed) return;
-    await persistCircuitOutcome(db, businessId, next.row, now, false, next.closed);
+    const outcome = await callCircuit(db, businessId, "probe_finish", "probe", now);
+    if (!outcome.changed) return;
+    await logCircuitEdge(businessId, outcome);
   } catch (err) {
     logger.warn("calendar circuit: probe finish failed", {
       businessId,
@@ -140,23 +101,15 @@ export async function noteCalendarCircuitOutcome(
   if (!configured()) return;
   try {
     const db = (await createSupabaseServiceClient()) as unknown as CircuitDb;
-    const current = await loadRow(db, businessId);
-    if (ok) {
-      const next = noteCircuitSuccess(current, calendarKey);
-      if (!next.changed) return;
-      await persistCircuitOutcome(db, businessId, next.row, now, false, next.closed);
-    } else {
-      const next = noteCircuitFailure(current, now.getTime(), calendarKey);
-      if (!next.changed) return;
-      await persistCircuitOutcome(
-        db,
-        businessId,
-        next.row,
-        now,
-        next.opened && current.state !== "open",
-        false
-      );
-    }
+    const outcome = await callCircuit(
+      db,
+      businessId,
+      ok ? "success" : "failure",
+      calendarKey,
+      now
+    );
+    if (!outcome.changed) return;
+    await logCircuitEdge(businessId, outcome);
   } catch (err) {
     logger.warn("calendar circuit: record failed", {
       businessId,

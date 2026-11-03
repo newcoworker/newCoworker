@@ -19,13 +19,18 @@ import {
   noteCalendarCircuitOutcome
 } from "@/lib/calendar-tools/calendar-circuit-store";
 import {
+  afterBookingPrecheckFetch,
   bulkCircuitDecision,
   calendarRunClass,
+  circuitRpcView,
   circuitViewFromRow,
   emptyCircuit,
   noteCircuitFailure,
   noteCircuitSuccess,
-  noteProbeFinished
+  noteProbeFinished,
+  noteWorkerPrecheckTimeout,
+  recordWorkerPrecheckTimeout,
+  WORKER_PRECHECK_TIMEOUT_KEY
 } from "../supabase/functions/_shared/ai_flows/calendar_circuit";
 
 const NOW = Date.parse("2026-10-31T15:00:00.000Z");
@@ -45,7 +50,7 @@ describe("worker backoff keeps the drip marker", () => {
     const end = src.indexOf("const read = await readBookingPrecheck");
     const backoff = src.slice(start, end);
     expect(backoff).toContain("contextKeepingDripFields");
-    expect(src).toContain('readBookingPrecheck(run, bulkWait === "probe")');
+    expect(src).toContain("afterBookingPrecheckFetch");
     const holdAt = src.indexOf('if (decision.action === "hold")');
     expect(src.slice(holdAt, holdAt + 700)).toContain("contextKeepingDripFields");
     expect(src).toContain("probe: true");
@@ -317,16 +322,15 @@ describe("circuitViewFromRow", () => {
 describe("noteCalendarCircuitOutcome", () => {
   const BIZ = "11111111-1111-4111-8111-111111111111";
 
-  function db(read: { data: unknown; error: { message: string } | null }, upsertError: { message: string } | null = null) {
-    const upserts: Array<Record<string, unknown>> = [];
-    const maybeSingle = vi.fn().mockResolvedValue(read);
-    const eq = vi.fn(() => ({ maybeSingle }));
-    const select = vi.fn(() => ({ eq }));
-    const upsert = vi.fn(async (row: Record<string, unknown>) => {
-      upserts.push(row);
-      return { error: upsertError };
-    });
-    return { client: { from: vi.fn(() => ({ select, upsert })) }, upserts };
+  function db(result: { data: unknown; error: { message: string } | null }) {
+    const calls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+    const client = {
+      rpc: vi.fn(async (fn: string, args: Record<string, unknown>) => {
+        calls.push({ fn, args });
+        return result;
+      })
+    };
+    return { client, calls };
   }
 
   it("closes a half-open probe that never saw its failing calendar", async () => {
@@ -336,35 +340,24 @@ describe("noteCalendarCircuitOutcome", () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
     const half = db({
-      data: {
-        state: "half_open",
-        failure_count: 3,
-        window_started_at: new Date(NOW).toISOString(),
-        open_until: new Date(NOW + OPEN_MS).toISOString(),
-        probe_id: "run-a",
-        probe_until: new Date(NOW + 1000).toISOString(),
-        failing_key: "events:primary"
-      },
+      data: { changed: true, opened: false, closed: true, failure_count: 0, open_until: null },
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(half.client as never);
     await finishCalendarCircuitProbe(BIZ, new Date(NOW));
-    expect(half.upserts[0]).toMatchObject({ state: "closed", failure_count: 0 });
+    expect(half.calls[0]).toMatchObject({
+      fn: "record_calendar_circuit",
+      args: { p_op: "probe_finish", p_business_id: BIZ }
+    });
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({ event: "calendar_circuit_closed", businessId: BIZ })
     );
 
-    const stillOpen = db({
-      data: {
-        state: "open",
-        failure_count: 3,
-        failing_key: "events:primary"
-      },
-      error: null
-    });
+    const stillOpen = db({ data: { changed: false }, error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(stillOpen.client as never);
     await finishCalendarCircuitProbe(BIZ, new Date(NOW));
-    expect(stillOpen.upserts).toHaveLength(0);
+    expect(stillOpen.calls).toHaveLength(1);
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
 
     vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce("finish down");
     await finishCalendarCircuitProbe(BIZ, new Date(NOW));
@@ -388,59 +381,43 @@ describe("noteCalendarCircuitOutcome", () => {
   it("opens once, stays quiet while open, then closes on a good read", async () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
-    const closed = db({ data: null, error: null });
+    const openUntil = new Date(NOW + OPEN_MS).toISOString();
+    const closed = db({
+      data: { changed: true, opened: false, closed: false, failure_count: 1, open_until: null },
+      error: null
+    });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(closed.client as never);
     await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
-    expect(closed.upserts[0]).toMatchObject({ state: "closed", failure_count: 1, opened_at: null });
+    expect(closed.calls[0]?.args.p_op).toBe("failure");
     expect(recordSystemLog).not.toHaveBeenCalled();
 
     const almost = db({
-      data: {
-        state: "closed",
-        failure_count: 2,
-        window_started_at: new Date(NOW).toISOString(),
-        open_until: null,
-        probe_id: null,
-        probe_until: null
-      },
+      data: { changed: true, opened: true, closed: false, failure_count: 3, open_until: openUntil },
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(almost.client as never);
     await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW + 1000));
-    expect(almost.upserts[0]).toMatchObject({ state: "open", failure_count: 3, failing_key: "events:primary" });
     expect(recordSystemLog).toHaveBeenCalledWith(
-      expect.objectContaining({ event: "calendar_circuit_opened", level: "error", businessId: BIZ })
+      expect.objectContaining({
+        event: "calendar_circuit_opened",
+        level: "error",
+        businessId: BIZ,
+        payload: { open_until: openUntil, failure_count: 3 }
+      })
     );
 
-    const stillOpen = db({
-      data: {
-        state: "open",
-        failure_count: 5,
-        window_started_at: new Date(NOW).toISOString(),
-        open_until: new Date(NOW + OPEN_MS).toISOString(),
-        probe_id: null,
-        probe_until: null
-      },
-      error: null
-    });
+    const stillOpen = db({ data: { changed: false }, error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(stillOpen.client as never);
     await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW + 2000));
-    expect(stillOpen.upserts).toHaveLength(0);
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
 
     const healed = db({
-      data: {
-        state: "open",
-        failure_count: 5,
-        window_started_at: new Date(NOW).toISOString(),
-        open_until: new Date(NOW + OPEN_MS).toISOString(),
-        probe_id: null,
-        probe_until: null
-      },
+      data: { changed: true, opened: false, closed: true, failure_count: 0, open_until: null },
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(healed.client as never);
     await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW + 3000));
-    expect(healed.upserts[0]).toMatchObject({ state: "closed", failure_count: 0, opened_at: null });
+    expect(healed.calls[0]?.args.p_op).toBe("success");
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({ event: "calendar_circuit_closed", level: "info" })
     );
@@ -449,10 +426,18 @@ describe("noteCalendarCircuitOutcome", () => {
   it("does not write when a success leaves a closed breaker unchanged", async () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
-    const idle = db({ data: null, error: null });
+    const idle = db({ data: { changed: false }, error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(idle.client as never);
     await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW));
-    expect(idle.upserts).toHaveLength(0);
+    expect(idle.calls[0]?.args.p_op).toBe("success");
+    expect(recordSystemLog).not.toHaveBeenCalled();
+
+    const cleared = db({
+      data: { changed: true, opened: false, closed: false, failure_count: 0, open_until: null },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(cleared.client as never);
+    await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW));
     expect(recordSystemLog).not.toHaveBeenCalled();
   });
 
@@ -471,7 +456,7 @@ describe("noteCalendarCircuitOutcome", () => {
       expect.objectContaining({ error: "denied" })
     );
 
-    const writeDenied = db({ data: null, error: null }, { message: "upsert denied" });
+    const writeDenied = db({ data: null, error: { message: "upsert denied" } });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(writeDenied.client as never);
     await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(logger.warn).toHaveBeenCalledWith(
@@ -485,5 +470,258 @@ describe("noteCalendarCircuitOutcome", () => {
       "calendar circuit: record failed",
       expect.objectContaining({ error: "factory down" })
     );
+  });
+});
+
+describe("worker precheck timeout", () => {
+  const BIZ = "11111111-1111-4111-8111-111111111111";
+
+  it("counts timeouts on one key and does not let another calendar's success clear them", () => {
+    const first = noteWorkerPrecheckTimeout(emptyCircuit(), NOW);
+    expect(first.opened).toBe(false);
+    expect(first.row.failingKey).toBe(WORKER_PRECHECK_TIMEOUT_KEY);
+    expect(first.row.failureCount).toBe(1);
+    const second = noteWorkerPrecheckTimeout(first.row, NOW + 1000);
+    const third = noteWorkerPrecheckTimeout(second.row, NOW + 2000);
+    expect(third.opened).toBe(true);
+    expect(third.row.state).toBe("open");
+    expect(third.row.failingKey).toBe(WORKER_PRECHECK_TIMEOUT_KEY);
+
+    const other = noteCircuitSuccess(first.row, "events:other");
+    expect(other.changed).toBe(false);
+    expect(other.row.failureCount).toBe(1);
+
+    const busy = noteCircuitFailure(emptyCircuit(), NOW, "events:primary").row;
+    const added = noteWorkerPrecheckTimeout(busy, NOW + 1000);
+    expect(added.row.failingKey).toBe("events:primary");
+    expect(added.row.failureCount).toBe(2);
+
+    const open = third.row;
+    expect(noteWorkerPrecheckTimeout(open, NOW + 3000).changed).toBe(false);
+
+    const probing = {
+      ...emptyCircuit(),
+      state: "half_open" as const,
+      failureCount: 3,
+      failingKey: WORKER_PRECHECK_TIMEOUT_KEY,
+      probeId: "run-probe",
+      probeUntilMs: NOW + 30_000
+    };
+    const left = noteWorkerPrecheckTimeout(probing, NOW + 1000);
+    expect(left.changed).toBe(false);
+    expect(left.row.probeId).toBe("run-probe");
+  });
+
+  it("reads the locked function result and ignores junk", () => {
+    expect(circuitRpcView(null)).toEqual({
+      changed: false,
+      opened: false,
+      closed: false,
+      failureCount: 0,
+      openUntil: null
+    });
+    expect(circuitRpcView("nope").changed).toBe(false);
+    expect(circuitRpcView({ failure_count: Number.NaN, open_until: "", changed: "yes" })).toMatchObject({
+      failureCount: 0,
+      openUntil: null,
+      changed: false
+    });
+    expect(circuitRpcView({ failure_count: "3" }).failureCount).toBe(0);
+    expect(
+      circuitRpcView({
+        changed: true,
+        opened: true,
+        closed: false,
+        failure_count: 3,
+        open_until: "2026-10-31T15:05:00.000Z"
+      })
+    ).toMatchObject({ opened: true, failureCount: 3, openUntil: "2026-10-31T15:05:00.000Z" });
+  });
+
+  function lockedTimeoutDb() {
+    let row = emptyCircuit();
+    let chain: Promise<void> = Promise.resolve();
+    const db = {
+      rpc: async (_fn: string, args: { p_now: string }) => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const previous = chain;
+        chain = gate;
+        await previous;
+        try {
+          const nowMs = Date.parse(args.p_now);
+          const next = noteWorkerPrecheckTimeout(row, nowMs);
+          if (next.changed) row = next.row;
+          return {
+            data: {
+              changed: next.changed,
+              opened: next.opened,
+              closed: false,
+              state: row.state,
+              failure_count: row.failureCount,
+              open_until:
+                row.openUntilMs === null ? null : new Date(row.openUntilMs).toISOString(),
+              failing_key: row.failingKey
+            },
+            error: null
+          };
+        } finally {
+          release();
+        }
+      }
+    };
+    return {
+      db,
+      read: () => row
+    };
+  }
+
+  it("serializes parallel timeouts and does not clobber an open or half-open row", async () => {
+    const locked = lockedTimeoutDb();
+    const results = await Promise.all(
+      Array.from({ length: 5 }, (_, i) => recordWorkerPrecheckTimeout(locked.db, BIZ, NOW + i))
+    );
+    expect(locked.read()).toMatchObject({
+      state: "open",
+      failureCount: 3,
+      failingKey: WORKER_PRECHECK_TIMEOUT_KEY
+    });
+    expect(results.filter((row) => row.opened)).toHaveLength(1);
+    expect(results.every((row) => row.error === null)).toBe(true);
+
+    const probe = lockedTimeoutDb();
+    probe.read().state = "half_open";
+    probe.read().probeId = "run-probe";
+    probe.read().probeUntilMs = NOW + 30_000;
+    probe.read().failureCount = 3;
+    probe.read().failingKey = "events:primary";
+    const duringProbe = await recordWorkerPrecheckTimeout(probe.db, BIZ, NOW);
+    expect(duringProbe.opened).toBe(false);
+    expect(probe.read().probeId).toBe("run-probe");
+    expect(probe.read().state).toBe("half_open");
+  });
+
+  it("reports a timeout through the locked function, including a thrown write", async () => {
+    const openUntil = new Date(NOW + 5 * 60 * 1000).toISOString();
+    const ok = {
+      rpc: async () => ({
+        data: {
+          changed: true,
+          opened: true,
+          closed: false,
+          failure_count: 3,
+          open_until: openUntil
+        },
+        error: null
+      })
+    };
+    expect(await recordWorkerPrecheckTimeout(ok, BIZ, NOW)).toEqual({
+      opened: true,
+      error: null,
+      openUntil,
+      failureCount: 3
+    });
+
+    const denied = {
+      rpc: async () => ({ data: null, error: { message: "write down" } })
+    };
+    expect(await recordWorkerPrecheckTimeout(denied, BIZ, NOW)).toMatchObject({
+      opened: false,
+      error: "write down"
+    });
+
+    const boom = {
+      rpc: async () => {
+        throw new Error("socket");
+      }
+    };
+    expect(await recordWorkerPrecheckTimeout(boom, BIZ, NOW)).toMatchObject({ error: "socket" });
+    const text = {
+      rpc: async () => {
+        throw "nope";
+      }
+    };
+    expect(await recordWorkerPrecheckTimeout(text, BIZ, NOW)).toMatchObject({ error: "nope" });
+  });
+
+  it("records a timeout and does not wait for the open log", async () => {
+    const clear = vi.fn();
+    await afterBookingPrecheckFetch({
+      read: { kind: "clear" },
+      recordTimeout: clear,
+      onOpened: async () => undefined
+    });
+    expect(clear).not.toHaveBeenCalled();
+
+    const recorded = vi.fn(async () => ({
+      opened: false,
+      error: null,
+      openUntil: null,
+      failureCount: 1
+    }));
+    const onOpened = vi.fn(async () => undefined);
+    await afterBookingPrecheckFetch({
+      read: { kind: "unread", cause: "timeout" },
+      recordTimeout: recorded,
+      onOpened
+    });
+    expect(recorded).toHaveBeenCalledOnce();
+    expect(onOpened).not.toHaveBeenCalled();
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await afterBookingPrecheckFetch({
+      read: { kind: "unread", cause: "timeout" },
+      recordTimeout: async () => ({
+        opened: false,
+        error: "write down",
+        openUntil: null,
+        failureCount: 0
+      }),
+      onOpened
+    });
+    expect(errorSpy).toHaveBeenCalledWith(
+      "booking precheck timeout circuit record failed",
+      "write down"
+    );
+    await afterBookingPrecheckFetch({
+      read: { kind: "unread", cause: "timeout" },
+      recordTimeout: async () => {
+        throw new Error("socket");
+      },
+      onOpened
+    });
+    expect(errorSpy).toHaveBeenCalledWith(
+      "booking precheck timeout circuit record failed",
+      "socket"
+    );
+    await afterBookingPrecheckFetch({
+      read: { kind: "unread", cause: "timeout" },
+      recordTimeout: async () => {
+        throw "nope";
+      },
+      onOpened
+    });
+    expect(errorSpy).toHaveBeenCalledWith("booking precheck timeout circuit record failed", "nope");
+    errorSpy.mockRestore();
+
+    let resolveHung: () => void = () => undefined;
+    const hung = new Promise<void>((resolve) => {
+      resolveHung = resolve;
+    });
+    const done = afterBookingPrecheckFetch({
+      read: { kind: "unread", cause: "timeout" },
+      recordTimeout: async () => ({
+        opened: true,
+        error: null,
+        openUntil: "2026-10-31T15:05:00.000Z",
+        failureCount: 3
+      }),
+      onOpened: () => hung
+    });
+    await done;
+    resolveHung();
+    await hung;
   });
 });

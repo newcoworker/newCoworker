@@ -1064,3 +1064,133 @@ describe("calendar list", () => {
     expect(byLoc.events.map((event) => event.id)).toEqual(["cd-where"]);
   });
 });
+
+describe("calendar search concurrency and timeout", () => {
+  function calendars(ids: string[]) {
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({
+      status: 200,
+      data: {
+        items: ids.map((id) => ({ id, summary: id, accessRole: "owner" }))
+      }
+    });
+  }
+
+  it("keeps at most the default number of event reads in flight", async () => {
+    const ids = ["a", "b", "c", "d", "e"];
+    calendars(ids);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      inFlight -= 1;
+      return { status: 200, data: { items: [] } };
+    });
+    const stats = { providerCalls: 0 };
+    await searchOneReadConnection(
+      BIZ,
+      connection(),
+      { email: "lead@example.com", now: NOW },
+      { stats }
+    );
+    expect(maxInFlight).toBe(4);
+    expect(stats.providerCalls).toBe(1 + ids.length);
+    expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+    expect(workspaceProxyStatusForBusiness).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+  });
+
+  it("honors a lower concurrency cap across calendars on one account", async () => {
+    calendars(["a", "b", "c"]);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      inFlight -= 1;
+      return { status: 200, data: { items: [] } };
+    });
+    await searchOneReadConnection(
+      BIZ,
+      connection(),
+      { email: "lead@example.com", now: NOW },
+      { callConcurrency: 2, providerCallTimeoutMs: 80 }
+    );
+    expect(maxInFlight).toBe(2);
+    expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+  });
+
+  it("reads two accounts at the same time", async () => {
+    vi.mocked(listEventReadConnections).mockResolvedValue({
+      booking: null,
+      connections: [
+        connection({ connectionId: "c-1", ref: "workspace:c-1" }),
+        connection({ connectionId: "c-2", ref: "workspace:c-2" })
+      ],
+      policy: { readExclusions: [], writeExtras: [], legacyIncludes: [] }
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      inFlight -= 1;
+      return { status: 200, data: { items: [] } };
+    });
+    await searchWorkspaceCalendars(
+      BIZ,
+      { email: "lead@example.com", now: NOW },
+      { callConcurrency: 2 }
+    );
+    expect(maxInFlight).toBe(2);
+  });
+
+  it("counts a thrown provider call and marks that calendar unread", async () => {
+    const stats = { providerCalls: 0 };
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValue(
+      Object.assign(new Error("Provider request timed out"), { name: "TimeoutError" })
+    );
+    const found = await searchOneReadConnection(
+      BIZ,
+      connection(),
+      { email: "lead@example.com", now: NOW },
+      { stats, providerCallTimeoutMs: 25 }
+    );
+    expect(found.unreadable).toBe(true);
+    expect(found.events).toEqual([]);
+    expect(stats.providerCalls).toBe(2);
+  });
+
+  it("releases the slot when the whole provider attempt, not only the socket, hangs", async () => {
+    let release: (value: { status: number; data: unknown }) => void = () => undefined;
+    const hung = new Promise<{ status: number; data: unknown }>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(() => hung);
+    const started = Date.now();
+    const found = await searchOneReadConnection(
+      BIZ,
+      connection(),
+      { email: "lead@example.com", now: NOW },
+      { providerCallTimeoutMs: 40 }
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(found.unreadable).toBe(true);
+    release({ status: 200, data: { items: [] } });
+    await hung;
+  });
+});

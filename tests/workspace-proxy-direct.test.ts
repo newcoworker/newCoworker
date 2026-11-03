@@ -77,6 +77,117 @@ describe("workspaceProxyForBusiness (direct transport)", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer at-live");
   });
 
+  it("does not look up a token or fetch when the deadline already elapsed", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const err = await workspaceProxyForBusiness("biz", link, {
+      endpoint: "/v1.0/me/calendarView",
+      method: "GET",
+      signal: ac.signal
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(mockGetByNangoIds).not.toHaveBeenCalled();
+    expect(mockGetMicrosoftAccessToken).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not refresh a token when the deadline elapses during the connection lookup", async () => {
+    let releaseLookup: (row: ReturnType<typeof directRow>) => void = () => undefined;
+    mockGetByNangoIds.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseLookup = resolve;
+        })
+    );
+    const ac = new AbortController();
+    const pending = workspaceProxyForBusiness("biz", link, {
+      endpoint: "/v1.0/me",
+      method: "GET",
+      signal: ac.signal
+    });
+    const settled = pending.then(
+      () => "ok",
+      (err: unknown) => err
+    );
+    await Promise.resolve();
+    ac.abort();
+    releaseLookup(directRow());
+    await settled;
+    expect(mockGetMicrosoftAccessToken).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not fetch after a slow token if the deadline elapsed during refresh", async () => {
+    let releaseLookup: (row: ReturnType<typeof directRow>) => void = () => undefined;
+    mockGetByNangoIds.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseLookup = resolve;
+        })
+    );
+    let releaseToken: (token: string) => void = () => undefined;
+    const token = new Promise<string>((resolve) => {
+      releaseToken = resolve;
+    });
+    mockGetMicrosoftAccessToken.mockImplementation(() => token);
+    const ac = new AbortController();
+    const pending = workspaceProxyForBusiness("biz", link, {
+      endpoint: "/v1.0/me/calendarView",
+      method: "GET",
+      signal: ac.signal
+    });
+    const settled = pending.then(
+      () => "ok",
+      (err: unknown) => err
+    );
+    await Promise.resolve();
+    releaseLookup(directRow());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockGetMicrosoftAccessToken).toHaveBeenCalled();
+    ac.abort();
+    releaseToken("at-live");
+    await token;
+    await settled;
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards timeoutMs so a short calendar read aborts the socket", async () => {
+    vi.useFakeTimers();
+    try {
+      mockGetByNangoIds.mockResolvedValue(directRow());
+      mockGetMicrosoftAccessToken.mockResolvedValue("at-live");
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      });
+      const pending = workspaceProxyForBusiness("biz", link, {
+        endpoint: "/v1.0/me/calendarView",
+        method: "GET",
+        timeoutMs: 50
+      });
+      const settled = pending.then(
+        () => "ok",
+        () => "aborted"
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalled();
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await settled).toBe("aborted");
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("forwards method, body, params and headers to the provider", async () => {
     mockGetByNangoIds.mockResolvedValue(directRow());
     mockGetMicrosoftAccessToken.mockResolvedValue("at-live");

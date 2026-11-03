@@ -305,7 +305,8 @@ describe("bookingPrecheckForRun gating", () => {
     await bookingPrecheckForRun(BIZ, RUN, quiet, stdDb());
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
       useSnapshot: true,
-      forceRefresh: false
+      forceRefresh: false,
+      stats: { providerCalls: 0 }
     });
     vi.mocked(searchWorkspaceCalendars).mockClear();
     await bookingPrecheckForRun(
@@ -316,7 +317,8 @@ describe("bookingPrecheckForRun gating", () => {
     );
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
       useSnapshot: true,
-      forceRefresh: true
+      forceRefresh: true,
+      stats: { providerCalls: 0 }
     });
   });
 
@@ -1088,6 +1090,105 @@ describe("bookingPrecheckForRun Calendly transport throw", () => {
     const d = deps({ request: vi.fn().mockRejectedValue(new Error("calendly transport bug")) });
     await expect(bookingPrecheckForRun(BIZ, RUN, d, stdDb())).rejects.toThrow(
       "calendly transport bug"
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking precheck failed",
+      expect.objectContaining({
+        businessId: BIZ,
+        runId: RUN,
+        error: "calendly transport bug",
+        providerCalls: 0,
+        latencyMs: expect.any(Number)
+      })
+    );
+  });
+
+  it("logs a string throw the same way", async () => {
+    const d = deps({ request: vi.fn().mockRejectedValue("calendly string") });
+    await expect(bookingPrecheckForRun(BIZ, RUN, d, stdDb())).rejects.toBe("calendly string");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking precheck failed",
+      expect.objectContaining({ error: "calendly string" })
+    );
+  });
+});
+
+describe("booking precheck latency log", () => {
+  function quietDeps() {
+    return deps({ resolveConnection: vi.fn().mockResolvedValue(null) });
+  }
+
+  async function infoLogged(runId: string): Promise<boolean> {
+    vi.mocked(logger.info).mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      runId,
+      quietDeps(),
+      stdDb({ run: { data: { ...runRow(), id: runId || RUN } } })
+    );
+    return vi.mocked(logger.info).mock.calls.some((call) => call[0] === "booking precheck finished");
+  }
+
+  it("samples the info line and always warns when the calendar is unread", async () => {
+    vi.mocked(searchWorkspaceCalendars).mockImplementation(async (_id, _query, deps) => {
+      const stats = (deps as { stats?: { providerCalls: number } } | undefined)?.stats;
+      if (stats) stats.providerCalls += 6;
+      return { events: [], incomplete: false, unreadable: false };
+    });
+    let sampled = "";
+    let quiet = "";
+    for (let n = 0; n < 80 && (sampled.length === 0 || quiet.length === 0); n += 1) {
+      const id = `22222222-2222-4222-8222-${n.toString(16).padStart(12, "0")}`;
+      const logged = await infoLogged(id);
+      if (logged && sampled.length === 0) sampled = id;
+      if (!logged && quiet.length === 0) quiet = id;
+    }
+    expect(sampled).not.toBe("");
+    expect(quiet).not.toBe("");
+    expect(await infoLogged("")).toBe(true);
+    const clear = await bookingPrecheckForRun(
+      BIZ,
+      sampled,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null) }),
+      stdDb({ run: { data: { ...runRow(), id: sampled } } })
+    );
+    expect(clear.calendarUnread).toBe(false);
+    expect(logger.info).toHaveBeenCalledWith(
+      "booking precheck finished",
+      expect.objectContaining({
+        businessId: BIZ,
+        runId: sampled,
+        providerCalls: 6,
+        calendarUnread: false,
+        reason: "provider_unsupported",
+        latencyMs: expect.any(Number)
+      })
+    );
+
+    vi.mocked(logger.info).mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      quiet,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null) }),
+      stdDb({ run: { data: { ...runRow(), id: quiet } } })
+    );
+    expect(logger.info).not.toHaveBeenCalled();
+
+    vi.mocked(searchWorkspaceCalendars).mockImplementationOnce(async (_id, _query, deps) => {
+      const stats = (deps as { stats?: { providerCalls: number } } | undefined)?.stats;
+      if (stats) stats.providerCalls += 2;
+      return { events: [], incomplete: true, unreadable: true };
+    });
+    const unread = await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null) }),
+      stdDb()
+    );
+    expect(unread.calendarUnread).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking precheck finished",
+      expect.objectContaining({ calendarUnread: true, providerCalls: 2, latencyMs: expect.any(Number) })
     );
   });
 });

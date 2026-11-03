@@ -33,9 +33,11 @@ import {
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
 import {
+  afterBookingPrecheckFetch,
   bulkCircuitDecision,
   calendarRunClass,
-  circuitViewFromRow
+  circuitViewFromRow,
+  recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import {
@@ -1335,7 +1337,9 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         }
         return;
       }
-      const read = await readBookingPrecheck(run, bulkWait === "probe");
+      const precheckStarted = Date.now();
+      const read = await readBookingPrecheck(supabase, run, bulkWait === "probe");
+      const precheckLatencyMs = Date.now() - precheckStarted;
       const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
       applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
       if (decision.action === "hold") {
@@ -1364,6 +1368,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             run_id: run.id,
             flow_id: run.flow_id,
             step_index: index,
+            precheck_latency_ms: precheckLatencyMs,
             ...decision.log.payload
           }
         });
@@ -1380,6 +1385,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             run_id: run.id,
             flow_id: run.flow_id,
             step_index: index,
+            precheck_latency_ms: precheckLatencyMs,
             ...decision.log.payload
           }
         });
@@ -2664,7 +2670,42 @@ async function bulkCalendarBackoff(
   return "probe";
 }
 
-async function readBookingPrecheck(run: RunRow, probe = false) {
+async function readBookingPrecheck(supabase: Supabase, run: RunRow, probe = false) {
+  const started = Date.now();
+  const read = await requestBookingPrecheck(run, probe);
+  console.log(
+    JSON.stringify({
+      event: "ai_flow_booking_precheck",
+      business_id: run.business_id,
+      run_id: run.id,
+      latency_ms: Date.now() - started,
+      outcome: read.kind,
+      cause: read.kind === "unread" ? read.cause : null,
+      probe
+    })
+  );
+  await afterBookingPrecheckFetch({
+    read,
+    recordTimeout: () => recordWorkerPrecheckTimeout(supabase, run.business_id, Date.now()),
+    onOpened: (recorded) =>
+      systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "error",
+        event: "calendar_circuit_opened",
+        message:
+          "Calendar checks for this business are failing, so bulk and drip runs are waiting together.",
+        payload: {
+          open_until: recorded.openUntil,
+          failure_count: recorded.failureCount,
+          cause: "worker_timeout"
+        }
+      })
+  });
+  return read;
+}
+
+async function requestBookingPrecheck(run: RunRow, probe = false) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
