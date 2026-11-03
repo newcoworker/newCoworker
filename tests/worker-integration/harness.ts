@@ -13,6 +13,9 @@
  * .github/workflows/ci.yml `worker-integration`):
  *   ITEST_SUPABASE_URL        (default http://127.0.0.1:54321)
  *   ITEST_SERVICE_ROLE_KEY    (from `supabase status`)
+ *   ITEST_ANON_KEY            (from `supabase status`; RLS clients in the
+ *                              claim boundary test. The service role bypasses
+ *                              RLS, so those cases cannot use it.)
  *   ITEST_CRON_SECRET         (must match the served worker's
  *                              INTERNAL_CRON_SECRET; default itest-cron-secret)
  */

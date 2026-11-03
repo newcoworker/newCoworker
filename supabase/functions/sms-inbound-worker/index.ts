@@ -106,6 +106,7 @@ import {
 // (KYP Jul 20 2026) and AI-reply link clicks land in the same analytics.
 import {
   deleteShortLinks,
+  resolveSmsShorteningSettings,
   shortenSmsBodyUrls,
   type ShortenedLink
 } from "../_shared/sms_short_links.ts";
@@ -433,6 +434,10 @@ async function guardSmsReply(args: {
   reply: string;
   customerText: string;
   timezone: string | null;
+  // The texter's number, so the guard can pass a time the lead already
+  // booked even when the slot read cannot see it. Omitted on owner turns,
+  // where the sender is the owner, not the lead.
+  customerPhone?: string;
 }): Promise<string> {
   if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) return args.reply;
   const base = platformBaseUrl();
@@ -449,7 +454,8 @@ async function guardSmsReply(args: {
         businessId: args.businessId,
         reply: args.reply,
         customerText: args.customerText,
-        timezone: args.timezone
+        timezone: args.timezone,
+        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {})
       }),
       signal: AbortSignal.timeout(AVAILABILITY_GUARD_TIMEOUT_MS)
     });
@@ -2492,7 +2498,9 @@ serve(async (req: Request) => {
             reply,
             userText
           ),
-          timezone: businessTimezone
+          timezone: businessTimezone,
+          // This is the lead's own turn, so fromE164 is the lead's number.
+          customerPhone: fromE164
         });
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is
@@ -2504,12 +2512,15 @@ serve(async (req: Request) => {
         // and owner turns keep raw URLs, tracking is for lead engagement.
         // Strictly fail-safe: any trouble leaves the original URL in place.
         if (!isStaff) {
+          const replySmsShortening = await resolveSmsShorteningSettings(supabase, job.business_id);
           const shortened = await shortenSmsBodyUrls(supabase, {
             businessId: job.business_id,
             text: reply,
             source: "sms_auto_reply",
             baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
-            toE164: fromE164
+            toE164: fromE164,
+            shorteningEnabled: replySmsShortening.shorteningEnabled,
+            neverShortenDomains: replySmsShortening.neverShortenDomains
           });
           reply = shortened.text;
           shortenedLinks = shortened.links;

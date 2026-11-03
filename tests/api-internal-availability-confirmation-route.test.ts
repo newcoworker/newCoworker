@@ -65,6 +65,56 @@ describe("api/internal/availability-confirmation route", () => {
     });
   });
 
+  it("forwards lead phone and email for the own-booking pass", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "You're booked for 5pm PST.",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "You're booked for 5pm PST.",
+        customerText: "yes",
+        customerPhone: "+15555550142",
+        customerEmail: "lead@example.com"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "You're booked for 5pm PST.",
+      customerText: "yes",
+      timezone: undefined,
+      customerPhone: "+15555550142",
+      customerEmail: "lead@example.com"
+    });
+  });
+
+  it("omits blank lead identities instead of passing empty keys", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "You're booked for 5pm PST.",
+      rewritten: false,
+      reason: "verified_open"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "You're booked for 5pm PST.",
+        customerText: "yes",
+        customerPhone: "   ",
+        customerEmail: ""
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "You're booked for 5pm PST.",
+      customerText: "yes",
+      timezone: undefined
+    });
+  });
+
   it("forwards an explicit timezone", async () => {
     vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
       reply: "You're booked for 5pm PST.",

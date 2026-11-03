@@ -70,6 +70,7 @@ const EMAIL_GATES: ActionToolGates = {
   flag_contact_spam: false,
   set_contact_reply_mode: false,
   manage_employee: false,
+  claim_lead: false,
   custom_table_list: false,
   custom_table_find_rows: false,
   custom_table_history: false,

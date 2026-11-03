@@ -202,6 +202,35 @@ describe("the surface's own configuration is what gets applied", () => {
     expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].calendarSearchAudience).toBe("customer");
   });
 
+  it("builds claimCaller from the verified speaker", async () => {
+    await runOwnerSurfaceTurn(
+      args({ speaker: { kind: "customer", name: "Pat", readFailed: false } })
+    );
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].claimCaller).toBeUndefined();
+
+    vi.mocked(loadOwnerSurfaceContext).mockResolvedValue(context({ ownerEmail: null }));
+    await runOwnerSurfaceTurn(args());
+    expect(vi.mocked(runInlineChatTurn).mock.calls[1][0].claimCaller).toMatchObject({
+      role: "owner",
+      email: null,
+      phoneE164: null
+    });
+
+    vi.mocked(loadOwnerSurfaceContext).mockResolvedValue(context());
+    await runOwnerSurfaceTurn(
+      args({
+        speaker: { kind: "teammate", name: "Sam", readFailed: false },
+        speakerRef: "sam@x.co"
+      })
+    );
+    expect(vi.mocked(runInlineChatTurn).mock.calls[2][0].claimCaller).toMatchObject({
+      role: null,
+      email: "sam@x.co",
+      phoneE164: null,
+      name: "Sam"
+    });
+  });
+
   it("files flow edits against the speaker's channel identity", async () => {
     await runOwnerSurfaceTurn(args({ speakerRef: "+15555550129" }));
     expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].flowEditActor).toBe("+15555550129");

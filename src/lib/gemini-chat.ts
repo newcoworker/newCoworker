@@ -100,7 +100,18 @@ export type GeminiChatStepResult = {
   modelContent: GeminiChatContent | null;
   /** Billed token counts; null when usageMetadata was absent. */
   usage: GeminiUsage | null;
+  /** Candidate finishReason, null when the response did not include one. */
+  finishReason?: string | null;
 };
+
+function extractFinishReason(json: unknown): string | null {
+  const root = json as Record<string, unknown> | null;
+  const candidates = root?.candidates;
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const first = candidates[0] as Record<string, unknown> | undefined;
+  const reason = first?.finishReason;
+  return typeof reason === "string" && reason.length > 0 ? reason : null;
+}
 
 function extractCandidateContent(json: unknown): GeminiChatContent | null {
   const root = json as Record<string, unknown> | null;
@@ -178,8 +189,9 @@ export async function geminiChatStep(params: GeminiChatStepParams): Promise<Gemi
   const modelContent = extractCandidateContent(json);
   const usage = extractGeminiUsage(json);
 
+  const finishReason = extractFinishReason(json);
   if (!modelContent) {
-    return { text: null, functionCalls: [], modelContent: null, usage };
+    return { text: null, functionCalls: [], modelContent: null, usage, finishReason };
   }
 
   const textJoined = modelContent.parts
@@ -203,7 +215,8 @@ export async function geminiChatStep(params: GeminiChatStepParams): Promise<Gemi
     text: textJoined.length > 0 ? textJoined : null,
     functionCalls,
     modelContent,
-    usage
+    usage,
+    finishReason
   };
 }
 

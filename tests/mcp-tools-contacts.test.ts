@@ -139,7 +139,16 @@ describe("update_contact", () => {
       birthday: null
     });
     expect(fireContactEvent).not.toHaveBeenCalled();
-    expect(result).toEqual({ updated: true, phone: "+15550001111" });
+    expect(result).toEqual({
+      updated: true,
+      phone: "+15550001111",
+      contact_name: "Ann",
+      changes: [
+        { field: "name", from: "Ann", to: "Annie" },
+        { field: "notes", from: "none", to: "VIP" },
+        { field: "type", from: "customer", to: "tester" }
+      ]
+    });
   });
 
   it("also patches email when supplied", async () => {
@@ -245,18 +254,98 @@ describe("update_contact", () => {
     expect("ownerName" in call).toBe(false);
   });
 
+  it("fills a name, email, and type when the stored values are empty", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValue({
+      ...ROW,
+      display_name: null,
+      email: null,
+      type: null
+    } as never);
+    const result = await runTool(
+      updateContactTool,
+      { phone: "+15550001111", name: "Ann", email: "ann@x.com", type: "customer" },
+      AUTH
+    );
+    expect(result).toMatchObject({
+      changes: expect.arrayContaining([
+        { field: "name", from: "none", to: "Ann" },
+        { field: "email", from: "none", to: "ann@x.com" },
+        { field: "type", from: "none", to: "customer" }
+      ])
+    });
+  });
+
+  it("skips a field when the new value matches what is stored", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValue({
+      ...ROW,
+      pinned_md: "VIP",
+      birthday: "1990-01-01",
+      tags: ["New"]
+    } as never);
+    const result = await runTool(
+      updateContactTool,
+      {
+        phone: "+15550001111",
+        name: "Ann",
+        email: "ann@x.com",
+        notes: "VIP",
+        type: "customer",
+        tags: ["New"],
+        birthday: "1990-01-01"
+      },
+      AUTH
+    );
+    expect(result).toMatchObject({ changes: [] });
+  });
+
+  it("records an email and birthday change, and names a missing previous owner", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValue({
+      ...ROW,
+      email: "old@x.com",
+      birthday: "1990-01-01",
+      owner_employee_id: "3b241101-e2bb-4255-8caf-4136c566a962"
+    } as never);
+    vi.mocked(getTeamMember)
+      .mockResolvedValueOnce({ name: "" } as never)
+      .mockRejectedValueOnce(new Error("roster row unreadable"));
+    const result = await runTool(
+      updateContactTool,
+      {
+        phone: "+15550001111",
+        email: "new@x.com",
+        birthday: "1991-02-02",
+        owner_employee_id: "4b241101-e2bb-4255-8caf-4136c566a962"
+      },
+      AUTH
+    );
+    expect(result).toMatchObject({
+      changes: expect.arrayContaining([
+        { field: "email", from: "old@x.com", to: "new@x.com" },
+        { field: "birthday", from: "1990-01-01", to: "1991-02-02" },
+        { field: "owner", from: "another teammate", to: "another teammate" }
+      ])
+    });
+  });
+
   it("does not fire owner_assigned on a clear or a no-op owner write", async () => {
     vi.mocked(getCustomerMemory).mockResolvedValue({
       ...ROW,
       owner_employee_id: "3b241101-e2bb-4255-8caf-4136c566a962"
     } as never);
     vi.mocked(getTeamMember).mockResolvedValue({ name: "Sam" } as never);
-    await runTool(updateContactTool, 
+    const result = await runTool(updateContactTool, 
       { phone: "+15550001111", owner_employee_id: null },
       AUTH
     );
-    // Clearing skips the roster check entirely (null is not an assignment).
-    expect(getTeamMember).not.toHaveBeenCalled();
+    // Clearing is not an assignment, so owner_assigned does not fire. The
+    // change note still looks up the previous owner's name.
+    expect(getTeamMember).toHaveBeenCalledWith(
+      "biz-1",
+      "3b241101-e2bb-4255-8caf-4136c566a962"
+    );
+    expect(result).toMatchObject({
+      changes: [{ field: "owner", from: "Sam", to: "unassigned" }]
+    });
     await runTool(updateContactTool, 
       { phone: "+15550001111", owner_employee_id: "3b241101-e2bb-4255-8caf-4136c566a962" },
       AUTH

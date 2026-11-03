@@ -16,7 +16,11 @@ vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({
   fireContactEvent: vi.fn()
 }));
 vi.mock("@/lib/leads/claim-stamp", () => ({
-  stampLeadClaimOnRun: vi.fn()
+  stampLeadClaimOnRun: vi.fn(),
+  leadRunBlocksProseClaim: vi.fn(async () => ({ blocked: false, ownerName: null }))
+}));
+vi.mock("@/lib/leads/close-offers", () => ({
+  closeLiveOffersForLead: vi.fn(async () => ({ closedRuns: 0 }))
 }));
 
 import { claimLeadForCaller } from "@/lib/leads/claim";
@@ -25,7 +29,8 @@ import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { getTeamMember } from "@/lib/db/employees";
 import { getCustomerMemory } from "@/lib/customer-memory/db";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
-import { stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
+import { leadRunBlocksProseClaim, stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
+import { closeLiveOffersForLead } from "@/lib/leads/close-offers";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const LEAD = "+14805551001";
@@ -71,10 +76,28 @@ beforeEach(() => {
   vi.mocked(getTeamMember).mockResolvedValue(DAVE as never);
   vi.mocked(getCustomerMemory).mockResolvedValue(contactRow() as never);
   vi.mocked(stampLeadClaimOnRun).mockResolvedValue({ stamped: true, runId: "run-1" });
+  vi.mocked(leadRunBlocksProseClaim).mockResolvedValue({ blocked: false, ownerName: null });
   vi.mocked(fireContactEvent).mockResolvedValue(undefined);
 });
 
 describe("claimLeadForCaller", () => {
+  it("does not write when an owner-fallback 1 already settled the run for someone else", async () => {
+    vi.mocked(leadRunBlocksProseClaim).mockResolvedValue({ blocked: true, ownerName: "Amy" });
+    const { db, from } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    const result = await claimLeadForCaller({
+      businessId: BIZ,
+      contactKey: LEAD,
+      callerEmail: EMAIL,
+      assigneeEmployeeId: DAVE_ID,
+      db,
+      nowMs: AT
+    });
+    expect(result).toEqual({ outcome: "already_owned", ownerName: "Amy" });
+    expect(from).not.toHaveBeenCalled();
+    expect(stampLeadClaimOnRun).not.toHaveBeenCalled();
+    expect(closeLiveOffersForLead).not.toHaveBeenCalled();
+  });
+
   it("claims an unowned lead: CAS write, run stamp, owner_assigned event", async () => {
     const { db, from, ops } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
     const result = await claimLeadForCaller({
@@ -111,6 +134,72 @@ describe("claimLeadForCaller", () => {
       ownerName: "Dave",
       dedupeKey: `ce:owner:${LEAD}:${DAVE_ID}:${AT}`
     });
+    expect(closeLiveOffersForLead).toHaveBeenCalledWith(db, {
+      businessId: BIZ,
+      leadE164: LEAD,
+      aliasE164s: [],
+      claimedByE164: DAVE.phone_e164,
+      claimedByName: "Dave",
+      memberId: DAVE_ID,
+      nowMs: AT
+    });
+  });
+
+  it("stops offers only through closeLiveOffersForLead, so a claim itself never cancels a cadence run", async () => {
+    // Brian's rule: a claim never stops the Needs Follow Up cadence.
+    // claimLeadForCaller writes only the contacts ownership row itself;
+    // stopping live offers (and nothing else) is delegated to
+    // closeLiveOffersForLead, which is where the cadence run stays pending.
+    const { db, from } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    const result = await claimLeadForCaller({
+      businessId: BIZ,
+      contactKey: LEAD,
+      callerEmail: "dave@biz.test",
+      db,
+      nowMs: AT
+    });
+    expect(result).toEqual({ outcome: "claimed", ownerEmployeeId: DAVE_ID, ownerName: "Dave" });
+    expect(from).toHaveBeenCalledTimes(1);
+    expect(from).toHaveBeenCalledWith("contacts");
+    expect(closeLiveOffersForLead).toHaveBeenCalledTimes(1);
+    expect(closeLiveOffersForLead).toHaveBeenCalledWith(db, {
+      businessId: BIZ,
+      leadE164: LEAD,
+      aliasE164s: [],
+      claimedByE164: DAVE.phone_e164,
+      claimedByName: "Dave",
+      memberId: DAVE_ID,
+      nowMs: AT
+    });
+  });
+
+  it("assigns the named roster member and does not look up the caller", async () => {
+    const { db } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    const result = await claimLeadForCaller({
+      businessId: BIZ,
+      contactKey: LEAD,
+      callerEmail: null,
+      assigneeEmployeeId: DAVE_ID,
+      db,
+      nowMs: AT
+    });
+    expect(result.outcome).toBe("claimed");
+    expect(resolveCallerEmployeeId).not.toHaveBeenCalled();
+    expect(getTeamMember).toHaveBeenCalledWith(BIZ, DAVE_ID, db);
+  });
+
+  it("still claims when the offer stop throws", async () => {
+    vi.mocked(closeLiveOffersForLead).mockRejectedValueOnce(new Error("offer down"));
+    const { db } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    await expect(
+      claimLeadForCaller({
+        businessId: BIZ,
+        contactKey: LEAD,
+        callerEmail: "dave@biz.test",
+        db,
+        nowMs: AT
+      })
+    ).resolves.toMatchObject({ outcome: "claimed" });
   });
 
   it("defaults the client and the clock when the caller passes neither", async () => {
@@ -218,6 +307,7 @@ describe("claimLeadForCaller", () => {
       claimedByName: "Dave",
       nowMs: AT
     });
+    expect(closeLiveOffersForLead).toHaveBeenCalled();
   });
 
   it("refuses a lead somebody else owns, naming them", async () => {
@@ -239,6 +329,7 @@ describe("claimLeadForCaller", () => {
     expect(from).not.toHaveBeenCalled();
     expect(stampLeadClaimOnRun).not.toHaveBeenCalled();
     expect(fireContactEvent).not.toHaveBeenCalled();
+    expect(closeLiveOffersForLead).not.toHaveBeenCalled();
   });
 
   it("still refuses when the rival's roster row is gone or unreadable", async () => {
