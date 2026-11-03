@@ -194,6 +194,7 @@ describe("runInlineChatTurn, plain turns", () => {
           update_notification_preferences: false,
           flag_contact_spam: false,
           set_contact_reply_mode: false,
+          claim_lead: false,
           manage_employee: false,
           custom_table_list: false,
           custom_table_find_rows: false,
@@ -656,8 +657,9 @@ describe("runInlineChatTurn, creation tools", () => {
       toolStep("create_agent", { name: "A", instructions: "B" })
     );
     const res = await runInlineChatTurn(baseArgs(), { chatStep });
-    expect(chatStep).toHaveBeenCalledTimes(4);
-    // Every bounded step created a draft; content falls back to the stock line.
+    // Four tool steps, then one text-only summary retry. The retry has no tools.
+    expect(chatStep).toHaveBeenCalledTimes(5);
+    expect(chatStep.mock.calls[4][0].tools).toEqual([]);
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.drafts).toHaveLength(4);
   });
@@ -771,6 +773,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     update_notification_preferences: true,
     flag_contact_spam: true,
     set_contact_reply_mode: true,
+    claim_lead: true,
     manage_employee: true,
     // Off here on purpose: this suite pins the DECLARED tool order for the
     // send_sms + calendar surface, and the custom-table tools have their own
@@ -813,6 +816,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "update_notification_preferences",
       "flag_contact_spam",
       "set_contact_reply_mode",
+      "claim_lead",
       "manage_employee"
     ]);
     const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
@@ -1016,18 +1020,31 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
       .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
-      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"))
+      .mockRejectedValueOnce(new Error("retry died"));
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
       chatStep,
       runActionTool
     });
     expect(res.ok).toBe(true);
     if (res.ok) {
-      // The degraded line carries the FACTS the lost wrap-up would have
-      // relayed, recipient and exact body.
-      expect(res.content).toContain("hit a hiccup writing my summary");
+      // The wrap-up failed, the text-only retry failed, and the reply is
+      // built from the tool result. The old hiccup line is gone.
+      expect(res.content).not.toContain("hiccup");
       expect(res.content).toContain('Text sent to +15145188192, "This is a test message."');
     }
+    const retry = chatStep.mock.calls[2]?.[0];
+    expect(retry?.tools).toEqual([]);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "owner_turn_summary_fallback",
+        payload: expect.objectContaining({
+          step: 1,
+          error: expect.stringContaining("wrap-up died"),
+          finish_reason: null
+        })
+      })
+    );
   });
 
   it("never bounces to the worker after a side-effecting tool ran, an EMPTY wrap-up degrades too", async () => {
@@ -1037,15 +1054,278 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       .mockResolvedValueOnce(
         toolStep("calendar_cancel_appointment", { attendeePhone: "+15145188192" })
       )
-      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null });
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [],
+        modelContent: null,
+        usage: null,
+        finishReason: "MAX_TOKENS"
+      });
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
       chatStep,
       runActionTool
     });
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.content).toContain("requested action went through");
+      expect(res.content).not.toContain("hiccup");
       expect(res.content).toContain("The appointment was canceled.");
+    }
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "owner_turn_summary_fallback",
+        payload: expect.objectContaining({ error: "empty", finish_reason: "MAX_TOKENS" })
+      })
+    );
+  });
+
+  it("uses a text-only retry when the wrap-up is empty after a side effect", async () => {
+    const runActionTool = vi.fn(async () => ({ ok: true }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("calendar_cancel_appointment", {}))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockResolvedValueOnce({
+        text: "Canceled the appointment.",
+        functionCalls: [],
+        modelContent: null,
+        usage: { promptTokens: 10, outputTokens: 4 },
+        finishReason: "STOP"
+      });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toBe("Canceled the appointment.");
+    expect(chatStep.mock.calls[2][0].tools).toEqual([]);
+    expect(chatStep.mock.calls[2][0].systemInstruction).toContain("never use an em dash");
+    expect(meter).toHaveBeenCalled();
+  });
+
+  it("keeps a text-only retry that did not report token usage", async () => {
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("calendar_cancel_appointment", {}))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockResolvedValueOnce({
+        text: "Canceled it.",
+        functionCalls: [],
+        modelContent: null,
+        usage: null
+      });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool: async () => ({ ok: true })
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toBe("Canceled it.");
+  });
+
+  it("uses a plain assignment line when claim_lead returns no summary text", async () => {
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("claim_lead", { lead: "Prerana" }))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool: async () => ({ ok: true, message: "  " })
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toContain("The lead was assigned.");
+
+    const named = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep: vi
+        .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+        .mockResolvedValueOnce(toolStep("claim_lead", { lead: "Prerana" }))
+        .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null }),
+      runActionTool: async () => ({
+        ok: true,
+        message: "Prerana Mirchandani is now assigned to Dave Lane.",
+        contactName: "Prerana Mirchandani",
+        assigneeName: "Dave Lane",
+        previousOwnerName: null
+      })
+    });
+    expect(named.ok).toBe(true);
+    if (named.ok) {
+      expect(named.content).toContain("was unassigned before");
+    }
+  });
+
+  it("records a non-Error summary retry failure", async () => {
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockRejectedValueOnce("retry down");
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool: async () => ({ ok: true, toE164: "+15145188192", sentBody: "hi" })
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toContain("Text sent");
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "owner_turn_summary_fallback",
+        payload: expect.objectContaining({ error: "retry down" })
+      })
+    );
+  });
+
+  it("builds an assignment sentence when the retry is also empty", async () => {
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      data: {
+        contact_name: "Prerana Mirchandani",
+        changes: [{ field: "owner", from: "unassigned", to: "Dave Lane" }]
+      }
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("update_contact", { phone: "+14805550100", name: "Prerana Mirchandani" })
+      )
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        actionToolGates: ALL_ON,
+        extraTools: {
+          declarations: [
+            {
+              name: "update_contact",
+              description: "update",
+              parameters: { type: "object", properties: {} }
+            }
+          ],
+          execute: runActionTool,
+          sideEffectNames: new Set(["update_contact"]),
+          noteFor: () => "owner: unassigned -> Dave Lane."
+        }
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toBe(
+        "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
+      );
+    }
+  });
+
+  it("ignores a retry that still asks for a tool", async () => {
+    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m" }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockResolvedValueOnce({
+        text: "I should text again",
+        functionCalls: [{ name: "send_sms", args: {} }],
+        modelContent: null,
+        usage: null
+      });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool: async () => ({ ok: true, toE164: "+15145188192", sentBody: "hi" })
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toContain("Text sent to");
+  });
+
+  it("routes a claim sentence to claim_lead and does not call the model", async () => {
+    const claimLead = vi.fn(async () => ({
+      ok: true,
+      message: "Prerana Mirchandani is now assigned to Dave Lane."
+    }));
+    const chatStep = vi.fn();
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "[SMS from owner] DAVID is claiming Prerana",
+        claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
+      }),
+      {
+        chatStep,
+        claimLead,
+        listClaimRoster: async () => [{ id: "dave", name: "Dave Lane", phone_e164: "+16025550101", active: true }]
+      }
+    );
+    expect(chatStep).not.toHaveBeenCalled();
+    expect(claimLead).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        lead: "Prerana",
+        teammateName: "DAVID"
+      })
+    );
+    expect(res).toEqual({
+      ok: true,
+      content: "Prerana Mirchandani is now assigned to Dave Lane.",
+      drafts: []
+    });
+  });
+
+  it("answers honestly when the claim command throws", async () => {
+    const chatStep = vi.fn();
+    for (const failure of ["roster down", new Error("roster down")]) {
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage: "I'm claiming Anthony R",
+          claimCaller: { role: "staff", email: null, phoneE164: "+16025550100", name: "Dave" }
+        }),
+        {
+          chatStep,
+          claimLead: async () => {
+            throw failure;
+          }
+        }
+      );
+      expect(chatStep).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.content).toContain("couldn't assign");
+    }
+  });
+
+  it("sends seller and insurance sentences, and a second line, to the model", async () => {
+    const claimLead = vi.fn();
+    const roster = async () => [{ id: "dave", name: "Dave Lane", phone_e164: "+16025550101", active: true }];
+    for (const userMessage of [
+      "The seller is claiming the roof is new",
+      "Insurance is claiming water damage",
+      "I'm claiming Prerana\nPlease also text her"
+    ]) {
+      const chatStep = vi.fn(async () => textStep("Tell me more about that."));
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage,
+          claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
+        }),
+        { chatStep, claimLead, listClaimRoster: roster }
+      );
+      expect(claimLead).not.toHaveBeenCalled();
+      expect(chatStep).toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+    }
+  });
+
+  it("lets the model answer when the roster read fails", async () => {
+    const claimLead = vi.fn();
+    for (const failure of [new Error("roster down"), "roster down"]) {
+      const chatStep = vi.fn(async () => textStep("What do you need?"));
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage: "DAVID is claiming Prerana",
+          claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
+        }),
+        {
+          chatStep,
+          claimLead,
+          listClaimRoster: async () => {
+            throw failure;
+          }
+        }
+      );
+      expect(claimLead).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
     }
   });
 
@@ -1115,9 +1395,124 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     if (res.ok) {
       expect(res.drafts).toHaveLength(1);
       expect(res.content).toContain("prepared a draft");
-      expect(res.content).toContain("Also completed");
       expect(res.content).toContain('Text sent to +15145188192, "hi"');
     }
+  });
+
+  it("reports BOTH the assignment sentence and the other side-effect notes when the wrap-up dies after both", async () => {
+    // Bugbot Medium: the assignment sentence replaced every other
+    // committed side-effect note, so a text sent alongside the claim
+    // vanished from the degraded wrap-up.
+    const runActionTool = vi.fn(async (_businessId: string, call: { name: string }) => {
+      if (call.name === "claim_lead") {
+        return {
+          ok: true,
+          message: "Prerana Mirchandani is now assigned to Dave Lane.",
+          contactName: "Prerana Mirchandani",
+          assigneeName: "Dave Lane",
+          previousOwnerName: null
+        };
+      }
+      return { ok: true, toE164: "+15145188192", sentBody: "hi" };
+    });
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          { name: "claim_lead", args: { lead: "Prerana", teammateName: "Dave Lane" } },
+          { name: "send_sms", args: { toE164: "+15145188192", body: "hi" } }
+        ],
+        modelContent: { role: "model", parts: [{ text: "" }] },
+        usage: null
+      })
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain(
+        "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
+      );
+      expect(res.content).toContain('Text sent to +15145188192, "hi"');
+      expect(res.content).not.toContain("Prerana Mirchandani is now assigned to Dave Lane.");
+    }
+  });
+
+  it("drops a blank side-effect note beside an assignment sentence", async () => {
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      message: "Prerana Mirchandani is now assigned to Dave Lane.",
+      contactName: "Prerana Mirchandani",
+      assigneeName: "Dave Lane",
+      previousOwnerName: null
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          { name: "claim_lead", args: { lead: "Prerana" } },
+          { name: "search_contacts", args: { query: "Prerana" } }
+        ],
+        modelContent: { role: "model", parts: [{ text: "" }] },
+        usage: null
+      })
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        actionToolGates: ALL_ON,
+        extraTools: {
+          declarations: [
+            {
+              name: "search_contacts",
+              description: "Find a contact.",
+              parameters: { type: "object", properties: {} }
+            }
+          ],
+          execute: vi.fn(async () => ({ ok: true })),
+          sideEffectNames: new Set(["search_contacts"]),
+          noteFor: () => ""
+        }
+      }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toBe(
+        "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
+      );
+    }
+  });
+
+  it("sends a seller sentence to the model even when the roster has a Theo", async () => {
+    // Bugbot Medium: "The seller is claiming..." prefix-matched Theo, so
+    // the pre-parse skipped the model and tried to assign the sentence.
+    const claimLead = vi.fn();
+    const chatStep = vi.fn(async () => textStep("Tell me more about that."));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "The seller is claiming the roof is new",
+        claimCaller: {
+          role: "owner",
+          email: "amy@example.com",
+          phoneE164: "+16025550100",
+          name: "Amy"
+        }
+      }),
+      {
+        chatStep,
+        claimLead,
+        listClaimRoster: async () => [
+          { id: "theo", name: "Theo", phone_e164: "+16025550102", active: true }
+        ]
+      }
+    );
+    expect(claimLead).not.toHaveBeenCalled();
+    expect(chatStep).toHaveBeenCalled();
+    expect(res.ok).toBe(true);
   });
 
   it("uses the linkless note arms when book/reschedule succeed without links, and tolerates a linkless send result", async () => {
@@ -1764,8 +2159,31 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     );
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
+    // The budget was gone before a summary retry, so the note is the reply.
     expect(chatStep).toHaveBeenCalledTimes(1);
     expect(runActionTool).toHaveBeenCalledTimes(1);
+  });
+
+  it("still retries the summary when the turn has time left", async () => {
+    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145188192" }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockResolvedValueOnce({
+        text: "I texted them.",
+        functionCalls: [],
+        modelContent: null,
+        usage: null
+      });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON, budgetMs: 30_000 }), {
+      chatStep,
+      runActionTool
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toBe("I texted them.");
+    expect(chatStep).toHaveBeenCalledTimes(3);
+    expect(chatStep.mock.calls[2][0].tools).toEqual([]);
   });
 
   it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {

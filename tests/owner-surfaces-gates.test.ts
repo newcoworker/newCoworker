@@ -68,7 +68,9 @@ const STAFF_SHARED = [
   "custom_table_add_row",
   "custom_table_update_row",
   "custom_table_delete_row",
-  "custom_table_undo"
+  "custom_table_undo",
+  // Staff may claim for themselves. Naming someone else is refused in the tool.
+  "claim_lead"
 ] as const;
 
 describe("ownerSurfaceToolGates", () => {

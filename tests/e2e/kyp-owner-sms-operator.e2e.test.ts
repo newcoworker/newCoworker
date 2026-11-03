@@ -103,6 +103,7 @@ const ALL_GATES: ActionToolGates = {
   set_contact_reply_mode: true,
   // Roster changes happen away from a laptop ("Sandy starts today").
   manage_employee: true,
+  claim_lead: true,
   custom_table_list: false,
   custom_table_find_rows: false,
   custom_table_history: false,

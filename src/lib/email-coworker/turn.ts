@@ -123,6 +123,8 @@ async function emailToolGates(businessId: string) {
     // The correspondent here is a delegate or prospect, not the owner, so
     // this surface never holds roster CRUD.
     manage_employee: false,
+    // A prospect must not assign the business's leads.
+    claim_lead: false,
     // Nor the owner's own tables, for the same reason and more sharply: a
     // prospect emailing in must never be able to read a table called
     // "Vendor pricing", let alone write to one.
