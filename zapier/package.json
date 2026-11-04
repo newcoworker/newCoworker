@@ -14,7 +14,7 @@
     "npm": ">=9"
   },
   "dependencies": {
-    "zapier-platform-core": "19.2.1"
+    "zapier-platform-core": "19.3.0"
   },
   "overrides": {
     "adm-zip": ">=0.6.1",
@@ -33,6 +33,6 @@
   },
   "devDependencies": {
     "micromatch": "file:../overrides/micromatch-picomatch",
-    "zapier-platform-cli": "^19.2.1"
+    "zapier-platform-cli": "^19.3.0"
   }
 }
