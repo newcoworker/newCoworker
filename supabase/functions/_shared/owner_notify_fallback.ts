@@ -32,7 +32,11 @@
 /** coworker_logs-shaped task_type routed through the notifications function. */
 export const OWNER_NOTIFY_FALLBACK_TASK_TYPE = "owner_notify_fallback";
 
-export type OwnerNotifyFallbackReason = "sms_unreachable" | "sms_rejected" | "no_phone";
+export type OwnerNotifyFallbackReason =
+  | "sms_unreachable"
+  | "sms_rejected"
+  | "no_phone"
+  | "monthly_sms_limit";
 
 // Minimal structural client (the _shared convention).
 // deno-lint-ignore no-explicit-any

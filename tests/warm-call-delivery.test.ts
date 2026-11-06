@@ -460,8 +460,7 @@ describe("deliverWarmCallSummary", () => {
       SUMMARY,
       {
         idempotencyKey: `warm-summary-warm${TID}`,
-        meterBusinessId: BIZ,
-        meterMode: "operational"
+        meterBusinessId: BIZ
       }
     );
   });
@@ -497,6 +496,26 @@ describe("deliverWarmCallSummary", () => {
     expect(logger.warn).toHaveBeenCalledWith(
       "warm call summary: owner text failed",
       expect.objectContaining({ error: "telnyx down" })
+    );
+  });
+
+  it("logs a cap-refused owner text and still delivers the rest of the summary", async () => {
+    // Nov 6 2026 hard-stop: the reserve-mode send throws at the cap; the
+    // contact note above already landed, so the summary is not lost.
+    vi.mocked(sendTelnyxSms).mockRejectedValueOnce(new Error("Monthly SMS limit reached"));
+    const { db } = handoffDb({
+      session: warmContext({ lead_e164: "email:ada@example.com" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: owner text failed",
+      expect.objectContaining({ error: "Monthly SMS limit reached" })
     );
   });
 

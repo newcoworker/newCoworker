@@ -923,9 +923,9 @@ describe("provisioning/orchestrate", () => {
       expect.objectContaining({ fromE164: "+15559990000" }),
       "+15145188192",
       expect.stringContaining("Your New Coworker is live!"),
-      // Metered like every send (nothing exempt), operational mode: counted
-      // against the pool but never refused at the cap.
-      { meterBusinessId: "biz-own-did", meterMode: "operational" }
+      // Quota-reserved (Nov 6 2026 hard-stop): counted against the pool
+      // and refused at the monthly cap.
+      { meterBusinessId: "biz-own-did" }
     );
     // The owner notice must land in sms_outbound_log (source owner_notify) so
     // it renders in the dashboard Texts owner thread like AiFlow notices do
@@ -1152,8 +1152,9 @@ describe("provisioning/orchestrate", () => {
         expect.anything(),
         "+15145188192",
         expect.stringContaining("Your New Coworker is live!"),
-        expect.objectContaining({ meterMode: "operational" })
+        expect.objectContaining({ meterBusinessId: "biz-onboard-phone" })
       );
+      expect(sendTelnyxSms.mock.calls[0][3]).not.toHaveProperty("meterMode");
     } finally {
       vi.mocked(getBusiness).mockResolvedValue({ business_type: "real_estate" } as never);
     }

@@ -84,7 +84,7 @@ import {
   type WtOutcome
 } from "../_shared/warm_transfer_notify.ts";
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
-import { sendOperationalSms } from "../_shared/sms_operational_meter.ts";
+import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { starBlock } from "../_shared/star_block.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
@@ -249,7 +249,7 @@ async function notifyWarmCallUnplaced(
     return;
   }
   try {
-    const sent = await sendOperationalSms(supabase, businessId, {
+    const sent = await sendQuotaReservedSms(supabase, businessId, {
       apiKey,
       messagingProfileId: profile,
       ...(from ? { fromE164: from } : {}),
@@ -259,8 +259,10 @@ async function notifyWarmCallUnplaced(
         warm.flow_run.run_id,
         warm.owner_leg_id
       )
-    });
-    if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
+    }, { surface: "warm_call_failure_notice" });
+    if (sent.capped) {
+      console.error("warm call: failure notice capped", "monthly_sms_limit");
+    } else if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
   } catch (err) {
     console.error("warm call: failure notice threw", err);
   }
