@@ -17,6 +17,7 @@ function spend(spendMicros: number, capMicros: number): ChatSpendSnapshot {
     spendMicros,
     baseCapMicros: capMicros,
     creditMicros: 0,
+    unspentCreditMicros: 0,
     effectiveCapMicros: capMicros
   };
 }

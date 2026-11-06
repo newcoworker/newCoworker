@@ -165,6 +165,7 @@ async function engineTurnOnce(
       spendMicros: 0,
       baseCapMicros: 5_000_000,
       creditMicros: 0,
+      unspentCreditMicros: 0,
       effectiveCapMicros: 5_000_000
     }),
     chatStep: async (params: GeminiChatStepParams) => {

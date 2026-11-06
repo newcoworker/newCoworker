@@ -39,6 +39,7 @@ const SNAPSHOT_UNDER: ChatSpendSnapshot = {
   spendMicros: 1_000,
   baseCapMicros: 10_000_000,
   creditMicros: 50_000_000,
+  unspentCreditMicros: 50_000_000,
   effectiveCapMicros: 60_000_000
 };
 

@@ -1507,6 +1507,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       spendMicros: 10_000_000,
       baseCapMicros: 10_000_000,
       creditMicros: 0,
+      unspentCreditMicros: 0,
       effectiveCapMicros: 10_000_000
     });
     const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
@@ -1549,6 +1550,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       spendMicros: 20_000_000,
       baseCapMicros: 10_000_000,
       creditMicros: 0,
+      unspentCreditMicros: 0,
       effectiveCapMicros: 10_000_000
     });
     const form = new FormData();
@@ -1605,6 +1607,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       spendMicros: 20_000_000,
       baseCapMicros: 10_000_000,
       creditMicros: 0,
+      unspentCreditMicros: 0,
       effectiveCapMicros: 10_000_000
     });
     const form = new FormData();
