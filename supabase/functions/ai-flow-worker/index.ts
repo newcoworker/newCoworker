@@ -6120,6 +6120,32 @@ async function browseActionStepAttempt(
     const progressVar = forEachProgressVar(stepId);
     const prior = parseForEachProgress(scope.vars[progressVar]);
     const decision = decideForEach(fe, prior, MAX_FOREACH_PASSES);
+    // List-page debug capture: the render service returns the list page's
+    // screenshot + source (taken before performForEach navigated away) when
+    // the loop found nothing or any item failed. Persist it as the step's
+    // own shot (step-<idx>.jpg/.html, no variant: there is no single
+    // after-page for a loop) so the dashboard investigate view shows the
+    // list the loop actually saw, matching the non-forEachLink path that
+    // stores the after-action page. Best-effort: a storage hiccup must not
+    // change the loop outcome. Gated on captureStepScreenshots, the same
+    // opt-in that asks the render service for the debug capture.
+    const listDebug: Record<string, unknown> = {};
+    if (scope.captureScreenshots) {
+      const beforeShot = await storeScreenshotBestEffort(
+        supabase,
+        run,
+        index,
+        parsed.screenshotBeforeBase64
+      );
+      const beforeSrc = await storeSourceBestEffort(
+        supabase,
+        run,
+        index,
+        parsed.pageSourceBefore ?? parsed.html
+      );
+      if (beforeShot) listDebug.screenshot_path = beforeShot;
+      if (beforeSrc) listDebug.source_path = beforeSrc;
+    }
     switch (decision.kind) {
       case "fail_collect":
         // Zero items WITH errors means link collection itself failed (e.g. a
@@ -6128,7 +6154,8 @@ async function browseActionStepAttempt(
         // (On a continuation pass the wrapper converts this to a graceful stop.)
         return {
           kind: "fail",
-          error: `browse_action: forEachLink matched no items (${decision.error})`
+          error: `browse_action: forEachLink matched no items (${decision.error})`,
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       case "fail_first_pass":
         // Every attempted item failed on the FIRST pass → the selectors are
@@ -6138,7 +6165,8 @@ async function browseActionStepAttempt(
           kind: "fail",
           error: `browse_action: all ${decision.attempted} attempted list item(s) failed${
             decision.error ? `: ${decision.error}` : ""
-          }`
+          }`,
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       case "continue": {
         // The cap truncated the list and this pass made progress. Updated
@@ -6179,7 +6207,16 @@ async function browseActionStepAttempt(
         Object.assign(scope.vars, vars);
         if (decision.updated === 0 && decision.left === 0) {
           appendActionTaken(scope, "found no matching list items to update");
-          return { kind: "ok", result: { forEach: fe, passes: decision.passes, vars } };
+          return {
+            kind: "ok",
+            result: {
+              finalUrl: parsed.finalUrl,
+              forEach: fe,
+              passes: decision.passes,
+              vars,
+              ...listDebug
+            }
+          };
         }
         // Anything still listed (real per-card failures, a stuck head, or the
         // pass-cap valve): don't fail the run (a retry would re-update the
@@ -6212,12 +6249,14 @@ async function browseActionStepAttempt(
         return {
           kind: "ok",
           result: {
+            finalUrl: parsed.finalUrl,
             forEach: fe,
             passes: decision.passes,
             updated: decision.updated,
             left: decision.left,
             terminal: decision.terminal,
-            vars
+            vars,
+            ...listDebug
           }
         };
       }
@@ -9900,7 +9939,11 @@ async function notifyOwnerStep(
   // the row so the click RPC redirects without logging and the analytics
   // reads skip it. Fail-safe like the lead path: any error leaves the URL
   // long, and a failed send deletes the rows so no live redirect survives
-  // for a text nobody received.
+  // for a text nobody received. Third-party portal links are never
+  // shortened at all: iMessage unfurls a bare agents.listwithclever.com
+  // URL to the real portal, while a newcoworker.com/s/<code> link hides
+  // the destination behind "newcoworker.com". Our own dashboard links
+  // still shrink, so the text stays short.
   let shortened: Awaited<ReturnType<typeof shortenSmsBodyUrls>> = { text: action.message, links: [] };
   // Flipped the instant Telnyx accepts the message. Everything after that
   // point (the outbound log, the link pairing) is bookkeeping: if THAT
@@ -9919,7 +9962,9 @@ async function notifyOwnerStep(
       runId: run.id,
       tracked: false,
       shorteningEnabled: notifySmsShortening.shorteningEnabled,
-      neverShortenDomains: notifySmsShortening.neverShortenDomains
+      neverShortenDomains: notifySmsShortening.neverShortenDomains,
+      // Portal links stay full; only newcoworker.com links shorten.
+      shortenExternalUrls: false
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
     // Metered (never refused) owner traffic, Jul 14 2026 policy.
@@ -14586,7 +14631,13 @@ async function decorateOwnerAlertText(
   }
   const fields = await pending;
   const vars = liveRunVars(run);
-  const body = applyStandardLeadHeader(text, vars, { extraFields: fields });
+  // omitUnknownLeadType: a batch run with no lead context at all (a weekly
+  // portal sweep) must not gain a "Lead type: Unknown" line it never asked
+  // for; a real lead run still has a lead var and keeps it.
+  const body = applyStandardLeadHeader(text, vars, {
+    extraFields: fields,
+    omitUnknownLeadType: true
+  });
   if (opts?.stamp !== false) stampOwnerAlert(vars, body);
   return body;
 }

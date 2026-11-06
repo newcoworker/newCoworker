@@ -262,6 +262,51 @@ describe("parseActionResponse", () => {
     });
   });
 
+  it("carries the list-page debug capture on a forEach response, and omits it when absent", () => {
+    // The render service captures the list page BEFORE performForEach
+    // navigates away, and returns it only when the loop found nothing or
+    // any item failed, so the worker can persist the exact list it saw.
+    expect(
+      parseActionResponse(
+        {
+          finalUrl: "https://portal/leads",
+          actionsCompleted: 0,
+          html: "<html>list</html>",
+          screenshotBeforeBase64: "list-shot",
+          pageSourceBefore: "<html>list</html>",
+          forEach: { items: 0, succeeded: 0, failed: 0, errors: ["bad selector"] }
+        },
+        "u"
+      )
+    ).toEqual({
+      finalUrl: "https://portal/leads",
+      actionsCompleted: 0,
+      text: "",
+      html: "<html>list</html>",
+      screenshotBeforeBase64: "list-shot",
+      pageSourceBefore: "<html>list</html>",
+      forEach: { items: 0, succeeded: 0, failed: 0, remaining: 0, errors: ["bad selector"] }
+    });
+    expect(
+      parseActionResponse(
+        {
+          finalUrl: "https://portal/leads",
+          actionsCompleted: 4,
+          screenshotBeforeBase64: "",
+          pageSourceBefore: 42,
+          forEach: { items: 2, succeeded: 2, failed: 0 }
+        },
+        "u"
+      )
+    ).toEqual({
+      finalUrl: "https://portal/leads",
+      actionsCompleted: 4,
+      text: "",
+      html: "",
+      forEach: { items: 2, succeeded: 2, failed: 0, remaining: 0, errors: [] }
+    });
+  });
+
   it("ignores a malformed forEach summary", () => {
     expect(
       parseActionResponse({ actionsCompleted: 1, forEach: { items: "x" } }, "u")
