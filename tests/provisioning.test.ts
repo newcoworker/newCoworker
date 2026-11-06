@@ -1154,7 +1154,7 @@ describe("provisioning/orchestrate", () => {
         expect.stringContaining("Your New Coworker is live!"),
         expect.objectContaining({ meterBusinessId: "biz-onboard-phone" })
       );
-      expect(sendTelnyxSms.mock.calls[0][3]).not.toHaveProperty("meterMode");
+      expect(vi.mocked(sendTelnyxSms).mock.calls[0][3]).not.toHaveProperty("meterMode");
     } finally {
       vi.mocked(getBusiness).mockResolvedValue({ business_type: "real_estate" } as never);
     }
