@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import {
   OWNER_MEMORY_SYSTEM_PROMPT,
@@ -13,6 +14,7 @@ import {
   MEMORY_EXTRACTION_JSON_SCHEMA,
   fitBulletsToPayload,
   formatSavedConfirmation,
+  buildSilentOwnerAppendBody,
   extractOwnerRule
 } from "../vps/chat-worker/memory-capture.mjs";
 
@@ -449,5 +451,34 @@ describe("extractOwnerRule", () => {
     });
     expect(res).toEqual({ save: false, bullets: [] });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("buildSilentOwnerAppendBody", () => {
+  it("marks background capture on the envelope and never sends confirm_removal", () => {
+    expect(buildSilentOwnerAppendBody("11111111-1111-4111-8111-111111111111", ["one", "two"])).toEqual({
+      businessId: "11111111-1111-4111-8111-111111111111",
+      silentCapture: true,
+      args: { bullets: "one\ntwo" }
+    });
+  });
+
+  it("drops non-strings and a non-array so the body cannot smuggle confirm_removal", () => {
+    expect(buildSilentOwnerAppendBody("biz", ["keep", 4 as unknown as string])).toEqual({
+      businessId: "biz",
+      silentCapture: true,
+      args: { bullets: "keep" }
+    });
+    expect(buildSilentOwnerAppendBody("biz", "nope" as unknown as string[])).toEqual({
+      businessId: "biz",
+      silentCapture: true,
+      args: { bullets: "" }
+    });
+  });
+
+  it("is what the chat worker posts", () => {
+    const worker = readFileSync(new URL("../vps/chat-worker/worker.mjs", import.meta.url), "utf8");
+    expect(worker).toContain("buildSilentOwnerAppendBody(BUSINESS_ID, fitted)");
+    expect(worker).not.toContain("confirm_removal");
   });
 });

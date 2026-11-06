@@ -87,6 +87,7 @@
 
 import { createClient } from "@supabase/supabase-js";
 import {
+  buildSilentOwnerAppendBody,
   extractExistingBullets,
   extractLatestOwnerMessage,
   extractOwnerRule,
@@ -781,7 +782,10 @@ async function persistOwnerRule(job, bullets) {
   if (fitted.length === 0) return null;
 
   // Adapter envelope mirrors voiceToolEnvelopeSchema: { businessId, args }
-  // with NO callerE164: the adapter rejects any envelope carrying a caller as
+  // plus silentCapture, which is NOT a model argument. The route leaves
+  // the removal gate off only for that flag, so a correction that retires
+  // a conflicting line, or an append that archives overflow, still writes.
+  // NO callerE164: the adapter rejects any envelope carrying a caller as
   // a non-owner attempt. bullets are joined one-per-line, which is what
   // owner-append-business-memory parses into memory_md.
   const ctl = new AbortController();
@@ -793,10 +797,7 @@ async function persistOwnerRule(job, bullets) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${ROWBOAT_GATEWAY_TOKEN}`
       },
-      body: JSON.stringify({
-        businessId: BUSINESS_ID,
-        args: { bullets: fitted.join("\n") }
-      }),
+      body: JSON.stringify(buildSilentOwnerAppendBody(BUSINESS_ID, fitted)),
       signal: ctl.signal
     });
     if (!res.ok) {

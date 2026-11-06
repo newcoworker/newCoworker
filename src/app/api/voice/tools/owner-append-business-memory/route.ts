@@ -15,23 +15,31 @@
  * Defense in depth: **refuse when `callerE164` is present** on the tool
  * envelope (voice/SMS-style tool calls that attribute a customer line).
  *
- * Removal confirmation: unlike the silent inline capture (which leaves
- * the gate off because it cannot ask anyone and only archives lines),
- * this route talks to the owner through the dashboard agent, so it
- * opts into the removal gate. An append that would move lines out of
- * active memory writes nothing and returns the exact removed lines with
- * a `needs_confirmation` detail; the agent shows those lines to the
- * owner and only calls again with `confirm_removal: true` after a clear
- * yes. Pure adds never need confirmation.
+ * Removal confirmation: interactive calls (the dashboard agent, and any
+ * voice/tool caller that posts model args) opt into the removal gate.
+ * An append that would move lines out of active memory writes nothing
+ * and returns the exact removed lines with a `needs_confirmation`
+ * detail; the agent shows those lines to the owner and only calls again
+ * with `confirm_removal: true` after a clear yes. Pure adds never need
+ * confirmation.
+ *
+ * Silent background capture is the exception, and it is not a model
+ * argument. The VPS chat-worker sets envelope `silentCapture: true`
+ * (see `buildSilentOwnerAppendBody`). That flag is ignored when it
+ * arrives inside `args`, so the agent cannot turn the gate off. Silent
+ * capture cannot ask anyone. Lines it retires or overflows move to the
+ * archive, the same way platform inline capture does by leaving the
+ * gate off. A customer `callerE164` is still refused.
  */
 
 import { z } from "zod";
 import {
   agentToolDisabledResponse,
   gatewayBusinessGuard,
-  parseVoiceToolRequest,
+  voiceToolEnvelopeSchema,
   voiceToolResponse,
-  voiceToolValidationError
+  voiceToolValidationError,
+  type VoiceToolEnvelope
 } from "@/lib/voice-tools/common";
 import {
   BULLETS_MAX_CHARS,
@@ -57,10 +65,23 @@ const argsSchema = z.object({
   confirm_removal: z.boolean().optional()
 });
 
+/**
+ * True only for the chat-worker's background capture. The flag has to sit
+ * on the envelope. A copy inside `args` is model-controlled and must not
+ * count, including the string `"true"`.
+ */
+function isSilentMemoryCapture(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  return (raw as { silentCapture?: unknown }).silentCapture === true;
+}
+
 export async function POST(request: Request) {
-  let envelope;
+  let envelope: VoiceToolEnvelope;
+  let silentCapture = false;
   try {
-    envelope = await parseVoiceToolRequest(request);
+    const raw = await request.json().catch(() => ({}));
+    envelope = voiceToolEnvelopeSchema.parse(raw);
+    silentCapture = isSilentMemoryCapture(raw);
   } catch (err) {
     return voiceToolValidationError(
       err instanceof z.ZodError ? err.issues[0]?.message ?? "invalid envelope" : "invalid body"
@@ -96,7 +117,10 @@ export async function POST(request: Request) {
 
   try {
     const result = await appendOwnerMemoryBullets(envelope.businessId, parsed.data.bullets, {
-      requireRemovalConfirmation: true,
+      // Interactive callers ask before a line leaves active memory.
+      // Silent capture leaves the gate off: it cannot ask, and the
+      // removed lines are archived rather than destroyed.
+      requireRemovalConfirmation: !silentCapture,
       ...(parsed.data.confirm_removal !== undefined
         ? { confirmRemoval: parsed.data.confirm_removal }
         : {})

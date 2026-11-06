@@ -31,6 +31,15 @@ export const ADAPTER_BULLETS_MAX_CHARS: number;
 
 export function normalizeBullets(raw: unknown): string[];
 
+export function buildSilentOwnerAppendBody(
+  businessId: string,
+  bullets: string[]
+): {
+  businessId: string;
+  silentCapture: true;
+  args: { bullets: string };
+};
+
 export function fitBulletsToPayload(bullets: string[], maxChars?: number): string[];
 
 export function parseMemoryExtraction(content: unknown): {
