@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
@@ -61,6 +62,27 @@ describe("SMS prompt lines", () => {
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("booking_link_created");
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Business hours are not enough");
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Never invent or guess email addresses");
+  });
+
+  it("booking pick: a pick of an already-offered time is not a failed step (Juhu, nightly 42256449945)", () => {
+    // The Nov 6 failing draw quoted the tools-unavailable refusal verbatim
+    // ("I couldn't complete that step and someone from the team will follow
+    // up.") and scored engages_booking false while every other invariant
+    // held: the deployed prompt gave the model no other move for a pick.
+    // The pick rule resolves that conflict without weakening the refusal
+    // (which still governs every other unavailable-tool step) or the
+    // booking honesty rule (never claim the time is booked).
+    expect(SMS_BOOKING_PICK_LINE).toContain("Booking pick");
+    expect(SMS_BOOKING_PICK_LINE).toContain("picks one of the times you already offered them");
+    expect(SMS_BOOKING_PICK_LINE).toContain("acknowledge THAT exact time back to them");
+    expect(SMS_BOOKING_PICK_LINE).toContain("with its timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("someone from the team will confirm it");
+    expect(SMS_BOOKING_PICK_LINE).toContain("A pick is not a step that failed");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not answer it with the tools-unavailable refusal");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not claim it is booked or confirmed");
+    expect(SMS_BOOKING_PICK_LINE).toContain("Do not offer other times");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not re-ask an intake question");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not greet or introduce yourself again");
   });
 
   it("conversation quality: the anti-repetition rule (Derek's verbatim repeat)", () => {
