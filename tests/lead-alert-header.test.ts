@@ -3,6 +3,7 @@ import { HOMELIGHT_CLAIM_CONFIRMED } from "../supabase/functions/_shared/ai_flow
 import {
   applyStandardLeadHeader,
   canonicalLeadType,
+  hasLeadContext,
   readCanonicalLeadType,
   readLeadAddress,
   restoreShownOwnerAddress,
@@ -109,6 +110,43 @@ describe("applyStandardLeadHeader", () => {
     );
     expect(applyStandardLeadHeader("Hello", { price: "none" }, { extraFields: ["price"] })).toBe(
       "Lead type: Unknown\nHello"
+    );
+  });
+});
+
+describe("hasLeadContext and omitUnknownLeadType", () => {
+  it("treats empty and sentinel-only vars as no lead context", () => {
+    expect(hasLeadContext({})).toBe(false);
+    expect(hasLeadContext({ lead_type: "none", lead_address: "n/a", lead_phone: "" })).toBe(false);
+    expect(hasLeadContext({ summary: "12 deals updated" })).toBe(false);
+  });
+
+  it("finds lead context in a type, an address, or any contact var", () => {
+    expect(hasLeadContext({ lead_type: "seller" })).toBe(true);
+    expect(hasLeadContext({ city: "Mesa", state: "AZ", zip: "85209" })).toBe(true);
+    expect(hasLeadContext({ lead_phone: "+14805550123" })).toBe(true);
+    expect(hasLeadContext({ lead_name: "Ravi" })).toBe(true);
+    expect(hasLeadContext({ seller_phone: "+16026866672" })).toBe(true);
+    expect(hasLeadContext({ web_source: "HomeLight" })).toBe(true);
+    expect(hasLeadContext({ lead_price: "$1.2M" })).toBe(true);
+  });
+
+  it("omits the Unknown line only for a batch run whose template never asked for one", () => {
+    expect(
+      applyStandardLeadHeader("Weekly update: 12 deals.", {}, { omitUnknownLeadType: true })
+    ).toBe("Weekly update: 12 deals.");
+    expect(applyStandardLeadHeader("", {}, { omitUnknownLeadType: true })).toBe("");
+    // A template that already prints a Lead type line keeps it.
+    expect(
+      applyStandardLeadHeader("Lead type: Unknown\nWeekly update.", {}, { omitUnknownLeadType: true })
+    ).toBe("Lead type: Unknown\nWeekly update.");
+    // A real lead run with an unknown buyer/seller keeps the line.
+    expect(
+      applyStandardLeadHeader("New lead", { lead_phone: "+14805550123" }, { omitUnknownLeadType: true })
+    ).toBe("Lead type: Unknown\nNew lead");
+    // Without the flag, the old behavior is unchanged.
+    expect(applyStandardLeadHeader("Weekly update: 12 deals.", {})).toBe(
+      "Lead type: Unknown\nWeekly update: 12 deals."
     );
   });
 });

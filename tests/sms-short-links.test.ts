@@ -7,6 +7,7 @@ import {
   extractShortenableUrls,
   generateShortCode,
   isNeverShortenUrl,
+  isOwnHostUrl,
   linkSmsLinksToOutboundLog,
   normalizeNeverShortenDomain,
   normalizeNeverShortenDomains,
@@ -249,6 +250,58 @@ describe("shortenSmsBodyUrls", () => {
     // Still shortened: the point is a text that fits, not a click that counts.
     expect(res.text).toBe(`Sales email in the team inbox: ${BASE}/s/abcdefgh.`);
     expect(inserts[0]).toMatchObject({ source: "owner_notify", tracked: false });
+  });
+
+  it("leaves a third-party portal link full on owner alerts but still shortens our own links", async () => {
+    const { db, inserts } = stubDb([ok]);
+    const portal = "https://agents.listwithclever.com/agent/dashboard/leads?filter=needs-action";
+    const dashboard = `${BASE}/dashboard/flows/abc123/runs`;
+    const res = await shortenSmsBodyUrls(db, {
+      ...staticOpts,
+      randomBytes: bytes(0),
+      text: `Clever portal: ${portal} Dashboard: ${dashboard}`,
+      source: "owner_notify",
+      tracked: false,
+      shortenExternalUrls: false
+    });
+    // The portal link stays readable so iMessage unfurls the real destination;
+    // only the newcoworker.com link shrinks.
+    expect(res.text).toBe(`Clever portal: ${portal} Dashboard: ${BASE}/s/abcdefgh`);
+    expect(res.links).toEqual([{ shortCode: "abcdefgh", originalUrl: dashboard }]);
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]).toMatchObject({ original_url: dashboard });
+  });
+
+  it("leaves a bare-domain portal link full on owner alerts", async () => {
+    const { db, inserts } = stubDb([ok]);
+    const bare = "agents.listwithclever.com/agent/dashboard/leads";
+    const res = await shortenSmsBodyUrls(db, {
+      ...staticOpts,
+      randomBytes: bytes(0),
+      text: `See ${bare}`,
+      source: "owner_notify",
+      tracked: false,
+      shortenExternalUrls: false
+    });
+    expect(res).toEqual({ text: `See ${bare}`, links: [] });
+    expect(inserts).toHaveLength(0);
+  });
+
+  it("still shortens third-party links by default and when the flag is true", async () => {
+    const portal = "https://agents.listwithclever.com/agent/dashboard/leads";
+    for (const shortenExternalUrls of [undefined, true]) {
+      const { db, inserts } = stubDb([ok]);
+      const res = await shortenSmsBodyUrls(db, {
+        ...staticOpts,
+        randomBytes: bytes(0),
+        text: `See ${portal}`,
+        source: "owner_notify",
+        tracked: false,
+        ...(shortenExternalUrls === undefined ? {} : { shortenExternalUrls })
+      });
+      expect(res.text).toBe(`See ${BASE}/s/abcdefgh`);
+      expect(inserts).toHaveLength(1);
+    }
   });
 
   it("shortens a bare-domain URL and stores it scheme-prefixed for the redirect", async () => {
@@ -519,6 +572,18 @@ describe("isNeverShortenUrl", () => {
     expect(isNeverShortenUrl("https://other.com/a/very/long/booking/path", [])).toBe(false);
     expect(isNeverShortenUrl("https://other.com/a/very/long/booking/path", ["bad"])).toBe(false);
     expect(isNeverShortenUrl("", ["example.com"])).toBe(false);
+  });
+});
+
+describe("isOwnHostUrl", () => {
+  it("matches the base host, its www variant, and its subdomains, but not lookalikes", () => {
+    expect(isOwnHostUrl("https://www.newcoworker.com/dashboard", BASE)).toBe(true);
+    expect(isOwnHostUrl("https://newcoworker.com/dashboard", BASE)).toBe(true);
+    expect(isOwnHostUrl("https://app.newcoworker.com/dashboard", BASE)).toBe(true);
+    expect(isOwnHostUrl("https://agents.listwithclever.com/a", BASE)).toBe(false);
+    expect(isOwnHostUrl("https://notnewcoworker.com/a", BASE)).toBe(false);
+    expect(isOwnHostUrl("https://newcoworker.com.evil.com/a", BASE)).toBe(false);
+    expect(isOwnHostUrl("https://x.com/a", "")).toBe(false);
   });
 });
 
