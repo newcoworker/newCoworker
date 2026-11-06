@@ -80,6 +80,18 @@ import {
 import { emailMessagesForLocale } from "@/lib/i18n/email-copy";
 import type { AppLocale } from "@/i18n/routing";
 
+/**
+ * Thrown by sendTelnyxSms in reserve mode when the monthly SMS cap refuses
+ * a send (see reserveSlotFailureMessage in @/lib/telnyx/messaging). A
+ * cap-refused SMS leg records "skipped", never "failed", so it does not
+ * trip alert_delivery_failed system errors.
+ */
+const MONTHLY_SMS_LIMIT_MESSAGE = "Monthly SMS limit reached";
+
+/** Appended to a forced fallback email when the SMS leg was cap-refused. */
+const MONTHLY_SMS_LIMIT_FALLBACK_NOTE =
+  "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts.";
+
 export type NotificationKind = "urgent_alert" | "voice_capture" | "digest" | string;
 
 export type DispatchInput = {
@@ -803,32 +815,10 @@ export async function dispatchUrgentNotification(
 
   // 2) Email channel. One send per address so a bad mailbox cannot
   // swallow the rest of the list, and each receipt stays attributable.
-  const alertRecipients = targets.emails;
-  if (alertRecipients.length === 0) {
-    results.push(
-      await recordRow(
-        input.businessId,
-        "email",
-        "skipped",
-        summary,
-        kind,
-        payload,
-        "no_email"
-      )
-    );
-  } else if (!targets.emailUrgentEnabled || targets.unsubscribed) {
-    results.push(
-      await recordRow(
-        input.businessId,
-        "email",
-        "skipped",
-        summary,
-        kind,
-        { ...payload, recipient: alertRecipients[0] },
-        targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
-      )
-    );
-  } else {
+  // The send itself is a local leg so the SMS section below can re-run it
+  // as the forced fallback when the monthly SMS cap refuses the text for
+  // an SMS-only owner (emailUrgent off, not unsubscribed).
+  const sendEmailLeg = async (fallbackNote?: string): Promise<void> => {
     const ownerLocale = await resolveOwnerUiLocaleForEmail(alertRecipients[0]);
     const emailCopy = emailMessagesForLocale(ownerLocale);
     // Build off the app origin (not dashboardUrl, which has /dashboard appended)
@@ -851,10 +841,11 @@ export async function dispatchUrgentNotification(
       templated?.subject ??
       emailCopy.common.urgentSubject.replace("{summary}", summary);
     const body =
-      phiFreeEmail?.emailBody ??
-      input.emailBody ??
-      templated?.body ??
-      `${emailCopy.common.urgentBody.replace("{summary}", summary)}\n\nView details: ${dashboardUrl}`;
+      (phiFreeEmail?.emailBody ??
+        input.emailBody ??
+        templated?.body ??
+        `${emailCopy.common.urgentBody.replace("{summary}", summary)}\n\nView details: ${dashboardUrl}`) +
+      (fallbackNote ? `\n\n${fallbackNote}` : "");
     const bodyParagraphs = body.split(/\n\n+/).filter(Boolean);
     // A template may carry its own destination, but an explicit ctaPath wins:
     // it is the one the SMS link and the fallback link already used, and a
@@ -919,6 +910,40 @@ export async function dispatchUrgentNotification(
         );
       }
     }
+  };
+  // True when the email leg above was skipped only because the owner takes
+  // urgent alerts by SMS, so a cap-refused SMS leg can force it back on.
+  let emailSkippedUrgentDisabled = false;
+  const alertRecipients = targets.emails;
+  if (alertRecipients.length === 0) {
+    results.push(
+      await recordRow(
+        input.businessId,
+        "email",
+        "skipped",
+        summary,
+        kind,
+        payload,
+        "no_email"
+      )
+    );
+  } else if (!targets.emailUrgentEnabled || targets.unsubscribed) {
+    if (!targets.emailUrgentEnabled && !targets.unsubscribed) {
+      emailSkippedUrgentDisabled = true;
+    }
+    results.push(
+      await recordRow(
+        input.businessId,
+        "email",
+        "skipped",
+        summary,
+        kind,
+        { ...payload, recipient: alertRecipients[0] },
+        targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
+      )
+    );
+  } else {
+    await sendEmailLeg();
   }
 
   // 3) SMS channel.
@@ -1004,6 +1029,10 @@ export async function dispatchUrgentNotification(
     // tagged roster and each teammate gets their own send, their own
     // outbound log row, and their own sent/failed notification row. One
     // teammate's failed send must never suppress the rest of the team.
+    // A cap-refused send force-enables the email fallback (section 2) once
+    // per dispatch, not once per recipient: the cap is per business, so
+    // every recipient after the first refuses identically.
+    let smsCapEmailFallbackSent = false;
     for (const recipientPhone of targets.phones) {
       // An international owner phone with the alpha profile configured rides
       // the platform's one-way NEWCOWORKER sender (long codes cannot
@@ -1038,16 +1067,18 @@ export async function dispatchUrgentNotification(
             { ...tenantConfig, messagingProfileId: alphaProfile, fromE164: undefined, rcsAgentId: null }
           : tenantConfig;
         // Owner alerts are METERED like everything else (nothing is exempt,
-        // Jul 14 2026 policy) but never REFUSED: "operational" mode counts
-        // the send (plan/bonus/overage) without the hard stop, so the cap
-        // alert itself can outrun the cap it reports.
+        // Jul 14 2026 policy) and, since the Nov 6 2026 hard-stop, REFUSED
+        // at the monthly cap: reserve mode (the default) holds a slot via
+        // try_reserve_sms_outbound_slot, retries once after auto-reload,
+        // fires the once-per-window cap alert, and throws "Monthly SMS
+        // limit reached". The catch below records that as skipped and
+        // force-enables the email fallback for SMS-only owners.
         const { id: telnyxMessageId, channel: sentChannel } = await sendTelnyxSms(
           config,
           recipientPhone,
           text,
           {
-            meterBusinessId: input.businessId,
-            meterMode: "operational"
+            meterBusinessId: input.businessId
           }
         );
         // Best-effort durable log so the alert renders in the owner's dashboard
@@ -1090,17 +1121,39 @@ export async function dispatchUrgentNotification(
           businessId: input.businessId,
           error: err instanceof Error ? err.message : String(err)
         });
-        results.push(
-          await recordRow(
-            input.businessId,
-            "sms",
-            "failed",
-            summary,
-            kind,
-            { ...payload, recipient: recipientPhone },
-            err instanceof Error ? err.message : "send_failed"
-          )
-        );
+        if (err instanceof Error && err.message === MONTHLY_SMS_LIMIT_MESSAGE) {
+          // A refused SMS leg is a decision, not a fault: "skipped" so it
+          // never trips alert_delivery_failed system errors. The other
+          // channels still deliver, and an SMS-only owner gets this alert
+          // by email (once per dispatch) with the cap explanation.
+          results.push(
+            await recordRow(
+              input.businessId,
+              "sms",
+              "skipped",
+              summary,
+              kind,
+              { ...payload, recipient: recipientPhone },
+              "monthly_sms_limit"
+            )
+          );
+          if (emailSkippedUrgentDisabled && !smsCapEmailFallbackSent) {
+            smsCapEmailFallbackSent = true;
+            await sendEmailLeg(MONTHLY_SMS_LIMIT_FALLBACK_NOTE);
+          }
+        } else {
+          results.push(
+            await recordRow(
+              input.businessId,
+              "sms",
+              "failed",
+              summary,
+              kind,
+              { ...payload, recipient: recipientPhone },
+              err instanceof Error ? err.message : "send_failed"
+            )
+          );
+        }
       }
     }
     // Make the broadcast claimable by text. Teammates reply "1" to team texts

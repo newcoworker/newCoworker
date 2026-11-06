@@ -3058,13 +3058,14 @@ async function runOrchestrator(
         } else {
           const cfg = await getTelnyxMessagingForBusiness(businessId);
           const liveSmsBody = `Your New Coworker is live! Dashboard: ${dashboardUrl}`;
-          // Metered like every send (nothing is exempt), in operational mode:
-          // counted against the pool but never refused at the cap.
+          // Quota-reserved (Nov 6 2026 hard-stop): refused at the monthly
+          // cap; the outer catch logs it and provisioning continues (the
+          // owner email above already went out).
           const sent = await sendTelnyxSms(
             { ...cfg, fromE164: tenantFrom },
             notifyPhone,
             liveSmsBody,
-            { meterBusinessId: businessId, meterMode: "operational" }
+            { meterBusinessId: businessId }
           );
           // Durable log so the owner's first text shows in the dashboard Texts
           // thread like every other owner notice (AiFlow owner_notify does the
