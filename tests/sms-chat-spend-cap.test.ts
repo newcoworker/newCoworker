@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_PRICE_PER_1M,
   STARTER_CHAT_SPEND_CAP_MICROS,
   capMicrosForTier,
+  chatBaseCapMicros,
   effectiveChatCapMicros,
   geminiCostMicrosFromTokens,
   monthStartIso,
@@ -386,6 +387,24 @@ describe("effectiveChatCapMicros", () => {
   });
 });
 
+describe("chatBaseCapMicros", () => {
+  const BASE = 10_000_000;
+
+  it("returns the tier base without any purchased credit", async () => {
+    expect(await chatBaseCapMicros(makeStub({ tier: "starter" }), "biz", BASE)).toBe(5_000_000);
+    expect(await chatBaseCapMicros(makeStub({ tier: "standard" }), "biz", BASE)).toBe(BASE);
+    expect(await chatBaseCapMicros(makeStub({ tier: "enterprise" }), "biz", BASE)).toBe(BASE);
+    // No tier row falls back to the caller-supplied base, not the starter cap.
+    expect(await chatBaseCapMicros(makeStub({}), "biz", BASE)).toBe(BASE);
+    expect(await chatBaseCapMicros(makeStub({ tier: null }), "biz", BASE)).toBe(BASE);
+  });
+
+  it("falls back to the caller-supplied base when the tier read throws", async () => {
+    const stub = makeStub({ tierThrows: true });
+    expect(await chatBaseCapMicros(stub, "biz", BASE)).toBe(BASE);
+  });
+});
+
 describe("ai-flow-worker spend gate uses effectiveChatCapMicros", () => {
   const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
 
@@ -402,11 +421,15 @@ describe("ai-flow-worker spend gate uses effectiveChatCapMicros", () => {
     expect(body).not.toContain("spent >= CHAT_SPEND_CAP_MICROS");
   });
 
-  it("passes that same cap as p_cap_micros when metering", () => {
+  it("passes that same cap as p_cap_micros when metering, plus the tier base for the drain", () => {
     const body = fnBody("meterAiFlowSpend");
     expect(body).toContain("effectiveChatCapMicros(");
     expect(body).toContain("p_cap_micros: capMicros");
     expect(body).not.toContain("p_cap_micros: CHAT_SPEND_CAP_MICROS");
+    // The RPC drains period overflow FIFO out of the packs, so it needs the
+    // tier base separately from the credit-raised cap.
+    expect(body).toContain("chatBaseCapMicros(");
+    expect(body).toContain("p_base_cap_micros: baseCapMicros");
   });
 
   it("image generation resolves the cap through the same helper", () => {

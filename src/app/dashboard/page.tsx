@@ -171,7 +171,7 @@ export default async function DashboardPage() {
     ? aiBudgetPlanMeter({
         spendMicros: chatSpend.spendMicros,
         baseCapMicros: chatSpend.baseCapMicros,
-        unexpiredCreditMicros: chatSpend.creditMicros
+        activeCreditMicros: chatSpend.creditMicros
       })
     : null;
 

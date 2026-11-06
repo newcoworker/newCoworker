@@ -223,7 +223,10 @@ describe("meterGeminiSpendForBusiness", () => {
       p_output_tokens: 1_000,
       p_prompt_audio_tokens: 0,
       p_output_audio_tokens: 0,
-      p_pricing_source: "exact"
+      p_pricing_source: "exact",
+      // The tier base rides along so the RPC drains overflow against the
+      // base cap, not the credit-raised cap.
+      p_base_cap_micros: 10_000_000
     });
   });
 
@@ -250,7 +253,8 @@ describe("meterGeminiSpendForBusiness", () => {
         p_business_id: "biz-1",
         p_period_start: "2026-09-29T21:33:49.000Z",
         p_cost_micros: Math.ceil(10_000 * 0.5 + 1_000 * 3.0),
-        p_cap_micros: 10_000_000
+        p_cap_micros: 10_000_000,
+        p_base_cap_micros: 10_000_000
       })
     );
   });
@@ -283,7 +287,8 @@ describe("meterGeminiSpendForBusiness", () => {
       p_output_tokens: 8_000,
       p_prompt_audio_tokens: 5_000,
       p_output_audio_tokens: 8_000,
-      p_pricing_source: "exact"
+      p_pricing_source: "exact",
+      p_base_cap_micros: 10_000_000
     });
     expect(db.rpc).not.toHaveBeenCalledWith("owner_chat_record_spend", expect.anything());
   });
@@ -319,6 +324,7 @@ describe("meterGeminiSpendForBusiness", () => {
 
     const call = db.rpc.mock.calls.find((c) => c[0] === "owner_chat_record_spend");
     expect((call![1] as Record<string, unknown>).p_cap_micros).toBe(5_000_000);
+    expect((call![1] as Record<string, unknown>).p_base_cap_micros).toBe(5_000_000);
   });
 
   it("falls back to a chars/4 estimate and UTC month-start period without usage/subscription", async () => {

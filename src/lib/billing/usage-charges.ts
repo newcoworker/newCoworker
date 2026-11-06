@@ -35,17 +35,15 @@
  * A customer whose usage never dipped into their packs has zero offsets
  * and an unchanged carve-out. Accepted approximations (each bounded, and
  * wrong only in the customer's favor): the SMS offset is grant-lifetime
- * consumption rather than windowed, and the chat offset attributes spend
- * above the base tier cap to packs. An offset read error THROWS like every
- * other loader here: a silent zero offset would quietly reinstate the
- * double-charge.
+ * consumption rather than windowed, and the chat offset is the drained
+ * bonus recorded per spend row (see `loadBonusFundedUsageOffsets`). An
+ * offset read error THROWS like every other loader here: a silent zero
+ * offset would quietly reinstate the double-charge.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { ENTERPRISE_UNIT_COSTS } from "@/lib/plans/enterprise-pricing";
-import { chatSpendBaseCapMicrosForTier } from "@/lib/db/chat-usage";
-import type { PlanTier } from "@/lib/plans/tier";
 import {
   isWithinLifetimeRefundWindow,
   type CustomerProfileRow
@@ -319,17 +317,20 @@ export async function loadBillableUsageSince(
  *   voided also means the pack money went back to the customer, so its
  *   usage is legitimately withholdable. Grant-lifetime scoped; the apply
  *   clamp bounds any pre-window leak.
- * - Chat: packs raise the period cap instead of draining, so attribution
- *   is per spend window: sum of max(0, spend_micros - base tier cap),
- *   clamped to the unvoided pack credit total read straight from the
- *   grant table (NOT the chat_active_credit_micros RPC, which drops
- *   grants that expired between funding the overage and an admin_force
- *   refund). No packs means a zero ceiling, so settlement overshoot past
- *   the base cap stays withheld.
+ * - Chat: packs are drained FIFO into owner_chat_model_spend.bonus_spend_micros
+ *   as spend overflows the tier base cap, so the offset is the sum of
+ *   bonus_spend_micros across spend rows in the window: the exact micros
+ *   packs funded. It is clamped to the unvoided pack ceiling
+ *   (sum of greatest(0, credit_micros_purchased -
+ *   clawback_micros_watermark)), the total pack credit that was never
+ *   clawed back. No packs means a zero ceiling, so settlement overshoot
+ *   past the base cap stays withheld. A voided grant contributes nothing
+ *   to the ceiling: voided means the pack money went back to the customer,
+ *   so its usage is legitimately withholdable.
  *
  * Documented read order (composed tests depend on it): voice_reservations,
- * sms_bonus_grants, businesses, owner_chat_model_spend,
- * chat_spend_credit_grants. Read errors THROW; callers fail closed.
+ * sms_bonus_grants, owner_chat_model_spend, chat_spend_credit_grants. Read
+ * errors THROW; callers fail closed.
  */
 export async function loadBonusFundedUsageOffsets(
   businessId: string,
@@ -400,26 +401,17 @@ export async function loadBonusFundedUsageOffsets(
     if (rows.length < pageSize) break;
   }
 
-  const { data: bizRow, error: bizErr } = await db
-    .from("businesses")
-    .select("tier")
-    .eq("id", businessId)
-    .maybeSingle();
-  if (bizErr) {
-    throw new Error(`loadBonusFundedUsageOffsets(businesses): ${bizErr.message}`);
-  }
-  // Missing row/tier prices against the standard (higher) base cap, the
-  // same fallback the live meter uses (ai-spend-meter.ts); a higher cap
-  // can only shrink the offset, never inflate it.
-  const baseCapMicros = chatSpendBaseCapMicrosForTier(
-    (bizRow as { tier?: PlanTier | null } | null)?.tier ?? null
-  );
-
-  let rawChatOverageMicros = 0;
+  // Chat: the meter drains pack credit into bonus_spend_micros as spend
+  // overflows the tier base cap, so the offset is the drained bonus in the
+  // window, clamped to the never-clawed-back pack total. The old math read
+  // spend_micros against the tier base cap and the live credit_micros
+  // balance; both are wrong now that credit drains on spend (a drained
+  // grant would read as never having funded anything).
+  let rawChatBonusMicros = 0;
   for (let from = 0; ; from += pageSize) {
     let query = db
       .from("owner_chat_model_spend")
-      .select("spend_micros")
+      .select("bonus_spend_micros")
       .eq("business_id", businessId);
     if (window.aiSpendSinceIso !== null) {
       query = query.gte("period_start", window.aiSpendSinceIso);
@@ -432,8 +424,8 @@ export async function loadBonusFundedUsageOffsets(
     }
     const rows = data ?? [];
     for (const row of rows) {
-      const n = Number((row as { spend_micros?: number | string | null }).spend_micros ?? 0);
-      if (Number.isFinite(n) && n > baseCapMicros) rawChatOverageMicros += n - baseCapMicros;
+      const n = Number((row as { bonus_spend_micros?: number | string | null }).bonus_spend_micros ?? 0);
+      if (Number.isFinite(n) && n > 0) rawChatBonusMicros += n;
     }
     if (rows.length < pageSize) break;
   }
@@ -442,7 +434,7 @@ export async function loadBonusFundedUsageOffsets(
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await db
       .from("chat_spend_credit_grants")
-      .select("credit_micros")
+      .select("credit_micros_purchased, clawback_micros_watermark")
       .eq("business_id", businessId)
       .is("voided_at", null)
       .order("id", { ascending: true })
@@ -452,8 +444,22 @@ export async function loadBonusFundedUsageOffsets(
     }
     const rows = data ?? [];
     for (const row of rows) {
-      const n = Number((row as { credit_micros?: number | string | null }).credit_micros ?? 0);
-      if (Number.isFinite(n) && n > 0) packCreditCeilingMicros += n;
+      const r = row as {
+        credit_micros_purchased?: number | string | null;
+        clawback_micros_watermark?: number | string | null;
+      };
+      // Strict number checks, like the SMS lane: Number(null) is 0, and a
+      // null purchased amount would fake an empty ceiling.
+      const purchased =
+        typeof r.credit_micros_purchased === "number"
+          ? r.credit_micros_purchased
+          : Number.NaN;
+      const watermark =
+        typeof r.clawback_micros_watermark === "number"
+          ? r.clawback_micros_watermark
+          : Number.NaN;
+      if (!Number.isFinite(purchased) || !Number.isFinite(watermark)) continue;
+      packCreditCeilingMicros += Math.max(0, purchased - watermark);
     }
     if (rows.length < pageSize) break;
   }
@@ -461,7 +467,7 @@ export async function loadBonusFundedUsageOffsets(
   return {
     voiceSeconds,
     smsSent,
-    aiSpendMicros: Math.min(rawChatOverageMicros, packCreditCeilingMicros)
+    aiSpendMicros: Math.min(rawChatBonusMicros, packCreditCeilingMicros)
   };
 }
 

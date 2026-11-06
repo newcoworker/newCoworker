@@ -235,12 +235,14 @@ async function applyGrant(params: {
   const sourceId = `pi_${params.paymentIntentId}`;
   // Same expiry rule as every other pack purchase: a pack must stay usable
   // for at least 30 days even when bought on the period's last day.
+  // AI chat credit is the exception: unused credit rolls over and never
+  // expires, so its grants store expires_at NULL.
   const plus30 = new Date(params.now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const { data, error } = await params.db.rpc(spec.rpc, {
     p_business_id: params.candidate.businessId,
     p_checkout_session_id: sourceId,
     [spec.amountParam]: params.grantUnits,
-    p_expires_at: plus30.toISOString()
+    p_expires_at: params.candidate.category === "chat" ? null : plus30.toISOString()
   });
   if (error) return { ok: false, sourceId, reason: error.message };
   const payload = (data ?? {}) as { ok?: boolean; reason?: string };

@@ -307,8 +307,8 @@ export default async function BillingPage(props: {
           priceUsd: p.priceUsd,
           grantUnits: p.creditMicros
         })),
-        // Chat credit raises the cap rather than being consumed, so the
-        // meaningful number is headroom under the effective cap.
+        // Chat credit is drained FIFO as spend overflows the base cap, so
+        // the meaningful number is headroom under the effective cap.
         currentUnits: chatSpend
           ? Math.max(0, chatSpend.effectiveCapMicros - chatSpend.spendMicros)
           : null,
@@ -435,7 +435,8 @@ export default async function BillingPage(props: {
   // 12/24-month prepaid plan that is NOT the renewal date PlanCard shows
   // above: the term renews once, the allowances refill every month.
   //
-  // Bonus packs are the exception and keep their own per-grant expiry.
+  // Bonus packs are the exception and keep their own per-grant expiry,
+  // except AI chat credit: unused AI credit rolls over and never expires.
   const nowMs = now.getTime();
   const prepaidLine = showServerPrepaidLine(boxExpiresAt, nowMs, hasLiveBox)
     ? (() => {
@@ -728,9 +729,9 @@ export default async function BillingPage(props: {
                   : "–"}
               </dd>
               <dd className="text-[11px] text-parchment/40">
-                {chatSpend && chatSpend.creditMicros > 0
+                {chatSpend && chatSpend.unspentCreditMicros > 0
                   ? t("includesPurchasedCredit", {
-                      credit: `$${(chatSpend.creditMicros / 1_000_000).toFixed(2)}`
+                      credit: `$${(chatSpend.unspentCreditMicros / 1_000_000).toFixed(2)}`
                     })
                   : t("sharedAcrossTasks")}
               </dd>

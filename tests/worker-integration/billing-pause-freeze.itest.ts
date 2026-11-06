@@ -121,6 +121,17 @@ describe("billing pause freezes bundled entitlements", () => {
     });
     if (psError) throw new Error(psError.message);
 
+    // A non-expiring chat grant (one-time purchase, expires_at NULL) must
+    // be left alone by freeze AND thaw: there is no clock to freeze, and
+    // freezing it would park expires_at at the +100 year hold with a NULL
+    // held value thaw could never restore.
+    await grant(db, "chat", businessId, "inv_in_live:chat:never_expires", ORIGINAL_EXPIRES);
+    const { error: nullExpiryError } = await db
+      .from("chat_spend_credit_grants")
+      .update({ expires_at: null })
+      .eq("stripe_checkout_session_id", "inv_in_live:chat:never_expires");
+    if (nullExpiryError) throw new Error(nullExpiryError.message);
+
     const { error: freezeError } = await db.rpc("freeze_billing_pause_entitlements", {
       p_business_id: businessId,
       p_paused_at: PAUSED_AT
@@ -130,6 +141,10 @@ describe("billing pause freezes bundled entitlements", () => {
     const voice = await rows(db, "voice_bonus_grants", businessId);
     const sms = await rows(db, "sms_bonus_grants", businessId);
     const chat = await rows(db, "chat_spend_credit_grants", businessId);
+
+    const neverExpires = bySession(chat, "inv_in_live:chat:never_expires");
+    expect(neverExpires.pause_held_expires_at).toBeNull();
+    expect(neverExpires.expires_at).toBeNull();
 
     const heldVoice = bySession(voice, "inv_in_live:voice:min_30");
     expect(instant(heldVoice.pause_held_expires_at)).toBe(instant(ORIGINAL_EXPIRES));
@@ -191,6 +206,11 @@ describe("billing pause freezes bundled entitlements", () => {
     expect(
       instant(bySession(await rows(db, "chat_spend_credit_grants", businessId), "inv_in_live:chat:usd_5").expires_at)
     ).toBe(instant(SHIFTED_EXPIRES));
+    // The non-expiring chat grant survives thaw untouched too.
+    expect(
+      bySession(await rows(db, "chat_spend_credit_grants", businessId), "inv_in_live:chat:never_expires")
+        .expires_at
+    ).toBeNull();
 
     const purchasedAfter = bySession(await rows(db, "voice_bonus_grants", businessId), "cs_purchased_pack");
     expect(instant(purchasedAfter.expires_at)).toBe(instant(ORIGINAL_EXPIRES));

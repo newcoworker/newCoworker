@@ -9,7 +9,12 @@
  *
  * Grants are applied by `apply_chat_credit_grant_from_checkout` in the Stripe
  * webhook; cap checks read `chat_active_credit_micros(business)` and add it
- * to the base cap. Expiry is `max(period_end, purchased_at + 30d)`.
+ * to the base cap. AI credit never expires: unused credit rolls over across
+ * billing periods indefinitely until spent (or clawed back by a refund or
+ * dispute). Spending over the monthly base cap drains grants FIFO into
+ * `owner_chat_model_spend.bonus_spend_micros`, so the period's effective cap
+ * (base + drained bonus + unspent) never shrinks as grants drain. Voice/SMS
+ * packs keep their 30-day expiry; this file is AI chat only.
  * Packs are non-refundable to customers; admin clawback remains. Same fail-closed env contract as
  * `src/lib/billing/voice-bonus-packs.ts`: a pack only exists when its
  * `STRIPE_CHAT_CREDIT_<N>USD_PRICE_ID` env var is set, and the charged price
@@ -86,7 +91,7 @@ function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCredit
     priceUsd,
     priceId,
     label: labelForDef(def),
-    description: `Raises this period's AI chat budget by $${def.creditUsd} so replies stay on the fast cloud model.`
+    description: `Raises this period's AI chat budget by $${def.creditUsd} so replies stay on the fast cloud model. Unused credit rolls over and never expires.`
   };
 }
 

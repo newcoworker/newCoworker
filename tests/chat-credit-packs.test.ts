@@ -56,6 +56,9 @@ describe("lib/billing/chat-credit-packs", () => {
       priceId: "price_c5",
       label: "$5 AI credit"
     });
+    // Unused AI credit rolls over and never expires (voice/SMS packs keep
+    // their 30-day expiry); the pack description says so.
+    expect(p5?.description).toContain("never expires");
 
     const p25 = packs.find((p) => p.id === "usd_25");
     expect(p25).toMatchObject({

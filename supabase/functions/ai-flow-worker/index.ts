@@ -391,6 +391,7 @@ import { outboundAiCallsAllowedForTier } from "../_shared/outbound_ai_call_tier.
 import { browseActionRefusal } from "../_shared/browse_action_tier.ts";
 import { scheduleDue, type ScheduleConfig } from "../_shared/ai_flows/schedule.ts";
 import {
+  chatBaseCapMicros,
   effectiveChatCapMicros,
   geminiCostMicrosFromTokens,
   readChatSpendMicros,
@@ -6869,7 +6870,11 @@ async function meterAiFlowSpend(
         );
     // Same effective cap the pre-call gate uses (tier base + purchased
     // credit). The fuse trips when the running total crosses this number.
+    // The RPC drains period overflow FIFO out of the packs, so it also gets
+    // the tier base on its own: overflow is measured against the base, not
+    // the raised cap.
     const capMicros = await effectiveChatCapMicros(spend, run.business_id, CHAT_SPEND_CAP_MICROS);
+    const baseCapMicros = await chatBaseCapMicros(spend, run.business_id, CHAT_SPEND_CAP_MICROS);
     const { data, error } = await supabase.rpc("owner_chat_record_spend", {
       p_business_id: run.business_id,
       p_period_start: periodStart,
@@ -6882,7 +6887,8 @@ async function meterAiFlowSpend(
       p_surface: `aiflow_${surface}`,
       p_prompt_tokens: Math.round(ledger?.promptTokens ?? Math.max(0, inputChars) / 4),
       p_output_tokens: Math.round(ledger?.outputTokens ?? Math.max(0, outputChars) / 4),
-      p_pricing_source: ledger?.pricingSource ?? (isExact ? "exact" : "estimate")
+      p_pricing_source: ledger?.pricingSource ?? (isExact ? "exact" : "estimate"),
+      p_base_cap_micros: baseCapMicros
     });
     if (error) throw new Error(error.message);
     const row = (Array.isArray(data) ? data[0] : data) as

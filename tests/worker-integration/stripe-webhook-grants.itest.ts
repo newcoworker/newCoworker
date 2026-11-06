@@ -241,6 +241,28 @@ describe("Stripe webhook grants against real Postgres", () => {
     });
   });
 
+  describe("AI chat credit never expires", () => {
+    it("stores expires_at NULL on a chat checkout grant", async () => {
+      const sessionId = `cs_${randomUUID()}`;
+      const session = makePackCheckoutSession({
+        kind: "chat_credit_micros",
+        businessId,
+        units: 5_000_000,
+        sessionId
+      });
+
+      expect(await deliver(makeEvent("checkout.session.completed", session))).toBe(200);
+
+      const row = (await grantRows(db, "chat_credit_micros", businessId)).find(
+        (r) => r.stripe_checkout_session_id === sessionId
+      );
+      expect(row).toBeDefined();
+      // Unused AI credit rolls over indefinitely: no expiry is stored.
+      expect(row!.expires_at).toBeNull();
+      expect(Number(row!.credit_micros)).toBe(5_000_000);
+    });
+  });
+
   describe("a blocked grant leaves nothing behind", () => {
     it("writes no row when the local subscription is not active", async () => {
       const lapsed = await seedBusiness(db, "Stripe webhook grants itest (lapsed)");

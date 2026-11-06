@@ -585,7 +585,10 @@ async function readOwnerChatSpendMicros(periodStart) {
 
 // Purchased Gemini spend credit currently active for this tenant (micro-USD,
 // chat_spend_credit_grants). Credit RAISES the period cap: effective cap =
-// base + credits. Returns 0 on any failure so a read blip can never mint
+// base + credits, where the RPC returns the period's already-drained bonus
+// plus unspent credit (draining conserves the total, so the cap never
+// shrinks as spend drains grants). Unused AI credit rolls over and never
+// expires. Returns 0 on any failure so a read blip can never mint
 // free headroom beyond the base cap.
 async function readActiveChatCreditMicros() {
   try {

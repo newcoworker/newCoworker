@@ -2042,12 +2042,18 @@ type UsagePackGrantSpec = {
   amount: number;
   rpcName: "apply_sms_bonus_grant_from_checkout" | "apply_chat_credit_grant_from_checkout";
   rpcAmountParam: "p_texts_purchased" | "p_credit_micros";
+  /**
+   * AI chat credit never expires: unused credit rolls over indefinitely, so
+   * a chat grant stores expires_at NULL and needs no billing period end.
+   * SMS packs keep the 30-day expiry (max(period_end, purchased_at + 30d)).
+   */
+  noExpiry?: boolean;
 };
 
 /**
  * Shared grant path for the SMS / chat-credit usage packs. Mirrors the voice
  * bonus entitlement chain: DB subscription must be active, the live Stripe
- * subscription must be active/trialing, and expiry is
+ * subscription must be active/trialing, and (for SMS) expiry is
  * `max(period_end, purchased_at + 30d)`. The RPC is idempotent on the
  * checkout session id, so webhook retries can't double-grant.
  */
@@ -2099,7 +2105,7 @@ async function applyUsagePackGrantFromCheckout(
   const periodCache = stripeSubscriptionPeriodCache(stripeSub);
   const endIso =
     "stripe_current_period_end" in periodCache ? periodCache.stripe_current_period_end : undefined;
-  if (!endIso) {
+  if (!spec.noExpiry && !endIso) {
     logger.warn(`${spec.kind}: missing billing period end; grant blocked`, {
       eventId,
       businessId
@@ -2107,14 +2113,21 @@ async function applyUsagePackGrantFromCheckout(
     return;
   }
 
-  const periodEnd = new Date(endIso);
+  const periodEnd = endIso ? new Date(endIso) : null;
   const createdSec =
     typeof session.created === "number" && Number.isFinite(session.created)
       ? session.created
       : Math.floor(Date.now() / 1000);
   const purchasedAt = new Date(createdSec * 1000);
   const plus30Ms = purchasedAt.getTime() + 30 * 24 * 60 * 60 * 1000;
-  const expiresAt = periodEnd.getTime() >= plus30Ms ? periodEnd : new Date(plus30Ms);
+  // AI chat credit never expires (expires_at NULL); SMS keeps
+  // max(period_end, purchased_at + 30d).
+  const expiresAt =
+    spec.noExpiry || !periodEnd
+      ? null
+      : periodEnd.getTime() >= plus30Ms
+        ? periodEnd
+        : new Date(plus30Ms);
 
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
@@ -2122,7 +2135,7 @@ async function applyUsagePackGrantFromCheckout(
     p_business_id: businessId,
     p_checkout_session_id: session.id,
     [spec.rpcAmountParam]: spec.amount,
-    p_expires_at: expiresAt.toISOString()
+    p_expires_at: expiresAt ? expiresAt.toISOString() : null
   });
 
   if (error) {
@@ -2188,7 +2201,9 @@ async function applyChatCreditGrantFromCheckout(session: Stripe.Checkout.Session
     kind: "chat_credit_micros",
     amount: micros,
     rpcName: "apply_chat_credit_grant_from_checkout",
-    rpcAmountParam: "p_credit_micros"
+    rpcAmountParam: "p_credit_micros",
+    // AI chat credit never expires: unused credit rolls over indefinitely.
+    noExpiry: true
   });
 }
 
@@ -3165,7 +3180,11 @@ async function applyAutoReloadGrantFromPaymentIntent(
 
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  // AI chat credit never expires; voice/SMS packs keep the 30-day expiry.
+  const expiresAt =
+    spec.kind === "chat"
+      ? null
+      : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   const { data, error } = await db.rpc(rpcName, {
     p_business_id: businessId,
     p_checkout_session_id: `pi_${intent.id}`,
