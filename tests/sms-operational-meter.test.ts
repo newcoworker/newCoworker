@@ -268,7 +268,7 @@ describe("sendQuotaReservedSms", () => {
       p_period_key: "2026-11-01"
     });
     expect(notifyFetch).toHaveBeenCalledTimes(1);
-    const [url, init] = notifyFetch.mock.calls[0] as [string, { body: string }];
+    const [url, init] = notifyFetch.mock.calls[0] as unknown as [string, { body: string }];
     expect(url).toBe("https://supa.example/functions/v1/notifications");
     expect(JSON.parse(init.body).record.task_type).toBe("sms_cap_reached");
     expect(JSON.parse(init.body).record.log_payload.surface).toBe("teammate_sms");
@@ -285,6 +285,104 @@ describe("sendQuotaReservedSms", () => {
     expect(res.reason).toBe("monthly_sms_limit");
     expect(telnyx).not.toHaveBeenCalled();
     expect(s.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+  });
+
+  it("falls back to Deno env for the cap-alert URL and bearer", async () => {
+    const telnyx = okFetch();
+    const notifyFetch = notifyOkFetch();
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") return reserveCapped();
+      if (fn === "mark_usage_cap_alert") return markOk();
+      return { data: null, error: null };
+    });
+    const denoGlobal = globalThis as { Deno?: unknown };
+    const prevDeno = denoGlobal.Deno;
+    denoGlobal.Deno = {
+      env: {
+        get: (key: string) =>
+          key === "SUPABASE_URL"
+            ? "https://supa.example/"
+            : key === "SUPABASE_SERVICE_ROLE_KEY"
+              ? "  svc-key  "
+              : undefined
+      }
+    };
+    try {
+      const res = await sendQuotaReservedSms(
+        s,
+        BIZ,
+        sendParams(telnyx as unknown as typeof fetch),
+        { surface: "teammate_sms", fetchFn: notifyFetch as unknown as typeof fetch }
+      );
+      expect(res.capped).toBe(true);
+      expect(res.reason).toBe("monthly_sms_limit");
+      expect(telnyx).not.toHaveBeenCalled();
+      expect(notifyFetch).toHaveBeenCalledTimes(1);
+      const [url, init] = notifyFetch.mock.calls[0] as unknown as [
+        string,
+        { body: string; headers: Record<string, string> }
+      ];
+      expect(url).toBe("https://supa.example/functions/v1/notifications");
+      expect(init.headers.Authorization).toBe("Bearer svc-key");
+      expect(JSON.parse(init.body).record.task_type).toBe("sms_cap_reached");
+      expect(JSON.parse(init.body).record.log_payload.surface).toBe("teammate_sms");
+    } finally {
+      denoGlobal.Deno = prevDeno;
+    }
+  });
+
+  it("skips the cap alert when Deno env has no URL or key", async () => {
+    const telnyx = okFetch();
+    const notifyFetch = notifyOkFetch();
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") return reserveCapped();
+      return { data: null, error: null };
+    });
+    const denoGlobal = globalThis as { Deno?: unknown };
+    const prevDeno = denoGlobal.Deno;
+    denoGlobal.Deno = { env: { get: (_key: string) => undefined } };
+    try {
+      const res = await sendQuotaReservedSms(
+        s,
+        BIZ,
+        sendParams(telnyx as unknown as typeof fetch),
+        { fetchFn: notifyFetch as unknown as typeof fetch }
+      );
+      expect(res.capped).toBe(true);
+      expect(res.reason).toBe("monthly_sms_limit");
+      expect(telnyx).not.toHaveBeenCalled();
+      expect(notifyFetch).not.toHaveBeenCalled();
+      expect(s.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    } finally {
+      denoGlobal.Deno = prevDeno;
+    }
+  });
+
+  it("skips the cap alert when Deno env has no get function", async () => {
+    const telnyx = okFetch();
+    const notifyFetch = notifyOkFetch();
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") return reserveCapped();
+      return { data: null, error: null };
+    });
+    const denoGlobal = globalThis as { Deno?: unknown };
+    const prevDeno = denoGlobal.Deno;
+    denoGlobal.Deno = { env: {} };
+    try {
+      const res = await sendQuotaReservedSms(
+        s,
+        BIZ,
+        sendParams(telnyx as unknown as typeof fetch),
+        { fetchFn: notifyFetch as unknown as typeof fetch }
+      );
+      expect(res.capped).toBe(true);
+      expect(res.reason).toBe("monthly_sms_limit");
+      expect(telnyx).not.toHaveBeenCalled();
+      expect(notifyFetch).not.toHaveBeenCalled();
+      expect(s.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    } finally {
+      denoGlobal.Deno = prevDeno;
+    }
   });
 
   it("does not repost the cap alert when the window already alerted", async () => {
@@ -362,6 +460,92 @@ describe("sendQuotaReservedSms", () => {
     expect(resThrow.capped).toBe(false);
     expect(resThrow.reason).toBe("sms_reserve_failed");
     expect(telnyx).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the reserve RPC throws a non-Error", async () => {
+    const telnyx = okFetch();
+    const throwing = supa(async () => {
+      throw "plain";
+    });
+    const res = await sendQuotaReservedSms(throwing, BIZ, sendParams(telnyx as unknown as typeof fetch));
+    expect(res).toEqual({
+      ok: false,
+      status: 0,
+      body: "",
+      channel: "sms",
+      capped: false,
+      reason: "sms_reserve_failed"
+    });
+    expect(telnyx).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the reserve RPC returns no data", async () => {
+    const telnyx = okFetch();
+    const s = supa(async () => ({ data: null, error: null }));
+    const res = await sendQuotaReservedSms(s, BIZ, sendParams(telnyx as unknown as typeof fetch));
+    expect(res).toEqual({
+      ok: false,
+      status: 0,
+      body: "",
+      channel: "sms",
+      capped: false,
+      reason: "sms_reserve_failed"
+    });
+    expect(telnyx).not.toHaveBeenCalled();
+  });
+
+  it("accepts an array recipient, using the first entry", async () => {
+    const telnyx = okFetch();
+    const s = supa(async (fn) => (fn === "try_reserve_sms_outbound_slot" ? reserveOk() : { data: null, error: null }));
+    const res = await sendQuotaReservedSms(s, BIZ, {
+      ...sendParams(telnyx as unknown as typeof fetch),
+      toE164: ["+15145188192"]
+    });
+    expect(res.ok).toBe(true);
+    expect(res.capped).toBe(false);
+    expect(s.rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_text_units: 1,
+      p_destination_e164: "+15145188192"
+    });
+    expect(telnyx).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to an empty recipient when the array recipient is empty", async () => {
+    const telnyx = okFetch();
+    const s = supa(async (fn) => (fn === "try_reserve_sms_outbound_slot" ? reserveOk() : { data: null, error: null }));
+    const res = await sendQuotaReservedSms(s, BIZ, {
+      ...sendParams(telnyx as unknown as typeof fetch),
+      toE164: []
+    });
+    expect(res.ok).toBe(true);
+    expect(res.capped).toBe(false);
+    expect(s.rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_text_units: 1,
+      p_destination_e164: ""
+    });
+  });
+
+  it("defaults the counted detail to plan when the reserve omits the source", async () => {
+    const s = supa(async (fn) =>
+      fn === "try_reserve_sms_outbound_slot"
+        ? { data: { ok: true, window_start: "2026-11-01T00:00:00Z" }, error: null }
+        : { data: null, error: null }
+    );
+    const res = await sendQuotaReservedSms(
+      s,
+      BIZ,
+      sendParams(failFetch() as unknown as typeof fetch),
+      { notifyUrl: "https://supa.example/functions/v1/notifications", bearer: "svc" }
+    );
+    expect(res.ok).toBe(false);
+    expect(res.capped).toBe(false);
+    expect(s.rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_refund_bonus: false,
+      p_text_units: 1
+    });
   });
 
   it("passes non-cap refusal reasons through without a cap alert", async () => {
