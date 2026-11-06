@@ -23,6 +23,7 @@ vi.mock("@/lib/db/agent-tool-settings", () => ({
 }));
 
 import { POST } from "@/app/api/voice/tools/owner-append-business-memory/route";
+import { buildSilentOwnerAppendBody } from "../vps/chat-worker/memory-capture.mjs";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { scheduleGraphIngest } from "@/lib/memory/schedule-graph-ingest";
@@ -227,7 +228,7 @@ describe("POST /api/voice/tools/owner-append-business-memory", () => {
     expect(scheduleGraphIngest).not.toHaveBeenCalled();
   });
 
-  it("rescues a restated rule whose only copy would be truncated from the head", async () => {
+  it("rescues a restated rule whose only copy would be truncated from the head, after owner confirmation", async () => {
     // Head rule, then enough filler that appending the restated rule overflows
     // the cap and tail-truncation would drop the head copy.
     const headRule = "- Always greet customers by name.";
@@ -246,17 +247,191 @@ describe("POST /api/voice/tools/owner-append-business-memory", () => {
       updated_at: ""
     });
 
-    const res = await POST(
+    // Re-appending the restated rule evicts old sections to the archive, so
+    // the removal gate stages it first: nothing written yet.
+    const staged = await POST(
       makeReq({ businessId: BIZ, args: { bullets: "Always greet customers by name." } })
+    );
+    expect(staged.status).toBe(200);
+    const stagedJson = await staged.json();
+    expect(stagedJson.detail).toBe("needs_confirmation");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+
+    // After a clear yes, the rescue lands: not dropped as a duplicate,
+    // re-appended so it survives truncation.
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        args: { bullets: "Always greet customers by name.", confirm_removal: true }
+      })
     );
     expect(res.status).toBe(200);
     const json = await res.json();
-    // Not dropped as a duplicate: re-appended so it survives truncation.
     expect(json.data.appended).toBe(true);
     expect(json.data.savedBullets).toEqual(["Always greet customers by name."]);
     expect(json.data.truncated).toBe(true);
     const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
     expect(written).toContain("- Always greet customers by name.");
+  });
+
+  it("stages a removal append: writes nothing, returns the removed lines for owner confirmation", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({ businessId: BIZ, args: { bullets: "Management is $100 a week" } })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(false);
+    expect(json.detail).toBe("needs_confirmation");
+    expect(json.message).toContain("NOTHING HAS CHANGED YET");
+    expect(json.data.needsConfirmation).toBe(true);
+    expect(json.data.removedLines).toContain("- Offer: $200 a week");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+    expect(scheduleVaultSync).not.toHaveBeenCalled();
+    expect(scheduleGraphIngest).not.toHaveBeenCalled();
+  });
+
+  it("silent chat-worker capture retires conflicting lines without confirm_removal", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(makeReq(buildSilentOwnerAppendBody(BIZ, ["Management is $100 a week"])));
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data.appended).toBe(true);
+    expect(json.detail).toBeUndefined();
+    expect(patchBusinessConfig).toHaveBeenCalled();
+    const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
+    expect(written).not.toContain("Offer: $200 a week");
+    expect(written).toContain("Management is $100 a week");
+    const archived = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_archive_md as string;
+    expect(archived).toContain("Offer: $200 a week");
+  });
+
+  it("silent chat-worker capture archives overflowed sections instead of staging them", async () => {
+    const headRule = "- Always greet customers by name.";
+    const filler = Array.from({ length: 400 }, (_, i) => `- Filler rule number ${i} padding text.`).join(
+      "\n"
+    );
+    const big = `${headRule}\n${filler}`;
+    expect(big.length).toBeGreaterThan(14_000);
+
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: big,
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(makeReq(buildSilentOwnerAppendBody(BIZ, ["Always greet customers by name."])));
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data.appended).toBe(true);
+    expect(json.data.truncated).toBe(true);
+    expect(patchBusinessConfig).toHaveBeenCalled();
+    const patch = vi.mocked(patchBusinessConfig).mock.calls[0][1];
+    expect(patch.memory_md).toContain("- Always greet customers by name.");
+    expect(patch.memory_archive_md).toBeTruthy();
+  });
+
+  it("a silentCapture flag inside args does not skip interactive confirmation", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        args: { bullets: "Management is $100 a week", silentCapture: true }
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.detail).toBe("needs_confirmation");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+  });
+
+  it("a string silentCapture does not skip interactive confirmation", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        silentCapture: "true",
+        args: { bullets: "Management is $100 a week" }
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.detail).toBe("needs_confirmation");
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+  });
+
+  it("silent capture still refuses a customer callerE164", async () => {
+    const res = await POST(
+      makeReq({
+        ...buildSilentOwnerAppendBody(BIZ, ["Never ask for budget."]),
+        callerE164: "+15551234567"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: false, detail: "owner_dashboard_only" });
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
+  });
+
+  it("applies the staged removal on the second call with confirm_removal: true", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      business_id: BIZ,
+      soul_md: "",
+      identity_md: "",
+      memory_md: "- Offer: $200 a week\n- Management is $100 a week",
+      website_md: "",
+      updated_at: ""
+    });
+
+    const res = await POST(
+      makeReq({
+        businessId: BIZ,
+        args: { bullets: "Management is $100 a week", confirm_removal: true }
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data.appended).toBe(true);
+    expect(patchBusinessConfig).toHaveBeenCalled();
+    const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
+    expect(written).not.toContain("Offer: $200 a week");
   });
 
   it("400 when bullets empty after trim", async () => {

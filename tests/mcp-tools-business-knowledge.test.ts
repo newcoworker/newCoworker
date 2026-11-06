@@ -152,10 +152,47 @@ describe("update_business_knowledge (MCP)", () => {
     const keys = Object.keys(updateBusinessKnowledgeTool.schema).sort();
     expect(keys).toEqual([
       "business_id",
+      "confirm_removal",
       "content",
       "mode",
       "section_heading",
       "section_index"
     ]);
+  });
+
+  it("returns a staged removal instead of throwing, and writes nothing", async () => {
+    vi.mocked(updateBusinessKnowledgeCore).mockResolvedValue({
+      ok: false,
+      message: "NOTHING HAS CHANGED YET. This edit would remove the following lines:\n- Old line",
+      needsConfirmation: true,
+      removedLines: ["Old line"]
+    });
+    const result = (await runTool(
+      updateBusinessKnowledgeTool,
+      { mode: "replace", section_heading: "Pricing", content: "New line" },
+      AUTH
+    )) as { updated: boolean; needs_confirmation: boolean; removed_lines: string[] };
+    expect(result.updated).toBe(false);
+    expect(result.needs_confirmation).toBe(true);
+    expect(result.removed_lines).toEqual(["Old line"]);
+  });
+
+  it("passes confirm_removal through on the second call", async () => {
+    await runTool(
+      updateBusinessKnowledgeTool,
+      {
+        mode: "replace",
+        section_heading: "Pricing",
+        content: "New line",
+        confirm_removal: true
+      },
+      AUTH
+    );
+    expect(updateBusinessKnowledgeCore).toHaveBeenLastCalledWith("biz-1", {
+      mode: "replace",
+      sectionHeading: "Pricing",
+      content: "New line",
+      confirmRemoval: true
+    });
   });
 });

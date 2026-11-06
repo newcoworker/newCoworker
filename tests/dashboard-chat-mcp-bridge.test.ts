@@ -34,6 +34,7 @@ import {
   MCP_BRIDGE_TOOL_NAMES,
   mcpBridgeToolsPreamble,
   mcpBridgeDeclarations,
+  mcpBridgeEffectCommitted,
   mcpBridgeSideEffectNote,
   sanitizeSchemaNode,
   type McpBridgeGates
@@ -343,6 +344,7 @@ describe("declarations", () => {
     expect(bundle).not.toBeNull();
     expect(bundle!.sideEffectNames).toBe(MCP_BRIDGE_SIDE_EFFECT_TOOLS);
     expect(bundle!.noteFor).toBe(mcpBridgeSideEffectNote);
+    expect(bundle!.committedEffect).toBe(mcpBridgeEffectCommitted);
     expect(bundle!.declarations.length).toBe(MCP_BRIDGE_TOOL_NAMES.length);
   });
 
@@ -616,6 +618,35 @@ describe("side-effect notes and the preamble", () => {
     expect(
       mcpBridgeSideEffectNote("update_contact", { data: { changes: [{ field: 1 }] } })
     ).toBe("The contact was updated.");
+  });
+
+  it("a staged knowledge removal does not count as a committed effect", () => {
+    expect(
+      mcpBridgeEffectCommitted("update_business_knowledge", {
+        ok: true,
+        data: { updated: false, needs_confirmation: true, removed_lines: ["Old line"] }
+      })
+    ).toBe(false);
+    expect(
+      mcpBridgeEffectCommitted("update_business_knowledge", {
+        ok: true,
+        data: { updated: true, sections: [], total_chars: 10 }
+      })
+    ).toBe(true);
+    expect(mcpBridgeEffectCommitted("update_business_knowledge", { ok: false, data: {} })).toBe(
+      false
+    );
+    expect(
+      mcpBridgeEffectCommitted("update_business_knowledge", {
+        ok: true,
+        data: { updated: false }
+      })
+    ).toBe(false);
+    expect(mcpBridgeEffectCommitted("update_contact", { ok: true })).toBe(true);
+    expect(mcpBridgeEffectCommitted("update_contact", { ok: true, data: null })).toBe(true);
+    expect(mcpBridgeEffectCommitted("update_business_knowledge", null)).toBe(false);
+    expect(mcpBridgeEffectCommitted("search_contacts", { ok: true, data: {} })).toBe(false);
+    expect(mcpBridgeEffectCommitted("update_contact", { ok: true, data: {} })).toBe(true);
   });
 
   it("the preamble names the ladder, the boundary, and only real creation paths", () => {

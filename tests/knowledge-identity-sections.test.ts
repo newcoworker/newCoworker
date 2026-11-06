@@ -330,7 +330,12 @@ describe("readBusinessKnowledge / updateBusinessKnowledgeCore", () => {
   it("writes a replace through the identity editor's exact pipeline", async () => {
     const result = await updateBusinessKnowledgeCore(
       BIZ,
-      { mode: "replace", sectionHeading: "Pricing", content: "Consults are $150." },
+      {
+        mode: "replace",
+        sectionHeading: "Pricing",
+        content: "Consults are $150.",
+        confirmRemoval: true
+      },
       deps
     );
     expect(result.ok).toBe(true);
@@ -377,10 +382,55 @@ describe("readBusinessKnowledge / updateBusinessKnowledgeCore", () => {
     expect(scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("an unconfirmed replace that removes lines stages the diff and writes nothing", async () => {
+    const result = await updateBusinessKnowledgeCore(
+      BIZ,
+      { mode: "replace", sectionHeading: "Pricing", content: "Consults are $150." },
+      deps
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      needsConfirmation: true,
+      removedLines: ["Consults are free."]
+    });
+    expect(patchConfig).not.toHaveBeenCalled();
+    expect(scheduleGraphExtract).not.toHaveBeenCalled();
+    expect(scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("an explicitly declined replace (confirmRemoval false) also writes nothing", async () => {
+    const result = await updateBusinessKnowledgeCore(
+      BIZ,
+      {
+        mode: "replace",
+        sectionHeading: "Pricing",
+        content: "Consults are $150.",
+        confirmRemoval: false
+      },
+      deps
+    );
+    expect(result).toMatchObject({ ok: false, needsConfirmation: true });
+    expect(patchConfig).not.toHaveBeenCalled();
+  });
+
+  it("a replace that removes no line applies without confirmation (pure add)", async () => {
+    const result = await updateBusinessKnowledgeCore(
+      BIZ,
+      {
+        mode: "replace",
+        sectionHeading: "Pricing",
+        content: "Consults are free.\nWalk-ins welcome."
+      },
+      deps
+    );
+    expect(result.ok).toBe(true);
+    expect(patchConfig).toHaveBeenCalled();
+  });
+
   it("passes sectionIndex through for index-addressed replaces", async () => {
     const result = await updateBusinessKnowledgeCore(
       BIZ,
-      { mode: "replace", sectionIndex: 0, content: "New intro." },
+      { mode: "replace", sectionIndex: 0, content: "New intro.", confirmRemoval: true },
       deps
     );
     expect(result.ok).toBe(true);
@@ -397,7 +447,8 @@ describe("readBusinessKnowledge / updateBusinessKnowledgeCore", () => {
     const result = await updateBusinessKnowledgeCore(BIZ, {
       mode: "replace",
       sectionHeading: "Only",
-      content: "new body"
+      content: "new body",
+      confirmRemoval: true
     });
     expect(result.ok).toBe(true);
     expect(vi.mocked(patchBusinessConfig)).toHaveBeenCalledWith(BIZ, {

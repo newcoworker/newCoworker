@@ -45,6 +45,46 @@ describe("toolTurnFact", () => {
       staged: false
     });
   });
+
+  it("treats a bridged knowledge replace waiting on confirmation as staged, not saved", () => {
+    expect(
+      toolTurnFact("update_business_knowledge", {
+        ok: true,
+        data: { updated: false, needs_confirmation: true, removed_lines: ["Old line"] }
+      })
+    ).toEqual({
+      name: "update_business_knowledge",
+      ok: false,
+      applied: false,
+      staged: true
+    });
+    expect(
+      toolTurnFact("update_business_knowledge", {
+        ok: true,
+        data: { updated: true, sections: [], total_chars: 10 }
+      })
+    ).toEqual({
+      name: "update_business_knowledge",
+      ok: true,
+      applied: false,
+      staged: false
+    });
+    expect(
+      toolTurnFact("update_business_knowledge", { ok: true, data: { updated: false } }).ok
+    ).toBe(false);
+  });
+
+  it("corrects a saved-knowledge claim backed only by a staged removal", () => {
+    const text = ground("I saved it to knowledge.", {
+      facts: [
+        toolTurnFact("update_business_knowledge", {
+          ok: true,
+          data: { updated: false, needs_confirmation: true, removed_lines: ["Old line"] }
+        })
+      ]
+    });
+    expect(text).toContain("did not write a knowledge section");
+  });
 });
 
 describe("groundUncommittedClaims", () => {

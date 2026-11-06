@@ -213,6 +213,27 @@ export const MCP_BRIDGE_SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   "update_coworker_tool_settings"
 ]);
 
+/**
+ * Whether a bridged result actually COMMITTED something. The bridge wraps
+ * every handler result as { ok: true, data }, so ok:true alone cannot
+ * tell a staged edit from an applied one: update_business_knowledge
+ * returns updated:false with needs_confirmation true when a replace
+ * would remove lines and the owner has not said yes yet, and that wrote
+ * nothing, so it must not pin the inline turn. Every other bridged
+ * side-effect tool applies on ok:true.
+ */
+export function mcpBridgeEffectCommitted(name: string, result: unknown): boolean {
+  if (typeof result !== "object" || result === null) return false;
+  if ((result as { ok?: unknown }).ok !== true) return false;
+  if (!MCP_BRIDGE_SIDE_EFFECT_TOOLS.has(name)) return false;
+  const data = (result as { data?: unknown }).data;
+  if (typeof data === "object" && data !== null) {
+    if ((data as { needs_confirmation?: unknown }).needs_confirmation === true) return false;
+    if ((data as { updated?: unknown }).updated === false) return false;
+  }
+  return true;
+}
+
 /** Owner-facing fact line for a committed bridged effect (degraded wrap-up). */
 export function mcpBridgeSideEffectNote(name: string, result: unknown): string {
   const data = (result as { data?: Record<string, unknown> } | null)?.data ?? {};
@@ -277,7 +298,7 @@ export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean })
 - Automations, one path each: list_aiflows finds one; get_flow inspects its steps, and when the flow paces sends its drip_queue says how many are queued and when the first and last go out; edit_aiflow applies a plain-English change to a live automation (validated; prefer it for ANY edit); undo_aiflow_edit puts the version before the last edit back, and list_flow_versions says what changed, when, and from which surface;${creationArm} set_flow_enabled turns one on or off; run_aiflow starts one for a contact.
 - Look the contact up with search_contacts BEFORE texting or calling anyone by name. Never invent or guess a phone number or email.
 - Claiming an unowned lead is claim_lead (the lead's name, and the teammate's name when the owner names one). It sets an owner only when the contact is unowned, and it says who already owns it otherwise. Never use update_contact to change who owns a lead. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard.
-- Knowledge edits: get_business_knowledge first, then update_business_knowledge targeting ONE section. Say you saved knowledge only when that tool returned ok on this turn.
+- Knowledge edits: get_business_knowledge first, then update_business_knowledge targeting ONE section. Say you saved knowledge only when that tool returned updated true on this turn. A replace that would remove lines returns needs_confirmation true with the exact removed lines and writes NOTHING: show the owner those lines, ask for an explicit yes, and only then call again with the same edit plus confirm_removal true. A no, or anything ambiguous, means nothing was changed.
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
 - Never tell the owner to call or text a number to test the coworker unless that number is the coworker phone in the CONNECTED INTEGRATIONS line. A number they called personal, or their own cell, is not the test number.
@@ -506,6 +527,7 @@ export function buildMcpBridgeExtraTools(
     declarations,
     execute: (call) => executeMcpBridgeTool(businessId, caller, call, deps),
     sideEffectNames: MCP_BRIDGE_SIDE_EFFECT_TOOLS,
-    noteFor: mcpBridgeSideEffectNote
+    noteFor: mcpBridgeSideEffectNote,
+    committedEffect: mcpBridgeEffectCommitted
   };
 }
