@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE
@@ -63,6 +64,7 @@ const FLOW_CONTEXT = formatFlowRunContext(
 const BASE_LINES = [
   SMS_IDENTITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
+  SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   `Current texter phone: ${LEAD}.`,
   "For this conversation your tools are unavailable."
