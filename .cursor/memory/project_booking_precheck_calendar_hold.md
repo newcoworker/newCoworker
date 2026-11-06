@@ -45,6 +45,21 @@ failed one, is shared by every run for that business. The hold still
 parks the run. It does not start another provider read while the snapshot
 is inside its TTL.
 
+Account lists and event reads in one search share a cap of 4
+(`CALENDAR_SEARCH_CONCURRENCY`). Each attempt has a 2.5s deadline
+(`CALENDAR_PROVIDER_CALL_TIMEOUT_MS`) around the connection lookup and the
+wait for a token. That deadline's AbortSignal is what cancels the provider
+fetch. No second timer starts when the fetch begins. A token refresh is
+not aborted: it finishes on its own cap, and a fetch is not started once
+the deadline has fired. The slot is released when the deadline elapses. The platform logs
+`booking precheck finished` with `latencyMs` and `providerCalls` (list
+pages, event pages, and CalDAV reads, including timeouts). Info lines are
+sampled. Unread and thrown checks always warn. The worker logs
+`ai_flow_booking_precheck` with `latency_ms` on success and failure, and
+a timeout is recorded by `record_calendar_circuit` (see
+[[project_calendar_circuit_breaker]]). CalDAV still uses its own 20s
+socket budget inside that deadline.
+
 The worker-integration suite points `AIFLOW_PLATFORM_URL` at port 8978.
 A refused connection is an unread calendar, so `fake-app-setup.ts` starts
 the fake platform for every file and unscripted prechecks answer

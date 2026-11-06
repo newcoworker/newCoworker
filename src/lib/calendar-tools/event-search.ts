@@ -12,6 +12,7 @@
  * is not marked for reauth, so an older grant keeps working.
  */
 import { workspaceProxyForBusiness, workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
+import { DirectTransportUnreachable } from "@/lib/workspace/direct-transport";
 import {
   normalizeGoogleEvent,
   normalizeGraphEvent
@@ -42,6 +43,107 @@ const SEARCH_PAGE_SIZE = 100;
 const CALENDAR_SEARCH_RESULT_MAX = 25;
 /** Calendar-list pages followed before the rest are reported as unread. */
 const CALENDAR_LIST_PAGE_CAP = 5;
+/**
+ * Live provider calls in one search. Six accounts must not open every
+ * calendar socket at once. The cap is shared by account lists and event
+ * reads.
+ */
+const CALENDAR_SEARCH_CONCURRENCY = 4;
+/**
+ * Budget for one calendar provider attempt: the connection lookup, token
+ * refresh, the HTTP call, and the body. Shorter than the worker's 8s
+ * precheck. The slot is released when this elapses. The HTTP socket uses
+ * the same budget. A token refresh that is already in flight still ends
+ * on its own cap. It does not keep the slot.
+ */
+const CALENDAR_PROVIDER_CALL_TIMEOUT_MS = 2_500;
+
+type CallGate = {
+  acquire(): Promise<void>;
+  release(): void;
+};
+
+type SearchDeps = CalendarReadDeps & {
+  callConcurrency?: number;
+  providerCallTimeoutMs?: number;
+  /**
+   * Attempts that took a concurrency slot: a calendar-list page, an event
+   * page, or a CalDAV read. A timeout counts. A snapshot hit does not.
+   */
+  stats?: { providerCalls: number };
+  callGate?: CallGate;
+};
+
+function createCallGate(concurrency: number): CallGate {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    acquire() {
+      if (active < concurrency) {
+        active += 1;
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        waiters.push(() => {
+          active += 1;
+          resolve();
+        });
+      });
+    },
+    release() {
+      active -= 1;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+}
+
+function withCallGate(deps?: SearchDeps): SearchDeps & { callGate: CallGate } {
+  if (deps?.callGate) return deps as SearchDeps & { callGate: CallGate };
+  const concurrency = deps?.callConcurrency ?? CALENDAR_SEARCH_CONCURRENCY;
+  return { ...deps, callGate: createCallGate(concurrency) };
+}
+
+/**
+ * One live provider attempt under the shared cap.
+ *
+ * The deadline covers the connection lookup and the wait for a token.
+ * Its AbortSignal is the only thing that cancels the provider fetch.
+ * Token refresh is not aborted: a refresh already started finishes on
+ * its own cap, and the fetch is not started once this signal has aborted.
+ */
+async function limitedProviderCall<T>(
+  deps: SearchDeps & { callGate: CallGate },
+  run: (timeoutMs: number, signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const timeoutMs = deps.providerCallTimeoutMs ?? CALENDAR_PROVIDER_CALL_TIMEOUT_MS;
+  await deps.callGate.acquire();
+  const ac = new AbortController();
+  const gate: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
+  const attempt = run(timeoutMs, ac.signal).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error })
+  );
+  try {
+    if (deps.stats) deps.stats.providerCalls += 1;
+    const winner = await Promise.race([
+      attempt,
+      new Promise<never>((_, reject) => {
+        gate.timer = setTimeout(() => {
+          ac.abort();
+          reject(
+            new DirectTransportUnreachable("upstream_timeout", "Provider request timed out")
+          );
+        }, timeoutMs);
+      })
+    ]);
+    if (!winner.ok) throw winner.error;
+    return winner.value;
+  } finally {
+    clearTimeout(gate.timer);
+    deps.callGate.release();
+  }
+}
 
 const GRAPH_VIEW_SELECT =
   "id,subject,bodyPreview,location,organizer,attendees,start,end,isCancelled,isAllDay";
@@ -223,7 +325,8 @@ function outlookCalendars(data: unknown): ParsedList {
  */
 async function listAccountCalendars(
   businessId: string,
-  connection: EventReadConnection
+  connection: EventReadConnection,
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<ListOutcome> {
   const link = {
     connectionId: connection.connectionId,
@@ -237,10 +340,15 @@ async function listAccountCalendars(
         connection.provider === "google"
           ? googleListEndpoint(cursor)
           : (cursor ?? "/v1.0/me/calendars?$top=100");
-      const res = await workspaceProxyStatusForBusiness(businessId, link, {
-        endpoint,
-        method: "GET"
-      });
+      const res = await limitedProviderCall(
+        deps,
+        (_timeoutMs, signal): ReturnType<typeof workspaceProxyStatusForBusiness> =>
+          workspaceProxyStatusForBusiness(businessId, link, {
+            endpoint,
+            method: "GET",
+            signal
+          })
+      );
       if (!res) {
         logger.warn(
           "calendar event search: calendar list unavailable, searching the primary calendar only",
@@ -342,7 +450,8 @@ async function fetchOneCalendarLive(
   connection: EventReadConnection,
   calendarId: string | null,
   timeMin: string,
-  timeMax: string
+  timeMax: string,
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<EventPage> {
   const provider = connection.provider === "microsoft" ? "microsoft" : "google";
   const link = {
@@ -350,11 +459,19 @@ async function fetchOneCalendarLive(
     providerConfigKey: connection.providerConfigKey
   };
   try {
-    const res = await workspaceProxyForBusiness(businessId, link, {
-      endpoint: eventsEndpoint(provider, calendarId, timeMin, timeMax),
-      method: "GET",
-      ...(provider === "microsoft" ? { headers: GRAPH_UTC_HEADERS } : {})
-    });
+    // Direct Google or Graph. `signal` is the search deadline. It cancels
+    // this fetch and does not start a new timer after token refresh.
+    // A leftover nango row never leaves the proxy.
+    const res = await limitedProviderCall(
+      deps,
+      (_timeoutMs, signal): ReturnType<typeof workspaceProxyForBusiness> =>
+        workspaceProxyForBusiness(businessId, link, {
+          endpoint: eventsEndpoint(provider, calendarId, timeMin, timeMax),
+          method: "GET",
+          signal,
+          ...(provider === "microsoft" ? { headers: GRAPH_UTC_HEADERS } : {})
+        })
+    );
     if (!res) return { events: [], failed: true, overflowed: false };
     const events = provider === "google" ? googleEvents(res.data) : graphEvents(res.data);
     return { events, failed: false, overflowed: events.length >= SEARCH_PAGE_SIZE };
@@ -374,7 +491,7 @@ async function fetchOneCalendar(
   calendarId: string | null,
   timeMin: string,
   timeMax: string,
-  deps?: CalendarReadDeps
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<EventPage> {
   // This calendar only. A failed read is not replaced with another calendar.
   return loadEventPageSnapshot({
@@ -386,7 +503,7 @@ async function fetchOneCalendar(
     timeMax,
     deps,
     fetch: (window) =>
-      fetchOneCalendarLive(businessId, connection, calendarId, window.start, window.end)
+      fetchOneCalendarLive(businessId, connection, calendarId, window.start, window.end, deps)
   });
 }
 
@@ -406,29 +523,28 @@ async function fetchWorkspacePage(
   connection: EventReadConnection,
   timeMin: string,
   timeMax: string,
-  deps?: CalendarReadDeps
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<WorkspacePage> {
   const listed = await loadListSnapshot({
     businessId,
     provider: connection.provider,
     connectionId: connection.connectionId,
     deps,
-    fetch: () => listAccountCalendars(businessId, connection)
+    fetch: () => listAccountCalendars(businessId, connection, deps)
   });
   const targets: SearchTarget[] =
     listed.kind === "listed" ? listed.calendars : [{ id: null, name: "" }];
   let failed = listed.kind === "primary" ? listed.incomplete : false;
   let overflowed = listed.kind === "listed" ? listed.truncated : false;
   const hits: CalendarEventHit[] = [];
-  for (const calendar of targets) {
-    const page = await fetchOneCalendar(
-      businessId,
-      connection,
-      calendar.id,
-      timeMin,
-      timeMax,
-      deps
-    );
+  const pages = await Promise.all(
+    targets.map((calendar) =>
+      fetchOneCalendar(businessId, connection, calendar.id, timeMin, timeMax, deps)
+    )
+  );
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i]!;
+    const calendar = targets[i]!;
     if (page.failed) failed = true;
     if (page.overflowed) overflowed = true;
     for (const event of page.events) {
@@ -461,18 +577,20 @@ async function fetchCaldavPageLive(
   businessId: string,
   connection: EventReadConnection,
   windowStart: Date,
-  windowEnd: Date
+  windowEnd: Date,
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<{ hits: CalendarEventHit[]; failed: boolean }> {
   try {
     const row = await getActiveCaldavConnection(businessId);
     if (!row?.calendar_url || row.id !== connection.connectionId) {
       return { hits: [], failed: true };
     }
-    const events = await fetchCaldavEvents(
-      { serverUrl: row.server_url, username: row.username, password: row.password },
-      row.calendar_url,
-      windowStart,
-      windowEnd
+    const calendarUrl = row.calendar_url;
+    const creds = { serverUrl: row.server_url, username: row.username, password: row.password };
+    const events = await limitedProviderCall(
+      deps,
+      (_timeoutMs, _signal): ReturnType<typeof fetchCaldavEvents> =>
+        fetchCaldavEvents(creds, calendarUrl, windowStart, windowEnd)
     );
     return {
       hits: events
@@ -495,7 +613,7 @@ async function fetchCaldavPage(
   connection: EventReadConnection,
   windowStart: Date,
   windowEnd: Date,
-  deps?: CalendarReadDeps
+  deps: SearchDeps & { callGate: CallGate }
 ): Promise<{ hits: CalendarEventHit[]; failed: boolean; overflowed: boolean }> {
   return loadCaldavSnapshot({
     businessId,
@@ -504,7 +622,13 @@ async function fetchCaldavPage(
     timeMax: windowEnd.toISOString(),
     deps,
     fetch: (window) =>
-      fetchCaldavPageLive(businessId, connection, new Date(window.start), new Date(window.end))
+      fetchCaldavPageLive(
+        businessId,
+        connection,
+        new Date(window.start),
+        new Date(window.end),
+        deps
+      )
   });
 }
 
@@ -522,10 +646,11 @@ export async function searchOneReadConnection(
   businessId: string,
   connection: EventReadConnection,
   query: CalendarEventQuery,
-  deps?: CalendarReadDeps
+  deps?: SearchDeps
 ): Promise<CalendarEventSearch> {
   if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
   if (connection.needsReauth) return { events: [], incomplete: true, unreadable: false };
+  const shared = withCallGate(deps);
   const days = clampCalendarSearchDays(query.days);
   const now = query.now ?? new Date();
   const windowEnd = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
@@ -536,7 +661,7 @@ export async function searchOneReadConnection(
   let unreadable = false;
   let hits: CalendarEventHit[] = [];
   if (connection.provider === "caldav") {
-    const page = await fetchCaldavPage(businessId, connection, now, windowEnd, deps);
+    const page = await fetchCaldavPage(businessId, connection, now, windowEnd, shared);
     incomplete = page.failed || page.overflowed;
     unreadable = page.failed;
     hits = page.hits;
@@ -546,7 +671,7 @@ export async function searchOneReadConnection(
       connection,
       now.toISOString(),
       windowEnd.toISOString(),
-      deps
+      shared
     );
     incomplete = page.failed || page.overflowed;
     unreadable = page.failed;
@@ -579,16 +704,19 @@ export async function searchOneReadConnection(
 export async function searchWorkspaceCalendars(
   businessId: string,
   query: CalendarEventQuery,
-  deps?: CalendarReadDeps
+  deps?: SearchDeps
 ): Promise<CalendarEventSearch> {
   if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
   const { connections } = await listEventReadConnections(businessId);
+  const shared = withCallGate(deps);
   let incomplete = false;
   let unreadable = false;
   const events: CalendarEventHit[] = [];
   const seen = new Set<string>();
-  for (const connection of connections) {
-    const page = await searchOneReadConnection(businessId, connection, query, deps);
+  const pages = await Promise.all(
+    connections.map((connection) => searchOneReadConnection(businessId, connection, query, shared))
+  );
+  for (const page of pages) {
     if (page.incomplete) incomplete = true;
     if (page.unreadable) unreadable = true;
     for (const hit of page.events) {
