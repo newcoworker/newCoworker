@@ -3,7 +3,12 @@ import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
+  currentCustomerTurn,
+  customerTurnClaimsExistingBooking,
+  customerTurnRequestsCalendarEmail,
+  customerTurnSoftBookingAck,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
@@ -1090,5 +1095,95 @@ describe("guardOutgoingTimeConfirmation", () => {
       NOW
     );
     expect(skipped.instants).toEqual([Date.parse(FIVE_PM_PACIFIC)]);
+  });
+});
+
+describe("availability guard scoping (audit stack A)", () => {
+  const HISTORY =
+    "Perhaps 5pm PST?\nThat link will not book.\nCan you email me your calendar to david@example.com";
+  const LINK_REPLY =
+    "Here is the booking page: https://calendly.com/james/my-free-scale-plan";
+
+  it("reads only the current turn, never a history clock", () => {
+    expect(currentCustomerTurn(HISTORY)).toBe(
+      "Can you email me your calendar to david@example.com"
+    );
+    expect(currentCustomerTurn("Owner: 5pm PST\nhello")).toBe("hello");
+    expect(currentCustomerTurn("")).toBe("");
+  });
+
+  it("does not trigger on a link-only reply to a busy ack with history clocks", () => {
+    expect(customerTurnSoftBookingAck("I will. Been busy")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        LINK_REPLY,
+        "Perhaps 5pm PST?\nI will. Been busy"
+      )
+    ).toBe(false);
+  });
+
+  it("does not trigger on a calendar-email request with history clocks", () => {
+    expect(
+      customerTurnRequestsCalendarEmail(
+        "Can you email me your calendar to david@example.com"
+      )
+    ).toBe(true);
+    expect(replyNeedsAvailabilityCheck(LINK_REPLY, HISTORY)).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "I just emailed it to you.",
+        "Perhaps 5pm PST?\nCan you email me your calendar to david@example.com"
+      )
+    ).toBe(false);
+  });
+
+  it("does not trigger on an existing-booking claim with no clock in the reply", () => {
+    expect(customerTurnClaimsExistingBooking("i already made an appointment")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        "Perhaps 5pm PST?\ni already made an appointment"
+      )
+    ).toBe(false);
+  });
+
+  it("still triggers when the reply itself names and affirms a clock", () => {
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set for 10:30 AM.",
+        "Perhaps 5pm PST?\ni already made an appointment"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works.",
+        "Perhaps 5pm PST?\nCan you email me your calendar to david@example.com"
+      )
+    ).toBe(true);
+  });
+
+  it("still checks a follow-up link against the earlier requested time", () => {
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nThat link will not book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "That link will not book."
+      )
+    ).toBe(false);
+  });
+
+  it("uses truthful self-serve copy, never a team handoff", () => {
+    for (const copy of [UNVERIFIED_TIME_REPLY, OWNER_TIME_HANDOFF_REPLY, AVAILABILITY_SUPPRESSED_CUE]) {
+      expect(copy).not.toContain("someone from the team");
+      expect(copy).not.toContain("team will confirm");
+      expect(copy).not.toContain("team check");
+    }
+    expect(UNVERIFIED_TIME_REPLY).toContain("booking page");
+    expect(OWNER_TIME_HANDOFF_REPLY).toContain("booking page");
   });
 });
