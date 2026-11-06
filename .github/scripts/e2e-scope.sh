@@ -74,6 +74,7 @@ tests/e2e/preferred-name-and-lifecycle.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-branch-matrix.e2e.test.ts
 tests/e2e/truly-renewal-context.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # SMS prompt assembly in supabase/functions/_shared (reply_reasoning,
@@ -96,6 +97,7 @@ tests/e2e/truly-renewal-context.e2e.test.ts
 # adds its own lines elsewhere in this file.
 tests/e2e/audit-tony-existing-booking.e2e.test.ts
 tests/e2e/audit-david-calendar-email.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # Dashboard/owner-SMS operator surface: OWNER_PREAMBLE, SMS_SURFACE_BLOCK,
@@ -145,6 +147,7 @@ VOICE_TESTS="
 tests/e2e/voice-persona.e2e.test.ts
 tests/e2e/voice-tools.e2e.test.ts
 tests/e2e/translator-interpret.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # The Truly Insurance production-flow fixture feeds two suites.
@@ -271,6 +274,14 @@ scope_file() {
       add "$SMS_TESTS"; add "$OPERATOR_TESTS"; add "$MESSENGER_TESTS" ;;
     vps/chat-worker/availability-guard*) add "$SMS_TESTS" ;;
     supabase/functions/sms-inbound-worker/*) add "$SMS_TESTS" ;;
+    # Do-not-contact shared gate + review + SMS inbound webhook + lifecycle
+    # stage tagging: the Susan audit test imports all four surfaces, and a
+    # change to any of them can change what the opt-out suite proves, so
+    # each maps to the union of the SMS and FLOW suites.
+    supabase/functions/_shared/do_not_contact* | \
+    src/lib/do-not-contact/* | \
+    supabase/functions/_shared/pipelines/* | \
+    supabase/functions/telnyx-sms-inbound/*) add "$SMS_TESTS"; add "$FLOW_TESTS" ;;
     src/lib/email-coworker/* | src/lib/agents/*) add "$EMAIL_TESTS" ;;
     src/lib/messenger/* | src/lib/webchat/*) add "$MESSENGER_TESTS" ;;
     src/lib/dashboard-chat/* | src/app/api/dashboard/chat/* | \

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LEAD_STOPPABLE_STATUSES } from "@/lib/customer-tools/cancel-lead-runs";
 import {
+  DO_NOT_CONTACT_NEUTRAL_ACK,
   DO_NOT_CONTACT_STOPPABLE_STATUSES,
   DO_NOT_CONTACT_SYSTEM_INSTRUCTION,
   applyDoNotContact,
@@ -12,9 +13,12 @@ import {
   ensureStopIsDoNotContact,
   isContactDoNotContact,
   isDialableE164,
+  matchesExplicitStopRequest,
   parseDoNotContactDecision,
   postDoNotContactReview,
-  readDoNotContactFlag
+  postDoNotContactReviewWithRetry,
+  readDoNotContactFlag,
+  stopReplyText
 } from "../supabase/functions/_shared/do_not_contact";
 import {
   NO_EM_DASH_PROMPT_LINE,
@@ -846,6 +850,199 @@ describe("postDoNotContactReview and STOP", () => {
         keyword: "STOP"
       })
     ).resolves.toBe("local_failed");
+  });
+});
+
+describe("matchesExplicitStopRequest", () => {
+  it("flags Susan Nelson's Nov 4 text", () => {
+    expect(matchesExplicitStopRequest("I don't need a realtor. Please stop now.")).toBe(true);
+  });
+
+  it("flags the explicit stop family", () => {
+    expect(matchesExplicitStopRequest("Please stop texting me")).toBe(true);
+    expect(matchesExplicitStopRequest("Stop calling my number")).toBe(true);
+    expect(matchesExplicitStopRequest("Do not contact me again")).toBe(true);
+    expect(matchesExplicitStopRequest("Don't text me anymore, remove me")).toBe(true);
+    expect(matchesExplicitStopRequest("Take me off your list")).toBe(true);
+    expect(matchesExplicitStopRequest("Never call me again")).toBe(true);
+    expect(matchesExplicitStopRequest("Leave me alone")).toBe(true);
+    expect(matchesExplicitStopRequest("No more texts please")).toBe(true);
+  });
+
+  it("does not flag deferrals or benign uses of stop", () => {
+    expect(matchesExplicitStopRequest("stop, I'll call you back")).toBe(false);
+    expect(matchesExplicitStopRequest("Stop by the office tomorrow")).toBe(false);
+    expect(matchesExplicitStopRequest("Don't stop calling, I need the update")).toBe(false);
+    expect(matchesExplicitStopRequest("call me later please")).toBe(false);
+    expect(matchesExplicitStopRequest("hold on, stop texting me later")).toBe(false);
+    expect(matchesExplicitStopRequest("I'm busy right now")).toBe(false);
+    expect(matchesExplicitStopRequest("")).toBe(false);
+    expect(matchesExplicitStopRequest("   ")).toBe(false);
+  });
+});
+
+describe("applyDoNotContact tag cleanup", () => {
+  const tagged = {
+    id: "c1",
+    customer_e164: PHONE,
+    alias_e164s: [],
+    display_name: "Susan Nelson",
+    do_not_contact: false,
+    tags: ["Needs Follow Up", "Engaged", "Hot Lead", "needs follow up", "Engaged"]
+  };
+
+  it("strips follow-up tags case-insensitively and keeps the rest", async () => {
+    const db = client([
+      ok([{ ...tagged }]),
+      ok([{ id: "c1" }]),
+      ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "job-8bb51e8c",
+      quote: "I don't need a realtor. Please stop now.",
+      reason: "asked not to be contacted",
+      nowIso: "2026-11-04T18:00:00.000Z"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      strippedTags: ["Needs Follow Up", "Engaged", "needs follow up"],
+      tagsSweepComplete: true
+    });
+    const strip = db.calls.find(
+      (c) =>
+        c.table === "contacts" &&
+        c.op === "update" &&
+        Array.isArray((c.payload as { tags?: unknown }).tags)
+    );
+    expect(strip?.payload).toMatchObject({ tags: ["Hot Lead"] });
+  });
+
+  it("skips the write when there is nothing to strip", async () => {
+    const db = client([
+      ok([{ ...tagged, tags: ["Hot Lead"] }]),
+      ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "j1",
+      quote: "stop",
+      reason: "asked not to be contacted"
+    });
+    expect(result).toMatchObject({ ok: true, strippedTags: [], tagsSweepComplete: true });
+    expect(db.calls.filter((c) => c.table === "contacts")).toHaveLength(2);
+  });
+
+  it("keeps the flag when the tag write fails and reports it", async () => {
+    const db = client([
+      ok([{ ...tagged }]),
+      ok([{ id: "c1" }]),
+      bad("tag write boom"),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "j1",
+      quote: "stop",
+      reason: "asked not to be contacted"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      strippedTags: [],
+      tagsSweepComplete: false
+    });
+  });
+});
+
+describe("stopReplyText", () => {
+  it("confirms the opt-out only when persistence succeeded", () => {
+    expect(stopReplyText(true)).toMatch(/opted out/i);
+    expect(stopReplyText(true)).not.toBe(DO_NOT_CONTACT_NEUTRAL_ACK);
+  });
+
+  it("names no removal when persistence failed", () => {
+    expect(stopReplyText(false)).toBe(DO_NOT_CONTACT_NEUTRAL_ACK);
+    expect(stopReplyText(false)).not.toMatch(/remov|unsubscrib|opted out|opt-out/i);
+  });
+});
+
+describe("postDoNotContactReviewWithRetry", () => {
+  const body = { source: "sms", businessId: BIZ, phoneE164: PHONE, message: "stop", sourceId: "j" };
+
+  it("retries a failed post and returns the eventual decision", async () => {
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce(Response.json({ ok: true, data: { flagged: true } }));
+    await expect(
+      postDoNotContactReviewWithRetry({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        delayMs: 0
+      })
+    ).resolves.toBe("flagged");
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a decision or a skipped post", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { flagged: false } })
+    );
+    await expect(
+      postDoNotContactReviewWithRetry({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        delayMs: 0
+      })
+    ).resolves.toBe("clear");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    await expect(
+      postDoNotContactReviewWithRetry({
+        platformBaseUrl: "",
+        bearer: "s",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("skipped");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after the configured attempts", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () => {
+      throw new Error("network");
+    });
+    await expect(
+      postDoNotContactReviewWithRetry({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        attempts: 2,
+        delayMs: 0
+      })
+    ).resolves.toBe("failed");
+    expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -56,7 +56,13 @@ import {
 import { loadRecentSmsTranscript } from "../_shared/sms_transcript.ts";
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
-import { postDoNotContactReview } from "../_shared/do_not_contact.ts";
+import {
+  applyDoNotContact,
+  matchesExplicitStopRequest,
+  postDoNotContactReviewWithRetry,
+  stopReplyText,
+  type DoNotContactPostResult
+} from "../_shared/do_not_contact.ts";
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
@@ -1383,9 +1389,11 @@ serve(async (req: Request) => {
     }
 
     // Plain-language "please stop calling me" (any language). STOP keywords
-    // never reach this worker. Best-effort and never suppresses the reply:
-    // a conversation they start is still answered. A staff text must not
-    // flag the owner.
+    // never reach this worker. The review status is INSPECTED now, never
+    // ignored: the old call awaited the post and dropped the result, which
+    // is how a failed review still produced a "removed you" reply. A staff
+    // text must not flag the owner.
+    let dncReview: DoNotContactPostResult | null = null;
     if (!job.staff_kind && fromE164 && userText.trim()) {
       const platformBase =
         Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
@@ -1394,7 +1402,7 @@ serve(async (req: Request) => {
         Deno.env.get("NEXT_PUBLIC_APP_URL") ??
         "";
       try {
-        await postDoNotContactReview({
+        dncReview = await postDoNotContactReviewWithRetry({
           platformBaseUrl: platformBase,
           bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
           body: {
@@ -1407,7 +1415,175 @@ serve(async (req: Request) => {
         });
       } catch (err) {
         console.error("do_not_contact sms", err);
+        dncReview = "failed";
       }
+    }
+
+    // Deterministic stop confirmation (Susan Nelson, Nov 4): when the
+    // review flagged this contact, or the text is a high-confidence
+    // explicit stop, the reply is a FIXED confirmation, never a
+    // model-generated one. The webhook already handles the normal path
+    // before the wait-resume; a text that reaches the worker is a second
+    // copy or a webhook-side failure, and it gets the same treatment.
+    // Removal is only ever claimed after durable persistence succeeded
+    // (the remote review, or the local apply below). On a write failure
+    // the job is left pending for a bounded retry with no reply yet, and
+    // only out of budget does it close with a neutral acknowledgment that
+    // promises nothing.
+    const explicitStop =
+      !job.staff_kind && fromE164 !== "" && matchesExplicitStopRequest(userText);
+    if (explicitStop || dncReview === "flagged") {
+      let persisted = dncReview === "flagged";
+      if (!persisted && fromE164) {
+        // The classifier disagreed ("clear") or the route could not be
+        // reached ("failed"/"skipped"): the deterministic match outranks
+        // both, so apply locally instead of trusting the model.
+        try {
+          const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+            p_business_id: job.business_id,
+            p_sender_e164: fromE164,
+            p_kind: "stop"
+          });
+          if (optErr) {
+            console.error("sms_set_opt_out (worker explicit stop)", optErr);
+          } else {
+            const applied = await applyDoNotContact(supabase, {
+              businessId: job.business_id,
+              phoneE164: fromE164,
+              source: "sms",
+              sourceId: job.id,
+              quote: userText,
+              reason: "asked not to be contacted"
+            });
+            persisted = applied.ok;
+          }
+        } catch (err) {
+          console.error("do_not_contact worker explicit stop", err);
+        }
+      }
+      if (!persisted && job.attempt_count < MAX_ATTEMPTS) {
+        await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            status: "pending",
+            processing_started_at: null,
+            last_error: "dnc_persist_failed",
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", job.id);
+        await telemetryRecord(supabase, "sms_worker_explicit_stop_dnc_failed", {
+          job_id: job.id,
+          business_id: job.business_id,
+          dnc_review: dncReview ?? "none"
+        });
+        processed += 1;
+        continue;
+      }
+      // Fixed texts only, no model: the confirmation goes out exactly
+      // when persistence succeeded, and the neutral acknowledgment when
+      // it did not and the retry budget is spent.
+      const stopReplyTextValue = stopReplyText(persisted);
+      if (!persisted) {
+        await systemLog(supabase, {
+          businessId: job.business_id,
+          source: "sms_worker",
+          level: "error",
+          event: "sms_explicit_stop_dnc_failed",
+          message: "Explicit stop could not be persisted; closed without claiming removal",
+          payload: { job_id: job.id, dnc_review: dncReview ?? "none" }
+        });
+      }
+      const stopApiKey = Deno.env.get("TELNYX_API_KEY") ?? "";
+      const { data: stopTset } = await supabase
+        .from("business_telnyx_settings")
+        .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
+        .eq("business_id", job.business_id)
+        .maybeSingle();
+      const stopProfile =
+        (stopTset?.telnyx_messaging_profile_id as string | null)?.trim() ||
+        (Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "");
+      const stopFrom =
+        (stopTset?.telnyx_sms_from_e164 as string | null)?.trim() ||
+        (Deno.env.get("TELNYX_SMS_FROM_E164") ?? "");
+      if (stopApiKey && stopProfile && stopFrom && fromE164) {
+        const send = await sendOperationalSms(supabase, job.business_id, {
+          apiKey: stopApiKey,
+          messagingProfileId: stopProfile,
+          fromE164: stopFrom,
+          toE164: fromE164,
+          text: stopReplyTextValue,
+          idempotencyKey: `${job.id}:explicit-stop`
+        });
+        if (!send.ok) {
+          console.error("explicit-stop reply", send.status, send.body.slice(0, 300));
+          // A failed confirmation is a transient send failure, not a DNC
+          // failure: the flag already stands, so retry the send, not the
+          // review. Out of budget it closes done; the contact is already
+          // flagged and the owner was already alerted.
+          if (job.attempt_count < MAX_ATTEMPTS) {
+            await supabase
+              .from("sms_inbound_jobs")
+              .update({
+                status: "pending",
+                processing_started_at: null,
+                last_error: `explicit_stop_reply:${send.status}`.slice(0, 2000),
+                updated_at: new Date().toISOString()
+              })
+              .eq("id", job.id);
+            await telemetryRecord(supabase, "sms_worker_explicit_stop_reply_failed", {
+              job_id: job.id,
+              business_id: job.business_id,
+              status: send.status
+            });
+            processed += 1;
+            continue;
+          }
+        }
+      } else {
+        console.warn("explicit-stop reply without Telnyx send config; closing without a reply");
+      }
+      await supabase.rpc("complete_sms_inbound_job", {
+        p_job_id: job.id,
+        p_status: "done",
+        p_telnyx_outbound_message_id: null,
+        p_rowboat_conversation_id: null,
+        p_last_error: persisted ? "dnc_confirmed" : "dnc_failed_neutral_ack"
+      });
+      await clearJobReplyCache(supabase, job.id);
+      if (fromE164 && !job.staff_kind) {
+        const { error: stampErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({ customer_e164: fromE164 })
+          .eq("id", job.id)
+          .is("customer_e164", null);
+        if (stampErr) {
+          console.error("explicit-stop customer_e164 stamp", stampErr);
+        }
+        const { error: memErr } = await supabase.rpc("record_customer_interaction", {
+          p_business_id: job.business_id,
+          p_customer_e164: fromE164,
+          p_channel: "sms",
+          p_display_name: null
+        });
+        if (memErr) {
+          console.error("record_customer_interaction (explicit stop sms)", memErr);
+        }
+        await detectAndPersistCustomerLanguage({
+          supabase,
+          businessId: job.business_id,
+          customerE164: fromE164,
+          text: inboundPayloadText(payload),
+          defaultLanguage: businessDefaultLang,
+          supported: businessSupportedLangs
+        });
+      }
+      await telemetryRecord(supabase, "sms_worker_explicit_stop", {
+        job_id: job.id,
+        business_id: job.business_id,
+        persisted
+      });
+      processed += 1;
+      continue;
     }
 
     // AiFlow suppression: a matched flow with options.suppressDefaultReply owns
