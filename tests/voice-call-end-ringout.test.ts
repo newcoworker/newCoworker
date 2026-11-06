@@ -46,6 +46,8 @@ function harness(over: {
   fetchStatus?: number;
   fetchBody?: string;
   fetchThrow?: boolean;
+  /** Monthly cap: the reserve refuses instead of granting a slot. */
+  reserve?: "capped";
 } = {}) {
   const inserts: Record<string, unknown>[] = [];
   const contactFilters: string[] = [];
@@ -79,8 +81,17 @@ function harness(over: {
         claimed = false;
         return { data: null, error: null };
       }
-      if (fn === "meter_sms_operational_send") {
-        return { data: { counted: true, source: "plan" }, error: null };
+      if (fn === "try_reserve_sms_outbound_slot") {
+        if (over.reserve === "capped") {
+          return {
+            data: { ok: false, reason: "monthly_sms_limit", window_start: "2026-11-01T00:00:00Z" },
+            error: null
+          };
+        }
+        return {
+          data: { ok: true, source: "plan", window_start: "2026-11-01T00:00:00Z" },
+          error: null
+        };
       }
       if (fn === "release_sms_outbound_slot") {
         return { data: null, error: null };
@@ -184,7 +195,7 @@ describe("sendRingoutOwnerSms", () => {
     ]);
     expect(h.rpcs.filter((fn) => fn === "voice_claim_ringout_owner_sms")).toHaveLength(2);
     expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
-    expect(h.rpcs).toContain("meter_sms_operational_send");
+    expect(h.rpcs).toContain("try_reserve_sms_outbound_slot");
   });
 
   it("texts once without the trailing clause when the session has no note", async () => {
@@ -325,8 +336,16 @@ describe("sendRingoutOwnerSms", () => {
     }
   });
 
-  it("releases the claim when Telnyx rejects or the send throws, so a later event can retry", async () => {
-    const rejected = harness({ fetchStatus: 500, fetchBody: "nope" });
+  it("reports monthly_sms_limit and releases the claim when the cap refuses the send", async () => {
+    const h = harness({ reserve: "capped" });
+    const result = await send(h);
+    expect(result).toEqual({ sent: false, reason: "monthly_sms_limit" });
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+    expect(h.inserts).toEqual([]);
+    expect(h.rpcs).toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("releases the claim when Telnyx rejects or the send throws, so a later event can retry", async () => {    const rejected = harness({ fetchStatus: 500, fetchBody: "nope" });
     expect(await send(rejected)).toEqual({ sent: false, reason: "send_failed" });
     expect(rejected.rpcs).toContain("voice_release_ringout_owner_sms");
     expect(rejected.inserts).toEqual([]);

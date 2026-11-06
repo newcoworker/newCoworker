@@ -276,12 +276,12 @@ describe("sweepDocumentExpirations", () => {
         emailBody: expect.stringContaining("Assigned to Dania.")
       })
     );
-    // Assignee gets a direct operational-metered text.
+    // Assignee gets a direct quota-reserved text (refused at the cap).
     expect(sendSms).toHaveBeenCalledWith(
       { apiKey: "k" },
       "+16025559876",
       expect.stringContaining("You're the assigned handler"),
-      { meterBusinessId: BIZ, meterMode: "operational" }
+      { meterBusinessId: BIZ }
     );
     // Tier stamp first, outreach stamp after the event enqueues.
     expect(patch).toHaveBeenNthCalledWith(
@@ -485,6 +485,36 @@ describe("sweepDocumentExpirations", () => {
     );
   });
 
+  it("tolerates a cap-refused assignee SMS without re-firing the tier", async () => {
+    const policy = doc({
+      expires_at: null,
+      renewal_date: "2026-08-01T00:00:00Z",
+      assigned_employee_id: "m-1"
+    });
+    const { db } = makeTableDb({
+      documents: { data: [policy], error: null },
+      members: { data: [{ id: "m-1", name: "Dania", phone_e164: "+16025559876" }], error: null }
+    });
+    // Nov 6 2026 hard-stop: the reserve-mode send throws at the cap; the
+    // tier still stamps (the dispatch above already reached the owner).
+    sendSms.mockRejectedValueOnce(new Error("Monthly SMS limit reached"));
+    const result = await sweepDocumentExpirations({ client: db, now: () => NOW });
+    expect(result.renewalDueNotified).toBe(1);
+    expect(result.errors).toEqual([]);
+    expect(sendSms).toHaveBeenCalledWith(
+      { apiKey: "k" },
+      "+16025559876",
+      expect.stringContaining("You're the assigned handler"),
+      { meterBusinessId: BIZ }
+    );
+    expect(patch).toHaveBeenCalledWith(
+      BIZ,
+      policy.id,
+      { renewal_due_notified_at: NOW.toISOString() },
+      expect.anything()
+    );
+  });
+
   it("tolerates a messaging-config failure the same way", async () => {
     const policy = doc({
       expires_at: null,
@@ -645,7 +675,7 @@ describe("renewal reminders: solo-owner attribution", () => {
       { apiKey: "k" },
       "+16025559876",
       expect.stringContaining("You're the assigned handler"),
-      { meterBusinessId: BIZ, meterMode: "operational" }
+      { meterBusinessId: BIZ }
     );
     // All candidates in this business are assigned, so no resolve at all.
     expect(resolveImplicitContactOwner).not.toHaveBeenCalled();
