@@ -2451,6 +2451,56 @@ describe("runInlineChatTurn, extra (bridged) tools", () => {
     }
   });
 
+  it("does NOT pin when committedEffect says a staged edit wrote nothing", async () => {
+    const execute = vi.fn(async () => ({
+      ok: true,
+      data: { updated: false, needs_confirmation: true, removed_lines: ["Old line"] }
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("search_contacts", { query: "x" }))
+      .mockRejectedValueOnce(new Error("gemini_http_500: wobble"));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        extraTools: extraTools({
+          execute,
+          sideEffectNames: new Set(["search_contacts"]),
+          committedEffect: (_name, result) => {
+            const data = (result as { data?: { updated?: boolean } }).data;
+            return data?.updated === true;
+          }
+        })
+      }),
+      { chatStep }
+    );
+    expect(res).toEqual({
+      ok: false,
+      error: "model_failed",
+      detail: "gemini_http_500: wobble"
+    });
+  });
+
+  it("a throwing committedEffect falls back to the ok:true rule instead of killing the turn", async () => {
+    const execute = vi.fn(async () => ({ ok: true, updated: true }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("search_contacts", { query: "x" }))
+      .mockRejectedValueOnce(new Error("gemini_http_500: wobble"));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        extraTools: extraTools({
+          execute,
+          sideEffectNames: new Set(["search_contacts"]),
+          committedEffect: () => {
+            throw new Error("checker exploded");
+          }
+        })
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+  });
+
   it("a malformed executor result (primitive or null) never pins the turn", async () => {
     // The executor contract returns an object payload; if a bridge bug
     // yields a primitive or null anyway, side-effect pinning must not fire.

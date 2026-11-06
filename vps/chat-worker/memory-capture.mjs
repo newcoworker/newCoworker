@@ -331,6 +331,29 @@ export function buildExtractionRequestBodyOpenAI(model, ownerMessage, opts = {})
 }
 
 /**
+ * Envelope the chat-worker POSTs for background memory capture.
+ *
+ * `silentCapture` sits on the envelope, not in `args`. The owner-append
+ * route leaves the removal-confirmation gate off only for that exact
+ * boolean. The model never gets this field: interactive tool calls keep
+ * the gate, and a copy of the flag inside `args` does not count.
+ * `confirm_removal` is never sent. Capture cannot ask the owner. Lines
+ * a correction retires, or an append overflows, move to the archive.
+ *
+ * @param {string} businessId
+ * @param {string[]} bullets
+ * @returns {{ businessId: string, silentCapture: true, args: { bullets: string } }}
+ */
+export function buildSilentOwnerAppendBody(businessId, bullets) {
+  const lines = Array.isArray(bullets) ? bullets.filter((line) => typeof line === "string") : [];
+  return {
+    businessId,
+    silentCapture: true,
+    args: { bullets: lines.join("\n") }
+  };
+}
+
+/**
  * Take the longest prefix of `bullets` whose newline-joined form fits within
  * `maxChars`, so the adapter never rejects an over-long payload. If even the
  * first bullet exceeds the budget it is truncated to fit. Returns the bullets

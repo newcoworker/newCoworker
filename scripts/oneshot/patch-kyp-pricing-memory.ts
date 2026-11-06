@@ -166,6 +166,50 @@ function hasRecommended(facts: MemoryFactRow[]): boolean {
   );
 }
 
+/**
+ * Retire stale minimum_ad_spend facts in favor of recommended_ad_spend.
+ * Running this script with --apply IS the explicit yes: it is dry-run by
+ * default, it logs the facts it will retire before the --apply gate, and
+ * its whole purpose is retiring minimum_ad_spend. Without confirmRemoval,
+ * replaceActiveLiteralFact writes nothing and returns needsConfirmation,
+ * so the script would silently report 0 retired facts and still record
+ * itself applied. Returns the number of facts retired. Throws when the
+ * replacement stages for confirmation instead of applying, so the caller
+ * can fail loudly rather than record the script applied with nothing
+ * retired.
+ */
+export async function retireStaleKypPricingFacts(
+  businessId: string,
+  stale: readonly MemoryFactRow[],
+  deps: GraphWriteDeps
+): Promise<number> {
+  let factsRetired = 0;
+  const seen = new Set<string>();
+  for (const fact of stale) {
+    if (seen.has(fact.subject_entity_id)) continue;
+    seen.add(fact.subject_entity_id);
+    const replaced = await replaceActiveLiteralFact(
+      businessId,
+      {
+        subjectEntityId: fact.subject_entity_id,
+        retirePredicate: "minimum_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: KYP_RECOMMENDED_AD_SPEND,
+        sourceText: KYP_PRICING_BULLETS[1],
+        confirmRemoval: true
+      },
+      deps
+    );
+    if ("needsConfirmation" in replaced) {
+      throw new Error(
+        `Fact retirement for ${fact.subject_entity_id} needs confirmation (${replaced.removedLines.join("; ")}). Nothing was retired.`
+      );
+    }
+    factsRetired += replaced.retired;
+  }
+  return factsRetired;
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   const businessId = requireUuid(args.businessId, "--business");
@@ -258,22 +302,11 @@ async function main(): Promise<void> {
   const deps = graphDeps(db);
   let factsRetired = 0;
   if (stale.length > 0) {
-    const seen = new Set<string>();
-    for (const fact of stale) {
-      if (seen.has(fact.subject_entity_id)) continue;
-      seen.add(fact.subject_entity_id);
-      const replaced = await replaceActiveLiteralFact(
-        businessId,
-        {
-          subjectEntityId: fact.subject_entity_id,
-          retirePredicate: "minimum_ad_spend",
-          predicate: "recommended_ad_spend",
-          objectValue: KYP_RECOMMENDED_AD_SPEND,
-          sourceText: KYP_PRICING_BULLETS[1]
-        },
-        deps
-      );
-      factsRetired += replaced.retired;
+    try {
+      factsRetired = await retireStaleKypPricingFacts(businessId, stale, deps);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
     }
   } else if (!recommendedPresent) {
     await applyGraphExtraction(

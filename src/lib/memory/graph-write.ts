@@ -20,6 +20,7 @@
  * fully unit-testable.
  */
 
+import { removalConfirmationMessage } from "@/lib/knowledge-tools/removal-confirm";
 import type { ExtractedEntity, GraphExtraction } from "./graph-extract";
 import type { KgSource, KgTrust } from "./kg-sources";
 import {
@@ -338,12 +339,40 @@ export async function applyGraphExtraction(
   return result;
 }
 
+export type ReplaceActiveLiteralFactResult =
+  | { factId: string; retired: number; inserted: boolean }
+  | {
+      factId: null;
+      retired: 0;
+      inserted: false;
+      needsConfirmation: true;
+      removedLines: string[];
+      message: string;
+    };
+
+/** One retired fact as the owner-facing removed line: its source text when stored, else predicate and value. */
+export function factRemovedLine(row: {
+  predicate: string;
+  object_value: string | null;
+  source_text: string;
+}): string {
+  const source = row.source_text.trim();
+  if (source) return source;
+  return `${row.predicate}: ${row.object_value ?? ""}`.trim();
+}
+
 /**
  * Replace one literal fact, including a fact stored under a different
  * predicate. `applyGraphExtraction` only supersedes the same predicate, so
  * `minimum_ad_spend` would stay active beside a new `recommended_ad_spend`.
  * Same object on the new predicate is a touch, not a second insert.
  * Higher-trust facts stay active.
+ *
+ * Retiring facts is a removal, so it takes an explicit yes: without
+ * confirmRemoval true, a replacement that would retire facts writes
+ * nothing (no insert, no touch, no supersede) and returns the removed
+ * lines for the owner to confirm. A replacement that retires nothing
+ * applies immediately.
  */
 export async function replaceActiveLiteralFact(
   businessId: string,
@@ -353,10 +382,12 @@ export async function replaceActiveLiteralFact(
     predicate: string;
     objectValue: string;
     sourceText: string;
+    /** Explicit owner yes for retiring the facts this replacement displaces. */
+    confirmRemoval?: boolean;
   },
   deps: GraphWriteDeps = {},
   provenance: GraphProvenance = OWNER_PROVENANCE
-): Promise<{ factId: string; retired: number; inserted: boolean }> {
+): Promise<ReplaceActiveLiteralFactResult> {
   /* c8 ignore start -- production defaults; tests inject */
   const listFacts = deps.listFacts ?? listActiveFacts;
   const insertFact = deps.insertFact ?? insertMemoryFact;
@@ -370,6 +401,26 @@ export async function replaceActiveLiteralFact(
     (row) =>
       !row.object_entity_id && (row.object_value ?? "").trim().toLowerCase() === wanted
   );
+  const retireRows =
+    input.retirePredicate === input.predicate
+      ? current
+      : await listFacts(businessId, input.subjectEntityId, input.retirePredicate);
+  const staleRows = [...new Map(
+    [...current, ...retireRows]
+      .filter((row) => row.id !== same?.id && row.trust <= provenance.trust)
+      .map((row) => [row.id, row] as const)
+  ).values()];
+  if (staleRows.length > 0 && input.confirmRemoval !== true) {
+    const removedLines = staleRows.map(factRemovedLine);
+    return {
+      factId: null,
+      retired: 0,
+      inserted: false,
+      needsConfirmation: true,
+      removedLines,
+      message: removalConfirmationMessage(removedLines)
+    };
+  }
   let factId: string;
   let inserted: boolean;
   if (same) {
@@ -391,14 +442,8 @@ export async function replaceActiveLiteralFact(
     inserted = true;
   }
 
-  const retireRows =
-    input.retirePredicate === input.predicate
-      ? current
-      : await listFacts(businessId, input.subjectEntityId, input.retirePredicate);
   const staleIds = [...new Set(
-    [...current, ...retireRows]
-      .filter((row) => row.id !== factId && row.trust <= provenance.trust)
-      .map((row) => row.id)
+    staleRows.filter((row) => row.id !== factId).map((row) => row.id)
   )];
   if (staleIds.length === 0) {
     return { factId, retired: 0, inserted };

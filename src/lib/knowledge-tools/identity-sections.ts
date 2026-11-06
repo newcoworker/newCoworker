@@ -16,6 +16,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { checkRemovalConfirmation } from "@/lib/knowledge-tools/removal-confirm";
 import { patchBusinessConfig } from "@/lib/db/configs";
 import { BUSINESS_CONFIG_IDENTITY_MD_MAX_CHARS } from "@/lib/vault/business-config-markdown-limits";
 import { scheduleLongFormGraphExtract } from "@/lib/memory/schedule-longform-extract";
@@ -284,15 +285,33 @@ export type KnowledgeUpdateArgs = {
   sectionIndex?: number;
   sectionHeading?: string;
   content: string;
+  /**
+   * Explicit owner yes for a replace that removes lines. Absent or false
+   * on such a replace stages the edit instead: the caller gets the
+   * removed lines back and nothing is written. Pure adds (append mode,
+   * or a replace that removes no line) ignore this flag and apply.
+   */
+  confirmRemoval?: boolean;
 };
 
 export type KnowledgeUpdateResult =
   | { ok: true; sections: IdentitySection[]; total_chars: number }
-  | { ok: false; message: string };
+  | { ok: false; message: string }
+  | {
+      ok: false;
+      message: string;
+      needsConfirmation: true;
+      removedLines: string[];
+    };
 
 /**
  * Apply one splice and push it through the identity editor's exact write
  * path: patchBusinessConfig, the KG long-form extract, the vault sync.
+ *
+ * A replace that removes lines from the section body does NOT write
+ * until confirmRemoval is true: the staged result carries the removed
+ * lines, and no patch, KG extract, or vault sync runs. Append mode is a
+ * pure add by construction, so it is unchanged.
  */
 export async function updateBusinessKnowledgeCore(
   businessId: string,
@@ -314,6 +333,39 @@ export async function updateBusinessKnowledgeCore(
           args.content
         );
   if (!spliced.ok) return spliced;
+
+  if (args.mode === "replace") {
+    const beforeSections = splitIdentitySections(identityMd);
+    const afterSections = splitIdentitySections(spliced.next);
+    const beforeSection =
+      args.sectionIndex !== undefined
+        ? beforeSections[args.sectionIndex]
+        : beforeSections.find(
+            (s) =>
+              args.sectionHeading !== undefined &&
+              s.heading?.trim().toLowerCase() === args.sectionHeading.trim().toLowerCase()
+          );
+    const afterSection =
+      args.sectionIndex !== undefined
+        ? afterSections[args.sectionIndex]
+        : afterSections.find(
+            (s) =>
+              args.sectionHeading !== undefined &&
+              s.heading?.trim().toLowerCase() === args.sectionHeading.trim().toLowerCase()
+          );
+    // A successful splice guarantees the section exists in both
+    // documents; the empty fallbacks below are defensive only.
+    const gate = checkRemovalConfirmation(
+      /* c8 ignore next */
+      beforeSection ? sectionBody(beforeSection) : "",
+      /* c8 ignore next */
+      afterSection ? sectionBody(afterSection) : "",
+      args.confirmRemoval === true
+    );
+    if (gate.needsConfirmation) {
+      return { ok: false, message: gate.message, needsConfirmation: true, removedLines: gate.removedLines };
+    }
+  }
 
   await patchConfig(businessId, { identity_md: spliced.next });
   // Same deferred follow-ups as the dashboard identity editor: the KG
