@@ -408,16 +408,13 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
     sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
   if (!affirms(historyNamed)) return false;
   if (affirms(scopedNamed)) return true;
-  // The reply affirms only because a history clock named the slot.
-  if (followUp) return true;
-  if (
-    customerTurnRequestsCalendarEmail(current) ||
-    customerTurnClaimsExistingBooking(current) ||
-    customerTurnSoftBookingAck(current)
-  ) {
-    return false;
-  }
-  return true;
+  // The reply affirms only because a history clock named the slot, and
+  // this turn is still pursuing that booking (a link that will not book,
+  // a booking that failed). A history clock never names the slot for a
+  // calendar-email request, an existing-booking claim, or a soft "I will
+  // book later" ack: historyNamed is false for those turns, so the
+  // !affirms(historyNamed) check above already returned false.
+  return followUp;
 }
 
 /** Day or zone from earlier lines, never their clocks. */

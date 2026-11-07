@@ -344,6 +344,67 @@ describe("availability confirmation guard", () => {
     });
   });
 
+  it("points an unverified time at the booking page when a page URL is known", () => {
+    const withPage = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "unverified",
+        detail: "ambiguous_time",
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(withPage.rewritten).toBe(true);
+    expect(withPage.reason).toBe("ambiguous_time");
+    expect(withPage.reply).toBe(
+      "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open: https://calendly.com/kyp-ads/intro-call"
+    );
+  });
+
+  it("links the booking page from a closed reply when open times exist", () => {
+    const closed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: "2026-10-27T13:00:00.000Z" }, { startIso: "2026-10-27T14:00:00.000Z" }],
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(closed.rewritten).toBe(true);
+    expect(closed.reason).toBe("slot_closed");
+    expect(closed.reply).toContain(
+      "You can book one of those here: https://calendly.com/kyp-ads/intro-call"
+    );
+  });
+
+  it("links the booking page from a closed reply when no open times exist", () => {
+    const closed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [],
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(closed.rewritten).toBe(true);
+    expect(closed.reason).toBe("slot_closed");
+    expect(closed.reply).toContain(
+      "You can see them here: https://calendly.com/kyp-ads/intro-call"
+    );
+  });
+
   it("rewrites when closed evidence happens to list the instant", () => {
     const result = applyAvailabilityEvidence({
       reply: "You're booked for 5pm PST.",
@@ -1109,7 +1170,11 @@ describe("availability guard scoping (audit stack A)", () => {
       "Can you email me your calendar to david@example.com"
     );
     expect(currentCustomerTurn("Owner: 5pm PST\nhello")).toBe("hello");
+    expect(currentCustomerTurn("hello\nOwner: 5pm PST")).toBe("hello");
     expect(currentCustomerTurn("")).toBe("");
+    expect(
+      currentCustomerTurn("Perhaps 5pm PST?\n\nCan you email me your calendar to david@example.com")
+    ).toBe("Can you email me your calendar to david@example.com");
   });
 
   it("does not trigger on a link-only reply to a busy ack with history clocks", () => {

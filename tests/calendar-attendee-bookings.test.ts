@@ -922,4 +922,24 @@ describe("workspace attendee adapters", () => {
       })
     ]);
   });
+
+  it("skips the workspace search entirely when no email or phone identifies the caller", async () => {
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    }));
+    const out = await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: [], email: null },
+      {
+        findLedgerClaim: vi.fn(async () => null),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(out).toEqual([]);
+    expect(searchReadCalendars).not.toHaveBeenCalled();
+  });
 });

@@ -253,20 +253,21 @@ function attendeeIdentifiers(args: {
 function sameWallClock(startIso: string, instant: number, zone: string): boolean {
   const start = new Date(Date.parse(startIso));
   if (!Number.isFinite(start.getTime())) return false;
-  try {
-    const fmt = new Intl.DateTimeFormat("en-CA", {
-      timeZone: zone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit"
-    });
-    return fmt.format(start) === fmt.format(new Date(instant));
-  } catch {
-    return false;
-  }
+  // The zone is always a validated IANA zone here: the guard passes
+  // effective.zone, and the parser only ever sets it from zoneHits or a
+  // business timezone that passed isValidTimeZone. No try/catch: an
+  // invalid zone cannot reach this point, and hiding one would mask a
+  // parser bug as a silent non-match.
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  return fmt.format(start) === fmt.format(new Date(instant));
 }
 
 /** Offset-less provider start ("2026-11-03T10:30:00") read as wall time in the zone. */
@@ -281,6 +282,7 @@ function naiveWallMs(startIso: string, zone: string): number | null {
     Number(m[5]),
     zone
   );
+  /* c8 ignore next -- zonedWallToUtc returns null only for an invalid zone, and the zone here passed isValidTimeZone in the parser */
   return date ? date.getTime() : null;
 }
 
@@ -294,7 +296,9 @@ function existingBookingMatches(
     bookings.some((booking) => {
       const ms = Date.parse(booking.startIso);
       if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
+      /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
       if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
+      /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
       if (zone) {
         const wallMs = naiveWallMs(booking.startIso, zone);
         if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;

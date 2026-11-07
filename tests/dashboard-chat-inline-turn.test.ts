@@ -2559,6 +2559,50 @@ describe("owner analytics asks skip the customer availability guard (audit stack
     expect(res.content).toBe(REPORT);
   });
 
+  it("preserves a how-many-clicked report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] How many people opened it this week?" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves a booking-link-clicks report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the booking link clicks for this week" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves an analytics summary report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the analytics summary for my booking link" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves a link-openers report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the link openers for this week" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
   it("still guards a genuine calendar operational reply", async () => {
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
       textStep("That time works for Dave, you are booked for 5pm PST.")
