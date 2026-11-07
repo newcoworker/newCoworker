@@ -35,6 +35,7 @@ import {
 } from "../_shared/notification_email_list.ts";
 import { oneLineSubject } from "../_shared/email_subject.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
+import { telnyxApiBase } from "../_shared/telnyx_sms_compliance.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { truncateAtWord } from "../_shared/text_truncate.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
@@ -1069,7 +1070,13 @@ serve(async (req: Request) => {
         ? null
         : resolveInternationalFrom(targets.phone, telnyxFrom || null);
       if (alertFrom) body.from = alertFrom;
-      const smsRes = await fetch("https://api.telnyx.com/v2/messages", {
+      // The Telnyx base is overridable so the worker-integration suite can
+      // point this send at its local fake (TELNYX_API_BASE); production
+      // leaves it unset and always hits the real host. A hardcoded host
+      // here sent the once-per-window cap alert at real Telnyx with the
+      // suite's fake key, so it recorded `failed` while every other
+      // operational send (via telnyxSendSms) reached the fake and passed.
+      const smsRes = await fetch(`${telnyxApiBase()}/v2/messages`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${telnyxKey}`,
