@@ -323,6 +323,52 @@ describe("chat credit packs drain FIFO and roll over unspent", () => {
     expect(await unspentCredit(db, businessId)).toBe(10_000_000);
   });
 
+  it("partly-spent grant past its old expiry counts only the unspent remainder", async () => {
+    const businessId = await freshBusiness();
+    await grantChat(db, businessId, 5_000_000);
+    await grantChat(db, businessId, 10_000_000);
+
+    // BA numbers: $22.18 spent on a $10 base with $15 of packs drains
+    // $12.18 FIFO, leaving $2.82 unspent on the second grant.
+    await record(db, businessId, 22_181_233, STANDARD_BASE + 15_000_000);
+    const drained = await grants(db, businessId);
+    expect(Number(drained[0].credit_micros)).toBe(0);
+    expect(Number(drained[1].credit_micros)).toBe(2_818_767);
+
+    // Both grants now cross the old 30-day expiry: the $5 grant is fully
+    // spent, the $10 grant is partly spent. Legacy rows carry a real
+    // expires_at; one-time purchases store NULL, so set it directly.
+    const { error } = await db
+      .from("chat_spend_credit_grants")
+      .update({ expires_at: daysFromNow(-40) })
+      .eq("id", drained[0].id);
+    if (error) throw new Error(error.message);
+    const { error: error2 } = await db
+      .from("chat_spend_credit_grants")
+      .update({ expires_at: daysFromNow(-1) })
+      .eq("id", drained[1].id);
+    if (error2) throw new Error(error2.message);
+
+    // Only the unspent remainder counts: the $12.18 already spent must
+    // never count twice, in this period or the next.
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(15_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(2_818_767);
+    expect(await activeCredit(db, businessId, NEXT_PERIOD)).toBe(2_818_767);
+    const rows = await grants(db, businessId);
+    expect(Number(rows[0].credit_micros)).toBe(0);
+    expect(Number(rows[1].credit_micros)).toBe(2_818_767);
+
+    // Next period: $12.00 of spend drains $2.00 of the past-expiry
+    // remainder, leaving $0.82, and the period cap stays $12.82.
+    await record(db, businessId, 12_000_000, STANDARD_BASE + 2_818_767, NEXT_PERIOD);
+    const state = await spendState(db, businessId, NEXT_PERIOD);
+    expect(Number(state?.spend_micros)).toBe(12_000_000);
+    expect(Number(state?.bonus_spend_micros)).toBe(2_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(818_767);
+    expect(await activeCredit(db, businessId, NEXT_PERIOD)).toBe(2_818_767);
+    expect(state?.fuse_tripped_at).toBeNull();
+  });
+
   it("1-arg active credit resolves the current window from the subscription", async () => {
     const businessId = await seedBusiness(db, "Chat credit pack drain");
     // Anchor 10 days ago: the active month-window is the anchor itself
