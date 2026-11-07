@@ -360,8 +360,8 @@ export function currentCustomerTurn(customerText: string): string {
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
 const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|call|visit|spot)\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
-const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi'?ll book\b|\bi will book\b/i;
+  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot|(?:a|an|the|my|this|that|your)\s+(?:[a-z]+\s+)?call)\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
 export function customerTurnRequestsCalendarEmail(text: string): boolean {
@@ -380,6 +380,23 @@ export function customerTurnClaimsExistingBooking(text: string): boolean {
 /** True when this turn is a soft "I will book later" acknowledgement. */
 export function customerTurnSoftBookingAck(text: string): boolean {
   return SOFT_BOOKING_ACK_RE.test(text);
+}
+
+/**
+ * True when this turn says the customer already has the booking link and
+ * reports no problem with it ("I already got the link"). A turn that also
+ * says the link will not book ("I already have the link, it will not
+ * book") is still a follow-up: the link failed, so the history clock
+ * stays (cursor/bugbot claim-regex-skips-real-follow-ups). The link on
+ * its own is not pursuit: "I already got the link" plus a link-only
+ * reply must not look like a slot confirmation (cursor/bugbot
+ * link-ack-retriggers-history-clock-guard).
+ */
+const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
+const LINK_FAILURE_RE =
+  /\b(will not|won'?t|can'?t|couldn'?t|doesn'?t|didn'?t|isn'?t|failed|broken|not working|not book)\b/i;
+export function customerTurnAlreadyHasLink(text: string): boolean {
+  return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
 }
 
 /**
@@ -410,13 +427,17 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   // the earlier booking ask. A soft "I'll book later" ack, a
   // calendar-email request, and an existing-booking claim all contain
   // "book" or "link" ("I'll book it later", "email me the calendar
-  // link") but are not follow-ups: a history clock must not name the
-  // slot for them (lupe/correctness/follow-up-regex-defeats-ack-exemption).
+  // link") but are not follow-ups, and neither is a turn that already
+  // has the link with no problem reported ("I already got the link"):
+  // a history clock must not name the slot for them
+  // (lupe/correctness/follow-up-regex-defeats-ack-exemption,
+  // cursor/bugbot link-ack-retriggers-history-clock-guard).
   const followUp =
     BOOKING_FOLLOW_UP_RE.test(current) &&
     !customerTurnRequestsCalendarEmail(current) &&
     !customerTurnSoftBookingAck(current) &&
-    !customerTurnClaimsExistingBooking(current);
+    !customerTurnClaimsExistingBooking(current) &&
+    !customerTurnAlreadyHasLink(current);
   const historyNamed = scopedNamed || (followUp && hasClock(customerText));
   const affirms = (named: boolean): boolean =>
     sentences(reply).some((sentence) => sentenceAffirms(sentence, named));

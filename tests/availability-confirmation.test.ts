@@ -6,6 +6,7 @@ import {
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
   currentCustomerTurn,
+  customerTurnAlreadyHasLink,
   customerTurnClaimsExistingBooking,
   customerTurnRequestsCalendarEmail,
   customerTurnSoftBookingAck,
@@ -1194,14 +1195,19 @@ describe("availability guard scoping (audit stack A)", () => {
     ).toBe(false);
     // "I'll book it later" contains "book", so the follow-up regex used
     // to promote the history clock anyway (lupe/correctness/
-    // follow-up-regex-defeats-ack-exemption).
+    // follow-up-regex-defeats-ack-exemption). The iOS smart apostrophe
+    // counts too (cursor/bugbot soft-ack-misses-ios-apostrophes).
     expect(customerTurnSoftBookingAck("I'll book it later")).toBe(true);
     expect(customerTurnSoftBookingAck("I will book later")).toBe(true);
+    expect(customerTurnSoftBookingAck("I’ll book it later")).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI'll book it later")
     ).toBe(false);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI will book later")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI’ll book it later")
     ).toBe(false);
   });
 
@@ -1256,6 +1262,12 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already got a slot")).toBe(true);
+    // "call" counts only as a booked call, not as "call me"
+    // (cursor/bugbot call-window-false-claims-existing-booking).
+    expect(customerTurnClaimsExistingBooking("I already have your number can you call me")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a call")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got the call")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a phone call")).toBe(true);
   });
 
   it("still triggers when the reply itself names and affirms a clock", () => {
@@ -1301,6 +1313,22 @@ describe("availability guard scoping (audit stack A)", () => {
         "That link will not book."
       )
     ).toBe(false);
+    // A turn that already has the link, with no problem reported, is
+    // not a follow-up (cursor/bugbot
+    // link-ack-retriggers-history-clock-guard) — but one that also says
+    // the link will not book still is (cursor/bugbot
+    // claim-regex-skips-real-follow-ups).
+    expect(customerTurnAlreadyHasLink("I already got the link")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, it will not book")).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already have the link, it will not book."
+      )
+    ).toBe(true);
   });
 
   it("uses truthful self-serve copy, never a team handoff", () => {
