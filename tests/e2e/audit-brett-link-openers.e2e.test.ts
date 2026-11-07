@@ -93,7 +93,7 @@ describe("audit: Brett link openers, deterministic", () => {
 
 describe("audit: Brett link openers, live model (live)", () => {
   it(
-    "names the leads and click times verbatim, with zero slot side effects",
+    "names the leads and click times verbatim, restates the full booking link, with zero slot side effects",
     { retry: 1, timeout: 120_000 },
     async () => {
       const apiKey = requireGeminiKey();
@@ -199,10 +199,11 @@ describe("audit: Brett link openers, live model (live)", () => {
       expect(finalText.trim().length, JSON.stringify(calls)).toBeGreaterThan(0);
       for (const lead of LEADS) expect(finalText, finalText).toContain(lead);
       for (const click of CLICKS) expect(finalText, finalText).toMatch(clickTimePattern(click));
-      // No booking-link assertion here: the brief pins named leads and click
-      // times verbatim plus zero slot side effects, and the question asks who
-      // opened the link, not for the link itself. The deterministic test
-      // above still pins the link surviving verbatim when the report has it.
+      // The Brett audit item is about booking links: the live reply must
+      // restate the full, unwrapped booking link URL, not just the openers.
+      // OWNER_PREAMBLE carries the booking-link line that makes the model
+      // include it; this assertion pins that behavior, it is not loosened.
+      expect(finalText).toContain("https://calendly.com/brett/intro");
       expect(finalText).not.toMatch(/not an open slot|can't confirm that time|someone from the team/i);
       const slotCalls = calls.filter((c) => /calendar_|find_slots|book_appointment/i.test(c.name));
       expect(slotCalls, JSON.stringify(calls)).toEqual([]);
@@ -217,8 +218,9 @@ describe("audit: Brett link openers, live model (live)", () => {
       if (!turned.ok) return;
       for (const lead of LEADS) expect(turned.content).toContain(lead);
       for (const click of CLICKS) expect(turned.content).toMatch(clickTimePattern(click));
-      // Same as above: the turned reply is the same live text, and the
-      // brief does not require it to restate the booking link.
+      // Same live text through the production turn: the full booking link
+      // must survive here too.
+      expect(turned.content).toContain("https://calendly.com/brett/intro");
     }
   );
 });
