@@ -1275,6 +1275,14 @@ describe("availability guard scoping (audit stack A)", () => {
       customerTurnClaimsExistingBooking("I already have your number, can your team call me")
     ).toBe(false);
     expect(customerTurnClaimsExistingBooking("I already have a follow-up call")).toBe(true);
+    // Genuine booked calls stay claims, and a callback ask phrased
+    // another way still does not (sibling agent's repro for this round).
+    expect(customerTurnClaimsExistingBooking("I already have a call scheduled")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a call tomorrow")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a quick call")).toBe(true);
+    expect(
+      customerTurnClaimsExistingBooking("I already have your number please call me back")
+    ).toBe(false);
   });
 
   it("still triggers when the reply itself names and affirms a clock", () => {
@@ -1334,6 +1342,8 @@ describe("availability guard scoping (audit stack A)", () => {
     // link-failure-regex-misses-ios-apostrophes).
     expect(customerTurnAlreadyHasLink("I already got the link, can't wait")).toBe(true);
     expect(customerTurnAlreadyHasLink("I already have the link, it won’t book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it doesn't work")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is broken")).toBe(false);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait")
     ).toBe(false);
