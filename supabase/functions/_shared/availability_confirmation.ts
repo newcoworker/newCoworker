@@ -407,11 +407,18 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * too (cursor/bugbot link-failure-regex-misses-ios-apostrophes), and
  * the list covers the uncontracted and past-tense forms ("cannot",
  * "did not load", "hasn't/haven't loaded", "never loaded" —
- * cursor/bugbot link-failure-regex-misses-real-failures).
+ * cursor/bugbot link-failure-regex-misses-real-failures). "doesn't
+ * book" and "isn't loading/opening/loaded" are failures too
+ * (cursor/bugbot link-failure-regex-skips-real-reports): those
+ * contractions take "it"/"the link" as subject, so unlike "I
+ * haven't booked yet" (a status statement) they have no intent
+ * reading. "didn't book" counts as well, erring fail-safe: "it
+ * didn't book" is a failure report, and "I didn't book yet" keeping
+ * the clock is an accepted over-check in the safe direction.
  */
 const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
 const LINK_FAILURE_RE =
-  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:working|loading|opening)\b|\bnot (?:working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
+  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:working|loading|opening|loaded)\b|\bnot (?:working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
 export function customerTurnAlreadyHasLink(text: string): boolean {
   return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
 }

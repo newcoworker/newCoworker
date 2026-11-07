@@ -1369,6 +1369,7 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnAlreadyHasLink("I already got the link, it didn't book")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't loading")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't opening")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't loaded")).toBe(false);
     expect(
       replyNeedsAvailabilityCheck(
         "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
