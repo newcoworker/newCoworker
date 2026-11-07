@@ -923,6 +923,36 @@ describe("workspace attendee adapters", () => {
     ]);
   });
 
+  it("does not pass a display name to the workspace search", async () => {
+    // cursor/bugbot workspace-search-matches-on-display-name: the step-3
+    // search used to receive the lead's display name, so an unrelated
+    // event titled with that name counted as the lead's booking.
+    // AttendeeIdentifiers.name is a ledger fallback key only and must
+    // never match provider data; phone digits and email identify the
+    // caller here. The Tony hit above still matches on the phone digits
+    // in the event text.
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    }));
+    await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: ["+17788919520"], email: null, name: "Tony Buzinski" },
+      {
+        findLedgerClaim: vi.fn(async () => null),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ email: null, phone: ["+17788919520"], days: 30 })
+    );
+    expect("name" in (searchReadCalendars.mock.calls[0][1] as Record<string, unknown>)).toBe(false);
+  });
+
   it("skips the workspace search entirely when no email or phone identifies the caller", async () => {
     const searchReadCalendars = vi.fn(async () => ({
       events: [],

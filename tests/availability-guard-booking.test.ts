@@ -665,6 +665,35 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
     expect(findSlots).not.toHaveBeenCalled();
   });
 
+  it("does not pass a bare 'I already have your number' off as an existing-booking claim", async () => {
+    // cursor/bugbot broad-claim-passes-any-booking: the old claim regex
+    // matched "I already have" with no booking object, so "That time
+    // works" skipped the slot check whenever the lead held any future
+    // booking. The claim now needs a booking object, so the reply is
+    // rewritten as unparsed instead of passing on a booking it never
+    // claimed.
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "That time works",
+        customerText: "I already have your number",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("ambiguous_or_unparsed");
+  });
+
   it("passes a claimed booking with no identity straight through, no lookup", async () => {
     const findSlots = vi.fn(closedSlots());
     const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);

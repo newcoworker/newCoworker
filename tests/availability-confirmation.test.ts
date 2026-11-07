@@ -1245,6 +1245,17 @@ describe("availability guard scoping (audit stack A)", () => {
         "Perhaps 5pm PST?\nI already booked an appointment"
       )
     ).toBe(false);
+    // A bare "have" / "got" / "made" with no booking object is not a
+    // claim: "I already have your number" must not let any upcoming
+    // booking through the no-instant pass (cursor/bugbot
+    // broad-claim-passes-any-booking).
+    expect(customerTurnClaimsExistingBooking("I already have your number")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already got the link")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a question")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already made dinner plans")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got a slot")).toBe(true);
   });
 
   it("still triggers when the reply itself names and affirms a clock", () => {

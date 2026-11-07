@@ -719,9 +719,14 @@ export async function findUpcomingBookingsForAttendee(
   if (ids.email?.includes("@") || hasPhone) {
     try {
       const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
+      // No name: AttendeeIdentifiers.name is a ledger fallback key only
+      // and must never match provider data. A display-name hit would
+      // attribute an unrelated event ("Tony — staff meeting") to the lead
+      // (cursor/bugbot workspace-search-matches-on-display-name). Phone
+      // digits and email are the identifiers here; the guard path never
+      // passes a name at all.
       const found = await search(businessId, {
         email: ids.email,
-        name: ids.name ?? null,
         phone: ids.phones,
         days: WORKSPACE_ATTENDEE_SEARCH_DAYS
       });

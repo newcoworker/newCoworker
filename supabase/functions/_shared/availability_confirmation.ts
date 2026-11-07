@@ -360,7 +360,7 @@ export function currentCustomerTurn(customerText: string): string {
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
 const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (made|booked|scheduled|have|got)\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b|\bi already made an appointment\b/i;
+  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|call|visit|spot)\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
 const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi'?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
@@ -368,7 +368,11 @@ export function customerTurnRequestsCalendarEmail(text: string): boolean {
   return CALENDAR_EMAIL_REQUEST_RE.test(text);
 }
 
-/** True when this turn says the customer already holds a booking. */
+/** True when this turn says the customer already holds a booking. A bare
+ * "have" / "got" / "made" with no booking object ("I already have your
+ * number", "I already got the link") is not a claim: without the object
+ * the no-instant pass would let any upcoming booking through
+ * (cursor/bugbot broad-claim-passes-any-booking). */
 export function customerTurnClaimsExistingBooking(text: string): boolean {
   return EXISTING_BOOKING_CLAIM_RE.test(text);
 }
