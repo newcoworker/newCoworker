@@ -878,4 +878,101 @@ describe("workspace attendee adapters", () => {
       )
     ).resolves.toEqual([]);
   });
+
+  it("finds a phone-only texter's calendar-origin booking in the workspace search", async () => {
+    // Tony Buzinski, Nov 3 2026: SMS texter, no email on file, appointment
+    // created on the calendar (no ledger row). The workspace search is the
+    // only layer that can see it, matched on the phone digits in the event.
+    const tonyHit = {
+      id: "91c2df52-4d39-4024-91dd-733c4f4a3225",
+      title: "Intro call with Tony Buzinski",
+      start: "2026-11-03T16:30:00.000Z",
+      end: "2026-11-03T17:00:00.000Z",
+      allDay: false,
+      attendees: [{ name: "Tony Buzinski", email: null }],
+      description: "Call Tony at +15555550142",
+      location: "",
+      calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
+    };
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [tonyHit],
+      incomplete: false,
+      unreadable: false
+    }));
+    const out = await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: ["+15555550142"], email: null },
+      {
+        findLedgerClaim: vi.fn(async () => null),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ phone: ["+15555550142"], days: 30 })
+    );
+    expect(out).toEqual([
+      expect.objectContaining({
+        provider: "google",
+        source: "external",
+        eventId: "91c2df52-4d39-4024-91dd-733c4f4a3225",
+        startIso: "2026-11-03T16:30:00.000Z"
+      })
+    ]);
+  });
+
+  it("does not pass a display name to the workspace search", async () => {
+    // cursor/bugbot workspace-search-matches-on-display-name: the step-3
+    // search used to receive the lead's display name, so an unrelated
+    // event titled with that name counted as the lead's booking.
+    // AttendeeIdentifiers.name is a ledger fallback key only and must
+    // never match provider data; phone digits and email identify the
+    // caller here. The Tony hit above still matches on the phone digits
+    // in the event text.
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    }));
+    await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: ["+15555550142"], email: null, name: "Tony Buzinski" },
+      {
+        findLedgerClaim: vi.fn(async () => null),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ email: null, phone: ["+15555550142"], days: 30 })
+    );
+    const calls = searchReadCalendars.mock.calls as unknown as Array<
+      [string, Record<string, unknown>]
+    >;
+    expect("name" in calls[0][1]).toBe(false);
+  });
+
+  it("skips the workspace search entirely when no email or phone identifies the caller", async () => {
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    }));
+    const out = await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: [], email: null },
+      {
+        findLedgerClaim: vi.fn(async () => null),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(out).toEqual([]);
+    expect(searchReadCalendars).not.toHaveBeenCalled();
+  });
 });

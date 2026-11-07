@@ -2541,3 +2541,79 @@ describe("runInlineChatTurn, maxToolSteps", () => {
     expect(chatStepClamped).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("owner analytics asks skip the customer availability guard (audit stack A)", () => {
+  const REPORT =
+    "Here is who opened your booking link this past week:\n" +
+    "Allie Form opened it on Nov 2 at 3:15 PM, Celia Pug opened it on Nov 4 at 10:02 AM.\n" +
+    "Book here: https://calendly.com/brett/intro";
+
+  it("preserves a link-openers report verbatim, with its timestamps and link", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Who has opened my booking link this past week?" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves a how-many-clicked report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] How many people opened it this week?" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves a booking-link-clicks report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the booking link clicks for this week" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves an analytics summary report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the analytics summary for my booking link" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("preserves a link-openers report verbatim", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Show me the link openers for this week" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+
+  it("still guards a genuine calendar operational reply", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("That time works for Dave, you are booked for 5pm PST.")
+    );
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] Tell Dave that 5pm works for him" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("That time works for Dave");
+    expect(res.content).toContain("booking page");
+  });
+});
