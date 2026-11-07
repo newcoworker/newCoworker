@@ -950,7 +950,10 @@ describe("workspace attendee adapters", () => {
       BIZ,
       expect.objectContaining({ email: null, phone: ["+17788919520"], days: 30 })
     );
-    expect("name" in (searchReadCalendars.mock.calls[0][1] as Record<string, unknown>)).toBe(false);
+    const calls = searchReadCalendars.mock.calls as unknown as Array<
+      [string, Record<string, unknown>]
+    >;
+    expect("name" in calls[0][1]).toBe(false);
   });
 
   it("skips the workspace search entirely when no email or phone identifies the caller", async () => {
