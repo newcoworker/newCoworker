@@ -1344,6 +1344,26 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnAlreadyHasLink("I already have the link, it won’t book")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already got the link, it doesn't work")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already have the link, it is broken")).toBe(false);
+    // A negation must immediately govern a link/book verb: "can't wait
+    // to book" and availability phrasing are acks, not failures
+    // (cursor/bugbot link-failure-regex-over-matches-acknowledgements).
+    expect(customerTurnAlreadyHasLink("I already got the link, can't wait to book")).toBe(true);
+    expect(
+      customerTurnAlreadyHasLink("I already have the link, I can't do Tuesday but I can book Thursday")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait to book")
+    ).toBe(false);
+    // Uncontracted and past-tense failures still count (cursor/bugbot
+    // link-failure-regex-misses-real-failures).
+    expect(customerTurnAlreadyHasLink("I already have the link, it cannot open")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it never loaded")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it hasn't loaded")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it didn't load")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it has not loaded")).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already have the link, it cannot open")
+    ).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait")
     ).toBe(false);
