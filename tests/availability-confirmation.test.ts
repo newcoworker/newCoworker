@@ -1361,6 +1361,20 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnAlreadyHasLink("I already got the link, it hasn't loaded")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already got the link, it didn't load")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already got the link, it has not loaded")).toBe(false);
+    // Contracted failure forms count wherever the uncontracted form
+    // does: "doesn't book" like "does not book", "isn't loading" /
+    // "isn't opening" like "isn't working" (cursor/bugbot
+    // link-failure-regex-skips-real-reports).
+    expect(customerTurnAlreadyHasLink("I already got the link, it doesn't book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it didn't book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it isn't loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it isn't opening")).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, it doesn't book."
+      )
+    ).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already have the link, it cannot open")
     ).toBe(true);
