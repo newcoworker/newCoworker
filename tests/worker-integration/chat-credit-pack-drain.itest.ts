@@ -338,11 +338,17 @@ describe("chat credit packs drain FIFO and roll over unspent", () => {
   });
 
   it("refund clawback past the remaining balance shrinks the current period bonus", async () => {
-    const businessId = await freshBusiness();
+    const businessId = await seedBusiness(db, "Chat credit pack drain");
+    // Anchor 10 days ago: the active month-window is the anchor itself
+    // (window 0 echoes it verbatim), so spend keyed there is current and
+    // the clawback's current-period bonus shrink can see it. Recording at
+    // the fixed PERIOD would put the drained bonus in a past period, which
+    // the clawback deliberately leaves alone.
+    const anchor = await seedActiveSubscription(db, businessId);
     const sessionId = `cs_${randomUUID()}`;
     await grantChat(db, businessId, 5_000_000, sessionId);
-    await record(db, businessId, 12_000_000, STANDARD_BASE + 5_000_000);
-    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(2_000_000);
+    await record(db, businessId, 12_000_000, STANDARD_BASE + 5_000_000, anchor);
+    expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(2_000_000);
     expect(await unspentCredit(db, businessId)).toBe(3_000_000);
 
     // $4.00 cumulative refund against $3.00 remaining: $1.00 was already
@@ -352,24 +358,28 @@ describe("chat credit packs drain FIFO and roll over unspent", () => {
     expect(Number(result.credit_micros_clawed_back)).toBe(3_000_000);
     expect(Number(result.credit_micros_after)).toBe(0);
     expect(Number(result.bonus_micros_reduced)).toBe(1_000_000);
-    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(1_000_000);
     expect(await unspentCredit(db, businessId)).toBe(0);
     // Post-clawback period credit is the $1.00 of bonus left, no phantom.
-    expect(await activeCredit(db, businessId, PERIOD)).toBe(1_000_000);
+    expect(await activeCredit(db, businessId, anchor)).toBe(1_000_000);
   });
 
   it("partial clawback inside the remaining balance leaves the bonus alone", async () => {
-    const businessId = await freshBusiness();
+    const businessId = await seedBusiness(db, "Chat credit pack drain");
+    // Same current-window anchoring as the full-clawback test above: the
+    // bonus under test must live in the period the clawback resolves, or
+    // the test would pass vacuously with the spend in a past period.
+    const anchor = await seedActiveSubscription(db, businessId);
     const sessionId = `cs_${randomUUID()}`;
     await grantChat(db, businessId, 5_000_000, sessionId);
-    await record(db, businessId, 11_000_000, STANDARD_BASE + 5_000_000);
-    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(1_000_000);
+    await record(db, businessId, 11_000_000, STANDARD_BASE + 5_000_000, anchor);
+    expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(1_000_000);
 
     const result = await voidGrant(db, sessionId, 2_000_000);
     expect(result.ok).toBe(true);
     expect(Number(result.credit_micros_after)).toBe(2_000_000);
     expect(Number(result.bonus_micros_reduced)).toBe(0);
-    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(1_000_000);
     expect(await unspentCredit(db, businessId)).toBe(2_000_000);
   });
 });

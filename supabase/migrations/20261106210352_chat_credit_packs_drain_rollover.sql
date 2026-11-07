@@ -255,14 +255,17 @@ $$;
 -- 6) Active chat credit for a period: drained bonus + unspent.
 --    The 1-arg form keeps working for already-deployed vps/chat-worker and
 --    Deno edge functions (it delegates to the 2-arg form with a null period,
---    which resolves the active window from the subscription). No expires_at
+--    which resolves the active window from the subscription). The 2-arg form
+--    takes NO default: with both overloads present, a default makes 1-arg
+--    calls ambiguous in PostgREST ("Could not choose the best candidate
+--    function") and breaks every 1-arg caller. No expires_at
 --    filter: AI credit never expires. Kept as an overload rather than a DROP
 --    because owner_chat_release_fuse_after_credit_pack depends on the 1-arg
 --    signature; dropping it would need CASCADE through the grant RPC.
 -- ---------------------------------------------------------------------------
 create or replace function public.chat_active_credit_micros(
   p_business_id uuid,
-  p_period_start timestamptz default null
+  p_period_start timestamptz
 )
 returns bigint
 language plpgsql
@@ -293,7 +296,7 @@ end;
 $$;
 
 comment on function public.chat_active_credit_micros(uuid, timestamptz) is
-  'Active AI credit for a business: bonus_spend_micros already drained into the period plus unvoided unspent credit_micros. The two piles sum to the same total before and after a drain, so base + this value is the period effective cap and never shrinks as spend drains grants. No expiry filter: unused AI credit rolls over indefinitely. p_period_start defaults to the active month-window from subscriptions.stripe_current_period_start.';
+  'Active AI credit for a business: bonus_spend_micros already drained into the period plus unvoided unspent credit_micros. The two piles sum to the same total before and after a drain, so base + this value is the period effective cap and never shrinks as spend drains grants. No expiry filter: unused AI credit rolls over indefinitely. p_period_start is required (no default): with the 1-arg overload present, a default would make 1-arg PostgREST calls ambiguous ("Could not choose the best candidate function") and break every 1-arg caller. The 1-arg form resolves the period from the active month-window in subscriptions.stripe_current_period_start and delegates here with null.';
 
 revoke execute on function public.chat_active_credit_micros(uuid, timestamptz) from public;
 grant execute on function public.chat_active_credit_micros(uuid, timestamptz) to service_role;
