@@ -51,7 +51,7 @@ const SEND_EMAIL_DECLARATION: GeminiFunctionDeclaration = {
   description:
     "Send a plain text email from the business mailbox. Use it when the texter asks you to email them something, such as the calendar or booking page.",
   parameters: {
-    type: "OBJECT",
+    type: "object",
     properties: {
       toEmail: { type: "STRING", description: "Recipient email address." },
       subject: { type: "STRING", description: "Email subject." },
@@ -127,7 +127,7 @@ async function davidTurn(sendEmailOk: boolean): Promise<{
   for (const call of emailCalls) {
     const args = call.args as unknown as SendEmailCall;
     calls.push(args);
-    contents.push(first.modelContent);
+    if (first.modelContent) contents.push(first.modelContent);
     contents.push(
       buildFunctionResponseContent([
         {
