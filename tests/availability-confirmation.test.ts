@@ -1268,6 +1268,13 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnClaimsExistingBooking("I already have a call")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already got the call")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already have a phone call")).toBe(true);
+    // A callback ask is not a booked call, and a hyphenated booking
+    // type is one: the call noun must sit right after the claim verb
+    // (cursor/bugbot call-claim-pattern-still-misfires).
+    expect(
+      customerTurnClaimsExistingBooking("I already have your number, can your team call me")
+    ).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a follow-up call")).toBe(true);
   });
 
   it("still triggers when the reply itself names and affirms a clock", () => {
@@ -1320,6 +1327,22 @@ describe("availability guard scoping (audit stack A)", () => {
     // claim-regex-skips-real-follow-ups).
     expect(customerTurnAlreadyHasLink("I already got the link")).toBe(true);
     expect(customerTurnAlreadyHasLink("I already have the link, it will not book")).toBe(false);
+    // A bare contraction is not a link problem: "can't wait" is
+    // excitement, not a failed link (cursor/bugbot
+    // link-failure-regex-matches-casual-contractions). And a curly
+    // apostrophe must still count as a failure (cursor/bugbot
+    // link-failure-regex-misses-ios-apostrophes).
+    expect(customerTurnAlreadyHasLink("I already got the link, can't wait")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, it won’t book")).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already have the link, it won’t book."
+      )
+    ).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link")
     ).toBe(false);

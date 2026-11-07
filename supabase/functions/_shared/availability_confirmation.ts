@@ -360,7 +360,7 @@ export function currentCustomerTurn(customerText: string): string {
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
 const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot|(?:a|an|the|my|this|that|your)\s+(?:[a-z]+\s+)?call)\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
 const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
@@ -372,7 +372,11 @@ export function customerTurnRequestsCalendarEmail(text: string): boolean {
  * "have" / "got" / "made" with no booking object ("I already have your
  * number", "I already got the link") is not a claim: without the object
  * the no-instant pass would let any upcoming booking through
- * (cursor/bugbot broad-claim-passes-any-booking). */
+ * (cursor/bugbot broad-claim-passes-any-booking). "call" counts as the
+ * object only as the noun phrase right after the claim verb ("I already
+ * have a call", "a follow-up call"): a later callback ask ("can your
+ * team call me") is not a booking (cursor/bugbot
+ * call-claim-pattern-still-misfires). */
 export function customerTurnClaimsExistingBooking(text: string): boolean {
   return EXISTING_BOOKING_CLAIM_RE.test(text);
 }
@@ -390,11 +394,16 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * stays (cursor/bugbot claim-regex-skips-real-follow-ups). The link on
  * its own is not pursuit: "I already got the link" plus a link-only
  * reply must not look like a slot confirmation (cursor/bugbot
- * link-ack-retriggers-history-clock-guard).
+ * link-ack-retriggers-history-clock-guard). A failure word only counts
+ * when it governs the link or booking ("will not book", "does not
+ * work", "cannot open"): a bare contraction ("can't wait") is not a
+ * problem (cursor/bugbot link-failure-regex-matches-casual-
+ * contractions). Contractions accept the iOS curly apostrophe too
+ * (cursor/bugbot link-failure-regex-misses-ios-apostrophes).
  */
 const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
 const LINK_FAILURE_RE =
-  /\b(will not|won'?t|can'?t|couldn'?t|doesn'?t|didn'?t|isn'?t|failed|broken|not working|not book)\b/i;
+  /\b(?:will not|won['’]?t|can['’]?t|couldn['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|not|never)\b[^.?!]{0,30}\b(?:book(?:ing|ed)?|work(?:ing|s|ed)?|open(?:ing|ed|s)?|load(?:ing|s)?)\b|\b(?:failed|broken)\b/i;
 export function customerTurnAlreadyHasLink(text: string): boolean {
   return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
 }
