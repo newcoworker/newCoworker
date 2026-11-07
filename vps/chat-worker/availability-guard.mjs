@@ -36,7 +36,13 @@ function sentences(text) {
 export function mightConfirmTime(reply, customerText) {
   if (typeof reply !== "string" || reply.trim().length === 0) return false;
   // Mirror of the canonical guard's scoping: only the CURRENT customer
-  // turn can name the slot, a clock from an earlier line never counts.
+  // turn can name the slot, except when it is still pursuing an earlier
+  // booking ask ("that link will not book") — then a clock from an
+  // earlier line names the slot, exactly as replyNeedsAvailabilityCheck
+  // does (lupe/correctness/worker-predicate-misses-follow-up). The
+  // predicate stays a superset: it may route a reply to the canonical
+  // guard that the guard then clears, but it must never skip one the
+  // guard would check.
   const lines = String(customerText ?? "")
     .split("\n")
     .map((line) => line.trim())
@@ -48,8 +54,10 @@ export function mightConfirmTime(reply, customerText) {
     break;
   }
   if (!current) current = lines[lines.length - 1] ?? "";
+  const followsUp = /\blink\b|\bbook\b/i.test(current);
+  const namedSource = followsUp ? String(customerText ?? "") : current;
   const named =
-    CLOCK_RE.test(`${reply}\n${current}`) || /\btime\b/i.test(`${reply}\n${current}`);
+    CLOCK_RE.test(`${reply}\n${namedSource}`) || /\btime\b/i.test(`${reply}\n${namedSource}`);
   return sentences(reply).some((sentence) => {
     if (sentence.endsWith("?")) return false;
     if (LINK_RE.test(sentence) && named) return true;

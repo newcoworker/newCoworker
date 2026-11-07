@@ -402,7 +402,17 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
   const current = currentCustomerTurn(customerText);
   const scopedNamed = hasClock(current) || hasClock(reply);
-  const followUp = BOOKING_FOLLOW_UP_RE.test(current);
+  // A "link"/"book" turn is a follow-up only when it is still pursuing
+  // the earlier booking ask. A soft "I'll book later" ack, a
+  // calendar-email request, and an existing-booking claim all contain
+  // "book" or "link" ("I'll book it later", "email me the calendar
+  // link") but are not follow-ups: a history clock must not name the
+  // slot for them (lupe/correctness/follow-up-regex-defeats-ack-exemption).
+  const followUp =
+    BOOKING_FOLLOW_UP_RE.test(current) &&
+    !customerTurnRequestsCalendarEmail(current) &&
+    !customerTurnSoftBookingAck(current) &&
+    !customerTurnClaimsExistingBooking(current);
   const historyNamed = scopedNamed || (followUp && hasClock(customerText));
   const affirms = (named: boolean): boolean =>
     sentences(reply).some((sentence) => sentenceAffirms(sentence, named));

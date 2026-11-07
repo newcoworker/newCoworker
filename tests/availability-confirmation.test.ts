@@ -55,6 +55,13 @@ describe("availability confirmation guard", () => {
       ["That time works, I'll send a Zoom link.", ASK],
       ["You're booked for 5pm PST.", "yes"],
       ["Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", ASK], // pragma: allowlist secret
+      // Follow-up link against an earlier requested time: the canonical
+      // guard checks it, so the box predicate must route it there too
+      // (lupe/correctness/worker-predicate-misses-follow-up).
+      [
+        "Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", // pragma: allowlist secret
+        "Perhaps 5pm PST?\nThat link will not book."
+      ],
       ["What time works for you?", ASK],
       ["Hello, how can I help?", "Hi"]
     ];
@@ -1185,6 +1192,17 @@ describe("availability guard scoping (audit stack A)", () => {
         "Perhaps 5pm PST?\nI will. Been busy"
       )
     ).toBe(false);
+    // "I'll book it later" contains "book", so the follow-up regex used
+    // to promote the history clock anyway (lupe/correctness/
+    // follow-up-regex-defeats-ack-exemption).
+    expect(customerTurnSoftBookingAck("I'll book it later")).toBe(true);
+    expect(customerTurnSoftBookingAck("I will book later")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI'll book it later")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI will book later")
+    ).toBe(false);
   });
 
   it("does not trigger on a calendar-email request with history clocks", () => {
@@ -1200,6 +1218,16 @@ describe("availability guard scoping (audit stack A)", () => {
         "Perhaps 5pm PST?\nCan you email me your calendar to david@example.com"
       )
     ).toBe(false);
+    // "email me the calendar link" contains "link", so the follow-up
+    // regex used to promote the history clock anyway (lupe/correctness/
+    // follow-up-regex-defeats-ack-exemption).
+    expect(customerTurnRequestsCalendarEmail("email me the calendar link")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        LINK_REPLY,
+        "Perhaps 5pm PST?\nemail me the calendar link"
+      )
+    ).toBe(false);
   });
 
   it("does not trigger on an existing-booking claim with no clock in the reply", () => {
@@ -1208,6 +1236,13 @@ describe("availability guard scoping (audit stack A)", () => {
       replyNeedsAvailabilityCheck(
         "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789",
         "Perhaps 5pm PST?\ni already made an appointment"
+      )
+    ).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already booked an appointment")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        "Perhaps 5pm PST?\nI already booked an appointment"
       )
     ).toBe(false);
   });
@@ -1236,6 +1271,21 @@ describe("availability guard scoping (audit stack A)", () => {
     ).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "That link will not book."
+      )
+    ).toBe(false);
+    // The box pre-filter must route the same follow-up to the canonical
+    // guard instead of sending it unguarded (lupe/correctness/
+    // worker-predicate-misses-follow-up).
+    expect(
+      mightConfirmTime(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nThat link will not book."
+      )
+    ).toBe(true);
+    expect(
+      mightConfirmTime(
         "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
         "That link will not book."
       )
