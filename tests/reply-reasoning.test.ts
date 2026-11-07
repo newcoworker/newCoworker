@@ -409,6 +409,32 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
     expect(isHumanRequestIntent(intent)).toBe(true);
   });
 
+  // Customer-service widening: "customer service" and "support" are
+  // service-channel nouns, not human nouns, so the original clause missed
+  // them even with a contact verb. They escalate on the same terms: a
+  // contact verb must accompany them, and an info-seeking token
+  // (question / hours / policy / how / what / when / where) keeps an
+  // ordinary question about support from reading as a request for a person.
+  it.each([
+    "speak_to_customer_service",
+    "talk_to_customer_service",
+    "request_customer_service",
+    "connect_to_customer_service",
+    "wants_customer_service_help",
+    "get_someone_from_customer_service",
+    "contact_support",
+    "speak_with_support",
+    "talk_to_support_team",
+    "get_someone_from_support",
+    "transfer_to_customer_service", // "transfer" is a handoff verb too
+    "escalate_to_support",
+    "speak_to_helpdesk",
+    "contact_help_desk",
+    "SPEAK_TO_CUSTOMER_SERVICE" // model casing drift
+  ])("escalates (customer-service widening): %s", (intent) => {
+    expect(isHumanRequestIntent(intent)).toBe(true);
+  });
+
   it.each([
     "request_phone_call", // wants A call, not necessarily a person (turn 1 of the live test)
     "wants_quote",
@@ -420,6 +446,17 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
     "representative_office_hours_question", // human noun with no contact verb
     "agent_commission_question",
     "repair_estimate_request", // "rep" must not match inside "repair"
+    "support_policy_question", // ordinary support question, no contact verb
+    "how_support_works",
+    "support_hours_question",
+    "customer_service_hours",
+    "what_is_customer_service",
+    "ask_about_support_hours", // verb + service noun, but info-seeking
+    "ask_support_policy_question",
+    "wants_support_hours_info",
+    "service_booking_request", // bare "service" token, not "customer service"
+    "customer_feedback_submission", // bare "customer" token
+    "support_team_size_question",
     "_default",
     ""
   ])("does not escalate: %s", (intent) => {
