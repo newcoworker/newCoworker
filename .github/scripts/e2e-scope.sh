@@ -257,6 +257,10 @@ scope_file() {
     src/lib/messenger/* | src/lib/webchat/*) add "$MESSENGER_TESTS" ;;
     src/lib/dashboard-chat/* | src/app/api/dashboard/chat/* | \
     src/app/api/internal/owner-sms-turn/*) add "$OPERATOR_TESTS" ;;
+    # Owner-surface prompts (OWNER_PREAMBLE, the bridge ladder) are the
+    # system instruction the operator e2e suites replay verbatim, so an
+    # edit to them schedules the operator suite, not the full run.
+    src/lib/owner-surfaces/*) add "$OPERATOR_TESTS" ;;
     # The MCP catalog now feeds the operator surfaces through the bridge
     # (src/lib/dashboard-chat/mcp-bridge.ts imports src/lib/mcp/registry),
     # so an MCP tool edit exercises the operator scenarios, not the world.
