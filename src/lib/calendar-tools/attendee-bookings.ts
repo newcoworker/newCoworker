@@ -709,12 +709,25 @@ export async function findUpcomingBookingsForAttendee(
 
   // 3) Every included Google, Microsoft, and CalDAV calendar, not only the
   //    precedence winner. A Cal.com business can still have the lead on a
-  //    Google calendar the booking account never writes to.
-  if (ids.email?.includes("@")) {
+  //    Google calendar the booking account never writes to. Phone-only
+  //    callers count too: an SMS texter has no email, yet a calendar-origin
+  //    appointment (Tony Buzinski, Nov 3 2026: created on the calendar, no
+  //    ledger row) lives on one of these calendars, matched on the phone
+  //    digits in the event text. Without this the guard's own-booking pass
+  //    never sees it and denies the appointment it should preserve.
+  const hasPhone = ids.phones.some((phone) => digitsOf(phone).length > 0);
+  if (ids.email?.includes("@") || hasPhone) {
     try {
       const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
+      // No name: AttendeeIdentifiers.name is a ledger fallback key only
+      // and must never match provider data. A display-name hit would
+      // attribute an unrelated event ("Tony — staff meeting") to the lead
+      // (cursor/bugbot workspace-search-matches-on-display-name). Phone
+      // digits and email are the identifiers here; the guard path never
+      // passes a name at all.
       const found = await search(businessId, {
         email: ids.email,
+        phone: ids.phones,
         days: WORKSPACE_ATTENDEE_SEARCH_DAYS
       });
       for (const hit of found.events) {

@@ -51,7 +51,7 @@ export const SMS_IDENTITY_LINE =
  * booking link are not enough (KYP Ads, Oct 26 2026).
  */
 export const AVAILABILITY_CONFIRMATION_PROMPT_LINE =
-  "Availability: never say a specific time works, is open, is free, or is booked unless calendar_find_slots returned that exact slot in this conversation, or calendar_book_appointment succeeded for it. Business hours are not enough, and a booking link does not prove the time is open. Use only the calendar of the person being booked. Never switch to another connected calendar or another person's booking link. If that calendar cannot be read, do not say the time is unavailable and do not offer other times: say someone from the team will confirm. If the owner already offered that time, do not contradict them. If the lookup fails, no calendar is connected, or the timezone is unclear, do not say the time works: say someone from the team will confirm, or offer only slots the tool returned.";
+  "Availability: never say a specific time works, is open, is free, or is booked unless calendar_find_slots returned that exact slot in this conversation, or calendar_book_appointment succeeded for it. Business hours are not enough, and a booking link does not prove the time is open. Use only the calendar of the person being booked. Never switch to another connected calendar or another person's booking link. If that calendar cannot be read, do not say the time is unavailable and do not offer other times: say you cannot confirm that time from the calendar and point them to the booking page, which only shows times that are actually open. If the owner already offered that time, do not contradict them. If the lookup fails, no calendar is connected, or the timezone is unclear, do not say the time works: say you cannot confirm that time from the calendar and point them to the booking page, or offer only slots the tool returned.";
 
 export const SMS_GROUNDED_ACTIONS_LINE =
   "Grounded actions: you can only do things through your tools; saying " +
@@ -97,7 +97,13 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   "never call it one. A real calendar invite only goes out when the " +
   "booking succeeded WITH the texter's email address on it. If they " +
   "want an invite, ask for their email before booking; otherwise don't " +
-  "mention invites. Never invent or guess email addresses, phone " +
+  "mention invites. When the texter asks you to email them the calendar, " +
+  "call send_email to the exact address they gave with the full booking " +
+  "page URL in the body, and only say it was sent when send_email " +
+  "returns ok. If send_email fails or is unavailable, say plainly it did " +
+  "not send and give them the full booking page URL in the text instead. " +
+  "Take the weekday straight from the current date/time line, never guess " +
+  "it. Never invent or guess email addresses, phone " +
   "numbers, times, or confirmation details; if you need one, ask for " +
   "it. If a booking fails, tell the texter that time is no longer " +
   "available (never blame a technical error), re-check with " +
