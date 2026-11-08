@@ -1262,6 +1262,15 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already got a slot")).toBe(true);
+    // A negated "booking" verb is a link-failure report, not a booking
+    // claim: "it isn't booking" / "they aren't booking" must not
+    // satisfy the booking-object requirement (product-owner
+    // isnt-booking-gap: the claim regex swallowed the failure phrase
+    // and the reply-level guard check never fired).
+    expect(customerTurnClaimsExistingBooking("I already got the link, it isn't booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have the link, it is not booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already got the link, they aren't booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have the link, they are not booking")).toBe(false);
     // "call" counts only as a booked call, not as "call me"
     // (cursor/bugbot call-window-false-claims-existing-booking).
     expect(customerTurnClaimsExistingBooking("I already have your number can you call me")).toBe(false);
@@ -1370,10 +1379,42 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't loading")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't opening")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already got the link, it isn't loaded")).toBe(false);
+    // "isn't booking" / "is not booking" and the plural "aren't" /
+    // "are not" forms are failures too, with straight and curly
+    // apostrophes (product-owner isnt-booking-gap: the contracted
+    // "booking" forms were the residual gap after the "doesn't book"
+    // fix, so "it isn't booking" still counted as a link ack).
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is not booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn’t booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they aren't booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they are not booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they aren’t booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't working")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is not loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they aren't loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they are not opening")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they aren't working")).toBe(false);
+    // Soft acks are still acknowledgements, not failures: "can't wait"
+    // (pinned above) and "no problem" keep the link ack.
+    expect(customerTurnAlreadyHasLink("I already got the link, no problem")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, no problem at all")).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(
         "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
         "Perhaps 5pm PST?\nI already got the link, it doesn't book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, it isn't booking."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, they aren't booking."
       )
     ).toBe(true);
     expect(
