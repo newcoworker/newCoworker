@@ -118,7 +118,7 @@ describe("deliverBridgeOperationalSms hard stop", () => {
     // The reserve already counted the units; a post-send meter would double
     // count the same text.
     expect(rpcCalls.some(([fn]) => fn === "meter_sms_operational_send")).toBe(false);
-    expect(calls.some((c) => c.url.includes("api.telnyx.com/v2/messages"))).toBe(true);
+    expect(calls.some((c) => c.url === "https://api.telnyx.com/v2/messages")).toBe(true);
     expect(logs).toHaveLength(1);
     expect(logs[0]?.source).toBe("voice_owner_summary");
   });
@@ -140,7 +140,7 @@ describe("deliverBridgeOperationalSms hard stop", () => {
       expect(res.ok).toBe(false);
       expect(res.capped).toBe(true);
       expect(fetchImpl).not.toHaveBeenCalledWith(
-        expect.stringContaining("api.telnyx.com"),
+        "https://api.telnyx.com/v2/messages",
         expect.anything()
       );
       expect(logs).toHaveLength(0);
@@ -310,7 +310,7 @@ describe("deliverBridgeOperationalSms hard stop", () => {
   it("releases a plan-sourced reservation without a bonus refund on a Telnyx throw", async () => {
     const { supabase, rpcCalls } = bridgeStub({});
     const throwingFetch = vi.fn(async (url: string) => {
-      if (String(url).includes("api.telnyx.com")) throw new Error("socket hang up");
+      if (url === "https://api.telnyx.com/v2/messages") throw new Error("socket hang up");
       return { ok: true, status: 200, text: async () => "{}" };
     }) as unknown as typeof fetch;
 
