@@ -450,7 +450,7 @@ begin
 end;
 $$;
 
-comment on function public.owner_chat_record_spend is
+comment on function public.owner_chat_record_spend(uuid, timestamptz, bigint, bigint, text, text, bigint, bigint, bigint, bigint, text, bigint) is
   'Atomically add Gemini model cost (micro-USD) to the period meter, bump the turn count, drain any overflow over the tier base cap FIFO out of chat_spend_credit_grants into bonus_spend_micros, then trip the fuse when this increment crosses the effective cap (base + drained bonus + unspent) from below (and clear it when the total is back under that cap), and (when p_model is given) append the gemini_spend_events ledger row. Returns new total + whether this call tripped the fuse.';
 
 revoke all on function public.owner_chat_record_spend(uuid, timestamptz, bigint, bigint, text, text, bigint, bigint, bigint, bigint, text, bigint) from public, anon, authenticated;
@@ -579,7 +579,7 @@ begin
 end;
 $$;
 
-comment on function public.owner_chat_ai_settle is
+comment on function public.owner_chat_ai_settle(uuid, timestamptz, text, bigint, bigint, text, text, bigint, bigint, bigint, bigint, text, bigint) is
   'Release a live-voice AI-budget reservation, add the exact metered Gemini Live spend to the shared meter (drain any overflow over the tier base cap FIFO out of chat_spend_credit_grants into bonus_spend_micros, trip the fuse when this increment crosses the effective cap from below, and clear it when the total is back under that cap), and (when p_model is given) append the gemini_spend_events ledger row. Returns new total + whether this settle tripped the fuse.';
 
 revoke all on function public.owner_chat_ai_settle(uuid, timestamptz, text, bigint, bigint, text, text, bigint, bigint, bigint, bigint, text, bigint) from public, anon, authenticated;

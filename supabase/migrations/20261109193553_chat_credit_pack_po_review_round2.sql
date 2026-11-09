@@ -31,8 +31,8 @@
 --       the DDL migration is gone (see 20261106210352, section 13 now
 --       points here). backfill_chat_credit_pack_drain runs the same FIFO
 --       replay on demand, bounded by batch size with a business-id
---       cursor, dry-run by default (savepoint rollback, ledger rows
---       still written), with a per-run snapshot that
+--       cursor, dry-run by default (drain then exact restore, ledger
+--       rows still written), with a per-run snapshot that
 --       rollback_chat_credit_pack_backfill restores. NOTHING here applies
 --       anything to prod: an operator runs the function with
 --       p_dry_run => false after review, and Brian's OK is required
@@ -762,9 +762,15 @@ grant execute on function public.void_chat_credit_grant_by_checkout_session(text
 --
 --    Safety shape:
 --      * Dry-run by default (p_dry_run defaults true). A dry run drains
---        inside a SAVEPOINT and rolls it back, so no grant or spend row
---        moves; the ledger and snapshot rows ARE written (after the
---        rollback), so the dry run predicts the exact end states.
+--        with the REAL drain helper, captures the after-state, then
+--        restores grants, period bonuses, and the attribution ledger to
+--        the captured before-state exactly, so no grant or spend row
+--        moves; the ledger and snapshot rows ARE written, so the dry run
+--        predicts the exact end states with no simulation to drift from
+--        the live code. (A SAVEPOINT cannot do this: ROLLBACK TO
+--        SAVEPOINT is not allowed inside a plpgsql function.) The
+--        business advisory lock is taken before any capture, so no live
+--        spend or refund can interleave with the drain-and-restore.
 --      * Bounded: at most p_batch_size businesses per call (1..1000,
 --        default 100), ordered by business id, with p_after_business_id
 --        as the cursor for the next batch. Returns
@@ -812,6 +818,9 @@ declare
   v_periods timestamptz[];
   v_bonus_before bigint[];
   v_bonus_after bigint[];
+  v_ledger_grant uuid[];
+  v_ledger_period timestamptz[];
+  v_ledger_drained bigint[];
   i int;
 begin
   for b in
@@ -824,14 +833,20 @@ begin
     v_businesses := v_businesses + 1;
     v_last_business_id := b.business_id;
 
+    -- Lock the business BEFORE capturing anything: the drain below takes
+    -- this same advisory lock, and live spend/refund take it first too,
+    -- so nothing can interleave with the capture, drain, and (in dry-run
+    -- mode) restore of this business.
+    perform pg_advisory_xact_lock(hashtext(b.business_id::text));
+
     select case when tier = 'starter' then 5000000 else 10000000 end
       into v_base
       from public.businesses
       where id = b.business_id;
     v_base := coalesce(v_base, 10000000);
 
-    -- Before-state, captured into arrays so the dry-run savepoint
-    -- rollback below cannot take it with it.
+    -- Before-state, captured into arrays for the ledger, the snapshot,
+    -- and the dry-run restore.
     select
       coalesce(array_agg(g.id order by g.purchased_at asc, g.id asc), '{}'::uuid[]),
       coalesce(array_agg(g.credit_micros order by g.purchased_at asc, g.id asc), '{}'::bigint[])
@@ -841,14 +856,21 @@ begin
         and g.voided_at is null;
 
     select
-      coalesce(array_agg(s.period_start order by s.period_start asc), '{}'::timestamptz[]),
-      coalesce(array_agg(coalesce(s.bonus_spend_micros, 0) order by s.period_start asc), '{}'::bigint[])
+      coalesce(array_agg(sp.period_start order by sp.period_start asc), '{}'::timestamptz[]),
+      coalesce(array_agg(coalesce(sp.bonus_spend_micros, 0) order by sp.period_start asc), '{}'::bigint[])
       into v_periods, v_bonus_before
-      from public.owner_chat_model_spend s
-      where s.business_id = b.business_id;
+      from public.owner_chat_model_spend sp
+      where sp.business_id = b.business_id;
+
+    select
+      coalesce(array_agg(l.grant_id order by l.grant_id, l.period_start), '{}'::uuid[]),
+      coalesce(array_agg(l.period_start order by l.grant_id, l.period_start), '{}'::timestamptz[]),
+      coalesce(array_agg(l.drained_micros order by l.grant_id, l.period_start), '{}'::bigint[])
+      into v_ledger_grant, v_ledger_period, v_ledger_drained
+      from public.chat_credit_grant_drain_ledger l
+      where l.business_id = b.business_id;
 
     -- Snapshot the pre-state first: the rollback baseline for this run.
-    -- Written outside the dry-run savepoint, so it survives the rollback.
     for i in 1 .. coalesce(array_length(v_grant_ids, 1), 0) loop
       insert into public.chat_credit_pack_backfill_snapshot
         (run_id, business_id, grant_id, credit_micros)
@@ -859,10 +881,6 @@ begin
         (run_id, business_id, period_start, bonus_spend_micros)
       values (v_run_id, b.business_id, v_periods[i], v_bonus_before[i]);
     end loop;
-
-    if v_dry_run then
-      savepoint backfill_dry_run;
-    end if;
 
     for s in
       select period_start
@@ -882,19 +900,40 @@ begin
       where g.id = any(v_grant_ids);
 
     select
-      coalesce(array_agg(coalesce(s.bonus_spend_micros, 0) order by s.period_start asc), '{}'::bigint[])
+      coalesce(array_agg(coalesce(sp.bonus_spend_micros, 0) order by sp.period_start asc), '{}'::bigint[])
       into v_bonus_after
-      from public.owner_chat_model_spend s
-      where s.business_id = b.business_id
-        and s.period_start = any(v_periods);
+      from public.owner_chat_model_spend sp
+      where sp.business_id = b.business_id
+        and sp.period_start = any(v_periods);
 
     if v_dry_run then
-      rollback to savepoint backfill_dry_run;
-      release savepoint backfill_dry_run;
+      -- Undo the drain exactly: grants, period bonuses, and the
+      -- attribution ledger all go back to the captured before-state.
+      -- The advisory lock taken above is held to the end of this
+      -- transaction, so no concurrent spend or refund can interleave
+      -- with the restore.
+      for i in 1 .. coalesce(array_length(v_grant_ids, 1), 0) loop
+        update public.chat_spend_credit_grants
+        set credit_micros = v_credit_before[i]
+        where id = v_grant_ids[i];
+      end loop;
+      for i in 1 .. coalesce(array_length(v_periods, 1), 0) loop
+        update public.owner_chat_model_spend
+        set bonus_spend_micros = v_bonus_before[i]
+        where business_id = b.business_id
+          and period_start = v_periods[i];
+      end loop;
+      delete from public.chat_credit_grant_drain_ledger
+      where business_id = b.business_id;
+      for i in 1 .. coalesce(array_length(v_ledger_grant, 1), 0) loop
+        insert into public.chat_credit_grant_drain_ledger
+          (grant_id, business_id, period_start, drained_micros, updated_at)
+        values (v_ledger_grant[i], b.business_id, v_ledger_period[i], v_ledger_drained[i], now());
+      end loop;
     end if;
 
-    -- Ledger rows are written AFTER the dry-run rollback, so they persist
-    -- in both modes and always describe this run's before/after.
+    -- Ledger rows are written from the captured before/after, so they
+    -- describe this run in both modes.
     for i in 1 .. coalesce(array_length(v_grant_ids, 1), 0) loop
       insert into public.chat_credit_pack_backfill_ledger
         (run_id, business_id, kind, grant_id, credit_before_micros, credit_after_micros, dry_run)
@@ -931,7 +970,7 @@ end;
 $$;
 
 comment on function public.backfill_chat_credit_pack_drain(boolean, integer, uuid) is
-  'Operator-run split-out backfill for the chat credit pack drain (was a DO block inside the DDL migration). Replays each business spend rows chronologically through owner_chat_drain_credit_grants. Dry-run by default (savepoint rollback, ledger still written); bounded batches via p_batch_size and the p_after_business_id cursor; per-run ledger and snapshot; idempotent. Never called by a migration; prod apply needs Brian OK.';
+  'Operator-run split-out backfill for the chat credit pack drain (was a DO block inside the DDL migration). Replays each business spend rows chronologically through owner_chat_drain_credit_grants. Dry-run by default (drain with the real helper, then an exact restore of grants, bonuses, and the attribution ledger; ledger still written); bounded batches via p_batch_size and the p_after_business_id cursor; per-run ledger and snapshot; idempotent. Never called by a migration; prod apply needs Brian OK.';
 
 revoke execute on function public.backfill_chat_credit_pack_drain(boolean, integer, uuid) from public;
 grant execute on function public.backfill_chat_credit_pack_drain(boolean, integer, uuid) to service_role;
