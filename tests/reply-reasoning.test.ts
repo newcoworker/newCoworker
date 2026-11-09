@@ -417,6 +417,7 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
   // ordinary question about support from reading as a request for a person.
   it.each([
     "speak_to_customer_service",
+    "speak_with_customer_service", // the Nov 6 nightly incident intent, verbatim (run 42415731541)
     "talk_to_customer_service",
     "request_customer_service",
     "connect_to_customer_service",
@@ -456,6 +457,10 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
     "wants_support_hours_info",
     "service_booking_request", // bare "service" token, not "customer service"
     "customer_feedback_submission", // bare "customer" token
+    "customer_service", // bare service noun, no contact verb: falls through to the model's flag
+    "support", // bare service noun, no contact verb
+    "helpdesk", // bare service noun, no contact verb
+    "customer_service_help", // service noun plus "help", still no contact verb
     "support_team_size_question",
     "_default",
     ""
@@ -477,6 +482,29 @@ describe("shouldEscalateToHuman (the worker's escalation decision)", () => {
 
   it("a human-request intent escalates even when the model said handoff:false", () => {
     expect(shouldEscalateToHuman(reasoning("request_human_agent", false))).toBe(true);
+  });
+
+  // Widened backstop: service-channel intents escalate through the
+  // worker's decision even when the model said handoff:false. The first
+  // is the Nov 6 nightly incident intent, verbatim (run 42415731541): the
+  // truly-human-handoff live loop drew intent=speak_with_customer_service
+  // with handoff:false, and the widened backstop is what closes it.
+  it.each([
+    "speak_with_customer_service", // the Nov 6 nightly incident intent
+    "speak_to_customer_service",
+    "contact_support",
+    "transfer_to_customer_service",
+    "escalate_to_support",
+    "speak_to_helpdesk"
+  ])("widened backstop escalates with handoff:false: %s", (intent) => {
+    expect(shouldEscalateToHuman(reasoning(intent, false))).toBe(true);
+  });
+
+  it.each([
+    "support_hours_question", // ordinary question, model said handoff:false
+    "customer_service" // bare service noun, no contact verb: deliberately no backstop
+  ])("widened backstop stays quiet with handoff:false: %s", (intent) => {
+    expect(shouldEscalateToHuman(reasoning(intent, false))).toBe(false);
   });
 
   it("no handoff and no human-request intent does not escalate", () => {
