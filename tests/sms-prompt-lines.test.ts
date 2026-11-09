@@ -71,7 +71,8 @@ describe("SMS prompt lines", () => {
     // held: the deployed prompt gave the model no other move for a pick.
     // The pick rule resolves that conflict without weakening the refusal
     // (which still governs every other unavailable-tool step) or the
-    // booking honesty rule (never claim the time is booked).
+    // booking honesty rule (never claim the time is booked unless the
+    // booking tool call succeeded).
     expect(SMS_BOOKING_PICK_LINE).toContain("Booking pick");
     expect(SMS_BOOKING_PICK_LINE).toContain("picks one of the times you already offered them");
     expect(SMS_BOOKING_PICK_LINE).toContain("acknowledge THAT exact time back to them");
@@ -83,6 +84,31 @@ describe("SMS prompt lines", () => {
     expect(SMS_BOOKING_PICK_LINE).toContain("Do not offer other times");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not re-ask an intake question");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not greet or introduce yourself again");
+    // PO block (PR #2205, 2026-11-09): the team-confirm move applies ONLY
+    // when calendar tools are absent or unavailable. With tools available
+    // the assistant books the pick itself, and a booking that succeeded
+    // is confirmed as booked, never deferred to the team.
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "applies ONLY when calendar tools are unavailable"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain("no calendar is connected");
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "If calendar tools are available, do not hand the pick to the team"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "call calendar_book_appointment for the picked time yourself"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain("If calendar_book_appointment succeeded");
+    expect(SMS_BOOKING_PICK_LINE).toContain("confirm it as booked");
+    expect(SMS_BOOKING_PICK_LINE).toContain("naming THAT exact time and its timezone");
+    // A failed booking is a genuine failure, not a pick: never hand it to
+    // the team as if it were still unbooked.
+    expect(SMS_BOOKING_PICK_LINE).toContain("A booking that failed is a genuine failure");
+    expect(SMS_BOOKING_PICK_LINE).toContain("say that time is no longer available");
+    // A pick with no timezone is never confirmed as a bare time, and the
+    // timezone is never guessed.
+    expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
   });
 
   it("conversation quality: the anti-repetition rule (Derek's verbatim repeat)", () => {

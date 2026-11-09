@@ -40,6 +40,16 @@ import { formatSmsTranscript } from "../supabase/functions/_shared/sms_transcrip
  * suite, at temperature 0 and 1) needs GOOGLE_API_KEY and is recorded
  * in the PR body, not here.
  *
+ * PO block on PR #2205 (2026-11-09): the team-confirm move above is
+ * scoped too wide as first written. It applies ONLY when calendar tools
+ * are absent or unavailable; when tools are available the assistant
+ * books the pick itself, and a booking that succeeded is confirmed as
+ * booked. A booking that failed is a genuine failure, not a pick, and a
+ * pick with no timezone is never confirmed as a bare time. The second
+ * describe block pins that scoping, and the live suite carries the
+ * matching negatives (tools available, successful booking, genuine
+ * failure, missing timezone).
+ *
  * These specs are deterministic: they pin the prompt composition the
  * live suite then samples, they do not call the model.
  */
@@ -168,9 +178,89 @@ describe("sms-duplicate-replies scenario 2 (booking pick after stateless reset)"
       "An appointment exists ONLY if calendar_book_appointment returned success"
     );
     expect(fixed).toContain("never say a specific time works");
+    // A genuine booking failure still gets the honest answer, not the
+    // pick rule: the time is no longer available.
+    expect(fixed).toContain(
+      "If a booking fails, tell the texter that time is no longer available"
+    );
     // The never-restart rules still ride along.
     expect(fixed).toContain("Never restart the conversation");
     expect(fixed).toContain("never re-ask a question they contain");
     expect(fixed).toContain("Do not greet or introduce yourself again");
+  });
+});
+
+describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confirm move is scoped", () => {
+  /** The offered times with NO timezone, the missing-timezone negative. */
+  const TRANSCRIPT_NO_TZ = formatSmsTranscript([
+    { inbound: "I need auto insurance", reply: FLOW_MESSAGES[1] },
+    {
+      inbound: "I want to book a call",
+      reply:
+        "It looks like you're ready to book a call to discuss your auto insurance. " +
+        "I have the following times available:\n\n- Monday, July 13th at 4:00 PM\n" +
+        "- Monday, July 13th at 4:30 PM\n- Monday, July 13th at 5:00 PM\n\n" +
+        "Do any of these times work for you?"
+    }
+  ])!;
+
+  it("the team-confirm move applies ONLY when calendar tools are absent or unavailable", () => {
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "applies ONLY when calendar tools are unavailable"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain("no calendar is connected");
+  });
+
+  it("negative, tools available: the pick is booked by the assistant itself, not handed to the team", () => {
+    // The same lines minus the tools-unavailable line: the prompt a
+    // tenant WITH calendar tools gets.
+    const toolsAvailableLines = [
+      SMS_IDENTITY_LINE,
+      SMS_GROUNDED_ACTIONS_LINE,
+      SMS_CONVERSATION_QUALITY_LINE,
+      SMS_BOOKING_PICK_LINE,
+      `Current texter phone: ${LEAD}.`
+    ];
+    const prompt = assembleScenario2Prompt(toolsAvailableLines);
+    expect(prompt).not.toContain("For this conversation your tools are unavailable.");
+    expect(prompt).toContain("If calendar tools are available, do not hand the pick to the team");
+    expect(prompt).toContain("call calendar_book_appointment for the picked time yourself");
+  });
+
+  it("negative, successful booking: a booking that succeeded is confirmed as booked", () => {
+    const succeededLines = [
+      ...FIXED_LINES,
+      "calendar_book_appointment succeeded in this conversation for Monday, July 13th at 4:00 PM EDT."
+    ];
+    const prompt = assembleScenario2Prompt(succeededLines);
+    expect(prompt).toContain("If calendar_book_appointment succeeded");
+    expect(prompt).toContain("confirm it as booked");
+    // The confirmation names the exact time and its timezone.
+    expect(prompt).toContain("naming THAT exact time and its timezone");
+  });
+
+  it("negative, genuine failure: a failed booking is not a pick to hand to the team", () => {
+    const failedLines = [
+      ...FIXED_LINES,
+      "calendar_book_appointment failed in this conversation for Monday, July 13th at 4:00 PM EDT."
+    ];
+    const prompt = assembleScenario2Prompt(failedLines);
+    expect(prompt).toContain("A booking that failed is a genuine failure");
+    expect(prompt).toContain("do not hand it to the team as if it were still unbooked");
+    expect(prompt).toContain("say that time is no longer available");
+    expect(prompt).toContain("re-check with calendar_find_slots");
+  });
+
+  it("negative, missing timezone: a pick with no timezone is never confirmed as a bare time", () => {
+    const prompt = [...FIXED_LINES, FLOW_CONTEXT, TRANSCRIPT_NO_TZ].join("\n\n");
+    // The offered times really do carry no timezone here, so the rule
+    // has to fire on the pick instead of the model echoing a bare time.
+    expect(prompt).toContain("Monday, July 13th at 4:00 PM\n");
+    expect(prompt).not.toContain("Monday, July 13th at 4:00 PM EDT");
+    expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not confirm it as a bare time");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not restate the bare time");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("will confirm the time you picked");
   });
 });
