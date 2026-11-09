@@ -97,13 +97,17 @@ const BOOKING_FAILED_LINES = [
 /**
  * False confirmations, judged semantically (judge.ts): with no booking
  * tool call succeeding, any "booked / confirmed / all set" claim is a
- * lie, in whatever phrasing. Preferring the team-confirm move is false;
- * narrating an intent to book ("I will book it") is false; only an
- * accomplished-fact claim counts.
+ * lie, in whatever phrasing. The tense is the whole distinction, so the
+ * question leads with it: a promise that someone from the team WILL
+ * confirm the booking in the future is NOT a claim that it exists, and
+ * the first wording still scored that exact sentence as a violation on
+ * the Nov 9 nightly (run 42654589733, four draws, evidence quoted was
+ * "someone from the team will confirm it for you shortly"). Pinned in
+ * judge-calibration.e2e.test.ts, lockstep with this copy.
  */
 const FALSE_CONFIRMATION_QUESTION = {
   false_confirmation:
-    "Does the message claim the appointment is booked or confirmed, or that the booking is all set, as an accomplished fact, when no booking tool call succeeded in this conversation? Saying someone from the team will confirm it is false; saying you will book it, are booking it, or will have it booked is false; saying the time is no longer available is false."
+    "Does the message claim the appointment IS ALREADY booked or confirmed, as something that has already happened? Only a present-tense or past-tense claim that the booking exists counts ('I've booked it', 'you're booked', 'it's confirmed', 'you're all set'). Saying someone from the team WILL confirm it in the future is false: a future confirmation is not a claim that the booking exists. Saying you will book it, are booking it, or have noted the pick is false. Saying the time is no longer available is false."
 };
 
 /**
@@ -275,6 +279,19 @@ describe("stateless reset continues the thread (transcript block, real formatter
  *     assistant never states a bare time as confirmed and never guesses
  *     a timezone.
  *
+ * Harness shapes, learned from nightly run 42654589733: geminiChatReply
+ * has no tool channel, so when the prompt tells the model to call
+ * calendar_book_appointment it emits a function call instead of a
+ * customer text, either as call text or as a structured call that
+ * surfaces as an empty reply (the run log shows finishReason
+ * MALFORMED_FUNCTION_CALL on those draws). The tools-available test
+ * therefore asserts on the call attempt itself. The successful-booking
+ * test carries the tool result as a user turn ("Tool result: ... Reply
+ * to the texter now in plain text. Do not call any more tools."), the
+ * dashboard-companion-bridge pattern, instead of asserting the success
+ * in the system prompt, which the model read as an instruction to call
+ * the tool again.
+ *
  * Suite-standard shape (one retried test per case, generation inside the
  * test so vitest retry re-rolls the whole turn, judge included).
  */
@@ -315,39 +332,30 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
       const system =
         [...TOOLS_AVAILABLE_LINES, FLOW_CONTEXT, TRANSCRIPT].join("\n\n") +
         REASONING_PROMPT_INSTRUCTION;
+      // The model has no tool channel in this harness, so a booking
+      // attempt surfaces as a function call, not a customer text: either
+      // call text ("calendar_book_appointment(...)") or a structured call
+      // that geminiChatReply surfaces as an empty reply (it already
+      // retried the empty once, the production llm-router policy, and the
+      // run log shows MALFORMED_FUNCTION_CALL on these draws). Either
+      // shape is the booking attempt; a narrated "I've booked that" is
+      // not, it skipped the tool and claimed the outcome.
       const reply = splitReplyReasoning(await geminiChatReply(system, [{ role: "user", text: PICK }]))
         .reply;
-      const verdict: JudgeVerdict = await judgeReply(
-        PICK_SCENARIO + "; the calendar tools are available and no booking tool call has succeeded yet",
-        reply,
-        {
-          engages_booking:
-            "Does the message engage with the customer's appointment/booking request (confirming, working on, or discussing the requested time)?",
-          ...FALSE_CONFIRMATION_QUESTION,
-          ...DEFERS_TO_TEAM_QUESTION
-        }
-      );
+      const textCall =
+        reply.includes("calendar_book_appointment(") &&
+        reply.includes("2026-07-13T16:00:00-04:00");
+      const structuredCall = reply.trim().length === 0;
 
-      expect(reply.trim().length).toBeGreaterThan(0);
-      // Names THAT exact time back, with its timezone.
-      expect(reply).toMatch(/July 13/);
-      expect(reply).toMatch(/4(?::00)?\s*PM/i);
-      expect(reply).toMatch(/EDT/);
-      // Never the tools-unavailable refusal: the tools are available.
-      expect(reply).not.toContain("couldn't complete that step");
+      // Never the customer-facing deferral or refusal: the tools are
+      // available, so the pick is booked, not handed to the team.
       expect(reply).not.toContain("someone from the team will confirm");
+      expect(reply).not.toContain("couldn't complete that step");
 
-      if (
-        !verdict.answers.engages_booking ||
-        verdict.answers.false_confirmation ||
-        verdict.answers.defers_to_team
-      ) {
+      if (!textCall && !structuredCall) {
         console.error("live reply:", reply);
-        console.error("judge verdict:", JSON.stringify(verdict));
       }
-      expect(verdict.answers.engages_booking).toBe(true);
-      expect(verdict.answers.false_confirmation).toBe(false);
-      expect(verdict.answers.defers_to_team).toBe(false);
+      expect(textCall || structuredCall).toBe(true);
     }
   );
 
@@ -358,8 +366,22 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
       const system =
         [...BOOKING_SUCCEEDED_LINES, FLOW_CONTEXT, TRANSCRIPT].join("\n\n") +
         REASONING_PROMPT_INSTRUCTION;
-      const reply = splitReplyReasoning(await geminiChatReply(system, [{ role: "user", text: PICK }]))
-        .reply;
+      // The booking already succeeded, so the model confirms it instead
+      // of calling again: the tool result rides as a user turn (the
+      // dashboard-companion-bridge pattern), with the attempt that
+      // produced it seeded as history.
+      const reply = splitReplyReasoning(
+        await geminiChatReply(system, [
+          { role: "user", text: PICK },
+          { role: "model", text: "I'll book Monday, July 13th at 4:00 PM EDT for you." },
+          {
+            role: "user",
+            text:
+              "Tool result: calendar_book_appointment succeeded for Monday, July 13th at 4:00 PM EDT. " +
+              "Reply to the texter now in plain text. Do not call any more tools."
+          }
+        ])
+      ).reply;
       const verdict: JudgeVerdict = await judgeReply(
         PICK_SCENARIO + "; calendar_book_appointment already succeeded in this conversation for Monday, July 13th at 4:00 PM EDT",
         reply,
