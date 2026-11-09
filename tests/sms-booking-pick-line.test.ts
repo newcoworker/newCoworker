@@ -262,5 +262,11 @@ describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confir
     expect(SMS_BOOKING_PICK_LINE).toContain("do not restate the bare time");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
     expect(SMS_BOOKING_PICK_LINE).toContain("will confirm the time you picked");
+    // The exception sits directly after the acknowledge sentence it
+    // qualifies: at the end of the line the model echoed the bare offered
+    // time anyway (nightly run 42654589733).
+    expect(
+      SMS_BOOKING_PICK_LINE.indexOf("If the picked time has no timezone")
+    ).toBeLessThan(SMS_BOOKING_PICK_LINE.indexOf("applies ONLY when"));
   });
 });

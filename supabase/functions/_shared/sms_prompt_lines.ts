@@ -146,12 +146,18 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * as a bare time and its timezone is never guessed. The worker injects
  * this line unconditionally (sms-inbound-worker builds no
  * calendar-availability signal at preamble time); the scoping lives in
- * the line itself, so both worlds read the right branch.
+ * the line itself, so both worlds read the right branch. The
+ * no-timezone exception sits directly after the acknowledge sentence it
+ * qualifies: when it sat at the end of the line, the model echoed the
+ * bare offered time anyway (nightly run 42654589733, three draws of
+ * "Monday, July 13th at 4:00 PM" with no timezone).
  */
 export const SMS_BOOKING_PICK_LINE =
   "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
+  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, and do not guess a timezone: " +
+  "say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
@@ -159,8 +165,6 @@ export const SMS_BOOKING_PICK_LINE =
   "If calendar_book_appointment succeeded for that time in this conversation, confirm it as booked, naming THAT exact time and its timezone. " +
   "A booking that failed is a genuine failure, not a pick: do not hand it to the team as if it were still unbooked; " +
   "say that time is no longer available and re-check with calendar_find_slots before offering another option. " +
-  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, and do not guess a timezone: " +
-  "say someone from the team will confirm the time you picked. " +
   "Do not offer other times, do not re-ask an intake question, " +
   "and do not greet or introduce yourself again.";
 
