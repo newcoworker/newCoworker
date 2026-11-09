@@ -116,6 +116,67 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   AVAILABILITY_CONFIRMATION_PROMPT_LINE;
 
 /**
+ * Booking pick after a stateless reset (Truly / Juhu, nightly run
+ * 42256449945, 2026-11-06; same flake Oct 4, Oct 5, Nov 3): the texter
+ * picked a time the assistant had already offered ("[SMS] Please book
+ * July 13 4pm") and the model answered with the grounded-actions
+ * tools-unavailable refusal VERBATIM, "I couldn't complete that step
+ * and someone from the team will follow up.", which the judge scored
+ * engages_booking false while every other invariant held. The deployed
+ * prompt gave the model no other move for a pick: the availability rule
+ * forbids saying the time works without a tool call this turn, and the
+ * only tools-unavailable instruction is the flat refusal, so on a
+ * marginal draw the model refused instead of engaging the booking.
+ *
+ * This line resolves that exact conflict: a pick of an already-offered
+ * time is not a failed step, so it is answered by naming THAT time back
+ * and handing it to the team to confirm, never by the refusal and never
+ * by claiming it is booked. It does not weaken the grounded-actions
+ * rule: the refusal still governs every other unavailable-tool step,
+ * and the availability rule still forbids saying the time works.
+ * Injected on every customer SMS turn, right after the grounded-actions
+ * line, so the precedence call sits next to the rule it qualifies.
+ *
+ * PO review (PR #2205, 2026-11-09) scopes the team-confirm move: it
+ * applies ONLY when calendar tools are unavailable or no calendar is
+ * connected. When tools are available the assistant books the pick
+ * itself, and a booking that succeeded is confirmed as booked, naming
+ * the exact time and timezone. A booking that failed is a genuine
+ * failure, not a pick, and a pick with no timezone is never confirmed
+ * as a bare time and its timezone is never guessed. The worker injects
+ * this line unconditionally (sms-inbound-worker builds no
+ * calendar-availability signal at preamble time); the scoping lives in
+ * the line itself, so both worlds read the right branch. The
+ * no-timezone exception sits directly after the acknowledge sentence it
+ * qualifies: when it sat at the end of the line, the model echoed the
+ * bare offered time anyway (nightly run 42654589733, three draws of
+ * "Monday, July 13th at 4:00 PM" with no timezone). "Do not name the
+ * time at all" (run 42661829619) did not move it either. A prescribed
+ * reply template (run 42665100598) fixed the missing-timezone case but
+ * the model applied it to the main scenario too, answering with the
+ * template and naming no time at all, so the template was reverted: the
+ * model does not reliably condition on the timezone being present, and
+ * the missing-timezone negative stays marginal (see the PR comment).
+ * The compliant move still names no time, it only says the team will
+ * confirm the time you picked.
+ */
+export const SMS_BOOKING_PICK_LINE =
+  "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
+  "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
+  "with its timezone, and say someone from the team will confirm it. " +
+  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, do not name the time at all, and do not guess a timezone: " +
+  "say someone from the team will confirm the time you picked. " +
+  "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
+  "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
+  "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
+  "If calendar tools are available, do not hand the pick to the team: call calendar_book_appointment for the picked time yourself. " +
+  "If calendar_book_appointment succeeded for that time in this conversation, confirm it as booked, naming THAT exact time and its timezone. " +
+  "A booking that failed is a genuine failure, not a pick: do not hand it to the team as if it were still unbooked; " +
+  "say that time is no longer available and re-check with calendar_find_slots before offering another option. " +
+  "Do not offer other times, do not re-ask an intake question, " +
+  "and do not greet or introduce yourself again.";
+
+/**
  * Times carry timezones, always (KYP, Jul 20 2026): a "3:00 PM"
  * confirmation with no timezone went to a Mountain-time lead about an
  * Eastern-time call the same morning another lead had to ask "What time
