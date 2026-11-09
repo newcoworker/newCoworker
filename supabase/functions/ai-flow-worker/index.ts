@@ -2245,7 +2245,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       await recordStep(supabase, run, index, step, "pending", {
         deferred_until: resumeIso,
         reason: outcome.reason,
-        ...(outcome.detail ?? {})
+        ...(outcome.detail ?? {}),
+        // A deferring step may attach diagnostics (the forEachLink
+        // list-page evidence and finalUrl); they ride on the pending step
+        // row so the investigate view can show them while the run waits.
+        ...(outcome.result ?? {})
       });
       // Park the whole run until the resume time: the claim RPC skips queued
       // runs whose earliest_claim_at is in the future. Give back the attempt
@@ -2967,6 +2971,11 @@ type StepOutcome =
       event?: string;
       /** Extra fields stored on the pending step row (placed reason, error code). */
       detail?: Record<string, unknown>;
+      // `result` lets a deferring step attach diagnostics (e.g. the
+      // forEachLink list-page screenshot/source and finalUrl) onto the
+      // recorded pending step, mirroring the fail variant. executeRun
+      // spreads it into the pending step row.
+      result?: Record<string, unknown>;
     }
   // wait_for_reply: park until `e164` texts back (the inbound webhook writes
   // the reply into context.vars[saveAs] and re-queues) or respond_by_at lapses
@@ -6189,7 +6198,9 @@ async function browseActionStepAttempt(
             pass: decision.progress.passes,
             updated_total: decision.progress.updated,
             remaining: fe.remaining,
-            errors: fe.errors
+            errors: fe.errors,
+            finalUrl: parsed.finalUrl,
+            ...listDebug
           }
         });
         return {
@@ -6198,7 +6209,8 @@ async function browseActionStepAttempt(
           reason:
             `foreach pass ${decision.progress.passes} done; ` +
             `${fe.remaining} list item(s) still waiting`,
-          event: "ai_flow_foreach_continuation"
+          event: "ai_flow_foreach_continuation",
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       }
       case "done": {
