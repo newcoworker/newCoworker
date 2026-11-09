@@ -144,17 +144,20 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * no-timezone exception sits directly after the acknowledge sentence it
  * qualifies: when it sat at the end of the line, the model echoed the
  * bare offered time anyway (nightly run 42654589733, three draws of
- * "Monday, July 13th at 4:00 PM" with no timezone). It still echoed it
- * twice on the first pass of run 42658618983, so the clause now also
- * says "do not name the time at all": the compliant move names no time,
- * it only says the team will confirm the time you picked.
+ * "Monday, July 13th at 4:00 PM" with no timezone). "Do not name the
+ * time at all" (run 42661829619) did not move it either: four more draws
+ * still attached the bare time to the team confirmation. So the clause
+ * now prescribes the exact reply sentence instead of describing the
+ * move: the model echoes prescribed text verbatim (the Nov 6 failing
+ * draw quoted the tools-unavailable refusal verbatim), and this is the
+ * one case where the compliant move names no time at all.
  */
 export const SMS_BOOKING_PICK_LINE =
   "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
   "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, do not name the time at all, and do not guess a timezone: " +
-  "say someone from the team will confirm the time you picked. " +
+  "reply with only this sentence: 'Thanks, someone from the team will confirm the time you picked.' " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
