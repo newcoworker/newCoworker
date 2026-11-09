@@ -27,10 +27,15 @@
 --     Bundled membership chat grants (stripe_checkout_session_id starting
 --     'inv_') still carry a term expiry, and the pause freeze/thaw helpers
 --     still shift it; the freeze simply skips NULL-expiry chat grants.
---   * The backfill at the end replays existing owner_chat_model_spend rows
---     chronologically per business through the same drain helper, so the live
---     rows land on the corrected balances. Verified by math review (no live
---     DB run in this environment): BA Fitness ends with grant
+--   * The backfill is SPLIT OUT of this migration (PO round-2 review,
+--     PR #2204): backfill_chat_credit_pack_drain in
+--     20261109193553_chat_credit_pack_po_review_round2.sql replays
+--     existing owner_chat_model_spend rows chronologically per business
+--     through the same drain helper, dry-run by default with a ledger
+--     and a rollback snapshot, bounded batches. It is never applied by
+--     a migration and never applied to prod without Brian's OK. Verified
+--     by math review (no live DB run in this environment): BA Fitness ends
+--     with grant
 --     bc834957-ff59-4f5c-96e4-c670ceec168d at 0, grant
 --     920aba16-6c37-4441-9f27-69ee3dad9152 at 2,818,767 ($2.82),
 --     2026-09-18 bonus_spend_micros 12,181,233, 2026-10-18 bonus 0; Amy
@@ -998,37 +1003,17 @@ revoke execute on function public.freeze_billing_pause_entitlements(uuid, timest
 grant execute on function public.freeze_billing_pause_entitlements(uuid, timestamptz) to service_role;
 
 -- ---------------------------------------------------------------------------
--- 13) Backfill: replay existing spend rows chronologically per business
---     through the same FIFO drain the live RPCs use, so already-spent bonus
---     is recorded once and never counted a second time at rollover.
+-- 13) Backfill: SPLIT OUT (PO round-2 review, PR #2204).
+--     The DO block that replayed spend through the drain helper used to
+--     live here, rewriting prod balances for every business inside the
+--     DDL migration. It now lives in backfill_chat_credit_pack_drain
+--     (20261109193553_chat_credit_pack_po_review_round2.sql): bounded
+--     batches, dry-run by default with a written ledger, a per-run
+--     snapshot, and a rollback function. It is NOT applied here and NOT
+--     applied to prod by any migration; an operator runs it with
+--     p_dry_run => false after review, and only with Brian's OK.
 --     Expected end states (verified by math review, no live DB run here):
 --       BA Fitness: grant bc834957... 0, grant 920aba16... 2,818,767,
 --         2026-09-18 bonus 12,181,233, 2026-10-18 bonus 0.
 --       Amy Laidlaw: grant dcfa24f5... 5,000,000.
 -- ---------------------------------------------------------------------------
-do $$
-declare
-  b record;
-  s record;
-  v_base bigint;
-begin
-  for b in
-    select distinct business_id
-    from public.owner_chat_model_spend
-  loop
-    select case when tier = 'starter' then 5000000 else 10000000 end
-      into v_base
-      from public.businesses
-      where id = b.business_id;
-    v_base := coalesce(v_base, 10000000);
-
-    for s in
-      select period_start
-      from public.owner_chat_model_spend
-      where business_id = b.business_id
-      order by period_start asc
-    loop
-      perform public.owner_chat_drain_credit_grants(b.business_id, s.period_start, v_base);
-    end loop;
-  end loop;
-end $$;

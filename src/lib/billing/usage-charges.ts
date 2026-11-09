@@ -43,6 +43,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { isLiveChatCreditGrant } from "@/lib/billing/chat-credit-packs";
 import { ENTERPRISE_UNIT_COSTS } from "@/lib/plans/enterprise-pricing";
 import {
   isWithinLifetimeRefundWindow,
@@ -326,7 +327,10 @@ export async function loadBillableUsageSince(
  *   clawed back. No packs means a zero ceiling, so settlement overshoot
  *   past the base cap stays withheld. A voided grant contributes nothing
  *   to the ceiling: voided means the pack money went back to the customer,
- *   so its usage is legitimately withholdable.
+ *   so its usage is legitimately withholdable. An expired bundled
+ *   membership grant likewise contributes nothing: only purchased packs
+ *   never expire, so expired bundled credit is dead and must not let a
+ *   refunded purchased pack's drained bonus read as still funded.
  *
  * Documented read order (composed tests depend on it): voice_reservations,
  * sms_bonus_grants, owner_chat_model_spend, chat_spend_credit_grants. Read
@@ -434,7 +438,9 @@ export async function loadBonusFundedUsageOffsets(
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await db
       .from("chat_spend_credit_grants")
-      .select("credit_micros_purchased, clawback_micros_watermark")
+      .select(
+        "credit_micros_purchased, clawback_micros_watermark, stripe_checkout_session_id, expires_at"
+      )
       .eq("business_id", businessId)
       .is("voided_at", null)
       .order("id", { ascending: true })
@@ -447,7 +453,15 @@ export async function loadBonusFundedUsageOffsets(
       const r = row as {
         credit_micros_purchased?: number | string | null;
         clawback_micros_watermark?: number | string | null;
+        stripe_checkout_session_id?: string | null;
+        expires_at?: string | null;
       };
+      // Only purchased packs never expire: an expired bundled membership
+      // grant is dead credit and must not inflate the ceiling, or a
+      // refunded purchased pack's drained bonus would read as still
+      // funded by this expired grant. SQL mirror:
+      // chat_credit_grant_is_live.
+      if (!isLiveChatCreditGrant(r.stripe_checkout_session_id, r.expires_at)) continue;
       // Strict number checks, like the SMS lane: Number(null) is 0, and a
       // null purchased amount would fake an empty ceiling.
       const purchased =

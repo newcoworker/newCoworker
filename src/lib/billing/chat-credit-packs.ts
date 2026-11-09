@@ -80,6 +80,35 @@ export function chatCreditPackDisplayLabel(id: string): string | null {
   return def ? labelForDef(def) : null;
 }
 
+/**
+ * Bundled membership grants carry an `inv_` Checkout Session id (see
+ * membershipPackGrantSourceId in usage-pack-clawback.ts); one-time
+ * purchases carry a real `cs_` id. Only bundled grants expire.
+ */
+export function isBundledChatCreditGrant(sessionId: string | null | undefined): boolean {
+  return typeof sessionId === "string" && sessionId.startsWith("inv_");
+}
+
+/**
+ * Whether a chat credit grant still counts toward balances. Purchased packs
+ * never expire: a stale legacy expires_at on a purchased grant still
+ * counts. Bundled membership grants count only while their term expiry is
+ * in the future (or unset, which means no term was recorded). A bundled
+ * grant with a present-but-unparseable expiry does not count: the row is
+ * malformed, and the ceiling must fail closed like the rest of the
+ * loadBonusFundedUsageOffsets reads. SQL mirror: chat_credit_grant_is_live.
+ */
+export function isLiveChatCreditGrant(
+  sessionId: string | null | undefined,
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!isBundledChatCreditGrant(sessionId)) return true;
+  if (expiresAt == null) return true;
+  const exp = Date.parse(expiresAt);
+  return Number.isFinite(exp) && exp > nowMs;
+}
+
 function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCreditPack {
   const priceCents = readPositiveInt(process.env[def.priceCentsEnv]) ?? def.creditUsd * 100;
   const priceUsd = priceCents / 100;

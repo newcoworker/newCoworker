@@ -312,6 +312,12 @@ const EXEMPT: Record<string, string> = {
   // Billing, metering, and aggregates: no end-customer identifiers.
   analytics_daily_snapshots: "aggregates",
   chat_spend_credit_grants: "billing",
+  chat_credit_grant_drain_ledger:
+    "billing: per-grant per-period drain attribution (grant id, business id, period, micros); cascades with the business and the grant",
+  chat_credit_pack_backfill_ledger:
+    "billing: dry-run and apply ledger for the chat credit backfill (run id, business id, grant id, period, before/after micros); cascades with the business",
+  chat_credit_pack_backfill_snapshot:
+    "billing: pre-run rollback baseline for the chat credit backfill (run id, business id, grant id, period, credit/bonus micros); cascades with the business",
   chat_spend_velocity_alerts: "billing telemetry",
   chat_spend_velocity_snapshots: "billing telemetry",
   daily_usage: "usage counters",
