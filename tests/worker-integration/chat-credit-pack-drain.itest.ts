@@ -30,6 +30,7 @@ type GrantRow = {
   id: string;
   credit_micros: number | string;
   credit_micros_purchased: number | string;
+  clawback_micros_watermark: number | string;
   expires_at: string | null;
   voided_at: string | null;
   purchased_at: string;
@@ -139,12 +140,136 @@ async function spendState(
 async function grants(db: SupabaseClient, businessId: string): Promise<GrantRow[]> {
   const { data, error } = await db
     .from("chat_spend_credit_grants")
-    .select("id, credit_micros, credit_micros_purchased, expires_at, voided_at, purchased_at")
+    .select(
+      "id, credit_micros, credit_micros_purchased, clawback_micros_watermark, expires_at, voided_at, purchased_at"
+    )
     .eq("business_id", businessId)
     .order("purchased_at", { ascending: true })
     .order("id", { ascending: true });
   if (error) throw new Error(`grants: ${error.message}`);
   return (data ?? []) as GrantRow[];
+}
+
+async function updateGrant(
+  db: SupabaseClient,
+  grantId: string,
+  patch: Record<string, string | null>
+): Promise<void> {
+  const { error } = await db
+    .from("chat_spend_credit_grants")
+    .update(patch)
+    .eq("id", grantId);
+  if (error) throw new Error(`updateGrant: ${error.message}`);
+}
+
+/**
+ * Seed a spend row directly, bypassing owner_chat_record_spend, so the row
+ * carries pre-drain state exactly like production rows that predate the
+ * drain migration (no bonus recorded, grants undrained).
+ */
+async function seedSpendRow(
+  db: SupabaseClient,
+  businessId: string,
+  period: string,
+  spendMicros: number
+): Promise<void> {
+  const { error } = await db.from("owner_chat_model_spend").insert({
+    business_id: businessId,
+    period_start: period,
+    spend_micros: spendMicros,
+    turn_count: 1
+  });
+  if (error) throw new Error(`seedSpendRow: ${error.message}`);
+}
+
+type DrainLedgerRow = {
+  grant_id: string;
+  business_id: string;
+  period_start: string;
+  drained_micros: number | string;
+};
+
+async function drainLedger(db: SupabaseClient, businessId: string): Promise<DrainLedgerRow[]> {
+  const { data, error } = await db
+    .from("chat_credit_grant_drain_ledger")
+    .select("grant_id, business_id, period_start, drained_micros")
+    .eq("business_id", businessId)
+    .order("period_start", { ascending: true });
+  if (error) throw new Error(`drainLedger: ${error.message}`);
+  return (data ?? []) as DrainLedgerRow[];
+}
+
+type BackfillLedgerRow = {
+  run_id: string;
+  kind: string;
+  grant_id: string | null;
+  period_start: string | null;
+  credit_before_micros: number | string | null;
+  credit_after_micros: number | string | null;
+  bonus_before_micros: number | string | null;
+  bonus_after_micros: number | string | null;
+  dry_run: boolean;
+};
+
+async function backfillLedger(
+  db: SupabaseClient,
+  businessId: string,
+  runId: string
+): Promise<BackfillLedgerRow[]> {
+  const { data, error } = await db
+    .from("chat_credit_pack_backfill_ledger")
+    .select(
+      "run_id, kind, grant_id, period_start, credit_before_micros, credit_after_micros, bonus_before_micros, bonus_after_micros, dry_run"
+    )
+    .eq("business_id", businessId)
+    .eq("run_id", runId);
+  if (error) throw new Error(`backfillLedger: ${error.message}`);
+  return (data ?? []) as BackfillLedgerRow[];
+}
+
+type BackfillSnapshotRow = {
+  run_id: string;
+  grant_id: string | null;
+  period_start: string | null;
+  credit_micros: number | string | null;
+  bonus_spend_micros: number | string | null;
+};
+
+async function backfillSnapshot(
+  db: SupabaseClient,
+  businessId: string,
+  runId: string
+): Promise<BackfillSnapshotRow[]> {
+  const { data, error } = await db
+    .from("chat_credit_pack_backfill_snapshot")
+    .select("run_id, grant_id, period_start, credit_micros, bonus_spend_micros")
+    .eq("business_id", businessId)
+    .eq("run_id", runId);
+  if (error) throw new Error(`backfillSnapshot: ${error.message}`);
+  return (data ?? []) as BackfillSnapshotRow[];
+}
+
+async function runBackfill(
+  db: SupabaseClient,
+  args: { dryRun: boolean; batchSize?: number; afterBusinessId?: string | null }
+): Promise<Record<string, unknown>> {
+  const rpcArgs: Record<string, unknown> = { p_dry_run: args.dryRun };
+  if (args.batchSize !== undefined) rpcArgs.p_batch_size = args.batchSize;
+  if (args.afterBusinessId !== undefined) rpcArgs.p_after_business_id = args.afterBusinessId;
+  const { data, error } = await db.rpc("backfill_chat_credit_pack_drain", rpcArgs);
+  if (error) throw new Error(`backfill_chat_credit_pack_drain: ${error.message}`);
+  return data as Record<string, unknown>;
+}
+
+async function runBackfillRollback(
+  db: SupabaseClient,
+  runId: string
+): Promise<Record<string, unknown>> {
+  const { data, error } = await db.rpc("rollback_chat_credit_pack_backfill", {
+    p_run_id: runId
+  });
+  if (error) throw new Error(`rollback_chat_credit_pack_backfill: ${error.message}`);
+  return data as Record<string, unknown>;
 }
 
 async function activeCredit(
@@ -427,5 +552,343 @@ describe("chat credit packs drain FIFO and roll over unspent", () => {
     expect(Number(result.bonus_micros_reduced)).toBe(0);
     expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(1_000_000);
     expect(await unspentCredit(db, businessId)).toBe(2_000_000);
+  });
+
+  it("refund past the remaining balance does not void the grant, so a later refund still claws back", async () => {
+    const businessId = await freshBusiness();
+    const sessionId = `cs_${randomUUID()}`;
+    await grantChat(db, businessId, 5_000_000, sessionId);
+    // $12.00 spent on a $10 base: $2.00 of overflow drains, $3.00 remains.
+    // The spend sits in the fixed PERIOD, a past window, so only the
+    // per-grant drain ledger can attribute the refund: the old code shrank
+    // only the current period bonus and voided the grant on the over-balance
+    // refund, which skipped the second clawback entirely.
+    await record(db, businessId, 12_000_000, STANDARD_BASE + 5_000_000);
+    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(2_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(3_000_000);
+
+    // PO case: buy $5, spend $2, refund $4, then refund to $5.
+    const first = await voidGrant(db, sessionId, 4_000_000);
+    expect(first.ok).toBe(true);
+    expect(first.partial).toBe(true);
+    expect(Number(first.credit_micros_clawed_back)).toBe(3_000_000);
+    expect(Number(first.credit_micros_after)).toBe(0);
+    expect(Number(first.bonus_micros_reduced)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(1_000_000);
+    // $4.00 refunded of a $5.00 purchase is NOT a void: the refund watermark
+    // is tracked separately from balance exhaustion, so the $1.00 of spent
+    // bonus the second refund must claw back is still reachable.
+    const afterFirst = (await grants(db, businessId))[0];
+    expect(afterFirst.voided_at).toBeNull();
+    expect(Number(afterFirst.clawback_micros_watermark)).toBe(4_000_000);
+    expect(Number((await drainLedger(db, businessId))[0].drained_micros)).toBe(1_000_000);
+
+    const second = await voidGrant(db, sessionId, 5_000_000);
+    expect(second.ok).toBe(true);
+    expect(second.partial).toBe(false);
+    expect(Number(second.bonus_micros_reduced)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(0);
+    const afterSecond = (await grants(db, businessId))[0];
+    expect(afterSecond.voided_at).not.toBeNull();
+    expect(Number(afterSecond.clawback_micros_watermark)).toBe(5_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(0);
+    expect(Number((await drainLedger(db, businessId))[0].drained_micros)).toBe(0);
+
+    // A repeat against the voided grant reports already voided, never a
+    // second clawback.
+    const repeat = await voidGrant(db, sessionId, 5_000_000);
+    expect(repeat.ok).toBe(true);
+    expect(repeat.already_voided).toBe(true);
+  });
+
+  it("concurrent spend and refund cannot deadlock", async () => {
+    const businessId = await seedBusiness(db, "Chat credit pack drain");
+    const anchor = await seedActiveSubscription(db, businessId);
+    const sessionId = `cs_${randomUUID()}`;
+    await grantChat(db, businessId, 5_000_000, sessionId);
+    // $11.00 already over the $10 base, so every round's record drains and
+    // both paths take the business lock and the grant row lock every round:
+    // spend takes business lock then grant rows, refund must take them in
+    // the same order or the pair deadlocks.
+    await record(db, businessId, 11_000_000, STANDARD_BASE + 5_000_000, anchor);
+    expect(Number((await spendState(db, businessId, anchor))?.bonus_spend_micros)).toBe(1_000_000);
+
+    for (let round = 1; round <= 8; round += 1) {
+      const [spent, refund] = await Promise.all([
+        record(db, businessId, 1_000_000, STANDARD_BASE + 5_000_000, anchor),
+        voidGrant(db, sessionId, round * 100_000)
+      ]);
+      expect(Number(spent.spend_micros)).toBe(11_000_000 + round * 1_000_000);
+      expect(refund.ok).toBe(true);
+    }
+
+    // $19.00 spent, $9.00 of overflow, $0.80 refunded: the $5.00 grant
+    // drains to zero no matter the interleave, and the $0.50 of refunds
+    // past the drained balance shrinks the bonus to $4.20.
+    const state = await spendState(db, businessId, anchor);
+    expect(Number(state?.bonus_spend_micros)).toBe(4_200_000);
+    const grant = (await grants(db, businessId))[0];
+    expect(Number(grant.credit_micros)).toBe(0);
+    expect(Number(grant.clawback_micros_watermark)).toBe(800_000);
+    expect(grant.voided_at).toBeNull();
+    expect(await unspentCredit(db, businessId)).toBe(0);
+    expect(await activeCredit(db, businessId, anchor)).toBe(4_200_000);
+  });
+
+  it("refund attribution is grant and period specific across periods", async () => {
+    const businessId = await freshBusiness();
+    const sessionA = `cs_${randomUUID()}`;
+    const sessionB = `cs_${randomUUID()}`;
+    await grantChat(db, businessId, 5_000_000, sessionA);
+    await grantChat(db, businessId, 10_000_000, sessionB);
+    const rows = await grants(db, businessId);
+    await updateGrant(db, rows[0].id, { purchased_at: "2026-10-01T00:00:00.000Z" });
+    await updateGrant(db, rows[1].id, { purchased_at: "2026-10-02T00:00:00.000Z" });
+
+    // October drains $3.00 from grant A; November drains the other $2.00
+    // from A. Grant B is never touched.
+    await record(db, businessId, 13_000_000, STANDARD_BASE + 15_000_000, PERIOD);
+    await record(db, businessId, 12_000_000, STANDARD_BASE + 15_000_000, NEXT_PERIOD);
+    expect(Number((await spendState(db, businessId, PERIOD))?.bonus_spend_micros)).toBe(3_000_000);
+    expect(Number((await spendState(db, businessId, NEXT_PERIOD))?.bonus_spend_micros)).toBe(
+      2_000_000
+    );
+    const before = await grants(db, businessId);
+    expect(Number(before[0].credit_micros)).toBe(0);
+    expect(Number(before[1].credit_micros)).toBe(10_000_000);
+
+    // $4.00 refund against A: $4.00 of already-spent money, taken newest
+    // period first, $2.00 out of November and $2.00 out of October.
+    const first = await voidGrant(db, sessionA, 4_000_000);
+    expect(first.ok).toBe(true);
+    expect(Number(first.bonus_micros_reduced)).toBe(4_000_000);
+    const byPeriod = first.bonus_reduced_by_period as Array<{ micros: number }>;
+    expect(Array.isArray(byPeriod)).toBe(true);
+    expect(byPeriod).toHaveLength(2);
+    expect(byPeriod.reduce((sum, entry) => sum + Number(entry.micros), 0)).toBe(4_000_000);
+    expect(Number((await spendState(db, businessId, PERIOD))?.bonus_spend_micros)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId, NEXT_PERIOD))?.bonus_spend_micros)).toBe(0);
+    const ledgerA = (await drainLedger(db, businessId)).filter(
+      (entry) => entry.grant_id === before[0].id
+    );
+    expect(ledgerA).toHaveLength(2);
+    expect(Number(ledgerA[0].drained_micros)).toBe(1_000_000);
+    expect(Number(ledgerA[1].drained_micros)).toBe(0);
+    expect(
+      (await drainLedger(db, businessId)).filter((entry) => entry.grant_id === before[1].id)
+    ).toHaveLength(0);
+    expect(Number((await grants(db, businessId))[0].clawback_micros_watermark)).toBe(4_000_000);
+    expect((await grants(db, businessId))[0].voided_at).toBeNull();
+    expect(Number((await grants(db, businessId))[1].credit_micros)).toBe(10_000_000);
+
+    // Refund A to the full $5.00: the last $1.00 comes out of October, and
+    // only then is the grant voided.
+    const second = await voidGrant(db, sessionA, 5_000_000);
+    expect(second.ok).toBe(true);
+    expect(Number(second.bonus_micros_reduced)).toBe(1_000_000);
+    expect(Number((await spendState(db, businessId, PERIOD))?.bonus_spend_micros)).toBe(0);
+    expect((await grants(db, businessId))[0].voided_at).not.toBeNull();
+    expect(
+      (await drainLedger(db, businessId)).filter((entry) => entry.grant_id === before[0].id)
+    ).toHaveLength(2);
+    expect(
+      (await drainLedger(db, businessId))
+        .filter((entry) => entry.grant_id === before[0].id)
+        .every((entry) => Number(entry.drained_micros) === 0)
+    ).toBe(true);
+  });
+
+  it("bundled membership grants stop counting after expiry while purchased packs never do", async () => {
+    const businessId = await freshBusiness();
+    await grantChat(db, businessId, 5_000_000, `cs_${randomUUID()}`);
+    await grantChat(db, businessId, 5_000_000, `inv_${randomUUID()}:chat:usd_5`);
+    await grantChat(db, businessId, 5_000_000, `inv_${randomUUID()}:chat:usd_5`);
+    const seeded = await grants(db, businessId);
+    expect(seeded).toHaveLength(3);
+    await updateGrant(db, seeded[0].id, {
+      purchased_at: "2026-10-01T00:00:00.000Z",
+      expires_at: daysFromNow(-40)
+    });
+    await updateGrant(db, seeded[1].id, {
+      purchased_at: "2026-10-02T00:00:00.000Z",
+      expires_at: daysFromNow(30)
+    });
+    await updateGrant(db, seeded[2].id, {
+      purchased_at: "2026-10-03T00:00:00.000Z",
+      expires_at: daysFromNow(-1)
+    });
+
+    // Purchased $5.00 with a legacy past expiry still counts (purchased
+    // packs never expire); the live bundled $5.00 counts; the expired
+    // bundled $5.00 does not.
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(10_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(10_000_000);
+
+    // $12.00 on a $10 base drains $2.00 FIFO from the purchased grant only.
+    await record(db, businessId, 12_000_000, STANDARD_BASE + 10_000_000);
+    const afterSpend = await grants(db, businessId);
+    expect(Number(afterSpend[0].credit_micros)).toBe(3_000_000);
+    expect(Number(afterSpend[1].credit_micros)).toBe(5_000_000);
+    expect(Number(afterSpend[2].credit_micros)).toBe(5_000_000);
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(10_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(8_000_000);
+
+    // Once the live bundled grant's term passes, only the purchased
+    // remainder counts, while the drained bonus stays (spent money).
+    await updateGrant(db, seeded[1].id, { expires_at: daysFromNow(-1) });
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(5_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(3_000_000);
+
+    // The next turn drains from the purchased grant only: expired bundled
+    // grants are skipped by the drain, never resurrected.
+    await record(db, businessId, 1_000_000, STANDARD_BASE + 5_000_000);
+    const afterSecondSpend = await grants(db, businessId);
+    expect(Number(afterSecondSpend[0].credit_micros)).toBe(2_000_000);
+    expect(Number(afterSecondSpend[1].credit_micros)).toBe(5_000_000);
+    expect(Number(afterSecondSpend[2].credit_micros)).toBe(5_000_000);
+    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(3_000_000);
+  });
+
+  it("BA Fitness history: packs landing after the spend pay down the prior overflow first", async () => {
+    const businessId = await freshBusiness();
+    // Sep 18 to Oct 18 2026, BA Fitness spent $22.18 on a $10 base with no
+    // packs yet: the fuse trips at the $10 cap with nothing drained.
+    const tripped = await record(db, businessId, 22_181_233, STANDARD_BASE);
+    expect(tripped.fuse_newly_tripped).toBe(true);
+    expect(Number((await spendState(db, businessId))?.bonus_spend_micros)).toBe(0);
+    expect((await spendState(db, businessId))?.fuse_tripped_at).not.toBeNull();
+
+    // Oct 12: the $5.00 pack lands and pays down $5.00 of the $12.18 prior
+    // overflow first. Cap rises to $15.00, still under the $22.18 spent,
+    // so the fuse stays tripped.
+    const first = await grantChat(db, businessId, 5_000_000);
+    expect(first.ok).toBe(true);
+    const afterFirst = await spendState(db, businessId);
+    expect(Number(afterFirst?.bonus_spend_micros)).toBe(5_000_000);
+    expect(Number((await grants(db, businessId))[0].credit_micros)).toBe(0);
+    expect(afterFirst?.fuse_tripped_at).not.toBeNull();
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(5_000_000);
+
+    // Oct 14: the $10.00 pack lands and pays down the remaining $7.18 of
+    // prior overflow. Exact BA end states: first grant $0, second grant
+    // $2.82, period bonus $12.18, fuse clear, cap $25.00.
+    const second = await grantChat(db, businessId, 10_000_000);
+    expect(second.ok).toBe(true);
+    const afterSecond = await spendState(db, businessId);
+    expect(Number(afterSecond?.bonus_spend_micros)).toBe(12_181_233);
+    const rows = await grants(db, businessId);
+    expect(Number(rows[0].credit_micros)).toBe(0);
+    expect(Number(rows[1].credit_micros)).toBe(2_818_767);
+    expect(afterSecond?.fuse_tripped_at).toBeNull();
+    expect(await activeCredit(db, businessId, PERIOD)).toBe(15_000_000);
+    expect(await unspentCredit(db, businessId)).toBe(2_818_767);
+  });
+
+  it("split backfill: dry-run ledger predicts the exact BA and Amy end states, apply lands them, rollback restores", async () => {
+    const baBusiness = await freshBusiness();
+    const baFirst = await grantChat(db, baBusiness, 5_000_000, `cs_${randomUUID()}`);
+    const baSecond = await grantChat(db, baBusiness, 10_000_000, `cs_${randomUUID()}`);
+    expect(baFirst.ok).toBe(true);
+    expect(baSecond.ok).toBe(true);
+    const baGrants = await grants(db, baBusiness);
+    await updateGrant(db, baGrants[0].id, { purchased_at: "2026-10-12T00:00:00.000Z" });
+    await updateGrant(db, baGrants[1].id, { purchased_at: "2026-10-14T00:00:00.000Z" });
+    // Pre-drain production state: spend recorded, nothing drained.
+    await seedSpendRow(db, baBusiness, "2026-09-18T00:00:00.000Z", 22_181_233);
+    await seedSpendRow(db, baBusiness, "2026-10-18T00:00:00.000Z", 4_000_000);
+
+    const amyBusiness = await freshBusiness();
+    await grantChat(db, amyBusiness, 5_000_000, `cs_${randomUUID()}`);
+    const amyGrants = await grants(db, amyBusiness);
+    await updateGrant(db, amyGrants[0].id, { purchased_at: "2026-10-27T00:00:00.000Z" });
+    await seedSpendRow(db, amyBusiness, "2026-10-27T00:00:00.000Z", 1_000_000);
+
+    // Batching is bounded: one business per call, with a cursor to continue.
+    const batchOne = await runBackfill(db, { dryRun: true, batchSize: 1 });
+    expect(batchOne.ok).toBe(true);
+    expect(batchOne.dry_run).toBe(true);
+    expect(Number(batchOne.businesses_processed)).toBe(1);
+    expect(batchOne.next_after_business_id).not.toBeNull();
+
+    // Dry run: the ledger predicts the exact end states and nothing moves.
+    const dry = await runBackfill(db, { dryRun: true, batchSize: 100 });
+    expect(dry.ok).toBe(true);
+    expect(dry.dry_run).toBe(true);
+    expect(Number(dry.total_drained_micros)).toBeGreaterThanOrEqual(12_181_233);
+    const dryRunId = dry.run_id as string;
+    expect(typeof dryRunId).toBe("string");
+    const baDryLedger = await backfillLedger(db, baBusiness, dryRunId);
+    const baDryGrants = baDryLedger.filter((entry) => entry.kind === "grant");
+    expect(baDryGrants).toHaveLength(2);
+    const dryFirst = baDryGrants.find((entry) => Number(entry.credit_before_micros) === 5_000_000);
+    expect(dryFirst).toBeDefined();
+    expect(Number(dryFirst?.credit_after_micros)).toBe(0);
+    const drySecond = baDryGrants.find(
+      (entry) => Number(entry.credit_before_micros) === 10_000_000
+    );
+    expect(drySecond).toBeDefined();
+    expect(Number(drySecond?.credit_after_micros)).toBe(2_818_767);
+    const baDryPeriods = baDryLedger.filter((entry) => entry.kind === "period");
+    expect(baDryPeriods).toHaveLength(2);
+    const sep = baDryPeriods.find((entry) => (entry.period_start ?? "").startsWith("2026-09-18"));
+    expect(sep).toBeDefined();
+    expect(Number(sep?.bonus_after_micros)).toBe(12_181_233);
+    const oct = baDryPeriods.find((entry) => (entry.period_start ?? "").startsWith("2026-10-18"));
+    expect(oct).toBeDefined();
+    expect(Number(oct?.bonus_after_micros)).toBe(0);
+    const amyDryLedger = (await backfillLedger(db, amyBusiness, dryRunId)).filter(
+      (entry) => entry.kind === "grant"
+    );
+    expect(amyDryLedger).toHaveLength(1);
+    expect(Number(amyDryLedger[0].credit_after_micros)).toBe(5_000_000);
+    // The dry run wrote the rollback snapshot of the pre-state, and moved
+    // no money: grants undrained, bonuses zero, no drain attribution.
+    expect((await backfillSnapshot(db, baBusiness, dryRunId)).length).toBeGreaterThan(0);
+    expect(Number((await grants(db, baBusiness))[0].credit_micros)).toBe(5_000_000);
+    expect(Number((await grants(db, baBusiness))[1].credit_micros)).toBe(10_000_000);
+    expect(Number((await spendState(db, baBusiness, "2026-09-18T00:00:00.000Z"))?.bonus_spend_micros)).toBe(0);
+    expect(await drainLedger(db, baBusiness)).toHaveLength(0);
+
+    // Apply: the exact end states land.
+    const applied = await runBackfill(db, { dryRun: false, batchSize: 100 });
+    expect(applied.ok).toBe(true);
+    expect(applied.dry_run).toBe(false);
+    const applyRunId = applied.run_id as string;
+    const baAfter = await grants(db, baBusiness);
+    expect(Number(baAfter[0].credit_micros)).toBe(0);
+    expect(Number(baAfter[1].credit_micros)).toBe(2_818_767);
+    expect(
+      Number((await spendState(db, baBusiness, "2026-09-18T00:00:00.000Z"))?.bonus_spend_micros)
+    ).toBe(12_181_233);
+    expect(
+      Number((await spendState(db, baBusiness, "2026-10-18T00:00:00.000Z"))?.bonus_spend_micros)
+    ).toBe(0);
+    expect(Number((await grants(db, amyBusiness))[0].credit_micros)).toBe(5_000_000);
+    // The apply also recorded the drain attribution the refund path needs.
+    const baLedger = await drainLedger(db, baBusiness);
+    expect(baLedger).toHaveLength(2);
+    const baLedgerFirst = baLedger.find((entry) => entry.grant_id === baGrants[0].id);
+    const baLedgerSecond = baLedger.find((entry) => entry.grant_id === baGrants[1].id);
+    expect(Number(baLedgerFirst?.drained_micros)).toBe(5_000_000);
+    expect(Number(baLedgerSecond?.drained_micros)).toBe(7_181_233);
+
+    // A second apply is a no-op for these businesses.
+    await runBackfill(db, { dryRun: false, batchSize: 100 });
+    expect(Number((await grants(db, baBusiness))[0].credit_micros)).toBe(0);
+    expect(Number((await grants(db, baBusiness))[1].credit_micros)).toBe(2_818_767);
+
+    // Rollback restores the pre-backfill balances from the snapshot.
+    const rolledBack = await runBackfillRollback(db, applyRunId);
+    expect(rolledBack.ok).toBe(true);
+    expect(Number((await grants(db, baBusiness))[0].credit_micros)).toBe(5_000_000);
+    expect(Number((await grants(db, baBusiness))[1].credit_micros)).toBe(10_000_000);
+    expect(
+      Number((await spendState(db, baBusiness, "2026-09-18T00:00:00.000Z"))?.bonus_spend_micros)
+    ).toBe(0);
+    expect(Number((await grants(db, amyBusiness))[0].credit_micros)).toBe(5_000_000);
+    expect(await drainLedger(db, baBusiness)).toHaveLength(2);
+    expect(
+      (await drainLedger(db, baBusiness)).every((entry) => Number(entry.drained_micros) === 0)
+    ).toBe(true);
   });
 });

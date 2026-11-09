@@ -435,9 +435,67 @@ describe("loadBonusFundedUsageOffsets", () => {
     expect(chains.owner_chat_model_spend.select).toHaveBeenCalledWith("bonus_spend_micros");
     expect(chains.owner_chat_model_spend.gte).toHaveBeenCalledWith("period_start", SINCE);
     expect(chains.chat_spend_credit_grants.select).toHaveBeenCalledWith(
-      "credit_micros_purchased, clawback_micros_watermark"
+      "credit_micros_purchased, clawback_micros_watermark, stripe_checkout_session_id, expires_at"
     );
     expect(chains.chat_spend_credit_grants.is).toHaveBeenCalledWith("voided_at", null);
+  });
+
+  it("excludes expired bundled membership grants from the chat pack ceiling while purchased packs with stale expiry still count", async () => {
+    const { client } = makeUsageClient({
+      pages: {
+        owner_chat_model_spend: [[{ bonus_spend_micros: 12_000_000 }]],
+        chat_spend_credit_grants: [
+          [
+            // Purchased $5 with a legacy past expiry: purchased packs never
+            // expire, so it still counts toward the ceiling.
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "cs_purchased",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            },
+            // Bundled $5 inside its term: counts.
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_live:chat:usd_5",
+              expires_at: "2999-01-01T00:00:00.000Z"
+            },
+            // Bundled $5 past its term: dead credit, must not inflate the
+            // ceiling (or a refunded purchased pack's drained bonus would
+            // read as still funded by this expired grant).
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_expired:chat:usd_5",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            }
+          ]
+        ]
+      }
+    });
+    const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
+    expect(offsets.aiSpendMicros).toBe(10_000_000);
+  });
+
+  it("an expired bundled grant alone leaves a zero chat ceiling", async () => {
+    const { client } = makeUsageClient({
+      pages: {
+        owner_chat_model_spend: [[{ bonus_spend_micros: 2_000_000 }]],
+        chat_spend_credit_grants: [
+          [
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_expired:chat:usd_5",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            }
+          ]
+        ]
+      }
+    });
+    const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
+    expect(offsets.aiSpendMicros).toBe(0);
   });
 
   it("clamps the chat offset to the pack credit ceiling", async () => {
