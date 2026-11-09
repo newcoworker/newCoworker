@@ -111,12 +111,10 @@ import {
   shortenSmsBodyUrls,
   type ShortenedLink
 } from "../_shared/sms_short_links.ts";
-// Operational sends (Safe-Mode forwards, owner reply prompts) are METERED
-// against the tenant pool like all traffic but never refused (Jul 14 2026).
-import {
-  meterOperationalSms,
-  sendOperationalSms
-} from "../_shared/sms_operational_meter.ts";
+// Operational sends (Safe-Mode forwards, owner reply prompts) are
+// quota-reserved against the tenant pool (Nov 6 2026 hard-stop): refused
+// at the monthly cap, with the once-per-window cap alert as the signal.
+import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { smsTextUnits } from "../_shared/sms_text_units.ts";
 import {
   resolveInternationalFrom,
@@ -1246,6 +1244,103 @@ serve(async (req: Request) => {
           };
           if (idem) fwdHeaders["Idempotency-Key"] = idem;
 
+          // Quota-reserved forward (Nov 6 2026 hard-stop): reserve the
+          // billable units BEFORE the Telnyx send, so a tenant at the
+          // monthly cap never gets a forward New Coworker has to eat.
+          // The reserve already counted the units, so there is no
+          // post-send meter call below.
+          const forwardUnits =
+            smsTextUnits(forwardText.slice(0, 1600)) *
+            smsDestinationMultiplier(smsDestinationCountry(gate.forwardToE164));
+          const { data: forwardReserveRaw, error: forwardReserveErr } = await supabase.rpc(
+            "try_reserve_sms_outbound_slot",
+            {
+              p_business_id: job.business_id,
+              p_text_units: forwardUnits,
+              p_destination_e164: gate.forwardToE164
+            }
+          );
+          let forwardReserve = forwardReserveRaw as {
+            ok?: boolean;
+            reason?: string;
+            source?: string;
+            window_start?: string | null;
+          } | null;
+          if (forwardReserveErr) {
+            console.error("try_reserve_sms_outbound_slot", forwardReserveErr);
+            await supabase.rpc("complete_sms_inbound_job", {
+              p_job_id: job.id,
+              p_status: "dead_letter",
+              p_telnyx_outbound_message_id: null,
+              p_rowboat_conversation_id: null,
+              p_last_error: `sms_reserve:${forwardReserveErr.message}`.slice(0, 2000)
+            });
+            await clearJobReplyCache(supabase, job.id);
+            // The forward could not be verified, so the owner never saw
+            // this text; page them if they opted in.
+            await sendCustomerReplyAlert(supabase, {
+              businessId: job.business_id,
+              contactE164: fromE164,
+              inboundPreview: userText.slice(0, 200),
+              jobId: job.id,
+              notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+              bearer: serviceKey
+            });
+            processed += 1;
+            continue;
+          }
+          if (!forwardReserve?.ok && forwardReserve?.reason === "monthly_sms_limit") {
+            const recovered = await retrySmsReserveAfterAutoReload({
+              businessId: job.business_id,
+              textUnits: forwardUnits,
+              destinationE164: gate.forwardToE164,
+              rpc: (fn, args) => supabase.rpc(fn, args),
+              appUrl: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
+              bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+            });
+            if (recovered?.ok) forwardReserve = recovered;
+          }
+          if (!forwardReserve?.ok) {
+            const capped = forwardReserve?.reason === "monthly_sms_limit";
+            // The cap refused the forward: the job is done (not a retryable
+            // failure; the text will not go out this window), the owner is
+            // paged if they opted in, and the once-per-window cap alert
+            // goes out so silence is not the only signal.
+            await supabase.rpc("complete_sms_inbound_job", {
+              p_job_id: job.id,
+              p_status: "done",
+              p_telnyx_outbound_message_id: null,
+              p_rowboat_conversation_id: null,
+              p_last_error: forwardReserve?.reason ?? "monthly_sms_limit"
+            });
+            await clearJobReplyCache(supabase, job.id);
+            await sendCustomerReplyAlert(supabase, {
+              businessId: job.business_id,
+              contactE164: fromE164,
+              inboundPreview: userText.slice(0, 200),
+              jobId: job.id,
+              notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+              bearer: serviceKey
+            });
+            if (capped) {
+              await sendCapAlertOnce(supabase, {
+                businessId: job.business_id,
+                kind: "sms_monthly",
+                periodKey: smsCapPeriodKey(forwardReserve?.window_start),
+                notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+                bearer: serviceKey,
+                payload: { surface: "safe_mode_forward", job_id: job.id }
+              });
+            }
+            await telemetryRecord(supabase, "sms_worker_safe_mode_forward_capped", {
+              job_id: job.id,
+              business_id: job.business_id,
+              reason: forwardReserve?.reason ?? "monthly_sms_limit"
+            });
+            processed += 1;
+            continue;
+          }
+
           try {
             const fwdRes = await fetch(`${TELNYX_API_BASE}/v2/messages`, {
               method: "POST",
@@ -1264,20 +1359,8 @@ serve(async (req: Request) => {
               p_rowboat_conversation_id: null,
               p_last_error: "safe_mode_forwarded"
             });
-            // Safe-Mode forwards are METERED against the tenant's monthly
-            // pool like all traffic (Jul 14 2026 policy: nothing is exempt)
-            // but never refused. Metered AFTER the job completes, not
-            // before the send, so the count lands exactly once: a
-            // pre-completion failure retries the whole job, and the retry's
-            // replayed send is deduped by the Telnyx Idempotency-Key
-            // (metering up front would count every retry for one delivered
-            // forward). A meter failure here under-counts one message
-            // (logged inside the helper) rather than risking double-charge.
-            await meterOperationalSms(
-              supabase,
-              job.business_id,
-              smsTextUnits(forwardText.slice(0, 1600))
-            );
+            // The pre-send reserve above already counted this forward
+            // against the tenant's monthly pool; no post-send meter call.
             await clearJobReplyCache(supabase, job.id);
             // A forward_owner contact keeps their reply relay in Safe Mode:
             // the Safe-Mode forward above already put the text on the owner's
@@ -1313,9 +1396,25 @@ serve(async (req: Request) => {
               business_id: job.business_id
             });
           } catch (e) {
-            // Nothing to release: the meter only runs after the job
-            // completed, and completion is the last throw-capable step
-            // before it, a failure here means nothing was counted.
+            // Release the pre-send reserve BEFORE the retry / dead-letter
+            // decision (PO review, PR #2206): a Telnyx reject never
+            // released it, so every retry re-reserved and each failed
+            // attempt burned another slot off the tenant's monthly pool.
+            // Mirrors the Rowboat reply path below, which releases before
+            // status update so a retry can re-reserve cleanly. The Telnyx
+            // Idempotency-Key dedupes the replayed send itself, and the
+            // retry's fresh reserve counts the one text that goes out.
+            const { error: fwdRelErr } = await supabase.rpc(
+              "release_sms_outbound_slot",
+              {
+                p_business_id: job.business_id,
+                // A bonus-sourced reserve consumed purchased texts; give
+                // them back when the Telnyx send failed after the reserve.
+                p_refund_bonus: forwardReserve?.source === "bonus",
+                p_text_units: forwardUnits
+              }
+            );
+            if (fwdRelErr) console.error("release_sms_outbound_slot", fwdRelErr);
             const msg = e instanceof Error ? e.message : String(e);
             console.error("sms_worker safe mode forward", msg);
             // Bound the retry budget just like the Rowboat error path below,
@@ -1817,7 +1916,7 @@ serve(async (req: Request) => {
               const customerLabel =
                 (contactRow as { display_name?: string | null } | null)?.display_name?.trim() ||
                 fromE164;
-              const send = await sendOperationalSms(supabase, job.business_id, {
+              const send = await sendQuotaReservedSms(supabase, job.business_id, {
                 apiKey,
                 messagingProfileId: fwdProfile,
                 fromE164: fwdFrom,
@@ -1825,12 +1924,18 @@ serve(async (req: Request) => {
                 text: buildOwnerReplyPromptSms({ customerLabel, inboundText: userText }),
                 // Keyed on the job so worker retries never double-text the owner.
                 idempotencyKey: `${job.id}:owner-reply-prompt`
-              });
+              }, { surface: "owner_reply_prompt" });
               if (!send.ok) {
-                console.error("contact forward_owner send", send.status, send.body.slice(0, 300));
+                console.error(
+                  "contact forward_owner send",
+                  send.capped ? "monthly_sms_limit" : send.status,
+                  send.body.slice(0, 300)
+                );
                 // Transient send failure: bounded retry like the Safe-Mode
                 // forward path, so the owner doesn't silently miss the message.
-                if (job.attempt_count < MAX_ATTEMPTS) {
+                // A cap refusal never retries: it would re-hit the cap, so
+                // it falls through to the orphan-prompt delete below.
+                if (!send.capped && job.attempt_count < MAX_ATTEMPTS) {
                   await supabase
                     .from("sms_inbound_jobs")
                     .update({

@@ -193,4 +193,22 @@ describe("sendOwnerNotifyFallback", () => {
     expect(body.record.log_payload.reason).toBe("no_phone");
     expect(body.record.task_type).toBe(OWNER_NOTIFY_FALLBACK_TASK_TYPE);
   });
+
+  // The monthly-cap reason (Nov 6 2026 hard-stop): an AiFlow owner text the
+  // cap refused goes out by email with this reason, so the notifications
+  // leg can force-enable the email channel and stamp the cap explanation.
+  it("passes the monthly_sms_limit reason through in the payload", async () => {
+    const { db } = makeDb([NO_PRIOR]);
+    const fetchFn = okFetch();
+    const result = await sendOwnerNotifyFallback(
+      db,
+      baseInput(fetchFn, { reason: "monthly_sms_limit" })
+    );
+    expect(result).toBe("sent");
+    const body = JSON.parse(
+      (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1].body as string
+    );
+    expect(body.record.log_payload.reason).toBe("monthly_sms_limit");
+    expect(body.record.task_type).toBe(OWNER_NOTIFY_FALLBACK_TASK_TYPE);
+  });
 });

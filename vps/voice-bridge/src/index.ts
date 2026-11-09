@@ -78,6 +78,16 @@ const PORT = Number(process.env.VOICE_BRIDGE_PORT ?? "8090");
 const STREAM_SECRET = process.env.STREAM_URL_SIGNING_SECRET ?? "";
 const SUPABASE_URL = process.env.SUPABASE_URL ?? "";
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
+/**
+ * Notifications endpoint + bearer for the bridge's once-per-window SMS cap
+ * alert (PR #2206): the three operational sends below refuse at the monthly
+ * cap, and the first refusal posts sms_cap_reached here. Empty when the
+ * env is unset; the refusal still stands, only the alert is skipped.
+ */
+const CAP_ALERT_NOTIFY_URL = SUPABASE_URL
+  ? `${SUPABASE_URL.replace(/\/$/, "")}/functions/v1/notifications`
+  : "";
+const CAP_ALERT_BEARER = SUPABASE_SERVICE_KEY;
 const BUSINESS_ID = process.env.BUSINESS_ID ?? "";
 /** Min ms between `voice_active_sessions.last_seen_at` writes per call (audio ~50/s otherwise). */
 const LAST_SEEN_UPDATE_INTERVAL_MS = (() => {
@@ -668,9 +678,13 @@ async function sendMissedCallSms(params: {
     fromE164: settings.smsFromE164,
     messagingProfileId: settings.messagingProfileId ?? undefined,
     text,
-    source: "voice_missed_live"
+    source: "voice_missed_live",
+    capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+    capAlertBearer: CAP_ALERT_BEARER
   });
-  if (!res.ok) {
+  if (res.capped) {
+    console.warn("voice-bridge: fallback SMS refused at monthly cap", res.body);
+  } else if (!res.ok) {
     console.error("voice-bridge: fallback SMS failed", res.status, res.body);
   }
 }
@@ -954,9 +968,13 @@ async function sendIntakeLeadSms(params: {
     fromE164: settings.smsFromE164,
     messagingProfileId: settings.messagingProfileId ?? undefined,
     text,
-    source: "voice_owner_summary"
+    source: "voice_owner_summary",
+    capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+    capAlertBearer: CAP_ALERT_BEARER
   });
-  if (!res.ok) {
+  if (res.capped) {
+    console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
+  } else if (!res.ok) {
     console.error("voice-bridge: intake SMS failed", res.status, res.body);
   } else {
     console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
@@ -993,9 +1011,13 @@ async function sendTransferPreAlertSms(params: {
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
       text: body,
-      source: "voice_transfer_alert"
+      source: "voice_transfer_alert",
+      capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+      capAlertBearer: CAP_ALERT_BEARER
     });
-    if (!res.ok) {
+    if (res.capped) {
+      console.warn("voice-bridge: transfer pre-alert SMS refused at monthly cap", res.body);
+    } else if (!res.ok) {
       console.error("voice-bridge: transfer pre-alert SMS failed", res.status, res.body);
     } else {
       console.log("voice-bridge: transfer pre-alert SMS sent", { callControlId, to: toE164 });

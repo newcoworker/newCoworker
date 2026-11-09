@@ -341,9 +341,10 @@ export async function sweepDocumentExpirations(
           if (employee?.phone) {
             try {
               const config = await getMessagingConfig(doc.business_id);
+              // Quota-reserved (Nov 6 2026 hard-stop): refused at the
+              // monthly cap; the catch below logs and moves on.
               await sendSms(config, employee.phone, `[Coworker] ${headline}. You're the assigned handler.`, {
-                meterBusinessId: doc.business_id,
-                meterMode: "operational"
+                meterBusinessId: doc.business_id
               });
             } catch (smsErr) {
               logger.warn("document-expiration-sweep: assignee SMS failed", {

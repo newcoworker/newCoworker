@@ -75,10 +75,11 @@ async function sendWarmOwnerSummarySms(
   idempotencyKey: string
 ): Promise<void> {
   const config = await getTelnyxMessagingForBusiness(businessId, db);
+  // Quota-reserved (Nov 6 2026 hard-stop): refused at the monthly cap; the
+  // caller logs the refusal and the summary note is already on the contact.
   await sendTelnyxSms(config, toE164, text, {
     idempotencyKey,
-    meterBusinessId: businessId,
-    meterMode: "operational"
+    meterBusinessId: businessId
   });
 }
 
