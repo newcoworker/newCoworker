@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { applyStandardLeadHeader as shared } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
 import { applyStandardLeadHeader as bridge } from "../vps/voice-bridge/src/lead-alert-header";
 
-const FIXTURES: { body: string; vars: Record<string, unknown>; extra?: string[] }[] = [
+const FIXTURES: {
+  body: string;
+  vars: Record<string, unknown>;
+  extra?: string[];
+  omit?: boolean;
+}[] = [
   { body: "", vars: {} },
   { body: "New lead", vars: { lead_type: "selling", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" } },
   { body: "****************\nHello", vars: { buyer_or_seller: "both" } },
@@ -20,14 +25,38 @@ const FIXTURES: { body: string; vars: Record<string, unknown>; extra?: string[] 
     vars: { lead_address: "12357 N Hohokam Rd, Florence, AZ 85132" }
   },
   { body: "Callback: +14805550100", vars: { lead_price: "$1M", lead_email: "a@b.co" }, extra: ["price", "email", "phone"] },
-  { body: "Lead type: Buyer\nLead type: Seller", vars: {} }
+  { body: "Lead type: Buyer\nLead type: Seller", vars: {} },
+  // omitUnknownLeadType: a batch run with no lead context gains no line.
+  { body: "Weekly update: 12 deals.", vars: {}, omit: true },
+  { body: "Weekly update.", vars: { summary: "12 deals" }, omit: true },
+  // ...while a real lead run with an unknown buyer/seller keeps it.
+  { body: "New lead", vars: { lead_phone: "+14805550123" }, omit: true },
+  // ...and a template that already prints one keeps it.
+  { body: "Lead type: Unknown\nWeekly update.", vars: {}, omit: true }
 ];
 
 describe("voice-bridge lead alert header lockstep", () => {
   it("matches the shared header on every fixture", () => {
     for (const fixture of FIXTURES) {
-      const opts = fixture.extra ? { extraFields: fixture.extra } : undefined;
+      const opts =
+        fixture.extra || fixture.omit
+          ? {
+              ...(fixture.extra ? { extraFields: fixture.extra } : {}),
+              ...(fixture.omit ? { omitUnknownLeadType: true } : {})
+            }
+          : undefined;
       expect(bridge(fixture.body, fixture.vars, opts)).toBe(shared(fixture.body, fixture.vars, opts));
+    }
+  });
+
+  it("omits the Unknown line for a no-lead-context batch alert in both copies", () => {
+    for (const fn of [shared, bridge]) {
+      expect(fn("Weekly update: 12 deals.", {}, { omitUnknownLeadType: true })).toBe(
+        "Weekly update: 12 deals."
+      );
+      expect(fn("New lead", { lead_phone: "+14805550123" }, { omitUnknownLeadType: true })).toBe(
+        "Lead type: Unknown\nNew lead"
+      );
     }
   });
 });

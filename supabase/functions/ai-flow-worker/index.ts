@@ -2245,7 +2245,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       await recordStep(supabase, run, index, step, "pending", {
         deferred_until: resumeIso,
         reason: outcome.reason,
-        ...(outcome.detail ?? {})
+        ...(outcome.detail ?? {}),
+        // A deferring step may attach diagnostics (the forEachLink
+        // list-page evidence and finalUrl); they ride on the pending step
+        // row so the investigate view can show them while the run waits.
+        ...(outcome.result ?? {})
       });
       // Park the whole run until the resume time: the claim RPC skips queued
       // runs whose earliest_claim_at is in the future. Give back the attempt
@@ -2967,6 +2971,11 @@ type StepOutcome =
       event?: string;
       /** Extra fields stored on the pending step row (placed reason, error code). */
       detail?: Record<string, unknown>;
+      // `result` lets a deferring step attach diagnostics (e.g. the
+      // forEachLink list-page screenshot/source and finalUrl) onto the
+      // recorded pending step, mirroring the fail variant. executeRun
+      // spreads it into the pending step row.
+      result?: Record<string, unknown>;
     }
   // wait_for_reply: park until `e164` texts back (the inbound webhook writes
   // the reply into context.vars[saveAs] and re-queues) or respond_by_at lapses
@@ -6120,6 +6129,32 @@ async function browseActionStepAttempt(
     const progressVar = forEachProgressVar(stepId);
     const prior = parseForEachProgress(scope.vars[progressVar]);
     const decision = decideForEach(fe, prior, MAX_FOREACH_PASSES);
+    // List-page debug capture: the render service returns the list page's
+    // screenshot + source (taken before performForEach navigated away) when
+    // the loop found nothing or any item failed. Persist it as the step's
+    // own shot (step-<idx>.jpg/.html, no variant: there is no single
+    // after-page for a loop) so the dashboard investigate view shows the
+    // list the loop actually saw, matching the non-forEachLink path that
+    // stores the after-action page. Best-effort: a storage hiccup must not
+    // change the loop outcome. Gated on captureStepScreenshots, the same
+    // opt-in that asks the render service for the debug capture.
+    const listDebug: Record<string, unknown> = {};
+    if (scope.captureScreenshots) {
+      const beforeShot = await storeScreenshotBestEffort(
+        supabase,
+        run,
+        index,
+        parsed.screenshotBeforeBase64
+      );
+      const beforeSrc = await storeSourceBestEffort(
+        supabase,
+        run,
+        index,
+        parsed.pageSourceBefore ?? parsed.html
+      );
+      if (beforeShot) listDebug.screenshot_path = beforeShot;
+      if (beforeSrc) listDebug.source_path = beforeSrc;
+    }
     switch (decision.kind) {
       case "fail_collect":
         // Zero items WITH errors means link collection itself failed (e.g. a
@@ -6128,7 +6163,8 @@ async function browseActionStepAttempt(
         // (On a continuation pass the wrapper converts this to a graceful stop.)
         return {
           kind: "fail",
-          error: `browse_action: forEachLink matched no items (${decision.error})`
+          error: `browse_action: forEachLink matched no items (${decision.error})`,
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       case "fail_first_pass":
         // Every attempted item failed on the FIRST pass → the selectors are
@@ -6138,7 +6174,8 @@ async function browseActionStepAttempt(
           kind: "fail",
           error: `browse_action: all ${decision.attempted} attempted list item(s) failed${
             decision.error ? `: ${decision.error}` : ""
-          }`
+          }`,
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       case "continue": {
         // The cap truncated the list and this pass made progress. Updated
@@ -6161,7 +6198,9 @@ async function browseActionStepAttempt(
             pass: decision.progress.passes,
             updated_total: decision.progress.updated,
             remaining: fe.remaining,
-            errors: fe.errors
+            errors: fe.errors,
+            finalUrl: parsed.finalUrl,
+            ...listDebug
           }
         });
         return {
@@ -6170,7 +6209,8 @@ async function browseActionStepAttempt(
           reason:
             `foreach pass ${decision.progress.passes} done; ` +
             `${fe.remaining} list item(s) still waiting`,
-          event: "ai_flow_foreach_continuation"
+          event: "ai_flow_foreach_continuation",
+          result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       }
       case "done": {
@@ -6179,7 +6219,16 @@ async function browseActionStepAttempt(
         Object.assign(scope.vars, vars);
         if (decision.updated === 0 && decision.left === 0) {
           appendActionTaken(scope, "found no matching list items to update");
-          return { kind: "ok", result: { forEach: fe, passes: decision.passes, vars } };
+          return {
+            kind: "ok",
+            result: {
+              finalUrl: parsed.finalUrl,
+              forEach: fe,
+              passes: decision.passes,
+              vars,
+              ...listDebug
+            }
+          };
         }
         // Anything still listed (real per-card failures, a stuck head, or the
         // pass-cap valve): don't fail the run (a retry would re-update the
@@ -6212,12 +6261,14 @@ async function browseActionStepAttempt(
         return {
           kind: "ok",
           result: {
+            finalUrl: parsed.finalUrl,
             forEach: fe,
             passes: decision.passes,
             updated: decision.updated,
             left: decision.left,
             terminal: decision.terminal,
-            vars
+            vars,
+            ...listDebug
           }
         };
       }
@@ -9900,7 +9951,11 @@ async function notifyOwnerStep(
   // the row so the click RPC redirects without logging and the analytics
   // reads skip it. Fail-safe like the lead path: any error leaves the URL
   // long, and a failed send deletes the rows so no live redirect survives
-  // for a text nobody received.
+  // for a text nobody received. Third-party portal links are never
+  // shortened at all: iMessage unfurls a bare agents.listwithclever.com
+  // URL to the real portal, while a newcoworker.com/s/<code> link hides
+  // the destination behind "newcoworker.com". Our own dashboard links
+  // still shrink, so the text stays short.
   let shortened: Awaited<ReturnType<typeof shortenSmsBodyUrls>> = { text: action.message, links: [] };
   // Flipped the instant Telnyx accepts the message. Everything after that
   // point (the outbound log, the link pairing) is bookkeeping: if THAT
@@ -9919,7 +9974,9 @@ async function notifyOwnerStep(
       runId: run.id,
       tracked: false,
       shorteningEnabled: notifySmsShortening.shorteningEnabled,
-      neverShortenDomains: notifySmsShortening.neverShortenDomains
+      neverShortenDomains: notifySmsShortening.neverShortenDomains,
+      // Portal links stay full; only newcoworker.com links shorten.
+      shortenExternalUrls: false
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
     // Metered (never refused) owner traffic, Jul 14 2026 policy.
@@ -14586,7 +14643,13 @@ async function decorateOwnerAlertText(
   }
   const fields = await pending;
   const vars = liveRunVars(run);
-  const body = applyStandardLeadHeader(text, vars, { extraFields: fields });
+  // omitUnknownLeadType: a batch run with no lead context at all (a weekly
+  // portal sweep) must not gain a "Lead type: Unknown" line it never asked
+  // for; a real lead run still has a lead var and keeps it.
+  const body = applyStandardLeadHeader(text, vars, {
+    extraFields: fields,
+    omitUnknownLeadType: true
+  });
   if (opts?.stamp !== false) stampOwnerAlert(vars, body);
   return body;
 }
