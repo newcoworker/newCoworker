@@ -260,6 +260,7 @@ describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confir
     expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not confirm it as a bare time");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not restate the bare time");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
     expect(SMS_BOOKING_PICK_LINE).toContain("will confirm the time you picked");
     // The exception sits directly after the acknowledge sentence it

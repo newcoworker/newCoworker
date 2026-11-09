@@ -108,6 +108,7 @@ describe("SMS prompt lines", () => {
     // A pick with no timezone is never confirmed as a bare time, and the
     // timezone is never guessed.
     expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
   });
 
