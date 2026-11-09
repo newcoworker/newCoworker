@@ -263,6 +263,13 @@ describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confir
     expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
     expect(SMS_BOOKING_PICK_LINE).toContain("will confirm the time you picked");
+    // The compliant move names no time at all, so the line prescribes
+    // the exact reply sentence (the model echoes prescribed text
+    // verbatim) instead of only describing the move.
+    expect(SMS_BOOKING_PICK_LINE).toContain("reply with only this sentence");
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "Thanks, someone from the team will confirm the time you picked."
+    );
     // The exception sits directly after the acknowledge sentence it
     // qualifies: at the end of the line the model echoed the bare offered
     // time anyway (nightly run 42654589733).
