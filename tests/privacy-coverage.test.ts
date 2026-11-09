@@ -324,6 +324,7 @@ const EXEMPT: Record<string, string> = {
   promotion_invoice_discounts:
     "billing: one row per Stripe invoice a signup promo discounted (invoice id, promotion id, business id, cents). No end-customer identifiers. Cascades with the business.",
   sms_bonus_grants: "billing",
+  sms_cap_alert_deliveries: "alert delivery dedupe state",
   sms_outbound_rate: "rate limiting state",
   subscriptions: "billing",
   telnyx_cost_daily: "cost aggregates",

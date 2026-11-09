@@ -48,7 +48,13 @@ import {
   meterOperationalSms,
   releaseOperationalSms
 } from "../_shared/sms_operational_meter.ts";
-import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
+import {
+  claimSmsCapAlertDelivery,
+  sendCapAlertOnce,
+  smsCapAlertIdempotencyKey,
+  smsCapPeriodKey,
+  unclaimSmsCapAlertDelivery
+} from "../_shared/cap_alerts.ts";
 import {
   retrySmsReserveAfterAutoReload,
   type SmsReserve
@@ -832,21 +838,27 @@ serve(async (req: Request) => {
   // leg below force-enables for SMS-only owners and appends the cap note.
   // Declared here (before the SMS chain) so the email leg can read it.
   let smsCappedForceEmail = false;
-  // The one allowed cap SMS must be provable: sendCapAlertOnce claims the
-  // once-per-window guard (usage_cap_alerts) BEFORE posting, so a record
-  // with no row is a spoof or a duplicate and must not send a text.
-  let smsCapAlertVerified = true;
+  // The one allowed cap SMS is claimed atomically (PO review, PR #2206):
+  // sendCapAlertOnce claims the once-per-window guard (usage_cap_alerts)
+  // BEFORE posting, and this receiver claims the DELIVERY before sending,
+  // so a record with no guard row is a spoof and a replayed or concurrent
+  // delivery is a duplicate, and neither spends a text. A plain SELECT
+  // here used to let both through. At most one sms_cap_reached record
+  // exists per window (the mark guard), so claiming before the channel
+  // skips below is safe: a record that cannot send by SMS in this window
+  // has no second delivery coming. The claim is released below when the
+  // Telnyx send itself fails, so a redelivery can still alert the owner.
+  let smsCapAlertPeriodKey = "";
+  let smsCapAlertClaim: "claimed" | "already_delivered" | "claim_failed" | null = null;
   if (record.task_type === "sms_cap_reached") {
-    const periodKey =
+    smsCapAlertPeriodKey =
       String(record.log_payload?.period_key ?? "").trim() || smsCapPeriodKey();
-    const { data: capRows, error: capErr } = await supa
-      .from("usage_cap_alerts")
-      .select("business_id")
-      .eq("business_id", record.business_id)
-      .eq("cap_kind", "sms_monthly")
-      .eq("period_key", periodKey)
-      .limit(1);
-    smsCapAlertVerified = !capErr && Array.isArray(capRows) && capRows.length > 0;
+    smsCapAlertClaim = await claimSmsCapAlertDelivery(supa, {
+      businessId: record.business_id,
+      kind: "sms_monthly",
+      periodKey: smsCapAlertPeriodKey,
+      recordId: record.id
+    });
   }
   if (record.task_type === "owner_notify_fallback") {
     // The SMS path is exactly what failed (or cannot work) for this
@@ -936,10 +948,11 @@ serve(async (req: Request) => {
       { ...basePayload, recipient: targets.phone },
       "whatsapp_preferred"
     );
-  } else if (record.task_type === "sms_cap_reached" && !smsCapAlertVerified) {
-    // No once-per-window guard row for this cap alert: a spoofed or
-    // duplicate post must not spend a text. The dashboard row still lands
-    // below, so the owner is not left silent.
+  } else if (record.task_type === "sms_cap_reached" && smsCapAlertClaim !== "claimed") {
+    // No delivery claim for this cap alert: a replay or a concurrent
+    // duplicate (the claim is already held) or a spoofed post (no guard
+    // row, the claim RPC refuses) must not spend a text. The dashboard
+    // row still lands below, so the owner is not left silent.
     await recordRow(
       ctx,
       record.business_id,
@@ -948,7 +961,9 @@ serve(async (req: Request) => {
       summary,
       kind,
       { ...basePayload, recipient: targets.phone },
-      "cap_alert_unverified"
+      smsCapAlertClaim === "already_delivered"
+        ? "cap_alert_already_delivered"
+        : "cap_alert_claim_failed"
     );
   } else if (telnyxKey && telnyxProfile) {
     // An international owner phone with the alpha profile configured rides
@@ -1076,17 +1091,37 @@ serve(async (req: Request) => {
       // here sent the once-per-window cap alert at real Telnyx with the
       // suite's fake key, so it recorded `failed` while every other
       // operational send (via telnyxSendSms) reached the fake and passed.
+      // The cap alert replays with a stable Telnyx idempotency key
+      // (business + period): a redelivery after a timeout dedupes at
+      // Telnyx even though the claim below is released on the ambiguous
+      // failure, so the owner is never charged twice for one alert.
+      const smsHeaders: Record<string, string> = {
+        Authorization: `Bearer ${telnyxKey}`,
+        "Content-Type": "application/json"
+      };
+      if (record.task_type === "sms_cap_reached") {
+        smsHeaders["Idempotency-Key"] = smsCapAlertIdempotencyKey(
+          record.business_id,
+          smsCapAlertPeriodKey
+        );
+      }
       const smsRes = await fetch(`${telnyxApiBase()}/v2/messages`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${telnyxKey}`,
-          "Content-Type": "application/json"
-        },
+        headers: smsHeaders,
         body: JSON.stringify(body)
       });
       if (!smsRes.ok) {
-        // The alert never left Telnyx, give the counted slot back.
+        // The alert never left Telnyx, give the counted slot back, and
+        // release the delivery claim so a redelivery can still alert the
+        // owner for this window.
         await releaseOperationalSms(supa, record.business_id, smsMeter);
+        if (record.task_type === "sms_cap_reached") {
+          await unclaimSmsCapAlertDelivery(supa, {
+            businessId: record.business_id,
+            kind: "sms_monthly",
+            periodKey: smsCapAlertPeriodKey
+          });
+        }
       }
       smsMeterSettled = true;
       if (smsRes.ok) {
@@ -1132,9 +1167,19 @@ serve(async (req: Request) => {
     } catch (e) {
       // Release ONLY when the slot is still unsettled (the fetch itself
       // threw, nothing left Telnyx). A delivered alert stays counted, and
-      // an already-released slot is never released twice.
+      // an already-released slot is never released twice. The delivery
+      // claim goes with the slot: the throw is ambiguous (a timeout may
+      // have delivered), and the stable idempotency key above is what
+      // keeps the redelivery from double-sending at Telnyx.
       if (!smsMeterSettled) {
         await releaseOperationalSms(supa, record.business_id, smsMeter);
+        if (record.task_type === "sms_cap_reached") {
+          await unclaimSmsCapAlertDelivery(supa, {
+            businessId: record.business_id,
+            kind: "sms_monthly",
+            periodKey: smsCapAlertPeriodKey
+          });
+        }
       }
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`SMS error: ${msg}`);
