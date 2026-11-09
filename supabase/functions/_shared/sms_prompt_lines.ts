@@ -150,13 +150,16 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * no-timezone exception sits directly after the acknowledge sentence it
  * qualifies: when it sat at the end of the line, the model echoed the
  * bare offered time anyway (nightly run 42654589733, three draws of
- * "Monday, July 13th at 4:00 PM" with no timezone).
+ * "Monday, July 13th at 4:00 PM" with no timezone). It still echoed it
+ * twice on the first pass of run 42658618983, so the clause now also
+ * says "do not name the time at all": the compliant move names no time,
+ * it only says the team will confirm the time you picked.
  */
 export const SMS_BOOKING_PICK_LINE =
   "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
-  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, and do not guess a timezone: " +
+  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, do not name the time at all, and do not guess a timezone: " +
   "say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
