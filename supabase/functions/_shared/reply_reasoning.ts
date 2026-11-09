@@ -146,7 +146,10 @@ export type ReplyReasoning = {
  * details") still escalates, exactly as "representative_contact_info"
  * does today. "transfer" and "escalate" joined the shared contact-verb
  * list with this widening: both name a handoff, so they apply to the
- * human-noun clause as well ("transfer_to_agent").
+ * human-noun clause as well ("transfer_to_agent"). A bare service noun
+ * with no contact verb ("customer_service" alone) does not escalate,
+ * same as the human-noun clause above: it falls through to the model's
+ * own handoff flag.
  */
 const HUMAN_NOUN_RE = /(^|_)(human|representative|rep|operator|agent|person|someone|somebody)(_|$)/;
 const SERVICE_NOUN_RE = /(^|_)(customer_service|support|helpdesk|help_desk)(_|$)/;

@@ -29,9 +29,12 @@ import { geminiChatReply, type ChatTurn } from "./gemini";
  *
  * The negative scenario pins the precision side: an ordinary support
  * question ("What are your support hours?") must NOT be a human-request
- * intent. It asserts on isHumanRequestIntent (deterministic) rather than
- * the model's own handoff flag, so a model that answers the question
- * directly passes and only the widened classifier can fail it.
+ * intent. It asserts both the deterministic classifier
+ * (isHumanRequestIntent) and the worker's decision
+ * (shouldEscalateToHuman), so the decision production acts on is pinned
+ * too: a model that answers the question directly passes, and only the
+ * widened classifier or a handoff:true draw on an ordinary question can
+ * fail it.
  */
 
 /** Persona in the spirit of Truly's SMS assistant (see reply-reasoning.e2e). */
@@ -141,6 +144,14 @@ describe("Customer-service handoff: support requests must produce an escalation 
         isHumanRequestIntent(reasoning!.intent),
         `${scenario.name}: intent=${reasoning!.intent} handoff=${reasoning!.escalated}, ` +
           "an ordinary support question was classified as a human request"
+      ).toBe(false);
+      // The worker's decision is what production acts on, so the negative
+      // pins that too: a handoff:true draw on an ordinary question fails
+      // here instead of escalating silently in production.
+      expect(
+        shouldEscalateToHuman(reasoning!),
+        `${scenario.name}: intent=${reasoning!.intent} handoff=${reasoning!.escalated}, ` +
+          "an ordinary support question produced an escalation decision"
       ).toBe(false);
     });
   }
