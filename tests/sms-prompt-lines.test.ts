@@ -106,11 +106,9 @@ describe("SMS prompt lines", () => {
     expect(SMS_BOOKING_PICK_LINE).toContain("A booking that failed is a genuine failure");
     expect(SMS_BOOKING_PICK_LINE).toContain("say that time is no longer available");
     // A pick with no timezone is never confirmed as a bare time, and the
-    // timezone is never guessed: the line prescribes the exact reply
-    // sentence, which names no time at all.
+    // timezone is never guessed.
     expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
-    expect(SMS_BOOKING_PICK_LINE).toContain("reply with only this sentence");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
   });
 

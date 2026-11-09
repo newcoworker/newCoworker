@@ -151,19 +151,21 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * qualifies: when it sat at the end of the line, the model echoed the
  * bare offered time anyway (nightly run 42654589733, three draws of
  * "Monday, July 13th at 4:00 PM" with no timezone). "Do not name the
- * time at all" (run 42661829619) did not move it either: four more draws
- * still attached the bare time to the team confirmation. So the clause
- * now prescribes the exact reply sentence instead of describing the
- * move: the model echoes prescribed text verbatim (the Nov 6 failing
- * draw quoted the tools-unavailable refusal verbatim), and this is the
- * one case where the compliant move names no time at all.
+ * time at all" (run 42661829619) did not move it either. A prescribed
+ * reply template (run 42665100598) fixed the missing-timezone case but
+ * the model applied it to the main scenario too, answering with the
+ * template and naming no time at all, so the template was reverted: the
+ * model does not reliably condition on the timezone being present, and
+ * the missing-timezone negative stays marginal (see the PR comment).
+ * The compliant move still names no time, it only says the team will
+ * confirm the time you picked.
  */
 export const SMS_BOOKING_PICK_LINE =
   "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
   "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, do not name the time at all, and do not guess a timezone: " +
-  "reply with only this sentence: 'Thanks, someone from the team will confirm the time you picked.' " +
+  "say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
