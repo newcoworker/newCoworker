@@ -1395,9 +1395,25 @@ serve(async (req: Request) => {
               business_id: job.business_id
             });
           } catch (e) {
-            // The pre-send reserve already counted this forward; a retry
-            // reserves again, like the Rowboat reply path below. The
-            // Telnyx Idempotency-Key dedupes the replayed send itself.
+            // Release the pre-send reserve BEFORE the retry / dead-letter
+            // decision (PO review, PR #2206): a Telnyx reject never
+            // released it, so every retry re-reserved and each failed
+            // attempt burned another slot off the tenant's monthly pool.
+            // Mirrors the Rowboat reply path below, which releases before
+            // status update so a retry can re-reserve cleanly. The Telnyx
+            // Idempotency-Key dedupes the replayed send itself, and the
+            // retry's fresh reserve counts the one text that goes out.
+            const { error: fwdRelErr } = await supabase.rpc(
+              "release_sms_outbound_slot",
+              {
+                p_business_id: job.business_id,
+                // A bonus-sourced reserve consumed purchased texts; give
+                // them back when the Telnyx send failed after the reserve.
+                p_refund_bonus: forwardReserve?.source === "bonus",
+                p_text_units: forwardUnits
+              }
+            );
+            if (fwdRelErr) console.error("release_sms_outbound_slot", fwdRelErr);
             const msg = e instanceof Error ? e.message : String(e);
             console.error("sms_worker safe mode forward", msg);
             // Bound the retry budget just like the Rowboat error path below,
