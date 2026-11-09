@@ -2,7 +2,6 @@ import { beforeEach, afterEach, describe, expect, it } from "vitest";
 import {
   CHAT_CREDIT_PACK_IDS,
   getChatCreditPack,
-  isBundledChatCreditGrant,
   isLiveChatCreditGrant,
   listChatCreditPacks
 } from "@/lib/billing/chat-credit-packs";
@@ -111,15 +110,6 @@ describe("lib/billing/chat-credit-packs", () => {
     expect(pack?.priceId).toBe("price_c25");
     expect(pack?.creditMicros).toBe(25_000_000);
     expect(pack?.description).toContain("$25");
-  });
-
-  it("only inv_ sessions are bundled membership grants", () => {
-    expect(isBundledChatCreditGrant("inv_abc:chat:usd_5")).toBe(true);
-    expect(isBundledChatCreditGrant("inv_")).toBe(true);
-    expect(isBundledChatCreditGrant("cs_test_123")).toBe(false);
-    expect(isBundledChatCreditGrant("")).toBe(false);
-    expect(isBundledChatCreditGrant(null)).toBe(false);
-    expect(isBundledChatCreditGrant(undefined)).toBe(false);
   });
 
   it("purchased packs are live regardless of expires_at, bundled grants only while unexpired", () => {

@@ -85,7 +85,7 @@ export function chatCreditPackDisplayLabel(id: string): string | null {
  * membershipPackGrantSourceId in usage-pack-clawback.ts); one-time
  * purchases carry a real `cs_` id. Only bundled grants expire.
  */
-export function isBundledChatCreditGrant(sessionId: string | null | undefined): boolean {
+function isBundledChatCreditGrant(sessionId: string | null | undefined): boolean {
   return typeof sessionId === "string" && sessionId.startsWith("inv_");
 }
 
