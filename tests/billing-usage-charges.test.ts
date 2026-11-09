@@ -403,26 +403,27 @@ describe("loadBonusFundedUsageOffsets", () => {
     expect(chains.sms_bonus_grants.is).toHaveBeenCalledWith("voided_at", null);
   });
 
-  it("attributes chat spend above the tier base cap per window, clamped to unvoided credit", async () => {
-    const starterCap = chatSpendBaseCapMicrosForTier("starter");
+  it("attributes drained chat bonus_spend_micros per window, clamped to the never-clawed pack ceiling", async () => {
     const { client, chains } = makeUsageClient({
-      singles: { businesses: { tier: "starter" } },
       pages: {
         owner_chat_model_spend: [
           [
-            { spend_micros: starterCap + 300_000 },
-            // At/below the cap contributes 0; junk and null count 0.
-            { spend_micros: starterCap - 1 },
-            { spend_micros: "garbage" },
-            { spend_micros: null }
+            { bonus_spend_micros: 300_000 },
+            // Zero, junk, and null bonus count 0.
+            { bonus_spend_micros: 0 },
+            { bonus_spend_micros: "garbage" },
+            { bonus_spend_micros: null }
           ]
         ],
         chat_spend_credit_grants: [
           [
-            { credit_micros: 1_000_000 },
-            { credit_micros: -5 },
-            { credit_micros: "junk" },
-            { credit_micros: null }
+            { credit_micros_purchased: 1_000_000, clawback_micros_watermark: 0 },
+            // Watermark above purchased clamps to 0 rather than going negative.
+            { credit_micros_purchased: 100, clawback_micros_watermark: 150 },
+            // Malformed values on either side skip the row.
+            { credit_micros_purchased: null, clawback_micros_watermark: 0 },
+            { credit_micros_purchased: "junk", clawback_micros_watermark: 0 },
+            { credit_micros_purchased: 5, clawback_micros_watermark: "junk" }
           ]
         ]
       }
@@ -431,42 +432,118 @@ describe("loadBonusFundedUsageOffsets", () => {
     const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
 
     expect(offsets.aiSpendMicros).toBe(300_000);
+    expect(chains.owner_chat_model_spend.select).toHaveBeenCalledWith("bonus_spend_micros");
     expect(chains.owner_chat_model_spend.gte).toHaveBeenCalledWith("period_start", SINCE);
+    expect(chains.chat_spend_credit_grants.select).toHaveBeenCalledWith(
+      "credit_micros_purchased, clawback_micros_watermark, stripe_checkout_session_id, expires_at"
+    );
     expect(chains.chat_spend_credit_grants.is).toHaveBeenCalledWith("voided_at", null);
   });
 
-  it("clamps the chat offset to the pack credit ceiling", async () => {
-    const standardCap = chatSpendBaseCapMicrosForTier(null);
+  it("excludes expired bundled membership grants from the chat pack ceiling while purchased packs with stale expiry still count", async () => {
     const { client } = makeUsageClient({
-      // Missing business row falls back to the standard cap like the meter.
       pages: {
-        owner_chat_model_spend: [[{ spend_micros: standardCap + 2_000_000 }]],
-        chat_spend_credit_grants: [[{ credit_micros: 500_000 }]]
+        owner_chat_model_spend: [[{ bonus_spend_micros: 12_000_000 }]],
+        chat_spend_credit_grants: [
+          [
+            // Purchased $5 with a legacy past expiry: purchased packs never
+            // expire, so it still counts toward the ceiling.
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "cs_purchased",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            },
+            // Bundled $5 inside its term: counts.
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_live:chat:usd_5",
+              expires_at: "2999-01-01T00:00:00.000Z"
+            },
+            // Bundled $5 past its term: dead credit, must not inflate the
+            // ceiling (or a refunded purchased pack's drained bonus would
+            // read as still funded by this expired grant).
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_expired:chat:usd_5",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            }
+          ]
+        ]
+      }
+    });
+    const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
+    expect(offsets.aiSpendMicros).toBe(10_000_000);
+  });
+
+  it("an expired bundled grant alone leaves a zero chat ceiling", async () => {
+    const { client } = makeUsageClient({
+      pages: {
+        owner_chat_model_spend: [[{ bonus_spend_micros: 2_000_000 }]],
+        chat_spend_credit_grants: [
+          [
+            {
+              credit_micros_purchased: 5_000_000,
+              clawback_micros_watermark: 0,
+              stripe_checkout_session_id: "inv_expired:chat:usd_5",
+              expires_at: "2020-01-01T00:00:00.000Z"
+            }
+          ]
+        ]
+      }
+    });
+    const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
+    expect(offsets.aiSpendMicros).toBe(0);
+  });
+
+  it("clamps the chat offset to the pack credit ceiling", async () => {
+    const { client } = makeUsageClient({
+      pages: {
+        owner_chat_model_spend: [[{ bonus_spend_micros: 2_000_000 }]],
+        chat_spend_credit_grants: [
+          [{ credit_micros_purchased: 500_000, clawback_micros_watermark: 0 }]
+        ]
       }
     });
     const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
     expect(offsets.aiSpendMicros).toBe(500_000);
   });
 
-  it("keeps a zero chat offset when the tenant has no packs, even with overage", async () => {
-    const standardCap = chatSpendBaseCapMicrosForTier(null);
+  it("clamps the chat offset by the clawback watermark, not the purchased total", async () => {
     const { client } = makeUsageClient({
-      // Live-settle overshoot past the base cap with zero credits must stay
-      // withheld: ceiling 0 clamps the offset to 0.
-      pages: { owner_chat_model_spend: [[{ spend_micros: standardCap + 900_000 }]] }
+      pages: {
+        owner_chat_model_spend: [[{ bonus_spend_micros: 2_000_000 }]],
+        chat_spend_credit_grants: [
+          // $5 pack with $4.50 already clawed back: only $0.50 of ceiling left.
+          [{ credit_micros_purchased: 5_000_000, clawback_micros_watermark: 4_500_000 }]
+        ]
+      }
+    });
+    const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
+    expect(offsets.aiSpendMicros).toBe(500_000);
+  });
+
+  it("keeps a zero chat offset when the tenant has no packs, even with drained bonus", async () => {
+    const { client } = makeUsageClient({
+      // Drained bonus with zero ceiling stays withheld: the ceiling is the
+      // never-clawed pack total, and no packs means no offset.
+      pages: { owner_chat_model_spend: [[{ bonus_spend_micros: 900_000 }]] }
     });
     const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
     expect(offsets.aiSpendMicros).toBe(0);
   });
 
-  it("sums every chat spend window when the anchor has no period filter", async () => {
-    const standardCap = chatSpendBaseCapMicrosForTier(null);
+  it("sums drained bonus across every chat spend window when the anchor has no period filter", async () => {
     const { client, chains } = makeUsageClient({
       pages: {
         owner_chat_model_spend: [
-          [{ spend_micros: standardCap + 100_000 }, { spend_micros: standardCap + 50_000 }]
+          [{ bonus_spend_micros: 100_000 }, { bonus_spend_micros: 50_000 }]
         ],
-        chat_spend_credit_grants: [[{ credit_micros: 5_000_000 }]]
+        chat_spend_credit_grants: [
+          [{ credit_micros_purchased: 5_000_000, clawback_micros_watermark: 0 }]
+        ]
       }
     });
     const offsets = await loadBonusFundedUsageOffsets(
@@ -474,7 +551,7 @@ describe("loadBonusFundedUsageOffsets", () => {
       { sinceIso: SINCE, aiSpendSinceIso: null },
       client as never
     );
-    // Per-window attribution: each monthly row is measured against the cap.
+    // Per-row attribution: each monthly row contributes its drained bonus.
     expect(offsets.aiSpendMicros).toBe(150_000);
     expect(chains.owner_chat_model_spend.gte).not.toHaveBeenCalled();
   });
@@ -505,24 +582,23 @@ describe("loadBonusFundedUsageOffsets", () => {
           fullPage({ texts_purchased: 2, texts_remaining: 1 }),
           [{ texts_purchased: 10, texts_remaining: 3 }]
         ],
-        owner_chat_model_spend: [fullPage({ spend_micros: 1 }), [{ spend_micros: 1 }]],
+        owner_chat_model_spend: [fullPage({ bonus_spend_micros: 0 }), [{ bonus_spend_micros: 0 }]],
         chat_spend_credit_grants: [
-          fullPage({ credit_micros: 10 }),
-          [{ credit_micros: 3 }]
+          fullPage({ credit_micros_purchased: 10, clawback_micros_watermark: 0 }),
+          [{ credit_micros_purchased: 3, clawback_micros_watermark: 0 }]
         ]
       }
     });
     const offsets = await loadBonusFundedUsageOffsets("biz-1", WINDOW, client as never);
     expect(offsets.voiceSeconds).toBe(1005);
     expect(offsets.smsSent).toBe(1007);
-    // Every spend row is at/below the cap, so chat attribution stays 0.
+    // No spend row drained any bonus, so chat attribution stays 0.
     expect(offsets.aiSpendMicros).toBe(0);
   });
 
   it.each([
     "voice_reservations",
     "sms_bonus_grants",
-    "businesses",
     "owner_chat_model_spend",
     "chat_spend_credit_grants"
   ])("throws (fail closed) when the %s read errors", async (table) => {
@@ -585,15 +661,18 @@ describe("loadBillableUsageCarveOutCents", () => {
         voice_settlements: [[{ billable_seconds: 600 }]],
         voice_forwarded_call_meter: [[{ billable_seconds: 60 }]],
         // Read twice (total, then offset): stack the same row per query.
+        // The offset read takes bonus_spend_micros, not spend_micros.
         owner_chat_model_spend: [
           [{ spend_micros: starterCap + 500_000 }],
-          [{ spend_micros: starterCap + 500_000 }]
+          [{ bonus_spend_micros: 500_000 }]
         ],
         voice_reservations: [
           [{ reserved_included_seconds: 480, voice_settlements: [{ billable_seconds: 600 }] }]
         ],
         sms_bonus_grants: [[{ texts_purchased: 50, texts_remaining: 10 }]],
-        chat_spend_credit_grants: [[{ credit_micros: 2_000_000 }]]
+        chat_spend_credit_grants: [
+          [{ credit_micros_purchased: 2_000_000, clawback_micros_watermark: 0 }]
+        ]
       },
       counts: { sms_inbound_jobs: 10 }
     });

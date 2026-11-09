@@ -644,7 +644,7 @@ describe("aiBudgetPlanMeter", () => {
       aiBudgetPlanMeter({
         spendMicros: base,
         baseCapMicros: base,
-        unexpiredCreditMicros: pack
+        activeCreditMicros: pack
       })
     ).toEqual({ used: 10_000_000, cap: 15_000_000 });
   });
@@ -654,17 +654,17 @@ describe("aiBudgetPlanMeter", () => {
       aiBudgetPlanMeter({
         spendMicros: 12_000_000,
         baseCapMicros: base,
-        unexpiredCreditMicros: pack
+        activeCreditMicros: pack
       })
     ).toEqual({ used: 12_000_000, cap: 15_000_000 });
   });
 
-  it("after credit expiry the extra grant drops out of the denominator", () => {
+  it("after a clawback voids the credit the extra grant drops out of the denominator", () => {
     expect(
       aiBudgetPlanMeter({
         spendMicros: 12_000_000,
         baseCapMicros: base,
-        unexpiredCreditMicros: 0
+        activeCreditMicros: 0
       })
     ).toEqual({ used: 10_000_000, cap: 10_000_000 });
   });
@@ -674,7 +674,7 @@ describe("aiBudgetPlanMeter", () => {
       aiBudgetPlanMeter({
         spendMicros: 12_000_000,
         baseCapMicros: base,
-        unexpiredCreditMicros: pack + pack
+        activeCreditMicros: pack + pack
       })
     ).toEqual({ used: 12_000_000, cap: 20_000_000 });
   });
@@ -684,18 +684,20 @@ describe("aiBudgetPlanMeter", () => {
       aiBudgetPlanMeter({
         spendMicros: 4_380_000,
         baseCapMicros: base,
-        unexpiredCreditMicros: 0
+        activeCreditMicros: 0
       })
     ).toEqual({ used: 4_380_000, cap: 10_000_000 });
   });
 
-  it("keeps unexpired credit in the denominator after the period rolls, because credit is not drained", () => {
+  it("counts only the unspent remainder after the period rolls, because spend drains credit FIFO", () => {
+    // $5 pack, $2 drained by last period's overflow: this period's active
+    // credit is the $3 left, not the $5 purchased.
     expect(
       aiBudgetPlanMeter({
         spendMicros: 270_000,
         baseCapMicros: base,
-        unexpiredCreditMicros: pack
+        activeCreditMicros: 3_000_000
       })
-    ).toEqual({ used: 270_000, cap: base + pack });
+    ).toEqual({ used: 270_000, cap: base + 3_000_000 });
   });
 });

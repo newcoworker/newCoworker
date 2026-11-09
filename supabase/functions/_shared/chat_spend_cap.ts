@@ -252,9 +252,12 @@ export async function readChatSpendMicros(
 /**
  * Purchased spend credit currently active for this business (micro-USD).
  * Comes from `chat_spend_credit_grants` via the `chat_active_credit_micros`
- * RPC; credit RAISES the period cap (base + credits) rather than being
- * consumed per turn. Returns 0 on any failure, the base cap still applies,
- * so a read blip can never mint free headroom.
+ * RPC: the period's already-drained bonus (`bonus_spend_micros`) plus
+ * unspent credit. The two piles sum to the same total before and after a
+ * drain, so adding this to the base cap gives the period effective cap and
+ * the cap never shrinks as spend drains grants. Unused credit never expires.
+ * Returns 0 on any failure, the base cap still applies, so a read blip can
+ * never mint free headroom.
  */
 export async function readActiveChatCreditMicros(
   supabase: SpendSupabase,
@@ -273,12 +276,29 @@ export async function readActiveChatCreditMicros(
 }
 
 /**
+ * Tier base cap for the business (starter vs everything else), without any
+ * purchased credit. The spend RPCs drain period overflow against this base,
+ * so callers that record spend pass it as `p_base_cap_micros` alongside the
+ * effective cap. Never throws: a businesses read that throws or returns no
+ * tier uses the caller-supplied base (not the starter cap).
+ */
+export async function chatBaseCapMicros(
+  supabase: SpendSupabase,
+  businessId: string,
+  baseCapMicros: number
+): Promise<number> {
+  const tier = await readBusinessTier(supabase, businessId);
+  return capMicrosForTier(tier, baseCapMicros);
+}
+
+/**
  * Effective shared AI budget for one business: the tier base ($5 starter,
  * otherwise `baseCapMicros`, usually the $10 standard cap) plus active
- * purchased credit (`chat_spend_credit_grants`). AiFlow's spend gate,
- * image-generation headroom check, and `owner_chat_record_spend`'s
- * `p_cap_micros` all use this number, the same total `resolveSmsChatCap`
- * trips against once the caller has applied the tier base.
+ * purchased credit (`chat_spend_credit_grants`, drained bonus for the period
+ * plus unspent). AiFlow's spend gate, image-generation headroom check, and
+ * `owner_chat_record_spend`'s `p_cap_micros` all use this number, the same
+ * total `resolveSmsChatCap` trips against once the caller has applied the
+ * tier base.
  *
  * Never throws. A businesses read that throws or returns no tier uses the
  * caller-supplied base (not the starter cap). Credit failures return 0
@@ -323,8 +343,8 @@ export type CapDecision = {
  * read failure it fails OPEN (overCap=false → Gemini), and returns the period it
  * resolved so post-turn metering can reuse it without a second subscription read.
  * The cap compared against is `base cap + active purchased credit`
- * (chat_spend_credit_grants), so a Gemini pack purchase immediately restores
- * cloud-model replies.
+ * (chat_spend_credit_grants: drained bonus for the period plus unspent), so a
+ * Gemini pack purchase immediately restores cloud-model replies.
  */
 export async function resolveSmsChatCap(
   supabase: SpendSupabase,

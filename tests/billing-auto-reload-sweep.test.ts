@@ -212,6 +212,24 @@ describe("the happy path", () => {
     );
   });
 
+  it("grants a chat pack with no expiry (unused AI credit never expires)", async () => {
+    chatSnapshot.mockResolvedValue({ effectiveCapMicros: 10_000_000, spendMicros: 9_999_950 });
+    listCandidates.mockResolvedValue([
+      candidate({ category: "chat", packId: "usd_5", thresholdUnits: 100 })
+    ]);
+    const res = await sweepUsagePackAutoReloads(deps());
+
+    expect(res).toMatchObject({ scanned: 1, charged: 1, granted: 1, failed: 0 });
+    expect(rpc).toHaveBeenCalledWith(
+      "apply_chat_credit_grant_from_checkout",
+      expect.objectContaining({
+        p_checkout_session_id: "pi_pi_1",
+        p_credit_micros: 5_000_000,
+        p_expires_at: null
+      })
+    );
+  });
+
   it("uses the default charge path when none is injected", async () => {
     listCandidates.mockResolvedValue([candidate()]);
     await sweepUsagePackAutoReloads(deps());

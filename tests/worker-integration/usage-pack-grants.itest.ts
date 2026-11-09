@@ -279,7 +279,7 @@ describe("usage-pack grant RPCs against real Postgres", () => {
   });
 
   describe("expiry is honoured by the balance readers", () => {
-    it("excludes an already-expired grant from every balance", async () => {
+    it("excludes an already-expired voice/SMS grant; a chat grant never expires", async () => {
       const expired = await seedBusiness(db, "Usage pack grants itest (expired)");
       await seedActiveSubscription(db, expired);
 
@@ -287,11 +287,13 @@ describe("usage-pack grant RPCs against real Postgres", () => {
       await grantSms(db, expired, `cs_${randomUUID()}`, 500, daysFromNow(-1));
       await grantChat(db, expired, `cs_${randomUUID()}`, 5_000_000, daysFromNow(-1));
 
-      // The rows exist; they simply do not count.
+      // The rows exist; voice and SMS simply do not count once expired.
+      // Chat is the exception by design (credit packs never expire): a
+      // past expires_at on a chat grant still counts in full.
       expect(await countGrants(db, "sms_bonus_grants", expired)).toBe(1);
       expect(await voiceBonusAvailable(db, expired)).toBe(0);
       expect(await smsBonusRemaining(db, expired)).toBe(0);
-      expect(await chatCreditMicros(db, expired)).toBe(0);
+      expect(await chatCreditMicros(db, expired)).toBe(5_000_000);
     });
   });
 

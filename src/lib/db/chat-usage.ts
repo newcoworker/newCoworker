@@ -25,7 +25,15 @@ export type ChatSpendSnapshot = {
   periodStart: string;
   spendMicros: number;
   baseCapMicros: number;
+  /**
+   * Period effective credit: bonus_spend_micros already drained into this
+   * period plus unspent credit. baseCapMicros + creditMicros is the period
+   * effective cap, and it does not shrink as spend drains grants (draining
+   * moves micros from unspent into the period bonus, the sum is conserved).
+   */
   creditMicros: number;
+  /** Unspent credit only: what rolls over to later periods. Never expires. */
+  unspentCreditMicros: number;
   /** baseCapMicros + creditMicros, what the workers trip the fuse against. */
   effectiveCapMicros: number;
 };
@@ -103,12 +111,25 @@ export async function getChatSpendSnapshotForBusiness(
     if (Number.isFinite(n) && n > 0) creditMicros = n;
   }
 
+  // Unspent balance only, for the billing page's purchased-credit line: the
+  // period credit above includes bonus already drained this period, which
+  // is spent money, not money left to roll over.
+  let unspentCreditMicros = 0;
+  const { data: unspentRaw, error: unspentErr } = await db.rpc("chat_unspent_credit_micros", {
+    p_business_id: businessId
+  });
+  if (!unspentErr) {
+    const n = Number(unspentRaw ?? 0);
+    if (Number.isFinite(n) && n > 0) unspentCreditMicros = n;
+  }
+
   const baseCapMicros = chatSpendBaseCapMicrosForTier(tier);
   return {
     periodStart,
     spendMicros,
     baseCapMicros,
     creditMicros,
+    unspentCreditMicros,
     effectiveCapMicros: baseCapMicros + creditMicros
   };
 }

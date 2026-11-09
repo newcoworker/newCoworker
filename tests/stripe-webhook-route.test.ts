@@ -1266,7 +1266,10 @@ describe("stripe webhook route", () => {
       expect.objectContaining({
         p_business_id: bid,
         p_checkout_session_id: "cs_test_chat_credit",
-        p_credit_micros: 5_000_000
+        p_credit_micros: 5_000_000,
+        // AI chat credit never expires: unused credit rolls over
+        // indefinitely, so the grant stores expires_at NULL.
+        p_expires_at: null
       })
     );
   });

@@ -9,7 +9,12 @@
  *
  * Grants are applied by `apply_chat_credit_grant_from_checkout` in the Stripe
  * webhook; cap checks read `chat_active_credit_micros(business)` and add it
- * to the base cap. Expiry is `max(period_end, purchased_at + 30d)`.
+ * to the base cap. AI credit never expires: unused credit rolls over across
+ * billing periods indefinitely until spent (or clawed back by a refund or
+ * dispute). Spending over the monthly base cap drains grants FIFO into
+ * `owner_chat_model_spend.bonus_spend_micros`, so the period's effective cap
+ * (base + drained bonus + unspent) never shrinks as grants drain. Voice/SMS
+ * packs keep their 30-day expiry; this file is AI chat only.
  * Packs are non-refundable to customers; admin clawback remains. Same fail-closed env contract as
  * `src/lib/billing/voice-bonus-packs.ts`: a pack only exists when its
  * `STRIPE_CHAT_CREDIT_<N>USD_PRICE_ID` env var is set, and the charged price
@@ -75,6 +80,35 @@ export function chatCreditPackDisplayLabel(id: string): string | null {
   return def ? labelForDef(def) : null;
 }
 
+/**
+ * Bundled membership grants carry an `inv_` Checkout Session id (see
+ * membershipPackGrantSourceId in usage-pack-clawback.ts); one-time
+ * purchases carry a real `cs_` id. Only bundled grants expire.
+ */
+function isBundledChatCreditGrant(sessionId: string | null | undefined): boolean {
+  return typeof sessionId === "string" && sessionId.startsWith("inv_");
+}
+
+/**
+ * Whether a chat credit grant still counts toward balances. Purchased packs
+ * never expire: a stale legacy expires_at on a purchased grant still
+ * counts. Bundled membership grants count only while their term expiry is
+ * in the future (or unset, which means no term was recorded). A bundled
+ * grant with a present-but-unparseable expiry does not count: the row is
+ * malformed, and the ceiling must fail closed like the rest of the
+ * loadBonusFundedUsageOffsets reads. SQL mirror: chat_credit_grant_is_live.
+ */
+export function isLiveChatCreditGrant(
+  sessionId: string | null | undefined,
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!isBundledChatCreditGrant(sessionId)) return true;
+  if (expiresAt == null) return true;
+  const exp = Date.parse(expiresAt);
+  return Number.isFinite(exp) && exp > nowMs;
+}
+
 function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCreditPack {
   const priceCents = readPositiveInt(process.env[def.priceCentsEnv]) ?? def.creditUsd * 100;
   const priceUsd = priceCents / 100;
@@ -86,7 +120,7 @@ function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCredit
     priceUsd,
     priceId,
     label: labelForDef(def),
-    description: `Raises this period's AI chat budget by $${def.creditUsd} so replies stay on the fast cloud model.`
+    description: `Raises this period's AI chat budget by $${def.creditUsd} so replies stay on the fast cloud model. Unused credit rolls over and never expires.`
   };
 }
 

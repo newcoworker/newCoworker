@@ -287,18 +287,23 @@ export function smsPlanMeterFromGrants(input: {
 }
 
 /**
- * AI credit raises the period cap and is not drained per turn
- * (`chat_spend_credit_grants.credit_micros`). Unexpired credit is therefore
- * already the full grant size. Spend above the live cap (expired credit,
- * settlement overshoot) is dropped so the meter tracks live budget.
+ * AI credit raises the period cap and IS drained per turn now
+ * (`chat_spend_credit_grants.credit_micros` drains FIFO into
+ * `owner_chat_model_spend.bonus_spend_micros` as spend overflows the tier
+ * base cap). Callers pass the period's ACTIVE credit
+ * (`chat_active_credit_micros`: bonus already drained this period plus
+ * unspent), never the raw unexpired total: a $5 pack of which $2 drained
+ * last period contributes $3 to this period's cap, not $5. Spend above the
+ * live cap (settlement overshoot past base + active credit) is dropped so
+ * the meter tracks live budget.
  */
 export function aiBudgetPlanMeter(input: {
   spendMicros: number;
   baseCapMicros: number;
-  unexpiredCreditMicros: number;
+  activeCreditMicros: number;
 }): PlanMeter {
   const base = finiteNonNeg(input.baseCapMicros);
-  const credit = finiteNonNeg(input.unexpiredCreditMicros);
+  const credit = finiteNonNeg(input.activeCreditMicros);
   const spend = finiteNonNeg(input.spendMicros);
   const consumedFromCredit = Math.min(Math.max(0, spend - base), credit);
   const includedUsed = Math.min(spend, base);

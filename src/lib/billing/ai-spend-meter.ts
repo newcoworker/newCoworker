@@ -271,6 +271,10 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
       .maybeSingle();
     const tier = (bizRow as { tier?: PlanTier | null } | null)?.tier ?? null;
 
+    // chat_active_credit_micros returns the period's drained bonus plus
+    // unspent credit, which sum to the same total before and after the RPC
+    // drains, so this pre-call cap equals the post-drain effective cap and
+    // the 80% warning below checks against the exact post-drain number.
     let creditMicros = 0;
     const { data: creditRaw, error: creditErr } = await db.rpc("chat_active_credit_micros", {
       p_business_id: args.businessId
@@ -281,6 +285,7 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
     }
 
     const capMicros = chatSpendBaseCapMicrosForTier(tier) + creditMicros;
+    const baseCapMicros = chatSpendBaseCapMicrosForTier(tier);
     const { data, error } = isSettle
       ? await db.rpc("owner_chat_ai_settle", {
           p_business_id: args.businessId,
@@ -294,7 +299,11 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
           p_output_tokens: ledgerTokens.outputTokens,
           p_prompt_audio_tokens: ledgerTokens.promptAudioTokens,
           p_output_audio_tokens: ledgerTokens.outputAudioTokens,
-          p_pricing_source: pricingSource
+          p_pricing_source: pricingSource,
+          // The RPC drains period overflow FIFO out of the packs; it needs
+          // the tier base separately from the effective cap so the drain
+          // measures overflow against the base, not the raised cap.
+          p_base_cap_micros: baseCapMicros
         })
       : await db.rpc("owner_chat_record_spend", {
           p_business_id: args.businessId,
@@ -307,7 +316,8 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
           p_output_tokens: ledgerTokens.outputTokens,
           p_prompt_audio_tokens: ledgerTokens.promptAudioTokens,
           p_output_audio_tokens: ledgerTokens.outputAudioTokens,
-          p_pricing_source: pricingSource
+          p_pricing_source: pricingSource,
+          p_base_cap_micros: baseCapMicros
         });
     if (error) throw new Error(error.message);
 

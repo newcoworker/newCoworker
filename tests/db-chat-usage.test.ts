@@ -108,7 +108,12 @@ describe("getChatSpendSnapshotForBusiness", () => {
       const db = stubDb({
         subscriptionRow: { stripe_current_period_start: "2026-06-03T00:00:00Z" },
         spendRow: { spend_micros: "2500000" },
-        creditResult: { data: 5_000_000, error: null }
+        rpcResults: {
+          chat_active_credit_micros: { data: 5_000_000, error: null },
+          // Period credit 5M includes $3 drained this period; only $2 is
+          // left unspent to roll over.
+          chat_unspent_credit_micros: { data: 2_000_000, error: null }
+        }
       });
 
       const snap = await getChatSpendSnapshotForBusiness("biz-1", db as never);
@@ -118,9 +123,13 @@ describe("getChatSpendSnapshotForBusiness", () => {
         spendMicros: 2_500_000,
         baseCapMicros: 10_000_000,
         creditMicros: 5_000_000,
+        unspentCreditMicros: 2_000_000,
         effectiveCapMicros: 15_000_000
       });
       expect(db.rpc).toHaveBeenCalledWith("chat_active_credit_micros", { p_business_id: "biz-1" });
+      expect(db.rpc).toHaveBeenCalledWith("chat_unspent_credit_micros", {
+        p_business_id: "biz-1"
+      });
     } finally {
       vi.useRealTimers();
     }
@@ -134,6 +143,7 @@ describe("getChatSpendSnapshotForBusiness", () => {
     expect(snap.periodStart).toMatch(/^\d{4}-\d{2}-01T00:00:00\.000Z$/);
     expect(snap.spendMicros).toBe(0);
     expect(snap.creditMicros).toBe(0);
+    expect(snap.unspentCreditMicros).toBe(0);
     expect(snap.effectiveCapMicros).toBe(snap.baseCapMicros);
   });
 
@@ -147,6 +157,7 @@ describe("getChatSpendSnapshotForBusiness", () => {
 
     expect(snap.spendMicros).toBe(0);
     expect(snap.creditMicros).toBe(0);
+    expect(snap.unspentCreditMicros).toBe(0);
   });
 
   it("creates a service client when none is passed", async () => {

@@ -2,6 +2,7 @@ import { beforeEach, afterEach, describe, expect, it } from "vitest";
 import {
   CHAT_CREDIT_PACK_IDS,
   getChatCreditPack,
+  isLiveChatCreditGrant,
   listChatCreditPacks
 } from "@/lib/billing/chat-credit-packs";
 
@@ -56,6 +57,9 @@ describe("lib/billing/chat-credit-packs", () => {
       priceId: "price_c5",
       label: "$5 AI credit"
     });
+    // Unused AI credit rolls over and never expires (voice/SMS packs keep
+    // their 30-day expiry); the pack description says so.
+    expect(p5?.description).toContain("never expires");
 
     const p25 = packs.find((p) => p.id === "usd_25");
     expect(p25).toMatchObject({
@@ -106,5 +110,20 @@ describe("lib/billing/chat-credit-packs", () => {
     expect(pack?.priceId).toBe("price_c25");
     expect(pack?.creditMicros).toBe(25_000_000);
     expect(pack?.description).toContain("$25");
+  });
+
+  it("purchased packs are live regardless of expires_at, bundled grants only while unexpired", () => {
+    const now = Date.parse("2026-11-09T12:00:00.000Z");
+    // Purchased: NULL expiry, past expiry, future expiry all live.
+    expect(isLiveChatCreditGrant("cs_1", null, now)).toBe(true);
+    expect(isLiveChatCreditGrant("cs_1", "2020-01-01T00:00:00.000Z", now)).toBe(true);
+    expect(isLiveChatCreditGrant("cs_1", "2999-01-01T00:00:00.000Z", now)).toBe(true);
+    expect(isLiveChatCreditGrant(null, "2020-01-01T00:00:00.000Z", now)).toBe(true);
+    // Bundled: no expiry recorded means no term to enforce; a future term
+    // is live; a past term is dead; a malformed term fails closed.
+    expect(isLiveChatCreditGrant("inv_x:chat:usd_5", null, now)).toBe(true);
+    expect(isLiveChatCreditGrant("inv_x:chat:usd_5", "2999-01-01T00:00:00.000Z", now)).toBe(true);
+    expect(isLiveChatCreditGrant("inv_x:chat:usd_5", "2020-01-01T00:00:00.000Z", now)).toBe(false);
+    expect(isLiveChatCreditGrant("inv_x:chat:usd_5", "not-a-date", now)).toBe(false);
   });
 });
