@@ -192,11 +192,82 @@ describe("usage allowance meter (SQL)", () => {
     expect(Number(row.overage_units)).toBe(21);
     expect(Number(row.packs[0].purchased)).toBe(2500);
     expect(Number(row.packs[0].remaining)).toBe(1168);
-    expect(row.packs[0].expires_at).toBeTruthy();
 
     const { data: usage } = await db.rpc("sms_billing_window_usage", { p_business_id: id });
     expect(Number((usage as { sms_text_units: number }).sms_text_units)).toBe(6353);
     expect(Number((usage as { overage_units: number }).overage_units)).toBe(21);
+  });
+
+  it("clears expiry on unused packs and does not restore a spent balance", async () => {
+    const id = await seedBusiness(db, "Allowance pack expiry backfill");
+    const future = "2026-12-08T00:00:00.000Z";
+    const past = "2020-01-01T00:00:00.000Z";
+    const { error: smsErr } = await db.from("sms_bonus_grants").insert([
+      {
+        business_id: id,
+        stripe_checkout_session_id: `cs_ba_${id}`,
+        texts_purchased: 2000,
+        texts_remaining: 1500,
+        expires_at: future
+      },
+      {
+        business_id: id,
+        stripe_checkout_session_id: `cs_past_left_${id}`,
+        texts_purchased: 500,
+        texts_remaining: 400,
+        expires_at: past
+      },
+      {
+        business_id: id,
+        stripe_checkout_session_id: `cs_spent_${id}`,
+        texts_purchased: 2000,
+        texts_remaining: 0,
+        expires_at: past
+      },
+      {
+        business_id: id,
+        stripe_checkout_session_id: `cs_void_${id}`,
+        texts_purchased: 2000,
+        texts_remaining: 2000,
+        expires_at: past,
+        voided_at: past
+      }
+    ]);
+    if (smsErr) throw new Error(smsErr.message);
+
+    const { error: clearErr } = await db.rpc("clear_additional_pack_expiry");
+    expect(clearErr).toBeNull();
+
+    const { data, error } = await db
+      .from("sms_bonus_grants")
+      .select("stripe_checkout_session_id, texts_remaining, expires_at, voided_at")
+      .eq("business_id", id);
+    if (error) throw new Error(error.message);
+    const bySession = new Map(
+      (data as Array<{
+        stripe_checkout_session_id: string;
+        texts_remaining: number;
+        expires_at: string | null;
+        voided_at: string | null;
+      }>).map((row) => [row.stripe_checkout_session_id, row])
+    );
+
+    const ba = bySession.get(`cs_ba_${id}`);
+    expect(Number(ba?.texts_remaining)).toBe(1500);
+    expect(ba?.expires_at).toBeNull();
+
+    const leftover = bySession.get(`cs_past_left_${id}`);
+    expect(Number(leftover?.texts_remaining)).toBe(400);
+    expect(leftover?.expires_at).toBeNull();
+
+    const spent = bySession.get(`cs_spent_${id}`);
+    expect(Number(spent?.texts_remaining)).toBe(0);
+    expect(spent?.expires_at).not.toBeNull();
+
+    const voided = bySession.get(`cs_void_${id}`);
+    expect(Number(voided?.texts_remaining)).toBe(2000);
+    expect(voided?.voided_at).not.toBeNull();
+    expect(voided?.expires_at).not.toBeNull();
   });
 
   it("keeps a pre-anchor charge out of the new window", async () => {

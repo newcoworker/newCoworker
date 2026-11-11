@@ -362,7 +362,7 @@ serve(async (req: Request) => {
         .select("business_id, seconds_remaining")
         .in("business_id", ids)
         .is("voided_at", null)
-        .gt("expires_at", nowIso)
+        .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
         .order("business_id", { ascending: true })
         .range(from, to)
     );
@@ -373,7 +373,7 @@ serve(async (req: Request) => {
           .select("business_id, texts_remaining")
           .in("business_id", ids)
           .is("voided_at", null)
-          .gt("expires_at", nowIso)
+          .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
           .order("business_id", { ascending: true })
           .range(from, to)
     );

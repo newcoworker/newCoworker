@@ -38,7 +38,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Check for a shared mechanism first](feedback_check_for_a_shared_mechanism_first.md) - grep scripts/oneshot for the task's noun
 - [supabase start skips migrations](project_supabase_start_skips_migrations.md) - only db reset applies them; start reuses the old volume
 - [Weighted SMS metering shipped](project_weighted_sms_metering.md) - text units since #1189; seed both usage columns in tests
-- [Usage allowance meter](project_usage_allowance_meter.md) - one snapshot for plan card, usage panel, and ops email; crossing SMS splits plan then packs; purchased AI credit never expires
+- [Usage allowance meter](project_usage_allowance_meter.md) - one snapshot for plan card, usage panel, and ops email; additional packs do not expire; only the monthly plan allowance resets
 - [SMS send logging split](project_sms_send_logging_split.md) - coworker replies live on sms_inbound_jobs; voice-bridge operational texts and missed-call autotexts are sms_outbound_log rows the dashboard thread reads
 - [Supabase direct host is IPv6-only](project_supabase_ipv6_direct_host.md) - CI DDL uses IPv4 session pooler us-east-2:5432; SUPABASE_DB_URL is not in .env, export it from DIRECT_DATABASE_URL
 - [Amy policies](project_amy_policies.md) - seller call = listing pitch; under-$500K AI-owned gate; cadences; two-var lead_site since #1673; Aug 23 fields ask is the platform lead header plus standing alert preferences (memory still does not edit templates); Clever cash-offer amounts are NOT quoted (page shows Example only placeholders)

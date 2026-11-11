@@ -3183,7 +3183,7 @@
       "includesPurchasedCredit": "incluye {credit} de crédito comprado",
       "sharedAcrossTasks": "compartido entre todas las tareas agénticas",
       "buyMoreTexts": "Comprar más textos",
-      "buyMoreTextsBlurb": "Los textos extra entran después de la asignación mensual de tu plan y expiran al final de tu periodo de facturación actual o 30 días después de la compra, lo que sea más tarde.",
+      "buyMoreTextsBlurb": "Los textos extra entran después de la asignación mensual de tu plan. El paquete no vence. Solo la asignación mensual del plan se reinicia.",
       "perText": "{rate}/texto",
       "buyChatCredit": "Comprar crédito de chat de IA",
       "buyChatCreditBlurb": "El crédito eleva el presupuesto compartido de IA de este periodo, para que las respuestas sigan en el modelo en la nube en vez de caer al modelo local.",

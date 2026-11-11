@@ -1094,12 +1094,6 @@ describe("stripe webhook route", () => {
       }
     } as never);
 
-    const plus30Ms = createdSec * 1000 + 30 * 24 * 60 * 60 * 1000;
-    const expectedExpires =
-      periodEndSec * 1000 >= plus30Ms
-        ? new Date(periodEndSec * 1000).toISOString()
-        : new Date(plus30Ms).toISOString();
-
     const response = await POST(
       new Request("http://localhost:3000/api/webhooks/stripe", {
         method: "POST",
@@ -1116,7 +1110,7 @@ describe("stripe webhook route", () => {
         p_business_id: bid,
         p_checkout_session_id: "cs_test_voice_bonus",
         p_seconds_purchased: 600,
-        p_expires_at: expectedExpires
+        p_expires_at: null
       })
     );
     expect(mockVoiceBonusRpc).toHaveBeenCalledWith(
@@ -1193,12 +1187,6 @@ describe("stripe webhook route", () => {
       }
     } as never);
 
-    const plus30Ms = createdSec * 1000 + 30 * 24 * 60 * 60 * 1000;
-    const expectedExpires =
-      periodEndSec * 1000 >= plus30Ms
-        ? new Date(periodEndSec * 1000).toISOString()
-        : new Date(plus30Ms).toISOString();
-
     const response = await POST(
       new Request("http://localhost:3000/api/webhooks/stripe", {
         method: "POST",
@@ -1214,7 +1202,7 @@ describe("stripe webhook route", () => {
         p_business_id: bid,
         p_checkout_session_id: "cs_test_sms_bonus",
         p_texts_purchased: 500,
-        p_expires_at: expectedExpires
+        p_expires_at: null
       })
     );
     expect(orchestrateProvisioning).not.toHaveBeenCalled();

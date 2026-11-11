@@ -18,7 +18,7 @@ const RESUMED_AT = "2026-10-11T00:00:00.000Z";
 const SHIFTED_EXPIRES = "2026-10-30T00:00:00.000Z";
 
 type GrantRow = {
-  expires_at: string;
+  expires_at: string | null;
   pause_held_expires_at: string | null;
   voided_at: string | null;
   stripe_checkout_session_id: string;
@@ -131,28 +131,13 @@ describe("billing pause freezes bundled entitlements", () => {
     const sms = await rows(db, "sms_bonus_grants", businessId);
     const chat = await rows(db, "chat_spend_credit_grants", businessId);
 
-    const heldVoice = bySession(voice, "inv_in_live:voice:min_30");
-    expect(instant(heldVoice.pause_held_expires_at)).toBe(instant(ORIGINAL_EXPIRES));
-    expect(Date.parse(heldVoice.expires_at)).toBeGreaterThan(Date.parse("2120-01-01T00:00:00.000Z"));
-
-    expect(instant(bySession(sms, "inv_in_live:sms:texts_500").pause_held_expires_at)).toBe(
-      instant(ORIGINAL_EXPIRES)
-    );
-    expect(instant(bySession(chat, "inv_in_live:chat:usd_5").pause_held_expires_at)).toBe(
-      instant(ORIGINAL_EXPIRES)
-    );
-
-    const purchased = bySession(voice, "cs_purchased_pack");
-    expect(purchased.pause_held_expires_at).toBeNull();
-    expect(instant(purchased.expires_at)).toBe(instant(ORIGINAL_EXPIRES));
-
-    const expired = bySession(sms, "inv_in_old:sms:texts_500");
-    expect(expired.pause_held_expires_at).toBeNull();
-    expect(instant(expired.expires_at)).toBe(instant(ALREADY_EXPIRED));
-
-    const voided = bySession(voice, "inv_in_void:voice:min_30");
-    expect(voided.pause_held_expires_at).toBeNull();
-    expect(instant(voided.expires_at)).toBe(instant(ORIGINAL_EXPIRES));
+    // Packs do not expire, so a pause does not park or shift their date.
+    // The grant RPC stores null even when the test passes a timestamp.
+    for (const row of [...voice, ...sms, ...chat]) {
+      expect(row.expires_at).toBeNull();
+      expect(row.pause_held_expires_at).toBeNull();
+    }
+    expect(bySession(voice, "inv_in_void:voice:min_30").voided_at).not.toBeNull();
 
     const { data: frozenBiz, error: readBizError } = await db
       .from("businesses")
@@ -173,7 +158,8 @@ describe("billing pause freezes bundled entitlements", () => {
     });
     if (againError) throw new Error(againError.message);
     const voiceAgain = bySession(await rows(db, "voice_bonus_grants", businessId), "inv_in_live:voice:min_30");
-    expect(instant(voiceAgain.pause_held_expires_at)).toBe(instant(ORIGINAL_EXPIRES));
+    expect(voiceAgain.expires_at).toBeNull();
+    expect(voiceAgain.pause_held_expires_at).toBeNull();
 
     const { error: thawError } = await db.rpc("thaw_billing_pause_entitlements", {
       p_business_id: businessId,
@@ -184,16 +170,16 @@ describe("billing pause freezes bundled entitlements", () => {
 
     const thawed = bySession(await rows(db, "voice_bonus_grants", businessId), "inv_in_live:voice:min_30");
     expect(thawed.pause_held_expires_at).toBeNull();
-    expect(instant(thawed.expires_at)).toBe(instant(SHIFTED_EXPIRES));
+    expect(thawed.expires_at).toBeNull();
     expect(
-      instant(bySession(await rows(db, "sms_bonus_grants", businessId), "inv_in_live:sms:texts_500").expires_at)
-    ).toBe(instant(SHIFTED_EXPIRES));
+      bySession(await rows(db, "sms_bonus_grants", businessId), "inv_in_live:sms:texts_500").expires_at
+    ).toBeNull();
     expect(
-      instant(bySession(await rows(db, "chat_spend_credit_grants", businessId), "inv_in_live:chat:usd_5").expires_at)
-    ).toBe(instant(SHIFTED_EXPIRES));
+      bySession(await rows(db, "chat_spend_credit_grants", businessId), "inv_in_live:chat:usd_5").expires_at
+    ).toBeNull();
 
     const purchasedAfter = bySession(await rows(db, "voice_bonus_grants", businessId), "cs_purchased_pack");
-    expect(instant(purchasedAfter.expires_at)).toBe(instant(ORIGINAL_EXPIRES));
+    expect(purchasedAfter.expires_at).toBeNull();
 
     const { data: thawedBiz, error: thawedBizError } = await db
       .from("businesses")
@@ -213,8 +199,8 @@ describe("billing pause freezes bundled entitlements", () => {
     });
     if (thawAgainError) throw new Error(thawAgainError.message);
     expect(
-      instant(bySession(await rows(db, "voice_bonus_grants", businessId), "inv_in_live:voice:min_30").expires_at)
-    ).toBe(instant(SHIFTED_EXPIRES));
+      bySession(await rows(db, "voice_bonus_grants", businessId), "inv_in_live:voice:min_30").expires_at
+    ).toBeNull();
   });
 
   it("does not freeze a white-glove coverage window that has no add-on subscription", async () => {

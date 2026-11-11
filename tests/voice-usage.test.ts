@@ -81,7 +81,7 @@ function makeBonusResult(rows: unknown[]) {
     select: () => ({
       eq: () => ({
         is: () => ({
-          gt: async () => ({ data: rows, error: null })
+          or: async () => ({ data: rows, error: null })
         })
       })
     })
@@ -205,7 +205,7 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
             select: () => ({
               eq: () => ({
                 is: () => ({
-                  gt: async () => ({ data: null, error: null })
+                  or: async () => ({ data: null, error: null })
                 })
               })
             })

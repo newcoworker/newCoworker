@@ -3183,7 +3183,7 @@
       "includesPurchasedCredit": "includes {credit} purchased credit",
       "sharedAcrossTasks": "shared across all agentic tasks",
       "buyMoreTexts": "Buy more texts",
-      "buyMoreTextsBlurb": "Bonus texts kick in after your plan's monthly allowance and expire at the later of your current billing period end or 30 days after purchase.",
+      "buyMoreTextsBlurb": "Bonus texts kick in after your plan's monthly allowance. The pack does not expire. Only the monthly plan allowance resets.",
       "perText": "{rate}/text",
       "buyChatCredit": "Buy AI chat credit",
       "buyChatCreditBlurb": "Credit raises this period's shared AI budget, so replies stay on the cloud model instead of falling back to the local model.",
