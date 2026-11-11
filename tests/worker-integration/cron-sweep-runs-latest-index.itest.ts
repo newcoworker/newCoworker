@@ -143,14 +143,26 @@ describe("cron_sweep_runs latest-row index and retention", () => {
     await client.query("set statement_timeout = '8s'");
     await client.query("set work_mem = '1MB'");
     try {
-      const hidden = await client.query<{ finished_at: Date; summary: { marker?: string } }>(
-        `select finished_at, summary
+      const hidden = await client.query<{ finished_at: Date }>(
+        `select finished_at
          from public.cron_sweep_run_evidence($1)
          where sweep = 'itest-latest-hidden'`,
         [LOOKBACK_MINUTES]
       );
+      const hiddenStored = await client.query<{ finished_at: Date; source: string }>(
+        `select finished_at, source
+         from public.cron_sweep_runs
+         where sweep = 'itest-latest-hidden'`
+      );
+      const hiddenCron = hiddenStored.rows.find((row) => row.source !== "direct");
+      const hiddenDirect = hiddenStored.rows.find((row) => row.source === "direct");
       expect(hidden.rows).toHaveLength(1);
-      expect(hidden.rows[0].summary.marker).toBe("cron");
+      expect(new Date(hidden.rows[0].finished_at).getTime()).toBe(
+        new Date(hiddenCron?.finished_at ?? 0).getTime()
+      );
+      expect(new Date(hidden.rows[0].finished_at).getTime()).toBeLessThan(
+        new Date(hiddenDirect?.finished_at ?? 0).getTime()
+      );
 
       const stale = await client.query(
         `select 1 from public.cron_sweep_run_evidence($1) where sweep = 'itest-latest-stale'`,
@@ -164,22 +176,37 @@ describe("cron_sweep_runs latest-row index and retention", () => {
       );
       expect(directOnly.rows).toHaveLength(0);
 
-      const failed = await client.query<{ ok: boolean; summary: { marker?: string } }>(
-        `select ok, summary
+      const failed = await client.query<{ ok: boolean; errors: string[] }>(
+        `select ok, errors
          from public.cron_sweep_run_evidence($1)
          where sweep = 'itest-latest-failed'
          order by finished_at`,
         [LOOKBACK_MINUTES]
       );
       expect(failed.rows.map((row) => row.ok)).toEqual([false, true]);
-      expect(failed.rows[1].summary.marker).toBe("recovered");
+      expect(failed.rows[0].errors).toEqual(["blew up"]);
+      expect(failed.rows[1].errors).toEqual([]);
 
-      const rare = await client.query<{ summary: { marker?: string } }>(
-        `select summary from public.cron_sweep_run_evidence($1) where sweep = 'itest-latest-rare'`,
+      const rare = await client.query<{ finished_at: Date }>(
+        `select finished_at
+         from public.cron_sweep_run_evidence($1)
+         where sweep = 'itest-latest-rare'`,
         [LOOKBACK_MINUTES]
       );
+      const rareStored = await client.query<{ finished_at: Date; source: string }>(
+        `select finished_at, source
+         from public.cron_sweep_runs
+         where sweep = 'itest-latest-rare'`
+      );
+      const rareCron = rareStored.rows.find((row) => row.source !== "direct");
+      const rareDirect = rareStored.rows.find((row) => row.source === "direct");
       expect(rare.rows).toHaveLength(1);
-      expect(rare.rows[0].summary.marker).toBe("rare-cron");
+      expect(new Date(rare.rows[0].finished_at).getTime()).toBe(
+        new Date(rareCron?.finished_at ?? 0).getTime()
+      );
+      expect(new Date(rare.rows[0].finished_at).getTime()).toBeLessThan(
+        new Date(rareDirect?.finished_at ?? 0).getTime()
+      );
 
       // Same answer as DISTINCT ON inside the window, for every scale sweep.
       // The evidence read is one call, not once per sweep.
