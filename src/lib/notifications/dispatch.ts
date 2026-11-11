@@ -1073,7 +1073,7 @@ export async function dispatchUrgentNotification(
         // fires the once-per-window cap alert, and throws "Monthly SMS
         // limit reached". The catch below records that as skipped and
         // force-enables the email fallback for SMS-only owners.
-        const { id: telnyxMessageId, channel: sentChannel } = await sendTelnyxSms(
+        const { id: telnyxMessageId, channel: sentChannel, chargeId } = await sendTelnyxSms(
           config,
           recipientPhone,
           text,
@@ -1096,7 +1096,8 @@ export async function dispatchUrgentNotification(
             run_id: null,
             flow_id: null,
             telnyx_message_id: telnyxMessageId,
-            channel: sentChannel
+            channel: sentChannel,
+            ...(chargeId ? { meter_charge_id: chargeId } : {})
           });
           if (logErr) {
             logger.warn("notifications.dispatch: owner_alert outbound log insert failed", {

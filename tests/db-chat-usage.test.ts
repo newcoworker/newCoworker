@@ -341,9 +341,9 @@ describe("getFleetCurrentAiSpendMicros", () => {
 describe("getSmsBonusTextsRemaining", () => {
   afterEach(() => vi.clearAllMocks());
 
-  it("returns the floored RPC value", async () => {
+  it("keeps a fractional pack balance", async () => {
     const db = stubDb({ rpcResults: { sms_bonus_texts_remaining: { data: 412.7, error: null } } });
-    await expect(getSmsBonusTextsRemaining("biz-1", db as never)).resolves.toBe(412);
+    await expect(getSmsBonusTextsRemaining("biz-1", db as never)).resolves.toBe(412.7);
   });
 
   it("returns 0 when the RPC returns null data", async () => {

@@ -252,7 +252,13 @@ async function dispatchOne(
       { p_business_id: row.business_id, p_text_units: scheduledUnits, p_destination_e164: row.to_e164 }
     );
     if (reserveErr) return await fail(`sms_reserve:${reserveErr.message}`);
-    let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    let reserve = reserveRaw as {
+      ok?: boolean;
+      reason?: string;
+      source?: string;
+      window_start?: string | null;
+      charge_id?: string | null;
+    } | null;
     if (!reserve?.ok && (reserve?.reason ?? "monthly_sms_limit") === "monthly_sms_limit") {
       const recovered = await retrySmsReserveAfterAutoReload({
         businessId: row.business_id,
@@ -284,8 +290,9 @@ async function dispatchOne(
     const release = async () => {
       const { error } = await supabase.rpc("release_sms_outbound_slot", {
         p_business_id: row.business_id,
-        p_refund_bonus: reserve.source === "bonus",
-        p_text_units: scheduledUnits
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: scheduledUnits,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
       });
       if (error) console.error("release_sms_outbound_slot", row.id, error.message);
     };

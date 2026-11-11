@@ -2249,7 +2249,13 @@ async function meteredWarmTransferSend(
     console.error("warm-transfer notify: reserve slot failed", reserveErr);
     return { ok: false, reason: "reserve_error" };
   }
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await retrySmsReserveAfterAutoReload({
       businessId,
@@ -2293,8 +2299,9 @@ async function meteredWarmTransferSend(
     // isn't billed for a message that never went out.
     const { error: relErr } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: businessId,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: sendUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: sendUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (relErr) console.error("warm-transfer notify: release slot failed", relErr);
     return { ok: false, reason: "send_failed" };

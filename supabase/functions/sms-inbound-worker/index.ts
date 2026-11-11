@@ -1264,6 +1264,7 @@ serve(async (req: Request) => {
             reason?: string;
             source?: string;
             window_start?: string | null;
+            charge_id?: string | null;
           } | null;
           if (forwardReserveErr) {
             console.error("try_reserve_sms_outbound_slot", forwardReserveErr);
@@ -1409,8 +1410,11 @@ serve(async (req: Request) => {
                 p_business_id: job.business_id,
                 // A bonus-sourced reserve consumed purchased texts; give
                 // them back when the Telnyx send failed after the reserve.
-                p_refund_bonus: forwardReserve?.source === "bonus",
-                p_text_units: forwardUnits
+                p_refund_bonus: forwardReserve?.source === "bonus" || forwardReserve?.source === "split",
+                p_text_units: forwardUnits,
+                ...(typeof forwardReserve?.charge_id === "string"
+                  ? { p_charge_id: forwardReserve.charge_id }
+                  : {})
               }
             );
             if (fwdRelErr) console.error("release_sms_outbound_slot", fwdRelErr);
@@ -3046,7 +3050,13 @@ serve(async (req: Request) => {
       processed += 1;
       continue;
     }
-    let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    let reserve = reserveRaw as {
+      ok?: boolean;
+      reason?: string;
+      source?: string;
+      window_start?: string | null;
+      charge_id?: string | null;
+    } | null;
     if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
       const recovered = await retrySmsReserveAfterAutoReload({
         businessId: job.business_id,
@@ -3097,8 +3107,9 @@ serve(async (req: Request) => {
         p_business_id: job.business_id,
         // A bonus-sourced reserve consumed purchased texts; give them back when
         // the Telnyx send failed after the reserve.
-        p_refund_bonus: reserve.source === "bonus",
-        p_text_units: replyUnits
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: replyUnits,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
       });
       if (relErr) console.error("release_sms_outbound_slot", relErr);
     };

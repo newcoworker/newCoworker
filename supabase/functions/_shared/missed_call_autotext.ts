@@ -188,7 +188,12 @@ export async function sendMissedCallAutotext(
       await releaseLedger();
       return { status: "failed", reason: `sms_reserve:${reserveErr.message}` };
     }
-    const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string } | null;
+    const reserve = reserveRaw as {
+      ok?: boolean;
+      reason?: string;
+      source?: string;
+      charge_id?: string | null;
+    } | null;
     if (!reserve?.ok) {
       await releaseLedger();
       return { status: "skipped", reason: `sms_cap:${reserve?.reason ?? "monthly_sms_limit"}` };
@@ -219,8 +224,9 @@ export async function sendMissedCallAutotext(
       // back before surfacing the error.
       await supabase.rpc("release_sms_outbound_slot", {
         p_business_id: opts.businessId,
-        p_refund_bonus: reserve.source === "bonus",
-        p_text_units: autotextUnits
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: autotextUnits,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
       });
       return {
         status: "failed",
@@ -233,8 +239,9 @@ export async function sendMissedCallAutotext(
       // missed call within the window would just fail again and spam logs.
       await supabase.rpc("release_sms_outbound_slot", {
         p_business_id: opts.businessId,
-        p_refund_bonus: reserve.source === "bonus",
-        p_text_units: autotextUnits
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: autotextUnits,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
       });
       return { status: "failed", reason: `telnyx_${res.status}` };
     }

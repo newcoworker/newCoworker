@@ -48,6 +48,12 @@ import {
   getSmsBonusTextsRemaining
 } from "@/lib/db/chat-usage";
 import { getBillingWindowUsageTotals } from "@/lib/db/usage";
+import {
+  fetchAllowanceSnapshot,
+  formatAllowanceDate,
+  formatAllowanceUnits,
+  type AllowanceSnapshot
+} from "@/lib/plans/allowance-snapshot";
 import { effectiveSmsMonthlyCap } from "@/lib/plans/limits";
 import {
   getAutoReloadCard,
@@ -157,6 +163,9 @@ export default async function BillingPage(props: {
     smsBonusRemaining,
     smsBonusExpiresAt,
     chatSpend,
+    smsAllowance,
+    chatAllowance,
+    voiceAllowance,
     allCustomOffers,
     autoReloadRules,
     autoReloadCard,
@@ -168,9 +177,9 @@ export default async function BillingPage(props: {
         getSubscription(business.id),
         getVoiceBillingSnapshotForBusiness(business.id),
         getBillingWindowUsageTotals(business.id, db)
-          // Cap surface: text UNITS, ceiled (matches the reserve RPC's ledger;
-          // analytics keeps message counts via sms_sent elsewhere).
-          .then((t) => Math.ceil(t.sms_text_units))
+          // Same sent total as usage_allowance_snapshot (sms_billing_window_usage
+          // returns that payload's sent_units). Auto-reload headroom reads it.
+          .then((t) => t.sms_text_units)
           .catch(() => null),
         getSmsBonusTextsRemaining(business.id, db),
         getSmsBonusSoonestExpiry(business.id, db).catch(() => null),
@@ -179,6 +188,9 @@ export default async function BillingPage(props: {
           db,
           (business.tier ?? null) as PlanTier | null
         ).catch(() => null),
+        fetchAllowanceSnapshot(db, business.id, "sms"),
+        fetchAllowanceSnapshot(db, business.id, "chat"),
+        fetchAllowanceSnapshot(db, business.id, "voice"),
         // Custom admin-authored offers (bespoke price, single business).
         listWhiteGloveOffers(business.id, db),
         // Auto-reload reads are individually non-fatal: a failure here must
@@ -200,6 +212,9 @@ export default async function BillingPage(props: {
         0,
         null,
         null,
+        null as AllowanceSnapshot | null,
+        null as AllowanceSnapshot | null,
+        null as AllowanceSnapshot | null,
         [] as Awaited<ReturnType<typeof listWhiteGloveOffers>>,
         [] as Awaited<ReturnType<typeof listAutoReloadRules>>,
         null,
@@ -249,6 +264,11 @@ export default async function BillingPage(props: {
   const currentPackAddons = membershipPackSelectionFromRow(
     subscription?.membership_pack_addons ?? null
   );
+
+  const smsPackRemaining = smsAllowance
+    ? smsAllowance.packs.reduce((sum, pack) => sum + pack.remaining, 0)
+    : smsBonusRemaining;
+  const voicePacks = voiceAllowance?.packs ?? [];
 
   const smsMonthlyCap = business?.tier
     ? effectiveSmsMonthlyCap(
@@ -657,13 +677,28 @@ export default async function BillingPage(props: {
                 {formatMinutes(snapshot.bonusSecondsAvailable)}
               </dd>
               <dd className="text-[11px] text-parchment/40">{t("unusedTopUps")}</dd>
-              {snapshot.bonusSoonestExpiresAt && (
-                <dd className="text-[11px] text-parchment/40">
-                  {t("bonusNextExpiry", {
-                    date: fmtPeriodDate(snapshot.bonusSoonestExpiresAt)
-                  })}
-                </dd>
-              )}
+              {voicePacks.length > 0
+                ? voicePacks.map((pack) => (
+                    <dd key={pack.id} className="text-[11px] text-parchment/40">
+                      {pack.expiresAt
+                        ? t("packLineExpires", {
+                            remaining: formatAllowanceUnits(pack.remaining / 60),
+                            purchased: formatAllowanceUnits(pack.purchased / 60),
+                            date: formatAllowanceDate(pack.expiresAt)
+                          })
+                        : t("packLineOpen", {
+                            remaining: formatAllowanceUnits(pack.remaining / 60),
+                            purchased: formatAllowanceUnits(pack.purchased / 60)
+                          })}
+                    </dd>
+                  ))
+                : snapshot.bonusSoonestExpiresAt && (
+                    <dd className="text-[11px] text-parchment/40">
+                      {t("bonusNextExpiry", {
+                        date: fmtPeriodDate(snapshot.bonusSoonestExpiresAt)
+                      })}
+                    </dd>
+                  )}
             </div>
             <div>
               <dt className="text-xs text-parchment/50 uppercase tracking-wider">{t("topUpRate")}</dt>
@@ -695,13 +730,27 @@ export default async function BillingPage(props: {
                 {t("textsSentThisMonth")}
               </dt>
               <dd className="mt-1 text-lg font-semibold text-parchment">
-                {smsWindowUsed === null ? "–" : smsWindowUsed.toLocaleString()}
+                {smsAllowance
+                  ? formatAllowanceUnits(smsAllowance.sentUnits)
+                  : smsWindowUsed === null
+                    ? "–"
+                    : formatAllowanceUnits(smsWindowUsed)}
               </dd>
               <dd className="text-[11px] text-parchment/40">
-                {smsMonthlyCap === null || smsMonthlyCap === Infinity
-                  ? t("noMonthlyCap")
-                  : t("planCapPerMonth", { cap: smsMonthlyCap.toLocaleString() })}
+                {smsAllowance?.planCap != null
+                  ? t("planUsedOf", {
+                      used: formatAllowanceUnits(smsAllowance.planUsed),
+                      cap: formatAllowanceUnits(smsAllowance.planCap)
+                    })
+                  : smsMonthlyCap === null || smsMonthlyCap === Infinity
+                    ? t("noMonthlyCap")
+                    : t("planCapPerMonth", { cap: smsMonthlyCap.toLocaleString() })}
               </dd>
+              {smsAllowance != null && smsAllowance.overageUnits > 0 && (
+                <dd className="text-[11px] text-parchment/40">
+                  {t("overAllowance", { overage: formatAllowanceUnits(smsAllowance.overageUnits) })}
+                </dd>
+              )}
               <dd className="text-[11px] text-parchment/40">
                 {t("resetsOn", { date: fmtPeriodDate(usageResetAt) })}
               </dd>
@@ -711,29 +760,70 @@ export default async function BillingPage(props: {
                 {t("bonusTextsRemaining")}
               </dt>
               <dd className="mt-1 text-lg font-semibold text-parchment">
-                {smsBonusRemaining.toLocaleString()}
+                {formatAllowanceUnits(smsPackRemaining)}
               </dd>
               <dd className="text-[11px] text-parchment/40">{t("usedAfterCap")}</dd>
-              {smsBonusExpiresAt && (
-                <dd className="text-[11px] text-parchment/40">
-                  {t("bonusNextExpiry", { date: fmtPeriodDate(smsBonusExpiresAt) })}
-                </dd>
-              )}
+              {smsAllowance && smsAllowance.packs.length > 0
+                ? smsAllowance.packs.map((pack) => (
+                    <dd key={pack.id} className="text-[11px] text-parchment/40">
+                      {pack.expiresAt
+                        ? t("packLineExpires", {
+                            remaining: formatAllowanceUnits(pack.remaining),
+                            purchased: formatAllowanceUnits(pack.purchased),
+                            date: formatAllowanceDate(pack.expiresAt)
+                          })
+                        : t("packLineOpen", {
+                            remaining: formatAllowanceUnits(pack.remaining),
+                            purchased: formatAllowanceUnits(pack.purchased)
+                          })}
+                    </dd>
+                  ))
+                : smsBonusExpiresAt && (
+                    <dd className="text-[11px] text-parchment/40">
+                      {t("bonusNextExpiry", { date: fmtPeriodDate(smsBonusExpiresAt) })}
+                    </dd>
+                  )}
             </div>
             <div>
               <dt className="text-xs text-parchment/50 uppercase tracking-wider">{t("aiChatBudget")}</dt>
               <dd className="mt-1 text-lg font-semibold text-parchment">
-                {chatSpend
-                  ? `$${(chatSpend.spendMicros / 1_000_000).toFixed(2)} / $${(chatSpend.effectiveCapMicros / 1_000_000).toFixed(2)}`
-                  : "–"}
+                {chatAllowance?.planCap != null
+                  ? `$${(chatAllowance.planUsed / 1_000_000).toFixed(2)} / $${(chatAllowance.planCap / 1_000_000).toFixed(2)}`
+                  : chatSpend
+                    ? `$${(chatSpend.spendMicros / 1_000_000).toFixed(2)} / $${(chatSpend.effectiveCapMicros / 1_000_000).toFixed(2)}`
+                    : "–"}
               </dd>
-              <dd className="text-[11px] text-parchment/40">
-                {chatSpend && chatSpend.creditMicros > 0
-                  ? t("includesPurchasedCredit", {
-                      credit: `$${(chatSpend.creditMicros / 1_000_000).toFixed(2)}`
-                    })
-                  : t("sharedAcrossTasks")}
-              </dd>
+              {chatAllowance != null && chatAllowance.overageUnits > 0 && (
+                <dd className="text-[11px] text-parchment/40">
+                  {t("overAllowance", {
+                    overage: `$${(chatAllowance.overageUnits / 1_000_000).toFixed(2)}`
+                  })}
+                </dd>
+              )}
+              {chatAllowance && chatAllowance.packs.length > 0 ? (
+                chatAllowance.packs.map((pack) => (
+                  <dd key={pack.id} className="text-[11px] text-parchment/40">
+                    {pack.expiresAt
+                      ? t("packLineExpires", {
+                          remaining: `$${(pack.remaining / 1_000_000).toFixed(2)}`,
+                          purchased: `$${(pack.purchased / 1_000_000).toFixed(2)}`,
+                          date: formatAllowanceDate(pack.expiresAt)
+                        })
+                      : t("packLineOpen", {
+                          remaining: `$${(pack.remaining / 1_000_000).toFixed(2)}`,
+                          purchased: `$${(pack.purchased / 1_000_000).toFixed(2)}`
+                        })}
+                  </dd>
+                ))
+              ) : (
+                <dd className="text-[11px] text-parchment/40">
+                  {chatSpend && chatSpend.creditMicros > 0
+                    ? t("includesPurchasedCredit", {
+                        credit: `$${(chatSpend.creditMicros / 1_000_000).toFixed(2)}`
+                      })
+                    : t("sharedAcrossTasks")}
+                </dd>
+              )}
               {chatSpend && (
                 <dd className="text-[11px] text-parchment/40">
                   {t("resetsOn", { date: fmtPeriodDate(usageResetAt) })}

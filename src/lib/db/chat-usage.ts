@@ -287,7 +287,9 @@ export async function getSmsBonusTextsRemaining(
     return 0;
   }
   const n = Number(data ?? 0);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  // Keep fractions. An MMS pack debit is 2.2 units, and flooring that made
+  // the panel disagree with the ledger.
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 /**
