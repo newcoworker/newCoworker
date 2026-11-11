@@ -199,7 +199,7 @@ const PURGED_READ_DEBT: Record<SiteKey, string> = {
   "src/app/dashboard/messages/page.tsx::DashboardMessagesPage::scheduled_sms":
     "pending and history panes; listScheduledSmsForDashboard next door is already routed, so this is the odd one out",
   "src/lib/ai-flows/doc-source.ts::resolveFlowDocumentSource::email_log":
-    "resolves a flow's source email; uses .contains() on an array column, so it needs the widened grammar first",
+    "resolves a flow's source email; jsonb containment via containsJson, which the box grammar still cannot express",
   "src/lib/ai-flows/email-poll.ts::threadsWeHaveRepliedOn::email_log":
     "reply-detection over prior sends; uses .filter(), so it needs the widened grammar first",
   "src/lib/call-summaries/summarizer.ts::summarizeCallTranscript::voice_call_transcripts":

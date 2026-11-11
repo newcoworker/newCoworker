@@ -24,6 +24,7 @@ function makeDb(opts: {
   ownerLookupError?: { message: string } | null;
 } = {}) {
   const downloads: string[] = [];
+  const filters: unknown[][] = [];
   const db = {
     storage: {
       from: (bucket: string) => ({
@@ -35,8 +36,11 @@ function makeDb(opts: {
     },
     from: () => {
       const builder: Record<string, unknown> = {};
-      for (const m of ["select", "eq", "contains", "limit"]) {
-        builder[m] = () => builder;
+      for (const m of ["select", "eq", "contains", "limit", "filter"]) {
+        builder[m] = (...args: unknown[]) => {
+          if (m === "filter") filters.push(args);
+          return builder;
+        };
       }
       builder.maybeSingle = async () => ({
         data: opts.ownerLookupError ? null : opts.ownerRow === undefined ? { id: "log-1" } : opts.ownerRow,
@@ -45,7 +49,7 @@ function makeDb(opts: {
       return builder;
     }
   };
-  return { db, downloads };
+  return { db, downloads, filters };
 }
 
 function docRow(overrides: Record<string, unknown> = {}) {
@@ -140,7 +144,7 @@ describe("resolveFlowDocumentSource, business-docs refs", () => {
 
 describe("resolveFlowDocumentSource, email-attachments refs", () => {
   it("resolves an owned attachment via the default service client", async () => {
-    const { db, downloads } = makeDb();
+    const { db, downloads, filters } = makeDb();
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
     const result = await resolveFlowDocumentSource(BIZ, ATTACHMENT_REF);
     expect(result.ok).toBe(true);
@@ -152,6 +156,13 @@ describe("resolveFlowDocumentSource, email-attachments refs", () => {
       });
     }
     expect(downloads).toEqual(["email-attachments/inbound/msg1/0-quotes.pdf"]);
+    expect(filters).toEqual([
+      [
+        "attachments",
+        "cs",
+        JSON.stringify([{ storage_path: "inbound/msg1/0-quotes.pdf" }])
+      ]
+    ]);
   });
 
   it("resolves a Word attachment with the DOCX mime", async () => {
