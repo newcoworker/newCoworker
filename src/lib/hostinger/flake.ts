@@ -26,7 +26,7 @@ export const HOSTINGER_FLAKE_WINDOW_MINUTES = 48 * 60;
  * `Hostinger API ${path} timed out after ${timeoutMs}ms` and
  * `Hostinger API ${path} network error: ...`.
  */
-export function isHostingerFlakeMessage(text: string): boolean {
+function isHostingerFlakeMessage(text: string): boolean {
   return /timed out after \d+ms/.test(text) || /network error/.test(text);
 }
 

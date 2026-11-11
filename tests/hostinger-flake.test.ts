@@ -4,7 +4,6 @@ import {
   HOSTINGER_FLAKE_WINDOW_MINUTES,
   hostingerFlakeDetail,
   isHostingerFlakeError,
-  isHostingerFlakeMessage,
   isHostingerListFlakeMessage,
   isHostingerLookupFlakeMessage,
   retryOnceOnHostingerFlake
@@ -19,38 +18,6 @@ function catalogTimeout(): HostingerApiError {
     "Hostinger API /api/billing/v1/catalog?category=VPS timed out after 30000ms"
   );
 }
-
-describe("isHostingerFlakeMessage", () => {
-  it("matches a catalog timeout", () => {
-    expect(
-      isHostingerFlakeMessage("Hostinger API /api/billing/v1/catalog?category=VPS timed out after 30000ms")
-    ).toBe(true);
-  });
-
-  it("matches a network drop", () => {
-    expect(isHostingerFlakeMessage("Hostinger API /api/billing/v1/catalog network error: fetch failed")).toBe(
-      true
-    );
-  });
-
-  it("still matches when the ledger wrapped the message in JSON", () => {
-    expect(
-      isHostingerFlakeMessage(
-        '{"code":"INTERNAL_SERVER_ERROR","message":"Hostinger API /x timed out after 30000ms"}'
-      )
-    ).toBe(true);
-  });
-
-  it("does not match a hard miss", () => {
-    expect(isHostingerFlakeMessage("Hostinger API /virtual-machines/1 → HTTP 404")).toBe(false);
-  });
-
-  it("does not match a Hostinger HTTP 500: that is a lookup flake, not a retry flake", () => {
-    const detail = "Hostinger API HTTP 500: [VPS:9999] Request failed";
-    expect(isHostingerFlakeMessage(detail)).toBe(false);
-    expect(isHostingerLookupFlakeMessage(detail)).toBe(true);
-  });
-});
 
 describe("isHostingerLookupFlakeMessage", () => {
   it("matches the Nov 11 VM lookup 500, and any other Hostinger 5xx", () => {
@@ -172,6 +139,14 @@ describe("isHostingerFlakeError", () => {
     );
     expect(isHostingerFlakeError(err)).toBe(false);
     expect(isHostingerLookupFlakeMessage(err.message)).toBe(true);
+  });
+
+  it("still matches when the ledger wrapped a timeout in JSON", () => {
+    expect(
+      isHostingerFlakeError(
+        '{"code":"INTERNAL_SERVER_ERROR","message":"Hostinger API /x timed out after 30000ms"}'
+      )
+    ).toBe(true);
   });
 });
 
