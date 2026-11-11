@@ -117,7 +117,7 @@ export async function getVoiceBillingSnapshotForBusiness(
     .select("id, seconds_purchased, seconds_remaining, purchased_at, expires_at")
     .eq("business_id", businessId)
     .is("voided_at", null)
-    .gt("expires_at", nowIso);
+    .or(`expires_at.is.null,expires_at.gt.${nowIso}`);
 
   const grantInputs: UsageGrant[] = [];
   const olderGrantIds = new Set<string>();

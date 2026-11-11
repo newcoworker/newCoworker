@@ -41,16 +41,13 @@
 --   balance used for the fuse stays the post-paydown amount, because the
 --   fuse compares cumulative spend with base plus that balance. Decrementing
 --   the same micros a second time would trip the fuse early.
---   Purchased packs (Checkout) do not expire: the webhook stores a null
---   expires_at. Bundled membership credit (invoice grants) keeps its
---   expiry. Existing purchased rows are not rewritten, so a pack that
---   already has an expiry keeps it. SMS packs still expire. Those two
---   product rules disagree on purpose; this file does not invent a third.
+--   Additional packs do not expire. The following migration stores a null
+--   expires_at and clears expiry on unused balances. Only the monthly plan
+--   allowance resets with the billing window.
 --
--- Voice already reserves included seconds first, then bonus grants in the
--- same expiry order, and stores the split on voice_reservations
--- (bonus_grant_allocations). The snapshot reads those grant balances so
--- the screen can list remaining and expiry. Voice settlement is not
+-- Voice already reserves included seconds first, then bonus grants, and
+-- stores the split on voice_reservations (bonus_grant_allocations). Pack
+-- debit order is oldest purchase first. Voice settlement is not
 -- re-implemented here.
 
 -- ---------------------------------------------------------------------------
@@ -118,13 +115,14 @@ alter table public.sms_bonus_grants
   alter column texts_purchased type numeric,
   alter column texts_remaining type numeric;
 
--- Purchased chat credit does not expire. Null means never. Bundled
--- membership rows keep a real expires_at. Existing rows are left as stored.
+-- Additional packs do not expire. Null means no expiry. The next migration
+-- drops NOT NULL on the SMS and voice columns and clears existing dates
+-- on unused balances.
 alter table public.chat_spend_credit_grants
   alter column expires_at drop not null;
 
 comment on column public.chat_spend_credit_grants.expires_at is
-  'Null means this purchased pack does not expire. Bundled membership credit keeps a real expiry. SMS packs are a different product and still expire.';
+  'Null means this additional pack does not expire. Only the monthly plan allowance resets.';
 
 -- Attribution copied onto the outbound log when the writer has the charge id.
 -- Coworker replies are not in this table; their usage_meter_charges row is
@@ -390,9 +388,9 @@ begin
         from public.sms_bonus_grants g
         where g.business_id = p_business_id
           and g.voided_at is null
-          and g.expires_at > now()
+          and (g.expires_at is null or g.expires_at > now())
           and g.texts_remaining > 0
-        order by g.expires_at asc, g.purchased_at asc
+        order by g.purchased_at asc, g.id asc
         for update
       loop
         exit when v_left <= 0.000001;
@@ -710,8 +708,8 @@ begin
       from public.sms_bonus_grants g2
       where g2.business_id = p_business_id
         and g2.voided_at is null
-        and g2.expires_at > now()
-      order by g2.expires_at asc, g2.purchased_at asc
+        and (g2.expires_at is null or g2.expires_at > now())
+      order by g2.purchased_at asc, g2.id asc
       limit 1
       for update
     );
@@ -800,7 +798,7 @@ begin
       v_overage := (v_legacy_over - v_explained) + v_charge_over;
     end if;
 
-    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.expires_at, p.purchased_at), '[]'::jsonb)
+    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.purchased_at, p.id), '[]'::jsonb)
     into v_packs
     from (
       select
@@ -823,7 +821,7 @@ begin
       from public.sms_bonus_grants g
       where g.business_id = p_business_id
         and g.voided_at is null
-        and g.expires_at > now()
+        and (g.expires_at is null or g.expires_at > now())
     ) p;
 
     return jsonb_build_object(
@@ -868,7 +866,7 @@ begin
     v_overage := greatest(0, v_spend - v_base - v_credit);
     v_pack_used := greatest(0, v_spend - v_base - v_overage);
 
-    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.expires_at nulls last, p.purchased_at), '[]'::jsonb)
+    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.purchased_at, p.id), '[]'::jsonb)
     into v_packs
     from (
       select
@@ -930,7 +928,7 @@ begin
     order by u.stripe_period_start desc
     limit 1;
 
-    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.expires_at, p.purchased_at), '[]'::jsonb)
+    select coalesce(jsonb_agg(row_to_json(p)::jsonb order by p.purchased_at, p.id), '[]'::jsonb)
     into v_packs
     from (
       select
@@ -943,7 +941,7 @@ begin
       from public.voice_bonus_grants g
       where g.business_id = p_business_id
         and g.voided_at is null
-        and g.expires_at > now()
+        and (g.expires_at is null or g.expires_at > now())
     ) p;
 
     return jsonb_build_object(
@@ -1014,7 +1012,7 @@ as $function$
   from public.sms_bonus_grants g
   where g.business_id = p_business_id
     and g.voided_at is null
-    and g.expires_at > now();
+    and (g.expires_at is null or g.expires_at > now());
 $function$;
 
 grant execute on function public.sms_bonus_texts_remaining(uuid) to service_role;
@@ -1179,7 +1177,7 @@ begin
         and g.voided_at is null
         and g.credit_micros > 0
         and (g.expires_at is null or g.expires_at > now())
-      order by g.expires_at asc nulls last, g.purchased_at asc
+      order by g.purchased_at asc, g.id asc
       for update
     loop
       exit when v_left <= 0;
@@ -1261,7 +1259,8 @@ begin
     credit_micros,
     expires_at
   )
-  values (p_business_id, trim(p_checkout_session_id), v_micros, v_micros, p_expires_at)
+  -- p_expires_at is ignored. Additional packs do not expire.
+  values (p_business_id, trim(p_checkout_session_id), v_micros, v_micros, null)
   on conflict (stripe_checkout_session_id) do nothing
   returning id into v_id;
 
