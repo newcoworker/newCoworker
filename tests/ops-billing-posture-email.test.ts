@@ -238,9 +238,12 @@ describe("buildOpsBillingPostureEmail, tenant-level findings", () => {
       findings: [finding({ autoHealed: false }), finding({ vmId: 2, autoHealed: true })]
     });
 
+    expect(email.subject).toContain("ACTION REQUIRED: 1 VPS billing posture finding(s)");
+    expect(email.subject).toContain("live boxes at risk of lapsing");
     expect(email.text).toContain("found 1 finding(s) that need a human");
     expect(email.text).toContain("DELETED by Hostinger");
     expect(email.text).toContain("flip the renewal toggle");
+    expect(email.text).toContain("[ACTION REQUIRED]");
   });
 
   it("omits the VM prefix when the finding has no box", () => {
@@ -366,5 +369,134 @@ describe("buildOpsBillingPostureEmail, advisory findings", () => {
     });
     expect(email.subject).toContain("1 finding(s) auto-healed");
     expect(email.text).toContain("No action needed");
+  });
+});
+
+describe("buildOpsBillingPostureEmail, unreachable VM lookups", () => {
+  const lookup = (over: Partial<BillingPostureFinding> = {}): BillingPostureFinding =>
+    finding({
+      kind: "tenant_vm_unreachable",
+      vmId: 9999,
+      businessId: "biz-lookup",
+      businessName: "Lookup Tenant",
+      hostingerBillingSubscriptionId: null,
+      expiresAt: null,
+      autoHealed: false,
+      detail: "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed",
+      ...over
+    });
+
+  function deniesLapseWording(email: { subject: string; text: string }): void {
+    expect(email.subject).not.toContain("live boxes at risk of lapsing");
+    expect(email.text).not.toContain("live boxes at risk of lapsing");
+    expect(email.text).not.toContain("DELETED by Hostinger");
+    expect(email.text).not.toContain("flip the renewal toggle");
+  }
+
+  it("emails a repeated HTTP 500 as ACTION REQUIRED without lapse wording", () => {
+    // Nov 11 2026: six of these were the whole digest, and the subject said
+    // the boxes were at risk of lapsing. The lookup had failed. Billing was
+    // still active with auto-renew on.
+    const email = buildOpsBillingPostureEmail({
+      findings: [lookup()],
+      checkedTenantVms: 6,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    expect(email.subject).toBe("[ops] ACTION REQUIRED: 1 VPS billing posture finding(s)");
+    deniesLapseWording(email);
+    expect(email.text).toContain("[ACTION REQUIRED: VM lookup]");
+    expect(email.text).toContain("could not read that box's renewal state");
+    expect(email.text).toContain("No renewal toggle to flip for a lookup failure");
+    expect(email.text).not.toContain("Other lines are reconciliation notes");
+  });
+
+  it("uses the same non-lapse ACTION REQUIRED wording for a timeout and a 404", () => {
+    const timeout = buildOpsBillingPostureEmail({
+      findings: [
+        lookup({
+          detail:
+            "VM lookup failed: Hostinger API /api/vps/v1/virtual-machines/9999 timed out after 30000ms"
+        })
+      ],
+      checkedTenantVms: 1,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    const gone = buildOpsBillingPostureEmail({
+      findings: [lookup({ detail: "VM lookup failed: HTTP 404" })],
+      checkedTenantVms: 1,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    expect(timeout.subject).toBe(gone.subject);
+    deniesLapseWording(timeout);
+    deniesLapseWording(gone);
+    expect(timeout.text).toContain("[ACTION REQUIRED: VM lookup]");
+    expect(gone.text).toContain("[ACTION REQUIRED: VM lookup]");
+  });
+
+  it("mentions reconciliation notes when an advisory line rides with a lookup", () => {
+    const email = buildOpsBillingPostureEmail({
+      findings: [
+        lookup(),
+        finding({
+          kind: "billing_cycle_price_stale",
+          expiresAt: null,
+          detail: "cycle price is stale"
+        })
+      ],
+      checkedTenantVms: 2,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    expect(email.subject).toBe("[ops] ACTION REQUIRED: 2 VPS billing posture finding(s)");
+    deniesLapseWording(email);
+    expect(email.text).toContain("Other lines are reconciliation notes");
+    expect(email.text).toContain("Lines tagged REVIEW are reconciliation notes, not lookup failures.");
+    expect(email.text).toContain("[REVIEW: reconciliation note]");
+    expect(email.text).toContain("[ACTION REQUIRED: VM lookup]");
+  });
+
+  it("keeps lapse wording when a real auto-renew finding is present, and separates the lookup line", () => {
+    const email = buildOpsBillingPostureEmail({
+      findings: [finding(), lookup()],
+      checkedTenantVms: 2,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    expect(email.subject).toBe(
+      "[ops] ACTION REQUIRED: 2 VPS billing posture finding(s), live boxes at risk of lapsing"
+    );
+    expect(email.text).toContain("DELETED by Hostinger");
+    expect(email.text).toContain("flip the renewal toggle");
+    expect(email.text).toContain("[ACTION REQUIRED]");
+    expect(email.text).toContain("[ACTION REQUIRED: VM lookup]");
+    expect(email.text).toContain(
+      "Lines tagged VM lookup are NOT renewal problems: do not touch their toggle because a lookup failed."
+    );
+    expect(email.text).not.toContain("Lines tagged REVIEW");
+  });
+
+  it("warns off both review lines and lookup lines when a lapse finding is present too", () => {
+    const email = buildOpsBillingPostureEmail({
+      findings: [
+        finding(),
+        lookup(),
+        finding({
+          kind: "stale_assigned_row",
+          businessName: null,
+          detail: "row left behind"
+        })
+      ],
+      checkedTenantVms: 3,
+      checkedPoolBoxes: 0,
+      siteUrl: "https://www.example.com"
+    });
+    expect(email.subject).toContain("live boxes at risk of lapsing");
+    expect(email.text).toContain("Lines tagged REVIEW are NOT renewal problems");
+    expect(email.text).toContain("Lines tagged VM lookup are NOT renewal problems");
+    expect(email.text).toContain("[ACTION REQUIRED: VM lookup]");
+    expect(email.text).toContain("[REVIEW: reconciliation note]");
   });
 });

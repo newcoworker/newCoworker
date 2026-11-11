@@ -4,8 +4,8 @@ import {
   HOSTINGER_FLAKE_WINDOW_MINUTES,
   hostingerFlakeDetail,
   isHostingerFlakeError,
-  isHostingerFlakeMessage,
   isHostingerListFlakeMessage,
+  isHostingerLookupFlakeMessage,
   retryOnceOnHostingerFlake
 } from "@/lib/hostinger/flake";
 import { TRANSIENT_FINDING_WINDOW_MINUTES } from "@/lib/vps/billing-posture";
@@ -19,29 +19,38 @@ function catalogTimeout(): HostingerApiError {
   );
 }
 
-describe("isHostingerFlakeMessage", () => {
-  it("matches a catalog timeout", () => {
+describe("isHostingerLookupFlakeMessage", () => {
+  it("matches the Nov 11 VM lookup 500, and any other Hostinger 5xx", () => {
     expect(
-      isHostingerFlakeMessage("Hostinger API /api/billing/v1/catalog?category=VPS timed out after 30000ms")
+      isHostingerLookupFlakeMessage("Hostinger API HTTP 500: [VPS:9999] Request failed")
     ).toBe(true);
-  });
-
-  it("matches a network drop", () => {
-    expect(isHostingerFlakeMessage("Hostinger API /api/billing/v1/catalog network error: fetch failed")).toBe(
-      true
-    );
-  });
-
-  it("still matches when the ledger wrapped the message in JSON", () => {
     expect(
-      isHostingerFlakeMessage(
-        '{"code":"INTERNAL_SERVER_ERROR","message":"Hostinger API /x timed out after 30000ms"}'
+      isHostingerLookupFlakeMessage(
+        "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed"
+      )
+    ).toBe(true);
+    expect(isHostingerLookupFlakeMessage("Hostinger API HTTP 503")).toBe(true);
+    expect(isHostingerLookupFlakeMessage("Hostinger API HTTP 599: still a server error")).toBe(true);
+  });
+
+  it("keeps timeouts and network errors", () => {
+    expect(
+      isHostingerLookupFlakeMessage(
+        "Hostinger API /api/vps/v1/virtual-machines/1936826 timed out after 30000ms"
+      )
+    ).toBe(true);
+    expect(
+      isHostingerLookupFlakeMessage(
+        "Hostinger API /api/vps/v1/virtual-machines/1936826 network error: fetch failed"
       )
     ).toBe(true);
   });
 
-  it("does not match a hard miss", () => {
-    expect(isHostingerFlakeMessage("Hostinger API /virtual-machines/1 → HTTP 404")).toBe(false);
+  it("does not match a 404, a bare HTTP 500, or a non-Hostinger 500", () => {
+    expect(isHostingerLookupFlakeMessage("Hostinger API /virtual-machines/1 → HTTP 404")).toBe(false);
+    expect(isHostingerLookupFlakeMessage("VM lookup failed: HTTP 404")).toBe(false);
+    expect(isHostingerLookupFlakeMessage("VM lookup failed: HTTP 500")).toBe(false);
+    expect(isHostingerLookupFlakeMessage("HTTP 500: [VPS:9999] Request failed")).toBe(false);
   });
 });
 
@@ -80,6 +89,14 @@ describe("isHostingerListFlakeMessage", () => {
     ).toBe(false);
   });
 
+  it("does not match a Hostinger HTTP 500, even with the list-failed prefix", () => {
+    expect(
+      isHostingerListFlakeMessage(
+        "Hostinger list failed: Hostinger API HTTP 500: [VPS:9999] Request failed"
+      )
+    ).toBe(false);
+  });
+
   it("does not match an auto-renewal timeout on one subscription", () => {
     expect(
       isHostingerListFlakeMessage(
@@ -111,6 +128,25 @@ describe("isHostingerFlakeError", () => {
     expect(isHostingerFlakeError(new HostingerApiError("/x", 404, {}, "Hostinger API /x → HTTP 404"))).toBe(
       false
     );
+  });
+
+  it("rejects a Hostinger HTTP 500 so catalog retry and term-renewal stay unchanged", () => {
+    const err = new HostingerApiError(
+      "/api/vps/v1/virtual-machines/9999",
+      500,
+      { message: "[VPS:9999] Request failed" },
+      "Hostinger API HTTP 500: [VPS:9999] Request failed"
+    );
+    expect(isHostingerFlakeError(err)).toBe(false);
+    expect(isHostingerLookupFlakeMessage(err.message)).toBe(true);
+  });
+
+  it("still matches when the ledger wrapped a timeout in JSON", () => {
+    expect(
+      isHostingerFlakeError(
+        '{"code":"INTERNAL_SERVER_ERROR","message":"Hostinger API /x timed out after 30000ms"}'
+      )
+    ).toBe(true);
   });
 });
 
