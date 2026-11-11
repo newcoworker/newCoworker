@@ -122,6 +122,62 @@ export function smsTextUnitsFromBillingWindow(data: unknown): number {
   return n;
 }
 
+export type SmsPackLine = {
+  purchased: number;
+  remaining: number;
+  expiresAt: string | null;
+};
+
+function finiteUnit(value: unknown): number {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The same `sms_billing_window_usage` payload, including the pack list.
+ * `sent` is `sms_text_units`, which the RPC sets from the shared snapshot.
+ */
+export function smsBreakdownFromBillingWindow(data: unknown): {
+  sent: number;
+  planUsed: number;
+  planCap: number | null;
+  packUsed: number;
+  overage: number;
+  packs: SmsPackLine[];
+} {
+  const sent = smsTextUnitsFromBillingWindow(data);
+  const row = data as {
+    plan_used?: unknown;
+    plan_cap?: unknown;
+    pack_used?: unknown;
+    overage_units?: unknown;
+    packs?: unknown;
+  };
+  const cap = finiteUnit(row.plan_cap);
+  const packs = Array.isArray(row.packs)
+    ? row.packs.flatMap((item) => {
+        if (item == null || typeof item !== "object") return [];
+        const pack = item as { purchased?: unknown; remaining?: unknown; expires_at?: unknown };
+        const expires = pack.expires_at;
+        return [
+          {
+            purchased: finiteUnit(pack.purchased),
+            remaining: finiteUnit(pack.remaining),
+            expiresAt: typeof expires === "string" && expires.length > 0 ? expires : null
+          }
+        ];
+      })
+    : [];
+  return {
+    sent,
+    planUsed: finiteUnit(row.plan_used),
+    planCap: cap > 0 ? cap : null,
+    packUsed: finiteUnit(row.pack_used),
+    overage: finiteUnit(row.overage_units),
+    packs
+  };
+}
+
 /** One call's [start, end) wall-clock interval (epoch ms). */
 export type CallInterval = {
   startMs: number;
@@ -230,7 +286,16 @@ export type EscalationSignal =
       includedMinutes: number;
       packMinutes: number;
     }
-  | { kind: "sms_volume"; periodUnits: number; capUnits: number; packUnits: number };
+  | {
+      kind: "sms_volume";
+      periodUnits: number;
+      capUnits: number;
+      /** Pack units still remaining. Not a blended ceiling by themselves. */
+      packUnits: number;
+      packUsedUnits?: number;
+      overageUnits?: number;
+      packs?: SmsPackLine[];
+    };
 
 export type SignalCategory = "hardware" | "usage";
 
@@ -383,6 +448,14 @@ export type EvaluateInput = {
   voiceBonusSeconds?: number;
   /** Unexpired, unvoided SMS pack text units (sms_bonus_grants). */
   smsBonusUnits?: number;
+  /** Plan cap from the shared snapshot. Falls back to limits.smsPerMonth. */
+  smsPlanCap?: number | null;
+  /** Pack units attributed to this window by the shared snapshot. */
+  smsPackUsed?: number;
+  /** Sent units neither the plan nor a pack covered. */
+  smsOverage?: number;
+  /** Per-pack remaining and expiry from the shared snapshot. */
+  smsPacks?: SmsPackLine[];
   /** Auto-reload posture, or null when it could not be read. */
   autoReload?: AdvisorAutoReload | null;
   /** Tier entitlements (lockstep with VOICE_RES_LIMITS / SMS caps). */
@@ -504,9 +577,19 @@ export function evaluateEscalationSignals(input: EvaluateInput): BusinessAdvice 
     signals.push({ kind: "voice_volume", projectedMonthlyMinutes, includedMinutes, packMinutes });
   }
 
-  const capUnits = input.limits.smsPerMonth;
-  const packUnits = input.smsBonusUnits ?? 0;
-  const smsAllowance = capUnits + packUnits;
+  const capUnits =
+    input.smsPlanCap != null && Number.isFinite(input.smsPlanCap)
+      ? input.smsPlanCap
+      : input.limits.smsPerMonth;
+  const packUnits =
+    input.smsPacks && input.smsPacks.length > 0
+      ? input.smsPacks.reduce((sum, pack) => sum + pack.remaining, 0)
+      : (input.smsBonusUnits ?? 0);
+  const packUsedUnits = input.smsPackUsed ?? 0;
+  // Budget is the plan cap plus what packs still hold plus what they already
+  // paid this window. Cap plus remaining alone treats used pack units as if
+  // they were never part of the allowance.
+  const smsAllowance = capUnits + packUnits + packUsedUnits;
   if (
     Number.isFinite(capUnits) &&
     smsAllowance > 0 &&
@@ -517,7 +600,10 @@ export function evaluateEscalationSignals(input: EvaluateInput): BusinessAdvice 
       kind: "sms_volume",
       periodUnits: input.billingPeriodSmsUnits,
       capUnits,
-      packUnits
+      packUnits,
+      ...(packUsedUnits > 0 ? { packUsedUnits } : {}),
+      ...((input.smsOverage ?? 0) > 0 ? { overageUnits: input.smsOverage } : {}),
+      ...(input.smsPacks && input.smsPacks.length > 0 ? { packs: input.smsPacks } : {})
     });
   }
 
@@ -587,7 +673,20 @@ function describeSignal(sig: EscalationSignal): string {
     sig.packUnits > 0
       ? `cap ${sig.capUnits} + ${sig.packUnits} from packs`
       : `cap ${sig.capUnits}, no packs held`;
-  return `${sig.periodUnits} SMS text units this billing period (${cap})`;
+  const over =
+    sig.overageUnits != null && sig.overageUnits > 0
+      ? `, ${sig.overageUnits} over the allowance`
+      : "";
+  const packLines =
+    sig.packs != null && sig.packs.length > 0
+      ? `. Packs: ${sig.packs
+          .map((pack) => {
+            const expiry = pack.expiresAt ? pack.expiresAt.slice(0, 10) : "does not expire";
+            return `${pack.remaining} of ${pack.purchased} left, ${expiry}`;
+          })
+          .join("; ")}`
+      : "";
+  return `${sig.periodUnits} SMS text units this billing period (${cap})${over}${packLines}`;
 }
 
 function hardwareBlock(a: BusinessAdvice, siteUrl: string): string {

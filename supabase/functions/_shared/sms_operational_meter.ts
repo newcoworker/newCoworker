@@ -51,10 +51,12 @@ export interface OperationalMeterSupabase {
 
 export type OperationalMeterOutcome = {
   counted: boolean;
-  /** 'plan' | 'bonus' | 'overage' when counted; error/reason detail otherwise. */
+  /** 'plan' | 'bonus' | 'overage' | 'split' when counted; error/reason detail otherwise. */
   detail: string;
   /** Units the meter charged; a matching release must refund the same. */
   textUnits: number;
+  /** Charge row to refund. Absent when the meter did not commit one. */
+  chargeId?: string;
 };
 
 /**
@@ -77,9 +79,15 @@ export async function meterOperationalSms(
       console.warn(`meterOperationalSms(${businessId}): ${error.message}`);
       return { counted: false, detail: `rpc_error:${error.message}`, textUnits };
     }
-    const row = data as { counted?: boolean; source?: string; reason?: string } | null;
+    const row = data as { counted?: boolean; source?: string; reason?: string; charge_id?: unknown } | null;
     if (row?.counted === true) {
-      return { counted: true, detail: row.source ?? "plan", textUnits };
+      const chargeId = typeof row.charge_id === "string" ? row.charge_id : "";
+      return {
+        counted: true,
+        detail: row.source ?? "plan",
+        textUnits,
+        ...(chargeId ? { chargeId } : {})
+      };
     }
     return { counted: false, detail: row?.reason ?? "not_counted", textUnits };
   } catch (err) {
@@ -104,8 +112,9 @@ export async function releaseOperationalSms(
   try {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: businessId,
-      p_refund_bonus: outcome.detail === "bonus",
-      p_text_units: outcome.textUnits
+      p_refund_bonus: outcome.detail === "bonus" || outcome.detail === "split",
+      p_text_units: outcome.textUnits,
+      ...(outcome.chargeId ? { p_charge_id: outcome.chargeId } : {})
     });
     if (error) {
       console.warn(`releaseOperationalSms(${businessId}): ${error.message}`);

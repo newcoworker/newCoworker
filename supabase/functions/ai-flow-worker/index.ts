@@ -8636,7 +8636,13 @@ async function sendSmsStep(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: toE164 }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, toE164);
     if (recovered?.ok) reserve = recovered;
@@ -8656,8 +8662,9 @@ async function sendSmsStep(
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
   };
@@ -8894,7 +8901,13 @@ async function sendGroupSmsStep(
     }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(
       supabase,
@@ -8937,8 +8950,9 @@ async function sendGroupSmsStep(
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
   };
@@ -14444,7 +14458,13 @@ async function sendOfferSms(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: to }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, to);
     if (recovered?.ok) reserve = recovered;
@@ -14489,8 +14509,9 @@ async function sendOfferSms(
   } catch (e) {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
     throw e;

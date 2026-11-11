@@ -5486,7 +5486,11 @@ serve(async (req: Request) => {
           p_destination_e164: prompt.customer_e164
         }
       );
-      const reserve = reserveRaw as { ok?: boolean; source?: string } | null;
+      const reserve = reserveRaw as {
+        ok?: boolean;
+        source?: string;
+        charge_id?: string | null;
+      } | null;
       if (reserveErr || !reserve?.ok) {
         // Over cap (or reserve error): never silently drop, tell the
         // owner why nothing went out. The prompt stays pending. The
@@ -5549,8 +5553,9 @@ serve(async (req: Request) => {
         // fall through to the normal staff path.
         await supabase.rpc("release_sms_outbound_slot", {
           p_business_id: businessId,
-          p_refund_bonus: reserve.source === "bonus",
-          p_text_units: relayUnits
+          p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+          p_text_units: relayUnits,
+          ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
         });
         return null;
       }
@@ -5572,8 +5577,9 @@ serve(async (req: Request) => {
           .eq("id", prompt.id);
         await supabase.rpc("release_sms_outbound_slot", {
           p_business_id: businessId,
-          p_refund_bonus: reserve.source === "bonus",
-          p_text_units: relayUnits
+          p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+          p_text_units: relayUnits,
+          ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
         });
         return new Response(
           JSON.stringify({ ok: false, error: "owner_relay_send_failed" }),

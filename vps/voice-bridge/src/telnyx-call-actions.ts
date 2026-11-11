@@ -547,6 +547,7 @@ export async function recordBridgeOutboundSms(
     body: string;
     source: BridgeOperationalSmsSource;
     telnyxMessageId: string | null;
+    meterChargeId?: string | null;
   }
 ): Promise<void> {
   try {
@@ -559,7 +560,8 @@ export async function recordBridgeOutboundSms(
       run_id: null,
       flow_id: null,
       telnyx_message_id: row.telnyxMessageId,
-      channel: "sms"
+      channel: "sms",
+      ...(row.meterChargeId ? { meter_charge_id: row.meterChargeId } : {})
     });
     if (error) {
       console.warn(
@@ -578,6 +580,7 @@ export type BridgeSmsReserve = {
   reason?: string;
   source?: string;
   window_start?: string | null;
+  charge_id?: string | null;
 };
 
 /**
@@ -671,8 +674,9 @@ export async function deliverBridgeOperationalSms(params: {
     try {
       const { error } = await params.supabase.rpc("release_sms_outbound_slot", {
         p_business_id: params.businessId,
-        p_refund_bonus: reserve.source === "bonus",
-        p_text_units: units
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: units,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
       });
       if (error) {
         console.warn(
@@ -694,7 +698,8 @@ export async function deliverBridgeOperationalSms(params: {
     fromE164: params.fromE164,
     body: params.text,
     source: params.source,
-    telnyxMessageId: telnyxMessageIdFromSendBody(res.body)
+    telnyxMessageId: telnyxMessageIdFromSendBody(res.body),
+    meterChargeId: typeof reserve.charge_id === "string" ? reserve.charge_id : null
   });
   return { ...res, capped: false };
 }

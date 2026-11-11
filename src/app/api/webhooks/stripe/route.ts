@@ -2047,8 +2047,9 @@ type UsagePackGrantSpec = {
 /**
  * Shared grant path for the SMS / chat-credit usage packs. Mirrors the voice
  * bonus entitlement chain: DB subscription must be active, the live Stripe
- * subscription must be active/trialing, and expiry is
- * `max(period_end, purchased_at + 30d)`. The RPC is idempotent on the
+ * subscription must be active/trialing. SMS expiry is
+ * `max(period_end, purchased_at + 30d)`. Purchased AI credit does not
+ * expire (null expires_at). The RPC is idempotent on the
  * checkout session id, so webhook retries can't double-grant.
  */
 async function applyUsagePackGrantFromCheckout(
@@ -2122,7 +2123,9 @@ async function applyUsagePackGrantFromCheckout(
     p_business_id: businessId,
     p_checkout_session_id: session.id,
     [spec.rpcAmountParam]: spec.amount,
-    p_expires_at: expiresAt.toISOString()
+    // Purchased AI credit does not expire. SMS packs still do. Membership
+    // invoice grants pass their own expiry and do not come through here.
+    p_expires_at: spec.kind === "chat_credit_micros" ? null : expiresAt.toISOString()
   });
 
   if (error) {
