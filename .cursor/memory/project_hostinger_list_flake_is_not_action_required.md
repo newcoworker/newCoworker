@@ -1,11 +1,11 @@
 ---
 name: project-hostinger-list-flake-is-not-action-required
-description: "A Hostinger catalog or billing-list timeout is a flake, not a crashed sweep. First day is warn; a repeat in 48h may page, but never as ACTION REQUIRED / CRASHED."
+description: "A Hostinger catalog or billing-list timeout, and a billing-posture VM lookup timeout or HTTP 5xx, is a flake. First day is warn. A repeat in 48h may page. A VM lookup failure is never framed as boxes at risk of lapsing."
 metadata:
   node_type: memory
   type: project
   originSessionId: hostinger-flake-warn-until-repeat
-  modified: 2026-09-12T06:00:00.000Z
+  modified: 2026-11-11T18:00:00.000Z
 ---
 
 Sep 11 2026, 10:30 UTC: `vps-contract-upgrade-sweep` spent 30,010ms on
@@ -39,3 +39,31 @@ throw that still escapes is identifiable in `cron_sweep_runs.errors`. Other
 Do nothing to Hostinger/hPanel for a mail that was this flake. The next
 scheduled 10:30 UTC run is the empirical test: Amy `skipped_not_due` again
 means one-off; another flake is day 2.
+
+Nov 11 2026, 13:00 UTC (6:00 AM America/Phoenix): the daily billing-posture
+mail subject was `[ops] ACTION REQUIRED: 6 VPS billing posture finding(s),
+live boxes at risk of lapsing`. All six findings were `tenant_vm_unreachable`
+with `VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed`.
+Stored billing from earlier that morning had every assigned tenant VM active
+with auto-renew on, and the boxes were healthy later that morning. No box
+was at risk of deletion.
+
+`isHostingerFlakeMessage` matches timeouts and network errors only. HTTP 5xx
+did not match, so the 500 was not a transient finding. `isLapseRiskFinding`
+treated every non-advisory kind, including `tenant_vm_unreachable`, as lapse
+risk. That is why a Hostinger 500 became the lapse subject.
+
+Durable rule, same 48h `recordFailure` window as the timeout flake (event
+`vps_billing_posture_vm_unreachable`): a Hostinger HTTP 5xx on VM lookup is
+a flake. First day is a warn and does not email. A repeat inside 48h may
+email ACTION REQUIRED. The subject and body must not say "live boxes at
+risk of lapsing" for any `tenant_vm_unreachable` finding (5xx, timeout,
+network error, 404, or any other lookup failure), even when the repeat
+makes it actionable. That phrase is only for a real auto-renew,
+paid-through, or deletion finding.
+
+Do not fold HTTP 5xx into `isHostingerFlakeMessage`. That matcher also gates
+catalog/list retry and the term-renewal VM GET retry, which still does not
+retry HTTP 500. Billing posture uses `isHostingerLookupFlakeMessage`.
+
+Do nothing to Hostinger or hPanel for a mail that was this 500.
