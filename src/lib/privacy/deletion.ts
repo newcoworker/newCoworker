@@ -118,6 +118,22 @@ export function fingerprintIdentifier(e164: string | null, email: string | null)
 }
 
 /**
+ * Charge ids copied onto the outbound log. Blank and non-string values are
+ * skipped. Duplicates collapse so one refunded ledger row is deleted once.
+ */
+function outboundMeterChargeIds(data: unknown): string[] {
+  if (!Array.isArray(data)) return [];
+  const ids = new Set<string>();
+  for (const row of data) {
+    if (!row || typeof row !== "object") continue;
+    const id = (row as { meter_charge_id?: unknown }).meter_charge_id;
+    if (typeof id !== "string" || id.length === 0) continue;
+    ids.add(id);
+  }
+  return [...ids];
+}
+
+/**
  * Escape LIKE/ILIKE metacharacters so an identifier is matched as a LITERAL
  * (case-insensitively), never as a pattern. Without this, an email whose
  * local part contains `_` or `%` (both legal in email addresses) would
@@ -348,7 +364,7 @@ export async function deleteEndUserData(
         .delete()
         .eq("business_id", businessId)
         .in("to_e164", phoneKeys)
-        .select("id");
+        .select("id, meter_charge_id");
       if (error) throw new EndUserDeletionError(`sms_outbound_log: ${error.message}`);
       // The label row names the MCP client, not the person, but it exists
       // only because we texted them. Delete it with their sends. Central
@@ -375,6 +391,33 @@ export async function deleteEndUserData(
           ? await boxDelete("sms_outbound_log", [{ column: "to_e164", op: "in", value: phoneKeys }])
           : null
       });
+
+      // usage_meter_charges is the allowance split for a send: plan units,
+      // pack units, overage, and grant ids. It has no phone or email. Settled
+      // rows are what the live snapshot and chat overflow paydown still read,
+      // so deleting them would restate this tenant's allowance. Refunded rows
+      // are not read (every total filters status = settled). Drop the refunded
+      // ones this person's sends pointed at. The text that named the person
+      // is already gone with sms_outbound_log. Central only: the ledger is
+      // not copied to the box.
+      const chargeIds = outboundMeterChargeIds(data);
+      if (chargeIds.length > 0) {
+        const { data: removed, error: chargeError } = await db
+          .from("usage_meter_charges")
+          .delete()
+          .eq("business_id", businessId)
+          .in("id", chargeIds)
+          .eq("status", "refunded")
+          .select("id");
+        if (chargeError) {
+          throw new EndUserDeletionError(`usage_meter_charges: ${chargeError.message}`);
+        }
+        results.push({
+          table: "usage_meter_charges",
+          central: count(removed),
+          box: null
+        });
+      }
     }
 
     // unowned_lead_alerts (a claimable team alert ABOUT this person: the row

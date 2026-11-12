@@ -33,6 +33,15 @@ pays older windows' uncovered overflow first.
 
 Voice already splits included seconds then bonus grants and stores
 `bonus_grant_allocations`. The voice snapshot lists remaining and expiry. It
-does not re-settle calls.
+does not re-settle calls. The voice plan card still uses `voicePlanMeter`.
+SMS and AI plan cards do not. Their TypeScript grant meters were removed so
+a second formula cannot drift from the snapshot.
+
+`usage_meter_charges` is the allowance ledger. Settled rows stay for the
+life of that ledger: deleting them would restate the live allowance and
+re-open chat overflow that a pack already paid. Refunded rows are not read.
+End-user erasure deletes refunded charges linked from the erased
+`sms_outbound_log` rows, and retention ages out refunded charges. Neither
+path deletes a settled row.
 
 Related: [[project_weighted_sms_metering]], [[project_sms_window_anchored_to_billing_period]], [[project_plan_card_period_grants]].

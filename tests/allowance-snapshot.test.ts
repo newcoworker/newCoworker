@@ -4,7 +4,6 @@ import {
   fetchAllowanceSnapshot,
   formatAllowanceDate,
   formatAllowanceUnits,
-  parseAllowanceSnapshot,
   type AllowanceRpc
 } from "@/lib/plans/allowance-snapshot";
 
@@ -45,9 +44,13 @@ describe("formatAllowanceDate", () => {
   });
 });
 
-describe("parseAllowanceSnapshot", () => {
-  it("reads the shared SMS totals and each pack's remaining and expiry", () => {
-    const snap = parseAllowanceSnapshot(SNAP);
+function rpcReturning(data: unknown): AllowanceRpc {
+  return { rpc: async () => ({ data, error: null }) };
+}
+
+describe("fetchAllowanceSnapshot payload", () => {
+  it("reads the shared SMS totals and each pack's remaining and expiry", async () => {
+    const snap = await fetchAllowanceSnapshot(rpcReturning(SNAP), "biz-1", "sms");
     expect(snap).toEqual({
       resource: "sms",
       windowStart: "2026-11-18",
@@ -70,13 +73,13 @@ describe("parseAllowanceSnapshot", () => {
     });
   });
 
-  it("keeps a null expiry, which is how a purchased AI pack says it does not expire", () => {
-    const snap = parseAllowanceSnapshot({
+  it("keeps a null expiry, which is how an additional pack says it does not expire", async () => {
+    const snap = await fetchAllowanceSnapshot(rpcReturning({
       ...SNAP,
       resource: "chat",
       plan_cap: "10000000",
       packs: [{ id: "credit-1", purchased: 5, remaining: 5, expires_at: null, purchased_at: "" }]
-    });
+    }), "biz-1", "chat");
     expect(snap?.planCap).toBe(10_000_000);
     expect(snap?.packs[0]).toMatchObject({
       id: "credit-1",
@@ -86,11 +89,11 @@ describe("parseAllowanceSnapshot", () => {
     });
   });
 
-  it("returns null for a missing payload and drops a pack row with no id", () => {
-    expect(parseAllowanceSnapshot(null)).toBeNull();
-    expect(parseAllowanceSnapshot([])).toBeNull();
-    expect(parseAllowanceSnapshot("nope")).toBeNull();
-    const snap = parseAllowanceSnapshot({
+  it("returns null for a missing payload and drops a pack row with no id", async () => {
+    await expect(fetchAllowanceSnapshot(rpcReturning(null), "biz-1", "sms")).resolves.toBeNull();
+    await expect(fetchAllowanceSnapshot(rpcReturning([]), "biz-1", "sms")).resolves.toBeNull();
+    await expect(fetchAllowanceSnapshot(rpcReturning("nope"), "biz-1", "sms")).resolves.toBeNull();
+    const snap = await fetchAllowanceSnapshot(rpcReturning({
       packs: [
         { remaining: 3 },
         null,
@@ -101,7 +104,7 @@ describe("parseAllowanceSnapshot", () => {
       plan_used: "nope",
       overage_units: true,
       sent_units: -4
-    });
+    }), "biz-1", "sms");
     expect(snap).toEqual({
       resource: "",
       windowStart: "",
@@ -124,8 +127,12 @@ describe("parseAllowanceSnapshot", () => {
     });
   });
 
-  it("treats a non-array packs field as no packs", () => {
-    const snap = parseAllowanceSnapshot({ packs: { id: "nope" }, plan_cap: 0 });
+  it("treats a non-array packs field as no packs", async () => {
+    const snap = await fetchAllowanceSnapshot(
+      rpcReturning({ packs: { id: "nope" }, plan_cap: 0 }),
+      "biz-1",
+      "chat"
+    );
     expect(snap?.packs).toEqual([]);
     expect(snap?.planCap).toBeNull();
   });
