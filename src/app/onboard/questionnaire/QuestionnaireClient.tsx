@@ -38,6 +38,7 @@ import {
   DEFAULT_BUSINESS_TYPE,
   deriveBusinessTypeSelection,
   isBusinessTypeSelectionComplete,
+  normalizePersistedBusinessType,
   serializeBusinessTypeSelection
 } from "@/lib/onboarding/businessTypes";
 import {
@@ -46,6 +47,7 @@ import {
   TEAM_SIZE_OPTIONS,
   deriveCrmSelection,
   isCrmSelectionComplete,
+  normalizePersistedCrm,
   serializeCrmSelection
 } from "@/lib/onboarding/intakeOptions";
 function isValidEmailAddress(value: string): boolean {
@@ -322,9 +324,20 @@ function QuestionnaireForm({
   useEffect(() => {
     if (!hydrated) return;
     try {
+      // Persist a trimmed copy. The React state keeps trailing spaces so
+      // the Other inputs can accept a second word; this draft must not.
       localStorage.setItem(
         DRAFT_STORAGE_KEY,
-        JSON.stringify({ step, form, signupEmail, phonePrefix })
+        JSON.stringify({
+          step,
+          form: {
+            ...form,
+            businessType: normalizePersistedBusinessType(form.businessType),
+            crmUsed: normalizePersistedCrm(form.crmUsed)
+          },
+          signupEmail,
+          phonePrefix
+        })
       );
     } catch { /* quota exceeded, non-critical */ }
   }, [step, form, signupEmail, phonePrefix, hydrated]);
@@ -536,6 +549,8 @@ function QuestionnaireForm({
       tier,
       billingPeriod: period,
       ...form,
+      businessType: normalizePersistedBusinessType(form.businessType),
+      crmUsed: normalizePersistedCrm(form.crmUsed),
       assistantChat: storedAssistantChat
     };
   }
@@ -935,6 +950,19 @@ function QuestionnaireForm({
 
       setError(null);
 
+      // Step 1 advance is a save boundary. Trim industry and CRM here so
+      // the website preview, the chat, and a later Back trip all see the
+      // stored words, not a trailing space left over from typing.
+      const persistedBusinessType = normalizePersistedBusinessType(form.businessType);
+      const persistedCrm = normalizePersistedCrm(form.crmUsed);
+      if (persistedBusinessType !== form.businessType || persistedCrm !== form.crmUsed) {
+        setForm((prev) => ({
+          ...prev,
+          businessType: persistedBusinessType,
+          crmUsed: persistedCrm
+        }));
+      }
+
       // Fire the website-summary preview in the background. This feeds
       // the Step-2 chat with crawl-derived business context so the model
       // can reference the user's site instead of asking "do you have a
@@ -975,7 +1003,7 @@ function QuestionnaireForm({
               body: JSON.stringify({
                 websiteUrl: requestedUrl,
                 businessName: form.businessName,
-                businessType: form.businessType
+                businessType: persistedBusinessType
               }),
               signal: controller.signal
             });

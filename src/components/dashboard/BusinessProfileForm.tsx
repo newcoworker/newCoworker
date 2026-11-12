@@ -15,6 +15,7 @@ import {
   BUSINESS_TYPE_OPTIONS,
   BUSINESS_TYPE_OTHER_VALUE,
   deriveBusinessTypeSelection,
+  normalizePersistedBusinessType,
   serializeBusinessTypeSelection
 } from "@/lib/onboarding/businessTypes";
 
@@ -64,6 +65,7 @@ export function BusinessProfileForm({
       const d = days[day];
       hours[day] = d.open ? { open: d.from, close: d.to } : null;
     }
+    const persistedType = normalizePersistedBusinessType(businessType);
     try {
       const res = await fetch("/api/account/business-profile", {
         method: "POST",
@@ -72,7 +74,8 @@ export function BusinessProfileForm({
           address: address.trim(),
           // Always sent: "" clears the industry server-side. Omitting the
           // key would leave a previously-saved industry stuck forever.
-          businessType,
+          // Trim at submit. The input itself keeps spaces while typing.
+          businessType: persistedType,
           hours
         })
       });
@@ -86,6 +89,7 @@ export function BusinessProfileForm({
         });
         return;
       }
+      setBusinessType(persistedType);
       setStatus({
         kind: "success",
         message: "Business profile saved. Your coworker now answers with these details."

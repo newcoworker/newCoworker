@@ -1,4 +1,6 @@
 import type { OnboardingData } from "@/lib/onboarding/storage";
+import { normalizePersistedBusinessType } from "@/lib/onboarding/businessTypes";
+import { normalizePersistedCrm } from "@/lib/onboarding/intakeOptions";
 
 type AuthOnboardingSnapshot = Pick<
   OnboardingData,
@@ -46,13 +48,13 @@ export function buildSignupAuthMetadata(
       tier: onboardingData.tier,
       billingPeriod: onboardingData.billingPeriod,
       businessName: onboardingData.businessName,
-      businessType: onboardingData.businessType,
+      businessType: normalizePersistedBusinessType(onboardingData.businessType),
       ownerName: onboardingData.ownerName,
       ownerEmail: onboardingData.ownerEmail,
       phone: onboardingData.phone,
       serviceArea: onboardingData.serviceArea,
       teamSize: onboardingData.teamSize,
-      crmUsed: onboardingData.crmUsed
+      crmUsed: normalizePersistedCrm(onboardingData.crmUsed)
     };
   }
 
