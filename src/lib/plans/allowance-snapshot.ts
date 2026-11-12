@@ -15,7 +15,7 @@ export type AllowanceRpc = {
   ): PromiseLike<{ data: unknown; error: RpcError | null }>;
 };
 
-export type AllowancePack = {
+type AllowancePack = {
   id: string;
   purchased: number;
   remaining: number;
@@ -86,7 +86,7 @@ function parsePack(value: unknown): AllowancePack | null {
 }
 
 /** Null when the payload is missing or not an object. Numbers that are not finite become 0. */
-export function parseAllowanceSnapshot(data: unknown): AllowanceSnapshot | null {
+function parseAllowanceSnapshot(data: unknown): AllowanceSnapshot | null {
   if (data == null || typeof data !== "object" || Array.isArray(data)) return null;
   const row = data as Record<string, unknown>;
   const cap = finite(row.plan_cap);

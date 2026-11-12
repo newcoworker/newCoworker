@@ -197,6 +197,51 @@ describe("deleteEndUserData, central-only tenants", () => {
     });
     await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
     expect(db.from.mock.calls.some((c) => c[0] === "sms_outbound_connector_clients")).toBe(false);
+    expect(db.from.mock.calls.some((c) => c[0] === "usage_meter_charges")).toBe(false);
+  });
+
+  it("deletes refunded allowance charges linked from the erased texts and leaves settled rows", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: {
+        data: [
+          null,
+          4,
+          { id: "log-1", meter_charge_id: "" },
+          { id: "log-2", meter_charge_id: 9 },
+          { id: "log-3", meter_charge_id: "charge-1" },
+          { id: "log-4", meter_charge_id: "charge-1" },
+          { id: "log-5", meter_charge_id: "charge-2" }
+        ],
+        error: null
+      },
+      usage_meter_charges: { data: [{ id: "charge-1" }, { id: "charge-2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "usage_meter_charges");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as {
+      in: ReturnType<typeof vi.fn>;
+      eq: ReturnType<typeof vi.fn>;
+    };
+    expect(chain.in).toHaveBeenCalledWith("id", ["charge-1", "charge-2"]);
+    expect(chain.eq).toHaveBeenCalledWith("status", "refunded");
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.usage_meter_charges).toEqual({
+      table: "usage_meter_charges",
+      central: 2,
+      box: null
+    });
+  });
+
+  it("fails loudly when the refunded allowance-charge delete errors", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: [{ id: "log-1", meter_charge_id: "charge-1" }], error: null },
+      usage_meter_charges: { data: null, error: { message: "ledger down" } }
+    });
+    await expect(deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })).rejects.toThrow(
+      /usage_meter_charges: ledger down/
+    );
   });
 
   it("fails loudly when the connector label delete errors", async () => {

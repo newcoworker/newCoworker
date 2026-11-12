@@ -546,6 +546,29 @@ export async function pruneExpiredContent(
     results.push({ table: "voice_handoff_sessions", central: centralCount(data), box: null });
   }
 
+  // usage_meter_charges is the allowance ledger (plan, pack, overage, grant
+  // ids). Settled rows are how the live snapshot and chat overflow paydown
+  // know what was already paid. Aging those out would restate a tenant's
+  // allowance, the same reason daily_usage and owner_chat_model_spend are
+  // kept. Refunded rows are not read (every total filters status = settled)
+  // and carry no person column, so they age out with the content window.
+  // Central only: the ledger is not copied to the box.
+  {
+    const { data, error } = await db
+      .from("usage_meter_charges")
+      .delete()
+      .eq("business_id", businessId)
+      .lt("created_at", cutoffIso)
+      .eq("status", "refunded")
+      .select("id");
+    if (error) throw new Error(`pruneExpiredContent: usage_meter_charges: ${error.message}`);
+    results.push({
+      table: "usage_meter_charges",
+      central: centralCount(data),
+      box: null
+    });
+  }
+
   const totalCentral = results.reduce((s, r) => s + r.central, 0);
   const totalBox = results.reduce((s, r) => s + (r.box ?? 0), 0);
   logger.info("pruneExpiredContent: done", {

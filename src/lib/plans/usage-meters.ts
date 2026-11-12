@@ -1,18 +1,18 @@
 /**
- * PLAN-card usage meters.
+ * Voice PLAN-card display math, plus the grant totals that feed it.
  *
- * A pack bought during the current billing window raises the denominator by
- * its full grant size while it is unexpired, and the numerator includes what
- * has been drawn from it this window. A pack bought in an earlier window
- * contributes only the balance still spendable this window: minutes or texts
- * already spent last period are not this period's budget, even while the
- * grant has not expired. Expired grants drop out entirely.
+ * SMS and AI plan cards read `usage_allowance_snapshot`. A second formula
+ * here would let those surfaces drift again, so this file does not export
+ * an SMS or AI meter.
  *
- * AI credit is different. It raises the cap and is not drained per turn, so
- * the unexpired credit balance is the extra denominator in every period.
+ * A voice pack bought during the current billing window raises the
+ * denominator by its full grant size while it is unexpired, and the
+ * numerator includes what has been drawn from it this window. A pack bought
+ * in an earlier window contributes only the balance still spendable this
+ * window. Expired grants drop out.
  *
- * Auto-reload thresholds still read remaining headroom (included leftover
- * plus bonus remaining). This module is display math only.
+ * Auto-reload thresholds still read remaining headroom. This module is
+ * display math only.
  */
 
 export type PlanMeter = {
@@ -77,11 +77,6 @@ function isLiveGrant(g: UsageGrant, nowMs: number): boolean {
   return !Number.isFinite(exp) || exp > nowMs;
 }
 
-function expiredInWindow(g: UsageGrant, startMs: number, nowMs: number): boolean {
-  const exp = parseMs(g.expiresAt);
-  return Number.isFinite(exp) && exp > startMs && exp <= nowMs;
-}
-
 type GrantAccount = {
   purchased: number;
   remaining: number;
@@ -106,30 +101,6 @@ function sumAccounts(grants: readonly UsageGrant[]): GrantAccount {
     consumed += account.consumed;
   }
   return { purchased, remaining, consumed };
-}
-
-/**
- * This period's denominator: full size of packs bought this window, plus the
- * opening balance of older packs (what is left now, plus what this window
- * already drew from them).
- */
-function periodPackMeter(input: {
-  includedUsed: number;
-  includedCap: number;
-  fresh: GrantAccount;
-  older: GrantAccount;
-  /** Draw this window that the caller has already limited to live packs. */
-  thisPeriodDraw: number;
-}): PlanMeter {
-  const freshDraw = Math.min(input.fresh.consumed, input.thisPeriodDraw);
-  const olderDraw = Math.min(
-    input.older.consumed,
-    Math.max(0, input.thisPeriodDraw - freshDraw)
-  );
-  return {
-    used: input.includedUsed + freshDraw + olderDraw,
-    cap: input.includedCap + input.fresh.purchased + input.older.remaining + olderDraw
-  };
 }
 
 export type BonusGrantAllocation = {
@@ -215,94 +186,6 @@ export function voicePlanMeter(input: {
     used: includedUsed + freshTotals.consumed + olderDraw,
     cap: includedCap + freshTotals.purchased + olderTotals.remaining + olderDraw
   };
-}
-
-/**
- * Dashboard SMS PLAN meter. This-period overflow is the pack draw. It counts
- * toward still-live packs unless a grant that expired this window can explain
- * it:
- *
- * - leftover pack purchased last window, used this window, still live: the
- *   overflow stays, and the denominator is that pack's balance at the start
- *   of this window (not its original size)
- * - overflow from a pack that expired this window is dropped only when that
- *   pack actually consumed. An unused pack expiring does not wipe leftover
- *   live-pack draw
- * - leftover last-window consumption cannot cover consumed expired overflow,
- *   and it does not stay in the denominator
- */
-export function smsPlanMeterFromGrants(input: {
-  usedThisPeriod: number;
-  includedCap: number;
-  grants: readonly UsageGrant[] | null | undefined;
-  windowStart: string | null | undefined;
-  nowMs?: number;
-}): PlanMeter {
-  const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
-  const startMs = parseMs(input.windowStart);
-  const grants = input.grants ?? [];
-  const live = grants.filter((g) => isLiveGrant(g, nowMs));
-  const period = finiteNonNeg(input.usedThisPeriod);
-  const includedCap = finiteNonNeg(input.includedCap);
-  const includedUsed = Math.min(period, includedCap);
-  const overflow = Math.max(0, period - includedCap);
-  const windowKnown = Number.isFinite(startMs);
-  const fresh = live.filter((g) => windowKnown && purchasedInWindow(g, startMs));
-  const older = live.filter((g) => !windowKnown || !purchasedInWindow(g, startMs));
-  const freshTotals = sumAccounts(fresh);
-  const olderTotals = sumAccounts(older);
-
-  if (!windowKnown) {
-    return periodPackMeter({
-      includedUsed,
-      includedCap,
-      fresh: { purchased: 0, remaining: 0, consumed: 0 },
-      older: olderTotals,
-      thisPeriodDraw: 0
-    });
-  }
-
-  const expiredThisWindow = grants.filter((g) => expiredInWindow(g, startMs, nowMs));
-  const newLiveConsumed = sumUsageGrants(fresh).consumed;
-  const newExpiredConsumed = sumUsageGrants(
-    expiredThisWindow.filter((g) => purchasedInWindow(g, startMs))
-  ).consumed;
-  const rest = Math.max(0, overflow - newLiveConsumed - newExpiredConsumed);
-  const hasOldExpiredDraw = expiredThisWindow.some(
-    (g) => !purchasedInWindow(g, startMs) && sumUsageGrants([g]).consumed > 0
-  );
-  const livePurchased = freshTotals.purchased + olderTotals.purchased;
-  const thisPeriodLive = Math.min(
-    overflow,
-    livePurchased,
-    newLiveConsumed + (hasOldExpiredDraw ? 0 : rest)
-  );
-  return periodPackMeter({
-    includedUsed,
-    includedCap,
-    fresh: freshTotals,
-    older: olderTotals,
-    thisPeriodDraw: thisPeriodLive
-  });
-}
-
-/**
- * AI credit raises the period cap and is not drained per turn
- * (`chat_spend_credit_grants.credit_micros`). Unexpired credit is therefore
- * already the full grant size. Spend above the live cap (expired credit,
- * settlement overshoot) is dropped so the meter tracks live budget.
- */
-export function aiBudgetPlanMeter(input: {
-  spendMicros: number;
-  baseCapMicros: number;
-  unexpiredCreditMicros: number;
-}): PlanMeter {
-  const base = finiteNonNeg(input.baseCapMicros);
-  const credit = finiteNonNeg(input.unexpiredCreditMicros);
-  const spend = finiteNonNeg(input.spendMicros);
-  const consumedFromCredit = Math.min(Math.max(0, spend - base), credit);
-  const includedUsed = Math.min(spend, base);
-  return { used: includedUsed + consumedFromCredit, cap: base + credit };
 }
 
 /** Dashboard PLAN row shows whole minutes. */
