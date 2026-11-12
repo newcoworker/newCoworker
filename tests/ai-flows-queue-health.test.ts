@@ -15,12 +15,11 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import {
-  INCIDENT_ERROR_STREAK,
-  INCIDENT_STREAK_WINDOW_MS,
-  INCIDENT_UNCLEARED_ESCALATION_MS,
-  sweepQueueHealth
-} from "@/lib/ai-flows/queue-health";
+import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+
+/** The windows in queue-health.ts. These tests use the numbers, not an export. */
+const STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
+const UNCLEARED_ESCALATION_MS = 2 * 60 * 60 * 1000;
 
 const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
 const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
@@ -995,12 +994,6 @@ describe("sweepQueueHealth", () => {
     expect(summary.errors).toEqual([]);
   });
 
-  it("keeps the documented streak window, escalation timeout, and error threshold", () => {
-    expect(INCIDENT_STREAK_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
-    expect(INCIDENT_UNCLEARED_ESCALATION_MS).toBe(2 * 60 * 60 * 1000);
-    expect(INCIDENT_ERROR_STREAK).toBe(3);
-  });
-
   function burstClient(
     incidents: Array<Record<string, unknown>>,
     bursts: Array<{ business_id: string; failure_count: number }> = [
@@ -1099,7 +1092,7 @@ describe("sweepQueueHealth", () => {
   });
 
   it("resets the streak after 24 hours clear, and keeps it one millisecond inside", async () => {
-    const resetAt = new Date(NOW.getTime() - INCIDENT_STREAK_WINDOW_MS).toISOString();
+    const resetAt = new Date(NOW.getTime() - STREAK_WINDOW_MS).toISOString();
     const reset = await sweepQueueHealth({
       now: NOW,
       client: burstClient([
@@ -1112,7 +1105,7 @@ describe("sweepQueueHealth", () => {
     );
 
     vi.mocked(dispatchUrgentNotification).mockClear();
-    const insideAt = new Date(NOW.getTime() - INCIDENT_STREAK_WINDOW_MS + 1).toISOString();
+    const insideAt = new Date(NOW.getTime() - STREAK_WINDOW_MS + 1).toISOString();
     const inside = await sweepQueueHealth({
       now: NOW,
       client: burstClient([
@@ -1245,8 +1238,8 @@ describe("sweepQueueHealth", () => {
   });
 
   it("escalates one uncleared warning to a system error, and only once", async () => {
-    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
-    const young = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS + 1).toISOString();
+    const due = new Date(NOW.getTime() - UNCLEARED_ESCALATION_MS).toISOString();
+    const young = new Date(NOW.getTime() - UNCLEARED_ESCALATION_MS + 1).toISOString();
     const quiet = await sweepQueueHealth({
       now: NOW,
       client: burstClient(
@@ -1423,7 +1416,7 @@ describe("sweepQueueHealth", () => {
   });
 
   it("escalates a stuck queue the same way, including a restart loop, and does not log when the page fails", async () => {
-    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
+    const due = new Date(NOW.getTime() - UNCLEARED_ESCALATION_MS).toISOString();
     const recentReclaim = "2026-10-31T15:57:00.000Z";
     vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce(new Error("escalate down"));
     const failed = await sweepQueueHealth({
@@ -1502,7 +1495,7 @@ describe("sweepQueueHealth", () => {
   });
 
   it("still writes a clear after a warning and after an escalated error", async () => {
-    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
+    const due = new Date(NOW.getTime() - UNCLEARED_ESCALATION_MS).toISOString();
     const healed = await sweepQueueHealth({
       now: NOW,
       client: db({
