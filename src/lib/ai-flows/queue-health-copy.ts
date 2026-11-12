@@ -22,33 +22,43 @@ export type QueueHealthEmail = {
 export function queueHealthEmail(
   kind: "queue" | "calendar" | "reclaim",
   locale: AppLocale,
-  amount: number
+  amount: number,
+  severity: "warn" | "error",
+  ongoing: boolean
 ): QueueHealthEmail {
   const copy = locale === "es" ? COPY.es : COPY.en;
   const value = String(amount);
-  if (kind === "queue") {
-    return {
-      subject: copy.queueSubject,
-      heading: copy.queueHeading,
-      body: copy.queueBody.replaceAll("{minutes}", value),
-      ctaLabel: copy.openFlows,
-      ctaPath: "/dashboard/aiflows"
-    };
-  }
-  if (kind === "reclaim") {
-    return {
-      subject: copy.reclaimSubject,
-      heading: copy.reclaimHeading,
-      body: copy.reclaimBody.replaceAll("{count}", value),
-      ctaLabel: copy.openFlows,
-      ctaPath: "/dashboard/aiflows"
-    };
-  }
+  const lead = severity === "error" ? copy.systemErrorLead : copy.warningLead;
+  const base =
+    kind === "queue"
+      ? {
+          subject: copy.queueSubject,
+          heading: copy.queueHeading,
+          body: copy.queueBody.replaceAll("{minutes}", value),
+          ctaLabel: copy.openFlows,
+          ctaPath: "/dashboard/aiflows"
+        }
+      : kind === "reclaim"
+        ? {
+            subject: copy.reclaimSubject,
+            heading: copy.reclaimHeading,
+            body: copy.reclaimBody.replaceAll("{count}", value),
+            ctaLabel: copy.openFlows,
+            ctaPath: "/dashboard/aiflows"
+          }
+        : {
+            subject: copy.calendarSubject,
+            heading: copy.calendarHeading,
+            body: copy.calendarBody.replaceAll("{count}", value),
+            ctaLabel: copy.openIntegrations,
+            ctaPath: "/dashboard/integrations"
+          };
+  const body = ongoing ? `${base.body} ${copy.stillFailing}` : base.body;
   return {
-    subject: copy.calendarSubject,
-    heading: copy.calendarHeading,
-    body: copy.calendarBody.replaceAll("{count}", value),
-    ctaLabel: copy.openIntegrations,
-    ctaPath: "/dashboard/integrations"
+    subject: `${lead}: ${base.subject}`,
+    heading: `${lead}: ${base.heading}`,
+    body,
+    ctaLabel: base.ctaLabel,
+    ctaPath: base.ctaPath
   };
 }

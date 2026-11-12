@@ -15,7 +15,12 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+import {
+  INCIDENT_ERROR_STREAK,
+  INCIDENT_STREAK_WINDOW_MS,
+  INCIDENT_UNCLEARED_ESCALATION_MS,
+  sweepQueueHealth
+} from "@/lib/ai-flows/queue-health";
 
 const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
 const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
@@ -123,17 +128,40 @@ describe("sweepQueueHealth", () => {
       (call) => call[0].kind === "aiflow_queue_stuck"
     );
     expect(queueCall?.[0].emailAndDashboardOnly).toBe(false);
+    expect(queueCall?.[0].summary.startsWith("Warning:")).toBe(true);
+    expect(queueCall?.[0].payload).toEqual(expect.objectContaining({ severity: "warn", streak: 1, escalated: false }));
+    expect(queueCall?.[0].emailTemplate?.("en").subject.startsWith("Warning:")).toBe(true);
     expect(queueCall?.[0].emailTemplate?.("en").body).toContain("60 minutes");
+    expect(queueCall?.[0].emailTemplate?.("en").body).not.toContain("still failing");
+    expect(queueCall?.[0].emailTemplate?.("es").subject).toContain("Advertencia:");
     expect(queueCall?.[0].emailTemplate?.("es").subject).toContain("atascada");
     const kyp = vi.mocked(dispatchUrgentNotification).mock.calls.find(
       (call) => call[0].businessId === KYP_ADS_BUSINESS_ID
     );
     expect(kyp?.[0].emailAndDashboardOnly).toBe(true);
+    expect(kyp?.[0].summary.startsWith("Warning:")).toBe(true);
     expect(recordSystemLog).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ, event: QUEUE_STUCK_EVENT, level: "error" })
+      expect.objectContaining({
+        businessId: BIZ,
+        event: QUEUE_STUCK_EVENT,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1, severity: "warn", escalated: false })
+      })
     );
     expect(recordSystemLog).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ, event: CALENDAR_BURST_EVENT, level: "error" })
+      expect.objectContaining({
+        businessId: KYP_ADS_BUSINESS_ID,
+        event: QUEUE_STUCK_EVENT,
+        level: "warn"
+      })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        event: CALENDAR_BURST_EVENT,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1, severity: "warn", escalated: false })
+      })
     );
     const calendarCall = vi.mocked(dispatchUrgentNotification).mock.calls.find(
       (call) => call[0].kind === "aiflow_calendar_precheck_burst"
@@ -965,5 +993,554 @@ describe("sweepQueueHealth", () => {
     expect(createSupabaseServiceClient).toHaveBeenCalled();
     expect(summary.stuck).toBe(0);
     expect(summary.errors).toEqual([]);
+  });
+
+  it("keeps the documented streak window, escalation timeout, and error threshold", () => {
+    expect(INCIDENT_STREAK_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
+    expect(INCIDENT_UNCLEARED_ESCALATION_MS).toBe(2 * 60 * 60 * 1000);
+    expect(INCIDENT_ERROR_STREAK).toBe(3);
+  });
+
+  function burstClient(
+    incidents: Array<Record<string, unknown>>,
+    bursts: Array<{ business_id: string; failure_count: number }> = [
+      { business_id: BIZ, failure_count: 13 }
+    ]
+  ) {
+    return db({
+      ai_flow_calendar_precheck_bursts: () => ({ data: bursts, error: null }),
+      ai_flow_health_incident_state: () => ({ data: incidents, error: null })
+    });
+  }
+
+  function queueClient(incidents: Array<Record<string, unknown>>, businessId = BIZ, runId = "run-1") {
+    return db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: businessId, run_id: runId, claim_at: CLAIM }],
+        error: null
+      }),
+      ai_flow_health_incident_state: () => ({ data: incidents, error: null })
+    });
+  }
+
+  function clearedCalendar(extra: Record<string, unknown>) {
+    return {
+      business_id: BIZ,
+      kind: "calendar",
+      event: CALENDAR_CLEAR_EVENT,
+      ...extra
+    };
+  }
+
+  it("warns on the first two incidents in a streak and errors on the third", async () => {
+    const recentClear = new Date(NOW.getTime() - 60 * 60 * 1000).toISOString();
+    const second = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([clearedCalendar({ clear_at: recentClear, alert_streak: 1, alert_level: "warn" })])
+    });
+    expect(second.calendarAlerted).toBe(1);
+    expect(second.calendarEscalated).toBe(0);
+    const secondCall = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(secondCall.summary.startsWith("Warning:")).toBe(true);
+    expect(secondCall.payload).toEqual(expect.objectContaining({ severity: "warn", streak: 2, escalated: false }));
+    expect(secondCall.emailTemplate?.("es").subject.startsWith("Advertencia:")).toBe(true);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: CALENDAR_BURST_EVENT, level: "warn" })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    vi.mocked(recordSystemLog).mockClear();
+    const third = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: recentClear, alert_streak: "2", alert_level: "warn" })
+      ])
+    });
+    expect(third.calendarAlerted).toBe(1);
+    const thirdCall = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(thirdCall.summary.startsWith("System error:")).toBe(true);
+    expect(thirdCall.summary).not.toContain("has not cleared");
+    expect(thirdCall.payload).toEqual(expect.objectContaining({ severity: "error", streak: 3, escalated: false }));
+    expect(thirdCall.emailTemplate?.("en").subject.startsWith("System error:")).toBe(true);
+    expect(thirdCall.emailTemplate?.("es").subject.startsWith("Error del sistema:")).toBe(true);
+    expect(thirdCall.emailTemplate?.("en").body).not.toContain("still failing");
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: CALENDAR_BURST_EVENT,
+        level: "error",
+        payload: expect.objectContaining({ streak: 3, severity: "error", escalated: false })
+      })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    vi.mocked(recordSystemLog).mockClear();
+    const fourth = await sweepQueueHealth({
+      now: NOW,
+      client: queueClient([
+        {
+          business_id: BIZ,
+          kind: "queue",
+          event: QUEUE_PENDING_EVENT,
+          event_at: RECENT,
+          run_id: "run-1",
+          clear_at: recentClear,
+          alert_streak: 3,
+          alert_level: "error"
+        }
+      ])
+    });
+    expect(fourth.queueAlerted).toBe(1);
+    expect(fourth.queuePending).toBe(0);
+    const fourthCall = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(fourthCall.payload).toEqual(expect.objectContaining({ severity: "error", streak: 4 }));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: QUEUE_STUCK_EVENT, level: "error" })
+    );
+  });
+
+  it("resets the streak after 24 hours clear, and keeps it one millisecond inside", async () => {
+    const resetAt = new Date(NOW.getTime() - INCIDENT_STREAK_WINDOW_MS).toISOString();
+    const reset = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: resetAt, alert_streak: 5, alert_level: "error" })
+      ])
+    });
+    expect(reset.calendarAlerted).toBe(1);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ severity: "warn", streak: 1 })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const insideAt = new Date(NOW.getTime() - INCIDENT_STREAK_WINDOW_MS + 1).toISOString();
+    const inside = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: insideAt, alert_streak: 2, alert_level: "warn" })
+      ])
+    });
+    expect(inside.calendarAlerted).toBe(1);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ severity: "error", streak: 3 })
+    );
+  });
+
+  it("counts a legacy alert with no streak as one, and ignores a clear time it cannot read", async () => {
+    const recentClear = new Date(NOW.getTime() - 60 * 60 * 1000).toISOString();
+    const legacy = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: recentClear, alert_level: "error", alert_streak: null })
+      ])
+    });
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ severity: "warn", streak: 2 })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const unreadable = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: "nope", alert_streak: 5, alert_level: "error" })
+      ])
+    });
+    expect(unreadable.calendarAlerted).toBe(1);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ severity: "warn", streak: 1 })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const fractional = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: recentClear, alert_streak: 2.5, alert_level: "warn" })
+      ])
+    });
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ streak: 2, severity: "warn" })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const zero = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ clear_at: recentClear, alert_streak: 0, alert_level: "info" })
+      ])
+    });
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ streak: 2, severity: "warn" })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const fromEvent = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        clearedCalendar({ event_at: recentClear, alert_streak: 1, alert_level: "warn" })
+      ])
+    });
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ streak: 2, severity: "warn" })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const noTime = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([clearedCalendar({ alert_streak: 4, alert_level: "error" })])
+    });
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ streak: 1, severity: "warn" })
+    );
+    expect(legacy.calendarAlerted).toBe(1);
+    expect(fractional.calendarAlerted).toBe(1);
+    expect(zero.calendarAlerted).toBe(1);
+    expect(fromEvent.calendarAlerted).toBe(1);
+    expect(noTime.calendarAlerted).toBe(1);
+  });
+
+  it("still waits for the second queue check before a streak alert", async () => {
+    const recentClear = new Date(NOW.getTime() - 60 * 60 * 1000).toISOString();
+    const firstLook = await sweepQueueHealth({
+      now: NOW,
+      client: queueClient([
+        {
+          business_id: BIZ,
+          kind: "queue",
+          event: QUEUE_CLEAR_EVENT,
+          event_at: recentClear,
+          clear_at: recentClear,
+          alert_streak: 2,
+          alert_level: "warn"
+        }
+      ])
+    });
+    expect(firstLook.queuePending).toBe(1);
+    expect(firstLook.queueAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: QUEUE_PENDING_EVENT, level: "info" })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const confirmed = await sweepQueueHealth({
+      now: NOW,
+      client: queueClient([
+        {
+          business_id: BIZ,
+          kind: "queue",
+          event: QUEUE_PENDING_EVENT,
+          event_at: RECENT,
+          run_id: "run-1",
+          clear_at: recentClear,
+          alert_streak: 2,
+          alert_level: "warn"
+        }
+      ])
+    });
+    expect(confirmed.queueAlerted).toBe(1);
+    expect(confirmed.queuePending).toBe(0);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].payload).toEqual(
+      expect.objectContaining({ severity: "error", streak: 3 })
+    );
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].emailAndDashboardOnly).toBe(false);
+  });
+
+  it("escalates one uncleared warning to a system error, and only once", async () => {
+    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
+    const young = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS + 1).toISOString();
+    const quiet = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient(
+        [
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            alert_streak: 1,
+            alert_opened_at: young,
+            event_at: due
+          }
+        ],
+        [{ business_id: BIZ, failure_count: 11 }]
+      )
+    });
+    expect(quiet.calendarAlerted).toBe(0);
+    expect(quiet.calendarEscalated).toBe(0);
+    expect(quiet.calendarCleared).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+
+    const escalated = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient(
+        [
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            alert_streak: 2,
+            alert_opened_at: due,
+            event_at: young
+          },
+          {
+            business_id: BIZ_2,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            alert_streak: null,
+            event_at: due
+          },
+          {
+            business_id: KYP_ADS_BUSINESS_ID,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            alert_streak: 1,
+            alert_opened_at: due
+          }
+        ],
+        [
+          { business_id: BIZ, failure_count: 14 },
+          { business_id: BIZ_2, failure_count: 12 },
+          { business_id: KYP_ADS_BUSINESS_ID, failure_count: 10 }
+        ]
+      )
+    });
+    expect(escalated.calendarEscalated).toBe(3);
+    expect(escalated.calendarAlerted).toBe(0);
+    const calls = vi.mocked(dispatchUrgentNotification).mock.calls.map((call) => call[0]);
+    const bizCall = calls.find((call) => call.businessId === BIZ);
+    const fallbackCall = calls.find((call) => call.businessId === BIZ_2);
+    const kypCall = calls.find((call) => call.businessId === KYP_ADS_BUSINESS_ID);
+    expect(bizCall?.summary.startsWith("System error: this has not cleared.")).toBe(true);
+    expect(bizCall?.payload).toEqual(
+      expect.objectContaining({ severity: "error", streak: 2, escalated: true, failure_count: 14 })
+    );
+    expect(bizCall?.emailTemplate?.("en").body).toContain("This is still failing and has not cleared.");
+    expect(bizCall?.emailTemplate?.("es").body).toContain("Esto sigue fallando y no se ha resuelto.");
+    expect(bizCall?.emailTemplate?.("en").subject.startsWith("System error:")).toBe(true);
+    expect(fallbackCall?.payload).toEqual(
+      expect.objectContaining({ severity: "error", streak: 1, escalated: true, opened_at: due })
+    );
+    expect(kypCall?.emailAndDashboardOnly).toBe(true);
+    expect(kypCall?.payload).toEqual(expect.objectContaining({ severity: "error", escalated: true }));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        event: CALENDAR_BURST_EVENT,
+        level: "error",
+        payload: expect.objectContaining({ escalated: true, streak: 2, opened_at: due })
+      })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    vi.mocked(recordSystemLog).mockClear();
+    const again = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        {
+          business_id: BIZ,
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "error",
+          alert_streak: 2,
+          alert_opened_at: due,
+          alert_escalated: true
+        },
+        {
+          business_id: BIZ_2,
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "error",
+          alert_streak: 3,
+          alert_opened_at: due,
+          alert_escalated: false
+        },
+        {
+          business_id: "legacy",
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_opened_at: due
+        },
+        {
+          business_id: "flagged",
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "warn",
+          alert_streak: 1,
+          alert_opened_at: due,
+          alert_escalated: true
+        },
+        {
+          business_id: "bad-time",
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "warn",
+          alert_streak: 1,
+          alert_opened_at: "nope"
+        },
+        {
+          business_id: "no-time",
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "warn",
+          alert_streak: 1,
+          alert_opened_at: ""
+        }
+      ], [
+        { business_id: BIZ, failure_count: 14 },
+        { business_id: BIZ_2, failure_count: 14 },
+        { business_id: "legacy", failure_count: 14 },
+        { business_id: "flagged", failure_count: 14 },
+        { business_id: "bad-time", failure_count: 14 },
+        { business_id: "no-time", failure_count: 14 }
+      ])
+    });
+    expect(again.calendarEscalated).toBe(0);
+    expect(again.calendarAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce("calendar escalate down");
+    const calendarFailed = await sweepQueueHealth({
+      now: NOW,
+      client: burstClient([
+        {
+          business_id: BIZ,
+          kind: "calendar",
+          event: CALENDAR_BURST_EVENT,
+          alert_level: "warn",
+          alert_streak: 1,
+          alert_opened_at: due
+        }
+      ])
+    });
+    expect(calendarFailed.calendarEscalated).toBe(0);
+    expect(calendarFailed.calendarAlerted).toBe(0);
+    expect(calendarFailed.errors).toEqual([`calendar escalate ${BIZ}: calendar escalate down`]);
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("escalates a stuck queue the same way, including a restart loop, and does not log when the page fails", async () => {
+    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
+    const recentReclaim = "2026-10-31T15:57:00.000Z";
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce(new Error("escalate down"));
+    const failed = await sweepQueueHealth({
+      now: NOW,
+      client: db({
+        ai_flow_stuck_queues: () => ({
+          data: [
+            { business_id: BIZ, run_id: "run-1", claim_at: CLAIM },
+            {
+              business_id: BIZ_2,
+              run_id: "run-2",
+              claim_at: recentReclaim,
+              reason: "reclaims",
+              reclaims: 4
+            }
+          ]
+        }),
+        ai_flow_runs_still_stuck: () => ({
+          data: [
+            { run_id: "run-1", claim_at: CLAIM },
+            { run_id: "run-2", claim_at: recentReclaim, reason: "reclaims", reclaims: 4 }
+          ]
+        }),
+        ai_flow_health_incident_state: () => ({
+          data: [
+            {
+              business_id: BIZ,
+              kind: "queue",
+              event: QUEUE_STUCK_EVENT,
+              alert_level: "warn",
+              alert_streak: null,
+              alert_opened_at: due,
+              run_id: "run-1"
+            },
+            {
+              business_id: BIZ_2,
+              kind: "queue",
+              event: QUEUE_STUCK_EVENT,
+              alert_level: "warn",
+              alert_streak: 1,
+              alert_opened_at: due,
+              run_id: "run-2"
+            }
+          ]
+        })
+      })
+    });
+    expect(failed.queueEscalated).toBe(1);
+    expect(failed.errors).toEqual([`queue escalate ${BIZ}: escalate down`]);
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
+    const attempted = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(attempted.businessId).toBe(BIZ);
+    expect(attempted.summary.startsWith("System error: this has not cleared.")).toBe(true);
+    expect(attempted.summary).toContain("60 minutes");
+    expect(attempted.payload).toEqual(expect.objectContaining({ streak: 1, severity: "error", escalated: true }));
+    expect(attempted.emailTemplate?.("en").body).toContain("60 minutes");
+    expect(attempted.emailTemplate?.("en").body).toContain("This is still failing and has not cleared.");
+    const sent = vi.mocked(dispatchUrgentNotification).mock.calls[1][0];
+    expect(sent.businessId).toBe(BIZ_2);
+    expect(sent.emailAndDashboardOnly).toBe(false);
+    expect(sent.summary).toContain("restarted 4 times");
+    expect(sent.emailTemplate?.("en").body).toContain("This is still failing and has not cleared.");
+    expect(sent.emailTemplate?.("es").subject).toContain("reinicia");
+    expect(sent.emailTemplate?.("es").subject.startsWith("Error del sistema:")).toBe(true);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ_2,
+        event: QUEUE_STUCK_EVENT,
+        level: "error",
+        payload: expect.objectContaining({ escalated: true, streak: 1, severity: "error" })
+      })
+    );
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, event: QUEUE_STUCK_EVENT })
+    );
+  });
+
+  it("still writes a clear after a warning and after an escalated error", async () => {
+    const due = new Date(NOW.getTime() - INCIDENT_UNCLEARED_ESCALATION_MS).toISOString();
+    const healed = await sweepQueueHealth({
+      now: NOW,
+      client: db({
+        ai_flow_stuck_queues: () => ({ data: [], error: null }),
+        ai_flow_calendar_precheck_bursts: () => ({ data: [], error: null }),
+        ai_flow_health_incident_state: () => ({
+          data: [
+            {
+              business_id: BIZ,
+              kind: "queue",
+              event: QUEUE_STUCK_EVENT,
+              alert_level: "warn",
+              alert_streak: 1,
+              alert_opened_at: due
+            },
+            {
+              business_id: BIZ_2,
+              kind: "calendar",
+              event: CALENDAR_BURST_EVENT,
+              alert_level: "error",
+              alert_streak: 1,
+              alert_opened_at: due,
+              alert_escalated: true
+            }
+          ]
+        })
+      })
+    });
+    expect(healed.queueCleared).toBe(1);
+    expect(healed.calendarCleared).toBe(1);
+    expect(healed.queueEscalated).toBe(0);
+    expect(healed.calendarEscalated).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, event: QUEUE_CLEAR_EVENT, level: "info" })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ_2, event: CALENDAR_CLEAR_EVENT, level: "info" })
+    );
   });
 });

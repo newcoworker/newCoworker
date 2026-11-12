@@ -7,7 +7,8 @@
  * Flags a business whose oldest claimable queued AiFlow run has been
  * ready past the stuck threshold on two checks in a row, and one whose
  * calendar precheck failures exceed the threshold in the last hour.
- * One open incident is one alert.
+ * One open incident is one alert. The first two in a streak are warnings.
+ * The third, or one that does not clear, is a system error.
  *
  * 60s matches the Edge bridge.
  */
@@ -40,6 +41,8 @@ async function runSweep(request: Request): Promise<Response> {
       calendarBursts: result.calendarBursts,
       calendarAlerted: result.calendarAlerted,
       calendarCleared: result.calendarCleared,
+      queueEscalated: result.queueEscalated,
+      calendarEscalated: result.calendarEscalated,
       errors: result.errors.length,
       durationMs
     });

@@ -233,6 +233,96 @@ describe("ai flow queue health predicates", () => {
     expect(rows.find((row) => row.kind === "calendar")?.clear_at).toBeNull();
   });
 
+  it("returns the latest alert streak, the original open time, and a calendar clear", async () => {
+    const biz = await seedBusiness(db, "Queue health streak");
+    const other = await seedBusiness(db, "Queue health streak open");
+    const opened = "2026-10-30T12:00:00.000Z";
+    const escalated = "2026-10-30T14:00:00.000Z";
+    const cleared = "2026-10-30T15:00:00.000Z";
+    const { error: insErr } = await db.from("system_logs").insert([
+      {
+        business_id: biz,
+        source: "aiflow",
+        level: "warn",
+        event: "aiflow_calendar_precheck_burst",
+        message: "burst",
+        payload: { failure_count: 12, streak: 1, severity: "warn", opened_at: opened, escalated: false },
+        created_at: opened
+      },
+      {
+        business_id: biz,
+        source: "aiflow",
+        level: "error",
+        event: "aiflow_calendar_precheck_burst",
+        message: "still failing",
+        payload: { failure_count: 12, streak: 1, severity: "error", opened_at: opened, escalated: true },
+        created_at: escalated
+      },
+      {
+        business_id: biz,
+        source: "aiflow",
+        level: "info",
+        event: "aiflow_calendar_precheck_burst_clear",
+        message: "clear",
+        payload: {},
+        created_at: cleared
+      },
+      {
+        business_id: other,
+        source: "aiflow",
+        level: "warn",
+        event: "aiflow_queue_stuck",
+        message: "older",
+        payload: { minutes: 20, run_id: "old-run", streak: 1, opened_at: opened, escalated: false },
+        created_at: opened
+      },
+      {
+        business_id: other,
+        source: "aiflow",
+        level: "error",
+        event: "aiflow_queue_stuck",
+        message: "latest",
+        payload: { minutes: 40, run_id: "new-run", streak: 2, opened_at: "not-a-timestamp", escalated: false },
+        created_at: escalated
+      }
+    ]);
+    if (insErr) throw new Error(insErr.message);
+
+    const { data, error } = await db.rpc("ai_flow_health_incident_state", {
+      p_since: "2026-10-01T00:00:00.000Z"
+    });
+    if (error) throw new Error(error.message);
+    const rows = data as Array<{
+      business_id: string;
+      kind: string;
+      event: string;
+      clear_at: string | null;
+      alert_level: string | null;
+      alert_streak: number | null;
+      alert_opened_at: string | null;
+      alert_escalated: boolean | null;
+      alert_minutes: number | null;
+      alert_run_id: string | null;
+    }>;
+    const calendar = rows.find((row) => row.business_id === biz && row.kind === "calendar");
+    expect(calendar?.event).toBe("aiflow_calendar_precheck_burst_clear");
+    expect(Date.parse(calendar?.clear_at ?? "")).toBe(Date.parse(cleared));
+    expect(calendar?.alert_level).toBe("error");
+    expect(calendar?.alert_streak).toBe(1);
+    expect(calendar?.alert_escalated).toBe(true);
+    expect(Date.parse(calendar?.alert_opened_at ?? "")).toBe(Date.parse(opened));
+
+    const queue = rows.find((row) => row.business_id === other && row.kind === "queue");
+    expect(queue?.event).toBe("aiflow_queue_stuck");
+    expect(queue?.clear_at).toBeNull();
+    expect(queue?.alert_level).toBe("error");
+    expect(queue?.alert_streak).toBe(2);
+    expect(queue?.alert_escalated).toBe(false);
+    expect(queue?.alert_minutes).toBe(40);
+    expect(queue?.alert_run_id).toBe("new-run");
+    expect(Date.parse(queue?.alert_opened_at ?? "")).toBe(Date.parse(escalated));
+  });
+
   it("does not age a just re-queued run from its old created_at", async () => {
     const biz = await seedBusiness(db, "Queue health requeued");
     const other = await seedBusiness(db, "Queue health really stuck");

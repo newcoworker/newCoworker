@@ -4709,6 +4709,9 @@
     "calendarSubject": "Calendar checks are failing",
     "calendarHeading": "Calendar checks are failing",
     "calendarBody": "Calendar checks failed {count} times in the last hour. Messages that need the calendar are waiting.",
+    "warningLead": "Warning",
+    "systemErrorLead": "System error",
+    "stillFailing": "This is still failing and has not cleared.",
     "openFlows": "Open automations",
     "openIntegrations": "Open integrations"
   }

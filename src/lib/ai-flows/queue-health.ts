@@ -31,10 +31,16 @@
  * One sweep holds a three minute lease, longer than the route's 60 second
  * limit, and renews it before sending. An overlap is a skip, not an error.
  * Alerts go through the existing system log and the owner notification
- * dispatcher. One open incident is one alert.
+ * dispatcher. One open incident is one alert. The first two incidents in a
+ * streak are warnings. The third, and any later one before the streak
+ * resets, is a system error. A warning that is still failing after
+ * INCIDENT_UNCLEARED_ESCALATION_MS is escalated to a system error once.
+ * The streak continues when the new incident opens within
+ * INCIDENT_STREAK_WINDOW_MS of the previous clear, and resets after that
+ * healthy gap.
  *
  * KYP Ads is email and dashboard only. SMS and WhatsApp do not reach that
- * owner.
+ * owner. That routing does not change with severity.
  */
 import { randomUUID } from "node:crypto";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -67,6 +73,22 @@ const CALENDAR_PRECHECK_WINDOW_MS = 60 * 60 * 1000;
 const CALENDAR_PRECHECK_FAILURE_THRESHOLD = 10;
 /** How far back the open/clear log is still the same incident. */
 const INCIDENT_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
+/**
+ * A new incident within this long of the previous clear continues the streak.
+ * The clock starts when the previous incident clears, which is the healthy
+ * gap. After this elapses with no new incident, the next one is a warning again.
+ */
+export const INCIDENT_STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * An open warning that is still failing after this long becomes a system
+ * error. Two hours is past the bursts and queue delays that clear in under
+ * about an hour, and it does not leave a still-failing check as a warning
+ * for the rest of the day. The sweep runs every five minutes, so the page
+ * lands on the first sweep at or after this age.
+ */
+export const INCIDENT_UNCLEARED_ESCALATION_MS = 2 * 60 * 60 * 1000;
+/** This incident in a streak, and every one after it, is a system error. */
+export const INCIDENT_ERROR_STREAK = 3;
 
 const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
 const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
@@ -106,6 +128,10 @@ type IncidentRow = {
   event_at?: string | null;
   run_id?: string | null;
   alert_run_id?: string | null;
+  alert_level?: string | null;
+  alert_streak?: number | string | null;
+  alert_opened_at?: string | null;
+  alert_escalated?: boolean | null;
 };
 
 export type QueueHealthSummary = {
@@ -123,6 +149,9 @@ export type QueueHealthSummary = {
   calendarBursts: number;
   calendarAlerted: number;
   calendarCleared: number;
+  /** Open warnings promoted to a system error because they did not clear. */
+  queueEscalated: number;
+  calendarEscalated: number;
   errors: string[];
 };
 
@@ -130,13 +159,19 @@ type Read<T> = { ok: true; rows: T[] } | { ok: false; error: string };
 
 type QueuePhase = "open" | "pending" | "clear";
 
-type QueueIncident = {
+type IncidentSeverity = "warn" | "error";
+
+type HealthIncident = {
   phase: QueuePhase;
   clearAt: string | null;
   alertMinutes: number | null;
   eventAt: string | null;
   runId: string | null;
   alertRunId: string | null;
+  alertLevel: IncidentSeverity | null;
+  alertStreak: number | null;
+  alertOpenedAt: string | null;
+  alertEscalated: boolean;
 };
 
 type ConfirmedRun = { claimAt: string; reason: "age" | "reclaims"; reclaims: number | null };
@@ -157,12 +192,42 @@ async function readRpc<T>(db: Db, fn: string, args: Record<string, unknown>): Pr
   }
 }
 
-function calendarIncidents(rows: IncidentRow[]): Map<string, "open" | "clear"> {
-  const out = new Map<string, "open" | "clear">();
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function readLevel(value: unknown): IncidentSeverity | null {
+  if (value === "warn" || value === "error") return value;
+  return null;
+}
+
+function positiveStreak(value: unknown): number | null {
+  const n = finiteNumber(value);
+  if (n === null || !Number.isInteger(n) || n < 1) return null;
+  return n;
+}
+
+function incidentFromRow(row: IncidentRow, phase: QueuePhase): HealthIncident {
+  return {
+    phase,
+    clearAt: textOrNull(row.clear_at),
+    alertMinutes: finiteNumber(row.alert_minutes),
+    eventAt: textOrNull(row.event_at),
+    runId: textOrNull(row.run_id),
+    alertRunId: textOrNull(row.alert_run_id),
+    alertLevel: readLevel(row.alert_level),
+    alertStreak: positiveStreak(row.alert_streak),
+    alertOpenedAt: textOrNull(row.alert_opened_at),
+    alertEscalated: row.alert_escalated === true
+  };
+}
+
+function calendarIncidents(rows: IncidentRow[]): Map<string, HealthIncident> {
+  const out = new Map<string, HealthIncident>();
   for (const row of rows) {
     if (row.kind !== "calendar" || typeof row.business_id !== "string") continue;
-    if (row.event === CALENDAR_BURST_EVENT) out.set(row.business_id, "open");
-    else if (typeof row.event === "string") out.set(row.business_id, "clear");
+    if (row.event === CALENDAR_BURST_EVENT) out.set(row.business_id, incidentFromRow(row, "open"));
+    else if (typeof row.event === "string") out.set(row.business_id, incidentFromRow(row, "clear"));
   }
   return out;
 }
@@ -172,8 +237,8 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function queueIncidents(rows: IncidentRow[]): Map<string, QueueIncident> {
-  const out = new Map<string, QueueIncident>();
+function queueIncidents(rows: IncidentRow[]): Map<string, HealthIncident> {
+  const out = new Map<string, HealthIncident>();
   for (const row of rows) {
     if (row.kind !== "queue" || typeof row.business_id !== "string") continue;
     const phase: QueuePhase | null =
@@ -185,16 +250,102 @@ function queueIncidents(rows: IncidentRow[]): Map<string, QueueIncident> {
             ? "clear"
             : null;
     if (!phase) continue;
-    out.set(row.business_id, {
-      phase,
-      clearAt: typeof row.clear_at === "string" && row.clear_at ? row.clear_at : null,
-      alertMinutes: finiteNumber(row.alert_minutes),
-      eventAt: typeof row.event_at === "string" && row.event_at ? row.event_at : null,
-      runId: typeof row.run_id === "string" && row.run_id ? row.run_id : null,
-      alertRunId: typeof row.alert_run_id === "string" && row.alert_run_id ? row.alert_run_id : null
-    });
+    out.set(row.business_id, incidentFromRow(row, phase));
   }
   return out;
+}
+
+function incidentSeverity(streak: number): IncidentSeverity {
+  return streak >= INCIDENT_ERROR_STREAK ? "error" : "warn";
+}
+
+function severitySummary(severity: IncidentSeverity, ongoing: boolean, text: string): string {
+  if (ongoing) return `System error: this has not cleared. ${text}`;
+  if (severity === "error") return `System error: ${text}`;
+  return `Warning: ${text}`;
+}
+
+/**
+ * The next incident's place in the streak. The gap is measured from the
+ * previous clear. A pending row keeps that clear time on clear_at. A clear
+ * row that has no clear_at uses its own event time. No usable clear means
+ * this incident starts a new streak.
+ */
+function nextIncidentStreak(nowMs: number, incident: HealthIncident | undefined): number {
+  const clearAt = incident?.clearAt ?? (incident?.phase === "clear" ? incident.eventAt : null);
+  if (!clearAt) return 1;
+  const clearMs = Date.parse(clearAt);
+  if (!Number.isFinite(clearMs) || nowMs - clearMs >= INCIDENT_STREAK_WINDOW_MS) return 1;
+  return (incident?.alertStreak ?? 1) + 1;
+}
+
+/**
+ * When an open warning should be promoted, the original open time. Null
+ * means stay quiet: already a system error, already escalated, not old
+ * enough, or the open time cannot be read. A missing level is a legacy
+ * error log, which already paged, so it is not promoted again.
+ */
+function unclearedOpenedAt(nowMs: number, incident: HealthIncident): string | null {
+  if (incident.alertEscalated || incident.alertLevel !== "warn") return null;
+  const opened = incident.alertOpenedAt ?? incident.eventAt;
+  if (!opened) return null;
+  const openedMs = Date.parse(opened);
+  if (!Number.isFinite(openedMs) || nowMs - openedMs < INCIDENT_UNCLEARED_ESCALATION_MS) return null;
+  return opened;
+}
+
+async function raiseHealthAlert(
+  errors: string[],
+  args: {
+    businessId: string;
+    summaryText: string;
+    kind: "aiflow_queue_stuck" | "aiflow_calendar_precheck_burst";
+    event: string;
+    ctaPath: string;
+    emailKind: "queue" | "calendar" | "reclaim";
+    amount: number;
+    severity: IncidentSeverity;
+    ongoing: boolean;
+    streak: number;
+    openedAt: string;
+    details: Record<string, unknown>;
+    errorLabel: string;
+  }
+): Promise<boolean> {
+  const summary = severitySummary(args.severity, args.ongoing, args.summaryText);
+  const payload = {
+    ...args.details,
+    streak: args.streak,
+    severity: args.severity,
+    opened_at: args.openedAt,
+    escalated: args.ongoing
+  };
+  try {
+    await dispatchUrgentNotification({
+      businessId: args.businessId,
+      summary,
+      kind: args.kind,
+      ctaPath: args.ctaPath,
+      emailAndDashboardOnly: emailOnly(args.businessId),
+      payload,
+      emailTemplate: (locale) =>
+        queueHealthEmail(args.emailKind, locale, args.amount, args.severity, args.ongoing)
+    });
+  } catch (err) {
+    errors.push(
+      `${args.errorLabel} ${args.businessId}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return false;
+  }
+  await recordSystemLog({
+    businessId: args.businessId,
+    source: "aiflow",
+    level: args.severity === "error" ? "error" : "warn",
+    event: args.event,
+    message: summary,
+    payload
+  });
+  return true;
 }
 
 function ageMinutes(claimAt: string, nowMs: number): number | null {
@@ -237,7 +388,7 @@ function cooldownBlocks(
 }
 
 /** A pending log is confirmation 1 when it is recent, or names this run and is under an hour old. */
-function pendingConfirms(incident: QueueIncident, runId: string, nowMs: number): boolean {
+function pendingConfirms(incident: HealthIncident, runId: string, nowMs: number): boolean {
   if (!incident.eventAt) return false;
   const at = Date.parse(incident.eventAt);
   if (!Number.isFinite(at)) return false;
@@ -292,6 +443,8 @@ export async function sweepQueueHealth(opts?: {
     calendarBursts: 0,
     calendarAlerted: 0,
     calendarCleared: 0,
+    queueEscalated: 0,
+    calendarEscalated: 0,
     errors
   };
 
@@ -426,7 +579,30 @@ async function runQueueHealthSweep(
       // A pending log is confirmation 1 of QUEUE_STUCK_CONFIRMATIONS (2)
       // when it names this run or is newer than two sweeps. A cleared
       // incident starts over. Raising the constant past 2 needs a richer counter.
-      if (incident?.phase === "open") continue;
+      // An open warning that is still stuck past the escalation window is
+      // promoted once. A later sweep sees that error log and stays quiet.
+      if (incident?.phase === "open") {
+        const openedAt = unclearedOpenedAt(nowMs, incident);
+        if (openedAt) {
+          const raised = await raiseHealthAlert(errors, {
+            businessId: row.businessId,
+            summaryText,
+            kind: "aiflow_queue_stuck",
+            event: QUEUE_STUCK_EVENT,
+            ctaPath: "/dashboard/aiflows",
+            emailKind: reclaiming ? "reclaim" : "queue",
+            amount: reclaiming ? reclaimCount : minutes,
+            severity: "error",
+            ongoing: true,
+            streak: incident.alertStreak ?? 1,
+            openedAt,
+            details: payload,
+            errorLabel: "queue escalate"
+          });
+          if (raised) summary.queueEscalated += 1;
+        }
+        continue;
+      }
       if (!incident || incident.phase !== "pending" || !pendingConfirms(incident, row.runId, nowMs)) {
         await recordSystemLog({
           businessId: row.businessId,
@@ -455,31 +631,24 @@ async function runQueueHealthSweep(
         summary.queueSuppressed += 1;
         continue;
       }
-      try {
-        await dispatchUrgentNotification({
-          businessId: row.businessId,
-          summary: summaryText,
-          kind: "aiflow_queue_stuck",
-          ctaPath: "/dashboard/aiflows",
-          emailAndDashboardOnly: emailOnly(row.businessId),
-          emailTemplate: (locale) =>
-            queueHealthEmail(reclaiming ? "reclaim" : "queue", locale, reclaiming ? reclaimCount : minutes)
-        });
-      } catch (err) {
-        errors.push(
-          `queue alert ${row.businessId}: ${err instanceof Error ? err.message : String(err)}`
-        );
-        continue;
-      }
-      await recordSystemLog({
+      const streak = nextIncidentStreak(nowMs, incident);
+      const severity = incidentSeverity(streak);
+      const raised = await raiseHealthAlert(errors, {
         businessId: row.businessId,
-        source: "aiflow",
-        level: "error",
+        summaryText,
+        kind: "aiflow_queue_stuck",
         event: QUEUE_STUCK_EVENT,
-        message: summaryText,
-        payload
+        ctaPath: "/dashboard/aiflows",
+        emailKind: reclaiming ? "reclaim" : "queue",
+        amount: reclaiming ? reclaimCount : minutes,
+        severity,
+        ongoing: false,
+        streak,
+        openedAt: now.toISOString(),
+        details: payload,
+        errorLabel: "queue alert"
       });
-      summary.queueAlerted += 1;
+      if (raised) summary.queueAlerted += 1;
     }
     for (const [businessId, incident] of queueState) {
       if (incident.phase === "clear" || stuckIds.has(businessId) || unverified.has(businessId)) {
@@ -516,35 +685,52 @@ async function runQueueHealthSweep(
       if (!Number.isFinite(count)) continue;
       burstIds.add(row.business_id);
       summary.calendarBursts += 1;
-      if (calendarState.get(row.business_id) === "open") continue;
+      const incident = calendarState.get(row.business_id);
       const summaryText = `Calendar checks failed ${count} times in the last hour.`;
-      try {
-        await dispatchUrgentNotification({
-          businessId: row.business_id,
-          summary: summaryText,
-          kind: "aiflow_calendar_precheck_burst",
-          ctaPath: "/dashboard/integrations",
-          emailAndDashboardOnly: emailOnly(row.business_id),
-          emailTemplate: (locale) => queueHealthEmail("calendar", locale, count)
-        });
-      } catch (err) {
-        errors.push(
-          `calendar alert ${row.business_id}: ${err instanceof Error ? err.message : String(err)}`
-        );
+      const details = { failure_count: count };
+      if (incident?.phase === "open") {
+        const openedAt = unclearedOpenedAt(nowMs, incident);
+        if (openedAt) {
+          const raised = await raiseHealthAlert(errors, {
+            businessId: row.business_id,
+            summaryText,
+            kind: "aiflow_calendar_precheck_burst",
+            event: CALENDAR_BURST_EVENT,
+            ctaPath: "/dashboard/integrations",
+            emailKind: "calendar",
+            amount: count,
+            severity: "error",
+            ongoing: true,
+            streak: incident.alertStreak ?? 1,
+            openedAt,
+            details,
+            errorLabel: "calendar escalate"
+          });
+          if (raised) summary.calendarEscalated += 1;
+        }
         continue;
       }
-      await recordSystemLog({
+      const streak = nextIncidentStreak(nowMs, incident);
+      const severity = incidentSeverity(streak);
+      const raised = await raiseHealthAlert(errors, {
         businessId: row.business_id,
-        source: "aiflow",
-        level: "error",
+        summaryText,
+        kind: "aiflow_calendar_precheck_burst",
         event: CALENDAR_BURST_EVENT,
-        message: summaryText,
-        payload: { failure_count: count }
+        ctaPath: "/dashboard/integrations",
+        emailKind: "calendar",
+        amount: count,
+        severity,
+        ongoing: false,
+        streak,
+        openedAt: now.toISOString(),
+        details,
+        errorLabel: "calendar alert"
       });
-      summary.calendarAlerted += 1;
+      if (raised) summary.calendarAlerted += 1;
     }
     for (const [businessId, state] of calendarState) {
-      if (state !== "open" || burstIds.has(businessId)) continue;
+      if (state.phase !== "open" || burstIds.has(businessId)) continue;
       await recordSystemLog({
         businessId,
         source: "aiflow",
