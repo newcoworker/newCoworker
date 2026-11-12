@@ -78,7 +78,7 @@ const INCIDENT_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
  * The clock starts when the previous incident clears, which is the healthy
  * gap. After this elapses with no new incident, the next one is a warning again.
  */
-export const INCIDENT_STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
+const INCIDENT_STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
 /**
  * An open warning that is still failing after this long becomes a system
  * error. Two hours is past the bursts and queue delays that clear in under
@@ -86,9 +86,9 @@ export const INCIDENT_STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
  * for the rest of the day. The sweep runs every five minutes, so the page
  * lands on the first sweep at or after this age.
  */
-export const INCIDENT_UNCLEARED_ESCALATION_MS = 2 * 60 * 60 * 1000;
+const INCIDENT_UNCLEARED_ESCALATION_MS = 2 * 60 * 60 * 1000;
 /** This incident in a streak, and every one after it, is a system error. */
-export const INCIDENT_ERROR_STREAK = 3;
+const INCIDENT_ERROR_STREAK = 3;
 
 const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
 const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
