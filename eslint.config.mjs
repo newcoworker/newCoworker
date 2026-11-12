@@ -1,5 +1,6 @@
 import nextVitals from "eslint-config-next/core-web-vitals";
 import globals from "globals";
+import noJsonContainsObject from "./eslint/no-json-contains-object.mjs";
 
 const config = [
   { ignores: ["coverage/**", ".next/**", "node_modules/**", "**/*.d.mts", "cloudflare/**"] },
@@ -63,6 +64,24 @@ const config = [
       globals: { ...globals.serviceworker }
     },
     rules: { "no-undef": "error" }
+  },
+  {
+    /**
+     * supabase-js turns an array of objects passed to .contains(), and a
+     * raw object or array passed to .filter/.not with the cs or cd operator,
+     * into the text "[object Object]". The filter matches nothing. JSON
+     * containment goes through containsJson().
+     */
+    plugins: {
+      ncw: {
+        rules: {
+          "no-json-contains-object": noJsonContainsObject
+        }
+      }
+    },
+    rules: {
+      "ncw/no-json-contains-object": "error"
+    }
   }
 ];
 
