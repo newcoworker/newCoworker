@@ -4709,6 +4709,9 @@
     "calendarSubject": "Las revisiones del calendario están fallando",
     "calendarHeading": "Las revisiones del calendario están fallando",
     "calendarBody": "Las revisiones del calendario fallaron {count} veces en la última hora. Los mensajes que necesitan el calendario están en espera.",
+    "warningLead": "Advertencia",
+    "systemErrorLead": "Error del sistema",
+    "stillFailing": "Esto sigue fallando y no se ha resuelto.",
     "openFlows": "Abrir automatizaciones",
     "openIntegrations": "Abrir integraciones"
   }
