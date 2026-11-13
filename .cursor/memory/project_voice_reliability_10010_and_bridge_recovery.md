@@ -41,6 +41,10 @@ does not send a recovery mail. A heartbeat that exists and is older than
 300 seconds is still paged during provisioning. After the job is
 `succeeded`, `failed`, or missing, a never-heartbeated bridge is paged.
 A failed read of `provisioning_jobs` does not suppress: the cron pages.
+The admin `POST /api/provisioning` route writes that same signup job
+before it runs, and closes over the request's owner email and phone
+because those are not job columns. Signup, the watchdog, size migration,
+and term renewal already did.
 
 Auto-recovery waits for **2 consecutive** `voice_bridge_stale` rows (about 10
 minutes; a prior row within 12 minutes still counts). Then it reads Hostinger

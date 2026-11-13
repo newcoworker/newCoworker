@@ -170,7 +170,9 @@ The `voice-bridge-health-alerts` Edge cron fires every 5 minutes and pages on:
   `VOICE_HEALTH_BRIDGE_STALE_SECONDS` (default 300s). A bridge that has
   never heartbeated is not paged while that tenant's `provisioning_jobs`
   row is still `queued` or `running` (the orchestrator has not returned,
-  so remote deploy can still be in progress). Once the job is `succeeded`,
+  so remote deploy can still be in progress). Signup, the watchdog, size
+  migration, term renewal, and the admin `POST /api/provisioning` route
+  all write that row. Once the job is `succeeded`,
   `failed`, or missing, a never-heartbeated bridge is paged. A heartbeat
   that exists and is older than the threshold is paged even while the job
   is open. A check skipped for this reason writes no outage row, so the
