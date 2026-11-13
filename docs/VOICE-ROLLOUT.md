@@ -167,7 +167,14 @@ Typical green output:
 The `voice-bridge-health-alerts` Edge cron fires every 5 minutes and pages on:
 
 - Any `business_telnyx_settings.bridge_last_heartbeat_at` older than
-  `VOICE_HEALTH_BRIDGE_STALE_SECONDS` (default 300s).
+  `VOICE_HEALTH_BRIDGE_STALE_SECONDS` (default 300s). A bridge that has
+  never heartbeated is not paged while that tenant's `provisioning_jobs`
+  row is still `queued` or `running` (the orchestrator has not returned,
+  so remote deploy can still be in progress). Once the job is `succeeded`,
+  `failed`, or missing, a never-heartbeated bridge is paged. A heartbeat
+  that exists and is older than the threshold is paged even while the job
+  is open. A check skipped for this reason writes no outage row, so the
+  later first heartbeat does not send a recovery mail.
 - Any `voice_settlements` row with `finalized_at IS NULL` older than
   `VOICE_HEALTH_SETTLEMENT_STUCK_SECONDS` (default 1800s).
 

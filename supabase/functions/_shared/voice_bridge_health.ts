@@ -46,6 +46,10 @@ export async function attachLikelyCauses<T extends { business_id: string }>(
  *      or not reporting. Inbound calls are forwarded or sent to voicemail
  *      until the heartbeat returns. A stopped Hostinger VM is named
  *      separately from a bridge that simply stopped reporting.
+ *      A null heartbeat is not an outage while that tenant's
+ *      provisioning_jobs row is still queued or running
+ *      (dropNeverHeartbeatWhileProvisioning). After the job leaves that
+ *      state, a null heartbeat is still an outage.
  *   2. Stuck voice_settlements, rows whose `first_signal_at` landed earlier
  *      than the grace window (default 30 min) AND `finalized_at IS NULL`.
  *      This is a liveness check on the settlement sweep itself; it should
@@ -145,6 +149,8 @@ export function computeStaleBridges(
     if (r.bridge_last_heartbeat_at == null) {
       // A tenant with voice connected but NO heartbeat ever = bridge never
       // came up. Surface with sentinel age so alert payloads stay readable.
+      // The health cron drops this row while provisioning_jobs is still
+      // queued or running. See dropNeverHeartbeatWhileProvisioning.
       out.push({
         business_id: r.business_id,
         bridge_last_heartbeat_at: null,
@@ -164,6 +170,50 @@ export function computeStaleBridges(
     }
   }
   return out;
+}
+
+/**
+ * provisioning_jobs statuses that mean orchestrateProvisioning has not
+ * returned. `queued` counts: a failed markRunning write leaves the row
+ * queued while the orchestrator is alive and heartbeating it.
+ */
+function provisioningJobStillOpen(status: string | null | undefined): boolean {
+  return status === "queued" || status === "running";
+}
+
+/**
+ * Drop never-heartbeated bridges whose provisioning job is still open.
+ *
+ * A signup can have a Telnyx connection and a running VM before the voice
+ * bridge process has sent its first heartbeat. That window is the
+ * provisioning_jobs row, which stays queued or running until
+ * orchestrateProvisioning returns (after remote deploy). A null heartbeat
+ * in that window is not an outage: the caller must not log
+ * voice_bridge_stale and must not email. Because no outage row is written,
+ * the first real heartbeat does not send a recovery mail.
+ *
+ * A heartbeat that exists and is already stale stays in the list, even
+ * while the job is open. Once the job is succeeded, failed, or missing, a
+ * bridge that has never heartbeated is a real failure and stays in the
+ * list. `loadStatuses` returning null means the ledger could not be read.
+ * Keep every bridge and page: hiding an outage on a failed read is worse
+ * than one false alarm.
+ */
+export async function dropNeverHeartbeatWhileProvisioning(
+  bridges: readonly StaleBridge[],
+  loadStatuses: (businessIds: string[]) => Promise<ReadonlyMap<string, string | null> | null>
+): Promise<StaleBridge[]> {
+  const neverIds = bridges
+    .filter((bridge) => bridge.bridge_last_heartbeat_at == null)
+    .map((bridge) => bridge.business_id);
+  if (neverIds.length === 0) return [...bridges];
+  const statuses = await loadStatuses(neverIds);
+  if (statuses === null) return [...bridges];
+  return bridges.filter(
+    (bridge) =>
+      bridge.bridge_last_heartbeat_at != null ||
+      !provisioningJobStillOpen(statuses.get(bridge.business_id))
+  );
 }
 
 /**
