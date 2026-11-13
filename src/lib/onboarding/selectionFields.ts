@@ -3,7 +3,7 @@ import { normalizePersistedBusinessType } from "@/lib/onboarding/businessTypes";
 import { normalizePersistedCrm } from "@/lib/onboarding/intakeOptions";
 
 /** Cap shared by signup, admin create, and Settings → Business profile. */
-export const BUSINESS_TYPE_MAX_LENGTH = 120;
+const BUSINESS_TYPE_MAX_LENGTH = 120;
 
 /**
  * Business type as stored: trimmed, with the "other" sentinel collision
