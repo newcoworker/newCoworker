@@ -1,4 +1,5 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { scrubOwnerNotification } from "../../../supabase/functions/_shared/owner_alert_text";
 import { countMovedRows, isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
 
@@ -71,7 +72,7 @@ export async function getNotifications(
   const db = client ?? (await createSupabaseServiceClient());
     const vpsReadMode = await isVpsReadMode(businessId, db);
   if (vpsReadMode) {
-    return await readMovedRows<NotificationRow>(businessId, {
+    const rows = await readMovedRows<NotificationRow>(businessId, {
       table: "notifications",
       filters: [
         { column: "business_id", op: "eq", value: businessId },
@@ -81,6 +82,7 @@ export async function getNotifications(
       order: [{ column: "created_at", ascending: false }],
       limit
     });
+    return (rows ?? []).map(scrubOwnerNotification);
   }
   let q = db
     .from("notifications")
@@ -95,7 +97,7 @@ export async function getNotifications(
   const { data, error } = await q;
 
   if (error) throw new Error(`getNotifications: ${error.message}`);
-  return (data ?? []) as NotificationRow[];
+  return ((data ?? []) as NotificationRow[]).map(scrubOwnerNotification);
 }
 
 /**

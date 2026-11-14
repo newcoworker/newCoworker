@@ -156,6 +156,10 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "repage dedupe over NEEDS_HUMAN_REPAGE_HOURS = 24, inside the keep-window",
   "supabase/functions/_shared/owner_notify_fallback.ts::sendOwnerNotifyFallback::notifications":
     "fallback notify dedupe for the notification being sent now",
+  "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcripts":
+    "owner-alert call summary for an inbound call inside CALL_ALERT_LOOKBACK_MS (6 hours), which is inside the 72h purge keep floor. The voice bridge and the summarize endpoint write the transcript and summary centrally. A box read races the journal and comes back empty for a call that just ended, so the owner would get the missing-summary sentence instead of what the caller said. Same read-after-write posture as inbound-call-completed loadTranscript",
+  "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcript_turns":
+    "the caller turns of those same recent calls, used when the summary sweep has not written a paragraph yet. Written centrally by the bridge as the call happens, and inside the keep floor, so a box read would drop the words the alert exists to quote",
   "supabase/functions/_shared/scheduled_sms.ts::dispatchOne::sms_outbound_log":
     "send dedupe keyed on the scheduled_sms row being dispatched now",
   "supabase/functions/_shared/sms_international_gateway.ts::resolveGatewayInboundBusiness::sms_outbound_log":
