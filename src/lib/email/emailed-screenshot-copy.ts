@@ -26,6 +26,7 @@ import {
   SCREENSHOT_COPY_CALL_TIMEOUT_MS,
   runBoundedCopyCall
 } from "@/lib/email/copy-call-timeout";
+import { containsJson } from "@/lib/supabase/json-contains";
 
 type ServiceClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -390,11 +391,14 @@ async function readCentralScreenshotEmailPage(
   afterId: string | null,
   pageSize: number
 ): Promise<EmailAttachmentRow[]> {
-  let query = db
-    .from("email_log")
-    .select("id, business_id, attachments")
-    .contains("attachments", [{ bucket: AIFLOW_SCREENSHOT_BUCKET }])
-    .order("id", { ascending: true });
+  // jsonb @> [{ bucket }]. containsJson sends that as JSON text. Passing the
+  // array to .contains() is serialized as "{[object Object]}" and matches
+  // nothing, which is why the nightly prune deleted no screenshots.
+  let query = containsJson(
+    db.from("email_log").select("id, business_id, attachments"),
+    "attachments",
+    [{ bucket: AIFLOW_SCREENSHOT_BUCKET }]
+  ).order("id", { ascending: true });
   if (afterId) query = query.gt("id", afterId);
   const { data, error } = await query.limit(pageSize);
   if (error) throw new Error(`email_log screenshot scan: ${error.message}`);

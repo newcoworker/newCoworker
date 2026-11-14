@@ -334,4 +334,72 @@ describe("api/internal/vps-billing-posture route", () => {
       checkedPoolBoxes: 0
     });
   });
+
+  // Nov 11 2026: Hostinger returned HTTP 500 for six VM lookups. The mail
+  // said those boxes were at risk of lapsing. They were not. A 5xx is the
+  // same first-day warn as a timeout. A repeat still emails the finding.
+  it("does not email a first-day Hostinger HTTP 500 VM lookup", async () => {
+    vi.mocked(recordFailure).mockResolvedValue("warn");
+    const findings = [
+      {
+        kind: "tenant_vm_unreachable",
+        vmId: 9999,
+        businessId: "a912aff5-dd87-49fb-ad6a-477acefb66c0",
+        businessName: "KIN Integrated Child Health",
+        hostingerBillingSubscriptionId: null,
+        expiresAt: null,
+        autoHealed: false,
+        detail: "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed"
+      }
+    ];
+    vi.mocked(checkVpsBillingPosture).mockResolvedValue({
+      checkedTenantVms: 6,
+      checkedPoolBoxes: 0,
+      findings
+    } as never);
+
+    const res = await POST(makeRequest());
+    expect(res.status).toBe(200);
+    expect(sendOpsBillingPostureEmail).not.toHaveBeenCalled();
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "a912aff5-dd87-49fb-ad6a-477acefb66c0",
+        event: "vps_billing_posture_vm_unreachable",
+        source: "vps-billing-posture",
+        message: "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed",
+        payload: expect.objectContaining({ vmId: 9999 })
+      }),
+      expect.objectContaining({ windowMinutes: 48 * 60 })
+    );
+    const json = await res.json();
+    expect(json.data.findings).toEqual(findings);
+  });
+
+  it("emails when the same Hostinger HTTP 500 has already been recorded", async () => {
+    vi.mocked(recordFailure).mockResolvedValue("error");
+    const findings = [
+      {
+        kind: "tenant_vm_unreachable",
+        vmId: 9999,
+        businessId: "a912aff5-dd87-49fb-ad6a-477acefb66c0",
+        businessName: "KIN Integrated Child Health",
+        hostingerBillingSubscriptionId: null,
+        expiresAt: null,
+        autoHealed: false,
+        detail: "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed"
+      }
+    ];
+    vi.mocked(checkVpsBillingPosture).mockResolvedValue({
+      checkedTenantVms: 6,
+      checkedPoolBoxes: 0,
+      findings
+    } as never);
+
+    await POST(makeRequest());
+    expect(sendOpsBillingPostureEmail).toHaveBeenCalledWith({
+      findings,
+      checkedTenantVms: 6,
+      checkedPoolBoxes: 0
+    });
+  });
 });
