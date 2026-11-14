@@ -22,7 +22,12 @@ describe("politeFirstName parity (Next.js ↔ edge)", () => {
       "McKenna Reyes", // deliberate mixed case survives
       "Juhu", // single word, already cased
       "  ana cruz ", // padded
-      "   " // whitespace-only → empty
+      "   ", // whitespace-only, empty
+      "A & A",
+      "Top Choice Roofing",
+      "Mary-Jane Watson",
+      "José García",
+      "María de la Cruz"
     ];
     for (const input of inputs) {
       expect(politeFirstNameForEdge(input), input).toBe(politeFirstName(input));
@@ -92,6 +97,18 @@ describe("customer memory preamble parity (Next.js ↔ edge)", () => {
         total_interaction_count: 1,
         last_channel: "sms" as const,
         last_interaction_at: "2026-07-13T15:00:00Z"
+      }
+    },
+    {
+      label: "business label is not a first name",
+      memory: {
+        customer_e164: "+15555550123",
+        display_name: "A & A",
+        summary_md: "Asked about ads.",
+        pinned_md: null,
+        total_interaction_count: 2,
+        last_channel: "sms" as const,
+        last_interaction_at: "2026-11-01T15:00:00Z"
       }
     },
     {
