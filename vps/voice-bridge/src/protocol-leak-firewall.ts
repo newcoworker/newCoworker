@@ -108,10 +108,13 @@ export function detectProtocolLeak(text: string): string | null {
 
 export type ProtocolLeakFirewall = {
   /**
-   * Accumulate assistant-side transcription and return any NEW violations
-   * it reveals. A phrase already reported this call never repeats: one
-   * violation per distinct phrase per call, mirroring the number guard's
-   * one-finding-per-number rule.
+   * Accumulate assistant-side transcription and return the leak on every
+   * turn that contains one. Within a turn the phrase is reported once, so
+   * a fragment stream does not cue the model over and over. Across turns
+   * the same phrase is reported again: suppression is per turn, because a
+   * later turn that repeats the leak still reaches the caller's ear if the
+   * bridge only acts on a non-empty result. The phrase list is recorded
+   * once per call for telemetry.
    */
   noteAssistantText(text: string | null | undefined): ProtocolLeakViolation[];
   /** The model's turn finished; start the next accumulation fresh. */
@@ -121,7 +124,8 @@ export type ProtocolLeakFirewall = {
 };
 
 export function createProtocolLeakFirewall(): ProtocolLeakFirewall {
-  const flagged = new Set<string>();
+  const logged = new Set<string>();
+  const reportedThisTurn = new Set<string>();
   const suppressedInOrder: string[] = [];
   let turnBuf = "";
 
@@ -130,13 +134,17 @@ export function createProtocolLeakFirewall(): ProtocolLeakFirewall {
       if (typeof text !== "string" || text === "") return [];
       turnBuf = (turnBuf + text).slice(-PROTOCOL_LEAK_TURN_TAIL_CHARS);
       const phrase = detectProtocolLeak(turnBuf);
-      if (!phrase || flagged.has(phrase)) return [];
-      flagged.add(phrase);
-      suppressedInOrder.push(phrase);
+      if (!phrase || reportedThisTurn.has(phrase)) return [];
+      reportedThisTurn.add(phrase);
+      if (!logged.has(phrase)) {
+        logged.add(phrase);
+        suppressedInOrder.push(phrase);
+      }
       return [{ phrase, turnText: turnBuf }];
     },
     endAssistantTurn(): void {
       turnBuf = "";
+      reportedThisTurn.clear();
     },
     suppressedPhrases(): string[] {
       return [...suppressedInOrder];

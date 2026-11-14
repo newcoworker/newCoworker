@@ -1264,6 +1264,42 @@ serve(async (req: Request) => {
             }
             const fwdJson = (await fwdRes.json()) as { data?: { id?: string } };
             const mid = fwdJson.data?.id ?? null;
+            // Safe Mode used to finish here, before the explicit-stop check,
+            // so "Stop texting me." was forwarded and never opted out.
+            if (!job.staff_kind && fromE164 && matchesExplicitStopRequest(userText)) {
+              const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+                p_business_id: job.business_id,
+                p_sender_e164: fromE164,
+                p_kind: "stop"
+              });
+              if (optErr) throw new Error(`explicit_stop_opt_out:${optErr.message}`);
+              const applied = await applyDoNotContact(supabase, {
+                businessId: job.business_id,
+                phoneE164: fromE164,
+                source: "sms",
+                sourceId: job.id,
+                quote: userText,
+                reason: "asked not to be contacted"
+              });
+              if (!applied.ok) throw new Error("explicit_stop_dnc_failed");
+              if (fwdFrom) {
+                const stopEventId = (() => {
+                  const data = (job.payload as { data?: { id?: unknown } } | null)?.data;
+                  return typeof data?.id === "string" ? data.id : "";
+                })();
+                const confirm = await sendOperationalSms(supabase, job.business_id, {
+                  apiKey,
+                  messagingProfileId: fwdProfile,
+                  fromE164: fwdFrom,
+                  toE164: fromE164,
+                  text: stopReplyText(true, businessDefaultLang === "es" ? "es" : "en"),
+                  idempotencyKey: stopEventId
+                    ? `${stopEventId}:compliance-stop`
+                    : `${job.id}:explicit-stop`
+                });
+                if (!confirm.ok) throw new Error(`explicit_stop_reply:${confirm.status}`);
+              }
+            }
             await supabase.rpc("complete_sms_inbound_job", {
               p_job_id: job.id,
               p_status: "done",
@@ -1487,7 +1523,17 @@ serve(async (req: Request) => {
       // Fixed texts only, no model: the confirmation goes out exactly
       // when persistence succeeded, and the neutral acknowledgment when
       // it did not and the retry budget is spent.
-      const stopReplyTextValue = stopReplyText(persisted);
+      const stopEventId = (() => {
+        const data = (job.payload as { data?: { id?: unknown } } | null)?.data;
+        return typeof data?.id === "string" ? data.id : "";
+      })();
+      // Same key the webhook uses, so a race that sends from both sides
+      // is one Telnyx message, not two.
+      const stopIdem = stopEventId
+        ? `${stopEventId}:compliance-stop`
+        : `${job.id}:explicit-stop`;
+      const stopLocale = businessDefaultLang === "es" ? "es" : "en";
+      const stopReplyTextValue = stopReplyText(persisted, stopLocale);
       if (!persisted) {
         await systemLog(supabase, {
           businessId: job.business_id,
@@ -1517,7 +1563,7 @@ serve(async (req: Request) => {
           fromE164: stopFrom,
           toE164: fromE164,
           text: stopReplyTextValue,
-          idempotencyKey: `${job.id}:explicit-stop`
+          idempotencyKey: stopIdem
         });
         if (!send.ok) {
           console.error("explicit-stop reply", send.status, send.body.slice(0, 300));

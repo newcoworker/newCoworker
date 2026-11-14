@@ -55,16 +55,21 @@ describe("detectProtocolLeak", () => {
 });
 
 describe("createProtocolLeakFirewall", () => {
-  it("flags a leak once per call, across turns", () => {
+  it("suppresses a repeated leak on every later turn, and records the phrase once", () => {
     const firewall = createProtocolLeakFirewall();
     const first = firewall.noteAssistantText(
       "invalid format: tool response must be a single tool call JSON, not wrapped in any other text."
     );
     expect(first).toHaveLength(1);
     expect(first[0]!.phrase).toBe("invalid format");
-    // Repeats of the SAME phrase never re-fire.
+    // Same turn: a second fragment of the phrase already being suppressed
+    // does not report again.
+    expect(firewall.noteAssistantText(" invalid format still")).toEqual([]);
+    // Next turn: the same phrase must report again so the bridge clears
+    // and suppresses that turn too. Telemetry stays one row.
     firewall.endAssistantTurn();
-    expect(firewall.noteAssistantText("invalid format again")).toEqual([]);
+    const again = firewall.noteAssistantText("invalid format again");
+    expect(again.map((v) => v.phrase)).toEqual(["invalid format"]);
     expect(firewall.suppressedPhrases()).toEqual(["invalid format"]);
   });
 

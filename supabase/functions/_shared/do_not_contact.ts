@@ -168,7 +168,12 @@ export const DO_NOT_CONTACT_NEUTRAL_ACK =
  * after the writes, or after the retry budget is spent.
  */
 export function stopReplyText(persisted: boolean, locale: EdgeLocale = "en"): string {
-  return persisted ? edgeMessage("SMS_NATURAL_STOP_REPLY", locale) : DO_NOT_CONTACT_NEUTRAL_ACK;
+  if (!persisted) {
+    return locale === "es"
+      ? edgeMessage("SMS_NATURAL_STOP_NEUTRAL", "es")
+      : DO_NOT_CONTACT_NEUTRAL_ACK;
+  }
+  return edgeMessage("SMS_NATURAL_STOP_REPLY", locale);
 }
 
 /**
@@ -745,9 +750,19 @@ export async function postDoNotContactReview(args: {
       signal: AbortSignal.timeout(DO_NOT_CONTACT_REVIEW_TIMEOUT_MS)
     });
     if (!res.ok) return "failed";
-    const json = (await res.json()) as { ok?: unknown; data?: { flagged?: unknown } };
+    const json = (await res.json()) as {
+      ok?: unknown;
+      data?: { flagged?: unknown; terminal?: unknown };
+    };
     if (json.ok !== true) return "failed";
-    return json.data?.flagged === true ? "flagged" : "clear";
+    if (json.data?.flagged === true) return "flagged";
+    // A 200 with flagged false is a real "not a stop" only when the route
+    // settled it (terminal true, or an older body that omits terminal).
+    // model_failed and flag_write_failed return flagged false AND terminal
+    // false. Those must retry. Treating them as "clear" let the coworker
+    // reply anyway.
+    if (json.data?.terminal === false) return "failed";
+    return "clear";
   } catch {
     return "failed";
   }

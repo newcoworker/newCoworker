@@ -654,6 +654,21 @@ describe("postDoNotContactReview and STOP", () => {
         fetchFn: badJson as unknown as typeof fetch
       })
     ).resolves.toBe("failed");
+    const retryable = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        ok: true,
+        data: { flagged: false, terminal: false, reason: "model_failed" }
+      })
+    }));
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: retryable as unknown as typeof fetch
+      })
+    ).resolves.toBe("failed");
     const thrown = vi.fn(async () => {
       throw new Error("network");
     });
@@ -1142,11 +1157,12 @@ describe("lockstep and wiring", () => {
     );
     expect(inbound).toContain("ensureStopIsDoNotContact");
     const sms = readFileSync(join(ROOT, "supabase/functions/sms-inbound-worker/index.ts"), "utf8");
-    const at = sms.indexOf("phoneE164: fromE164");
+    const at = sms.indexOf("await postDoNotContactReviewWithRetry");
     expect(at).toBeGreaterThan(-1);
-    const hook = sms.slice(Math.max(0, at - 500), at + 250);
+    const hook = sms.slice(at, at + 700);
     expect(hook).toContain("postDoNotContactReview");
     expect(hook).toContain('source: "sms"');
+    expect(hook).toContain("phoneE164: fromE164");
     expect(hook).not.toContain("suppress_reply");
   });
 
@@ -1159,7 +1175,7 @@ describe("lockstep and wiring", () => {
     expect(reviewAt).toBeGreaterThan(stopAt);
     expect(rowboatAt).toBeGreaterThan(reviewAt);
     expect(sms.slice(stopAt, reviewAt)).toContain("!explicitStop");
-    const sendAt = sms.indexOf("stopReplyText(persisted)", stopAt);
+    const sendAt = sms.indexOf("stopReplyText(persisted,", stopAt);
     expect(sendAt).toBeGreaterThan(sms.indexOf("sms_set_opt_out", stopAt));
     expect(sendAt).toBeLessThan(rowboatAt);
 
@@ -1170,14 +1186,28 @@ describe("lockstep and wiring", () => {
     const start = inbound.indexOf("Deterministic explicit-stop precedence");
     const resume = inbound.indexOf("wait_for_reply resume", start);
     const block = inbound.slice(start, resume);
-    const optAt = block.indexOf("sms_set_opt_out");
-    const dncAt = block.indexOf("ensureStopIsDoNotContact");
+    const persistAt = block.indexOf("persistExplicitStop");
     const replyAt = block.indexOf("SMS_NATURAL_STOP_REPLY");
-    expect(optAt).toBeGreaterThan(-1);
-    expect(dncAt).toBeGreaterThan(optAt);
-    expect(replyAt).toBeGreaterThan(dncAt);
+    const pendingAt = block.indexOf('status: "pending"');
+    expect(persistAt).toBeGreaterThan(-1);
+    expect(replyAt).toBeGreaterThan(persistAt);
+    // The claimable pending row is inserted only after the stop has returned.
+    expect(pendingAt).toBeGreaterThan(replyAt);
     expect(block).not.toContain("SMS_STOP_REPLY");
     expect(block).not.toContain("rowboat");
+    const helper = inbound.slice(
+      inbound.indexOf("async function persistExplicitStop"),
+      inbound.indexOf("Deterministic explicit-stop precedence")
+    );
+    const optAt = helper.indexOf("sms_set_opt_out");
+    const dncAt = helper.indexOf("ensureStopIsDoNotContact");
+    expect(optAt).toBeGreaterThan(-1);
+    expect(dncAt).toBeGreaterThan(optAt);
+    const safeAt = inbound.indexOf('gate.kind === "safe_mode_forward"');
+    const safeStop = inbound.indexOf("matchesExplicitStopRequest", safeAt);
+    const safeEnqueue = inbound.indexOf("evaluateAndEnqueueAiFlows", safeAt);
+    expect(safeStop).toBeGreaterThan(safeAt);
+    expect(safeEnqueue).toBeGreaterThan(safeStop);
     // Bare STOP keeps the carrier confirmation. Natural-language stops do not.
     expect(inbound).toContain('edgeMessage("SMS_STOP_REPLY"');
   });
