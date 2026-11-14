@@ -433,14 +433,14 @@ describe("prepareOwnerAlertMessage", () => {
     expect(db.calls).toHaveLength(0);
   });
 
-  it("reads a formatted lead number, including the step phone and a phone-named var", async () => {
+  it("reads a formatted lead number from the step phone or the known lead vars", async () => {
     const formatted = makeDb({
       contacts: [{ data: null, error: null }],
       voice_call_transcripts: [{ data: [], error: null }]
     });
     await prepareOwnerAlertMessage(formatted, {
       businessId: BIZ,
-      vars: { note: "hello", callback_phone: "(480) 555-0100" },
+      vars: { lead_phone: "(480) 555-0100", team_phone: "+15550001111" },
       phone: "not a number",
       message: "customer_called",
       nowMs: NOW

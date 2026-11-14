@@ -77,16 +77,11 @@ function dialable(value: unknown): string {
 }
 
 function leadPhone(vars: Record<string, unknown>, explicit?: unknown): string {
+  // Only the step's own lead phone and the known lead-number vars. A key
+  // that merely contains "phone" can be a teammate's number.
   const named = dialable(explicit);
   if (named) return named;
   for (const key of PHONE_KEYS) {
-    const phone = dialable(vars[key]);
-    if (phone) return phone;
-  }
-  const extras = Object.keys(vars)
-    .filter((key) => /phone/i.test(key) && !PHONE_KEYS.includes(key as (typeof PHONE_KEYS)[number]))
-    .sort();
-  for (const key of extras) {
     const phone = dialable(vars[key]);
     if (phone) return phone;
   }
