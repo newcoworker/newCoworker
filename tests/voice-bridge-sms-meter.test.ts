@@ -11,6 +11,7 @@ import {
   deliverBridgeOperationalSms,
   meterBridgeOperationalSms
 } from "../vps/voice-bridge/src/telnyx-call-actions";
+import { smsDestinationCountry, smsDestinationMultiplier } from "../vps/voice-bridge/src/sms-destination-rates";
 import { smsTextUnits } from "../vps/voice-bridge/src/sms-text-units";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -125,6 +126,31 @@ describe("deliverBridgeOperationalSms hard stop", () => {
     expect(calls.some((c) => c.url === "https://api.telnyx.com/v2/messages")).toBe(true);
     expect(logs).toHaveLength(1);
     expect(logs[0]?.source).toBe("voice_owner_summary");
+  });
+
+  it("reserves international units at the destination multiplier", async () => {
+    const { supabase, rpcCalls } = bridgeStub({});
+    const { fetchImpl } = routedFetch({});
+    const to = "+447911123456";
+    const units =
+      smsTextUnits("intake summary") *
+      smsDestinationMultiplier(smsDestinationCountry(to));
+
+    const res = await deliverBridgeOperationalSms({
+      ...baseParams,
+      toE164: to,
+      supabase: supabase as never,
+      fetchImpl
+    });
+
+    expect(res.ok).toBe(true);
+    expect(units).toBe(6.3);
+    const reserve = rpcCalls.find(([fn]) => fn === "try_reserve_sms_outbound_slot");
+    expect(reserve?.[1]).toEqual({
+      p_business_id: BIZ,
+      p_text_units: 6.3,
+      p_destination_e164: to
+    });
   });
 
   it("refuses at the monthly cap: no Telnyx send, no history row, one cap alert", async () => {

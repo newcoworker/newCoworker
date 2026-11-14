@@ -93,6 +93,36 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     // Nothing counted → nothing released even if later steps failed.
   });
 
+  it("refunds the operational charge id, including a split", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "meter_sms_operational_send") {
+        return Promise.resolve({
+          data: { counted: true, source: "split", charge_id: "chg-op" },
+          error: null
+        });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      text: () => Promise.resolve("err")
+    });
+    await expect(
+      sendTelnyxSms(
+        { apiKey: "k", messagingProfileId: "p" },
+        "+15145188192",
+        "Alert",
+        { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
+      )
+    ).rejects.toThrow("Telnyx SMS error");
+    expect(rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: "biz-1",
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-op"
+    });
+  });
+
   it("releases (with bonus refund) when a bonus-counted send fails at Telnyx", async () => {
     rpc.mockImplementation((name: string) => {
       if (name === "meter_sms_operational_send") {

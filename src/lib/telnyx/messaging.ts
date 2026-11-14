@@ -327,10 +327,11 @@ export async function sendTelnyxSms(
     if (error) {
       console.warn("sendTelnyxSms: operational meter failed (send continues)", error.message);
     } else {
-      const counted = res as { counted?: boolean; source?: string } | null;
+      const counted = res as { counted?: boolean; source?: string; charge_id?: unknown } | null;
       if (counted?.counted === true) {
         reservedSlot = true;
-        reservedFromBonus = counted.source === "bonus";
+        reservedFromBonus = counted.source === "bonus" || counted.source === "split";
+        reservedChargeId = typeof counted.charge_id === "string" ? counted.charge_id : null;
       }
     }
   } else if (businessId) {

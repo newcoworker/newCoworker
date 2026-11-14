@@ -5,6 +5,7 @@
  * dependencies.
  */
 
+import { smsDestinationCountry, smsDestinationMultiplier } from "./sms-destination-rates.js";
 import { smsTextUnits } from "./sms-text-units.js";
 
 export type TelnyxTransferOptions = {
@@ -684,7 +685,9 @@ export async function deliverBridgeOperationalSms(params: {
   /** Test hook for the in-flight pack wait. */
   sleep?: (ms: number) => Promise<void>;
 }): Promise<TelnyxActionResult & { capped?: boolean }> {
-  const units = smsTextUnits(params.text);
+  const units =
+    smsTextUnits(params.text) *
+    smsDestinationMultiplier(smsDestinationCountry(params.toE164));
   // Named type, not `as typeof reserve`: the typeof query reads the
   // narrowed (still null) type at the assignment and collapses the
   // variable to never below (same trap as notifications/index.ts).
