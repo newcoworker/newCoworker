@@ -8704,21 +8704,21 @@ async function sendSmsStep(
     }
     outboundSource = guarded.text;
   } else {
+    // Teammate and owner alerts are authored templates. "Heads up:" and
+    // "FAILED:" are finished on purpose. Refusing them failed the rest of
+    // the run. Log the shape and send. Lead texts still refuse a cut-off,
+    // because that is the shape that reached Camalott and Tom.
     const incomplete = smsBodyIncompleteReason(bodyText);
     if (incomplete) {
-      console.warn("send_sms: internal text looks cut off and was not sent", incomplete);
+      console.warn("send_sms: internal text looks unfinished and was sent", incomplete);
       await systemLog(supabase, {
         businessId: run.business_id,
         source: "aiflow",
         level: "warn",
         event: "ai_flow_sms_incomplete",
-        message: `send_sms refused: the text to ${toE164} looks cut off (${incomplete})`,
+        message: `send_sms: the text to ${toE164} looks unfinished (${incomplete}) and was sent, so the rest of the run is not lost`,
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, to: toE164, reason: incomplete }
       });
-      return {
-        kind: "fail",
-        error: `send_sms: the text looks cut off (${incomplete}) and was not sent`
-      };
     }
   }
 
