@@ -36,7 +36,8 @@ const BUSINESS = [
   "KYP ADS",
   "IBM",
   "AAA",
-  "XYZ ABC"
+  "CRM",
+  "CRM ABC"
 ];
 const PEOPLE: Array<[string, string]> = [
   ["José García", "José"],
@@ -62,6 +63,13 @@ const PEOPLE: Array<[string, string]> = [
   ["AJ KIM", "AJ"],
   ["JR NG", "JR"],
   ["TJ", "TJ"],
+  ["BOB", "BOB"],
+  ["TOM", "TOM"],
+  ["SAM", "SAM"],
+  ["AMY LEE", "AMY"],
+  ["BOB KIM", "BOB"],
+  ["JOE KIM", "JOE"],
+  ["JOE NG", "JOE"],
   ["Иван Петров", "Иван"],
   ["Ana Cruz", "Ana"]
 ];
@@ -86,6 +94,7 @@ describe("greetingFirstName", () => {
       "unknown",
       "24 Hour Towing",
       "TJ PRO",
+      "AMY PRO",
       "JR VAN",
       "TJ A",
       "???",

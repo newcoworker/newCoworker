@@ -188,12 +188,18 @@ function isPlausibleSurname(token: string): boolean {
   return true;
 }
 
+/** Three-letter all-caps tokens that are brands, not given names. */
+const KNOWN_SHORT_BRANDS = new Set(["aaa", "ibm"]);
+
+function hasVowel(token: string): boolean {
+  return /[aeiouy]/i.test(token);
+}
+
 /**
- * All-caps brand: IBM, AAA, KYP ADS, XYZ ABC. A shouted personal name
- * (SHABIR LUKMANJI) has a longer token and is not a brand. Two-letter
- * initials stay a person, including when a surname follows (AJ Smith,
- * JR Lopez, TJ Lee). A two-letter token with no surname-like word after
- * it (TJ PRO) stays a brand.
+ * All-caps brand: IBM, AAA, a vowelless token (XYZ), or a short token with
+ * no surname after it (TJ PRO, AMY PRO). A shouted personal name stays a
+ * person: SHABIR LUKMANJI, BOB, AMY LEE, JOE KIM, JOE NG, and two-letter
+ * initials with a surname (AJ Smith, JR Lopez, TJ Lee).
  */
 function isAllCapsAcronym(original: string): boolean {
   const lettersOnly = original.replace(/[^\p{L}]/gu, "");
@@ -201,8 +207,17 @@ function isAllCapsAcronym(original: string): boolean {
   if (lettersOnly !== lettersOnly.toUpperCase()) return false;
   const tokens = classifyTokens(original);
   if (!tokens.every((token) => token.length <= 3)) return false;
-  if (tokens.length === 1) return tokens.join("").length > 2;
-  if (tokens[0].length === 2 && tokens.slice(1).some(isPlausibleSurname)) return false;
+  if (tokens.length === 1) {
+    const only = tokens.join("");
+    if (KNOWN_SHORT_BRANDS.has(only)) return true;
+    if (only.length <= 2) return false;
+    return !hasVowel(only);
+  }
+  const first = tokens[0];
+  const surnameFollows = tokens.slice(1).some(isPlausibleSurname);
+  if (surnameFollows && (first.length <= 2 || (first.length === 3 && hasVowel(first)))) {
+    return false;
+  }
   return true;
 }
 
