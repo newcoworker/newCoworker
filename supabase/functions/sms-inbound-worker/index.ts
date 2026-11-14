@@ -121,7 +121,7 @@ import {
 // Operational sends (Safe-Mode forwards, owner reply prompts) are
 // quota-reserved against the tenant pool (Nov 6 2026 hard-stop): refused
 // at the monthly cap, with the once-per-window cap alert as the signal.
-import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
+import { sendOperationalSms, sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { smsTextUnits } from "../_shared/sms_text_units.ts";
 import {
   resolveInternationalFrom,
