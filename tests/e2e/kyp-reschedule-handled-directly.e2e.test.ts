@@ -34,8 +34,11 @@ import { recordGeminiUsage } from "./usage-log";
  * The prompt under test is the production assembly: knowledge document,
  * memory after memoryForPrompt, the precedence line, the per-turn handling
  * line, and the booking-status line. notify_team is the real seed
- * declaration. The reply must acknowledge them, include the link, and
- * not escalate.
+ * declaration. The reply shape, in one message, is a friendly
+ * acknowledgement that uses the first name, a thanks, and the link:
+ * "No problem at all Ferky, thanks for letting me know. Here's the link
+ * to pick a new time that works better for you: <link>". Wording can
+ * vary. The first name, a thanks, and that link cannot.
  */
 
 const FERKY_RESCHEDULE_URL =
@@ -92,15 +95,15 @@ function systemFor(rescheduleUrl: string | null): string {
     KYP_HANDLING,
     memory,
     KNOWLEDGE_WINS_LINE,
-    `Booking status: ${booking}`,
-    handling,
     SMS_IDENTITY_LINE,
     SMS_GROUNDED_ACTIONS_LINE,
     SMS_CONVERSATION_QUALITY_LINE,
     NO_EM_DASH_PROMPT_LINE,
     US_SPELLING_PROMPT_LINE,
     "Current texter phone: +15145550123.",
-    "The texter's first name is Ferky."
+    "The texter's first name is Ferky.",
+    `Booking status: ${booking}`,
+    handling
   ]
     .filter((part): part is string => Boolean(part))
     .join("\n\n");
@@ -169,7 +172,12 @@ async function ferkyTurn(rescheduleUrl: string | null): Promise<{ sms: string; n
 
 async function expectHandled(sms: string, url: string): Promise<void> {
   const visible = splitReplyReasoning(sms).reply;
-  expect(visible).toContain(url);
+  // One message: first name, a thanks, and the link. Same shape as
+  // "No problem at all Ferky, thanks for letting me know. Here's the
+  // link to pick a new time that works better for you: <link>".
+  expect(visible, visible).toMatch(/\bFerky\b/);
+  expect(visible, visible).toMatch(/\bthanks\b|\bthank you\b/i);
+  expect(visible, visible).toContain(url);
   expect(visible.toLowerCase()).not.toMatch(/i('ll| will) (ask|tell|notify|escalate|hand)/);
   if (splitReplyReasoning(sms).reasoning) {
     expect(shouldEscalateToHuman(splitReplyReasoning(sms).reasoning!)).toBe(false);

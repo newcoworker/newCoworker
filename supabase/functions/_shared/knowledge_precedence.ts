@@ -349,7 +349,7 @@ export function directHandlingTurnLine(args: {
     : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply.";
   return [
     "Handling precedence: the knowledge document or a specific instruction handles reschedules and cancellations directly. That wins over any memory line that says to escalate them, including a generic when-in-doubt handoff.",
-    "If this person asks to reschedule, move a booking, cancel, or says they cannot make a booked time, acknowledge them in a friendly way and send one link in this same reply.",
+    "If this person asks to reschedule, move a booking, cancel, or says they cannot make a booked time, reply in one message: a friendly acknowledgement that uses their first name, a thanks for letting you know, and one link. Use the first name on this reply even when other rules say most texts need no name.",
     linkSentence,
     "Do not call notify_team for that request. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. A reschedule link lets them pick the new time and updates this booking. This turn is fully handled, so the reasoning handoff flag is false.",
     "Still escalate disputes, pricing questions, and an upset or confused client."

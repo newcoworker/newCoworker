@@ -232,6 +232,8 @@ describe("handling instructions win over escalation lines", () => {
     const url = "https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
     const withLink = directHandlingTurnLine({ identityMd: KYP_HANDLING, rescheduleUrl: url });
     expect(withLink).toContain(url);
+    expect(withLink).toMatch(/first name/i);
+    expect(withLink).toMatch(/thanks for letting you know/i);
     expect(withLink).toMatch(/do not call notify_team/i);
     expect(withLink).toMatch(/handoff flag is false/i);
     const fallback = directHandlingTurnLine({ identityMd: KYP_HANDLING, rescheduleUrl: "  " });
