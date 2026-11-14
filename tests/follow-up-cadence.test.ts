@@ -650,9 +650,13 @@ describe("cadence send identity", () => {
     expect(cadenceGreetingName(" Ada ", "Lane")).toBe("Ada");
     expect(cadenceGreetingName("", "Ada Lane")).toBe("Ada");
     expect(cadenceGreetingName("none", "{Ada} Lane")).toBe("Ada");
-    expect(cadenceGreetingName("NONE", "none")).toBe("NONE");
+    expect(cadenceGreetingName("NONE", "none")).toBe("");
     expect(cadenceGreetingName("  ", "")).toBe("");
-    expect(cadenceGreetingName("none", "  ")).toBe("none");
+    expect(cadenceGreetingName("none", "  ")).toBe("");
+    expect(cadenceGreetingName("Top", "Ada Lane")).toBe("Ada");
+    expect(cadenceGreetingName("A", "A & A")).toBe("");
+    expect(cadenceGreetingName("", "Top Choice Roofing")).toBe("");
+    expect(cadenceGreetingName("María", "María de la Cruz")).toBe("María");
   });
 });
 

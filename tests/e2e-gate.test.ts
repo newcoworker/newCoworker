@@ -156,6 +156,20 @@ describe("e2e-gate.sh Loupe fallback", () => {
     expect(res.out).toMatch(/unresolved review thread/);
   });
 
+  it("opens when the nightly suite failed, because that suite is not a PR bar", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [
+      tests,
+      bugbot("success"),
+      { name: "E2E full suite (nightly)", status: "completed", conclusion: "failure" },
+      { name: "Decide whether to run nightly e2e", status: "completed", conclusion: "cancelled" }
+    ]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+  });
+
   it("fails immediately when the lupe check itself failed", () => {
     const sb = makeSandbox();
     seed(sb.dir, [tests, bugbot("neutral"), lupe("failure")]);

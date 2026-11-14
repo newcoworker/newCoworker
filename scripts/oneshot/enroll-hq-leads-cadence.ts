@@ -39,6 +39,7 @@ import { pathToFileURL } from "node:url";
 import { loadEnv } from "../../debug/_shared.ts";
 import { HQ_BUSINESS_ID } from "../../src/lib/vps/shared-hardware.ts";
 import { flattenSteps } from "../../supabase/functions/_shared/ai_flows/branching.ts";
+import { greetingFirstName } from "../../supabase/functions/_shared/greeting_name.ts";
 import { evaluateStepCondition } from "../../supabase/functions/_shared/ai_flows/engine.ts";
 import {
   cadenceProblems,
@@ -114,13 +115,9 @@ export function formatPhoenix(ms: number): string {
   }).format(new Date(ms));
 }
 
-/** First word of a real name. Blank and the extract sentinel "none" become "there". */
+/** Greeting first name, or "there" when the label is blank or not a person. */
 export function leadFirstName(displayName: string | null | undefined): string {
-  const full = usableLeadName(displayName);
-  if (!full) return "there";
-  const first = full.split(/\s+/)[0]?.replace(/[{}]/g, "") ?? "";
-  if (!first || first.toLowerCase() === "none") return "there";
-  return first;
+  return greetingFirstName(displayName) || "there";
 }
 
 export function usableLeadName(displayName: string | null | undefined): string {

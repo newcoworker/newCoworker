@@ -46,7 +46,9 @@ set -euo pipefail
 # hard-fail every other PR's gate and every re-run.
 # lupe-bugbot-wake is the check_run dispatcher. It skips on every unrelated
 # check completion, so a "skipped" conclusion is plumbing, not a merge signal.
-EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge", "lupe-bugbot-wake"]'
+# The nightly suite is not a PR bar. A failed or cancelled run on this SHA
+# must not hold the preview deploy.
+EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge", "lupe-bugbot-wake", "E2E full suite (nightly)", "Decide whether to run nightly e2e"]'
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 

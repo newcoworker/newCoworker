@@ -5,7 +5,8 @@ import { formatFlowAnswerNote } from "../../supabase/functions/_shared/ai_flows/
 import { REASONING_MARKER } from "../../supabase/functions/_shared/reply_reasoning";
 import {
   SMS_TIME_HONESTY_LINE,
-  SMS_TIMEZONE_LINE
+  SMS_TIMEZONE_LINE,
+  SMS_UNKNOWN_TIMEZONE_LINE
 } from "../../supabase/functions/_shared/sms_prompt_lines";
 import {
   enqueueSmsJob,
@@ -173,6 +174,9 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     // The timezone rule rides EVERY customer preamble (KYP/Ayanna Jul 20
     // 2026: a "3:00 PM" with no timezone no-showed a Central-time lead).
     expect(system?.content).toContain(SMS_TIMEZONE_LINE);
+    // seedBusiness leaves businesses.timezone null, so the explicit
+    // unknown-zone fact rides the preamble. A set timezone must not.
+    expect(system?.content).toContain(SMS_UNKNOWN_TIMEZONE_LINE);
     // The passed-window rule rides every customer preamble too (Amy/Kolton
     // Jul 31 2026: "today between 10am-2pm" promised at 8:03 PM).
     expect(system?.content).toContain(SMS_TIME_HONESTY_LINE);
