@@ -98,6 +98,17 @@ describe("db/notifications", () => {
     })).rejects.toThrow("insertNotification");
   });
 
+  it("getNotifications rewrites a reason code before the dashboard shows it", async () => {
+    const limit = vi.fn().mockResolvedValue({
+      data: [{ ...MOCK_NOTIF, summary: 'They said: "customer_called"' }],
+      error: null
+    });
+    const db = { ...mockDb(), limit };
+    const result = await getNotifications("biz-uuid-1", 20, db as never);
+    expect(result[0].summary).toContain("They called");
+    expect(result[0].summary).not.toMatch(/\bcustomer_called\b/);
+  });
+
   it("getNotifications returns array", async () => {
     const limit = vi.fn().mockResolvedValue({ data: [MOCK_NOTIF], error: null });
     const db = { ...mockDb(), limit };

@@ -312,6 +312,18 @@ describe("intakeSystemInstruction", () => {
 });
 
 describe("composeIntakeLeadSms", () => {
+  it("does not send a flow reason code in a captured field", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw",
+      lead: { name: "Pat", notes: "customer_called" },
+      transferFromE164: "",
+      transcript: "AI: Hi",
+      maxChars: 3000
+    });
+    expect(text).not.toMatch(/\bcustomer_called\b/);
+    expect(text).toContain("They called. A summary of what they said is not available yet.");
+  });
+
   it("includes a generic header, captured fields, transfer line, and transcript", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw",

@@ -6,6 +6,7 @@
  */
 
 import { ZOOM_ATTENDANCE_SCOPE_KIND } from "@/lib/bookings/attendance-core";
+import { guardOwnerFacingAlertText } from "../../../supabase/functions/_shared/owner_alert_text";
 import { calendlyReconnectPath } from "@/lib/calendly/reauth-copy";
 import { connectionReconnectPath } from "@/lib/connections/reauth-copy";
 
@@ -351,7 +352,7 @@ export function notificationDetailFields(n: NotificationLike): NotificationDetai
 
   if (n.kind === "do_not_contact") {
     const quote = str(p.quote);
-    if (quote) fields.push({ label: "They said", value: quote });
+    if (quote) fields.push({ label: "They said", value: guardOwnerFacingAlertText(quote) });
     const flows = Array.isArray(p.stopped_flows)
       ? p.stopped_flows.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
       : [];
@@ -382,12 +383,14 @@ export function notificationDetailFields(n: NotificationLike): NotificationDetai
     });
   }
   const activitySummary = str(p.activitySummary);
-  if (activitySummary) fields.push({ label: "Activity", value: activitySummary });
+  if (activitySummary) {
+    fields.push({ label: "Activity", value: guardOwnerFacingAlertText(activitySummary) });
+  }
   // Prefer the untruncated original (notify_team stores it as
   // payload.message) over payload.summary, whose headline copy is capped for
   // the list title and can end mid-thought.
   const detail = str(p.message) ?? str(p.summary);
-  if (detail) fields.push({ label: "Detail", value: detail });
+  if (detail) fields.push({ label: "Detail", value: guardOwnerFacingAlertText(detail) });
   const taskType = str(p.taskType);
   if (taskType) fields.push({ label: "Event", value: taskType.replace(/_/g, " ") });
   const periodKey = str(p.period_key);
