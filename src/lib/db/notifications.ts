@@ -82,7 +82,7 @@ export async function getNotifications(
       order: [{ column: "created_at", ascending: false }],
       limit
     });
-    return (rows ?? []).map(scrubOwnerNotification);
+    return rows.map(scrubOwnerNotification);
   }
   let q = db
     .from("notifications")
