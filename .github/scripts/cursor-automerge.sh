@@ -29,6 +29,64 @@ EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 
+# gh pr merge uses the synchronous GraphQL merge, which rejects a pull
+# request that has another open PR based on it. The asynchronous REST
+# merge is the call GitHub requires for that stack. Squash, direct, and
+# only this PR's current head.
+stack_merge() {
+  local pr="$1"
+  local sha body uuid status i
+  sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq '.headRefOid')
+  if ! body=$(gh api --method PUT \
+      -H "Accept: application/vnd.github+json" \
+      "repos/$REPO/pulls/${pr}/merge-async" \
+      -f merge_method=squash \
+      -f merge_action=direct_merge \
+      -f sha="$sha"); then
+    echo "Asynchronous merge request failed for PR #$pr: $body"
+    return 1
+  fi
+  status=$(printf '%s' "$body" | jq -r '.status // empty')
+  if [ "$status" = "merged" ]; then
+    echo "Merged PR #$pr via asynchronous merge."
+    return 0
+  fi
+  uuid=$(printf '%s' "$body" | jq -r '.details.uuid // .uuid // empty')
+  if [ -z "$uuid" ]; then
+    echo "Asynchronous merge for PR #$pr returned no uuid: $body"
+    return 1
+  fi
+  i=1
+  while [ "$i" -le 10 ]; do
+    if ! body=$(gh api -H "Accept: application/vnd.github+json" \
+        "repos/$REPO/pulls/${pr}/merge-async/${uuid}"); then
+      echo "Could not read asynchronous merge $uuid for PR #$pr: $body"
+      return 1
+    fi
+    status=$(printf '%s' "$body" | jq -r '.status // empty')
+    case "$status" in
+      merged)
+        echo "Merged PR #$pr via asynchronous merge."
+        return 0
+        ;;
+      failed)
+        echo "Asynchronous merge failed for PR #$pr: $body"
+        return 1
+        ;;
+      pending)
+        sleep "${MERGE_RETRY_SLEEP:-2}"
+        ;;
+      *)
+        echo "Unexpected asynchronous merge status for PR #$pr: $body"
+        return 1
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  echo "Asynchronous merge for PR #$pr did not finish."
+  return 1
+}
+
 merge_with_retry() {
   local pr="$1"
   local attempt=1
@@ -46,6 +104,10 @@ merge_with_retry() {
     case "$out" in
       *"Base branch was modified"*|*"try the merge again"*|*"not mergeable"*)
         : # retryable race
+        ;;
+      *"part of a stack"*|*"asynchronous merge REST API"*)
+        stack_merge "$pr"
+        return $?
         ;;
       *)
         echo "Non-retryable merge error; leaving PR #$pr for a human."

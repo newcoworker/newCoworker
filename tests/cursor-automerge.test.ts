@@ -145,6 +145,16 @@ if [[ "\$endpoint" == *"/status" ]]; then
   exit 0
 fi
 
+if [[ "\$endpoint" == *"/merge-async"* ]]; then
+  printf '%s\\n' "$*" >> "$STUB_DIR/merges.txt"
+  if [ -f "$STUB_DIR/merge-async.json" ]; then
+    cat "$STUB_DIR/merge-async.json"
+  else
+    printf '%s\\n' '{"status":"merged","details":{"sha":"merged"}}'
+  fi
+  exit 0
+fi
+
 if [[ "\$endpoint" == *"/pulls" ]]; then
   apply_jq "\$(cat "$STUB_DIR/commit-pulls.json")"
   exit 0
@@ -593,6 +603,22 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/Merge attempt 1\/5/);
     expect(res.out).toMatch(/Merged PR #24 \(attempt 2\/5\)/);
     expect(res.merges).toMatch(/pr merge 24 /);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("squash-merges a stacked PR through the asynchronous merge API", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 27);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
+    );
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/via asynchronous merge/);
+    expect(res.merges).toMatch(/merge-async/);
+    expect(res.merges).toMatch(/merge_method=squash/);
+    expect(res.merges).toMatch(/merge_action=direct_merge/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
