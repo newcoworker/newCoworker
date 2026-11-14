@@ -272,6 +272,10 @@ export async function runOwnerSurfaceTurn(
       | "owner"
       | "customer",
     onTextDelta: args.onTextDelta,
+    // The message being answered is history[lastIndex]. Earlier lines are
+    // how "this one" finds the lead. Including the current text would treat
+    // the teammate's own name as the lead.
+    claimPriorTexts: args.history.slice(0, lastIndex).map((message) => message.content),
     claimCaller:
       speaker.kind === "customer"
         ? undefined
