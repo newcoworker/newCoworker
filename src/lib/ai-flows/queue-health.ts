@@ -31,16 +31,25 @@
  * One sweep holds a three minute lease, longer than the route's 60 second
  * limit, and renews it before sending. An overlap is a skip, not an error.
  * Alerts go through the existing system log and the owner notification
- * dispatcher. One open incident is one alert.
+ * dispatcher. One open incident is one alert. The first and second
+ * incidents in a 24 hour streak are warnings. The third is a system
+ * error. A warning that is still open 2 hours after it opened is
+ * escalated once. Those windows live in incident_severity.ts.
  *
  * KYP Ads is email and dashboard only. SMS and WhatsApp do not reach that
- * owner.
+ * owner. Warning and error use that same routing.
  */
 import { randomUUID } from "node:crypto";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import { queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
+import { healthAlertSummary, queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
+import {
+  nextIncidentStreak,
+  openWarningShouldEscalate,
+  severityForStreak,
+  type IncidentSeverity
+} from "../../../supabase/functions/_shared/incident_severity";
 
 /** Claimable for this long counts as stuck. */
 const QUEUE_STUCK_AFTER_MS = 15 * 60 * 1000;
@@ -106,6 +115,10 @@ type IncidentRow = {
   event_at?: string | null;
   run_id?: string | null;
   alert_run_id?: string | null;
+  alert_level?: string | null;
+  alert_at?: string | null;
+  streak?: number | string | null;
+  opened_at?: string | null;
 };
 
 export type QueueHealthSummary = {
@@ -123,12 +136,22 @@ export type QueueHealthSummary = {
   calendarBursts: number;
   calendarAlerted: number;
   calendarCleared: number;
+  /** Open warnings promoted once because they were still failing after 2 hours. */
+  queueEscalated: number;
+  calendarEscalated: number;
   errors: string[];
 };
 
 type Read<T> = { ok: true; rows: T[] } | { ok: false; error: string };
 
 type QueuePhase = "open" | "pending" | "clear";
+
+type StreakFields = {
+  alertLevel: string | null;
+  alertAt: string | null;
+  streak: number | null;
+  openedAt: string | null;
+};
 
 type QueueIncident = {
   phase: QueuePhase;
@@ -137,7 +160,11 @@ type QueueIncident = {
   eventAt: string | null;
   runId: string | null;
   alertRunId: string | null;
-};
+} & StreakFields;
+
+type CalendarIncident = {
+  phase: "open" | "clear";
+} & StreakFields;
 
 type ConfirmedRun = { claimAt: string; reason: "age" | "reclaims"; reclaims: number | null };
 
@@ -157,12 +184,26 @@ async function readRpc<T>(db: Db, fn: string, args: Record<string, unknown>): Pr
   }
 }
 
-function calendarIncidents(rows: IncidentRow[]): Map<string, "open" | "clear"> {
-  const out = new Map<string, "open" | "clear">();
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function streakFields(row: IncidentRow): StreakFields {
+  return {
+    alertLevel: textOrNull(row.alert_level),
+    alertAt: textOrNull(row.alert_at),
+    streak: finiteNumber(row.streak),
+    openedAt: textOrNull(row.opened_at)
+  };
+}
+
+function calendarIncidents(rows: IncidentRow[]): Map<string, CalendarIncident> {
+  const out = new Map<string, CalendarIncident>();
   for (const row of rows) {
     if (row.kind !== "calendar" || typeof row.business_id !== "string") continue;
-    if (row.event === CALENDAR_BURST_EVENT) out.set(row.business_id, "open");
-    else if (typeof row.event === "string") out.set(row.business_id, "clear");
+    const phase = row.event === CALENDAR_BURST_EVENT ? "open" : typeof row.event === "string" ? "clear" : null;
+    if (!phase) continue;
+    out.set(row.business_id, { phase, ...streakFields(row) });
   }
   return out;
 }
@@ -191,7 +232,8 @@ function queueIncidents(rows: IncidentRow[]): Map<string, QueueIncident> {
       alertMinutes: finiteNumber(row.alert_minutes),
       eventAt: typeof row.event_at === "string" && row.event_at ? row.event_at : null,
       runId: typeof row.run_id === "string" && row.run_id ? row.run_id : null,
-      alertRunId: typeof row.alert_run_id === "string" && row.alert_run_id ? row.alert_run_id : null
+      alertRunId: typeof row.alert_run_id === "string" && row.alert_run_id ? row.alert_run_id : null,
+      ...streakFields(row)
     });
   }
   return out;
@@ -205,6 +247,69 @@ function ageMinutes(claimAt: string, nowMs: number): number | null {
 
 function emailOnly(businessId: string): boolean {
   return businessId === KYP_ADS_BUSINESS_ID;
+}
+
+type PageArgs = {
+  businessId: string;
+  kind: "aiflow_queue_stuck" | "aiflow_calendar_precheck_burst";
+  event: string;
+  sentence: string;
+  escalation: string;
+  severity: IncidentSeverity;
+  escalated: boolean;
+  emailKind: "queue" | "calendar" | "reclaim";
+  amount: number;
+  ctaPath: string;
+  streak: number;
+  openedAt: string;
+  logPayload: Record<string, unknown>;
+  errorLabel: string;
+};
+
+/** Notify, then log. A failed notify does not log, so the next sweep retries. */
+async function pageIncident(args: PageArgs): Promise<string | null> {
+  const summaryText = healthAlertSummary(
+    args.sentence,
+    args.escalation,
+    args.severity,
+    args.escalated
+  );
+  const severityPayload = {
+    severity: args.severity,
+    streak: args.streak,
+    ...(args.escalated ? { escalated: true } : {})
+  };
+  try {
+    await dispatchUrgentNotification({
+      businessId: args.businessId,
+      summary: summaryText,
+      kind: args.kind,
+      ctaPath: args.ctaPath,
+      emailAndDashboardOnly: emailOnly(args.businessId),
+      payload: severityPayload,
+      emailTemplate: (locale) =>
+        queueHealthEmail(args.emailKind, locale, args.amount, args.severity, args.escalated)
+    });
+  } catch (err) {
+    return `${args.errorLabel} ${args.businessId}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  await recordSystemLog({
+    businessId: args.businessId,
+    source: "aiflow",
+    level: args.severity,
+    event: args.event,
+    message: summaryText,
+    payload: {
+      ...args.logPayload,
+      ...severityPayload,
+      opened_at: args.openedAt
+    }
+  });
+  return null;
+}
+
+function storedStreak(streak: number | null): number {
+  return typeof streak === "number" && streak >= 1 ? streak : 1;
 }
 
 /**
@@ -292,6 +397,8 @@ export async function sweepQueueHealth(opts?: {
     calendarBursts: 0,
     calendarAlerted: 0,
     calendarCleared: 0,
+    queueEscalated: 0,
+    calendarEscalated: 0,
     errors
   };
 
@@ -413,9 +520,12 @@ async function runQueueHealthSweep(
       const incident = queueState.get(row.businessId);
       const reclaiming = found.reason === "reclaims";
       const reclaimCount = found.reclaims ?? QUEUE_RECLAIM_ALERT_AFTER;
-      const summaryText = reclaiming
+      const sentence = reclaiming
         ? `An automation has been restarted ${reclaimCount} times and still has not finished.`
         : `The oldest queued automation has been ready for ${minutes} minutes.`;
+      const escalation = reclaiming
+        ? `An automation has been restarted ${reclaimCount} times and is still restarting.`
+        : `The oldest queued automation has been ready for ${minutes} minutes and has not started.`;
       const payload = {
         run_id: row.runId,
         claim_at: found.claimAt,
@@ -426,7 +536,37 @@ async function runQueueHealthSweep(
       // A pending log is confirmation 1 of QUEUE_STUCK_CONFIRMATIONS (2)
       // when it names this run or is newer than two sweeps. A cleared
       // incident starts over. Raising the constant past 2 needs a richer counter.
-      if (incident?.phase === "open") continue;
+      // An open warning that is still stuck after 2 hours is escalated once.
+      if (incident?.phase === "open") {
+        const openedAt = incident.openedAt ?? incident.alertAt;
+        if (
+          openedAt &&
+          openWarningShouldEscalate({ nowMs, level: incident.alertLevel, openedAt })
+        ) {
+          const failure = await pageIncident({
+            businessId: row.businessId,
+            kind: "aiflow_queue_stuck",
+            event: QUEUE_STUCK_EVENT,
+            sentence,
+            escalation,
+            severity: "error",
+            escalated: true,
+            emailKind: reclaiming ? "reclaim" : "queue",
+            amount: reclaiming ? reclaimCount : minutes,
+            ctaPath: "/dashboard/aiflows",
+            streak: storedStreak(incident.streak),
+            openedAt,
+            logPayload: payload,
+            errorLabel: "queue alert"
+          });
+          if (failure) {
+            errors.push(failure);
+            continue;
+          }
+          summary.queueEscalated += 1;
+        }
+        continue;
+      }
       if (!incident || incident.phase !== "pending" || !pendingConfirms(incident, row.runId, nowMs)) {
         await recordSystemLog({
           businessId: row.businessId,
@@ -455,30 +595,31 @@ async function runQueueHealthSweep(
         summary.queueSuppressed += 1;
         continue;
       }
-      try {
-        await dispatchUrgentNotification({
-          businessId: row.businessId,
-          summary: summaryText,
-          kind: "aiflow_queue_stuck",
-          ctaPath: "/dashboard/aiflows",
-          emailAndDashboardOnly: emailOnly(row.businessId),
-          emailTemplate: (locale) =>
-            queueHealthEmail(reclaiming ? "reclaim" : "queue", locale, reclaiming ? reclaimCount : minutes)
-        });
-      } catch (err) {
-        errors.push(
-          `queue alert ${row.businessId}: ${err instanceof Error ? err.message : String(err)}`
-        );
+      const streak = nextIncidentStreak({
+        nowMs,
+        previousOpenedAt: incident.openedAt ?? incident.alertAt,
+        previousStreak: incident.streak
+      });
+      const failure = await pageIncident({
+        businessId: row.businessId,
+        kind: "aiflow_queue_stuck",
+        event: QUEUE_STUCK_EVENT,
+        sentence,
+        escalation,
+        severity: severityForStreak(streak),
+        escalated: false,
+        emailKind: reclaiming ? "reclaim" : "queue",
+        amount: reclaiming ? reclaimCount : minutes,
+        ctaPath: "/dashboard/aiflows",
+        streak,
+        openedAt: now.toISOString(),
+        logPayload: payload,
+        errorLabel: "queue alert"
+      });
+      if (failure) {
+        errors.push(failure);
         continue;
       }
-      await recordSystemLog({
-        businessId: row.businessId,
-        source: "aiflow",
-        level: "error",
-        event: QUEUE_STUCK_EVENT,
-        message: summaryText,
-        payload
-      });
       summary.queueAlerted += 1;
     }
     for (const [businessId, incident] of queueState) {
@@ -516,35 +657,68 @@ async function runQueueHealthSweep(
       if (!Number.isFinite(count)) continue;
       burstIds.add(row.business_id);
       summary.calendarBursts += 1;
-      if (calendarState.get(row.business_id) === "open") continue;
-      const summaryText = `Calendar checks failed ${count} times in the last hour.`;
-      try {
-        await dispatchUrgentNotification({
-          businessId: row.business_id,
-          summary: summaryText,
-          kind: "aiflow_calendar_precheck_burst",
-          ctaPath: "/dashboard/integrations",
-          emailAndDashboardOnly: emailOnly(row.business_id),
-          emailTemplate: (locale) => queueHealthEmail("calendar", locale, count)
-        });
-      } catch (err) {
-        errors.push(
-          `calendar alert ${row.business_id}: ${err instanceof Error ? err.message : String(err)}`
-        );
+      const incident = calendarState.get(row.business_id);
+      const sentence = `Calendar checks failed ${count} times in the last hour.`;
+      const escalation = `Calendar checks failed ${count} times in the last hour and are still failing.`;
+      if (incident?.phase === "open") {
+        const openedAt = incident.openedAt ?? incident.alertAt;
+        if (
+          openedAt &&
+          openWarningShouldEscalate({ nowMs, level: incident.alertLevel, openedAt })
+        ) {
+          const failure = await pageIncident({
+            businessId: row.business_id,
+            kind: "aiflow_calendar_precheck_burst",
+            event: CALENDAR_BURST_EVENT,
+            sentence,
+            escalation,
+            severity: "error",
+            escalated: true,
+            emailKind: "calendar",
+            amount: count,
+            ctaPath: "/dashboard/integrations",
+            streak: storedStreak(incident.streak),
+            openedAt,
+            logPayload: { failure_count: count },
+            errorLabel: "calendar alert"
+          });
+          if (failure) {
+            errors.push(failure);
+            continue;
+          }
+          summary.calendarEscalated += 1;
+        }
         continue;
       }
-      await recordSystemLog({
-        businessId: row.business_id,
-        source: "aiflow",
-        level: "error",
-        event: CALENDAR_BURST_EVENT,
-        message: summaryText,
-        payload: { failure_count: count }
+      const streak = nextIncidentStreak({
+        nowMs,
+        previousOpenedAt: incident?.openedAt ?? incident?.alertAt ?? null,
+        previousStreak: incident?.streak ?? null
       });
+      const failure = await pageIncident({
+        businessId: row.business_id,
+        kind: "aiflow_calendar_precheck_burst",
+        event: CALENDAR_BURST_EVENT,
+        sentence,
+        escalation,
+        severity: severityForStreak(streak),
+        escalated: false,
+        emailKind: "calendar",
+        amount: count,
+        ctaPath: "/dashboard/integrations",
+        streak,
+        openedAt: now.toISOString(),
+        logPayload: { failure_count: count },
+        errorLabel: "calendar alert"
+      });
+      if (failure) {
+        errors.push(failure);
+        continue;
+      }
       summary.calendarAlerted += 1;
     }
     for (const [businessId, state] of calendarState) {
-      if (state !== "open" || burstIds.has(businessId)) continue;
+      if (state.phase !== "open" || burstIds.has(businessId)) continue;
       await recordSystemLog({
         businessId,
         source: "aiflow",
