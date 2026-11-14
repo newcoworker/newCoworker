@@ -443,6 +443,13 @@ describe("handling instructions win over escalation lines", () => {
     });
     expect(paymentAndReschedule).toContain("https://calendly.com/reschedulings/pay");
     expect(paymentAndReschedule).toMatch(/handoff flag is true/);
+    const discountAndReschedule = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule, and can I get a discount?",
+      rescheduleUrl: "https://calendly.com/reschedulings/discount"
+    });
+    expect(discountAndReschedule).toMatch(/handoff flag is true/);
+    expect(discountAndReschedule).toMatch(/call notify_team for that other part/);
     expect(
       directHandlingTurnLine({
         identityMd: KYP_HANDLING,

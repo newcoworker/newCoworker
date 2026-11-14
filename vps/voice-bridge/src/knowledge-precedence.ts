@@ -232,19 +232,21 @@ function scrubDirectWords(
   return { text: next, changed: true };
 }
 
+/** Topics that still go to the owner when a booking change is handled directly. */
+const OWNER_TOPIC_RE =
+  /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/;
+
 /**
  * A line whose only job is to escalate a situation the authority handles.
- * A line that also says to believe the client, that still names a dispute,
- * a price, or an upset client, or that keeps any other list item after the
- * handled words are removed, is rewritten instead of dropped.
+ * A line that also says to believe the client, that still names an owner
+ * topic, or that keeps any other list item after the handled words are
+ * removed, is rewritten instead of dropped.
  */
 function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituation>): boolean {
   const lower = line.toLowerCase();
   if (!/\bescalat|\bhand off\b|\bhandoff\b/.test(lower)) return false;
   if (/\bbelieve\b|\bapolog|\bfix it\b|\bnever say\b|\bsend\b|\bcancel the\b/.test(lower)) return false;
-  if (/\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/.test(lower)) {
-    return false;
-  }
+  if (OWNER_TOPIC_RE.test(lower)) return false;
   const mentionsReschedule = /\breschedul/.test(lower);
   const mentionsCancel = /\bcancel/.test(lower);
   if (!mentionsReschedule && !mentionsCancel) return false;
@@ -416,9 +418,7 @@ export function directHandlingTurnLine(args: {
 
 /** True when the same text also needs an owner, even if a booking change is handled. */
 function inboundAlsoNeedsEscalation(text: string): boolean {
-  return /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b/.test(
-    text.toLowerCase()
-  );
+  return OWNER_TOPIC_RE.test(text.toLowerCase());
 }
 
 // "reschedule" and "rescheduling" are requests. "rescheduled" is past tense.
