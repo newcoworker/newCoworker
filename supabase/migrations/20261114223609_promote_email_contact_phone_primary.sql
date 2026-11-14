@@ -61,7 +61,22 @@ begin
     raise exception 'promote_email_contact_to_phone: email key is required';
   end if;
 
-  -- Lock in key order so two promotions cannot deadlock.
+  -- Advisory locks before any row lock. '+' sorts before 'email:', so the
+  -- phone row is locked first below. record_customer_interaction takes the
+  -- same phone advisory lock before its alias update, which already holds
+  -- the email row. Without the shared advisory lock those two orders
+  -- deadlock: inbound waits on the phone row, and a promotion that already
+  -- owns the phone row waits on the email row.
+  perform pg_advisory_xact_lock(
+    hashtext('promote_email_contact_to_phone'),
+    hashtext(p_business_id::text || ':' || least(p_email_key, p_phone))
+  );
+  perform pg_advisory_xact_lock(
+    hashtext('promote_email_contact_to_phone'),
+    hashtext(p_business_id::text || ':' || greatest(p_email_key, p_phone))
+  );
+
+  -- Row locks in the same key order as the advisory locks.
   if p_email_key < p_phone then
     select * into v_email from public.contacts
       where business_id = p_business_id and customer_e164 = p_email_key
@@ -355,6 +370,15 @@ declare
 begin
   if p_channel not in ('sms', 'voice', 'dashboard', 'email', 'webchat', 'messenger', 'whatsapp', 'booking_page') then
     raise exception 'record_customer_interaction: invalid channel %', p_channel;
+  end if;
+
+  -- Same phone advisory lock as promote_email_contact_to_phone, taken before
+  -- the alias update locks an email-keyed row. See that function.
+  if p_customer_e164 ~ '^\+[1-9][0-9]{6,15}$' then
+    perform pg_advisory_xact_lock(
+      hashtext('promote_email_contact_to_phone'),
+      hashtext(p_business_id::text || ':' || p_customer_e164)
+    );
   end if;
 
   -- Alias resolution first: an interaction from a merged-away number must bump
