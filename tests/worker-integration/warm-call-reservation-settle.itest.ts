@@ -150,9 +150,11 @@ describe("finished warm-call reservations settle", () => {
 
     const { data, error } = await db.rpc("voice_sweep_finished_reservations");
     if (error) throw new Error(`sweep: ${error.message}`);
-    const ids = (data as { ids: string[] }).ids;
+    const body = data as { ids: string[]; unsettled_ids: string[] };
+    const ids = body.ids;
     expect(ids).toContain(doneId);
     expect(ids).toContain(endedMediaId);
+    expect(body.unsettled_ids).toEqual(expect.not.arrayContaining([doneId, endedMediaId]));
     expect(ids).not.toContain(agedGrantId);
     expect(ids).not.toContain(longCallId);
     expect(ids).not.toContain(liveId);
@@ -195,8 +197,13 @@ describe("finished warm-call reservations settle", () => {
       p_sms_stale: "15 minutes"
     });
     if (error) throw new Error(`maintenance: ${error.message}`);
-    const ids = (data as { finished_reservation_ids: string[] }).finished_reservation_ids;
+    const summary = data as {
+      finished_reservation_ids: string[];
+      unsettled_reservation_ids: string[];
+    };
+    const ids = summary.finished_reservation_ids;
     expect(ids).toContain(callControlId);
+    expect(summary.unsettled_reservation_ids).not.toContain(callControlId);
     expect(await stateOf(db, callControlId)).toBe("settled");
   });
 });
