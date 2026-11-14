@@ -103,7 +103,6 @@ declare
   v_anchor public.sms_inbound_jobs%rowtype;
   v_prev timestamptz;
   v_not_before timestamptz;
-  v_processing boolean;
 begin
   if p_customer_e164 is null or btrim(p_customer_e164) = '' or p_job_id is null then
     return null;
@@ -135,32 +134,10 @@ begin
     return null;
   end if;
 
-  select exists (
-    select 1
-    from public.sms_inbound_jobs
-    where business_id = p_business_id
-      and customer_e164 = p_customer_e164
-      and status = 'processing'
-      and deleted_at is null
-      and staff_kind is null
-  ) into v_processing;
-
-  if v_processing then
-    -- The in-flight reply owns the earlier texts. This message waits out
-    -- its own quiet window, measured from its insert time.
-    v_not_before := least(
-      v_trigger.created_at + interval '60 seconds',
-      v_trigger.created_at + interval '12 seconds'
-    );
-    update public.sms_inbound_jobs
-    set
-      reply_not_before = greatest(coalesce(reply_not_before, v_not_before), v_not_before),
-      updated_at = pg_catalog.now()
-    where id = v_trigger.id
-      and status = 'pending';
-    return v_not_before;
-  end if;
-
+  -- A job already processing is not pending, so it is not the anchor and
+  -- is not moved. Follow-ups that arrive during that reply still share
+  -- one window with each other. Stamping each of them on itself made
+  -- close treat the next bubble as a separate turn.
   select * into v_anchor
   from public.sms_inbound_jobs
   where business_id = p_business_id

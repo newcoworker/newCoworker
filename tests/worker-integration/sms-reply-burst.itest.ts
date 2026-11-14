@@ -381,18 +381,23 @@ describe("concurrency: one worker owns the burst", () => {
     expect((await getSmsJob(db, done)).status).toBe("done");
   });
 
-  it("a processing job gives the new text its own window and does not move the in-flight row", async () => {
+  it("follow-ups during an in-flight reply share one window and do not move that row", async () => {
     const biz = await seedBusiness(db, "IT sms burst processing slide");
     const inflight = await seedJob(biz, "How much", {
       status: "processing",
       attempt_count: 1,
       created_at: new Date(Date.now() - 30_000).toISOString()
     });
-    const next = await seedJob(biz, "Very");
-    const stamped = await slide(biz, next);
-    expect(stamped).not.toBeNull();
-    const nextClock = await clock(next);
-    expect(Date.parse(nextClock.reply_not_before ?? "")).toBeGreaterThan(Date.now());
+    const next = await seedJob(biz, "I'm interested");
+    await slide(biz, next);
+    const held = Date.parse((await clock(next)).reply_not_before ?? "");
+    expect(held).toBeGreaterThan(Date.now());
+
+    const later = await seedJob(biz, "Very");
+    await slide(biz, later);
+    const after = Date.parse((await clock(next)).reply_not_before ?? "");
+    expect(after).toBeGreaterThan(held);
+    expect((await clock(later)).reply_not_before).toBeNull();
     expect((await clock(inflight)).reply_not_before).toBeNull();
     expect((await clock(inflight)).status).toBe("processing");
   });
