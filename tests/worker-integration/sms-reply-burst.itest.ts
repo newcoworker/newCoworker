@@ -131,6 +131,30 @@ describe("given Tom Granata's burst", () => {
     expect((await clock(third)).reply_not_before).toBeNull();
   });
 
+  it("unsuppress and slide stamps the window in one call", async () => {
+    const biz = await seedBusiness(db, "IT sms burst unsuppress");
+    const jobId = await seedJob(biz, "How much", {
+      suppress_reply: true,
+      telnyx_event_id: `evt-burst-${biz}`
+    });
+    const { data, error } = await db.rpc("unsuppress_and_slide_sms_reply", {
+      p_business_id: biz,
+      p_telnyx_event_id: `evt-burst-${biz}`,
+      p_customer_e164: TOM
+    });
+    if (error) throw new Error(error.message);
+    expect(data).not.toBeNull();
+    const row = await clock(jobId);
+    expect(Date.parse(row.reply_not_before ?? "")).toBeGreaterThan(Date.now());
+    const { data: flag, error: flagErr } = await db
+      .from("sms_inbound_jobs")
+      .select("suppress_reply")
+      .eq("id", jobId)
+      .single();
+    if (flagErr) throw new Error(flagErr.message);
+    expect((flag as { suppress_reply: boolean }).suppress_reply).toBe(false);
+  });
+
   it("a text outside the 12 second chain does not delay the first reply", async () => {
     const biz = await seedBusiness(db, "IT sms burst separate");
     const anchorAt = new Date(Date.now() - 30_000);

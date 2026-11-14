@@ -6346,7 +6346,19 @@ serve(async (req: Request) => {
           p_telnyx_event_id: eventId,
           p_customer_e164: from
         });
-        if (slideErr) console.error("unsuppress_and_slide_sms_reply", slideErr);
+        if (slideErr) {
+          // The RPC rolls back, so suppress_reply would stay true and this
+          // text would never be answered. Fall open to a reply with no
+          // quiet window rather than silence.
+          console.error("unsuppress_and_slide_sms_reply", slideErr);
+          const { error: unsuppressErr } = await supabase
+            .from("sms_inbound_jobs")
+            .update({ suppress_reply: false })
+            .eq("business_id", businessId)
+            .eq("telnyx_event_id", eventId)
+            .eq("status", "pending");
+          if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
+        }
       } else {
         const { error: unsuppressErr } = await supabase
           .from("sms_inbound_jobs")

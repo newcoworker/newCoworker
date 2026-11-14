@@ -233,17 +233,49 @@ as $$
 declare
   v_id uuid;
 begin
-  update public.sms_inbound_jobs
-  set
-    suppress_reply = false,
-    updated_at = pg_catalog.now()
+  select id into v_id
+  from public.sms_inbound_jobs
   where business_id = p_business_id
     and telnyx_event_id = p_telnyx_event_id
     and status = 'pending'
     and deleted_at is null
-  returning id into v_id;
+  order by created_at, id
+  limit 1;
 
-  if v_id is null or p_customer_e164 is null or btrim(p_customer_e164) = '' then
+  if v_id is null then
+    return null;
+  end if;
+
+  -- Lock the contact's open jobs in (created_at, id) order BEFORE updating
+  -- the trigger row. Updating first locked that row out of order, and
+  -- slide_sms_reply_window then waited on an older row another transaction
+  -- already held: a deadlock, and the rolled-back update left suppress_reply
+  -- true so the customer got no reply.
+  if p_customer_e164 is not null and btrim(p_customer_e164) <> '' then
+    perform 1
+    from public.sms_inbound_jobs
+    where business_id = p_business_id
+      and customer_e164 = p_customer_e164
+      and status in ('pending', 'processing')
+      and deleted_at is null
+    order by created_at, id
+    for update;
+  else
+    perform 1
+    from public.sms_inbound_jobs
+    where id = v_id
+    for update;
+  end if;
+
+  update public.sms_inbound_jobs
+  set
+    suppress_reply = false,
+    updated_at = pg_catalog.now()
+  where id = v_id
+    and status = 'pending'
+    and deleted_at is null;
+
+  if p_customer_e164 is null or btrim(p_customer_e164) = '' then
     return null;
   end if;
 
