@@ -382,4 +382,210 @@ describe("usage allowance meter (SQL)", () => {
     expect(charges).toHaveLength(1);
     expect(Number((charges?.[0] as { units: number }).units)).toBe(2_000_000);
   });
+
+  it("settles BA Fitness prior overflow to 2818767 and leaves Amy Laidlaw at 5000000", async () => {
+    const windowStart = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+    windowStart.setUTCHours(12, 0, 0, 0);
+    const prior = new Date(windowStart.getTime() - 30 * 24 * 3600 * 1000);
+    const older = new Date(prior.getTime() - 20 * 24 * 3600 * 1000);
+    const past = "2020-01-01T00:00:00.000Z";
+
+    async function anchor(name: string): Promise<string> {
+      const id = await seedBusiness(db, name);
+      const { error } = await db.from("subscriptions").insert({
+        id: randomUUID(),
+        business_id: id,
+        tier: "standard",
+        status: "active",
+        stripe_subscription_id: `sub_${randomUUID()}`,
+        stripe_current_period_start: windowStart.toISOString()
+      });
+      if (error) throw new Error(error.message);
+      return id;
+    }
+
+    const ba = await anchor("Settle BA Fitness replay");
+    const { error: baSpendErr } = await db.from("owner_chat_model_spend").insert([
+      { business_id: ba, period_start: older.toISOString(), spend_micros: 10_671, turn_count: 1 },
+      { business_id: ba, period_start: prior.toISOString(), spend_micros: 22_181_233, turn_count: 1 },
+      {
+        business_id: ba,
+        period_start: windowStart.toISOString(),
+        spend_micros: 10_018_535,
+        turn_count: 1
+      }
+    ]);
+    if (baSpendErr) throw new Error(baSpendErr.message);
+    const firstGrant = `cs_ba_first_${ba}`;
+    const secondGrant = `cs_ba_second_${ba}`;
+    const { error: baGrantErr } = await db.from("chat_spend_credit_grants").insert([
+      {
+        business_id: ba,
+        stripe_checkout_session_id: firstGrant,
+        credit_micros_purchased: 5_000_000,
+        credit_micros: 5_000_000,
+        purchased_at: new Date(prior.getTime() + 5 * 24 * 3600 * 1000).toISOString(),
+        expires_at: past
+      },
+      {
+        business_id: ba,
+        stripe_checkout_session_id: secondGrant,
+        credit_micros_purchased: 10_000_000,
+        credit_micros: 10_000_000,
+        purchased_at: new Date(prior.getTime() + 7 * 24 * 3600 * 1000).toISOString(),
+        expires_at: past
+      }
+    ]);
+    if (baGrantErr) throw new Error(baGrantErr.message);
+
+    const amy = await anchor("Settle Amy Laidlaw replay");
+    const { error: amySpendErr } = await db.from("owner_chat_model_spend").insert([
+      { business_id: amy, period_start: older.toISOString(), spend_micros: 6_056_128, turn_count: 1 },
+      { business_id: amy, period_start: prior.toISOString(), spend_micros: 9_833_621, turn_count: 1 },
+      {
+        business_id: amy,
+        period_start: windowStart.toISOString(),
+        spend_micros: 2_551_018,
+        turn_count: 1
+      }
+    ]);
+    if (amySpendErr) throw new Error(amySpendErr.message);
+    const amyGrant = `pi_amy_${amy}`;
+    const { error: amyGrantErr } = await db.from("chat_spend_credit_grants").insert({
+      business_id: amy,
+      stripe_checkout_session_id: amyGrant,
+      credit_micros_purchased: 5_000_000,
+      credit_micros: 5_000_000,
+      purchased_at: new Date(prior.getTime() + 2 * 24 * 3600 * 1000).toISOString(),
+      expires_at: new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString()
+    });
+    if (amyGrantErr) throw new Error(amyGrantErr.message);
+
+    const { error: clearErr } = await db.rpc("clear_additional_pack_expiry");
+    if (clearErr) throw new Error(clearErr.message);
+    const { error: settleErr } = await db.rpc("settle_chat_prior_overflow");
+    if (settleErr) throw new Error(settleErr.message);
+
+    const { data: baRows, error: baReadErr } = await db
+      .from("chat_spend_credit_grants")
+      .select("stripe_checkout_session_id, credit_micros, expires_at")
+      .eq("business_id", ba);
+    if (baReadErr) throw new Error(baReadErr.message);
+    const baBySession = new Map(
+      (
+        baRows as Array<{
+          stripe_checkout_session_id: string;
+          credit_micros: number;
+          expires_at: string | null;
+        }>
+      ).map((row) => [row.stripe_checkout_session_id, row])
+    );
+    expect(Number(baBySession.get(firstGrant)?.credit_micros)).toBe(0);
+    expect(baBySession.get(firstGrant)?.expires_at).toBeNull();
+    expect(Number(baBySession.get(secondGrant)?.credit_micros)).toBe(2_818_767);
+    expect(baBySession.get(secondGrant)?.expires_at).toBeNull();
+
+    const { data: baActive, error: baActiveErr } = await db.rpc("chat_active_credit_micros", {
+      p_business_id: ba
+    });
+    if (baActiveErr) throw new Error(baActiveErr.message);
+    expect(Number(baActive)).toBe(2_818_767);
+
+    const { data: snap, error: snapErr } = await db.rpc("usage_allowance_snapshot", {
+      p_business_id: ba,
+      p_resource: "chat"
+    });
+    if (snapErr) throw new Error(snapErr.message);
+    const shot = snap as {
+      overage_units: number;
+      pack_used: number;
+      packs: Array<{ remaining: number }>;
+    };
+    expect(Number(shot.overage_units)).toBe(0);
+    expect(Number(shot.pack_used)).toBe(18_535);
+    expect(shot.packs.reduce((sum, pack) => sum + Number(pack.remaining), 0)).toBe(2_818_767);
+
+    const { data: amyRow, error: amyReadErr } = await db
+      .from("chat_spend_credit_grants")
+      .select("credit_micros")
+      .eq("stripe_checkout_session_id", amyGrant)
+      .single();
+    if (amyReadErr) throw new Error(amyReadErr.message);
+    expect(Number((amyRow as { credit_micros: number }).credit_micros)).toBe(5_000_000);
+    const { data: amyActive, error: amyActiveErr } = await db.rpc("chat_active_credit_micros", {
+      p_business_id: amy
+    });
+    if (amyActiveErr) throw new Error(amyActiveErr.message);
+    expect(Number(amyActive)).toBe(5_000_000);
+
+    const { error: againErr } = await db.rpc("settle_chat_prior_overflow");
+    if (againErr) throw new Error(againErr.message);
+    const { data: baAgain, error: againReadErr } = await db.rpc("chat_active_credit_micros", {
+      p_business_id: ba
+    });
+    if (againReadErr) throw new Error(againReadErr.message);
+    expect(Number(baAgain)).toBe(2_818_767);
+  });
+
+  it("drops closed-window pack use from the fuse and does not pay that overflow twice", async () => {
+    const id = await seedBusiness(db, "Settle closed window");
+    const windowStart = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+    windowStart.setUTCHours(12, 0, 0, 0);
+    const prior = new Date(windowStart.getTime() - 40 * 24 * 3600 * 1000).toISOString();
+    const { error: subErr } = await db.from("subscriptions").insert({
+      id: randomUUID(),
+      business_id: id,
+      tier: "standard",
+      status: "active",
+      stripe_subscription_id: `sub_${randomUUID()}`,
+      stripe_current_period_start: windowStart.toISOString()
+    });
+    if (subErr) throw new Error(subErr.message);
+
+    const sessionId = `cs_${randomUUID()}`;
+    const { error: grantErr } = await db.rpc("apply_chat_credit_grant_from_checkout", {
+      p_business_id: id,
+      p_checkout_session_id: sessionId,
+      p_credit_micros: 5_000_000,
+      p_expires_at: null
+    });
+    if (grantErr) throw new Error(grantErr.message);
+
+    const { error: spendErr } = await db.rpc("owner_chat_record_spend", {
+      p_business_id: id,
+      p_period_start: prior,
+      p_cost_micros: 12_000_000,
+      p_cap_micros: 15_000_000
+    });
+    if (spendErr) throw new Error(spendErr.message);
+
+    const { data: active, error: activeErr } = await db.rpc("chat_active_credit_micros", {
+      p_business_id: id
+    });
+    if (activeErr) throw new Error(activeErr.message);
+    expect(Number(active)).toBe(3_000_000);
+
+    const { data: stored, error: storedErr } = await db
+      .from("chat_spend_credit_grants")
+      .select("credit_micros")
+      .eq("stripe_checkout_session_id", sessionId)
+      .single();
+    if (storedErr) throw new Error(storedErr.message);
+    expect(Number((stored as { credit_micros: number }).credit_micros)).toBe(5_000_000);
+
+    const { error: settleErr } = await db.rpc("settle_chat_prior_overflow");
+    if (settleErr) throw new Error(settleErr.message);
+    const { data: after, error: afterErr } = await db
+      .from("chat_spend_credit_grants")
+      .select("credit_micros")
+      .eq("stripe_checkout_session_id", sessionId)
+      .single();
+    if (afterErr) throw new Error(afterErr.message);
+    expect(Number((after as { credit_micros: number }).credit_micros)).toBe(5_000_000);
+    const { data: activeAfter, error: activeAfterErr } = await db.rpc("chat_active_credit_micros", {
+      p_business_id: id
+    });
+    if (activeAfterErr) throw new Error(activeAfterErr.message);
+    expect(Number(activeAfter)).toBe(3_000_000);
+  });
 });

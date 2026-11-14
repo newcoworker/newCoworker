@@ -28,8 +28,18 @@ plan allowance resets. `clear_additional_pack_expiry()` clears a date when
 the grant is not voided and still has unused balance. It does not increase
 remaining. A spent grant (remaining 0) and a voided grant are left alone.
 An already-expired grant that still has leftover units becomes spendable
-again, because the old filter only hid that leftover. A new AI pack still
-pays older windows' uncovered overflow first.
+again, because the old filter only hid that leftover. Clearing the date does
+not by itself make the raw `credit_micros` the spendable balance. A new AI
+pack pays older windows' uncovered overflow first
+(`chat_pay_down_prior_overflow`, oldest window first, oldest grant first).
+`settle_chat_prior_overflow()` runs that for grants that already exist, so a
+past window's overflow is taken out of `credit_micros`. BA Fitness's Sep 18
+2026 spend of 22,181,233 against a $10 plan leaves 2,818,767 of the $15 pack
+spendable. Amy Laidlaw's prior windows are under the plan, so her $5 pack
+stays whole. `chat_active_credit_micros` also drops pack use recorded on a
+charge for a window that has closed. Use in the open window stays in the
+fuse cap. Counting those closed-window charges again inside paydown would
+take the same overflow twice.
 
 Voice already splits included seconds then bonus grants and stores
 `bonus_grant_allocations`. The voice snapshot lists remaining and expiry. It
