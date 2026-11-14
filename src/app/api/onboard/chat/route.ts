@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  persistedBusinessTypeString,
+  persistedCrmString
+} from "@/lib/onboarding/selectionFields";
 import { errorResponse, successResponse, handleRouteError } from "@/lib/api-response";
 import { rateLimitDurable, rateLimitIdentifierFromRequest } from "@/lib/rate-limit";
 import {
@@ -221,12 +225,12 @@ function logServedTurn(params: {
 
 const requestSchema = z.object({
   businessName: z.string().optional(),
-  businessType: z.string().optional(),
+  businessType: persistedBusinessTypeString.optional(),
   ownerName: z.string().optional(),
   phone: z.string().optional(),
   serviceArea: z.string().optional(),
   teamSize: z.string().optional(),
-  crmUsed: z.string().optional(),
+  crmUsed: persistedCrmString.optional(),
   websiteUrl: z.string().optional(),
   // Defense-in-depth cap. The legitimate upstream is
   // `WEBSITE_INGEST_MAX_SUMMARY_CHARS = 8_000`, so 16KB is 2× headroom

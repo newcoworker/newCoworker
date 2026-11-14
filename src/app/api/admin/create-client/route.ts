@@ -3,6 +3,7 @@ import { createBusiness } from "@/lib/db/businesses";
 import { createSubscription } from "@/lib/db/subscriptions";
 import { successResponse, errorResponse, handleRouteError } from "@/lib/api-response";
 import { z } from "zod";
+import { boundedBusinessTypeField } from "@/lib/onboarding/selectionFields";
 
 const schema = z.object({
   name: z.string().min(1),
@@ -10,7 +11,7 @@ const schema = z.object({
   tier: z.enum(["starter", "standard", "enterprise"]),
   // Known slug or free-text custom industry (the modal's "Other" flow);
   // capped to match /api/business/create and /api/account/business-profile.
-  businessType: z.string().trim().max(120).optional(),
+  businessType: boundedBusinessTypeField().optional(),
   ownerName: z.string().optional(),
   phone: z.string().optional(),
   /**
