@@ -6335,12 +6335,39 @@ serve(async (req: Request) => {
         });
 
     if (!(suppressingRunQueued || waitOwnsCoworker)) {
-      await supabase
-        .from("sms_inbound_jobs")
-        .update({ suppress_reply: false })
-        .eq("business_id", businessId)
-        .eq("telnyx_event_id", eventId)
-        .eq("status", "pending");
+      // One transaction: flip suppress_reply and slide the quiet window.
+      // Two calls left a gap where a tick could claim the job with no
+      // reply_not_before and answer the first bubble alone. The event id
+      // finds the row on a webhook retry that did not insert a new job.
+      // A flow that owns the turn never enters here, so a cadence is not held.
+      if (from) {
+        const { error: slideErr } = await supabase.rpc("unsuppress_and_slide_sms_reply", {
+          p_business_id: businessId,
+          p_telnyx_event_id: eventId,
+          p_customer_e164: from
+        });
+        if (slideErr) {
+          // The RPC rolls back, so suppress_reply would stay true and this
+          // text would never be answered. Fall open to a reply with no
+          // quiet window rather than silence.
+          console.error("unsuppress_and_slide_sms_reply", slideErr);
+          const { error: unsuppressErr } = await supabase
+            .from("sms_inbound_jobs")
+            .update({ suppress_reply: false })
+            .eq("business_id", businessId)
+            .eq("telnyx_event_id", eventId)
+            .eq("status", "pending");
+          if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
+        }
+      } else {
+        const { error: unsuppressErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({ suppress_reply: false })
+          .eq("business_id", businessId)
+          .eq("telnyx_event_id", eventId)
+          .eq("status", "pending");
+        if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
+      }
     }
 
     await telemetryRecord(supabase, "sms_inbound_enqueued", { business_id: businessId, event_id: eventId });
