@@ -266,6 +266,12 @@ describe("loadContactTimeline", () => {
     await loadContactTimeline(db, BIZ, LEAD, { excludeInboundJobId: "job-42" });
     const neq = calls.find((c) => c.name === "neq");
     expect(neq?.args).toEqual(["id", "job-42"]);
+    const or = calls.find(
+      (c) => c.table === "sms_inbound_jobs" && c.name === "or"
+    );
+    expect(or?.args).toEqual([
+      "last_error.is.null,last_error.not.eq.coalesced_into:job-42"
+    ]);
   });
 
   it("per-source failures degrade to that source missing, never the whole block", async () => {

@@ -78,7 +78,7 @@ tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # SMS prompt assembly in supabase/functions/_shared (reply_reasoning,
-# sms_prompt_lines, customer_memory_preamble, contact_context,
+# sms_prompt_lines, sms_reply_window, customer_memory_preamble, contact_context,
 # sms_transcript, datetime_line) + the sms-inbound-worker that composes them.
 SMS_TESTS="
 tests/e2e/amy-act-now.e2e.test.ts
@@ -89,6 +89,7 @@ tests/e2e/kyp-timezone-context.e2e.test.ts
 tests/e2e/preferred-name-and-lifecycle.e2e.test.ts
 tests/e2e/reply-reasoning.e2e.test.ts
 tests/e2e/human-request-intent-support.e2e.test.ts
+tests/e2e/sms-burst-reply.e2e.test.ts
 tests/e2e/sms-call-promise.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-human-handoff.e2e.test.ts
@@ -259,6 +260,7 @@ scope_file() {
     supabase/functions/ai-flow-worker/*) add "$FLOW_TESTS" ;;
     supabase/functions/_shared/reply_reasoning* | \
     supabase/functions/_shared/sms_prompt_lines* | \
+    supabase/functions/_shared/sms_reply_window* | \
     supabase/functions/_shared/customer_memory_preamble* | \
     supabase/functions/_shared/contact_context* | \
     supabase/functions/_shared/sms_transcript* | \

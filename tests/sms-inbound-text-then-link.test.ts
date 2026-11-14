@@ -71,6 +71,7 @@ describe("persist inbound before AiFlow trigger eval", () => {
     );
     expect(pendingBlock).toContain("suppress_reply: true");
     expect(webhook).toContain("if (!(suppressingRunQueued || waitOwnsCoworker))");
+    expect(webhook).toContain("unsuppress_and_slide_sms_reply");
     expect(webhook).toContain(".update({ suppress_reply: false })");
     expect(webhook).toContain('.eq("status", "pending")');
   });
