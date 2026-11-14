@@ -2521,7 +2521,8 @@ serve(async (req: Request) => {
               ? directHandlingTurnLine({
                   identityMd,
                   specificInstruction: soulMd,
-                  rescheduleUrl: booking.rescheduleUrl
+                  rescheduleUrl: booking.rescheduleUrl,
+                  inboundText
                 })
               : null;
             keepCalendlyRaw = schedulingLinksStayRaw(`${identityMd}\n${soulMd}`);

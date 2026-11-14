@@ -367,20 +367,26 @@ export function directHandlingTurnLine(args: {
   identityMd: string;
   specificInstruction?: string;
   rescheduleUrl?: string | null;
+  /** When set, the line names only situations this text actually asks about. */
+  inboundText?: string;
 }): string | null {
   const authority = [args.identityMd, args.specificInstruction ?? ""]
     .filter((part) => part.trim())
     .join("\n\n");
   const direct = directHandlingSituations(authority);
-  if (!direct.has("reschedule") && !direct.has("cancellation")) return null;
+  const asked = args.inboundText === undefined ? null : situationsAsked(args.inboundText);
+  const applicable = new Set(
+    [...direct].filter((situation) => asked === null || asked.has(situation))
+  );
+  if (!applicable.has("reschedule") && !applicable.has("cancellation")) return null;
   const named = [
-    direct.has("reschedule") ? "reschedules" : "",
-    direct.has("cancellation") ? "cancellations" : ""
+    applicable.has("reschedule") ? "reschedules" : "",
+    applicable.has("cancellation") ? "cancellations" : ""
   ]
     .filter((part) => part.length > 0)
     .join(" and ");
   const url = (args.rescheduleUrl ?? "").trim();
-  const hasBookingLink = direct.has("reschedule") && /^https?:\/\//i.test(url);
+  const hasBookingLink = applicable.has("reschedule") && /^https?:\/\//i.test(url);
   const linkSentence = hasBookingLink
     ? `This booking's reschedule link is ${url}. Send that exact link in the same reply. A reschedule link lets them pick the new time and updates this booking.`
     : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply. That scheduling link starts a new booking. It does not by itself move an existing one.";
@@ -398,10 +404,25 @@ export function directHandlingTurnLine(args: {
  * The SMS worker then leaves calendly.com intact on that reply.
  */
 /** True when this inbound text is asking to move or drop a booking. */
+function situationsAsked(text: string): Set<DirectSituation> {
+  const lower = text.toLowerCase();
+  const asked = new Set<DirectSituation>();
+  if (
+    /\breschedul/.test(lower) ||
+    /\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower) ||
+    /\b(?:can(?:not|'t)|won'?t|not going to) make\b/.test(lower)
+  ) {
+    asked.add("reschedule");
+  }
+  if (/\bcancel/.test(lower)) asked.add("cancellation");
+  return asked;
+}
+
 export function inboundAsksToChangeBooking(text: string): boolean {
   const lower = text.toLowerCase();
+  if (/\b(?:reschedule|cancellation) policy\b/.test(lower)) return false;
   if (/\breschedul/.test(lower)) return true;
-  if (/\bmove (?:it|my|the|our|this)(?:\s+(?:appointment|booking|call|meeting))?\b/.test(lower)) {
+  if (/\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower)) {
     return true;
   }
   if (

@@ -359,6 +359,20 @@ describe("handling instructions win over escalation lines", () => {
     expect(inboundAsksToChangeBooking("Please cancel the appointment.")).toBe(true);
     expect(inboundAsksToChangeBooking("I need to cancel.")).toBe(true);
     expect(inboundAsksToChangeBooking("Can you move it?")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please move the call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please move my car.")).toBe(false);
+    expect(inboundAsksToChangeBooking("What is your reschedule policy?")).toBe(false);
+    const cancelTenantOnReschedule = directHandlingTurnLine({
+      identityMd: "Cancellations are handled directly.",
+      inboundText: "I need to reschedule my call.",
+      rescheduleUrl: "https://calendly.com/reschedulings/not-this"
+    });
+    expect(cancelTenantOnReschedule).toBeNull();
+    const cancelAsk = directHandlingTurnLine({
+      identityMd: "Reschedules are handled directly.",
+      inboundText: "Please cancel the appointment."
+    });
+    expect(cancelAsk).toBeNull();
     expect(inboundAsksToChangeBooking("I cannot make the call.")).toBe(true);
     expect(inboundAsksToChangeBooking("I can't make it.")).toBe(true);
     expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
