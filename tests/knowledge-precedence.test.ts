@@ -363,9 +363,19 @@ describe("handling instructions win over escalation lines", () => {
     expect(inboundAsksToChangeBooking("Please move my car.")).toBe(false);
     expect(inboundAsksToChangeBooking("What is your reschedule policy?")).toBe(false);
     expect(inboundAsksToChangeBooking("Did my reschedule go through?")).toBe(false);
+    expect(inboundAsksToChangeBooking("Was my cancellation received?")).toBe(false);
+    expect(inboundAsksToChangeBooking("Will the reschedule go through?")).toBe(false);
+    expect(inboundAsksToChangeBooking("I already rescheduled, can we reschedule?")).toBe(true);
     expect(inboundAsksToChangeBooking("I already rescheduled.")).toBe(false);
     expect(inboundAsksToChangeBooking("I rescheduled last week.")).toBe(false);
     expect(inboundAsksToChangeBooking("I already canceled the appointment.")).toBe(false);
+    expect(inboundAsksToChangeBooking("I was wondering if we could reschedule.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Can we reschedule? I was double booked.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Can I reschedule again? I already moved it once.")).toBe(
+      true
+    );
+    expect(inboundAsksToChangeBooking("My call got rescheduled, can we reschedule?")).toBe(true);
+    expect(inboundAsksToChangeBooking("I'd like to cancel, I was sick.")).toBe(true);
     const cancelTenantOnReschedule = directHandlingTurnLine({
       identityMd: "Cancellations are handled directly.",
       inboundText: "I need to reschedule my call.",

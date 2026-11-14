@@ -421,20 +421,20 @@ function situationsAsked(text: string): Set<DirectSituation> {
 export function inboundAsksToChangeBooking(text: string): boolean {
   const lower = text.toLowerCase();
   if (/\b(?:reschedule|cancellation) policy\b/.test(lower)) return false;
-  // "Did my reschedule go through?" and "I already canceled" are status
-  // questions, not a request to change the booking again.
+  const asksAgain =
+    /\b(?:need to|want to|have to|please|can we|can i|could we|could i|i'd like|let me|let's|lets)\b/.test(
+      lower
+    );
+  // Status questions only. A later "can we reschedule" still counts.
   if (
-    /\b(?:did|was|were|already|received|go through|confirm)\b/.test(lower) &&
-    /\b(?:reschedul|cancel)/.test(lower) &&
-    !/\b(?:need to|want to|have to|please)\b/.test(lower)
+    /\b(?:did|was) (?:my|the) (?:reschedule|cancellation|cancel)\b/.test(lower) ||
+    (/\bgo through\b/.test(lower) && /\b(?:reschedul|cancel)/.test(lower) && !asksAgain) ||
+    (/\balready (?:rescheduled|canceled|cancelled)\b/.test(lower) && !asksAgain)
   ) {
     return false;
   }
-  if (/\brescheduled\b/.test(lower) && !/\b(?:need|want|have) to reschedule\b/.test(lower)) {
-    // Past tense alone is not a new request. Keep looking for a cancel ask.
-  } else if (/\breschedul/.test(lower)) {
-    return true;
-  }
+  // "reschedule" and "rescheduling" are requests. "rescheduled" alone is past tense.
+  if (/\breschedule\b/.test(lower) || /\brescheduling\b/.test(lower)) return true;
   if (/\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower)) {
     return true;
   }
@@ -448,7 +448,7 @@ export function inboundAsksToChangeBooking(text: string): boolean {
   if (/\bcancel\w*\s+(?:my |the |our |this |tomorrow'?s )?(?:appointment|booking|call|meeting)\b/.test(lower)) {
     return true;
   }
-  if (/\b(?:need to|want to|have to|please|can you|could you) cancel\b/.test(lower)) {
+  if (/\b(?:need to|want to|have to|please|can you|could you|i'd like to) cancel\b/.test(lower)) {
     return !/\bcancel\w*\s+(?:the |my |our )?(?:service|account|subscription|plan|membership)\b/.test(lower);
   }
   return false;
