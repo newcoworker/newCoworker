@@ -83,6 +83,34 @@ describe("api/onboard/draft route", () => {
     expect(upsertOnboardingDraft).toHaveBeenCalled();
   });
 
+  it("trims Other industry and CRM text before the draft is stored", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/onboard/draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId: MOCK_DRAFT.business_id,
+          draftToken: MOCK_DRAFT.draft_token,
+          onboardingData: {
+            ...MOCK_DRAFT.payload,
+            businessType: " Drone Photography ",
+            crmUsed: "Other: Wise Agent "
+          }
+        })
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(upsertOnboardingDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          businessType: "Drone Photography",
+          crmUsed: "Other: Wise Agent"
+        })
+      })
+    );
+  });
+
   it("rejects saving a draft when the token does not match the existing record", async () => {
     vi.mocked(getOnboardingDraft).mockResolvedValue(MOCK_DRAFT as never);
 

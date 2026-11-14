@@ -152,35 +152,71 @@ export function deriveCrmSelection(stored: string | undefined | null): {
   selection: string;
   otherText: string;
 } {
-  const value = (stored ?? "").trim();
+  const raw = stored ?? "";
+  const value = raw.trim();
   if (!value) return { selection: "", otherText: "" };
   if (value === CRM_OTHER_SENTINEL) return { selection: CRM_OTHER_VALUE, otherText: "" };
-  if (value.startsWith(CRM_OTHER_PREFIX)) {
-    return { selection: CRM_OTHER_VALUE, otherText: value.slice(CRM_OTHER_PREFIX.length).trim() };
+  // Match the prefix on the untrimmed tail so "Other: Wise Agent " keeps
+  // the trailing space. Leading whitespace before the prefix is ignored
+  // for the match only; it is not stripped from the custom name.
+  const fromContent = raw.trimStart();
+  if (fromContent.startsWith(CRM_OTHER_PREFIX)) {
+    // A whitespace-only suffix trims to the sentinel and is handled above.
+    return {
+      selection: CRM_OTHER_VALUE,
+      otherText: fromContent.slice(CRM_OTHER_PREFIX.length)
+    };
   }
   const matched = CRM_OPTIONS.find((option) => option.value.toLowerCase() === value.toLowerCase());
   if (matched) return { selection: matched.value, otherText: "" };
-  // Unknown free-text value (legacy draft, copy-paste, etc.) → bucket
-  // as Other so the user sees and can edit what they originally
-  // entered rather than losing it on form rehydrate.
-  return { selection: CRM_OTHER_VALUE, otherText: value };
+  // Unknown free-text value (legacy draft, copy-paste, etc.). Keep the
+  // raw characters, including a trailing space, so the text input can
+  // show what the user is typing.
+  return { selection: CRM_OTHER_VALUE, otherText: raw };
 }
 
 /**
- * Inverse of `deriveCrmSelection`. The Other-with-empty-text case
- * serializes to the explicit `CRM_OTHER_SENTINEL` rather than `""`
- * so the dropdown can re-render in its Other state and reveal the
- * "Which CRM?" text input. Use `isCrmSelectionComplete` (not a raw
- * truthiness check) for advance-gate validation, since the sentinel
- * is intentionally truthy-but-incomplete.
+ * Inverse of `deriveCrmSelection`. The Other-with-empty-or-whitespace
+ * text case serializes to the explicit `CRM_OTHER_SENTINEL` rather
+ * than `""` so the dropdown can re-render in its Other state and
+ * reveal the "Which CRM?" text input. Non-empty custom text is stored
+ * as typed, including a trailing space, because this runs on every
+ * keystroke. `normalizePersistedCrm` trims at the save boundary.
+ * Use `isCrmSelectionComplete` (not a raw truthiness check) for
+ * advance-gate validation, since the sentinel is intentionally
+ * truthy-but-incomplete.
  */
 export function serializeCrmSelection(selection: string, otherText: string): string {
   if (!selection) return "";
   if (selection === CRM_OTHER_VALUE) {
-    const trimmed = otherText.trim();
-    return trimmed ? `${CRM_OTHER_PREFIX}${trimmed}` : CRM_OTHER_SENTINEL;
+    // Whitespace-only stays the sentinel. Any other text, including a
+    // trailing space, is stored as typed. normalizePersistedCrm trims
+    // at the save boundary.
+    if (!otherText.trim()) return CRM_OTHER_SENTINEL;
+    return `${CRM_OTHER_PREFIX}${otherText}`;
   }
   return selection;
+}
+
+/**
+ * Trim a CRM value once, at a save boundary.
+ *
+ * Prefixed "Other: …" answers keep the prefix and lose only leading and
+ * trailing spaces on the name. Legacy free text that never used the
+ * prefix stays free text, just trimmed, so a re-save does not rewrite
+ * its shape. Known dropdown values (including "  hubspot  ") collapse
+ * to the canonical option. The bare in-flight sentinel stays "Other:".
+ */
+export function normalizePersistedCrm(stored: string | null | undefined): string {
+  const raw = stored ?? "";
+  const { selection, otherText } = deriveCrmSelection(raw);
+  if (selection !== CRM_OTHER_VALUE) return selection;
+  const trimmed = otherText.trim();
+  if (!trimmed) return CRM_OTHER_SENTINEL;
+  if (raw.trimStart().startsWith(CRM_OTHER_PREFIX)) {
+    return `${CRM_OTHER_PREFIX}${trimmed}`;
+  }
+  return trimmed;
 }
 
 /**
