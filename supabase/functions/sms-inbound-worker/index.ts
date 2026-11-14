@@ -104,6 +104,7 @@ import {
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
+import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
   parseTapback,
@@ -3379,6 +3380,100 @@ serve(async (req: Request) => {
       }
     }
     reply = gsmSafeSmsText(reply);
+    if (!isStaff) {
+      const guarded = await guardLeadOutboundSms(supabase, {
+        businessId: job.business_id,
+        toE164: fromE164,
+        body: reply
+      });
+      if (!guarded.ok) {
+        console.warn("sms reply looks cut off and was not sent", job.id, guarded.reason);
+        await clearJobReplyCache(supabase, job.id);
+        await deleteShortLinks(supabase, shortenedLinks);
+        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
+        const detail = `incomplete_sms:${guarded.reason}`;
+        if (deadLetter) {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+        } else {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({
+              status: "pending",
+              processing_started_at: null,
+              last_error: detail,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", job.id);
+        }
+        await systemLog(supabase, {
+          businessId: job.business_id,
+          source: "sms_worker",
+          level: "warn",
+          event: "sms_reply_incomplete",
+          message: `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
+          payload: { job_id: job.id, attempt: job.attempt_count, reason: guarded.reason }
+        });
+        if (deadLetter) {
+          await escalateToHuman(supabase, {
+            businessId: job.business_id,
+            contactE164: fromE164,
+            reason:
+              "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
+            intent: "no_reply_sent",
+            inboundPreview: userText.slice(0, 300),
+            notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+            bearer: serviceKey
+          });
+        }
+        processed += 1;
+        continue;
+      }
+      reply = gsmSafeSmsText(guarded.text);
+    } else {
+      const incomplete = smsBodyIncompleteReason(reply);
+      if (incomplete) {
+        console.warn("staff sms reply looks cut off and was not sent", job.id, incomplete);
+        await clearJobReplyCache(supabase, job.id);
+        await deleteShortLinks(supabase, shortenedLinks);
+        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
+        const detail = `incomplete_sms:${incomplete}`;
+        if (deadLetter) {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+        } else {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({
+              status: "pending",
+              processing_started_at: null,
+              last_error: detail,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", job.id);
+        }
+        await systemLog(supabase, {
+          businessId: job.business_id,
+          source: "sms_worker",
+          level: "warn",
+          event: "sms_reply_incomplete",
+          message: `Staff reply not sent: it looks cut off (${incomplete}).`,
+          payload: { job_id: job.id, attempt: job.attempt_count, reason: incomplete }
+        });
+        processed += 1;
+        continue;
+      }
+    }
     const replyUnits =
       smsTextUnits(reply.slice(0, rcsAgentIdForUnits ? 3072 : 1600)) *
       smsDestinationMultiplier(smsDestinationCountry(fromE164));

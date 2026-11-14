@@ -16,6 +16,8 @@ import {
   geminiGenerateTextDetailed
 } from "@/lib/gemini-generate-content";
 import {
+  WARM_CALL_LEAD_REWRITE_MAX_OUTPUT_TOKENS,
+  WARM_CALL_LEAD_REWRITE_THINKING_LEVEL,
   WARM_CALL_SUMMARY_INSTRUCTION,
   readWarmCallSession,
   warmCallOwnerSummaryText,
@@ -23,6 +25,7 @@ import {
   warmCallSummaryNote,
   type WarmCallSession
 } from "../../../supabase/functions/_shared/ai_flows/warm_call";
+import { smsBodyIncompleteReason } from "../../../supabase/functions/_shared/sms_outbound_guard";
 import { sendWarmCallLeadFollowUp } from "../../../supabase/functions/_shared/warm_call_lead_sms";
 
 // Structural client: the summarizer's service client and the unit-test fake.
@@ -170,40 +173,65 @@ export async function deliverWarmCallSummary(args: {
         const configured = process.env.GEMINI_CALL_SUMMARY_MODEL?.trim();
         const model = configured?.length ? configured : "gemini-3.5-flash-lite";
         const systemInstruction = "Follow the instructions in the user message exactly.";
-        try {
-          const res = await generate({
-            apiKey,
-            model,
-            systemInstruction,
-            userText: prompt,
-            temperature: 0.2,
-            maxOutputTokens: 400,
-            thinkingLevel: "low"
-          });
-          await meter({
-            businessId: args.businessId,
-            model,
-            surface: "warm_call_lead_followup",
-            usage: res.usage,
-            inputChars: systemInstruction.length + prompt.length,
-            outputChars: res.text.length,
-            client: args.db
-          });
-          return res.text;
-        } catch (err) {
-          if (err instanceof GeminiEmptyError) {
+        const generateOnce = async () => {
+          try {
+            const res = await generate({
+              apiKey,
+              model,
+              systemInstruction,
+              userText: prompt,
+              temperature: 0.2,
+              // Minimal thinking: a 400-token cap with thinkingLevel "low"
+              // spent the budget on hidden reasoning and cut the SMS
+              // mid-sentence (HQ, Nov 8 and Nov 11 2026, 396 of 400 tokens).
+              maxOutputTokens: WARM_CALL_LEAD_REWRITE_MAX_OUTPUT_TOKENS,
+              thinkingLevel: WARM_CALL_LEAD_REWRITE_THINKING_LEVEL
+            });
             await meter({
               businessId: args.businessId,
               model,
               surface: "warm_call_lead_followup",
-              usage: err.usage,
+              usage: res.usage,
               inputChars: systemInstruction.length + prompt.length,
-              outputChars: 0,
+              outputChars: res.text.length,
               client: args.db
             });
+            return res;
+          } catch (err) {
+            if (err instanceof GeminiEmptyError) {
+              await meter({
+                businessId: args.businessId,
+                model,
+                surface: "warm_call_lead_followup",
+                usage: err.usage,
+                inputChars: systemInstruction.length + prompt.length,
+                outputChars: 0,
+                client: args.db
+              });
+            }
+            throw err;
           }
-          throw err;
+        };
+        const cutOff = (res: { text: string; finishReason?: string | null }) => {
+          const finish = (res.finishReason ?? "").toUpperCase();
+          return finish === "MAX_TOKENS" || finish === "LENGTH" || smsBodyIncompleteReason(res.text) !== null;
+        };
+        let res = await generateOnce();
+        if (cutOff(res)) {
+          logger.warn("warm call lead follow-up rewrite was cut off, trying once more", {
+            businessId: args.businessId,
+            finishReason: res.finishReason ?? null
+          });
+          res = await generateOnce();
         }
+        if (cutOff(res)) {
+          logger.warn("warm call lead follow-up rewrite was still cut off, using the generic note", {
+            businessId: args.businessId,
+            finishReason: res.finishReason ?? null
+          });
+          throw new Error("incomplete_sms");
+        }
+        return res.text;
       }
     });
   } catch (e) {

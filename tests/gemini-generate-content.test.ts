@@ -94,6 +94,31 @@ describe("geminiGenerateTextDetailed usage extraction", () => {
     expect(res.usage).toEqual({ promptTokens: 0, outputTokens: 7 });
   });
 
+  it("returns the candidate finishReason so a cut-off answer is visible", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (): Promise<Response> =>
+          okResponse({
+            candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "Hi Tom, I am" }] } }]
+          })
+      )
+    );
+    const res = await geminiGenerateTextDetailed({
+      apiKey: "k",
+      model: "m",
+      systemInstruction: "s",
+      userText: "u"
+    });
+    expect(res.finishReason).toBe("MAX_TOKENS");
+    expect(res.text).toBe("Hi Tom, I am");
+  });
+
+  it("returns a null finishReason when the candidate omits one", async () => {
+    const res = await runWith({ promptTokenCount: 1, candidatesTokenCount: 1 });
+    expect(res.finishReason).toBeNull();
+  });
+
   it("throws GeminiEmptyError carrying billed usage when text is empty (thinking-only output)", async () => {
     vi.stubGlobal(
       "fetch",

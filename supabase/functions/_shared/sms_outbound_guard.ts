@@ -1,0 +1,319 @@
+/**
+ * One rule for the STOP / ALTO line, and a refusal for a cut-off text.
+ *
+ * The opt-out footer goes on the first lead-facing outbound in a thread and
+ * is not repeated on later texts. AiFlow sends, assistant replies, warm-call
+ * follow-ups, and model-written scheduled texts all call `guardLeadOutboundSms`.
+ * STOP / HELP / START keyword replies do not: those catalog bodies already
+ * say how to opt out, and rewriting them would break the carrier contract.
+ *
+ * A text that is clearly unfinished (the Nov 2026 HQ follow-ups ended
+ * "my call went" and "I am", then the footer was glued on) is refused.
+ * Callers regenerate or fall back, and they log a warn. A control token
+ * such as "Y" is left exactly as written: appending a sentence there is
+ * what broke partner replies that expect the literal body.
+ */
+
+import { ensureStopLanguage, stopSuffixForLocale } from "./ai_flows/compliance.ts";
+import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
+
+// deno-lint-ignore no-explicit-any
+type Db = any;
+
+const TRAILING_OPT_OUT =
+  /(?:^|\s)(?:reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?)\s*$/i;
+
+/**
+ * Words that cannot finish a sentence. The two HQ follow-ups ended on
+ * "went" and "am" with no object, then "Reply STOP to opt out." was appended.
+ */
+const DANGLING_LAST_WORD = new Set([
+  "a",
+  "an",
+  "the",
+  "to",
+  "of",
+  "for",
+  "with",
+  "from",
+  "at",
+  "in",
+  "on",
+  "into",
+  "onto",
+  "by",
+  "as",
+  "and",
+  "but",
+  "or",
+  "nor",
+  "so",
+  "yet",
+  "my",
+  "your",
+  "our",
+  "their",
+  "his",
+  "her",
+  "its",
+  "this",
+  "that",
+  "these",
+  "those",
+  "am",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "im",
+  "i'm",
+  "i",
+  "we",
+  "you",
+  "they",
+  "he",
+  "she",
+  "it",
+  "went",
+  "going",
+  "gonna",
+  "just",
+  "really",
+  "very",
+  "also",
+  "not",
+  "because",
+  "if",
+  "when",
+  "while",
+  "although",
+  "though",
+  "than",
+  "then",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "can",
+  "could",
+  "should",
+  "may",
+  "might",
+  "must",
+  "do",
+  "does",
+  "did",
+  "about",
+  "like",
+  "via",
+  "per"
+]);
+
+/** A partner control token ("Y", "1", "OK"). Not a sentence, so no footer. */
+export function isSmsControlToken(body: string): boolean {
+  const text = body.trim();
+  if (!text || /\s/.test(text)) return false;
+  if (/^\d{1,6}$/.test(text)) return true;
+  return text.length <= 4;
+}
+
+/** True when the text already tells the recipient to reply STOP or ALTO. */
+export function bodyHasOptOutInstruction(body: string): boolean {
+  return (
+    /\breply\s+stop\b/i.test(body) ||
+    /\b(?:responde|respondiendo|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
+  );
+}
+
+/** Drop one trailing opt-out sentence, English or Spanish. The words in the middle stay. */
+export function stripTrailingOptOutFooter(body: string): string {
+  let text = body.trim();
+  let previous = "";
+  while (text && text !== previous) {
+    previous = text;
+    text = text.replace(TRAILING_OPT_OUT, "").trim();
+  }
+  return text;
+}
+
+/**
+ * Why a body must not be sent, or null when it is safe.
+ *
+ * A trailing opt-out sentence is removed first. The HQ bugs ended with a
+ * period only because the footer is itself a sentence, so judging the
+ * glued string would have called them complete.
+ * A trailing ellipsis is a deliberate cut marker from `truncateAtWord`, not
+ * a mid-word crash, so it is allowed.
+ */
+export function smsBodyIncompleteReason(body: string): string | null {
+  const content = stripTrailingOptOutFooter(body);
+  if (!content) return "empty";
+  if (isSmsControlToken(content)) return null;
+  if (/(?:\.{3}|…)\s*$/.test(content)) return null;
+  if (/[,:;]\s*$/.test(content) || /(?:\s|^)[-]\s*$/.test(content)) return "dangling_punctuation";
+  if (/[.!?]["')\]]*\s*$/.test(content)) return null;
+  const last = content.trim().split(/\s+/).pop() as string;
+  const word = last.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "").toLowerCase();
+  if (word && DANGLING_LAST_WORD.has(word)) return "dangling_word";
+  return null;
+}
+
+/**
+ * Append the locale footer, or strip one that is already trailing.
+ * `alreadyOnThread` means an earlier outbound in this thread already carried
+ * the instruction. A control token is never rewritten.
+ */
+export function applyLeadOptOutFooter(
+  body: string,
+  opts: { alreadyOnThread: boolean; locale?: string | null }
+): string {
+  const content = stripTrailingOptOutFooter(body);
+  if (!content || isSmsControlToken(content)) return content;
+  if (opts.alreadyOnThread) return content;
+  return ensureStopLanguage(content, stopSuffixForLocale(opts.locale));
+}
+
+type ReadResult = { data: unknown; error: { message: string } | null };
+
+async function readTexts(
+  db: Db,
+  table: string,
+  column: string,
+  phoneColumn: string,
+  businessId: string,
+  phone: string
+): Promise<string[] | null> {
+  try {
+    const selected = db.from(table).select(column).eq("business_id", businessId);
+    const filtered = typeof selected.eq === "function" ? selected.eq(phoneColumn, phone) : selected;
+    const pending =
+      typeof filtered.limit === "function"
+        ? filtered.limit(40)
+        : typeof filtered.maybeSingle === "function"
+          ? filtered.maybeSingle()
+          : filtered;
+    const result = (await pending) as ReadResult;
+    if (!result || result.error) return null;
+    if (result.data == null) return [];
+    const rows = Array.isArray(result.data) ? result.data : [result.data];
+    return rows.map((row) => {
+      const value = (row as Record<string, unknown> | null)?.[column];
+      return typeof value === "string" ? value : "";
+    });
+  } catch (err) {
+    console.warn(
+      `opt-out footer history: ${table} read failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+}
+
+async function readPreferredLanguage(db: Db, businessId: string, phone: string): Promise<string | null> {
+  try {
+    const selected = db.from("contacts").select("preferred_language").eq("business_id", businessId);
+    const filtered = typeof selected.eq === "function" ? selected.eq("customer_e164", phone) : selected;
+    const pending = typeof filtered.limit === "function" ? filtered.limit(1) : filtered;
+    const result = (await pending) as ReadResult;
+    if (!result || result.error || result.data == null) return null;
+    const row = Array.isArray(result.data) ? result.data[0] : result.data;
+    const language = (row as { preferred_language?: unknown } | null)?.preferred_language;
+    return language === "es" || language === "en" ? language : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether this contact has already been sent an opt-out instruction.
+ *
+ * Null means the history could not be read. Callers then leave the body
+ * alone: stripping might remove the only footer, and appending might repeat
+ * one we failed to see. `sms_outbound_log` is a moved table, so a vps tenant
+ * is read from the box. `sms_inbound_jobs` stays central.
+ */
+export async function leadThreadHasOptOutFooter(
+  db: Db,
+  businessId: string,
+  toE164: string
+): Promise<boolean | null> {
+  const phone = toE164.trim();
+  if (!businessId.trim() || !phone) return null;
+  const replies = await readTexts(
+    db,
+    "sms_inbound_jobs",
+    "assistant_reply_text",
+    "customer_e164",
+    businessId,
+    phone
+  );
+  let outbound: string[] | null = null;
+  try {
+    const vps = await edgeIsVpsReadMode(db, businessId);
+    if (vps) {
+      const rows = await edgeReadMovedRowsOrNull<{ body?: string | null }>(db, businessId, {
+        table: "sms_outbound_log",
+        columns: ["body"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "to_e164", op: "eq", value: phone }
+        ],
+        limit: 40
+      });
+      outbound = rows === null ? null : rows.map((row) => (typeof row.body === "string" ? row.body : ""));
+    } else {
+      outbound = await readTexts(db, "sms_outbound_log", "body", "to_e164", businessId, phone);
+    }
+  } catch (err) {
+    console.warn(
+      "opt-out footer history: outbound read failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    outbound = null;
+  }
+  if (outbound === null || replies === null) return null;
+  return [...outbound, ...replies].some(bodyHasOptOutInstruction);
+}
+
+export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: string };
+
+/**
+ * Refuse a cut-off body. Otherwise append or strip the footer from what the
+ * thread has already been sent. A history read that fails leaves the body
+ * unchanged.
+ */
+export async function guardLeadOutboundSms(
+  db: Db,
+  args: {
+    businessId: string;
+    toE164: string | string[];
+    body: string;
+    locale?: string | null;
+  }
+): Promise<GuardedLeadSms> {
+  const reason = smsBodyIncompleteReason(args.body);
+  if (reason) return { ok: false, reason };
+  const recipients = (Array.isArray(args.toE164) ? args.toE164 : [args.toE164])
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  if (recipients.length === 0) return { ok: true, text: args.body.trim() };
+  const flags = await Promise.all(
+    recipients.map((to) => leadThreadHasOptOutFooter(db, args.businessId, to))
+  );
+  if (flags.some((flag) => flag === null)) return { ok: true, text: args.body.trim() };
+  const passed = args.locale === "es" || args.locale === "en" ? args.locale : null;
+  const locale =
+    passed ??
+    (recipients.length === 1 ? await readPreferredLanguage(db, args.businessId, recipients[0]) : null);
+  return {
+    ok: true,
+    text: applyLeadOptOutFooter(args.body, {
+      alreadyOnThread: flags.every((flag) => flag === true),
+      locale
+    })
+  };
+}
