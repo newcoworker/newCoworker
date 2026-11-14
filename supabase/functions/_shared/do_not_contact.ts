@@ -116,7 +116,13 @@ const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
   /\bdon'?t stop\b/,
   /\bdo not stop\b/,
   /\bkeep (texting|calling|contacting|messaging)\b/,
-  /\bhold on\b/
+  /\bhold on\b/,
+  // A channel preference, not a stop: "don't call me, just text me".
+  /\bdon'?t call me\b.*\btext me\b/,
+  /\btext me instead\b/,
+  /\bjust text me\b/,
+  // "take me off the Tuesday waitlist" is not "take me off your list".
+  /\b(take|remove) me off the \w+ waitlist\b/
 ];
 
 const EXPLICIT_STOP_PATTERNS: RegExp[] = [
@@ -139,7 +145,14 @@ const EXPLICIT_STOP_PATTERNS: RegExp[] = [
 
 /** True when the text is a high-confidence explicit request to stop contact. */
 export function matchesExplicitStopRequest(text: string): boolean {
-  const normalized = text.toLowerCase().replace(/\s+/g, " ").trim();
+  // iOS Smart Punctuation sends U+2019. The deny list is written with a
+  // straight apostrophe, so a curly one used to miss "don't stop" and
+  // then match "stop calling".
+  const normalized = text
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!normalized) return false;
   for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
     if (deny.test(normalized)) return false;

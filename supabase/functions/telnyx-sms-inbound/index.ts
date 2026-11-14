@@ -5720,6 +5720,11 @@ serve(async (req: Request) => {
       });
     };
 
+    // Set when Safe Mode could not forward here. The worker must still see
+    // a pending job so the owner gets the text. An explicit stop in that
+    // case is persisted below, then left for the worker to forward.
+    let safeModeForwardDeferred = false;
+
     if (biz?.is_paused || biz?.customer_channels_enabled === false) {
       const { data: settingsRow } = await supabase
         .from("business_telnyx_settings")
@@ -5936,6 +5941,7 @@ serve(async (req: Request) => {
         //      check, and
         //   3. if still not forwardable, the worker dead-letters the job with
         //      `safe_mode_missing_telnyx_env` instead of pretending success.
+        safeModeForwardDeferred = true;
         console.warn(
           "telnyx-sms-inbound: safe mode forward deferred to worker, missing send config"
         );
@@ -6106,10 +6112,18 @@ serve(async (req: Request) => {
     // The opt-out and the do-not-contact flag are stored first. The job
     // is inserted already done. The confirmation uses the same
     // idempotency key the worker would use if it still saw the row.
-    if (from && businessId && matchesExplicitStopRequest(inboundSmsBody(payload))) {
+    if (
+      from &&
+      businessId &&
+      !safeModeForwardDeferred &&
+      matchesExplicitStopRequest(inboundSmsBody(payload))
+    ) {
       const stopText = inboundSmsBody(payload);
-      const persisted = await persistExplicitStop(stopText);
-      if (persisted instanceof Response) return persisted;
+      // Insert the done row BEFORE the slow opt-out write. A second copy
+      // of the same text, with a different Telnyx event id, arrives while
+      // that write is in flight. The duplicate guard above only sees rows
+      // that already exist, so the row has to exist first. The worker does
+      // not claim a done row, so it cannot send a second confirmation.
       const { error: stopJobErr } = await supabase.from("sms_inbound_jobs").insert({
         business_id: businessId,
         telnyx_event_id: eventId,
@@ -6131,6 +6145,8 @@ serve(async (req: Request) => {
         console.error("explicit stop job insert", stopJobErr);
         return new Response("Queue error", { status: 500 });
       }
+      const persisted = await persistExplicitStop(stopText);
+      if (persisted instanceof Response) return persisted;
       if (canAutoReply) {
         const send = await sendOperationalSms(supabase, businessId, {
           apiKey: telnyxApiKey,
@@ -6163,6 +6179,35 @@ serve(async (req: Request) => {
         JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
+    }
+
+    // Safe Mode could not forward. Store the stop now, then leave a pending
+    // job so the worker still forwards the text to the owner. Sending the
+    // confirmation here is safe: the worker uses the same idempotency key.
+    if (
+      safeModeForwardDeferred &&
+      from &&
+      businessId &&
+      matchesExplicitStopRequest(inboundSmsBody(payload))
+    ) {
+      const persisted = await persistExplicitStop(inboundSmsBody(payload));
+      if (persisted instanceof Response) return persisted;
+      if (canAutoReply) {
+        const send = await sendOperationalSms(supabase, businessId, {
+          apiKey: telnyxApiKey,
+          messagingProfileId,
+          fromE164: smsFromE164,
+          toE164: from,
+          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+          idempotencyKey: stopReplyIdem
+        });
+        if (!send.ok) {
+          return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+      }
     }
 
     // Persist the inbound job BEFORE wait-resume / trigger evaluation so a

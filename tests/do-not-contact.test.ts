@@ -890,6 +890,18 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("No more texts please")).toBe(true);
   });
 
+  it("treats a curly apostrophe like a straight one", () => {
+    expect(matchesExplicitStopRequest("Don\u2019t stop calling, I need the update")).toBe(false);
+    expect(matchesExplicitStopRequest("Don\u2019t text me again")).toBe(true);
+  });
+
+  it("does not flag a channel preference or a waitlist removal", () => {
+    expect(matchesExplicitStopRequest("don't call me, just text me")).toBe(false);
+    expect(matchesExplicitStopRequest("text me instead")).toBe(false);
+    expect(matchesExplicitStopRequest("take me off the Tuesday waitlist")).toBe(false);
+    expect(matchesExplicitStopRequest("Take me off your list")).toBe(true);
+  });
+
   it("does not flag deferrals or benign uses of stop", () => {
     expect(matchesExplicitStopRequest("stop, I'll call you back")).toBe(false);
     expect(matchesExplicitStopRequest("Stop by the office tomorrow")).toBe(false);
@@ -1193,8 +1205,14 @@ describe("lockstep and wiring", () => {
     const persistAt = block.indexOf("persistExplicitStop");
     const replyAt = block.indexOf("SMS_NATURAL_STOP_REPLY");
     const pendingAt = block.indexOf('status: "pending"');
+    const doneAt = block.indexOf('status: "done"');
     expect(persistAt).toBeGreaterThan(-1);
+    expect(doneAt).toBeGreaterThan(-1);
+    // The done row exists before the slow opt-out write, so a second copy
+    // of the same text can see it in the duplicate window.
+    expect(doneAt).toBeLessThan(persistAt);
     expect(replyAt).toBeGreaterThan(persistAt);
+    expect(block).toContain("safeModeForwardDeferred");
     // The claimable pending row is inserted only after the stop has returned.
     expect(pendingAt).toBeGreaterThan(replyAt);
     expect(block).not.toContain("SMS_STOP_REPLY");
