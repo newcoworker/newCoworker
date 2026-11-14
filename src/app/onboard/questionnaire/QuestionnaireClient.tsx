@@ -157,6 +157,11 @@ function QuestionnaireForm({
 
   const [step, setStep] = useState<Step>(1);
   const [form, setForm] = useState<FormData>(EMPTY_FORM);
+  // handleAdvanceStep awaits the email check. The `form` value closed over
+  // at click time would drop keystrokes typed while that request is in
+  // flight, then write the older industry and CRM back over them.
+  const formRef = useRef(form);
+  formRef.current = form;
   const [hydrated, setHydrated] = useState(false);
   // Country prefix for BARE phone digits ("+1" default; a typed "+" always
   // wins over it). Seeded after hydration: a +52 draft phone restores "+52",
@@ -950,18 +955,18 @@ function QuestionnaireForm({
 
       setError(null);
 
-      // Step 1 advance is a save boundary. Trim industry and CRM here so
-      // the website preview, the chat, and a later Back trip all see the
-      // stored words, not a trailing space left over from typing.
-      const persistedBusinessType = normalizePersistedBusinessType(form.businessType);
-      const persistedCrm = normalizePersistedCrm(form.crmUsed);
-      if (persistedBusinessType !== form.businessType || persistedCrm !== form.crmUsed) {
-        setForm((prev) => ({
-          ...prev,
-          businessType: persistedBusinessType,
-          crmUsed: persistedCrm
-        }));
-      }
+      // Step 1 advance is a save boundary. Trim the form as it stands
+      // AFTER the email check. The click-time `form` snapshot would replace
+      // a second word typed while that request was in flight, and the
+      // website preview would send those older words too.
+      const latestForm = formRef.current;
+      const persistedBusinessType = normalizePersistedBusinessType(latestForm.businessType);
+      setForm((prev) => {
+        const businessType = normalizePersistedBusinessType(prev.businessType);
+        const crmUsed = normalizePersistedCrm(prev.crmUsed);
+        if (businessType === prev.businessType && crmUsed === prev.crmUsed) return prev;
+        return { ...prev, businessType, crmUsed };
+      });
 
       // Fire the website-summary preview in the background. This feeds
       // the Step-2 chat with crawl-derived business context so the model
@@ -979,7 +984,7 @@ function QuestionnaireForm({
       // again, and the cached `websiteMd` (still tagged with the old
       // URL) gets thrown out by `setWebsiteMd("")` so the new URL
       // is what the chat sees.
-      const currentUrl = form.websiteUrl?.trim() ?? "";
+      const currentUrl = latestForm.websiteUrl?.trim() ?? "";
       if (currentUrl && currentUrl !== websiteMdSourceUrl) {
         const requestedUrl = currentUrl;
         // Clear any previous summary so the chat doesn't keep sending
@@ -1002,7 +1007,7 @@ function QuestionnaireForm({
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 websiteUrl: requestedUrl,
-                businessName: form.businessName,
+                businessName: latestForm.businessName,
                 businessType: persistedBusinessType
               }),
               signal: controller.signal
