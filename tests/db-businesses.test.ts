@@ -105,7 +105,7 @@ describe("db/businesses", () => {
     expect(db.from).toHaveBeenCalledWith("businesses");
     expect(db.insert).toHaveBeenCalled();
     expect(db.insert).toHaveBeenCalledWith(
-      expect.objectContaining({ preferred_area_code: "519" })
+      expect.objectContaining({ preferred_area_code: "519", business_type: null, crm_used: null })
     );
     // A prospect who paid a white-glove offer pre-signup gets it attached to
     // the new business automatically.
@@ -113,6 +113,37 @@ describe("db/businesses", () => {
       MOCK_BUSINESS.id,
       "owner@test.com",
       db
+    );
+  });
+
+  it("trims custom industry and CRM on insert, including the other-word collision", async () => {
+    const db = mockDb({ single: vi.fn().mockResolvedValue({ data: MOCK_BUSINESS, error: null }) });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await createBusiness({
+      id: "uuid-biz-1",
+      name: "Skyframe",
+      ownerEmail: "owner@test.com",
+      tier: "starter",
+      businessType: " Drone Photography ",
+      crmUsed: "Other: Wise Agent "
+    });
+    expect(db.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        business_type: "Drone Photography",
+        crm_used: "Other: Wise Agent"
+      })
+    );
+
+    await createBusiness({
+      id: "uuid-biz-1",
+      name: "Skyframe",
+      ownerEmail: "owner@test.com",
+      tier: "starter",
+      businessType: " other "
+    });
+    expect(db.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ business_type: "Other" })
     );
   });
 
@@ -1255,6 +1286,13 @@ describe("db/businesses", () => {
       phone: "+16025550147",
       business_type: "plumbing"
     });
+
+    await updateBusinessProfileFields(
+      "uuid-biz-1",
+      { business_type: " Drone Photography " },
+      db as never
+    );
+    expect(db.update).toHaveBeenCalledWith({ business_type: "Drone Photography" });
   });
 
   it("updateBusinessProfileFields is a no-op for an empty patch (no DB round-trip)", async () => {

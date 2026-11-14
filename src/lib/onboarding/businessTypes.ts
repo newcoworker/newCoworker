@@ -147,50 +147,82 @@ export function deriveBusinessTypeSelection(stored: string | undefined | null): 
   selection: string;
   otherText: string;
 } {
-  const value = (stored ?? "").trim();
+  const raw = stored ?? "";
+  const value = raw.trim();
   if (!value) return { selection: "", otherText: "" };
-  if (value === BUSINESS_TYPE_OTHER_VALUE) {
+  // Only the exact sentinel collapses the text field. "other " (the user
+  // is about to type a second word) and " other " (padding around a real
+  // answer) must stay visible.
+  if (raw === BUSINESS_TYPE_OTHER_VALUE) {
     return { selection: BUSINESS_TYPE_OTHER_VALUE, otherText: "" };
   }
-  if (value in BUSINESS_TYPE_LABELS) return { selection: value, otherText: "" };
-  // Unknown free-text value (custom industry, legacy draft, etc.) →
-  // bucket as Other so the user sees and can edit what they entered.
-  return { selection: BUSINESS_TYPE_OTHER_VALUE, otherText: value };
+  // Exact slug only. "photography " is custom text in progress, not the
+  // Photography option, or the space before the next word would snap the
+  // dropdown and hide the input.
+  if (raw in BUSINESS_TYPE_LABELS) return { selection: raw, otherText: "" };
+  // Unknown free-text value (custom industry, legacy draft, etc.).
+  // Return it untrimmed so a controlled input can show a trailing space.
+  return { selection: BUSINESS_TYPE_OTHER_VALUE, otherText: raw };
 }
 
 /**
- * Inverse of `deriveBusinessTypeSelection`. Other with empty text
- * serializes to the bare `"other"` slug (rather than `""`) so the
- * dropdown can re-render in its Other state and keep the custom-text
- * input visible. Use `isBusinessTypeSelectionComplete` (not a raw
- * truthiness check) for advance-gate validation, since `"other"` is
- * intentionally truthy-but-incomplete.
+ * Inverse of `deriveBusinessTypeSelection`. Other with empty or
+ * whitespace-only text serializes to the bare `"other"` slug (rather
+ * than `""`) so the dropdown can re-render in its Other state and keep
+ * the custom-text input visible. Custom text is stored as typed,
+ * including internal and trailing spaces: this function runs on every
+ * keystroke, and trimming here makes a second word impossible.
+ * `normalizePersistedBusinessType` trims at the save boundary.
+ * Use `isBusinessTypeSelectionComplete` (not a raw truthiness check)
+ * for advance-gate validation, since `"other"` is intentionally
+ * truthy-but-incomplete.
  */
 export function serializeBusinessTypeSelection(selection: string, otherText: string): string {
   if (!selection) return "";
   if (selection === BUSINESS_TYPE_OTHER_VALUE) {
-    const trimmed = otherText.trim();
-    if (!trimmed) return BUSINESS_TYPE_OTHER_VALUE;
-    // Custom text of exactly "other" would collide with the bare
-    // in-flight sentinel: it would derive back to empty text (wiping the
-    // input) and keep the advance gate closed even though the user typed
-    // an answer. Store the display-cased label instead, "Other" is not a
-    // slug, so it round-trips as custom text.
-    if (trimmed === BUSINESS_TYPE_OTHER_VALUE) return BUSINESS_TYPE_LABELS.other;
-    return trimmed;
+    // Whitespace-only is not an answer. Keep the sentinel so the dropdown
+    // stays on Other and the text input stays visible.
+    if (!otherText.trim()) return BUSINESS_TYPE_OTHER_VALUE;
+    // Exact "other" (no extra spaces) is the sentinel. Store the display
+    // label so the field does not wipe and Next is not blocked. Do not
+    // trim here: "other " must keep the space so the user can type
+    // "other services". Save-time normalizePersistedBusinessType trims
+    // and applies the same collision rewrite.
+    if (otherText === BUSINESS_TYPE_OTHER_VALUE) return BUSINESS_TYPE_LABELS.other;
+    return otherText;
   }
   return selection;
 }
 
 /**
+ * Trim a business-type value once, at a save boundary.
+ *
+ * Keystroke serialize/derive keep internal and trailing spaces. This is
+ * the copy that drafts, API writes, and identity.md should store: leading
+ * and trailing spaces removed, whitespace-only cleared, and custom text
+ * whose trimmed form is exactly "other" rewritten to the label "Other"
+ * so it does not come back as the empty sentinel.
+ */
+export function normalizePersistedBusinessType(stored: string | null | undefined): string {
+  const { selection, otherText } = deriveBusinessTypeSelection(stored);
+  if (selection !== BUSINESS_TYPE_OTHER_VALUE) return selection;
+  return serializeBusinessTypeSelection(BUSINESS_TYPE_OTHER_VALUE, otherText.trim());
+}
+
+/**
  * True when the stored business-type value represents a completed
- * answer: any known slug (except bare `"other"`) or any non-empty
- * custom text. Empty string and the in-flight bare `"other"` block
- * Step 1 advance.
+ * answer: any known slug, the collision label `"Other"`, or any
+ * non-whitespace custom text. Empty string, whitespace-only, and the
+ * exact in-flight sentinel `"other"` block Step 1 advance. A trailing
+ * space on a real answer does not.
  */
 export function isBusinessTypeSelectionComplete(stored: string | undefined | null): boolean {
-  const value = (stored ?? "").trim();
+  const raw = stored ?? "";
+  const value = raw.trim();
   if (!value) return false;
-  if (value === BUSINESS_TYPE_OTHER_VALUE) return false;
+  // Only the exact sentinel blocks. " other " and "Other" are real answers
+  // (the latter is the collision escape). A trailing space on "Drone " is
+  // still an answer; save trims it.
+  if (raw === BUSINESS_TYPE_OTHER_VALUE) return false;
   return true;
 }
