@@ -2516,13 +2516,14 @@ serve(async (req: Request) => {
             const soulMd = typeof handlingRow.soul_md === "string" ? handlingRow.soul_md : "";
             // Only when this text is about moving or dropping a booking.
             // An unrelated message must not be told to send a link or to
-            // mark the turn as fully handled.
-            handlingLine = inboundAsksToChangeBooking(inboundText)
+            // mark the turn as fully handled. userText is the joined burst,
+            // so a later bubble is part of the ask.
+            handlingLine = inboundAsksToChangeBooking(userText)
               ? directHandlingTurnLine({
                   identityMd,
                   specificInstruction: soulMd,
                   rescheduleUrl: booking.rescheduleUrl,
-                  inboundText
+                  inboundText: userText
                 })
               : null;
             keepCalendlyRaw = schedulingLinksStayRaw(`${identityMd}\n${soulMd}`);
