@@ -467,6 +467,34 @@ describe("resolvePlaceholder, .first/.last name parts", () => {
     expect(resolvePlaceholder(s, "vars.initials.first")).toBe("JD");
     expect(resolvePlaceholder(s, "vars.mixed.first")).toBe("McKenna");
   });
+  it("a business-style label renders .first and .last empty", () => {
+    const s = {
+      vars: {
+        ampersand: "A & A",
+        top: "Top Choice Roofing",
+        llc: "Acme Solutions LLC",
+        caps: "KYP ADS",
+        person: "María de la Cruz",
+        hyphen: "Mary-Jane Watson"
+      }
+    };
+    expect(resolvePlaceholder(s, "vars.ampersand.first")).toBe("");
+    expect(resolvePlaceholder(s, "vars.ampersand.last")).toBe("");
+    expect(resolvePlaceholder(s, "vars.top.first")).toBe("");
+    expect(resolvePlaceholder(s, "vars.top.last")).toBe("");
+    expect(resolvePlaceholder(s, "vars.llc.first")).toBe("");
+    expect(resolvePlaceholder(s, "vars.caps.first")).toBe("");
+    expect(resolvePlaceholder(s, "vars.person.first")).toBe("María");
+    expect(resolvePlaceholder(s, "vars.person.last")).toBe("de la Cruz");
+    expect(resolvePlaceholder(s, "vars.hyphen.first")).toBe("Mary-Jane");
+    expect(
+      renderTemplate("Hey {{vars.top.first}}, it's James", s, { collapseEmpty: true })
+    ).toBe("Hey, it's James");
+    expect(
+      renderTemplate("Hey {{vars.ampersand.first}}, it's James", s, { collapseEmpty: true })
+    ).toBe("Hey, it's James");
+    expect(renderTemplate("Hola {{vars.person.first}}", s)).toBe("Hola María");
+  });
   it("an empty/whitespace value yields empty parts", () => {
     expect(resolvePlaceholder({ vars: { blank: "  " } }, "vars.blank.first")).toBe("");
   });

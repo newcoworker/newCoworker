@@ -7,6 +7,7 @@
  *
  * Pure constants, importable from the Deno worker and vitest alike.
  */
+import { GREETING_NAME_PROMPT_LINE } from "./greeting_name.ts";
 
 /**
  * Identity: present as a member of the team, never as software. The owner
@@ -217,7 +218,9 @@ export const SMS_CONVERSATION_QUALITY_LINE =
   "an appointment. When you do use their name, use their FIRST name " +
   "only, capitalized normally even if it was stored lowercase, never " +
   "their full name, and use it SPARINGLY: most replies need no name at " +
-  "all. Vary your acknowledgements instead of repeating the same phrase, " +
+  "all. " +
+  GREETING_NAME_PROMPT_LINE +
+  " Vary your acknowledgements instead of repeating the same phrase, " +
   "and make each reply reflect what the texter just said rather than " +
   "restating your previous message.";
 

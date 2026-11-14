@@ -11,6 +11,10 @@
  */
 
 import { currentDateTimeLine } from "../../../supabase/functions/_shared/datetime_line";
+import {
+  greetingFirstName,
+  nonPersonGreetingLine
+} from "../../../supabase/functions/_shared/greeting_name";
 import { AVAILABILITY_CONFIRMATION_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 
 export const WEBCHAT_MAX_MESSAGE_CHARS = 2000;
@@ -89,16 +93,20 @@ export function renderWebchatTailTranscript(tail: WebchatTailMessage[]): string 
 export function visitorContextLine(visitor: WebchatVisitor): string | null {
   const parts: string[] = [];
   const name = visitor.name?.trim();
+  const addressAs = name ? greetingFirstName(name) : "";
   const email = visitor.email?.trim();
   const phone = visitor.phone?.trim();
-  if (name) parts.push(`name: ${name}`);
+  if (name) parts.push(addressAs ? `name: ${name}` : `saved label: ${name}`);
   if (email) parts.push(`email: ${email}`);
   if (phone) parts.push(`phone: ${phone}`);
   if (parts.length === 0) return null;
-  return (
-    `Visitor details already captured for this session (${parts.join(", ")}). ` +
-    `Greet them by name when natural and do NOT re-ask for details you already have.`
-  );
+  const reask = "Do NOT re-ask for details you already have.";
+  const greet = addressAs
+    ? `Greet them as "${addressAs}" when natural and ${reask}`
+    : name
+      ? `${nonPersonGreetingLine(name)} ${reask}`
+      : reask;
+  return `Visitor details already captured for this session (${parts.join(", ")}). ${greet}`;
 }
 
 export type BuildWebchatMessagesArgs = {
