@@ -104,6 +104,7 @@ import {
   referralIdFromRequest,
   waitForExpectedText,
   checkActions,
+  dismissBlockingOverlays,
   dismissReferralExchangeAnnouncements
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
@@ -868,7 +869,36 @@ async function respondWithActions(
   referralId
 ) {
   if (forEachLink) {
+    // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) can
+    // sit over the list page: enumeration reads the DOM, so the rows are
+    // still found, but the debug screenshot would show the modal instead of
+    // the list, and every per-item click would pay the interception retry
+    // inside performActions. Dismiss first, best-effort: a failed dismiss
+    // must not fail the browse, the per-item clicks retry it themselves.
+    // dismissBlockingOverlays only ever clicks safelisted close/agreement
+    // controls, never a consequential button, so this cannot advance a
+    // wizard the list page opened on purpose.
+    try {
+      await dismissBlockingOverlays(page);
+    } catch {
+      // The per-item path retries the dismiss on an intercepted click.
+    }
+    // Capture the LIST page before performForEach navigates away into item
+    // hrefs: once the loop starts the list is gone, and a loop that found
+    // nothing (or failed items) is only diagnosable from the list itself.
+    // Debug-only like the single-page before-shot, so flows that do not opt
+    // in pay no extra capture latency.
+    const wantListDebug = wantDebug || wantScreenshot;
+    const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;
+    const beforeSource = wantListDebug ? await capturePageSource(page) : null;
     const fe = await performForEach(page, forEachLink, actions, forEachMatch);
+    // An empty or partially failed loop returns the list-page evidence
+    // instead of empty strings, just like single-page respondWithActions
+    // returns the stuck page on action_failed: the owner (and the worker,
+    // which persists these onto the step) needs to see the list the loop
+    // actually saw. A clean sweep returns no list capture, so a weekly
+    // bulk update pays no extra payload.
+    const listDebug = fe.items === 0 || fe.failed > 0;
     return res.json({
       ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
       finalUrl: page.url(),
@@ -881,7 +911,9 @@ async function respondWithActions(
         errors: fe.errors
       },
       text: "",
-      html: ""
+      html: listDebug && beforeSource ? beforeSource : "",
+      ...(beforeBase64 && listDebug ? { screenshotBeforeBase64: beforeBase64 } : {}),
+      ...(beforeSource && listDebug ? { pageSourceBefore: beforeSource } : {})
     });
   }
   // When debug capture is on, snapshot the page as it loaded, BEFORE the action
