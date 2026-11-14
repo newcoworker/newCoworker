@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { buildComplianceSystemPrompt } from "@/lib/compliance/fha";
+import { normalizePersistedBusinessType } from "@/lib/onboarding/businessTypes";
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 
 function normalizeString(value: unknown): string {
@@ -492,7 +493,13 @@ export function compileIdentityMd(
   profile: OnboardingAssistantProfile
 ): string {
   const businessName = trimLine(knownContext.businessName || "Unknown Business");
-  const businessType = trimLine(knownContext.businessType ? humanizeSlug(knownContext.businessType) : "unspecified");
+  // Trim (and resolve the "other" sentinel collision) before humanize.
+  // humanizeSlug capitalizes the first character, so a leading space would
+  // survive as a lowercase industry line after trimLine.
+  const persistedType = knownContext.businessType
+    ? normalizePersistedBusinessType(knownContext.businessType)
+    : "";
+  const businessType = trimLine(persistedType ? humanizeSlug(persistedType) : "unspecified");
   const ownerName = trimLine(knownContext.ownerName || "unspecified");
   const phone = trimLine(knownContext.phone || "unspecified");
   const serviceArea = trimLine(knownContext.serviceArea || profile.serviceArea || "unspecified");
@@ -591,9 +598,12 @@ export function compileRowboatMarkdownDrafts(
   knownContext: OnboardingKnownContext,
   profile: OnboardingAssistantProfile
 ): RowboatMarkdownDrafts {
+  const businessType = knownContext.businessType
+    ? normalizePersistedBusinessType(knownContext.businessType)
+    : knownContext.businessType;
   return {
-    identityMd: compileIdentityMd(knownContext, profile),
-    soulMd: compileSoulMd(profile, knownContext.businessType),
+    identityMd: compileIdentityMd({ ...knownContext, businessType }, profile),
+    soulMd: compileSoulMd(profile, businessType),
     memoryMd: compileMemoryMd(knownContext, profile)
   };
 }

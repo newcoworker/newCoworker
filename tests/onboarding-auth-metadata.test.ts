@@ -77,4 +77,25 @@ describe("buildSignupAuthMetadata", () => {
       }
     });
   });
+
+  it("trims industry and CRM before they are copied into auth metadata", () => {
+    const onboardingData: OnboardingData = {
+      tier: "starter",
+      billingPeriod: "monthly",
+      businessName: "Skyframe",
+      businessType: " Drone Photography ",
+      ownerName: "Ada",
+      ownerEmail: "ada@example.com",
+      phone: "16025550100",
+      serviceArea: "Phoenix",
+      typicalInquiry: "",
+      teamSize: "Just me",
+      crmUsed: "Other: Wise Agent "
+    };
+
+    expect(buildSignupAuthMetadata("Skyframe", onboardingData).onboarding_data).toMatchObject({
+      businessType: "Drone Photography",
+      crmUsed: "Other: Wise Agent"
+    });
+  });
 });

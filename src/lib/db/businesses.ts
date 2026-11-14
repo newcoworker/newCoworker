@@ -19,6 +19,8 @@ import {
   type VpsRegion
 } from "@/lib/vps/provider";
 import { createPendingOwnerEmail } from "@/lib/onboarding/token";
+import { normalizePersistedBusinessType } from "@/lib/onboarding/businessTypes";
+import { normalizePersistedCrm } from "@/lib/onboarding/intakeOptions";
 import { attachProspectWhiteGloveOffersToBusiness } from "@/lib/db/white-glove-offers";
 import type { SignupAttribution } from "@/lib/marketing/signup-attribution";
 import { normalizeNeverShortenDomains } from "../../../supabase/functions/_shared/sms_short_links";
@@ -271,7 +273,8 @@ export async function createBusiness(
       owner_email: data.ownerEmail,
       tier: data.tier,
       status: "offline",
-      business_type: data.businessType ?? null,
+      business_type:
+        data.businessType == null ? null : normalizePersistedBusinessType(data.businessType),
       owner_name: data.ownerName ?? null,
       phone: data.phone ?? null,
       preferred_area_code: data.preferredAreaCode ?? null,
@@ -279,7 +282,7 @@ export async function createBusiness(
       service_area: data.serviceArea ?? null,
       typical_inquiry: data.typicalInquiry ?? null,
       team_size: data.teamSize ?? null,
-      crm_used: data.crmUsed ?? null,
+      crm_used: data.crmUsed == null ? null : normalizePersistedCrm(data.crmUsed),
       timezone: data.timezone ?? null,
       vps_size: data.vpsSize ?? null,
       // Only sent when a caller chose one so the column default keeps
@@ -1091,7 +1094,10 @@ export async function updateBusinessProfileFields(
   const update: Record<string, unknown> = {};
   if (patch.phone !== undefined) update.phone = patch.phone;
   if (patch.address !== undefined) update.address = patch.address;
-  if (patch.business_type !== undefined) update.business_type = patch.business_type;
+  if (patch.business_type !== undefined) {
+    update.business_type =
+      patch.business_type == null ? null : normalizePersistedBusinessType(patch.business_type);
+  }
   if (patch.business_hours !== undefined) update.business_hours = patch.business_hours;
   if (Object.keys(update).length === 0) return;
   const db = client ?? (await createSupabaseServiceClient());
