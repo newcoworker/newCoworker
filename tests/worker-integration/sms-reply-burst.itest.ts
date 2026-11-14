@@ -159,6 +159,28 @@ describe("given Tom Granata's burst", () => {
     expect((flag as { suppress_reply: boolean }).suppress_reply).toBe(false);
   });
 
+  it("a follow-up in a later chain does not slide the earlier pending text", async () => {
+    const biz = await seedBusiness(db, "IT sms burst later chain");
+    const base = Date.now() - 40_000;
+    const first = await seedJob(biz, "How much", { created_at: new Date(base).toISOString() });
+    await slide(biz, first);
+    const held = Date.parse((await clock(first)).reply_not_before ?? "");
+    const second = await seedJob(biz, "Still here", {
+      created_at: new Date(base + 20_000).toISOString()
+    });
+    await slide(biz, second);
+    const third = await seedJob(biz, "Very", {
+      created_at: new Date(base + 25_000).toISOString()
+    });
+    await slide(biz, third);
+    const after = Date.parse((await clock(first)).reply_not_before ?? "");
+    expect(Math.abs(after - held)).toBeLessThan(2_000);
+    expect((await clock(third)).reply_not_before).toBeNull();
+    expect(Date.parse((await clock(second)).reply_not_before ?? "")).toBeGreaterThan(
+      base + 25_000
+    );
+  });
+
   it("a text outside the 12 second chain does not delay the first reply", async () => {
     const biz = await seedBusiness(db, "IT sms burst separate");
     const anchorAt = new Date(Date.now() - 30_000);

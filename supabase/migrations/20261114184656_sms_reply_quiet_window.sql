@@ -100,9 +100,11 @@ set search_path = pg_catalog, public
 as $$
 declare
   v_trigger public.sms_inbound_jobs%rowtype;
-  v_anchor public.sms_inbound_jobs%rowtype;
-  v_prev timestamptz;
+  v_chain_id uuid;
+  v_chain_at timestamptz;
+  v_cursor timestamptz;
   v_not_before timestamptz;
+  v_row record;
 begin
   if p_customer_e164 is null or btrim(p_customer_e164) = '' or p_job_id is null then
     return null;
@@ -134,64 +136,47 @@ begin
     return null;
   end if;
 
-  -- A job already processing is not pending, so it is not the anchor and
-  -- is not moved. Follow-ups that arrive during that reply still share
-  -- one window with each other. Stamping each of them on itself made
-  -- close treat the next bubble as a separate turn.
-  select * into v_anchor
-  from public.sms_inbound_jobs
-  where business_id = p_business_id
-    and customer_e164 = p_customer_e164
-    and status = 'pending'
-    and deleted_at is null
-    and staff_kind is null
-    and coalesce(suppress_reply, false) = false
-  order by created_at, id
-  limit 1;
+  -- The chain this text belongs to. Walk every pending replyable job up
+  -- to it. A gap over 12 seconds, or a text past 60 seconds from the
+  -- chain start, begins a new chain. Slide THAT chain's first job, not
+  -- the contact's oldest pending job: an earlier burst can still be
+  -- sitting unclaimed, and pushing it would delay a reply close will
+  -- not join. A processing job is not pending, so it is left alone.
+  for v_row in
+    select id, created_at
+    from public.sms_inbound_jobs
+    where business_id = p_business_id
+      and customer_e164 = p_customer_e164
+      and status = 'pending'
+      and deleted_at is null
+      and staff_kind is null
+      and coalesce(suppress_reply, false) = false
+      and (created_at, id) <= (v_trigger.created_at, v_trigger.id)
+    order by created_at, id
+  loop
+    if v_chain_id is null
+       or v_row.created_at > v_cursor + interval '12 seconds'
+       or v_row.created_at > v_chain_at + interval '60 seconds' then
+      v_chain_id := v_row.id;
+      v_chain_at := v_row.created_at;
+    end if;
+    v_cursor := v_row.created_at;
+  end loop;
 
-  if not found then
+  if v_chain_id is null then
     return null;
   end if;
 
-  -- The bubble this text follows. A gap over 12 seconds, or a text past
-  -- the 60 second cap, is a new turn: do not push the first reply later.
-  select created_at into v_prev
-  from public.sms_inbound_jobs
-  where business_id = p_business_id
-    and customer_e164 = p_customer_e164
-    and status = 'pending'
-    and deleted_at is null
-    and staff_kind is null
-    and coalesce(suppress_reply, false) = false
-    and (created_at, id) < (v_trigger.created_at, v_trigger.id)
-  order by created_at desc, id desc
-  limit 1;
-
-  if found and (
-       v_trigger.created_at > v_prev + interval '12 seconds'
-    or v_trigger.created_at > v_anchor.created_at + interval '60 seconds'
-  ) then
-    v_not_before := v_trigger.created_at + interval '12 seconds';
-    update public.sms_inbound_jobs
-    set
-      reply_not_before = greatest(coalesce(reply_not_before, v_not_before), v_not_before),
-      updated_at = pg_catalog.now()
-    where id = v_trigger.id
-      and status = 'pending';
-    return v_not_before;
-  end if;
-
   v_not_before := least(
-    v_anchor.created_at + interval '60 seconds',
+    v_chain_at + interval '60 seconds',
     v_trigger.created_at + interval '12 seconds'
   );
-  v_not_before := greatest(coalesce(v_anchor.reply_not_before, v_not_before), v_not_before);
 
   update public.sms_inbound_jobs
   set
-    reply_not_before = v_not_before,
+    reply_not_before = greatest(coalesce(reply_not_before, v_not_before), v_not_before),
     updated_at = pg_catalog.now()
-  where id = v_anchor.id
+  where id = v_chain_id
     and status = 'pending';
 
   return v_not_before;
