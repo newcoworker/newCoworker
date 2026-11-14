@@ -312,6 +312,18 @@ describe("handling instructions win over escalation lines", () => {
     expect(
       reconcileEscalationLine("escalate to Sam on reschedules.", rescheduleOnly)
     ).toBeNull();
+    const keptCancel = memoryForPrompt(
+      "Reschedules are handled directly.",
+      "- escalate to James on reschedules, cancellations."
+    );
+    expect(keptCancel).toMatch(/cancellations/);
+    expect(keptCancel).not.toMatch(/\breschedules\b/);
+    expect(
+      reconcileEscalationLine(
+        "- escalate to James on reschedules.",
+        directHandlingSituations("Cancellations are handled directly.")
+      )
+    ).toBe("- escalate to James on reschedules.");
 
     expect(directHandlingSituations(KYP_HANDLING).has("reschedule")).toBe(true);
     expect(reconcileEscalationLine("- Keep replies short", new Set())).toBe("- Keep replies short");

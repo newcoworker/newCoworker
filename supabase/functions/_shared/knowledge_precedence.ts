@@ -244,9 +244,13 @@ function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituat
   if (/\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/.test(lower)) {
     return false;
   }
-  if (direct.has("reschedule") && /\breschedul/.test(lower)) return true;
-  if (direct.has("cancellation") && /\bcancel/.test(lower)) return true;
-  return false;
+  const mentionsReschedule = /\breschedul/.test(lower);
+  const mentionsCancel = /\bcancel/.test(lower);
+  if (!mentionsReschedule && !mentionsCancel) return false;
+  // A line that still names an unhandled situation is rewritten, not dropped.
+  if (mentionsReschedule && !direct.has("reschedule")) return false;
+  if (mentionsCancel && !direct.has("cancellation")) return false;
+  return true;
 }
 
 function rewriteListClause(
