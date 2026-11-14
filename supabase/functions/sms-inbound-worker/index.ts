@@ -66,6 +66,7 @@ import {
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE,
+  SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
@@ -73,7 +74,8 @@ import {
   SMS_STAFF_CLAIM_LINE,
   SMS_STAFF_NOTIFICATION_SETTINGS_LINE,
   SMS_TIME_HONESTY_LINE,
-  SMS_TIMEZONE_LINE
+  SMS_TIMEZONE_LINE,
+  SMS_UNKNOWN_TIMEZONE_LINE
 } from "../_shared/sms_prompt_lines.ts";
 import {
   normalizeEmojiIntensity,
@@ -128,7 +130,7 @@ import {
   buildOwnerReplyPromptSms,
   resolveSmsReplyMode
 } from "../_shared/contact_reply_mode.ts";
-import { currentDateTimeLine } from "../_shared/datetime_line.ts";
+import { currentDateTimeLine, usableBusinessTimezone } from "../_shared/datetime_line.ts";
 import {
   pickSmsTurn,
   capMicrosForTier,
@@ -2078,17 +2080,22 @@ serve(async (req: Request) => {
     // customer lead-intake script, and never a customer-memory profile.
     const isStaff = Boolean(job.staff_kind);
 
-    // Always-injected prompt lines (identity / grounded actions / quality)
-    // live in _shared/sms_prompt_lines.ts so the live-AI e2e suite
-    // regression-tests the EXACT production strings (the Derek Schultz
-    // call-promise replay). Edit them there.
+    // Always-injected prompt lines (identity / grounded actions /
+    // booking pick / quality) live in _shared/sms_prompt_lines.ts so the
+    // live-AI e2e suite regression-tests the EXACT production strings
+    // (the Derek Schultz call-promise replay). Edit them there.
     const identityLine = SMS_IDENTITY_LINE;
     const groundedActionsLine = SMS_GROUNDED_ACTIONS_LINE;
     const conversationQualityLine = SMS_CONVERSATION_QUALITY_LINE;
     // Date awareness: without this the model cannot resolve "tomorrow at
     // 2pm" into the ISO times the calendar tools require. Business-local
     // when the owner set a timezone; UTC fallback otherwise.
-    const dateLine = currentDateTimeLine(new Date(), businessTimezone);
+    const knownZone = usableBusinessTimezone(businessTimezone);
+    const dateLine = currentDateTimeLine(new Date(), knownZone);
+    // Null only when the business has no usable timezone. The model does
+    // not notice a missing zone on its own, and the UTC date line is a
+    // tool clock, not permission to name one.
+    const unknownTimezoneLine = knownZone ? null : SMS_UNKNOWN_TIMEZONE_LINE;
 
     // Cached re-sends never start a Rowboat turn, so the mailbox lookup
     // would be pure latency. Staff and customer turns both get the line:
@@ -2121,6 +2128,7 @@ serve(async (req: Request) => {
         // timezone rule applies here too (the Ayanna "3:00 PM" confirmation
         // was owner-initiated).
         SMS_TIMEZONE_LINE,
+        ...(unknownTimezoneLine ? [unknownTimezoneLine] : []),
         // Staff-composed texts carry timing too, so the passed-window rule
         // rides here as well (Amy/Kolton, Jul 31 2026).
         SMS_TIME_HONESTY_LINE,
@@ -2268,7 +2276,7 @@ serve(async (req: Request) => {
         `(customer_lookup_by_phone, customer_set_display_name, ` +
         `customer_append_pinned_note), pass this exact value as the phone ` +
         `argument unless the texter explicitly refers to a different number.`;
-      const dateAndPhoneLines = [identityLine, groundedActionsLine, conversationQualityLine, SMS_TIMEZONE_LINE, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
+      const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
       customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]

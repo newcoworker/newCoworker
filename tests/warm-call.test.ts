@@ -192,6 +192,24 @@ describe("warm call copy", () => {
       })
     ).toBe("");
     expect(resolveWarmCallOwnerFirst({})).toBe("");
+    expect(
+      resolveWarmCallOwnerFirst({
+        businessName: "Acme Solutions",
+        storedFirst: "Acme"
+      })
+    ).toBe("");
+    expect(
+      resolveWarmCallOwnerFirst({
+        businessName: "KYP Ads",
+        storedFirst: "Kyp"
+      })
+    ).toBe("");
+    expect(
+      resolveWarmCallOwnerFirst({
+        businessName: "Acme Solutions",
+        storedFirst: "Brian"
+      })
+    ).toBe("Brian");
   });
 
   it("treats a real summary as content and an empty voicemail note as not", () => {

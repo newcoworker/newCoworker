@@ -7,6 +7,7 @@
  * when the title is only the word Connect.
  */
 import { isPlaceholderLeadName } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { greetingFirstName } from "../../../supabase/functions/_shared/greeting_name";
 
 /** Words that show up in coaching titles and are not a client's name. */
 const TITLE_NOISE = new Set([
@@ -88,11 +89,15 @@ function nameTokens(value: string): string[] {
 export function clientFirstNameFromTitle(title: string, guestName?: string | null): string {
   for (const token of nameTokens(title)) {
     if (TITLE_NOISE.has(token.toLowerCase())) continue;
-    return token;
+    const greet = greetingFirstName(token);
+    // A business-style word ends the title. Do not greet with a later
+    // fragment of the same label ("Top Jane" is not Jane).
+    if (!greet) break;
+    return greet;
   }
   const guest = (guestName ?? "").trim();
   if (!guest || isPlaceholderLeadName(guest)) return "";
-  const first = nameTokens(guest)[0];
+  const first = greetingFirstName(guest);
   if (!first || GUEST_NAME_STOP.has(first.toLowerCase())) return "";
   return first;
 }

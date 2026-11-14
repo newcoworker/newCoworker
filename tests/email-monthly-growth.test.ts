@@ -193,6 +193,22 @@ describe("buildMonthlyGrowthEmail", () => {
     ).toMatch(/^Hi Amy,/);
   });
 
+  it("does not greet a business-style owner name by its first word", async () => {
+    const report = await threeMonths();
+    for (const ownerName of ["A & A", "Top Solutions LLC", "KYP ADS"]) {
+      const email = buildMonthlyGrowthEmail({ ...base, ownerName, report })!;
+      expect(email.text).toMatch(/^Hi,/);
+      expect(email.text).not.toMatch(/^Hi A,/);
+      expect(email.text).not.toMatch(/^Hi Top,/);
+    }
+    expect(
+      buildMonthlyGrowthEmail({ ...base, ownerName: "María José Álvarez", report })!.text
+    ).toMatch(/^Hi María,/);
+    expect(
+      buildMonthlyGrowthEmail({ ...base, ownerName: "Mary-Jane Watson", report })!.text
+    ).toMatch(/^Hi Mary-Jane,/);
+  });
+
   it("skips a mailbox word rather than greeting it", async () => {
     const report = await threeMonths();
     for (const ownerName of ["Support", "The Smith Group", "billing dept"]) {

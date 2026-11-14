@@ -44,6 +44,7 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
 import {
   loadContactPreferredLanguage,
@@ -2252,7 +2253,7 @@ async function bootGeminiCall(args: {
           if (memRow) {
             const segments: string[] = [];
             const name = (memRow as { display_name?: string | null }).display_name?.trim();
-            if (name) segments.push(`Caller: ${name}`);
+            if (name) segments.push(callerSavedNameLine(name));
             const total = (memRow as { total_interaction_count?: number }).total_interaction_count ?? 0;
             if (total > 0) {
               segments.push(`Prior interactions with this business: ${total}.`);
