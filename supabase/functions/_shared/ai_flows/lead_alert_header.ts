@@ -42,6 +42,14 @@ const CITY_KEYS = ["city", "lead_city", "location"];
 const STATE_KEYS = ["state", "lead_state"];
 const ZIP_KEYS = ["zip", "lead_zip", "zip_code", "postal_code"];
 
+/**
+ * Lead contact vars the header's own type/address/extra key lists do not
+ * already cover: a name, or the buyer/seller phone a lead run files.
+ * SIGHT_PHONE_KEYS in lead_contact_sight.ts is the wider sibling list;
+ * only these three change whether an owner alert is about a lead at all.
+ */
+const LEAD_CONTACT_KEYS = ["lead_name", "seller_phone", "buyer_phone"];
+
 export type LeadTypeLabel = "Buyer" | "Seller" | "Both" | "Unknown";
 
 export type ExtraAlertField = "price" | "phone" | "email" | "source";
@@ -125,6 +133,24 @@ function labelValue(line: string, label: RegExp): string {
   return line.trim().replace(label, "").trim();
 }
 
+/**
+ * Whether the run knows ANYTHING about a lead: a real type, an address, a
+ * contact (name, phone, email), a price, or a source. A weekly portal batch
+ * sweep (Clever Update Leads) has none of these, so its owner alert must not
+ * gain a "Lead type: Unknown" line it never asked for. A real lead run with
+ * an unknown buyer/seller still has a phone, a name, or a source, so it
+ * keeps the line.
+ */
+export function hasLeadContext(vars: Record<string, unknown>): boolean {
+  if (readCanonicalLeadType(vars) !== "Unknown") return true;
+  if (readLeadAddress(vars) !== "") return true;
+  const keys = [
+    ...LEAD_CONTACT_KEYS,
+    ...EXTRA_ORDER.flatMap((field) => EXTRA_FIELDS[field].keys)
+  ];
+  return readString(vars, keys) !== "";
+}
+
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
 const ADDRESS_LINE = /^address\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
@@ -132,11 +158,19 @@ const STAR_LINE = /^\*{8,}\s*$/;
 /**
  * Insert or rewrite the standard header. Existing real values stay. A coarse
  * or sentinel address is replaced when the run now has a street.
+ *
+ * `omitUnknownLeadType` is for owner alerts from runs with no lead context
+ * at all (weekly portal batch sweeps): when the run knows nothing about a
+ * lead and the template never asked for a "Lead type:" line, no
+ * "Lead type: Unknown" line is prepended. A template that already prints
+ * one keeps its line (rewritten as before), and a run with any lead context
+ * keeps the old behavior. The default is unchanged, so direct callers that
+ * never pass the flag see exactly what they saw before.
  */
 export function applyStandardLeadHeader(
   body: string,
   vars: Record<string, unknown>,
-  opts?: { extraFields?: readonly string[] }
+  opts?: { extraFields?: readonly string[]; omitUnknownLeadType?: boolean }
 ): string {
   const lines = body === "" ? [] : body.split("\n");
   const desiredType = readCanonicalLeadType(vars);
@@ -188,7 +222,14 @@ export function applyStandardLeadHeader(
   }
 
   const missing: string[] = [];
-  if (!seenType) missing.push(`Lead type: ${desiredType}`);
+  // No lead context and no "Lead type:" line asked for: leave the body
+  // alone instead of stamping "Unknown" on a batch alert. A line already
+  // present was handled above and is never removed here.
+  const omitUnknownType =
+    opts?.omitUnknownLeadType === true &&
+    desiredType === "Unknown" &&
+    !hasLeadContext(vars);
+  if (!seenType && !omitUnknownType) missing.push(`Lead type: ${desiredType}`);
   if (!seenAddress && desiredAddress) missing.push(`Address: ${desiredAddress}`);
 
   const requested = new Set(opts?.extraFields ?? []);
