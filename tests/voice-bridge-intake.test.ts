@@ -3,6 +3,7 @@ import {
   composeIntakeLeadSms,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
+  HOME_VALUE_LINE,
   INBOUND_VOICEMAIL_RECOGNITION_LINE,
   inboundVoicemailMessageLine,
   inboundVoicemailScript,
@@ -896,6 +897,59 @@ describe("intakeSystemInstruction: call-integrity rules", () => {
       expect(instr).toContain("never treat digits or words it reads out as something the caller told you");
     });
   }
+});
+
+describe("intakeSystemInstruction: home-value and comps questions", () => {
+  const variants: Array<[string, string]> = [
+    ["inbound seller takeover", intakeSystemInstruction("Amy Laidlaw", undefined, "America/Phoenix", [])],
+    [
+      "outbound call",
+      intakeSystemInstruction("Amy Laidlaw", undefined, "America/Phoenix", [], false, undefined, true)
+    ],
+    [
+      "transfer mode",
+      intakeSystemInstruction("Amy Laidlaw", undefined, "America/Phoenix", [], false, {
+        agentName: "Dave"
+      })
+    ]
+  ];
+
+  for (const [label, instr] of variants) {
+    it(`carries the home-value rule in ${label}`, () => {
+      expect(instr).toContain(HOME_VALUE_LINE);
+    });
+
+    it(`never invents a valuation in ${label}`, () => {
+      expect(instr).toContain("do not invent a price");
+      expect(instr).toContain("never quote a portal estimate as if it were a verified valuation");
+    });
+
+    it(`captures the question with the address for the owner in ${label}`, () => {
+      expect(instr).toContain("record the question in `capture_lead` notes as a valuation or comps request");
+      expect(instr).toContain("with the address");
+    });
+
+    it(`promises a callback, never a number, in ${label}`, () => {
+      expect(instr).toContain("Promise a callback from the team about it, never a number");
+    });
+  }
+
+  it("surfaces a captured valuation request in the finished-call owner SMS", () => {
+    const sms = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw",
+      lead: {
+        name: "Susan Nelson",
+        address: "859 W Desert Seasons Dr",
+        notes: "Valuation request: asked what the home would sell for, wants comps"
+      },
+      transcript: "",
+      maxChars: 1600,
+      callDirection: "outbound",
+      leadE164: "+12088695815"
+    });
+    expect(sms).toContain("Valuation request: asked what the home would sell for");
+    expect(sms).toContain("859 W Desert Seasons Dr");
+  });
 });
 
 /**

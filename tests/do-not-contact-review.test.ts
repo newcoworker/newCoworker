@@ -123,7 +123,7 @@ describe("reviewDoNotContact", () => {
         { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "hello", sourceId: "j1" },
         { classify }
       )
-    ).resolves.toEqual({ flagged: false, terminal: true, reason: "model_failed" });
+    ).resolves.toEqual({ flagged: false, terminal: false, reason: "model_failed" });
 
     classify.mockResolvedValueOnce({ ok: false, reason: "empty" });
     await expect(
@@ -212,7 +212,7 @@ describe("reviewDoNotContact", () => {
     );
   });
 
-  it("retries a voice flag-write failure and finishes an SMS one", async () => {
+  it("retries a flag-write failure in-process and leaves it retryable on every source", async () => {
     const apply = vi.fn<typeof applyDoNotContact>(async () => ({
       ok: false,
       reason: "flag_write_failed"
@@ -226,6 +226,7 @@ describe("reviewDoNotContact", () => {
         }
       )
     ).resolves.toMatchObject({ flagged: false, terminal: false, reason: "flag_write_failed" });
+    expect(apply).toHaveBeenCalledTimes(3);
     await expect(
       reviewDoNotContact(
         { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "stop", sourceId: "j" },
@@ -234,7 +235,8 @@ describe("reviewDoNotContact", () => {
           apply
         }
       )
-    ).resolves.toMatchObject({ terminal: true, reason: "flag_write_failed" });
+    ).resolves.toMatchObject({ terminal: false, reason: "flag_write_failed" });
+    expect(apply).toHaveBeenCalledTimes(6);
     apply.mockResolvedValueOnce({ ok: false, reason: "bad_phone" });
     await expect(
       reviewDoNotContact(
@@ -245,9 +247,11 @@ describe("reviewDoNotContact", () => {
         }
       )
     ).resolves.toMatchObject({ terminal: true, reason: "bad_phone" });
+    // A bad phone is settled, not transient: exactly one apply attempt.
+    expect(apply).toHaveBeenCalledTimes(7);
   });
 
-  it("retries when apply throws on a call and does not retry an SMS", async () => {
+  it("retries when apply throws and leaves it retryable on every source", async () => {
     const apply = vi.fn(async () => {
       throw new Error("db");
     });
@@ -260,6 +264,7 @@ describe("reviewDoNotContact", () => {
         }
       )
     ).resolves.toMatchObject({ terminal: false, reason: "apply_failed" });
+    expect(apply).toHaveBeenCalledTimes(3);
     apply.mockRejectedValueOnce("db");
     await expect(
       reviewDoNotContact(
@@ -269,7 +274,7 @@ describe("reviewDoNotContact", () => {
           apply
         }
       )
-    ).resolves.toMatchObject({ terminal: true, reason: "apply_failed" });
+    ).resolves.toMatchObject({ terminal: false, reason: "apply_failed" });
     expect(logger.warn).toHaveBeenCalled();
   });
 
