@@ -198,17 +198,51 @@ export function replyIsRedundant(candidate: string, recentReplies: readonly stri
   return false;
 }
 
+/** Words that mean the texter asked for something, even with no question mark. */
+const INBOUND_ASK_WORDS = new Set([
+  "again",
+  "book",
+  "call",
+  "cost",
+  "details",
+  "how",
+  "info",
+  "information",
+  "link",
+  "much",
+  "plan",
+  "plans",
+  "price",
+  "quote",
+  "schedule",
+  "send",
+  "what",
+  "whats",
+  "when",
+  "where"
+]);
+
+/** A question mark, or a word like "link", "price", or "again". */
+function inboundAsksForMore(inbound: string): boolean {
+  if (inbound.includes("?")) return true;
+  for (const word of replyTokens(inbound)) {
+    if (INBOUND_ASK_WORDS.has(word)) return true;
+  }
+  return false;
+}
+
 /**
- * Whether to drop this reply instead of sending it. A question from the
- * texter always gets an answer, even when the wording overlaps a recent
- * text. A near-copy, or a paraphrase that repeats a link just sent, does not.
+ * Whether to drop this reply instead of sending it. A question, or any
+ * text that asks for a link, a price, or a repeat, always gets an answer.
+ * A short acknowledgment whose reply is a near-copy, or a paraphrase that
+ * repeats a link just sent, does not.
  */
 export function shouldDropRedundantReply(
   inbound: string,
   candidate: string,
   recentReplies: readonly string[]
 ): boolean {
-  if (inbound.includes("?")) return false;
+  if (inboundAsksForMore(inbound)) return false;
   return replyIsRedundant(candidate, recentReplies);
 }
 

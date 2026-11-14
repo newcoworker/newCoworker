@@ -109,9 +109,14 @@ describe("given a reply that was just sent or is in flight", () => {
       true
     );
     expect(shouldDropRedundantReply("Very", SIGNUP_B, [SIGNUP_A])).toBe(true);
+    expect(shouldDropRedundantReply("I'm interested", SIGNUP_B, [SIGNUP_A])).toBe(true);
+    expect(shouldDropRedundantReply("ok", SIGNUP_B, [SIGNUP_A])).toBe(true);
     expect(shouldDropRedundantReply("How much is the standard plan?", SIGNUP_A, [SIGNUP_A])).toBe(
       false
     );
+    expect(shouldDropRedundantReply("send me the link again", SIGNUP_B, [SIGNUP_A])).toBe(false);
+    expect(shouldDropRedundantReply("whats the price", PRICING, [PRICING])).toBe(false);
+    expect(shouldDropRedundantReply("How much", PRICING, [PRICING])).toBe(false);
   });
 
   it("then a blank, a tiny ack, and a new question with the same link are not redundant", () => {
