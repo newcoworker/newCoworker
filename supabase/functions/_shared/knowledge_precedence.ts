@@ -399,11 +399,25 @@ export function directHandlingTurnLine(args: {
  */
 /** True when this inbound text is asking to move or drop a booking. */
 export function inboundAsksToChangeBooking(text: string): boolean {
-  const booking = "(?:appointment|booking|call|meeting)";
-  return new RegExp(
-    `\\breschedul|\\bcancel\\w*\\s+(?:my |the |our |this |tomorrow'?s )?${booking}\\b|\\bmove (?:my|the|our|this) ${booking}\\b|\\b(?:can(?:not|'t)|won'?t|not going to) make (?:the |my |our )?${booking}\\b`,
-    "i"
-  ).test(text);
+  const lower = text.toLowerCase();
+  if (/\breschedul/.test(lower)) return true;
+  if (/\bmove (?:it|my|the|our|this)(?:\s+(?:appointment|booking|call|meeting))?\b/.test(lower)) {
+    return true;
+  }
+  if (
+    /\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:the |my |our )?(?:appointment|booking|call|meeting))\b/.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  if (/\bcancel\w*\s+(?:my |the |our |this |tomorrow'?s )?(?:appointment|booking|call|meeting)\b/.test(lower)) {
+    return true;
+  }
+  if (/\b(?:need to|want to|have to|please|can you|could you) cancel\b/.test(lower)) {
+    return !/\bcancel\w*\s+(?:the |my |our )?(?:service|account|subscription|plan|membership)\b/.test(lower);
+  }
+  return false;
 }
 
 export function schedulingLinksStayRaw(authority: string): boolean {

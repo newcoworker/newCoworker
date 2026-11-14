@@ -357,7 +357,10 @@ describe("handling instructions win over escalation lines", () => {
     expect(mixed).not.toMatch(/\breschedules\b/);
     expect(inboundAsksToChangeBooking("I need to reschedule my call.")).toBe(true);
     expect(inboundAsksToChangeBooking("Please cancel the appointment.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I need to cancel.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Can you move it?")).toBe(true);
     expect(inboundAsksToChangeBooking("I cannot make the call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I can't make it.")).toBe(true);
     expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
     expect(inboundAsksToChangeBooking("What is your cancellation policy?")).toBe(false);
     expect(inboundAsksToChangeBooking("Please cancel the service.")).toBe(false);
