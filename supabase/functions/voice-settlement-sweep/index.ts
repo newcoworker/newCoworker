@@ -11,6 +11,7 @@ import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
   alertStuckReservations,
   planVoiceReservationIncident,
+  shouldRecordVoiceIncident,
   stuckReservationIds,
   unsettledReservationIds,
   type VoiceHealthLog
@@ -98,27 +99,33 @@ serve(async (req: Request) => {
       payload: plan.active.payload
     });
   }
+  let recordIncident = true;
   if (plan.alert) {
-    await systemLog(supabase, {
-      source: "voice",
-      level: plan.alert.level,
-      event: "voice_reservation_stuck_alert",
-      message: plan.alert.message,
-      payload: plan.alert.payload
-    });
     const rawIds = plan.alert.payload.call_control_ids;
     const ids = Array.isArray(rawIds)
       ? rawIds.filter((id): id is string => typeof id === "string")
       : [];
-    await alertStuckReservations(
+    const emailResult = await alertStuckReservations(
       (name) => Deno.env.get(name),
       (url, init) => fetch(url, init),
       ids,
       plan.alert.emailMode,
       plan.alert.streak
     );
+    recordIncident = shouldRecordVoiceIncident(emailResult, plan.clear == null);
+    if (recordIncident) {
+      await systemLog(supabase, {
+        source: "voice",
+        level: plan.alert.level,
+        event: "voice_reservation_stuck_alert",
+        message: plan.alert.message,
+        payload: plan.alert.payload
+      });
+    } else {
+      console.error("voice_reservation_stuck_alert email failed, will retry");
+    }
   }
-  if (plan.clear) {
+  if (plan.clear && recordIncident) {
     await systemLog(supabase, {
       source: "voice",
       level: plan.clear.level,

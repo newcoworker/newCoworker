@@ -151,6 +151,22 @@ export async function alertStuckReservations(
   return result === "sent" ? "sent" : "post_failed";
 }
 
+/**
+ * Whether this check should write the alert (and a same-check clear).
+ *
+ * A still-open incident is logged only after the email is sent, or when
+ * this deployment cannot send one. A failed post is not logged, so the
+ * next sweep retries while the reservation is still stuck. A recovered
+ * incident is logged even if the post fails: the slot is already free,
+ * so the next sweep will not see those ids again.
+ */
+export function shouldRecordVoiceIncident(
+  emailResult: StuckReservationAlertResult,
+  incidentStaysOpen: boolean
+): boolean {
+  return !(emailResult === "post_failed" && incidentStaysOpen);
+}
+
 export type VoiceHealthLog = {
   event?: string;
   level?: string | null;
@@ -228,8 +244,17 @@ function positiveStreak(value: number | null): number {
   return value !== null && value >= 1 ? value : 1;
 }
 
+/**
+ * Alerts written by this incident protocol store streak and opened_at.
+ * A pre-migration voice_reservation_stuck_alert has only call ids. It is
+ * not an open incident: treating it as one would silence the next real page.
+ */
+function isTrackedIncident(log: VoiceHealthLog): boolean {
+  return payloadOpenedAt(log) !== null || "streak" in payloadRecord(log);
+}
+
 function incidentIsOpen(alert: VoiceHealthLog | null, clear: VoiceHealthLog | null): boolean {
-  if (!alert) return false;
+  if (!alert || !isTrackedIncident(alert)) return false;
   if (!clear) return true;
   return isNewer(alert, clear);
 }

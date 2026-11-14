@@ -4,6 +4,7 @@ import {
 } from "../supabase/functions/_shared/incident_severity";
 import {
   planVoiceReservationIncident,
+  shouldRecordVoiceIncident,
   type VoiceHealthLog
 } from "../supabase/functions/_shared/voice_settlement";
 
@@ -187,7 +188,7 @@ describe("planVoiceReservationIncident", () => {
     const quiet = planVoiceReservationIncident({
       settledIds: [],
       unsettledIds: ["v3:stuck"],
-      logs: [alertLog({ level: "info", payload: ["nope"] as unknown as Record<string, unknown> })],
+      logs: [alertLog({ level: "info", payload: { streak: 1, opened_at: OPENED } })],
       nowMs: NOW,
       historyAvailable: true
     });
@@ -288,6 +289,44 @@ describe("planVoiceReservationIncident", () => {
     expect(unknown).toEqual({ active: null, alert: null, clear: null });
   });
 
+  it("does not let a pre-migration alert suppress a new stuck reservation", () => {
+    const legacy = alertLog({
+      level: "error",
+      payload: { call_control_ids: ["v3:old"] },
+      createdAt: OPENED
+    });
+    const paged = planVoiceReservationIncident({
+      settledIds: [],
+      unsettledIds: ["v3:new"],
+      logs: [legacy],
+      nowMs: NOW,
+      historyAvailable: true
+    });
+    expect(paged.alert).toMatchObject({
+      level: "error",
+      emailMode: "still_stuck",
+      message: "Alerting: 1 voice reservation stayed active after the call ended"
+    });
+    expect(paged.clear).toBeNull();
+
+    const idle = planVoiceReservationIncident({
+      settledIds: [],
+      unsettledIds: [],
+      logs: [legacy],
+      nowMs: NOW,
+      historyAvailable: true
+    });
+    expect(idle).toEqual({ active: null, alert: null, clear: null });
+  });
+
+  it("retries a still-open page when the email post fails, and keeps a recovered one", () => {
+    expect(shouldRecordVoiceIncident("post_failed", true)).toBe(false);
+    expect(shouldRecordVoiceIncident("post_failed", false)).toBe(true);
+    expect(shouldRecordVoiceIncident("sent", true)).toBe(true);
+    expect(shouldRecordVoiceIncident("unconfigured", true)).toBe(true);
+    expect(shouldRecordVoiceIncident("none", false)).toBe(true);
+  });
+
   it("does nothing when both id lists are empty", () => {
     expect(
       planVoiceReservationIncident({
@@ -347,5 +386,19 @@ describe("planVoiceReservationIncident", () => {
       historyAvailable: true
     });
     expect(missing.alert).toMatchObject({ level: "warn", streak: 2 });
+    const arrayPayload = planVoiceReservationIncident({
+      settledIds: ["v3:three"],
+      unsettledIds: [],
+      logs: [
+        alertLog({
+          payload: ["nope"] as unknown as Record<string, unknown>,
+          createdAt: OPENED
+        }),
+        { event: CLEAR, createdAt: "2026-11-12T15:30:00.000Z", id: 9 }
+      ],
+      nowMs: NOW,
+      historyAvailable: true
+    });
+    expect(arrayPayload.alert).toMatchObject({ level: "warn", streak: 2 });
   });
 });

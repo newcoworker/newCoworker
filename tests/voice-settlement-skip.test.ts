@@ -230,9 +230,12 @@ describe("voice-settlement-sweep pages when it closes a stuck reservation", () =
     const lookup = sweepSrc.indexOf(
       'in("event", ["voice_reservation_stuck_alert", "voice_reservation_stuck_clear"])'
     );
+    const email = sweepSrc.indexOf("await alertStuckReservations");
     const write = sweepSrc.indexOf('event: "voice_reservation_stuck_alert"');
     expect(lookup).toBeGreaterThan(-1);
-    expect(write).toBeGreaterThan(lookup);
+    expect(email).toBeGreaterThan(lookup);
+    expect(write).toBeGreaterThan(email);
+    expect(sweepSrc).toContain("shouldRecordVoiceIncident");
     expect(sweepSrc).toContain("stuckReservationIds");
     expect(sweepSrc).toContain("unsettledReservationIds");
     expect(sweepSrc).toContain("planVoiceReservationIncident");
