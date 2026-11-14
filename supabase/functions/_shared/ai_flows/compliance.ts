@@ -113,7 +113,10 @@ export function capSmsBody(body: string, maxChars: number): string {
   const room = footer ? maxChars - footer.length - (content.length > 0 ? 1 : 0) : maxChars;
   if (room <= 0) return footer.slice(0, maxChars);
   if (content.length <= room) {
-    return footer && content ? `${content} ${footer}` : footer || content;
+    // `footer` is present whenever this line runs: a body with no footer that
+    // is already over the cap goes to the truncate path below, because
+    // `content` is the whole body and `room` is the cap.
+    return content ? `${content} ${footer}` : footer;
   }
   const truncateBudget = room - ELLIPSIS_GROWTH;
   const cut = truncateBudget <= 0 ? "" : gsmSafeSmsText(truncateAtWord(content, truncateBudget));

@@ -179,6 +179,43 @@ describe("prepareSmsBody", () => {
     expect(longResponde.length).toBeLessThanOrEqual(1600);
     expect(longResponde.endsWith(responde)).toBe(true);
   });
+  it("returns nothing when the cap is zero", () => {
+    expect(capSmsBody("See you tomorrow.", 0)).toBe("");
+    expect(capSmsBody("See you tomorrow.", -1)).toBe("");
+  });
+  it("keeps a footer that fits once extra spaces are ignored", () => {
+    const footer = "Reply STOP to opt out.";
+    const spaced = `Hi.${" ".repeat(20)}${footer}`;
+    const out = capSmsBody(spaced, 40);
+    expect(spaced.length).toBeGreaterThan(40);
+    expect(out).toBe(`Hi. ${footer}`);
+    expect(out.length).toBeLessThanOrEqual(40);
+  });
+  it("keeps a footer that is the whole body when trailing spaces push it over the cap", () => {
+    const footer = "Reply STOP to opt out.";
+    const out = capSmsBody(`${footer}${" ".repeat(10)}`, footer.length + 4);
+    expect(out).toBe(footer);
+  });
+  it("keeps the front of the footer when the cap is shorter than the footer itself", () => {
+    const footer = "Reply STOP to opt out.";
+    expect(capSmsBody(`Hello. ${footer}`, 10)).toBe(footer.slice(0, 10));
+    expect(capSmsBody(footer, 5)).toBe(footer.slice(0, 5));
+  });
+  it("drops the words and keeps the footer when there is no room to shorten them", () => {
+    const footer = "Reply STOP to opt out.";
+    const out = capSmsBody(`Hello there friend. ${footer}`, footer.length + 2);
+    expect(out).toBe(footer);
+    expect(out.length).toBeLessThanOrEqual(footer.length + 2);
+  });
+  it("hard-slices when gsm expansion of a shortened body still exceeds the cap", () => {
+    // Each "…" grows by two characters when it becomes "...". The shortener
+    // only reserves that growth for its own cut marker, so a run of them
+    // still lands over the cap and the last resort is a hard slice.
+    const body = "\u2026".repeat(100);
+    const out = capSmsBody(body, 40);
+    expect(out.length).toBeLessThanOrEqual(40);
+    expect(out.startsWith("...")).toBe(true);
+  });
 });
 
 describe("isRecipientOptedOut", () => {

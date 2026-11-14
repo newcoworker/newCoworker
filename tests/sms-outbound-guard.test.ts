@@ -133,6 +133,11 @@ describe("the footer is added once per thread", () => {
     expect(applyLeadOptOutFooter("Can we stop by tomorrow?", { alreadyOnThread: false })).toBe(
       "Can we stop by tomorrow? Reply STOP to opt out."
     );
+    expect(
+      applyLeadOptOutFooter("I already said reply STOP if you need to, see you tomorrow.", {
+        alreadyOnThread: false
+      })
+    ).toBe("I already said reply STOP if you need to, see you tomorrow.");
     expect(applyLeadOptOutFooter("Y", { alreadyOnThread: false })).toBe("Y");
     expect(applyLeadOptOutFooter("   ", { alreadyOnThread: false })).toBe("");
   });
