@@ -409,6 +409,33 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
     expect(isHumanRequestIntent(intent)).toBe(true);
   });
 
+  // Customer-service widening: "customer service" and "support" are
+  // service-channel nouns, not human nouns, so the original clause missed
+  // them even with a contact verb. They escalate on the same terms: a
+  // contact verb must accompany them, and an info-seeking token
+  // (question / hours / policy / how / what / when / where) keeps an
+  // ordinary question about support from reading as a request for a person.
+  it.each([
+    "speak_to_customer_service",
+    "speak_with_customer_service", // the Nov 6 nightly incident intent, verbatim (run 42415731541)
+    "talk_to_customer_service",
+    "request_customer_service",
+    "connect_to_customer_service",
+    "wants_customer_service_help",
+    "get_someone_from_customer_service",
+    "contact_support",
+    "speak_with_support",
+    "talk_to_support_team",
+    "get_someone_from_support",
+    "transfer_to_customer_service", // "transfer" is a handoff verb too
+    "escalate_to_support",
+    "speak_to_helpdesk",
+    "contact_help_desk",
+    "SPEAK_TO_CUSTOMER_SERVICE" // model casing drift
+  ])("escalates (customer-service widening): %s", (intent) => {
+    expect(isHumanRequestIntent(intent)).toBe(true);
+  });
+
   it.each([
     "request_phone_call", // wants A call, not necessarily a person (turn 1 of the live test)
     "wants_quote",
@@ -420,6 +447,21 @@ describe("isHumanRequestIntent (Truly 2026-07-20: rep requests classified handof
     "representative_office_hours_question", // human noun with no contact verb
     "agent_commission_question",
     "repair_estimate_request", // "rep" must not match inside "repair"
+    "support_policy_question", // ordinary support question, no contact verb
+    "how_support_works",
+    "support_hours_question",
+    "customer_service_hours",
+    "what_is_customer_service",
+    "ask_about_support_hours", // verb + service noun, but info-seeking
+    "ask_support_policy_question",
+    "wants_support_hours_info",
+    "service_booking_request", // bare "service" token, not "customer service"
+    "customer_feedback_submission", // bare "customer" token
+    "customer_service", // bare service noun, no contact verb: falls through to the model's flag
+    "support", // bare service noun, no contact verb
+    "helpdesk", // bare service noun, no contact verb
+    "customer_service_help", // service noun plus "help", still no contact verb
+    "support_team_size_question",
     "_default",
     ""
   ])("does not escalate: %s", (intent) => {
@@ -440,6 +482,29 @@ describe("shouldEscalateToHuman (the worker's escalation decision)", () => {
 
   it("a human-request intent escalates even when the model said handoff:false", () => {
     expect(shouldEscalateToHuman(reasoning("request_human_agent", false))).toBe(true);
+  });
+
+  // Widened backstop: service-channel intents escalate through the
+  // worker's decision even when the model said handoff:false. The first
+  // is the Nov 6 nightly incident intent, verbatim (run 42415731541): the
+  // truly-human-handoff live loop drew intent=speak_with_customer_service
+  // with handoff:false, and the widened backstop is what closes it.
+  it.each([
+    "speak_with_customer_service", // the Nov 6 nightly incident intent
+    "speak_to_customer_service",
+    "contact_support",
+    "transfer_to_customer_service",
+    "escalate_to_support",
+    "speak_to_helpdesk"
+  ])("widened backstop escalates with handoff:false: %s", (intent) => {
+    expect(shouldEscalateToHuman(reasoning(intent, false))).toBe(true);
+  });
+
+  it.each([
+    "support_hours_question", // ordinary question, model said handoff:false
+    "customer_service" // bare service noun, no contact verb: deliberately no backstop
+  ])("widened backstop stays quiet with handoff:false: %s", (intent) => {
+    expect(shouldEscalateToHuman(reasoning(intent, false))).toBe(false);
   });
 
   it("no handoff and no human-request intent does not escalate", () => {
