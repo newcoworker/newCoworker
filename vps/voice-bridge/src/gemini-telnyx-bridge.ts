@@ -3,6 +3,10 @@ import { dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import WebSocket from "ws";
 import { GoogleGenAI, Modality, Type, type LiveServerMessage, type Session } from "@google/genai";
+import {
+  GEMINI_DEVELOPER_API_VERSION,
+  geminiDeveloperClientOptions
+} from "./gemini-client.js";
 import { parsePcmRateFromMime, StreamingResampler } from "./audio-resample.js";
 import {
   parseTelnyxFrame,
@@ -861,7 +865,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    */
   getUsage: () => GeminiLiveUsage | null;
 }> {
-  const ai = new GoogleGenAI({ apiKey: opts.apiKey });
+  // Version is pinned in gemini-client.ts. Live.connect copies it into the
+  // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
+  // move this socket off v1beta.
+  const ai = new GoogleGenAI(geminiDeveloperClientOptions(opts.apiKey));
   let ended = false;
   // Latest cumulative usage frame seen from Gemini Live (running session
   // totals). Kept by max totalTokens so a trailing zero/partial frame can't
@@ -2250,6 +2257,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // (and which @google/genai is deployed, the regression suspect).
   emitDiag("voice_bridge_gemini_session_start", {
     sdk_version: GENAI_SDK_VERSION,
+    api_version: GEMINI_DEVELOPER_API_VERSION,
     model: opts.model,
     transcription_enabled: Boolean(transcriptRecorder),
     number_guard: Boolean(numberGuard),
