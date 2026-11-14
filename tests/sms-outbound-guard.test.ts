@@ -124,6 +124,10 @@ describe("the footer is added once per thread", () => {
     expect(isSmsControlToken("Y")).toBe(true);
     expect(isSmsControlToken("1")).toBe(true);
     expect(isSmsControlToken("OK")).toBe(true);
+    expect(isSmsControlToken("Hi")).toBe(false);
+    expect(isSmsControlToken("Yes")).toBe(false);
+    expect(isSmsControlToken("Sure")).toBe(false);
+    expect(isSmsControlToken("Hi.")).toBe(false);
     expect(isSmsControlToken("Hello")).toBe(false);
     expect(isSmsControlToken("Hi there")).toBe(false);
     expect(isSmsControlToken("")).toBe(false);
@@ -138,6 +142,12 @@ describe("the footer is added once per thread", () => {
         alreadyOnThread: false
       })
     ).toBe("I already said reply STOP if you need to, see you tomorrow.");
+    expect(applyLeadOptOutFooter("Hi", { alreadyOnThread: false })).toBe(
+      "Hi Reply STOP to opt out."
+    );
+    expect(applyLeadOptOutFooter("Yes", { alreadyOnThread: false })).toBe(
+      "Yes Reply STOP to opt out."
+    );
     expect(applyLeadOptOutFooter("Y", { alreadyOnThread: false })).toBe("Y");
     expect(applyLeadOptOutFooter("   ", { alreadyOnThread: false })).toBe("");
   });

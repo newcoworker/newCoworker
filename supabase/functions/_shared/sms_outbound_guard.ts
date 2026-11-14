@@ -52,12 +52,17 @@ const DANGLING_LAST_WORD = new Set([
   "gonna"
 ]);
 
-/** A partner control token ("Y", "1", "OK"). Not a sentence, so no footer. */
+/**
+ * A partner control token ("Y", "1", "OK"). Not a sentence, so no footer.
+ * A short greeting is not one of these: "Hi", "Yes", and "Sure" are real
+ * first texts and still need the opt-out line.
+ */
 export function isSmsControlToken(body: string): boolean {
   const text = body.trim();
   if (!text || /\s/.test(text)) return false;
   if (/^\d{1,6}$/.test(text)) return true;
-  return text.length <= 4;
+  if (/^[A-Za-z]$/.test(text)) return true;
+  return /^ok$/i.test(text);
 }
 
 /**
