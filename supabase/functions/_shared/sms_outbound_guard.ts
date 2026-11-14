@@ -179,23 +179,37 @@ export function applyLeadOptOutFooter(
 
 type ReadResult = { data: unknown; error: { message: string } | null };
 
-async function readTexts(
-  db: Db,
-  table: string,
-  column: string,
+/**
+ * Finish a query that already names its table literally. The table name
+ * stays at the call site so the residency scan can see it. Clients differ:
+ * some chain a second eq and limit, some only offer maybeSingle, and a test
+ * double is itself thenable.
+ */
+async function readColumn(
+  selected: {
+    eq?: (column: string, value: string) => unknown;
+    limit?: (n: number) => unknown;
+    maybeSingle?: () => unknown;
+    then?: (onFulfilled: (value: ReadResult) => unknown, onRejected?: (reason: unknown) => unknown) => unknown;
+  },
   phoneColumn: string,
-  businessId: string,
-  phone: string
+  phone: string,
+  column: string,
+  label: string
 ): Promise<string[] | null> {
   try {
-    const selected = db.from(table).select(column).eq("business_id", businessId);
     const filtered = typeof selected.eq === "function" ? selected.eq(phoneColumn, phone) : selected;
+    const narrowed = filtered as {
+      limit?: (n: number) => unknown;
+      maybeSingle?: () => unknown;
+      then?: (onFulfilled: (value: ReadResult) => unknown, onRejected?: (reason: unknown) => unknown) => unknown;
+    };
     const pending =
-      typeof filtered.limit === "function"
-        ? filtered.limit(40)
-        : typeof filtered.maybeSingle === "function"
-          ? filtered.maybeSingle()
-          : filtered;
+      typeof narrowed.limit === "function"
+        ? narrowed.limit(40)
+        : typeof narrowed.maybeSingle === "function"
+          ? narrowed.maybeSingle()
+          : narrowed;
     const result = (await pending) as ReadResult;
     if (!result || result.error) return null;
     if (result.data == null) return [];
@@ -206,7 +220,7 @@ async function readTexts(
     });
   } catch (err) {
     console.warn(
-      `opt-out footer history: ${table} read failed`,
+      `opt-out footer history: ${label} read failed`,
       err instanceof Error ? err.message : String(err)
     );
     return null;
@@ -243,13 +257,13 @@ export async function leadThreadHasOptOutFooter(
 ): Promise<boolean | null> {
   const phone = toE164.trim();
   if (!businessId.trim() || !phone) return null;
-  const replies = await readTexts(
-    db,
-    "sms_inbound_jobs",
-    "assistant_reply_text",
+  // sms_inbound_jobs stays central. It is not one of the purged tables.
+  const replies = await readColumn(
+    db.from("sms_inbound_jobs").select("assistant_reply_text").eq("business_id", businessId),
     "customer_e164",
-    businessId,
-    phone
+    phone,
+    "assistant_reply_text",
+    "sms_inbound_jobs"
   );
   let outbound: string[] | null = null;
   try {
@@ -266,7 +280,15 @@ export async function leadThreadHasOptOutFooter(
       });
       outbound = rows === null ? null : rows.map((row) => (typeof row.body === "string" ? row.body : ""));
     } else {
-      outbound = await readTexts(db, "sms_outbound_log", "body", "to_e164", businessId, phone);
+      // Non-vps tenants still hold sms_outbound_log centrally. The vps arm
+      // above is the box read, so this branch is never the purged copy.
+      outbound = await readColumn(
+        db.from("sms_outbound_log").select("body").eq("business_id", businessId),
+        "to_e164",
+        phone,
+        "body",
+        "sms_outbound_log"
+      );
     }
   } catch (err) {
     console.warn(
