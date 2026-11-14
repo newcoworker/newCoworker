@@ -416,25 +416,25 @@ export function directHandlingTurnLine(args: {
 
 /** True when the same text also needs an owner, even if a booking change is handled. */
 function inboundAlsoNeedsEscalation(text: string): boolean {
-  return /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b/.test(
+  return /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b/.test(
     text.toLowerCase()
   );
 }
 
-/**
- * The knowledge document forbids swapping a booking URL for a short link.
- * The SMS worker then leaves calendly.com intact on that reply.
- */
 // "reschedule" and "rescheduling" are requests. "rescheduled" is past tense.
 const LIVE_RESCHEDULE_RE = /\breschedule\b|\brescheduling\b/;
-// A word or two may sit between the determiner and the booking noun
-// ("move my booked call", "cannot make a booked call").
-const MOVE_BOOKING_RE =
-  /\bmove it\b|\bmove (?:my|the|our|this|a|an)(?: [a-z]+){0,3} (?:appointment|booking|call|meeting)\b/;
-const CANNOT_MAKE_RE =
-  /\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:(?:the|my|our|this|a|an) )?(?:[a-z]+ ){0,3}?(?:appointment|booking|call|meeting))\b/;
-const CANCEL_BOOKING_RE =
-  /\bcancel\w*\s+(?:(?:my|the|our|this|a|an|tomorrow'?s)\s+)?(?:[a-z]+\s+){0,3}?(?:appointment|booking|call|meeting)\b/;
+// One booking adjective is allowed ("a booked call"). Arbitrary words are
+// not, so "cannot make the payment for my appointment" stays a payment issue.
+const BOOKING_ADJECTIVE = "booked|scheduled|existing|upcoming|current|confirmed";
+const MOVE_BOOKING_RE = new RegExp(
+  `\\bmove it\\b|\\bmove (?:my|the|our|this|a|an) (?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting)\\b`
+);
+const CANNOT_MAKE_RE = new RegExp(
+  `\\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:(?:the|my|our|this|a|an) )?(?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting))\\b`
+);
+const CANCEL_BOOKING_RE = new RegExp(
+  `\\bcancel\\w*\\s+(?:(?:my|the|our|this|a|an|tomorrow'?s)\\s+)?(?:(?:${BOOKING_ADJECTIVE})\\s+)?(?:appointment|booking|call|meeting)\\b`
+);
 const ASK_TO_CANCEL_RE = /\b(?:need to|want to|have to|please|can you|could you|i'd like to) cancel\b/;
 const CANCEL_SERVICE_RE =
   /\bcancel\w*\s+(?:the |my |our )?(?:service|account|subscription|plan|membership)\b/;
@@ -476,6 +476,10 @@ export function inboundAsksToChangeBooking(text: string): boolean {
   return false;
 }
 
+/**
+ * The knowledge document forbids swapping a booking URL for a short link.
+ * The SMS worker then leaves calendly.com intact on that reply.
+ */
 export function schedulingLinksStayRaw(authority: string): boolean {
   const text = authority.toLowerCase();
   return (

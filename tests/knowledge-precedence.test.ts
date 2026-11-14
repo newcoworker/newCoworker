@@ -433,6 +433,16 @@ describe("handling instructions win over escalation lines", () => {
     expect(inboundAsksToChangeBooking("Please move my booked call.")).toBe(true);
     expect(inboundAsksToChangeBooking("Please cancel my booked appointment.")).toBe(true);
     expect(inboundAsksToChangeBooking("I cannot make the payment.")).toBe(false);
+    expect(inboundAsksToChangeBooking("I cannot make the payment for my appointment.")).toBe(false);
+    expect(inboundAsksToChangeBooking("Please move the payment to my call.")).toBe(false);
+    expect(inboundAsksToChangeBooking("Cancel the payment and the meeting.")).toBe(false);
+    const paymentAndReschedule = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule. I cannot make the payment.",
+      rescheduleUrl: "https://calendly.com/reschedulings/pay"
+    });
+    expect(paymentAndReschedule).toContain("https://calendly.com/reschedulings/pay");
+    expect(paymentAndReschedule).toMatch(/handoff flag is true/);
     expect(
       directHandlingTurnLine({
         identityMd: KYP_HANDLING,
