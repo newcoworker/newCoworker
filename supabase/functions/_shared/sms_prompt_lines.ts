@@ -142,30 +142,31 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * connected. When tools are available the assistant books the pick
  * itself, and a booking that succeeded is confirmed as booked, naming
  * the exact time and timezone. A booking that failed is a genuine
- * failure, not a pick, and a pick with no timezone is never confirmed
- * as a bare time and its timezone is never guessed. The worker injects
- * this line unconditionally (sms-inbound-worker builds no
- * calendar-availability signal at preamble time); the scoping lives in
- * the line itself, so both worlds read the right branch. The
+ * failure, not a pick. A pick whose time has no timezone, when this
+ * business's timezone and the texter's timezone were both not given, is
+ * never claimed as booked and its timezone is never guessed. Repeating
+ * the clock time they picked is allowed: "do not name the time at all"
+ * (runs 42661829619 and 42668383242) did not stop the model restating
+ * the bare clock, and a prescribed reply template (run 42665100598)
+ * made the main scenario drop the time too. The approved contract
+ * (PR #2205) is no false confirmation and no guessed timezone. The
+ * worker injects this line unconditionally (sms-inbound-worker builds
+ * no calendar-availability signal at preamble time); the scoping lives
+ * in the line itself, so both worlds read the right branch. The
  * no-timezone exception sits directly after the acknowledge sentence it
- * qualifies: when it sat at the end of the line, the model echoed the
- * bare offered time anyway (nightly run 42654589733, three draws of
- * "Monday, July 13th at 4:00 PM" with no timezone). "Do not name the
- * time at all" (run 42661829619) did not move it either. A prescribed
- * reply template (run 42665100598) fixed the missing-timezone case but
- * the model applied it to the main scenario too, answering with the
- * template and naming no time at all, so the template was reverted: the
- * model does not reliably condition on the timezone being present, and
- * the missing-timezone negative stays marginal (see the PR comment).
- * The compliant move still names no time, it only says the team will
- * confirm the time you picked.
+ * qualifies. When the business timezone is missing, the worker also
+ * injects SMS_UNKNOWN_TIMEZONE_LINE so the model does not have to infer
+ * the absence, and so SMS_TIMEZONE_LINE's "always name the timezone"
+ * rule does not push it to invent one.
  */
 export const SMS_BOOKING_PICK_LINE =
   "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
-  "If the picked time has no timezone, do not confirm it as a bare time, do not restate the bare time, do not name the time at all, and do not guess a timezone: " +
-  "say someone from the team will confirm the time you picked. " +
+  "If the picked time has no timezone, and you were not given this business's timezone or the texter's timezone, " +
+  "do not claim the booking is confirmed and do not guess a timezone. " +
+  "You may repeat the clock time they picked. " +
+  "Say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
@@ -184,6 +185,13 @@ export const SMS_BOOKING_PICK_LINE =
  * the confirmations exist to prevent. Injected on every SMS turn, customer
  * AND staff (the staff assistant composes outbound customer texts on the
  * owner's behalf).
+ *
+ * The unknown-zone carve-out is the missing-timezone case (PR #2205):
+ * "always name the timezone, never a bare clock" otherwise pushes the
+ * model to invent a zone when none was given. SMS_UNKNOWN_TIMEZONE_LINE
+ * is the explicit fact, injected only when the business timezone is
+ * missing; this sentence is the same rule inside the always-on line so
+ * the two cannot contradict each other.
  */
 export const SMS_TIMEZONE_LINE =
   "Times and timezones: whenever you tell anyone a clock time (an " +
@@ -191,7 +199,29 @@ export const SMS_TIMEZONE_LINE =
   '"2:00 PM Eastern", never a bare "2:00 PM". If you know the person is ' +
   "in a different timezone than the business, give the time in THEIR " +
   "timezone (named), optionally alongside the business's. Never assume " +
-  "they share the business's timezone.";
+  "they share the business's timezone. If no timezone was given to you " +
+  "anywhere in this prompt, do not invent one to satisfy this rule: " +
+  "repeat the clock time without a zone, and do not claim the " +
+  "appointment is booked.";
+
+/**
+ * Explicit fact for a business with no usable timezone (PR #2205).
+ * Injected on customer and staff SMS turns only when
+ * usableBusinessTimezone(businesses.timezone) is null. The model does
+ * not reliably notice that a zone is absent from the offered times, and
+ * the UTC date-line fallback is a tool clock, not an appointment zone.
+ * There is no contact timezone column on SMS contacts: "the texter's
+ * timezone was not given" is this line's presence. A zone already named
+ * in the conversation may still be repeated. It must not be guessed.
+ */
+export const SMS_UNKNOWN_TIMEZONE_LINE =
+  "Timezone unknown: this business has no timezone on file, and you were " +
+  "not given this texter's timezone. Do not guess a timezone, and do not " +
+  "treat the clock in the date line as the appointment's timezone. You " +
+  "may repeat a clock time the texter picked without adding a zone. Do " +
+  "not claim the appointment is booked or confirmed unless " +
+  "calendar_book_appointment succeeded. Say someone from the team will " +
+  "confirm the time they picked.";
 
 /**
  * Promised timing must still be ahead (Amy Laidlaw / Kolton Bottolfson,

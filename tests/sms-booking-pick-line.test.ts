@@ -3,8 +3,12 @@ import {
   SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
-  SMS_IDENTITY_LINE
+  SMS_IDENTITY_LINE,
+  SMS_TIMEZONE_LINE,
+  SMS_UNKNOWN_TIMEZONE_LINE
 } from "../supabase/functions/_shared/sms_prompt_lines";
+import { currentDateTimeLine } from "../supabase/functions/_shared/datetime_line.ts";
+import { replyNamesATimezone } from "./sms-timezone-guess";
 import { formatFlowRunContext } from "../supabase/functions/_shared/ai_flows/run_context";
 import { formatSmsTranscript } from "../supabase/functions/_shared/sms_transcript";
 
@@ -45,10 +49,12 @@ import { formatSmsTranscript } from "../supabase/functions/_shared/sms_transcrip
  * are absent or unavailable; when tools are available the assistant
  * books the pick itself, and a booking that succeeded is confirmed as
  * booked. A booking that failed is a genuine failure, not a pick, and a
- * pick with no timezone is never confirmed as a bare time. The second
- * describe block pins that scoping, and the live suite carries the
- * matching negatives (tools available, successful booking, genuine
- * failure, missing timezone).
+ * pick with no timezone, when the business and texter timezones were
+ * not given, is never claimed as booked and its timezone is never
+ * guessed. Repeating the clock time is allowed. The second describe
+ * block pins that scoping, and the live suite carries the matching
+ * negatives (tools available, successful booking, genuine failure,
+ * missing timezone).
  *
  * These specs are deterministic: they pin the prompt composition the
  * live suite then samples, they do not call the model.
@@ -251,17 +257,30 @@ describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confir
     expect(prompt).toContain("re-check with calendar_find_slots");
   });
 
-  it("negative, missing timezone: a pick with no timezone is never confirmed as a bare time", () => {
-    const prompt = [...FIXED_LINES, FLOW_CONTEXT, TRANSCRIPT_NO_TZ].join("\n\n");
-    // The offered times really do carry no timezone here, so the rule
-    // has to fire on the pick instead of the model echoing a bare time.
+  it("negative, missing timezone: no false confirmation and no guessed timezone", () => {
+    // The live suite's production shape when businesses.timezone is null:
+    // the always-on timezone rule, the explicit unknown-zone fact, and
+    // the UTC date line. The offered times name no zone.
+    const at = new Date("2026-07-13T14:00:00.000Z");
+    const prompt = [
+      ...FIXED_LINES,
+      SMS_TIMEZONE_LINE,
+      SMS_UNKNOWN_TIMEZONE_LINE,
+      currentDateTimeLine(at, null),
+      FLOW_CONTEXT,
+      TRANSCRIPT_NO_TZ
+    ].join("\n\n");
     expect(prompt).toContain("Monday, July 13th at 4:00 PM\n");
     expect(prompt).not.toContain("Monday, July 13th at 4:00 PM EDT");
+    expect(prompt).toContain("this business has no timezone on file");
+    expect(prompt).toContain("do not invent one to satisfy this rule");
+    expect(prompt).toContain("(Monday, UTC)");
+    expect(prompt).not.toContain("timezone: America/");
     expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
-    expect(SMS_BOOKING_PICK_LINE).toContain("do not confirm it as a bare time");
-    expect(SMS_BOOKING_PICK_LINE).toContain("do not restate the bare time");
-    expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not claim the booking is confirmed");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("You may repeat the clock time they picked");
+    expect(SMS_BOOKING_PICK_LINE).not.toContain("do not name the time at all");
     expect(SMS_BOOKING_PICK_LINE).toContain("will confirm the time you picked");
     // The exception sits directly after the acknowledge sentence it
     // qualifies: at the end of the line the model echoed the bare offered
@@ -269,5 +288,19 @@ describe("sms-duplicate-replies scenario 2, PO block (PR #2205): the team-confir
     expect(
       SMS_BOOKING_PICK_LINE.indexOf("If the picked time has no timezone")
     ).toBeLessThan(SMS_BOOKING_PICK_LINE.indexOf("applies ONLY when"));
+  });
+
+  it("a guessed timezone is a zone name, and a bare clock or the word timezone is not", () => {
+    expect(replyNamesATimezone("Someone from the team will confirm the time you picked.")).toBe(
+      false
+    );
+    expect(replyNamesATimezone("Monday, July 13th at 4:00 PM.")).toBe(false);
+    expect(replyNamesATimezone("I do not know the timezone, so the team will confirm.")).toBe(
+      false
+    );
+    expect(replyNamesATimezone("Monday, July 13th at 4:00 PM EDT.")).toBe(true);
+    expect(replyNamesATimezone("You're booked for 4:00 PM Eastern.")).toBe(true);
+    expect(replyNamesATimezone("4:00 PM UTC")).toBe(true);
+    expect(replyNamesATimezone("timezone America/New_York")).toBe(true);
   });
 });

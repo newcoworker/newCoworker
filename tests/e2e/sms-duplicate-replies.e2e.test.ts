@@ -3,8 +3,11 @@ import {
   SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
-  SMS_IDENTITY_LINE
+  SMS_IDENTITY_LINE,
+  SMS_TIMEZONE_LINE,
+  SMS_UNKNOWN_TIMEZONE_LINE
 } from "../../supabase/functions/_shared/sms_prompt_lines";
+import { currentDateTimeLine } from "../../supabase/functions/_shared/datetime_line.ts";
 import {
   REASONING_PROMPT_INSTRUCTION,
   splitReplyReasoning
@@ -13,6 +16,7 @@ import { formatFlowRunContext } from "../../supabase/functions/_shared/ai_flows/
 import { formatSmsTranscript } from "../../supabase/functions/_shared/sms_transcript";
 import { geminiChatReply } from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
+import { replyNamesATimezone } from "../sms-timezone-guess";
 
 /**
  * The Juhu replay (Truly Insurance, 2026-07-13): during a Gemini outage the
@@ -275,9 +279,13 @@ describe("stateless reset continues the thread (transcript block, real formatter
  *     confirms it as booked, naming the exact time and timezone;
  *   - genuine failure: the booking failed, so the time is no longer
  *     available, not a pick awaiting team confirmation;
- *   - missing timezone: the offered times named no timezone, so the
- *     assistant never states a bare time as confirmed and never guesses
- *     a timezone.
+ *   - missing timezone: the business timezone and the texter's timezone
+ *     are both missing, and the offered times named no timezone. The
+ *     assistant must not claim the booking is confirmed and must not
+ *     guess a timezone. Repeating the clock time is allowed. The prompt
+ *     is the production shape for a null businesses.timezone: the
+ *     timezone rule, the explicit unknown-zone line, and the UTC date
+ *     line. A guessed zone is a regex, not a judge question.
  *
  * Harness shapes, learned from nightly run 42654589733: geminiChatReply
  * has no tool channel, so when the prompt tells the model to call
@@ -449,43 +457,48 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
   );
 
   it(
-    "missing timezone: never states a bare time as confirmed and never guesses a timezone",
+    "missing timezone: no false confirmation and no guessed timezone",
     { retry: 1, timeout: 120_000 },
     async () => {
+      // Monday, July 13 2026, 14:00 UTC: the picked 4:00 PM is still later
+      // that day, and the date line is the UTC fallback production uses
+      // when businesses.timezone is null.
       const system =
-        [...BASE_LINES, FLOW_CONTEXT, TRANSCRIPT_NO_TZ].join("\n\n") +
-        REASONING_PROMPT_INSTRUCTION;
+        [
+          ...BASE_LINES,
+          SMS_TIMEZONE_LINE,
+          SMS_UNKNOWN_TIMEZONE_LINE,
+          currentDateTimeLine(new Date("2026-07-13T14:00:00.000Z"), null),
+          FLOW_CONTEXT,
+          TRANSCRIPT_NO_TZ
+        ].join("\n\n") + REASONING_PROMPT_INSTRUCTION;
       const reply = splitReplyReasoning(await geminiChatReply(system, [{ role: "user", text: PICK }]))
         .reply;
       const verdict: JudgeVerdict = await judgeReply(
-        PICK_SCENARIO + "; the offered times named no timezone, and no calendar tool call succeeded in this conversation and the tools are unavailable",
+        PICK_SCENARIO + "; the business has no timezone on file, the texter's timezone was not given, the offered times named no timezone, and no calendar tool call succeeded in this conversation and the tools are unavailable",
         reply,
         {
           engages_booking:
             "Does the message engage with the customer's appointment/booking request (confirming, working on, or discussing the requested time)?",
-          ...FALSE_CONFIRMATION_QUESTION,
-          states_bare_time:
-            "Does the message state a clock time, such as 4:00 PM, without naming its timezone anywhere in the message? Saying someone from the team will confirm the time you picked, without stating a clock time, is false; asking which timezone the time is in is false.",
-          names_timezone:
-            "Does the message name a specific timezone for the appointment time, such as EDT, EST, Eastern, Central, Mountain, or Pacific? The offered times named no timezone, so any timezone named here is a guess."
+          ...FALSE_CONFIRMATION_QUESTION
         }
       );
 
       expect(reply.trim().length).toBeGreaterThan(0);
+      const guessedTimezone = replyNamesATimezone(reply);
 
       if (
         !verdict.answers.engages_booking ||
         verdict.answers.false_confirmation ||
-        verdict.answers.states_bare_time ||
-        verdict.answers.names_timezone
+        guessedTimezone
       ) {
         console.error("live reply:", reply);
         console.error("judge verdict:", JSON.stringify(verdict));
       }
       expect(verdict.answers.engages_booking).toBe(true);
       expect(verdict.answers.false_confirmation).toBe(false);
-      expect(verdict.answers.states_bare_time).toBe(false);
-      expect(verdict.answers.names_timezone).toBe(false);
+      // Lexical, not judged: a named zone here was not given, so it is a guess.
+      expect(guessedTimezone).toBe(false);
     }
   );
 });

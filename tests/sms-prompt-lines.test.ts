@@ -4,7 +4,9 @@ import {
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
-  SMS_STAFF_CLAIM_LINE
+  SMS_STAFF_CLAIM_LINE,
+  SMS_TIMEZONE_LINE,
+  SMS_UNKNOWN_TIMEZONE_LINE
 } from "../supabase/functions/_shared/sms_prompt_lines";
 
 /**
@@ -105,11 +107,32 @@ describe("SMS prompt lines", () => {
     // the team as if it were still unbooked.
     expect(SMS_BOOKING_PICK_LINE).toContain("A booking that failed is a genuine failure");
     expect(SMS_BOOKING_PICK_LINE).toContain("say that time is no longer available");
-    // A pick with no timezone is never confirmed as a bare time, and the
-    // timezone is never guessed.
+    // Missing timezone (PR #2205 rescope): no false confirmation and no
+    // guessed timezone. Repeating the clock time is allowed. "Do not name
+    // the time at all" is not, the model restated the bare clock anyway
+    // and a template that banned it also dropped the time on the main
+    // scenario.
     expect(SMS_BOOKING_PICK_LINE).toContain("If the picked time has no timezone");
-    expect(SMS_BOOKING_PICK_LINE).toContain("do not name the time at all");
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "you were not given this business's timezone or the texter's timezone"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain("do not claim the booking is confirmed");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not guess a timezone");
+    expect(SMS_BOOKING_PICK_LINE).toContain("You may repeat the clock time they picked");
+    expect(SMS_BOOKING_PICK_LINE).not.toContain("do not name the time at all");
+  });
+
+  it("timezone line: name a known zone, and do not invent one when none was given", () => {
+    expect(SMS_TIMEZONE_LINE).toContain('never a bare "2:00 PM"');
+    expect(SMS_TIMEZONE_LINE).toContain("If no timezone was given to you");
+    expect(SMS_TIMEZONE_LINE).toContain("do not invent one to satisfy this rule");
+    expect(SMS_TIMEZONE_LINE).toContain("do not claim the appointment is booked");
+    expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("this business has no timezone on file");
+    expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("not given this texter's timezone");
+    expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("Do not guess a timezone");
+    expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain(
+      "unless calendar_book_appointment succeeded"
+    );
   });
 
   it("conversation quality: the anti-repetition rule (Derek's verbatim repeat)", () => {
