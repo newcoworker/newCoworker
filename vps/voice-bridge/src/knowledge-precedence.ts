@@ -177,10 +177,18 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
   for (const rawLine of authority.split("\n")) {
     const line = rawLine.toLowerCase().trim();
     if (!line) continue;
-    if (/reschedul\w{0,8}.{0,80}handled directly|handled directly.{0,80}reschedul/.test(line)) {
+    // "not handled directly" is a refusal, not a claim.
+    const negatesHandled = /(?:\b(?:not|never|no)\b|n't)\s+handled directly/.test(line);
+    if (
+      !negatesHandled &&
+      /reschedul\w{0,8}.{0,80}handled directly|handled directly.{0,80}reschedul/.test(line)
+    ) {
       out.add("reschedule");
     }
-    if (/cancell?ations?.{0,80}handled directly|handled directly.{0,80}cancell?ations?/.test(line)) {
+    if (
+      !negatesHandled &&
+      /cancell?ations?.{0,80}handled directly|handled directly.{0,80}cancell?ations?/.test(line)
+    ) {
       out.add("cancellation");
     }
     if (/cancel the existing booking/.test(line) && /reschedul|asks to move it|cannot make a booked/.test(line)) {
@@ -234,7 +242,7 @@ function scrubDirectWords(
 
 /** Topics that still go to the owner when a booking change is handled directly. */
 const OWNER_TOPIC_RE =
-  /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/;
+  /\bdisputes?\b|\bcomplaints?\b|\bpric(?:e|es|ing)\b|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/;
 
 /**
  * A line whose only job is to escalate a situation the authority handles.
@@ -295,8 +303,13 @@ function scrubUnrecognizedEscalation(line: string, direct: ReadonlySet<DirectSit
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([,.])/g, "$1")
     .trim();
-  // "Escalate reschedules to James" must not become a catch-all "Escalate to James."
-  if (/^\s*[-*•]?\s*(?:escalat\w*|hand off|handoff)\s+to\s+[A-Za-z]+\.?\s*$/i.test(next)) {
+  // "Escalate reschedules to James Smith" must not become "Escalate to James Smith."
+  // A topic named in the same sentence (legal issues, a price, billing) stays.
+  if (
+    /^\s*[-*•]?\s*(?:escalat\w*|hand off|handoff)\s+to\b/i.test(next) &&
+    !OWNER_TOPIC_RE.test(next) &&
+    !/\bbilling\b|\blegal\b|\bpartners?\b/i.test(next)
+  ) {
     return "";
   }
   return next;

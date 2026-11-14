@@ -436,6 +436,49 @@ describe("handling instructions win over escalation lines", () => {
         directHandlingSituations("Reschedules are handled directly.")
       )
     ).toBe("- Escalate legal issues to James.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to James Smith.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBeNull();
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to the office manager.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBeNull();
+    expect(
+      reconcileEscalationLine(
+        "- Escalate legal issues and reschedules to James Smith.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Escalate legal issues to James Smith.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to James about the price.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Escalate to James about the price.");
+    expect(directHandlingSituations("Reschedules are not handled directly.").has("reschedule")).toBe(
+      false
+    );
+    expect(directHandlingSituations("Reschedules aren't handled directly.").has("reschedule")).toBe(
+      false
+    );
+    expect(
+      directHandlingSituations("Cancellations are not handled directly.").has("cancellation")
+    ).toBe(false);
+    expect(directHandlingSituations("Reschedules are handled directly.").has("reschedule")).toBe(
+      true
+    );
+    const priscilla = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "Hi, this is Priscilla. I need to reschedule my call.",
+      rescheduleUrl: "https://calendly.com/reschedulings/priscilla"
+    });
+    expect(priscilla).toMatch(/handoff flag is false/);
+    expect(priscilla).not.toMatch(/call notify_team for that other part/);
     const proseCancel = reconcileEscalationLine(
       "- Escalate reschedules and cancellations.",
       directHandlingSituations("Reschedules are handled directly.")
