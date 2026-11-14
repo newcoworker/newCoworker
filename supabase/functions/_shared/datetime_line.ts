@@ -24,8 +24,20 @@ const WEEKDAYS = [
   "Saturday"
 ] as const;
 
-export function currentDateTimeLine(now: Date = new Date(), timeZone?: string | null): string {
+/** IANA zone Intl will accept, or null when the business has none. */
+export function usableBusinessTimezone(timeZone?: string | null): string | null {
   const tz = (timeZone ?? "").trim();
+  if (!tz) return null;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(new Date());
+    return tz;
+  } catch {
+    return null;
+  }
+}
+
+export function currentDateTimeLine(now: Date = new Date(), timeZone?: string | null): string {
+  const tz = usableBusinessTimezone(timeZone);
   if (tz) {
     try {
       const local = new Intl.DateTimeFormat("en-US", {

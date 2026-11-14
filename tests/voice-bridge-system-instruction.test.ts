@@ -56,6 +56,7 @@ describe("customer persona", () => {
     // The voice twin of the SMS worker's re-asking guard.
     expect(text).toContain("never ask them to read back their number");
     expect(text).toContain("Never ask for information you already have");
+    expect(text).toContain("Never pull a first name out of a business");
     // Grounded-actions honesty line (kept in sync with the SMS worker).
     expect(text).toContain("saying you did something does not do it");
     // Business-local date awareness.
