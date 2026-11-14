@@ -1,4 +1,8 @@
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
+import {
+  persistedBusinessTypeString,
+  persistedCrmString
+} from "@/lib/onboarding/selectionFields";
 import { businessExists } from "@/lib/db/businesses";
 import { getOnboardingDraft, upsertOnboardingDraft } from "@/lib/db/onboarding-drafts";
 import { onboardingAssistantProfileSchema } from "@/lib/onboarding/chat";
@@ -22,14 +26,14 @@ const onboardingDraftPayloadSchema = z.object({
   tier: z.enum(["starter", "standard"]),
   billingPeriod: z.enum(["monthly", "annual", "biennial"]),
   businessName: z.string(),
-  businessType: z.string(),
+  businessType: persistedBusinessTypeString,
   ownerName: z.string(),
   phone: z.string(),
   websiteUrl: z.string().optional(),
   serviceArea: z.string(),
   typicalInquiry: z.string(),
   teamSize: z.string(),
-  crmUsed: z.string(),
+  crmUsed: persistedCrmString,
   assistantChat: z.object({
     readyToFinalize: z.boolean(),
     completionPercent: z.number(),

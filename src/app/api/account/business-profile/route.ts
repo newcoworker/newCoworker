@@ -21,6 +21,7 @@ import {
   type BusinessHours
 } from "@/lib/business-profile/profile";
 import { syncVaultToVpsAndLog } from "@/lib/vps/sync-vault";
+import { boundedBusinessTypeField } from "@/lib/onboarding/selectionFields";
 
 const timeSchema = z
   .string()
@@ -34,7 +35,7 @@ const schema = z.object({
   // slug from BUSINESS_TYPE_LABELS or a free-text custom industry (the
   // onboarding "Other" flow stores the user's own words raw), capped so
   // arbitrary payloads can't bloat the column / prompt.
-  businessType: z.string().trim().max(120, "Industry is too long").optional(),
+  businessType: boundedBusinessTypeField("Industry is too long").optional(),
   hours: z
     .object({
       mon: daySchema.optional(),
