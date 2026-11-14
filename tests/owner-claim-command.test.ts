@@ -187,6 +187,13 @@ describe("parseOwnerClaimCommand", () => {
     expect(parseOwnerClaimCommand("assign Elfy to Jason to confirm tomorrow")).toBeNull();
     expect(parseOwnerClaimCommand("A is taking Elfy")).toBeNull();
     expect(parseOwnerClaimCommand("Jason is taking A")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason claimed Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason claimed Elfy")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason got this one?")).toBeNull();
+    expect(parseOwnerClaimCommand("Did Jason take Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("Jason claimed Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("I got it")).toBeNull();
+    expect(parseOwnerClaimCommand("I got this")).toBeNull();
     expect(parseOwnerClaimCommand("Jason is taking Elfy2")).toBeNull();
     expect(
       parseOwnerClaimCommand("Jason is taking Ann Bea Cia Dia Eve Fae")

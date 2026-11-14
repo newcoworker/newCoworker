@@ -97,7 +97,15 @@ const FUNCTION_WORD: ReadonlySet<string> = new Set([
   "you",
   "he",
   "she",
-  "they"
+  "they",
+  // Question auxiliaries. "Has Jason" is not a teammate named Has.
+  // "Will" and "May" stay out: they are also first names.
+  "has",
+  "have",
+  "had",
+  "did",
+  "do",
+  "does"
 ]);
 
 const CONTEXT_NOISE: ReadonlySet<string> = new Set([
@@ -201,9 +209,18 @@ function looksLikePersonName(value: string): boolean {
   return true;
 }
 
-/** "this one", "the lead" (which cleans down to "the"), "her". */
-function isDeicticLead(value: string): boolean {
-  return /^(?:this|that|the|it|them|him|her)$|^(?:this|that|the)\s+one$/i.test(value.trim());
+/**
+ * "this one", "this lead", "the lead", "her". A bare "it", "this", or
+ * "that" is an acknowledgement ("I got it"), not a lead.
+ * Checked on the raw object, before "lead" is stripped off the end.
+ */
+function isDeicticLead(raw: string): boolean {
+  let lead = raw.trim().replace(/[.!?,;:]+$/g, "").trim();
+  const reason = lead.match(/^(.*?)\s+as\s+(?:i|we|he|she|they|already)\b/i);
+  if (reason?.[1]?.trim()) lead = reason[1].trim();
+  return (
+    /^(?:this|that|the)\s+(?:one|lead)$/i.test(lead) || /^(?:them|him|her)$/i.test(lead)
+  );
 }
 
 function command(
@@ -220,8 +237,8 @@ function finish(
   leadRaw: string,
   strict: boolean
 ): OwnerClaimCommand | null {
+  const recent = isDeicticLead(leadRaw);
   const cleaned = cleanClaimLead(leadRaw);
-  const recent = isDeicticLead(cleaned);
   const lead = recent ? "" : cleaned;
   if (!recent && lead.length < 2) return null;
   if (strict && !recent && !looksLikePersonName(lead)) return null;
@@ -246,6 +263,10 @@ function finish(
 export function parseOwnerClaimCommand(text: string): OwnerClaimCommand | null {
   const line = claimBody(text);
   if (!line) return null;
+  // A question is not a command, except a request to assign
+  // ("could you assign Elfy to Jason?"). "Has Jason claimed Elfy?"
+  // must not write the claim.
+  if (/\?\s*$/.test(line) && !ASSIGN_RE.test(line)) return null;
 
   const selfClaim = line.match(SELF_CLAIM_RE);
   if (selfClaim) return finish(null, selfClaim[1] as string, false);
