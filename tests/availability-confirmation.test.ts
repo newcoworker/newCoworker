@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
+  currentCustomerTurn,
+  customerTurnAlreadyHasLink,
+  customerTurnClaimsExistingBooking,
+  customerTurnRequestsCalendarEmail,
+  customerTurnSoftBookingAck,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
@@ -50,6 +56,13 @@ describe("availability confirmation guard", () => {
       ["That time works, I'll send a Zoom link.", ASK],
       ["You're booked for 5pm PST.", "yes"],
       ["Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", ASK], // pragma: allowlist secret
+      // Follow-up link against an earlier requested time: the canonical
+      // guard checks it, so the box predicate must route it there too
+      // (lupe/correctness/worker-predicate-misses-follow-up).
+      [
+        "Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", // pragma: allowlist secret
+        "Perhaps 5pm PST?\nThat link will not book."
+      ],
       ["What time works for you?", ASK],
       ["Hello, how can I help?", "Hi"]
     ];
@@ -337,6 +350,67 @@ describe("availability confirmation guard", () => {
       rewritten: false,
       reason: "not_a_confirmation"
     });
+  });
+
+  it("points an unverified time at the booking page when a page URL is known", () => {
+    const withPage = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "unverified",
+        detail: "ambiguous_time",
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(withPage.rewritten).toBe(true);
+    expect(withPage.reason).toBe("ambiguous_time");
+    expect(withPage.reply).toBe(
+      "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open: https://calendly.com/kyp-ads/intro-call"
+    );
+  });
+
+  it("links the booking page from a closed reply when open times exist", () => {
+    const closed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: "2026-10-27T13:00:00.000Z" }, { startIso: "2026-10-27T14:00:00.000Z" }],
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(closed.rewritten).toBe(true);
+    expect(closed.reason).toBe("slot_closed");
+    expect(closed.reply).toContain(
+      "You can book one of those here: https://calendly.com/kyp-ads/intro-call"
+    );
+  });
+
+  it("links the booking page from a closed reply when no open times exist", () => {
+    const closed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [],
+        pageUrl: "https://calendly.com/kyp-ads/intro-call"
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(closed.rewritten).toBe(true);
+    expect(closed.reason).toBe("slot_closed");
+    expect(closed.reply).toContain(
+      "You can see them here: https://calendly.com/kyp-ads/intro-call"
+    );
   });
 
   it("rewrites when closed evidence happens to list the instant", () => {
@@ -1090,5 +1164,248 @@ describe("guardOutgoingTimeConfirmation", () => {
       NOW
     );
     expect(skipped.instants).toEqual([Date.parse(FIVE_PM_PACIFIC)]);
+  });
+});
+
+describe("availability guard scoping (audit stack A)", () => {
+  const HISTORY =
+    "Perhaps 5pm PST?\nThat link will not book.\nCan you email me your calendar to david@example.com";
+  const LINK_REPLY =
+    "Here is the booking page: https://calendly.com/james/my-free-scale-plan";
+
+  it("reads only the current turn, never a history clock", () => {
+    expect(currentCustomerTurn(HISTORY)).toBe(
+      "Can you email me your calendar to david@example.com"
+    );
+    expect(currentCustomerTurn("Owner: 5pm PST\nhello")).toBe("hello");
+    expect(currentCustomerTurn("hello\nOwner: 5pm PST")).toBe("hello");
+    expect(currentCustomerTurn("")).toBe("");
+    expect(
+      currentCustomerTurn("Perhaps 5pm PST?\n\nCan you email me your calendar to david@example.com")
+    ).toBe("Can you email me your calendar to david@example.com");
+  });
+
+  it("does not trigger on a link-only reply to a busy ack with history clocks", () => {
+    expect(customerTurnSoftBookingAck("I will. Been busy")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        LINK_REPLY,
+        "Perhaps 5pm PST?\nI will. Been busy"
+      )
+    ).toBe(false);
+    // "I'll book it later" contains "book", so the follow-up regex used
+    // to promote the history clock anyway (lupe/correctness/
+    // follow-up-regex-defeats-ack-exemption). The iOS smart apostrophe
+    // counts too (cursor/bugbot soft-ack-misses-ios-apostrophes).
+    expect(customerTurnSoftBookingAck("I'll book it later")).toBe(true);
+    expect(customerTurnSoftBookingAck("I will book later")).toBe(true);
+    expect(customerTurnSoftBookingAck("I’ll book it later")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI'll book it later")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI will book later")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI’ll book it later")
+    ).toBe(false);
+  });
+
+  it("does not trigger on a calendar-email request with history clocks", () => {
+    expect(
+      customerTurnRequestsCalendarEmail(
+        "Can you email me your calendar to david@example.com"
+      )
+    ).toBe(true);
+    expect(replyNeedsAvailabilityCheck(LINK_REPLY, HISTORY)).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "I just emailed it to you.",
+        "Perhaps 5pm PST?\nCan you email me your calendar to david@example.com"
+      )
+    ).toBe(false);
+    // "email me the calendar link" contains "link", so the follow-up
+    // regex used to promote the history clock anyway (lupe/correctness/
+    // follow-up-regex-defeats-ack-exemption).
+    expect(customerTurnRequestsCalendarEmail("email me the calendar link")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        LINK_REPLY,
+        "Perhaps 5pm PST?\nemail me the calendar link"
+      )
+    ).toBe(false);
+  });
+
+  it("does not trigger on an existing-booking claim with no clock in the reply", () => {
+    expect(customerTurnClaimsExistingBooking("i already made an appointment")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        "Perhaps 5pm PST?\ni already made an appointment"
+      )
+    ).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already booked an appointment")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        "Perhaps 5pm PST?\nI already booked an appointment"
+      )
+    ).toBe(false);
+    // A bare "have" / "got" / "made" with no booking object is not a
+    // claim: "I already have your number" must not let any upcoming
+    // booking through the no-instant pass (cursor/bugbot
+    // broad-claim-passes-any-booking).
+    expect(customerTurnClaimsExistingBooking("I already have your number")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already got the link")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a question")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already made dinner plans")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got a slot")).toBe(true);
+    // "call" counts only as a booked call, not as "call me"
+    // (cursor/bugbot call-window-false-claims-existing-booking).
+    expect(customerTurnClaimsExistingBooking("I already have your number can you call me")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a call")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got the call")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a phone call")).toBe(true);
+    // A callback ask is not a booked call, and a hyphenated booking
+    // type is one: the call noun must sit right after the claim verb
+    // (cursor/bugbot call-claim-pattern-still-misfires).
+    expect(
+      customerTurnClaimsExistingBooking("I already have your number, can your team call me")
+    ).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have a follow-up call")).toBe(true);
+    // Genuine booked calls stay claims, and a callback ask phrased
+    // another way still does not (sibling agent's repro for this round).
+    expect(customerTurnClaimsExistingBooking("I already have a call scheduled")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a call tomorrow")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have a quick call")).toBe(true);
+    expect(
+      customerTurnClaimsExistingBooking("I already have your number please call me back")
+    ).toBe(false);
+  });
+
+  it("still triggers when the reply itself names and affirms a clock", () => {
+    expect(
+      replyNeedsAvailabilityCheck(
+        "You are all set for 10:30 AM.",
+        "Perhaps 5pm PST?\ni already made an appointment"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works.",
+        "Perhaps 5pm PST?\nCan you email me your calendar to david@example.com"
+      )
+    ).toBe(true);
+  });
+
+  it("still checks a follow-up link against the earlier requested time", () => {
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nThat link will not book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "That link will not book."
+      )
+    ).toBe(false);
+    // The box pre-filter must route the same follow-up to the canonical
+    // guard instead of sending it unguarded (lupe/correctness/
+    // worker-predicate-misses-follow-up).
+    expect(
+      mightConfirmTime(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nThat link will not book."
+      )
+    ).toBe(true);
+    expect(
+      mightConfirmTime(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "That link will not book."
+      )
+    ).toBe(false);
+    // A turn that already has the link, with no problem reported, is
+    // not a follow-up (cursor/bugbot
+    // link-ack-retriggers-history-clock-guard) — but one that also says
+    // the link will not book still is (cursor/bugbot
+    // claim-regex-skips-real-follow-ups).
+    expect(customerTurnAlreadyHasLink("I already got the link")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, it will not book")).toBe(false);
+    // A bare contraction is not a link problem: "can't wait" is
+    // excitement, not a failed link (cursor/bugbot
+    // link-failure-regex-matches-casual-contractions). And a curly
+    // apostrophe must still count as a failure (cursor/bugbot
+    // link-failure-regex-misses-ios-apostrophes).
+    expect(customerTurnAlreadyHasLink("I already got the link, can't wait")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, it won’t book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it doesn't work")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is broken")).toBe(false);
+    // A negation must immediately govern a link/book verb: "can't wait
+    // to book" and availability phrasing are acks, not failures
+    // (cursor/bugbot link-failure-regex-over-matches-acknowledgements).
+    expect(customerTurnAlreadyHasLink("I already got the link, can't wait to book")).toBe(true);
+    expect(
+      customerTurnAlreadyHasLink("I already have the link, I can't do Tuesday but I can book Thursday")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait to book")
+    ).toBe(false);
+    // Uncontracted and past-tense failures still count (cursor/bugbot
+    // link-failure-regex-misses-real-failures).
+    expect(customerTurnAlreadyHasLink("I already have the link, it cannot open")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it never loaded")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it hasn't loaded")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it didn't load")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it has not loaded")).toBe(false);
+    // Contracted failure forms count wherever the uncontracted form
+    // does: "doesn't book" like "does not book", "isn't loading" /
+    // "isn't opening" like "isn't working" (cursor/bugbot
+    // link-failure-regex-skips-real-reports).
+    expect(customerTurnAlreadyHasLink("I already got the link, it doesn't book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it didn't book")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it isn't loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it isn't opening")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't loaded")).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, it doesn't book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already have the link, it cannot open")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link, can't wait")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already have the link, it won’t book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(LINK_REPLY, "Perhaps 5pm PST?\nI already got the link")
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already have the link, it will not book."
+      )
+    ).toBe(true);
+  });
+
+  it("uses truthful self-serve copy, never a team handoff", () => {
+    for (const copy of [UNVERIFIED_TIME_REPLY, OWNER_TIME_HANDOFF_REPLY, AVAILABILITY_SUPPRESSED_CUE]) {
+      expect(copy).not.toContain("someone from the team");
+      expect(copy).not.toContain("team will confirm");
+      expect(copy).not.toContain("team check");
+    }
+    expect(UNVERIFIED_TIME_REPLY).toContain("booking page");
+    expect(OWNER_TIME_HANDOFF_REPLY).toContain("booking page");
   });
 });

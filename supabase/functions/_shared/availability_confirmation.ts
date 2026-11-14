@@ -15,14 +15,14 @@
  */
 
 export const UNVERIFIED_TIME_REPLY =
-  "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up.";
+  "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you.";
 
 /** Owner already named this time. Do not deny it or offer a different book. */
 export const OWNER_TIME_HANDOFF_REPLY =
-  "I'll have someone from the team confirm that time and follow up.";
+  "That time was already offered, so I will not deny it. Please confirm it on the booking page, which only shows times that are actually open.";
 
 export const AVAILABILITY_SUPPRESSED_CUE =
-  "[Coordinator, speak aloud] You just confirmed a time that was not verified on the calendar. Do not say that time works. Say someone from the team will confirm, or offer only a slot calendar_find_slots already returned on this call.";
+  "[Coordinator, speak aloud] You just confirmed a time that was not verified on the calendar. Do not say that time works. Say you cannot confirm that time from the calendar, or offer only a slot calendar_find_slots already returned on this call.";
 
 /** Two minutes: quarter-hour alignment and timezone rounding. */
 export const AVAILABILITY_MATCH_MS = 2 * 60 * 1000;
@@ -338,10 +338,142 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   return false;
 }
 
-/** True when this reply agrees that a specific time is fine. */
+/**
+ * The customer's CURRENT turn: the last line that is not an Owner offer.
+ * History clocks must never make a later reply look like a confirmation.
+ * KYP Ads, Nov 6 2026: Janis ("I will. Been busy") and David ("Can you
+ * email me your calendar") both had replies overwritten because a clock
+ * from an earlier line in the thread counted as naming the slot.
+ */
+export function currentCustomerTurn(customerText: string): string {
+  const lines = customerText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (offerBody(lines[i]) !== null) continue;
+    return lines[i];
+  }
+  return lines[lines.length - 1] ?? "";
+}
+
+const CALENDAR_EMAIL_REQUEST_RE =
+  /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
+const EXISTING_BOOKING_CLAIM_RE =
+  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
+
+/** True when this turn asks for the calendar by email, not for a slot. */
+export function customerTurnRequestsCalendarEmail(text: string): boolean {
+  return CALENDAR_EMAIL_REQUEST_RE.test(text);
+}
+
+/** True when this turn says the customer already holds a booking. A bare
+ * "have" / "got" / "made" with no booking object ("I already have your
+ * number", "I already got the link") is not a claim: without the object
+ * the no-instant pass would let any upcoming booking through
+ * (cursor/bugbot broad-claim-passes-any-booking). "call" counts as the
+ * object only as the noun phrase right after the claim verb ("I already
+ * have a call", "a follow-up call"): a later callback ask ("can your
+ * team call me") is not a booking (cursor/bugbot
+ * call-claim-pattern-still-misfires). */
+export function customerTurnClaimsExistingBooking(text: string): boolean {
+  return EXISTING_BOOKING_CLAIM_RE.test(text);
+}
+
+/** True when this turn is a soft "I will book later" acknowledgement. */
+export function customerTurnSoftBookingAck(text: string): boolean {
+  return SOFT_BOOKING_ACK_RE.test(text);
+}
+
+/**
+ * True when this turn says the customer already has the booking link and
+ * reports no problem with it ("I already got the link"). A turn that also
+ * says the link will not book ("I already have the link, it will not
+ * book") is still a follow-up: the link failed, so the history clock
+ * stays (cursor/bugbot claim-regex-skips-real-follow-ups). The link on
+ * its own is not pursuit: "I already got the link" plus a link-only
+ * reply must not look like a slot confirmation (cursor/bugbot
+ * link-ack-retriggers-history-clock-guard). A failure only counts as
+ * an explicit phrase in which the negation immediately governs a
+ * link/book verb ("will not book", "cannot open", "hasn't loaded") or
+ * a standalone failure word ("failed", "broken"): a bare contraction
+ * is not a problem ("can't wait" — cursor/bugbot
+ * link-failure-regex-matches-casual-contractions), and neither is a
+ * negation up to 30 characters away from a verb ("can't wait to book",
+ * "can't do Tuesday but I can book Thursday" — cursor/bugbot
+ * link-failure-regex-over-matches-acknowledgements), so there is no
+ * distance window at all. Contractions accept the iOS curly apostrophe
+ * too (cursor/bugbot link-failure-regex-misses-ios-apostrophes), and
+ * the list covers the uncontracted and past-tense forms ("cannot",
+ * "did not load", "hasn't/haven't loaded", "never loaded" —
+ * cursor/bugbot link-failure-regex-misses-real-failures). "doesn't
+ * book" and "isn't loading/opening/loaded" are failures too
+ * (cursor/bugbot link-failure-regex-skips-real-reports): those
+ * contractions take "it"/"the link" as subject, so unlike "I
+ * haven't booked yet" (a status statement) they have no intent
+ * reading. "didn't book" counts as well, erring fail-safe: "it
+ * didn't book" is a failure report, and "I didn't book yet" keeping
+ * the clock is an accepted over-check in the safe direction.
+ */
+const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
+const LINK_FAILURE_RE =
+  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:working|loading|opening|loaded)\b|\bnot (?:working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
+export function customerTurnAlreadyHasLink(text: string): boolean {
+  return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
+}
+
+/**
+ * True when this turn is still pursuing an earlier booking ask (the link
+ * will not book, the booking failed). Only then may a clock from an
+ * earlier line name the slot: the follow-up is about that same ask, not a
+ * new topic that merely happens to follow it.
+ */
+const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
+
+/**
+ * True when this reply agrees that a specific time is fine.
+ *
+ * Scoped to the CURRENT customer turn: a clock from an earlier line counts
+ * only when this turn is still pursuing that booking, and a reply that
+ * only shares a booking link, answers a calendar-email request, confirms
+ * an existing booking, or acknowledges a soft "I will book later" never
+ * triggers on a history clock alone. An explicit affirmation grounded in
+ * the current turn or the reply itself ("That time works", a clock in the
+ * reply) still triggers: the exemption is about history clocks, not about
+ * letting a real confirmation through unchecked. A booking link is not
+ * evidence, and it is not an affirmation on its own either.
+ */
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
-  const named = hasClock(customerText) || hasClock(reply);
-  return sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
+  const current = currentCustomerTurn(customerText);
+  const scopedNamed = hasClock(current) || hasClock(reply);
+  // A "link"/"book" turn is a follow-up only when it is still pursuing
+  // the earlier booking ask. A soft "I'll book later" ack, a
+  // calendar-email request, and an existing-booking claim all contain
+  // "book" or "link" ("I'll book it later", "email me the calendar
+  // link") but are not follow-ups, and neither is a turn that already
+  // has the link with no problem reported ("I already got the link"):
+  // a history clock must not name the slot for them
+  // (lupe/correctness/follow-up-regex-defeats-ack-exemption,
+  // cursor/bugbot link-ack-retriggers-history-clock-guard).
+  const followUp =
+    BOOKING_FOLLOW_UP_RE.test(current) &&
+    !customerTurnRequestsCalendarEmail(current) &&
+    !customerTurnSoftBookingAck(current) &&
+    !customerTurnClaimsExistingBooking(current) &&
+    !customerTurnAlreadyHasLink(current);
+  const historyNamed = scopedNamed || (followUp && hasClock(customerText));
+  const affirms = (named: boolean): boolean =>
+    sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
+  if (!affirms(historyNamed)) return false;
+  if (affirms(scopedNamed)) return true;
+  // The reply affirms only because a history clock named the slot, and
+  // this turn is still pursuing that booking (a link that will not book,
+  // a booking that failed). A history clock never names the slot for a
+  // calendar-email request, an existing-booking claim, or a soft "I will
+  // book later" ack: historyNamed is false for those turns, so the
+  // !affirms(historyNamed) check above already returned false.
+  return followUp;
 }
 
 /** Day or zone from earlier lines, never their clocks. */
@@ -475,10 +607,10 @@ function httpsUrl(url?: string): string | undefined {
 
 function closedReply(slots: SlotInstant[], timeZone: string, pageUrl?: string): string {
   const list = formatList(slots, timeZone);
-  if (!list) {
-    return "I can't confirm that time. Nothing open showed up on the calendar. I'll have someone from the team check and follow up.";
-  }
   const link = httpsUrl(pageUrl);
+  if (!list) {
+    return `I can't confirm that time. Nothing open showed up on the calendar. The booking page lists the next open times.${link ? ` You can see them here: ${link}` : ""}`;
+  }
   return `I can't confirm that time. It is not an open slot. Open times are ${list}.${link ? ` You can book one of those here: ${link}` : ""}`;
 }
 
@@ -486,6 +618,9 @@ function unverifiedReply(evidence: Extract<AvailabilityEvidence, { status: "unve
   const page = httpsUrl(evidence.pageUrl);
   if (evidence.detail === "setmore_link_only" && page) {
     return `I can't confirm that time. The booking page lists the times that are actually open: ${page}`;
+  }
+  if (page) {
+    return `I can't confirm that time from the calendar right now. The booking page only shows times that are actually open: ${page}`;
   }
   return UNVERIFIED_TIME_REPLY;
 }

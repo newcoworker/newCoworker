@@ -14,9 +14,12 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
+  currentCustomerTurn,
+  customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
   replyNeedsAvailabilityCheck,
+  zonedWallToUtc,
   slotsFromUnknown,
   type AvailabilityEvidence,
   type ParsedRequest,
@@ -238,12 +241,69 @@ function attendeeIdentifiers(args: {
  * but the slot lookup could not see it, so the guard denied a time the
  * business had already confirmed. A booking is a stronger fact than an
  * open-slot read, so a match passes before any slot lookup runs.
+ *
+ * A booking is matched by UTC instant first, then by wall clock in the
+ * requested zone: the same appointment can arrive as 10:30 AM CST and as
+ * 11:30 AM EST (Tony Buzinski, Nov 3 2026), and a provider start with no
+ * offset must not miss the instant it names. When the customer claims an
+ * existing booking but names no instant at all, any upcoming booking of
+ * theirs passes: the reply is confirming what they already hold, not a
+ * new slot, so there is no instant left to check against free slots.
  */
-function existingBookingMatches(bookings: UpcomingAttendeeBooking[], instants: number[]): boolean {
+function sameWallClock(startIso: string, instant: number, zone: string): boolean {
+  const start = new Date(Date.parse(startIso));
+  if (!Number.isFinite(start.getTime())) return false;
+  // The zone is always a validated IANA zone here: the guard passes
+  // effective.zone, and the parser only ever sets it from zoneHits or a
+  // business timezone that passed isValidTimeZone. No try/catch: an
+  // invalid zone cannot reach this point, and hiding one would mask a
+  // parser bug as a silent non-match.
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  return fmt.format(start) === fmt.format(new Date(instant));
+}
+
+/** Offset-less provider start ("2026-11-03T10:30:00") read as wall time in the zone. */
+function naiveWallMs(startIso: string, zone: string): number | null {
+  const m = startIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const date = zonedWallToUtc(
+    Number(m[1]),
+    Number(m[2]),
+    Number(m[3]),
+    Number(m[4]),
+    Number(m[5]),
+    zone
+  );
+  /* c8 ignore next -- zonedWallToUtc returns null only for an invalid zone, and the zone here passed isValidTimeZone in the parser */
+  return date ? date.getTime() : null;
+}
+
+function existingBookingMatches(
+  bookings: UpcomingAttendeeBooking[],
+  instants: number[],
+  zone?: string | null
+): boolean {
+  if (instants.length === 0) return bookings.length > 0;
   return instants.every((instant) =>
     bookings.some((booking) => {
       const ms = Date.parse(booking.startIso);
-      return Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS;
+      if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
+      /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
+      if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
+      /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
+      if (zone) {
+        const wallMs = naiveWallMs(booking.startIso, zone);
+        if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
+      }
+      return false;
     })
   );
 }
@@ -260,8 +320,71 @@ export async function guardOutgoingTimeConfirmation(
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
-  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) {
-    return { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+  const currentTurn = currentCustomerTurn(args.customerText);
+  const claimsExistingBooking = customerTurnClaimsExistingBooking(currentTurn);
+  const needsCheck = replyNeedsAvailabilityCheck(args.reply, args.customerText);
+  const intent = !needsCheck
+    ? "not_a_confirmation"
+    : claimsExistingBooking
+      ? "existing_booking_claim"
+      : "slot_confirmation";
+  const logDecision = (result: AvailabilityGuardResult, bookingLookup: string): void => {
+    logger.info("availability guard decision", {
+      businessId: args.businessId,
+      surface: "availability_guard",
+      intent,
+      rewritten: result.rewritten,
+      reason: result.reason,
+      hasPhone: Boolean(args.customerPhone?.trim()),
+      hasEmail: Boolean(args.customerEmail?.trim()),
+      bookingLookup
+    });
+  };
+  // The lead's own booking passes before the slot lookup runs, so a time
+  // the business already confirmed is never denied by a slot read that
+  // cannot see it (a Zoom add-on booking, a calendar that needs a
+  // reconnect). This runs even when no instant parsed: "i already made an
+  // appointment" names no clock, yet the booking itself is the fact the
+  // reply is confirming (Tony Buzinski, Nov 3 2026: calendar-origin event,
+  // no ledger row, free slots exclude the booked time). A failed lookup is
+  // fail-open for the reply but still alerts: the slot check below decides
+  // the reply, the owner still hears that the booking read broke.
+  let bookingLookupFailed = false;
+  let bookingLookup = "skipped";
+  if (!needsCheck) {
+    // A claimed existing booking is still verified when the lead's identity
+    // is known: the reply passes either way, but a verified booking is
+    // reported as existing_booking (with its lookup outcome logged) instead
+    // of silently passing as not_a_confirmation.
+    if (claimsExistingBooking) {
+      const identifiers = attendeeIdentifiers(args);
+      if (identifiers) {
+        const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+        try {
+          const bookings = await lookup(args.businessId, identifiers);
+          bookingLookup = "none";
+          if (existingBookingMatches(bookings, [], null)) {
+            bookingLookup = "matched";
+            logger.info("availability confirmation passed on existing booking", {
+              businessId: args.businessId
+            });
+            const result = { reply: args.reply, rewritten: false, reason: "existing_booking" };
+            logDecision(result, bookingLookup);
+            return result;
+          }
+        } catch (err) {
+          bookingLookupFailed = true;
+          bookingLookup = "failed";
+          logger.warn("availability guard attendee booking lookup failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
+    const result = { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+    logDecision(result, bookingLookup);
+    return result;
   }
   const now = args.now ?? new Date();
   let businessTimezone = args.timezone ?? null;
@@ -276,42 +399,60 @@ export async function guardOutgoingTimeConfirmation(
   const replyParsed = parseRequestedInstants(args.reply, businessTimezone, now);
   const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
-  if (effective.ambiguous || effective.instants.length === 0) {
-    return finish(args, now, businessTimezone, { status: "unverified", detail: "ambiguous_time" }, deps);
-  }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that
   // cannot see it (a Zoom add-on booking, a calendar that needs a
-  // reconnect). A failed lookup is fail-open for the reply but still
-  // alerts: the slot check below decides the reply, the owner still hears
-  // that the booking read broke.
+  // reconnect). This runs even when no instant parsed: "i already made an
+  // appointment" names no clock, yet the booking itself is the fact the
+  // reply is confirming (Tony Buzinski, Nov 3 2026: calendar-origin event,
+  // no ledger row, free slots exclude the booked time). A failed lookup is
+  // fail-open for the reply but still alerts: the slot check below decides
+  // the reply, the owner still hears that the booking read broke.
   const identifiers = attendeeIdentifiers(args);
-  let bookingLookupFailed = false;
-  if (identifiers) {
+  if (identifiers && (effective.instants.length > 0 || claimsExistingBooking)) {
     const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
     let bookings: UpcomingAttendeeBooking[] = [];
     try {
       bookings = await lookup(args.businessId, identifiers);
+      bookingLookup = "none";
     } catch (err) {
       bookingLookupFailed = true;
+      bookingLookup = "failed";
       logger.warn("availability guard attendee booking lookup failed", {
         businessId: args.businessId,
         error: err instanceof Error ? err.message : String(err)
       });
     }
-    if (!bookingLookupFailed && existingBookingMatches(bookings, effective.instants)) {
+    if (!bookingLookupFailed && existingBookingMatches(bookings, effective.instants, effective.zone)) {
+      bookingLookup = "matched";
       logger.info("availability confirmation passed on existing booking", {
         businessId: args.businessId
       });
-      return { reply: args.reply, rewritten: false, reason: "existing_booking" };
+      const result = { reply: args.reply, rewritten: false, reason: "existing_booking" };
+      logDecision(result, bookingLookup);
+      return result;
     }
+  }
+  if (effective.ambiguous || effective.instants.length === 0) {
+    const result = await finish(
+      args,
+      now,
+      businessTimezone,
+      { status: "unverified", detail: "ambiguous_time" },
+      deps,
+      bookingLookupFailed
+    );
+    logDecision(result, bookingLookup);
+    return result;
   }
   // A parsed instant always carries the zone that produced it.
   const zone = effective.zone as string;
   const find = deps?.findSlots ?? findCalendarSlots;
   const native = deps?.nativeSlots ?? listSlotsForBusiness;
   const evidence = await lookupEvidence(find, native, args.businessId, effective, now, zone);
-  return finish(args, now, businessTimezone, evidence, deps, bookingLookupFailed);
+  const result = await finish(args, now, businessTimezone, evidence, deps, bookingLookupFailed);
+  logDecision(result, bookingLookup);
+  return result;
 }
 
 async function finish(

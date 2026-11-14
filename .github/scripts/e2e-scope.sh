@@ -92,6 +92,11 @@ tests/e2e/sms-call-promise.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-human-handoff.e2e.test.ts
 tests/e2e/truly-renewal-context.e2e.test.ts
+# Audit stack A (PR cursor/audit-stack-a-calendar-guard): Tony existing
+# booking + David calendar email. Keep these lines together; Stream 4 PR1
+# adds its own lines elsewhere in this file.
+tests/e2e/audit-tony-existing-booking.e2e.test.ts
+tests/e2e/audit-david-calendar-email.e2e.test.ts
 "
 
 # Dashboard/owner-SMS operator surface: OWNER_PREAMBLE, SMS_SURFACE_BLOCK,
@@ -112,6 +117,8 @@ tests/e2e/kyp-owner-sms-operator.e2e.test.ts
 tests/e2e/beth-delegation.e2e.test.ts
 tests/e2e/dashboard-companion-bridge.e2e.test.ts
 tests/e2e/owner-ask-needs-flow-change.e2e.test.ts
+# Audit stack A (PR cursor/audit-stack-a-calendar-guard): Brett link openers.
+tests/e2e/audit-brett-link-openers.e2e.test.ts
 "
 
 # The email surfaces: the autonomous email coworker (its turn/poll/mailbox
@@ -253,6 +260,17 @@ scope_file() {
     supabase/functions/_shared/contact_context* | \
     supabase/functions/_shared/sms_transcript* | \
     supabase/functions/_shared/datetime_line*) add "$SMS_TESTS" ;;
+    # Audit stack A (PR cursor/audit-stack-a-calendar-guard): the shared
+    # availability guard feeds the SMS worker, the dashboard owner turn,
+    # Messenger and webchat, so its files map to the union of those suites.
+    # The voice-bridge twin is already covered by vps/voice-bridge/* below.
+    supabase/functions/_shared/availability_confirmation*) \
+      add "$SMS_TESTS"; add "$OPERATOR_TESTS"; add "$MESSENGER_TESTS" ;;
+    src/lib/calendar-tools/availability-guard*) \
+      add "$SMS_TESTS"; add "$OPERATOR_TESTS"; add "$MESSENGER_TESTS" ;;
+    src/lib/calendar-tools/attendee-bookings*) \
+      add "$SMS_TESTS"; add "$OPERATOR_TESTS"; add "$MESSENGER_TESTS" ;;
+    vps/chat-worker/availability-guard*) add "$SMS_TESTS" ;;
     supabase/functions/sms-inbound-worker/*) add "$SMS_TESTS" ;;
     src/lib/email-coworker/* | src/lib/agents/*) add "$EMAIL_TESTS" ;;
     src/lib/messenger/* | src/lib/webchat/*) add "$MESSENGER_TESTS" ;;

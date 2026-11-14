@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   checkVpsBillingPosture,
   isLapseRiskFinding,
+  postureFindingLabel,
   selectEmailWorthyFindings,
   TRANSIENT_FINDING_WINDOW_MINUTES
 } from "@/lib/vps/billing-posture";
@@ -1655,6 +1656,8 @@ describe("stale assigned rows (fleet consistency)", () => {
     // with the assigned state, which for a stale row would turn paid renewal
     // back ON for hardware nobody uses. Bookkeeping, not a race.
     expect(isLapseRiskFinding({ kind: "stale_assigned_row" })).toBe(false);
+    expect(isLapseRiskFinding({ kind: "billing_cycle_price_stale" })).toBe(false);
+    expect(isLapseRiskFinding({ kind: "tenant_auto_renew_off" })).toBe(true);
   });
 
   it("stays silent when every assigned row matches its business", async () => {
@@ -1706,6 +1709,52 @@ describe("selectEmailWorthyFindings, warn until the lookup flake repeats", () =>
     expect(selected.emailWorthy).toEqual([]);
     expect(selected.mailed).toEqual([]);
     expect(recorder).toHaveBeenCalledWith(network);
+  });
+
+  const hostingerHttp500 =
+    "VM lookup failed: Hostinger API HTTP 500: [VPS:9999] Request failed";
+
+  it("holds a first-day Hostinger HTTP 500, including the Nov 11 VPS:9999 shape", async () => {
+    const recorder = vi.fn().mockResolvedValue("warn");
+    const http500 = finding({ detail: hostingerHttp500 });
+    const selected = await selectEmailWorthyFindings([http500], recorder);
+    expect(selected).toEqual({ emailWorthy: [], heldTransient: [http500], mailed: [] });
+    expect(recorder).toHaveBeenCalledWith(http500);
+    expect(isLapseRiskFinding(http500)).toBe(false);
+  });
+
+  it("holds any other Hostinger HTTP 5xx lookup the same way", async () => {
+    const recorder = vi.fn().mockResolvedValue("warn");
+    const http503 = finding({
+      detail: "VM lookup failed: Hostinger API HTTP 503"
+    });
+    const selected = await selectEmailWorthyFindings([http503], recorder);
+    expect(selected.heldTransient).toEqual([http503]);
+    expect(selected.emailWorthy).toEqual([]);
+    expect(selected.mailed).toEqual([]);
+  });
+
+  it("emails a repeated Hostinger HTTP 500 without classifying it as lapse risk", async () => {
+    const recorder = vi.fn().mockResolvedValue("error");
+    const http500 = finding({ detail: hostingerHttp500 });
+    const selected = await selectEmailWorthyFindings([http500], recorder);
+    expect(selected).toEqual({ emailWorthy: [http500], heldTransient: [], mailed: [http500] });
+    expect(isLapseRiskFinding(http500)).toBe(false);
+  });
+
+  it("does not treat a bare HTTP 500, or a 5xx on another kind, as a lookup flake", async () => {
+    const recorder = vi.fn();
+    const bare = finding({ detail: "VM lookup failed: HTTP 500" });
+    const renew = finding({
+      kind: "tenant_auto_renew_off",
+      detail: "re-enable FAILED (Hostinger API HTTP 500: [VPS:9999] Request failed)"
+    });
+    const selected = await selectEmailWorthyFindings([bare, renew], recorder);
+    expect(selected.emailWorthy).toEqual([bare, renew]);
+    expect(selected.heldTransient).toEqual([]);
+    expect(recorder).not.toHaveBeenCalled();
+    expect(isLapseRiskFinding(bare)).toBe(false);
+    expect(isLapseRiskFinding(renew)).toBe(true);
   });
 
   it("emails once the same flake has already been recorded (error)", async () => {
@@ -1813,5 +1862,25 @@ describe("selectEmailWorthyFindings, warn until the lookup flake repeats", () =>
   it("uses a 48-hour window so two consecutive daily runs can see each other", () => {
     expect(TRANSIENT_FINDING_WINDOW_MINUTES).toBe(48 * 60);
     expect(TRANSIENT_FINDING_WINDOW_MINUTES).toBe(HOSTINGER_FLAKE_WINDOW_MINUTES);
+  });
+});
+
+describe("postureFindingLabel", () => {
+  it("never calls an unreachable lookup a lapse risk, held or not", () => {
+    const lookup = { kind: "tenant_vm_unreachable" as const };
+    expect(postureFindingLabel(lookup, { heldAsFirstDayFlake: true })).toBe(
+      "VM LOOKUP, emailed only if this lookup already failed in the last 48h"
+    );
+    expect(postureFindingLabel(lookup, { heldAsFirstDayFlake: false })).toBe("VM LOOKUP");
+    expect(postureFindingLabel(lookup, { heldAsFirstDayFlake: true })).not.toContain("LAPSE RISK");
+  });
+
+  it("keeps lapse risk and advisory labels for the other kinds", () => {
+    expect(
+      postureFindingLabel({ kind: "tenant_auto_renew_off" }, { heldAsFirstDayFlake: false })
+    ).toBe("LAPSE RISK");
+    expect(
+      postureFindingLabel({ kind: "stale_assigned_row" }, { heldAsFirstDayFlake: false })
+    ).toBe("advisory");
   });
 });
