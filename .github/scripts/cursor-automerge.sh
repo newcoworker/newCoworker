@@ -29,62 +29,120 @@ EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 
-# gh pr merge uses the synchronous GraphQL merge, which rejects a pull
-# request that has another open PR based on it. The asynchronous REST
-# merge is the call GitHub requires for that stack. Squash, direct, and
-# only this PR's current head.
-stack_merge() {
+# True when the pull request is already merged. A GITHUB_TOKEN merge does
+# not emit a push, so the caller must still dispatch CI on main.
+pr_is_merged() {
   local pr="$1"
-  local sha body uuid status i
-  sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq '.headRefOid')
-  if ! body=$(gh api --method PUT \
-      -H "Accept: application/vnd.github+json" \
-      "repos/$REPO/pulls/${pr}/merge-async" \
-      -f merge_method=squash \
-      -f merge_action=direct_merge \
-      -f sha="$sha"); then
-    echo "Asynchronous merge request failed for PR #$pr: $body"
-    return 1
-  fi
-  status=$(printf '%s' "$body" | jq -r '.status // empty')
-  if [ "$status" = "merged" ]; then
-    echo "Merged PR #$pr via asynchronous merge."
+  local state
+  state=$(gh pr view "$pr" --repo "$REPO" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
+  if [ "$state" = "MERGED" ]; then
+    echo "PR #$pr is now MERGED."
     return 0
   fi
-  uuid=$(printf '%s' "$body" | jq -r '.details.uuid // .uuid // empty')
-  if [ -z "$uuid" ]; then
-    echo "Asynchronous merge for PR #$pr returned no uuid: $body"
-    return 1
-  fi
+  return 1
+}
+
+# Poll one asynchronous merge until it finishes, or until the pull request
+# itself is merged. Giving up while the request is still pending would skip
+# the main CI dispatch, and a later sweep only looks at open pull requests.
+poll_async_merge() {
+  local pr="$1"
+  local uuid="$2"
+  local body status i limit
+  limit="${ASYNC_POLL_LIMIT:-30}"
   i=1
-  while [ "$i" -le 10 ]; do
+  while [ "$i" -le "$limit" ]; do
     if ! body=$(gh api -H "Accept: application/vnd.github+json" \
-        "repos/$REPO/pulls/${pr}/merge-async/${uuid}"); then
+        "repos/$REPO/pulls/${pr}/merge-async/${uuid}" 2>&1); then
+      if pr_is_merged "$pr"; then
+        return 0
+      fi
       echo "Could not read asynchronous merge $uuid for PR #$pr: $body"
       return 1
     fi
-    status=$(printf '%s' "$body" | jq -r '.status // empty')
+    status=$(printf '%s' "$body" | jq -r '.status // empty' 2>/dev/null || true)
     case "$status" in
       merged)
         echo "Merged PR #$pr via asynchronous merge."
         return 0
         ;;
       failed)
+        if pr_is_merged "$pr"; then
+          return 0
+        fi
         echo "Asynchronous merge failed for PR #$pr: $body"
         return 1
         ;;
       pending)
-        sleep "${MERGE_RETRY_SLEEP:-2}"
+        sleep "${MERGE_RETRY_SLEEP:-5}"
         ;;
       *)
+        if pr_is_merged "$pr"; then
+          return 0
+        fi
         echo "Unexpected asynchronous merge status for PR #$pr: $body"
         return 1
         ;;
     esac
     i=$((i + 1))
   done
+  if pr_is_merged "$pr"; then
+    return 0
+  fi
   echo "Asynchronous merge for PR #$pr did not finish."
   return 1
+}
+
+# gh pr merge uses the synchronous GraphQL merge, which rejects a pull
+# request that has another open PR based on it. The asynchronous REST
+# merge is the call GitHub requires for that case. It also merges every
+# open pull request below the one you name, and those never passed this
+# gate, so this is only used when the pull request is based on main.
+# Squash, direct, and only this PR's current head.
+stack_merge() {
+  local pr="$1"
+  local meta sha base body uuid status
+  meta=$(gh pr view "$pr" --repo "$REPO" --json baseRefName,headRefOid)
+  base=$(printf '%s' "$meta" | jq -r '.baseRefName // empty')
+  sha=$(printf '%s' "$meta" | jq -r '.headRefOid // empty')
+  if [ "$base" != "main" ]; then
+    echo "PR #$pr is based on ${base:-<unknown>}, not main. Refusing the async merge: it would also land the open pull requests below this one without their own gate."
+    return 1
+  fi
+  if ! body=$(gh api --method PUT \
+      -H "Accept: application/vnd.github+json" \
+      "repos/$REPO/pulls/${pr}/merge-async" \
+      -f merge_method=squash \
+      -f merge_action=direct_merge \
+      -f sha="$sha" 2>&1); then
+    # 409 means a merge for this pull request is already running. The body
+    # still carries that request's uuid, so poll it instead of failing.
+    uuid=$(printf '%s' "$body" | jq -r '.details.uuid // .uuid // empty' 2>/dev/null || true)
+    if [ -z "$uuid" ]; then
+      if pr_is_merged "$pr"; then
+        return 0
+      fi
+      echo "Asynchronous merge request failed for PR #$pr: $body"
+      return 1
+    fi
+    echo "Asynchronous merge already in flight for PR #$pr ($uuid)."
+    poll_async_merge "$pr" "$uuid"
+    return $?
+  fi
+  status=$(printf '%s' "$body" | jq -r '.status // empty' 2>/dev/null || true)
+  if [ "$status" = "merged" ]; then
+    echo "Merged PR #$pr via asynchronous merge."
+    return 0
+  fi
+  uuid=$(printf '%s' "$body" | jq -r '.details.uuid // .uuid // empty' 2>/dev/null || true)
+  if [ -z "$uuid" ]; then
+    if pr_is_merged "$pr"; then
+      return 0
+    fi
+    echo "Asynchronous merge for PR #$pr returned no uuid: $body"
+    return 1
+  fi
+  poll_async_merge "$pr" "$uuid"
 }
 
 merge_with_retry() {

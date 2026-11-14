@@ -39,6 +39,7 @@ interface Sandbox {
 interface PrView {
   headRefOid?: string;
   headRefName?: string;
+  baseRefName?: string;
   state?: string;
   isDraft?: boolean;
   mergeStateStatus?: string;
@@ -115,6 +116,10 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   n=\$(cat "$STUB_DIR/view-count" 2>/dev/null || echo 0)
   n=\$((n + 1))
   echo "\$n" > "$STUB_DIR/view-count"
+  if [ "\$jq_filter" = ".state" ] && [ -f "$STUB_DIR/pr-state-late.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/pr-state-late.json")"
+    exit 0
+  fi
   f="$STUB_DIR/pr-\${pr}-view-\${n}.json"
   [ -f "\$f" ] || f="$STUB_DIR/pr-\${pr}.json"
   apply_jq "\$(cat "\$f")"
@@ -145,8 +150,31 @@ if [[ "\$endpoint" == *"/status" ]]; then
   exit 0
 fi
 
+if [[ "\$endpoint" == *"/merge-async/"* ]]; then
+  n=\$(cat "$STUB_DIR/async-polls" 2>/dev/null || echo 0)
+  n=\$((n + 1))
+  echo "\$n" > "$STUB_DIR/async-polls"
+  printf '%s\\n' "$*" >> "$STUB_DIR/merges.txt"
+  f="$STUB_DIR/merge-async-poll-\${n}.json"
+  if [ -f "\$f" ]; then
+    cat "\$f"
+    exit 0
+  fi
+  if [ -f "$STUB_DIR/merge-async-poll.json" ]; then
+    cat "$STUB_DIR/merge-async-poll.json"
+    exit 0
+  fi
+  printf '%s\\n' '{"status":"merged"}'
+  exit 0
+fi
+
 if [[ "\$endpoint" == *"/merge-async"* ]]; then
   printf '%s\\n' "$*" >> "$STUB_DIR/merges.txt"
+  if [ -f "$STUB_DIR/merge-async-put-status" ]; then
+    code=\$(cat "$STUB_DIR/merge-async-put-status")
+    cat "$STUB_DIR/merge-async-put.json"
+    exit "\$code"
+  fi
   if [ -f "$STUB_DIR/merge-async.json" ]; then
     cat "$STUB_DIR/merge-async.json"
   else
@@ -191,6 +219,7 @@ function openCursorPr(overrides: PrView = {}): PrView {
   return {
     headRefOid: SHA,
     headRefName: "cursor/cloud-agent-automerge-a777",
+    baseRefName: "main",
     state: "OPEN",
     isDraft: false,
     mergeStateStatus: "CLEAN",
@@ -619,6 +648,60 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toMatch(/merge-async/);
     expect(res.merges).toMatch(/merge_method=squash/);
     expect(res.merges).toMatch(/merge_action=direct_merge/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("refuses an async merge when the pull request is not based on main", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 28, { baseRefName: "cursor/sms-quota-hard-stop" });
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
+    );
+    const res = run(sb);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/not main/);
+    expect(res.merges).not.toMatch(/merge-async/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("polls an in-flight async merge and dispatches CI once it merges", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 29);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
+    );
+    writeFileSync(join(sb.dir, "merge-async-put-status"), "1");
+    writeJson(sb, "merge-async-put.json", {
+      status: "pending",
+      details: { uuid: "already-running" }
+    });
+    writeJson(sb, "merge-async-poll-1.json", { status: "pending" });
+    writeJson(sb, "merge-async-poll-2.json", { status: "merged" });
+    const res = run(sb, { ASYNC_POLL_LIMIT: "5" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/already in flight/);
+    expect(res.out).toMatch(/via asynchronous merge/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("dispatches CI when the async poll times out but the pull request has merged", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 32);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
+    );
+    writeJson(sb, "merge-async.json", {
+      status: "pending",
+      details: { uuid: "slow-merge" }
+    });
+    writeJson(sb, "merge-async-poll.json", { status: "pending" });
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    const res = run(sb, { ASYNC_POLL_LIMIT: "2" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/now MERGED/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
