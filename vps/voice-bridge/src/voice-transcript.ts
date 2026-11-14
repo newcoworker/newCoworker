@@ -22,6 +22,12 @@ export type LiveTranscriptMessage = {
     inputTranscription?: { text?: unknown } | null;
     outputTranscription?: { text?: unknown } | null;
     turnComplete?: unknown;
+    // Audio frames ride the same server message as the transcription
+    // (and usually arrive first); the extractor ignores them, but the
+    // type must accept a real Live message, not just its transcript half.
+    modelTurn?: {
+      parts?: Array<{ inlineData?: { data?: unknown; mimeType?: unknown } | null }> | null;
+    } | null;
   } | null;
 };
 

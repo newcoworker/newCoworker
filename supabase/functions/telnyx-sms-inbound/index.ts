@@ -20,7 +20,7 @@ import {
 } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
-import { ensureStopIsDoNotContact } from "../_shared/do_not_contact.ts";
+import { ensureStopIsDoNotContact, matchesExplicitStopRequest } from "../_shared/do_not_contact.ts";
 import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
 import {
   inboundSmsBody,
@@ -3883,6 +3883,69 @@ serve(async (req: Request) => {
     const helpReplyIdem = `${eventId}:compliance-help`;
     const startReplyIdem = `${eventId}:compliance-start`;
 
+    // Shared by the normal path and Safe Mode. Writes the opt-out and the
+    // do-not-contact flag and returns a 503 Response when either write
+    // fails, so the caller can return it without enqueueing a cadence.
+    async function persistExplicitStop(
+      stopText: string
+    ): Promise<Response | { dnc: "remote" | "local" }> {
+      if (!eventId || !businessId || !from) {
+        return new Response(JSON.stringify({ ok: false, error: "explicit_stop_unrouted" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+        p_business_id: businessId,
+        p_sender_e164: from,
+        p_kind: "stop"
+      });
+      if (optErr) {
+        console.error("sms_set_opt_out (explicit stop)", optErr);
+        await telemetryRecord(supabase, "sms_compliance_persist_failed", {
+          keyword: "explicit_stop",
+          event_id: eventId,
+          business_id: businessId,
+          error: optErr.message
+        });
+        return new Response(JSON.stringify({ ok: false, error: "opt_out_persist_failed" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const platformBase =
+        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        "";
+      let dnc: "remote" | "local" | "local_failed" = "local_failed";
+      try {
+        dnc = await ensureStopIsDoNotContact({
+          client: supabase,
+          platformBaseUrl: platformBase,
+          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+          businessId,
+          fromE164: from,
+          sourceId: eventId,
+          keyword: stopText
+        });
+      } catch (err) {
+        console.error("do_not_contact explicit stop", err);
+      }
+      if (dnc === "local_failed") {
+        await telemetryRecord(supabase, "sms_explicit_stop_dnc_failed", {
+          event_id: eventId,
+          business_id: businessId
+        });
+        return new Response(JSON.stringify({ ok: false, error: "dnc_persist_failed" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return { dnc };
+    }
+
     if (isStopKeyword(bodyNorm)) {
       // CTIA / A2P 10DLC: STOP must suppress further messages until START. Persist the
       // opt-out BEFORE sending the confirmation reply so a crash between reply+persist
@@ -5657,6 +5720,11 @@ serve(async (req: Request) => {
       });
     };
 
+    // Set when Safe Mode could not forward here. The worker must still see
+    // a pending job so the owner gets the text. An explicit stop in that
+    // case is persisted below, then left for the worker to forward.
+    let safeModeForwardDeferred = false;
+
     if (biz?.is_paused || biz?.customer_channels_enabled === false) {
       const { data: settingsRow } = await supabase
         .from("business_telnyx_settings")
@@ -5790,6 +5858,50 @@ serve(async (req: Request) => {
           if (smJobErr && (smJobErr as { code?: string }).code !== "23505") {
             console.error("safe mode inbound persist", smJobErr);
           }
+          // A natural-language stop still has to be stored. This return used
+          // to sit above the explicit-stop check, so "Stop texting me." was
+          // forwarded to the owner, enqueued a cadence, and never opted out.
+          // Keyword STOP is handled before Safe Mode and is unaffected.
+          if (from && businessId && matchesExplicitStopRequest(rawBody)) {
+            const persisted = await persistExplicitStop(rawBody);
+            if (persisted instanceof Response) return persisted;
+            if (canAutoReply) {
+              const send = await sendOperationalSms(supabase, businessId, {
+                apiKey: telnyxApiKey,
+                messagingProfileId,
+                fromE164: smsFromE164,
+                toE164: from,
+                text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+                idempotencyKey: stopReplyIdem
+              });
+              if (!send.ok) {
+                console.error(
+                  "safe mode explicit-stop reply",
+                  send.status,
+                  send.body.slice(0, 300)
+                );
+                return new Response(
+                  JSON.stringify({ ok: false, error: "compliance_reply_failed" }),
+                  { status: 503, headers: { "Content-Type": "application/json" } }
+                );
+              }
+            }
+            await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+              to,
+              event_id: eventId,
+              business_id: businessId,
+              dnc: persisted.dnc,
+              safe_mode: true
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                skip: "safe_mode_explicit_stop",
+                dnc: persisted.dnc
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
           // Safe Mode only changes how the CUSTOMER reply is handled (owner does
           // it manually); owner-configured lead automations must still start.
           await evaluateAndEnqueueAiFlows(supabase, businessId, {
@@ -5829,6 +5941,7 @@ serve(async (req: Request) => {
         //      check, and
         //   3. if still not forwardable, the worker dead-letters the job with
         //      `safe_mode_missing_telnyx_env` instead of pretending success.
+        safeModeForwardDeferred = true;
         console.warn(
           "telnyx-sms-inbound: safe mode forward deferred to worker, missing send config"
         );
@@ -5991,6 +6104,143 @@ serve(async (req: Request) => {
       }
     }
 
+    // Deterministic explicit-stop precedence (Susan Nelson, Nov 4, job
+    // 8bb51e8c): a high-confidence natural-language stop ("I don't need a
+    // realtor. Please stop now.") must win BEFORE a pending job exists,
+    // so the worker cannot claim the row and send a second confirmation.
+    // Keyword STOP returns before any job insert for the same reason.
+    // The opt-out and the do-not-contact flag are stored first. The job
+    // is inserted already done. The confirmation uses the same
+    // idempotency key the worker would use if it still saw the row.
+    if (
+      from &&
+      businessId &&
+      !safeModeForwardDeferred &&
+      matchesExplicitStopRequest(inboundSmsBody(payload))
+    ) {
+      const stopText = inboundSmsBody(payload);
+      // Insert the done row BEFORE the slow opt-out write. A second copy
+      // of the same text, with a different Telnyx event id, arrives while
+      // that write is in flight. The duplicate guard above only sees rows
+      // that already exist, so the row has to exist first. The worker does
+      // not claim a done row, so it cannot send a second confirmation.
+      const { error: stopJobErr } = await supabase.from("sms_inbound_jobs").insert({
+        business_id: businessId,
+        telnyx_event_id: eventId,
+        payload: envelope as unknown as Record<string, unknown>,
+        status: "done",
+        suppress_reply: true,
+        customer_e164: from,
+        outbound_idempotency_key: crypto.randomUUID(),
+        channel: inboundChannel
+      });
+      if (stopJobErr && (stopJobErr as { code?: string }).code === "23505") {
+        await supabase
+          .from("sms_inbound_jobs")
+          .update({ status: "done", suppress_reply: true })
+          .eq("business_id", businessId)
+          .eq("telnyx_event_id", eventId)
+          .eq("status", "pending");
+      } else if (stopJobErr) {
+        console.error("explicit stop job insert", stopJobErr);
+        return new Response("Queue error", { status: 500 });
+      }
+      const persisted = await persistExplicitStop(stopText);
+      if (persisted instanceof Response) return persisted;
+      if (canAutoReply) {
+        const send = await sendOperationalSms(supabase, businessId, {
+          apiKey: telnyxApiKey,
+          messagingProfileId,
+          fromE164: smsFromE164,
+          toE164: from,
+          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+          idempotencyKey: stopReplyIdem
+        });
+        if (!send.ok) {
+          console.error("compliance explicit-stop reply", send.status, send.body.slice(0, 300));
+          await telemetryRecord(supabase, "sms_compliance_reply_failed", {
+            keyword: "explicit_stop",
+            event_id: eventId,
+            status: send.status
+          });
+          return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+      }
+      await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+        to,
+        event_id: eventId,
+        business_id: businessId,
+        dnc: persisted.dnc
+      });
+      return new Response(
+        JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // Safe Mode could not forward. Store the stop, insert a pending job so
+    // the worker can still put the text on the owner's phone, and return
+    // before wait-resume and flow enqueue. Falling through used to resume
+    // the cadence and start a new run after the opt-out was already stored.
+    if (
+      safeModeForwardDeferred &&
+      from &&
+      businessId &&
+      matchesExplicitStopRequest(inboundSmsBody(payload))
+    ) {
+      const persisted = await persistExplicitStop(inboundSmsBody(payload));
+      if (persisted instanceof Response) return persisted;
+      const { error: deferredJobErr } = await supabase.from("sms_inbound_jobs").insert({
+        business_id: businessId,
+        telnyx_event_id: eventId,
+        payload: envelope as unknown as Record<string, unknown>,
+        status: "pending",
+        suppress_reply: true,
+        customer_e164: from,
+        outbound_idempotency_key: crypto.randomUUID(),
+        channel: inboundChannel
+      });
+      if (deferredJobErr && (deferredJobErr as { code?: string }).code !== "23505") {
+        console.error("safe mode explicit stop job insert", deferredJobErr);
+        return new Response("Queue error", { status: 500 });
+      }
+      if (canAutoReply) {
+        const send = await sendOperationalSms(supabase, businessId, {
+          apiKey: telnyxApiKey,
+          messagingProfileId,
+          fromE164: smsFromE164,
+          toE164: from,
+          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+          idempotencyKey: stopReplyIdem
+        });
+        if (!send.ok) {
+          return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+      }
+      await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+        to,
+        event_id: eventId,
+        business_id: businessId,
+        dnc: persisted.dnc,
+        safe_mode_deferred: true
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          compliance: "explicit_stop",
+          dnc: persisted.dnc,
+          safe_mode_deferred: true
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     // Persist the inbound job BEFORE wait-resume / trigger evaluation so a
     // sibling "text then link" webhook (HomeLight sends the alert and the URL
     // 35ms apart) can see this row in the correlation window. Evaluate used
@@ -6001,7 +6251,7 @@ serve(async (req: Request) => {
     // row while this webhook is still evaluating, and a coworker reply on a
     // flow that owns the turn is the worse race. After eval we flip it false
     // only when no suppressing flow queued and the wait does not own the
-    // coworker.
+    // coworker. An explicit stop never reaches this insert.
     const inboundIdempotencyKey = crypto.randomUUID();
     const { error: persistErr } = await supabase.from("sms_inbound_jobs").insert({
       business_id: businessId,

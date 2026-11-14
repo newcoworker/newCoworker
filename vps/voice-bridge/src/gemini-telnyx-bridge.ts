@@ -37,6 +37,12 @@ import {
   type SpokenNumberViolation
 } from "./spoken-number-guard.js";
 import {
+  createProtocolLeakFirewall,
+  PROTOCOL_LEAK_SUPPRESSED_CUE,
+  type ProtocolLeakFirewall,
+  type ProtocolLeakViolation
+} from "./protocol-leak-firewall.js";
+import {
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
   recordVerifiedSlots
@@ -1004,6 +1010,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     // numbers means the mute did the work; a spike is a model that kept
     // talking to a mailbox.
     mutedChunks: 0,
+    // Leaked tool-protocol phrases the protocol firewall suppressed this
+    // call (call e0592c64: the model read a tool-format error aloud).
+    protocolLeaksSuppressed: 0,
     // Tracks peak |sample| seen since the last heartbeat. Pure silence
     // stays <100; real speech routinely peaks >5000. Reset every heartbeat
     // tick so the next window reports its own peak rather than the running
@@ -1155,6 +1164,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // exactly "what the model was legitimately given", the same contract as
   // NO_INVENTED_CONTACT_LINE.
   const numberGuard: SpokenNumberGuard | null = opts.numberGuard ? createSpokenNumberGuard() : null;
+  /**
+   * PROTOCOL-ERROR SPEECH FIREWALL. Always on, unlike the number guard:
+   * no tenant configures it, and a leaked "invalid format: tool response
+   * must be a single tool call JSON" is never legitimate speech on any
+   * call. Stateful per call (one violation per distinct phrase), with the
+   * turn buffer reset at turn end, exactly like the number guard.
+   */
+  const protocolFirewall: ProtocolLeakFirewall = createProtocolLeakFirewall();
+  let protocolCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
   let availabilityCuesSent = 0;
@@ -1233,6 +1251,48 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({ text: AVAILABILITY_SUPPRESSED_CUE });
       } catch (err) {
         console.error("gemini-bridge: availability cue failed", err);
+      }
+    }
+  };
+
+  /**
+   * The model read a tool-protocol error aloud (call e0592c64: "invalid
+   * format: tool response must be a single tool call JSON, not wrapped in
+   * any other text"). Same order as the number and availability firewalls:
+   * clear queued audio first, then suppress the rest of the turn, then
+   * correct the model. The call stays alive: only this turn's audio is
+   * dropped, and the cue tells the model to carry on without mentioning
+   * the error. Runs BEFORE the audio loop on same-message leaks, and on
+   * late transcription (audio already sent) the clear still wipes the
+   * unplayed queue and the suppression drops the remainder of the turn.
+   */
+  const handleProtocolLeak = (violations: ProtocolLeakViolation[]): void => {
+    suppressTurnAudio = true;
+    try {
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
+    } catch (err) {
+      console.error("gemini-bridge: telnyx clear failed", err);
+    }
+    for (const v of violations) {
+      diag.protocolLeaksSuppressed += 1;
+      console.error("gemini-bridge: suppressed leaked protocol speech", {
+        callControlId: opts.callControlId,
+        phrase: v.phrase,
+        muted: modelAudioMuted
+      });
+      emitDiag("voice_bridge_protocol_leak_suppressed", {
+        phrase: v.phrase,
+        turn_chars: v.turnText.length,
+        muted: modelAudioMuted
+      });
+    }
+    if (!modelAudioMuted && protocolCuesSent < GUARD_MAX_CUES) {
+      protocolCuesSent++;
+      try {
+        session.sendRealtimeInput({ text: PROTOCOL_LEAK_SUPPRESSED_CUE });
+      } catch (err) {
+        console.error("gemini-bridge: protocol-leak cue failed", err);
       }
     }
   };
@@ -1718,7 +1778,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       phone: "Best callback phone number.",
       address: "Property address they're selling.",
       timeframe: "Roughly when they want to sell (e.g. 'ASAP', '3 months', '6-12 months').",
-      notes: "Anything else useful, price expectations, motivation, condition, constraints."
+      notes: "Anything else useful, price expectations, motivation, condition, constraints. A home-value or comps request goes here too, with the address, so the team can follow up with real comps."
     };
     const captureProperties: Record<string, { type: Type; description: string }> = {};
     for (const field of intakeCaptureFields) {
@@ -2105,6 +2165,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           if (frame.turnComplete) numberGuard.endAssistantTurn();
         }
+        // PROTOCOL-ERROR SPEECH FIREWALL, and it must run BEFORE the audio
+        // loop below, for the same reason as the number firewall: when the
+        // transcription revealing the leak rides the same server message as
+        // audio frames, those frames must never be sent at all. When the
+        // transcription arrives AFTER the audio (a later message), the clear
+        // inside handleProtocolLeak still flushes the unplayed queue and the
+        // suppression drops the rest of the turn, so the leak never reaches
+        // caller media in full. The transcript recorder above already kept
+        // the leak for the audit trail.
+        if (transcriptFrame.assistantText) {
+          const leaks = protocolFirewall.noteAssistantText(transcriptFrame.assistantText);
+          if (leaks.length > 0) handleProtocolLeak(leaks);
+        }
+        if (transcriptFrame.turnComplete) protocolFirewall.endAssistantTurn();
         if (transcriptFrame.assistantText) {
           const callerText = callerSpeech.turns().join(" ");
           if (

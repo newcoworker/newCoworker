@@ -35,7 +35,13 @@ export type ReviewDoNotContactInput = {
 
 export type ReviewDoNotContactResult = {
   flagged: boolean;
-  /** The sweep may stop retrying this call. SMS is always terminal. */
+  /**
+   * The sweep may stop retrying this call. True only for settled outcomes
+   * (empty text, bad phone, not a match, flagged): a model or flag-write
+   * failure is retryable on every source, SMS included. SMS used to be
+   * terminal here, so a transient failure on a texted stop was never
+   * retried and the contact kept getting messaged (Susan Nelson, Nov 4).
+   */
   terminal: boolean;
   reason: string;
 };
@@ -53,6 +59,7 @@ async function notifyDoNotContactOwner(input: {
   displayName: string | null;
   quote: string;
   stoppedFlowNames: string[];
+  strippedTags: string[];
   source: DoNotContactSource;
   sourceId: string;
 }): Promise<void> {
@@ -88,6 +95,7 @@ async function notifyDoNotContactOwner(input: {
     payload: {
       quote: input.quote,
       stopped_flows: input.stoppedFlowNames,
+      stripped_tags: input.strippedTags,
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       source: input.source,
@@ -100,10 +108,21 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Flag-write attempts including the first. A write is a fast database call. */
+const REVIEW_APPLY_ATTEMPTS = 3;
+
 /**
  * Classify (unless this is a STOP keyword) and remove the contact from
- * follow-up outreach. `terminal: false` means a voice call should be
- * retried: the model or the flag write failed and a later pass might work.
+ * follow-up outreach. `terminal: false` means the caller should retry: the
+ * model or the flag write failed and a later pass might work. That is true
+ * for SMS as well as voice: a transient failure on a texted stop used to
+ * be terminal, so nothing ever retried it.
+ *
+ * The apply step gets a bounded in-process retry (a flag write is a fast
+ * database call, so three attempts cost milliseconds). The classify step
+ * does not: one model call can already take the route's whole budget, so
+ * its retry is the caller re-posting the review, which terminal: false
+ * asks for.
  */
 export async function reviewDoNotContact(
   input: ReviewDoNotContactInput,
@@ -112,7 +131,6 @@ export async function reviewDoNotContact(
   const classify = deps.classify ?? classifyDoNotContact;
   const applyFn = deps.apply ?? applyDoNotContact;
   const notify = deps.notify ?? notifyDoNotContactOwner;
-  const voice = input.source === "voice_call";
 
   let quote: string;
   let reason: string;
@@ -122,8 +140,13 @@ export async function reviewDoNotContact(
   } else {
     const classified = await classify({ text: input.text, businessId: input.businessId });
     if (!classified.ok) {
-      const terminal = classified.reason === "empty" || !voice;
-      return { flagged: false, terminal, reason: classified.reason };
+      // "empty" is settled (there is no text to classify); a model failure
+      // is retryable on every source.
+      return {
+        flagged: false,
+        terminal: classified.reason === "empty",
+        reason: classified.reason
+      };
     }
     if (!classified.decision.doNotContact) {
       return { flagged: false, terminal: true, reason: "not_a_match" };
@@ -133,26 +156,45 @@ export async function reviewDoNotContact(
   }
 
   const client = deps.client ?? (await createSupabaseServiceClient());
-  let applied: ApplyDoNotContactResult;
-  try {
-    applied = await applyFn(client, {
-      businessId: input.businessId,
-      phoneE164: input.phoneE164,
-      source: input.source,
-      sourceId: input.sourceId,
-      quote,
-      reason
-    });
-  } catch (err) {
+  let applied: ApplyDoNotContactResult | null = null;
+  let applyError: unknown = null;
+  for (let attempt = 0; attempt < REVIEW_APPLY_ATTEMPTS; attempt++) {
+    try {
+      applied = await applyFn(client, {
+        businessId: input.businessId,
+        phoneE164: input.phoneE164,
+        source: input.source,
+        sourceId: input.sourceId,
+        quote,
+        reason
+      });
+      applyError = null;
+      // A bad phone is settled, not transient: retrying cannot fix it.
+      if (applied.ok || applied.reason === "bad_phone") break;
+    } catch (err) {
+      applied = null;
+      applyError = err;
+    }
+  }
+  if (applyError !== null) {
     logger.warn("do-not-contact apply failed", {
       businessId: input.businessId,
-      error: errorText(err)
+      error: errorText(applyError)
     });
-    return { flagged: false, terminal: !voice, reason: "apply_failed" };
+    return { flagged: false, terminal: false, reason: "apply_failed" };
+  }
+  /* v8 ignore next 3 -- unreachable: the retry loop either assigns a result
+     or records an error on every attempt, so applied is set whenever
+     applyError is null. Kept for the type narrowing below. */
+  if (!applied) {
+    return { flagged: false, terminal: false, reason: "apply_failed" };
   }
   if (!applied.ok) {
-    const terminal = applied.reason === "bad_phone" || !voice;
-    return { flagged: false, terminal, reason: applied.reason };
+    return {
+      flagged: false,
+      terminal: applied.reason === "bad_phone",
+      reason: applied.reason
+    };
   }
 
   if (!applied.already) {
@@ -163,6 +205,7 @@ export async function reviewDoNotContact(
         displayName: applied.displayName,
         quote: clipQuote(quote),
         stoppedFlowNames: applied.stoppedFlowNames,
+        strippedTags: applied.strippedTags,
         source: input.source,
         sourceId: input.sourceId
       });
