@@ -15,6 +15,7 @@
  */
 import { CALL_SUMMARY_MAX_ATTEMPTS } from "./call_summary_sweep.ts";
 import { pickCallerHighlights } from "./ai_flows/contact_said.ts";
+import { normalizeNanpToE164 } from "./ai_flows/engine.ts";
 import { resolveContactNumbers } from "./contact_context.ts";
 import { guardOwnerFacingAlertText } from "./owner_alert_text.ts";
 
@@ -69,11 +70,23 @@ const PHONE_KEYS = ["lead_phone", "phone", "caller_e164", "customer_e164"] as co
 function dialable(value: unknown): string {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();
-  return /^\+[1-9]\d{7,14}$/.test(trimmed) ? trimmed : "";
+  if (/^\+[1-9]\d{7,14}$/.test(trimmed)) return trimmed;
+  // The notify step normalizes "(480) 555-0100" the same way. A strict
+  // E.164 check here skipped that number and sent the missing-summary line.
+  return normalizeNanpToE164(trimmed) ?? "";
 }
 
-function leadPhone(vars: Record<string, unknown>): string {
+function leadPhone(vars: Record<string, unknown>, explicit?: unknown): string {
+  const named = dialable(explicit);
+  if (named) return named;
   for (const key of PHONE_KEYS) {
+    const phone = dialable(vars[key]);
+    if (phone) return phone;
+  }
+  const extras = Object.keys(vars)
+    .filter((key) => /phone/i.test(key) && !PHONE_KEYS.includes(key as (typeof PHONE_KEYS)[number]))
+    .sort();
+  for (const key of extras) {
     const phone = dialable(vars[key]);
     if (phone) return phone;
   }
@@ -249,6 +262,8 @@ export async function prepareOwnerAlertMessage(
   args: {
     businessId: string;
     vars: Record<string, unknown>;
+    /** The notify step's own lead phone, already the number the alert is about. */
+    phone?: unknown;
     from?: unknown;
     message: string;
     nowMs?: number;
@@ -262,8 +277,8 @@ export async function prepareOwnerAlertMessage(
   }
   const vars: Record<string, unknown> = { ...args.vars };
   const fromPhone = dialable(args.from);
-  if (!leadPhone(vars) && fromPhone) vars.lead_phone = fromPhone;
-  const phone = leadPhone(vars);
+  if (!leadPhone(vars, args.phone) && fromPhone) vars.lead_phone = fromPhone;
+  const phone = leadPhone(vars, args.phone);
   if (!phone) return { kind: "text", text: guardOwnerFacingAlertText(args.message) };
   try {
     const calls = await loadCallsForOwnerAlert(supabase, args.businessId, phone, nowMs);

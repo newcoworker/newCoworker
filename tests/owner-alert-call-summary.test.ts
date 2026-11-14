@@ -433,6 +433,51 @@ describe("prepareOwnerAlertMessage", () => {
     expect(db.calls).toHaveLength(0);
   });
 
+  it("reads a formatted lead number, including the step phone and a phone-named var", async () => {
+    const formatted = makeDb({
+      contacts: [{ data: null, error: null }],
+      voice_call_transcripts: [{ data: [], error: null }]
+    });
+    await prepareOwnerAlertMessage(formatted, {
+      businessId: BIZ,
+      vars: { note: "hello", callback_phone: "(480) 555-0100" },
+      phone: "not a number",
+      message: "customer_called",
+      nowMs: NOW
+    });
+    const lookedUp = formatted.calls.find(
+      (call) => call.table === "voice_call_transcripts" && call.name === "in"
+    );
+    expect(lookedUp?.args[1]).toEqual(["+14805550100"]);
+
+    const explicit = makeDb({
+      contacts: [{ data: null, error: null }],
+      voice_call_transcripts: [{ data: [], error: null }]
+    });
+    await prepareOwnerAlertMessage(explicit, {
+      businessId: BIZ,
+      vars: { lead_phone: "+15550001111" },
+      phone: "(480) 555-0199",
+      message: "customer_called",
+      nowMs: NOW
+    });
+    const preferred = explicit.calls.find(
+      (call) => call.table === "voice_call_transcripts" && call.name === "in"
+    );
+    expect(preferred?.args[1]).toEqual(["+14805550199"]);
+
+    const undialable = makeDb({});
+    const missed = await prepareOwnerAlertMessage(undialable, {
+      businessId: BIZ,
+      vars: { note: "hi", callback_phone: "x" },
+      phone: "nope",
+      message: "customer_called",
+      nowMs: NOW
+    });
+    expect(missed).toEqual({ kind: "text", text: CALL_ALERT_MISSING });
+    expect(undialable.calls).toHaveLength(0);
+  });
+
   it("uses the triggering phone when the run has no lead phone, and gives up when neither is dialable", async () => {
     const db = makeDb({
       contacts: [{ data: null, error: { message: "down" } }],

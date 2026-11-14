@@ -10074,7 +10074,10 @@ async function notifyLeadOwnerStep(
   scope: Scope,
   action: Extract<StepAction, { kind: "notify_lead_owner" }>
 ): Promise<StepOutcome> {
-  const rendered = await renderOwnerAlert(supabase, run, action.message, { stamp: false });
+  const rendered = await renderOwnerAlert(supabase, run, action.message, {
+    stamp: false,
+    phone: action.phone
+  });
   if (rendered.kind === "wait") return rendered.wait;
   action = { ...action, message: rendered.text };
   // --- locate the contact -------------------------------------------------
@@ -14666,12 +14669,13 @@ async function renderOwnerAlert(
   supabase: Supabase,
   run: RunRow,
   message: string,
-  opts?: { stamp?: boolean }
+  opts?: { stamp?: boolean; phone?: string }
 ): Promise<{ kind: "text"; text: string } | { kind: "wait"; wait: StepOutcome }> {
   const trigger = asRecord(run.context?.trigger);
   const prepared = await prepareOwnerAlertMessage(supabase, {
     businessId: run.business_id,
     vars: liveRunVars(run),
+    phone: opts?.phone,
     from: trigger.from,
     message,
     skipLookup: isTestModeTrigger(trigger)
