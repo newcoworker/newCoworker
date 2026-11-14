@@ -128,10 +128,34 @@ export type ReplyReasoning = {
  * In practice the observed live intents (request_human_agent,
  * speak_to_representative, …) always carry a verb; a verbless noun-only
  * intent falls through to the model's own handoff flag.
+ *
+ * Customer-service widening: the same gap applies when the texter asks
+ * for "customer service" or "support" instead of a "representative".
+ * Those are service-channel nouns, so the human-noun clause misses them
+ * even with a contact verb ("speak_to_customer_service" was false). The
+ * service clause below matches them on the same terms: a contact verb
+ * must accompany them, and the "customer_service" bigram must match as a
+ * unit so a bare "service" token ("service_booking_request") or a bare
+ * "customer" token ("customer_feedback_submission") never escalates.
+ * An info-seeking token (question / hours / policy / how / what / when /
+ * where) keeps an ordinary question ABOUT support ("ask_about_support_
+ * hours", "support_policy_question") from reading as a request FOR a
+ * person; that guard applies to the service clause only, the human-noun
+ * clause above is untouched. Known accepted edge, consistent with the
+ * human-noun clause: a contact-info question ("request_support_contact_
+ * details") still escalates, exactly as "representative_contact_info"
+ * does today. "transfer" and "escalate" joined the shared contact-verb
+ * list with this widening: both name a handoff, so they apply to the
+ * human-noun clause as well ("transfer_to_agent"). A bare service noun
+ * with no contact verb ("customer_service" alone) does not escalate,
+ * same as the human-noun clause above: it falls through to the model's
+ * own handoff flag.
  */
 const HUMAN_NOUN_RE = /(^|_)(human|representative|rep|operator|agent|person|someone|somebody)(_|$)/;
+const SERVICE_NOUN_RE = /(^|_)(customer_service|support|helpdesk|help_desk)(_|$)/;
 const CONTACT_VERB_RE =
-  /(^|_)(speak|talk|call|contact|connect|reach|request|want|wants|need|needs|ask|asked|get)(_|$)/;
+  /(^|_)(speak|talk|call|contact|connect|reach|request|want|wants|need|needs|ask|asked|get|transfer|escalate)(_|$)/;
+const INFO_SEEKING_RE = /(^|_)(question|hours|policy|how|what|when|where)(_|$)/;
 const IN_PERSON_BIGRAM_RE = /(^|_)in_person(_|$)/g;
 
 export function isHumanRequestIntent(intent: string): boolean {
@@ -140,7 +164,12 @@ export function isHumanRequestIntent(intent: string): boolean {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(IN_PERSON_BIGRAM_RE, "$1");
-  return HUMAN_NOUN_RE.test(normalized) && CONTACT_VERB_RE.test(normalized);
+  if (HUMAN_NOUN_RE.test(normalized) && CONTACT_VERB_RE.test(normalized)) return true;
+  return (
+    SERVICE_NOUN_RE.test(normalized) &&
+    CONTACT_VERB_RE.test(normalized) &&
+    !INFO_SEEKING_RE.test(normalized)
+  );
 }
 
 /**
