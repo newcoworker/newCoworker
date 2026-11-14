@@ -1811,9 +1811,13 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // greeting") must not be the last word when this run skipped a lead
       // text as untextable: the honest note about what actually went out
       // (and by which channel) rides every owner-facing alert that follows.
+      // omitUnknownLeadType: a batch run with no lead context at all (a
+      // weekly portal sweep) must not gain a "Lead type: Unknown" line it
+      // never asked for; a real lead run still has a lead var and keeps it.
       const message = applyStandardLeadHeader(
         withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {}
+        scope.vars ?? {},
+        { omitUnknownLeadType: true }
       );
       // An unrenderable cooldown key (no thread id on this provider, a var the
       // run never set) drops the cooldown rather than falling back to a shared
@@ -1845,10 +1849,12 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         return { ok: false, error: "notify_lead_owner: message is empty after templating" };
       }
       // Same honesty rule as notify_owner: whoever owns this lead hears that
-      // the texts did not go out.
+      // the texts did not go out. Same header rule too: no lead context, no
+      // "Lead type: Unknown" line on a batch alert.
       const message = applyStandardLeadHeader(
         withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {}
+        scope.vars ?? {},
+        { omitUnknownLeadType: true }
       );
       const readVar = (name?: string): string => {
         const v = name ? scope.vars?.[name] : undefined;

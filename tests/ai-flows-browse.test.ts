@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   decideForEach,
@@ -259,6 +260,51 @@ describe("parseActionResponse", () => {
       text: "",
       html: "",
       forEach: { items: 3, succeeded: 2, failed: 1, remaining: 0, errors: ['lead-3: select_option "No": timeout'] }
+    });
+  });
+
+  it("carries the list-page debug capture on a forEach response, and omits it when absent", () => {
+    // The render service captures the list page BEFORE performForEach
+    // navigates away, and returns it only when the loop found nothing or
+    // any item failed, so the worker can persist the exact list it saw.
+    expect(
+      parseActionResponse(
+        {
+          finalUrl: "https://portal/leads",
+          actionsCompleted: 0,
+          html: "<html>list</html>",
+          screenshotBeforeBase64: "list-shot",
+          pageSourceBefore: "<html>list</html>",
+          forEach: { items: 0, succeeded: 0, failed: 0, errors: ["bad selector"] }
+        },
+        "u"
+      )
+    ).toEqual({
+      finalUrl: "https://portal/leads",
+      actionsCompleted: 0,
+      text: "",
+      html: "<html>list</html>",
+      screenshotBeforeBase64: "list-shot",
+      pageSourceBefore: "<html>list</html>",
+      forEach: { items: 0, succeeded: 0, failed: 0, remaining: 0, errors: ["bad selector"] }
+    });
+    expect(
+      parseActionResponse(
+        {
+          finalUrl: "https://portal/leads",
+          actionsCompleted: 4,
+          screenshotBeforeBase64: "",
+          pageSourceBefore: 42,
+          forEach: { items: 2, succeeded: 2, failed: 0 }
+        },
+        "u"
+      )
+    ).toEqual({
+      finalUrl: "https://portal/leads",
+      actionsCompleted: 4,
+      text: "",
+      html: "",
+      forEach: { items: 2, succeeded: 2, failed: 0, remaining: 0, errors: [] }
     });
   });
 
@@ -579,5 +625,52 @@ describe("forEach outcome vars", () => {
       update_each_updated: "39",
       update_each_left: "2"
     });
+  });
+});
+
+/**
+ * The forEachLink continue branch is the one pass outcome that parks the run
+ * instead of finishing it, so it is the one whose evidence matters most for
+ * the next pass: the list page the loop just saw, and the URL the render
+ * service ended on. The fail and done branches already return
+ * `{ finalUrl, ...listDebug }`; the continue branch must carry the same
+ * evidence in its defer result and in the ai_flow_foreach_pass log payload,
+ * and executeRun must persist the defer result on the pending step row, or
+ * the evidence exists only in the returned object and never reaches the
+ * dashboard investigate view.
+ */
+describe("the forEachLink continue branch carries the list-page evidence", () => {
+  const worker = readFileSync(
+    new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+    "utf8"
+  );
+  const fnStart = worker.indexOf("async function browseActionStepAttempt(");
+  const fnBody = worker.slice(fnStart, worker.indexOf("\nasync function ", fnStart + 10));
+  const contStart = fnBody.indexOf('case "continue":');
+  const branch = fnBody.slice(contStart, fnBody.indexOf('case "done":', contStart));
+  const retAt = branch.indexOf("return {");
+  const logPart = branch.slice(0, retAt);
+  const returnPart = branch.slice(retAt);
+
+  it("logs finalUrl and the list-page debug paths on the continuation log", () => {
+    expect(contStart).toBeGreaterThan(-1);
+    expect(logPart).toContain('event: "ai_flow_foreach_pass"');
+    expect(logPart).toContain("finalUrl: parsed.finalUrl");
+    expect(logPart).toContain("...listDebug");
+  });
+
+  it("returns finalUrl and the list-page debug paths in the defer result", () => {
+    expect(returnPart).toContain('kind: "defer"');
+    expect(returnPart).toContain("result: { finalUrl: parsed.finalUrl, ...listDebug }");
+  });
+
+  it("persists the defer result on the pending step row", () => {
+    const deferAt = worker.indexOf('if (outcome.kind === "defer") {');
+    expect(deferAt).toBeGreaterThan(-1);
+    const handler = worker.slice(
+      deferAt,
+      worker.indexOf("await telemetryRecord(supabase, deferEvent", deferAt)
+    );
+    expect(handler).toContain("...(outcome.result ?? {})");
   });
 });
