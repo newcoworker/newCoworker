@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { persistedBusinessTypeString } from "@/lib/onboarding/selectionFields";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { getAuthUser } from "@/lib/auth";
 import { getOnboardingDraft } from "@/lib/db/onboarding-drafts";
@@ -29,7 +30,7 @@ const schema = z.object({
   websiteUrl: z.string().min(1),
   draftToken: z.string().uuid().optional(),
   businessName: z.string().optional(),
-  businessType: z.string().optional(),
+  businessType: persistedBusinessTypeString.optional(),
   /**
    * Manual escape hatch for WAF-blocked sites: the owner's pasted
    * "View Page Source" HTML. When present (non-blank), we skip the crawl

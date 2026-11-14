@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { persistedBusinessTypeString } from "@/lib/onboarding/selectionFields";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimitDurable, rateLimitIdentifierFromRequest } from "@/lib/rate-limit";
 import { ingestWebsite, normalizeWebsiteUrl } from "@/lib/website-ingest";
@@ -78,7 +79,7 @@ const RATE_LIMIT_CONFIG = {
 const schema = z.object({
   websiteUrl: z.string().min(1),
   businessName: z.string().optional(),
-  businessType: z.string().optional()
+  businessType: persistedBusinessTypeString.optional()
 });
 
 export async function POST(request: Request) {
