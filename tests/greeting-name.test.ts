@@ -109,6 +109,8 @@ describe("greetingFirstName", () => {
       "24 Hour Towing",
       "3M",
       "A1 Roofing",
+      "Studio 54 Productions",
+      "Route 66 Diner",
       "TJ PRO",
       "AMY PRO",
       "JR VAN",
