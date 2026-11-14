@@ -176,9 +176,22 @@ function classifyTokens(name: string): string[] {
 }
 
 /**
- * All-caps brand: IBM, AAA, KYP ADS. A shouted personal name
+ * A later word that can be a surname: not a particle and not a marketing
+ * word. "Lee", "Kim", and "Ng" count. "Pro" and "Van" do not.
+ */
+function isPlausibleSurname(token: string): boolean {
+  if (token.length < 2) return false;
+  if (LEADING_NON_PERSON.has(token)) return false;
+  if (PARTICLES.has(token)) return false;
+  return true;
+}
+
+/**
+ * All-caps brand: IBM, AAA, KYP ADS, XYZ ABC. A shouted personal name
  * (SHABIR LUKMANJI) has a longer token and is not a brand. Two-letter
- * initials (JD) stay a person.
+ * initials stay a person, including when a surname follows (AJ Smith,
+ * JR Lopez, TJ Lee). A two-letter token with no surname-like word after
+ * it (TJ PRO) stays a brand.
  */
 function isAllCapsAcronym(original: string): boolean {
   const lettersOnly = original.replace(/[^\p{L}]/gu, "");
@@ -186,8 +199,8 @@ function isAllCapsAcronym(original: string): boolean {
   if (lettersOnly !== lettersOnly.toUpperCase()) return false;
   const tokens = classifyTokens(original);
   if (!tokens.every((token) => token.length <= 3)) return false;
-  const only = tokens.length === 1 ? tokens[0] : undefined;
-  if (only !== undefined && only.length <= 2) return false;
+  if (tokens.length === 1) return tokens.join("").length > 2;
+  if (tokens[0].length === 2 && tokens.slice(1).some(isPlausibleSurname)) return false;
   return true;
 }
 
