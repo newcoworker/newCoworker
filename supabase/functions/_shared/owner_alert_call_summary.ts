@@ -35,6 +35,11 @@ export const CALL_ALERT_POLL_MS = 60 * 1000;
 
 const ALERT_CALL_TEXT_MAX = 500;
 const CALL_ROW_LIMIT = 8;
+/**
+ * Last caller turns kept per call. The ask is usually at the end. A shared
+ * cap across every transcript kept the greetings and dropped that ask.
+ */
+const CALLER_TURNS_PER_CALL = 24;
 
 export type AlertCall = {
   id: string;
@@ -172,6 +177,10 @@ async function loadCallsForOwnerAlert(
 ): Promise<AlertCall[]> {
   const numbers = await resolveContactNumbers(supabase, businessId, phone);
   const sinceIso = new Date(nowMs - CALL_ALERT_LOOKBACK_MS).toISOString();
+  // Inbound (and rows with no direction) only. caller_e164 is the customer
+  // on outbound cadence calls too, and those would fill CALL_ROW_LIMIT
+  // before the inbound call this alert is about. A neq filter drops nulls,
+  // so null direction is included with an explicit is.null arm.
   const calls = await supabase
     .from("voice_call_transcripts")
     .select(
@@ -179,6 +188,7 @@ async function loadCallsForOwnerAlert(
     )
     .eq("business_id", businessId)
     .in("caller_e164", numbers)
+    .or("direction.eq.inbound,direction.is.null")
     .is("deleted_at", null)
     .gte("started_at", sinceIso)
     .order("started_at", { ascending: false })
@@ -191,26 +201,27 @@ async function loadCallsForOwnerAlert(
   if (rows.length === 0) return [];
 
   const turnsById = new Map<string, Array<{ index: number; content: string }>>();
-  const turns = await supabase
-    .from("voice_call_transcript_turns")
-    .select("transcript_id, content, turn_index")
-    .in(
-      "transcript_id",
-      rows.map((row) => row.id)
-    )
-    .eq("role", "caller")
-    .order("turn_index", { ascending: true })
-    .limit(200);
-  if (turns.error) {
-    console.error("owner alert call summary: turns", turns.error);
-  } else {
+  for (const row of rows) {
+    // The tail of this call only. One shared page ordered by turn_index
+    // across every transcript kept the hellos and cut off the ask.
+    const turns = await supabase
+      .from("voice_call_transcript_turns")
+      .select("content, turn_index")
+      .eq("transcript_id", row.id)
+      .eq("role", "caller")
+      .order("turn_index", { ascending: false })
+      .limit(CALLER_TURNS_PER_CALL);
+    if (turns.error) {
+      console.error("owner alert call summary: turns", turns.error);
+      continue;
+    }
+    const list: Array<{ index: number; content: string }> = [];
     for (const turn of (turns.data ?? []) as TurnRow[]) {
       const content = turn.content?.trim() ?? "";
-      if (!content || !turn.transcript_id) continue;
-      const list = turnsById.get(turn.transcript_id) ?? [];
+      if (!content) continue;
       list.push({ index: turn.turn_index ?? 0, content });
-      turnsById.set(turn.transcript_id, list);
     }
+    turnsById.set(row.id, list);
   }
 
   return rows.map((row) => ({

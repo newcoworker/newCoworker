@@ -46,22 +46,41 @@ type RowResult = { data: unknown; error: { message: string } | null };
 
 function makeDb(byTable: Record<string, RowResult[]>) {
   const queues: Record<string, RowResult[]> = {};
+  const last: Record<string, RowResult> = {};
   for (const [table, rows] of Object.entries(byTable)) queues[table] = [...rows];
   const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
   return {
     calls,
     from(table: string) {
-      const result = queues[table]?.shift() ?? { data: null, error: null };
+      const queued = queues[table]?.shift();
+      const result = queued ?? last[table] ?? { data: null, error: null };
+      if (queued) last[table] = queued;
+      const eqs: Record<string, unknown> = {};
       const builder: Record<string, unknown> = {};
-      for (const name of ["select", "eq", "in", "is", "gte", "order", "limit", "or"]) {
+      for (const name of ["select", "in", "is", "gte", "order", "limit", "or"]) {
         builder[name] = (...args: unknown[]) => {
           calls.push({ table, name, args });
           return builder;
         };
       }
+      builder.eq = (...args: unknown[]) => {
+        calls.push({ table, name: "eq", args });
+        if (typeof args[0] === "string") eqs[args[0]] = args[1];
+        return builder;
+      };
+      const filtered = (): RowResult => {
+        const id = eqs.transcript_id;
+        if (!id || !Array.isArray(result.data)) return result;
+        return {
+          ...result,
+          data: (result.data as Array<{ transcript_id?: string }>).filter(
+            (row) => row.transcript_id === undefined || row.transcript_id === id
+          )
+        };
+      };
       builder.maybeSingle = async () => result;
       builder.then = (resolve: (value: RowResult) => unknown, reject?: (err: unknown) => unknown) =>
-        Promise.resolve(result).then(resolve, reject);
+        Promise.resolve(filtered()).then(resolve, reject);
       return builder;
     }
   };
@@ -319,6 +338,71 @@ describe("prepareOwnerAlertMessage", () => {
       (call) => call.table === "voice_call_transcripts" && call.name === "in"
     );
     expect(transcriptIn?.args[1]).toEqual(expect.arrayContaining([PHONE, ALIAS]));
+    const direction = db.calls.find(
+      (call) => call.table === "voice_call_transcripts" && call.name === "or"
+    );
+    expect(String(direction?.args[0])).toContain("direction.eq.inbound");
+    expect(String(direction?.args[0])).toContain("direction.is.null");
+    const turnLimits = db.calls.filter(
+      (call) => call.table === "voice_call_transcript_turns" && call.name === "limit"
+    );
+    expect(turnLimits.map((call) => call.args[0])).toEqual([24, 24]);
+    const turnOrders = db.calls.filter(
+      (call) => call.table === "voice_call_transcript_turns" && call.name === "order"
+    );
+    expect(turnOrders.every((call) => (call.args[1] as { ascending?: boolean }).ascending === false)).toBe(
+      true
+    );
+  });
+
+  it("quotes the later caller turn, not the greeting, when no summary exists yet", async () => {
+    const started = NOW - 20 * 60 * 1000;
+    const db = makeDb({
+      contacts: [{ data: { customer_e164: PHONE, alias_e164s: [] }, error: null }],
+      voice_call_transcripts: [
+        {
+          data: [
+            {
+              id: "open-ask",
+              direction: "inbound",
+              started_at: at(started),
+              ended_at: at(started + 60_000),
+              summary: null,
+              summarized_at: at(started + 30_000),
+              summary_attempts: 1
+            }
+          ],
+          error: null
+        }
+      ],
+      voice_call_transcript_turns: [
+        {
+          data: [
+            { content: "Hi there", turn_index: 0 },
+            { content: "Please call me back about selling the house", turn_index: 40 },
+            { content: "   ", turn_index: 41 }
+          ],
+          error: null
+        }
+      ]
+    });
+    const prepared = await prepareOwnerAlertMessage(db, {
+      businessId: BIZ,
+      vars: { lead_phone: PHONE },
+      message: "customer_called",
+      nowMs: NOW
+    });
+    expect(prepared.kind).toBe("text");
+    if (prepared.kind !== "text") return;
+    expect(prepared.text).toContain("Please call me back about selling the house");
+    expect(prepared.text).not.toMatch(/\bcustomer_called\b/);
+    const asked = db.calls.find(
+      (call) =>
+        call.table === "voice_call_transcript_turns" &&
+        call.name === "eq" &&
+        call.args[0] === "transcript_id"
+    );
+    expect(asked?.args[1]).toBe("open-ask");
   });
 
   it("does not look up a call for ordinary text, a non-call reason code, or test mode", async () => {
