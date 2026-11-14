@@ -7,6 +7,7 @@ import {
   TEAM_SIZE_OPTIONS,
   deriveCrmSelection,
   isCrmSelectionComplete,
+  normalizePersistedCrm,
   serializeCrmSelection,
   teamSizeBucketToInt
 } from "@/lib/onboarding/intakeOptions";
@@ -97,11 +98,14 @@ describe("intakeOptions: deriveCrmSelection / serializeCrmSelection round-trip",
     });
   });
 
-  it("trims surrounding whitespace on both halves of the Other prefix", () => {
+  it("keeps spaces inside an Other prefix so a trailing space survives typing, and trims on save", () => {
+    // The controlled input reads otherText back from derive. Trimming here
+    // would delete the space before the next word. Save trims instead.
     expect(deriveCrmSelection("  Other:   Wise Agent   ")).toEqual({
       selection: CRM_OTHER_VALUE,
-      otherText: "Wise Agent"
+      otherText: "  Wise Agent   "
     });
+    expect(normalizePersistedCrm("  Other:   Wise Agent   ")).toBe("Other: Wise Agent");
   });
 
   it("serializes a known selection back to its label verbatim", () => {
@@ -223,6 +227,46 @@ describe("intakeOptions: isCrmSelectionComplete", () => {
 
   it("accepts legacy free-text values (anything that's not the prefix or sentinel)", () => {
     expect(isCrmSelectionComplete("My Custom Vertical CRM")).toBe(true);
+  });
+
+  it("keeps internal and trailing spaces through a CRM Other keystroke round-trip", () => {
+    const trailing = serializeCrmSelection(CRM_OTHER_VALUE, "Wise Agent ");
+    expect(trailing).toBe("Other: Wise Agent ");
+    expect(deriveCrmSelection(trailing)).toEqual({
+      selection: CRM_OTHER_VALUE,
+      otherText: "Wise Agent "
+    });
+    expect(isCrmSelectionComplete(trailing)).toBe(true);
+
+    const midWord = serializeCrmSelection(CRM_OTHER_VALUE, "Wise Agent CRM");
+    expect(midWord).toBe("Other: Wise Agent CRM");
+    expect(deriveCrmSelection(midWord).otherText).toBe("Wise Agent CRM");
+
+    const doubled = serializeCrmSelection(CRM_OTHER_VALUE, "Wise  Agent");
+    expect(doubled).toBe("Other: Wise  Agent");
+    expect(deriveCrmSelection(doubled).otherText).toBe("Wise  Agent");
+
+    // Whitespace-only is still the in-flight sentinel, so Next stays blocked.
+    expect(serializeCrmSelection(CRM_OTHER_VALUE, "   ")).toBe(CRM_OTHER_SENTINEL);
+    expect(isCrmSelectionComplete(serializeCrmSelection(CRM_OTHER_VALUE, "   "))).toBe(false);
+  });
+
+  it("trims CRM Other text only when persisting, without rewriting legacy free text", () => {
+    expect(normalizePersistedCrm("Other: Wise Agent ")).toBe("Other: Wise Agent");
+    expect(normalizePersistedCrm("Other: Wise  Agent")).toBe("Other: Wise  Agent");
+    expect(normalizePersistedCrm("  Other:   Wise Agent   ")).toBe("Other: Wise Agent");
+    expect(normalizePersistedCrm(CRM_OTHER_SENTINEL)).toBe(CRM_OTHER_SENTINEL);
+    expect(normalizePersistedCrm("Other:    ")).toBe(CRM_OTHER_SENTINEL);
+    expect(normalizePersistedCrm("   ")).toBe("");
+    expect(normalizePersistedCrm("HubSpot")).toBe("HubSpot");
+    expect(normalizePersistedCrm("  hubspot  ")).toBe("HubSpot");
+    expect(normalizePersistedCrm("My Custom Vertical CRM")).toBe("My Custom Vertical CRM");
+    expect(normalizePersistedCrm("  My Custom Vertical CRM  ")).toBe("My Custom Vertical CRM");
+    expect(normalizePersistedCrm(null)).toBe("");
+    expect(normalizePersistedCrm(undefined)).toBe("");
+    expect(isCrmSelectionComplete("   ")).toBe(false);
+    expect(isCrmSelectionComplete("Other:    ")).toBe(false);
+    expect(isCrmSelectionComplete("Other: Wise Agent ")).toBe(true);
   });
 });
 
