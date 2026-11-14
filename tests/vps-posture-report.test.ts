@@ -99,7 +99,10 @@ describe("formatPostureReport", () => {
       write: true
     });
     expect(text).toContain("[LAPSE RISK] tenant_auto_renew_off");
-    expect(text).toContain("emailed only if this lookup already failed");
+    expect(text).toContain(
+      "[VM LOOKUP, emailed only if this lookup already failed in the last 48h] tenant_vm_unreachable"
+    );
+    expect(text).not.toContain("LAPSE RISK, emailed only if");
     expect(text).toContain("business : 11111111-1111-4111-8111-111111111111");
     expect(text).toContain("vm       : none");
     expect(text).toContain("expires  : unknown");
@@ -161,6 +164,28 @@ describe("runReadOnlyPostureReport", () => {
     const text = await runReadOnlyPostureReport({} as never, null);
     expect(text).toContain("enable Hostinger auto-renew on subscription sub_test");
     expect(text).toContain("retire vps_inventory row for VM 7 (lapsed)");
-    expect(text).toContain("emailed only if this lookup already failed");
+    expect(text).toContain(
+      "[VM LOOKUP, emailed only if this lookup already failed in the last 48h] tenant_vm_unreachable"
+    );
+    expect(text).not.toContain("LAPSE RISK");
+  });
+
+  it("labels a hard lookup miss as a VM lookup, not lapse risk or advisory", async () => {
+    vi.mocked(checkVpsBillingPosture).mockResolvedValue({
+      checkedTenantVms: 1,
+      checkedPoolBoxes: 0,
+      findings: [
+        finding({
+          kind: "tenant_vm_unreachable",
+          detail: "VM lookup failed: HTTP 404",
+          autoHealed: false
+        })
+      ]
+    });
+    const text = await runReadOnlyPostureReport({} as never, null);
+    expect(text).toContain("[VM LOOKUP] tenant_vm_unreachable");
+    expect(text).not.toContain("LAPSE RISK");
+    expect(text).not.toContain("[advisory]");
+    expect(text).not.toContain("emailed only if this lookup already failed");
   });
 });

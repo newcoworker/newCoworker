@@ -23,6 +23,7 @@ import { getBusinessDocument } from "@/lib/documents/db";
 import { BUSINESS_DOCS_BUCKET } from "@/lib/documents/core";
 import { isSupportedDocumentMime } from "@/lib/documents/ingest";
 import { DOCX_MIME_TYPE } from "@/lib/documents/docx";
+import { containsJson } from "@/lib/supabase/json-contains";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -161,11 +162,14 @@ export async function resolveFlowDocumentSource(
   // Ownership gate (same shape as doc-extract): fails CLOSED on "no such
   // row" and THROWS on a lookup fault (transient → the caller retries; a
   // fail-open here would be a cross-tenant read).
-  const { data: ownerRow, error: ownErr } = await db
-    .from("email_log")
-    .select("id")
-    .eq("business_id", businessId)
-    .contains("attachments", [{ storage_path: attachmentRef.path }])
+  // jsonb @> [{ storage_path }]. An array of objects passed to .contains()
+  // is sent as "{[object Object]}", so this ownership gate would never see
+  // the row and emailed PDFs and DOCXes would not load.
+  const { data: ownerRow, error: ownErr } = await containsJson(
+    db.from("email_log").select("id").eq("business_id", businessId),
+    "attachments",
+    [{ storage_path: attachmentRef.path }]
+  )
     .limit(1)
     .maybeSingle();
   if (ownErr) throw new Error(`doc-source ownership lookup: ${ownErr.message}`);

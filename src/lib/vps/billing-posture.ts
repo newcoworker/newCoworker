@@ -57,17 +57,24 @@
  * cost a real purchase. Hostinger SUSPENDS a lapsed box rather than deleting
  * it, so "absent from the account" alone would miss every real case.
  *
- * Hostinger lookup flakes (timeout / network error on a live tenant VM)
- * are recorded the same way the fleet System Errors card records a first
- * poll failure: `warn` on the first day, `error` plus an ops email only
- * once the next day's run has also failed. A 404 still emails immediately.
+ * Hostinger lookup flakes (timeout, network error, or HTTP 5xx on a live
+ * tenant VM) are recorded the same way the fleet System Errors card records
+ * a first poll failure: `warn` on the first day, `error` plus an ops email
+ * only once the next day's run has also failed. A 404 still emails
+ * immediately. An unreachable lookup is never a lapse risk: the mail may
+ * say ACTION REQUIRED once the flake repeats, but it must not say the box
+ * is at risk of lapsing. That wording is only for a real auto-renew,
+ * paid-through, or deletion finding.
  *
  * All dependencies are injected; the internal route wires production
  * implementations.
  */
 
 import { logger } from "@/lib/logger";
-import { HOSTINGER_FLAKE_WINDOW_MINUTES, isHostingerFlakeMessage } from "@/lib/hostinger/flake";
+import {
+  HOSTINGER_FLAKE_WINDOW_MINUTES,
+  isHostingerLookupFlakeMessage
+} from "@/lib/hostinger/flake";
 import type { BusinessRow } from "@/lib/db/businesses";
 import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import type { BillingSubscription, VirtualMachine } from "@/lib/hostinger/client";
@@ -125,14 +132,19 @@ export type BillingPostureFinding = {
 
 /**
  * Findings that are ADVISORY: report-only, and not an auto-renew or lapse
- * risk. The ops digest frames everything else as "live boxes at risk of
- * lapsing" and closes by telling the operator to flip the hPanel renewal
- * toggle, which for these is both untrue and actively harmful: flipping
+ * risk. The ops digest's lapse sentence and the "flip the hPanel renewal
+ * toggle" closing are both untrue and actively harmful for these: flipping
  * renewal off on a healthy tenant box is how you cause the outage the digest
  * is warning about.
  *
  * Advisory findings still need a human, they just need a DIFFERENT human
  * action, so they are counted and shown, never hidden.
+ *
+ * `tenant_vm_unreachable` is also not a lapse risk, but it is not in this
+ * set. A repeated lookup failure (or a hard miss such as HTTP 404) still
+ * sends ACTION REQUIRED. It is just not evidence the box will be deleted,
+ * so it must not inherit this set's "reconciliation note" framing either.
+ * See {@link isLapseRiskFinding}.
  */
 export const ADVISORY_FINDING_KINDS: ReadonlySet<BillingPostureFinding["kind"]> = new Set([
   "billing_cycle_price_stale",
@@ -143,9 +155,34 @@ export const ADVISORY_FINDING_KINDS: ReadonlySet<BillingPostureFinding["kind"]> 
   "stale_assigned_row"
 ]);
 
-/** True when a finding is an auto-renew/lapse risk rather than advisory. */
+/**
+ * True when a finding is a genuine auto-renew, paid-through, or deletion
+ * risk. The ops digest may then say live boxes are at risk of lapsing.
+ *
+ * False for advisory findings and for every `tenant_vm_unreachable` finding
+ * (HTTP 5xx, timeout, network error, HTTP 404, or any other lookup failure).
+ * A failed lookup means the renewal state was not read. It stays false even
+ * after the flake repeats and the mail becomes ACTION REQUIRED.
+ */
 export function isLapseRiskFinding(finding: Pick<BillingPostureFinding, "kind">): boolean {
+  if (finding.kind === "tenant_vm_unreachable") return false;
   return !ADVISORY_FINDING_KINDS.has(finding.kind);
+}
+
+/**
+ * Read-only report label. A held lookup flake is not a lapse risk: the
+ * first day is a warn, and a repeat emails without the lapse phrase.
+ */
+export function postureFindingLabel(
+  finding: Pick<BillingPostureFinding, "kind">,
+  opts: { heldAsFirstDayFlake: boolean }
+): string {
+  if (finding.kind === "tenant_vm_unreachable") {
+    return opts.heldAsFirstDayFlake
+      ? "VM LOOKUP, emailed only if this lookup already failed in the last 48h"
+      : "VM LOOKUP";
+  }
+  return isLapseRiskFinding(finding) ? "LAPSE RISK" : "advisory";
 }
 
 /**
@@ -177,11 +214,12 @@ const ROUTINE_WHEN_HEALED_KINDS: ReadonlySet<BillingPostureFinding["kind"]> = ne
  * `autoHealed: false`, and that one does need a human (the row still reads
  * `available` and overstates the pool).
  *
- * A Hostinger lookup flake (`tenant_vm_unreachable` from a timeout or
- * network error) still returns true here. The route then holds it the same
- * way the fleet System Errors card holds a first `warn`: see
+ * A Hostinger lookup flake (`tenant_vm_unreachable` from a timeout, network
+ * error, or HTTP 5xx) still returns true here. The route then holds it the
+ * same way the fleet System Errors card holds a first `warn`: see
  * {@link selectEmailWorthyFindings}. A 404 or other hard lookup failure
- * emails on the first run, because the VM is actually gone.
+ * emails on the first run, because the VM lookup itself answered that the
+ * box could not be read. Neither case is a lapse risk.
  */
 function warrantsOpsEmail(
   finding: Pick<BillingPostureFinding, "kind" | "autoHealed">
@@ -210,11 +248,16 @@ export const TRANSIENT_FINDING_LOG_EVENT = "vps_billing_posture_vm_unreachable";
 /**
  * True when this finding is the daily-cron analog of a system_logs `warn`:
  * real, recorded, and not worth paging until it repeats inside the window.
+ * A `tenant_vm_unreachable` detail is transient when it is a Hostinger
+ * timeout, network error, or HTTP 5xx (`isHostingerLookupFlakeMessage`).
+ * A 404 or any other lookup failure is not, and emails on the first run.
  */
 function isTransientFinding(
   finding: Pick<BillingPostureFinding, "kind" | "detail">
 ): boolean {
-  return finding.kind === "tenant_vm_unreachable" && isHostingerFlakeMessage(finding.detail);
+  return (
+    finding.kind === "tenant_vm_unreachable" && isHostingerLookupFlakeMessage(finding.detail)
+  );
 }
 
 export type EmailWorthySelection = {
@@ -225,7 +268,7 @@ export type EmailWorthySelection = {
   /**
    * Body of the digest when `emailWorthy` is non-empty: every finding
    * except held flakes. Healed pool-reaper rows ride along as context;
-   * a first-day timeout does not.
+   * a first-day timeout, network error, or HTTP 5xx does not.
    */
   mailed: BillingPostureFinding[];
 };

@@ -87,18 +87,20 @@ async function runSweep(request: Request): Promise<Response> {
     // Send on anything that is not routine-once-healed. The mailed body is
     // every finding except held first-day Hostinger flakes: reaped pool
     // boxes ride along as context, they just are not a reason to write on
-    // their own. A first-day timeout does not ride along, because the
-    // template treats tenant_vm_unreachable as lapse risk and would turn
-    // an otherwise advisory digest into ACTION REQUIRED.
+    // their own. A first-day timeout, network error, or HTTP 5xx does not
+    // ride along. A one-off Hostinger blip is a warn, and paging on it would
+    // say a box needs a human when the lookup merely failed once.
     // A run whose only finding is "the pool reaper did its job" is a
     // non-problem, and an ops email that reports non-problems is one nobody
     // reads on the day it is right. Suppressed runs still log below and still
     // come back in this route's JSON, so nothing is lost, it is just not mail.
     //
-    // Hostinger lookup flakes (timeout / network error) are held until they
-    // repeat, same rule as the fleet System Errors card: first failure is a
-    // warn, the next day's failure is an error and an email. A 404 still
-    // pages immediately. The recorder is recordFailure, so the warn/error
+    // Hostinger lookup flakes (timeout, network error, or HTTP 5xx) are held
+    // until they repeat, same rule as the fleet System Errors card: first
+    // failure is a warn, the next day's failure is an error and an email.
+    // A 404 still pages immediately. The email for an unreachable lookup is
+    // ACTION REQUIRED without lapse wording: a failed lookup is not evidence
+    // the box is set to lapse. The recorder is recordFailure, so the warn/error
     // also lands in system_logs for the dashboard.
     const { emailWorthy, heldTransient, mailed } = await selectEmailWorthyFindings(
       result.findings,
