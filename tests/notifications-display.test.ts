@@ -474,6 +474,24 @@ describe("notifications/display", () => {
       ]);
     });
 
+    it("rewrites a flow reason code before the owner reads the detail", () => {
+      expect(
+        notificationDetailFields({
+          kind: "urgent_alert",
+          payload: {
+            message: 'They said: "customer_called"',
+            activitySummary: "no_reply"
+          }
+        })
+      ).toEqual([
+        { label: "Activity", value: "they did not reply" },
+        {
+          label: "Detail",
+          value: 'They said: "They called. A summary of what they said is not available yet."'
+        }
+      ]);
+    });
+
     it("prefers the untruncated payload.message over the capped summary for Detail", () => {
       // notify_team stores the full model-written request as payload.message
       // and a list-capped headline as payload.summary; the expanded card must

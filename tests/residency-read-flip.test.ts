@@ -281,6 +281,21 @@ describe("notifications vps reads", () => {
     expect(vi.mocked(readMovedRows).mock.calls[2][1]).toMatchObject({ limit: 20 });
   });
 
+  it("getNotifications rewrites a reason code on the box copy too", async () => {
+    vi.mocked(readMovedRows).mockResolvedValueOnce([
+      {
+        id: "n1",
+        business_id: BIZ,
+        summary: 'They said: "customer_called"',
+        payload: { message: "no_reply" }
+      } as never
+    ]);
+    const rows = await getNotifications(BIZ, 5, centralDb({}));
+    expect(rows[0].summary).not.toMatch(/\bcustomer_called\b/);
+    expect(rows[0].summary).toContain("They called");
+    expect((rows[0].payload as { message: string }).message).toBe("they did not reply");
+  });
+
   it("getUnreadNotificationCount counts sent+unread on the box", async () => {
     vi.mocked(countMovedRows).mockResolvedValue(3);
     expect(await getUnreadNotificationCount(BIZ, centralDb({}))).toBe(3);

@@ -38,6 +38,7 @@ import { resendApiBase } from "../_shared/resend_api_base.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { truncateAtWord } from "../_shared/text_truncate.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
+import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
 import {
   CONTACT_SCOPED_TASK_TYPES,
   resolveContactOwnerTarget,
@@ -528,7 +529,7 @@ serve(async (req: Request) => {
       : fallbackReason === "no_phone"
         ? "This came by email because no forwarding phone number is set. Add one on your dashboard to get alerts by text."
         : "This came by email because we could not deliver it to your phone by text.";
-  const summary =
+  const summary = guardOwnerFacingAlertText(
     record.task_type === "sms_cap_reached"
       ? "Monthly SMS limit reached; outbound texting is paused. Buy an SMS pack from Billing to resume."
       : record.task_type === "chat_spend_cap_reached"
@@ -545,7 +546,8 @@ serve(async (req: Request) => {
                   ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
                   : record.task_type === "owner_notify_fallback"
                     ? truncateAtWord(fallbackMessage || "Your AI coworker has an update for you.", 320)
-                    : `URGENT ${record.task_type}`;
+                    : `URGENT ${record.task_type}`
+  );
   const kind = "urgent_alert";
   // Strip trailing slash so dashboardUrl never ends up as
   // `https://example.com//dashboard` if the env var was set with one.

@@ -15,6 +15,11 @@
  *
  * Everything is best-effort: a failure here must NEVER delay or break call
  * routing, the phone call is the customer's chosen channel and always wins.
+ *
+ * The sentinel is a branch token only. Owner alerts must not quote it.
+ * prepareOwnerAlertMessage replaces it with the call summary or the
+ * caller's own words, and guardOwnerFacingAlertText is the last-mile
+ * backstop on every channel.
  */
 
 /** Sentinel written into a wait_for_reply saveAs var when the lead phoned in. */
