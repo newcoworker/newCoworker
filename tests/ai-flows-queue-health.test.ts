@@ -15,6 +15,7 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { healthAlertSummary, queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
 import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
 
 const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
@@ -130,14 +131,29 @@ describe("sweepQueueHealth", () => {
     );
     expect(kyp?.[0].emailAndDashboardOnly).toBe(true);
     expect(recordSystemLog).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ, event: QUEUE_STUCK_EVENT, level: "error" })
+      expect.objectContaining({
+        businessId: BIZ,
+        event: QUEUE_STUCK_EVENT,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1, severity: "warn" })
+      })
     );
     expect(recordSystemLog).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ, event: CALENDAR_BURST_EVENT, level: "error" })
+      expect.objectContaining({
+        businessId: BIZ,
+        event: CALENDAR_BURST_EVENT,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1, severity: "warn" })
+      })
     );
+    expect(queueCall?.[0].summary.startsWith("Warning:")).toBe(true);
+    expect(queueCall?.[0].payload).toMatchObject({ severity: "warn", streak: 1 });
+    expect(queueCall?.[0].emailTemplate?.("en").subject).toContain("Warning:");
     const calendarCall = vi.mocked(dispatchUrgentNotification).mock.calls.find(
       (call) => call[0].kind === "aiflow_calendar_precheck_burst"
     );
+    expect(calendarCall?.[0].summary.startsWith("Warning:")).toBe(true);
+    expect(calendarCall?.[0].payload).toMatchObject({ severity: "warn", streak: 1 });
     expect(calendarCall?.[0].emailTemplate?.("en").body).toContain("12 times");
     expect(calendarCall?.[0].emailTemplate?.("es").ctaPath).toBe("/dashboard/integrations");
   });
@@ -965,5 +981,538 @@ describe("sweepQueueHealth", () => {
     expect(createSupabaseServiceClient).toHaveBeenCalled();
     expect(summary.stuck).toBe(0);
     expect(summary.errors).toEqual([]);
+  });
+
+  const HOUR_AGO = "2026-10-31T15:00:00.000Z";
+  const LONG_AGO = "2026-10-30T14:00:00.000Z";
+  const THREE_HOURS_AGO = "2026-10-31T13:00:00.000Z";
+
+  function confirmedQueue(businessId: string, extra: Record<string, unknown> = {}) {
+    return {
+      business_id: businessId,
+      kind: "queue",
+      event: QUEUE_PENDING_EVENT,
+      event_at: RECENT,
+      run_id: "run-1",
+      ...extra
+    };
+  }
+
+  it("keeps the second in-streak incident a warning and the third an error", async () => {
+    const second = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          confirmedQueue(BIZ, {
+            alert_level: "warn",
+            alert_at: HOUR_AGO,
+            opened_at: HOUR_AGO,
+            streak: 1
+          })
+        ]
+      })
+    });
+    const warned = await sweepQueueHealth({ now: NOW, client: second });
+    expect(warned.queueAlerted).toBe(1);
+    expect(warned.queueEscalated).toBe(0);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: QUEUE_STUCK_EVENT,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 2, severity: "warn" })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const third = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          confirmedQueue(BIZ, {
+            alert_level: "warn",
+            alert_at: HOUR_AGO,
+            opened_at: HOUR_AGO,
+            streak: "2"
+          })
+        ]
+      })
+    });
+    const errored = await sweepQueueHealth({ now: NOW, client: third });
+    expect(errored.queueAlerted).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0]?.[0];
+    expect(call?.summary.startsWith("Warning:")).toBe(false);
+    expect(call?.payload).toMatchObject({ severity: "error", streak: 3 });
+    expect(call?.emailTemplate?.("en").subject).toBe("A queued automation is stuck");
+    expect(call?.emailTemplate?.("es").body).toContain("60 minutos");
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: QUEUE_STUCK_EVENT,
+        level: "error",
+        payload: expect.objectContaining({ streak: 3, severity: "error" })
+      })
+    );
+  });
+
+  it("resets the streak after 24 hours, and does not skip the pending confirmation", async () => {
+    const reset = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          confirmedQueue(BIZ, {
+            alert_level: "error",
+            alert_at: LONG_AGO,
+            opened_at: LONG_AGO,
+            streak: 5
+          })
+        ]
+      })
+    });
+    const again = await sweepQueueHealth({ now: NOW, client: reset });
+    expect(again.queueAlerted).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1 })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const unconfirmed = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_CLEAR_EVENT,
+            alert_level: "error",
+            opened_at: HOUR_AGO,
+            streak: 2
+          }
+        ]
+      })
+    });
+    const pending = await sweepQueueHealth({ now: NOW, client: unconfirmed });
+    expect(pending.queuePending).toBe(1);
+    expect(pending.queueAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: QUEUE_PENDING_EVENT, level: "info" })
+    );
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: QUEUE_STUCK_EVENT })
+    );
+  });
+
+  it("escalates an open warning once when it is still stuck after 2 hours, then clears", async () => {
+    const stuck = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            alert_at: THREE_HOURS_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const escalated = await sweepQueueHealth({ now: NOW, client: stuck });
+    expect(escalated.queueAlerted).toBe(0);
+    expect(escalated.queueEscalated).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0]?.[0];
+    expect(call?.payload).toMatchObject({ severity: "error", streak: 1, escalated: true });
+    expect(call?.emailTemplate?.("en").body).toContain("system error");
+    expect(call?.emailTemplate?.("en").subject).not.toContain("Warning:");
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: QUEUE_STUCK_EVENT,
+        level: "error",
+        payload: expect.objectContaining({
+          escalated: true,
+          opened_at: THREE_HOURS_AGO,
+          streak: 1
+        })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const stillOpen = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "error",
+            opened_at: THREE_HOURS_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const quiet = await sweepQueueHealth({ now: NOW, client: stillOpen });
+    expect(quiet.queueEscalated).toBe(0);
+    expect(quiet.queueAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+
+    const healed = db({
+      ai_flow_stuck_queues: () => ({ data: [], error: null }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "error",
+            opened_at: THREE_HOURS_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const cleared = await sweepQueueHealth({ now: NOW, client: healed });
+    expect(cleared.queueCleared).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: QUEUE_CLEAR_EVENT, level: "info" })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const restarting = db({
+      ai_flow_stuck_queues: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            run_id: "run-1",
+            claim_at: CLAIM,
+            reason: "reclaims",
+            reclaims: 4
+          }
+        ]
+      }),
+      ai_flow_runs_still_stuck: () => ({
+        data: [{ run_id: "run-1", claim_at: CLAIM, reason: "reclaims", reclaims: 4 }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            streak: 0
+          }
+        ]
+      })
+    });
+    const reclaim = await sweepQueueHealth({ now: NOW, client: restarting });
+    expect(reclaim.queueEscalated).toBe(1);
+    const reclaimCall = vi.mocked(dispatchUrgentNotification).mock.calls[0]?.[0];
+    expect(reclaimCall?.summary).toContain("still restarting");
+    expect(reclaimCall?.emailTemplate?.("en").subject).toBe("An automation keeps restarting");
+    expect(reclaimCall?.payload).toMatchObject({ streak: 1, escalated: true });
+  });
+
+  it("does not log a queue escalation when the notify fails", async () => {
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce("queue escalate");
+    const stuck = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const failed = await sweepQueueHealth({ now: NOW, client: stuck });
+    expect(failed.queueEscalated).toBe(0);
+    expect(failed.errors).toEqual([`queue alert ${BIZ}: queue escalate`]);
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("does not escalate a warning that is still inside 2 hours, or one with no open time", async () => {
+    const young = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            opened_at: HOUR_AGO,
+            streak: 2
+          }
+        ]
+      })
+    });
+    const held = await sweepQueueHealth({ now: NOW, client: young });
+    expect(held.queueEscalated).toBe(0);
+    expect(held.queueAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+
+    const undated = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ_2, run_id: "run-2", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ_2,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            streak: 0
+          }
+        ]
+      })
+    });
+    const legacy = await sweepQueueHealth({ now: NOW, client: undated });
+    expect(legacy.queueEscalated).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("uses streak 1 when an old warning has no stored streak, and keeps KYP on email", async () => {
+    const kyp = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: KYP_ADS_BUSINESS_ID, run_id: "run-k", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: KYP_ADS_BUSINESS_ID,
+            kind: "queue",
+            event: QUEUE_STUCK_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            alert_at: THREE_HOURS_AGO
+          }
+        ]
+      })
+    });
+    const escalated = await sweepQueueHealth({ now: NOW, client: kyp });
+    expect(escalated.queueEscalated).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0]?.[0];
+    expect(call?.emailAndDashboardOnly).toBe(true);
+    expect(call?.payload).toMatchObject({ severity: "error", streak: 1, escalated: true });
+    expect(call?.emailTemplate?.("es").subject).toContain("atascada");
+  });
+
+  it("tracks calendar streaks apart from the queue, and escalates a burst that stays open", async () => {
+    const mixed = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_calendar_precheck_bursts: () => ({
+        data: [{ business_id: BIZ, failure_count: 11 }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          confirmedQueue(BIZ, {
+            alert_level: "warn",
+            opened_at: HOUR_AGO,
+            streak: 1
+          }),
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_CLEAR_EVENT,
+            alert_level: "warn",
+            opened_at: HOUR_AGO,
+            alert_at: HOUR_AGO,
+            streak: 2
+          }
+        ]
+      })
+    });
+    const both = await sweepQueueHealth({ now: NOW, client: mixed });
+    expect(both.queueAlerted).toBe(1);
+    expect(both.calendarAlerted).toBe(1);
+    const queueCall = vi.mocked(dispatchUrgentNotification).mock.calls.find(
+      (entry) => entry[0].kind === "aiflow_queue_stuck"
+    );
+    const calendarCall = vi.mocked(dispatchUrgentNotification).mock.calls.find(
+      (entry) => entry[0].kind === "aiflow_calendar_precheck_burst"
+    );
+    expect(queueCall?.[0].payload).toMatchObject({ severity: "warn", streak: 2 });
+    expect(calendarCall?.[0].payload).toMatchObject({ severity: "error", streak: 3 });
+    expect(calendarCall?.[0].emailTemplate?.("en").subject).toBe("Calendar checks are failing");
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    vi.mocked(recordSystemLog).mockClear();
+    const openBurst = db({
+      ai_flow_calendar_precheck_bursts: () => ({
+        data: [{ business_id: BIZ, failure_count: 14 }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            streak: 2
+          },
+          {
+            business_id: "young",
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            opened_at: HOUR_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const promoted = await sweepQueueHealth({ now: NOW, client: openBurst });
+    expect(promoted.calendarEscalated).toBe(1);
+    expect(promoted.calendarAlerted).toBe(0);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        event: CALENDAR_BURST_EVENT,
+        level: "error",
+        payload: expect.objectContaining({ escalated: true, streak: 2 })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const healed = db({
+      ai_flow_calendar_precheck_bursts: () => ({ data: [], error: null }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "error",
+            opened_at: THREE_HOURS_AGO
+          }
+        ]
+      })
+    });
+    const cleared = await sweepQueueHealth({ now: NOW, client: healed });
+    expect(cleared.calendarCleared).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: CALENDAR_CLEAR_EVENT, level: "info" })
+    );
+  });
+
+  it("does not log an escalation when the notify fails, and resets a calendar streak after a day", async () => {
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce(new Error("escalate down"));
+    const stuck = db({
+      ai_flow_calendar_precheck_bursts: () => ({
+        data: [{ business_id: BIZ, failure_count: 12 }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "calendar",
+            event: CALENDAR_BURST_EVENT,
+            alert_level: "warn",
+            opened_at: THREE_HOURS_AGO,
+            streak: 1
+          }
+        ]
+      })
+    });
+    const failed = await sweepQueueHealth({ now: NOW, client: stuck });
+    expect(failed.calendarEscalated).toBe(0);
+    expect(failed.errors).toEqual([`calendar alert ${BIZ}: escalate down`]);
+    expect(recordSystemLog).not.toHaveBeenCalled();
+
+    const reset = db({
+      ai_flow_calendar_precheck_bursts: () => ({
+        data: [{ business_id: BIZ_2, failure_count: 10 }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ_2,
+            kind: "calendar",
+            event: CALENDAR_CLEAR_EVENT,
+            opened_at: LONG_AGO,
+            streak: 4
+          }
+        ]
+      })
+    });
+    const fresh = await sweepQueueHealth({ now: NOW, client: reset });
+    expect(fresh.calendarAlerted).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ_2,
+        level: "warn",
+        payload: expect.objectContaining({ streak: 1 })
+      })
+    );
+  });
+
+  it("words a warning, an error, and an escalation in both languages", () => {
+    expect(healthAlertSummary("The queue is late.", "It is still late.", "warn", false)).toBe(
+      "Warning: the queue is late."
+    );
+    expect(healthAlertSummary("The queue is late.", "It is still late.", "error", false)).toBe(
+      "The queue is late."
+    );
+    expect(healthAlertSummary("The queue is late.", "It is still late.", "warn", true)).toBe(
+      "It is still late."
+    );
+    const warning = queueHealthEmail("queue", "en", 12, "warn", false);
+    expect(warning.subject).toContain("Warning:");
+    expect(warning.body).toContain("12");
+    const escalated = queueHealthEmail("queue", "es", 12, "error", true);
+    expect(escalated.subject).toContain("atascada");
+    expect(escalated.body).toContain("error del sistema");
+    expect(escalated.body).toContain("12");
+    const reclaim = queueHealthEmail("reclaim", "en", 4, "error", false);
+    expect(reclaim.subject).toBe("An automation keeps restarting");
+    expect(reclaim.body).toContain("4");
+    const reclaimWarn = queueHealthEmail("reclaim", "es", 4, "warn", true);
+    expect(reclaimWarn.subject).toContain("Aviso:");
+    expect(reclaimWarn.body).toContain("error del sistema");
+    const calendar = queueHealthEmail("calendar", "en", 11, "warn", true);
+    expect(calendar.subject).toContain("Warning:");
+    expect(calendar.body).toContain("system error");
+    expect(calendar.ctaPath).toBe("/dashboard/integrations");
+    const calendarEs = queueHealthEmail("calendar", "es", 11, "error", false);
+    expect(calendarEs.subject).toContain("fallando");
+    expect(calendarEs.body).toContain("11");
   });
 });

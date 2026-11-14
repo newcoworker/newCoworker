@@ -32,6 +32,8 @@ const EMPTY = {
   calendarBursts: 0,
   calendarAlerted: 0,
   calendarCleared: 0,
+  queueEscalated: 0,
+  calendarEscalated: 0,
   errors: [] as string[]
 };
 

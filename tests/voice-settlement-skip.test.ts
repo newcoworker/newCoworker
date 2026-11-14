@@ -6,7 +6,10 @@ import {
   alertStuckReservations,
   answeredWithoutMediaStream,
   isNeverAnsweredReservation,
-  stuckReservationIds
+  planVoiceReservationIncident,
+  stuckReservationIds,
+  unsettledReservationIds,
+  type VoiceHealthLog
 } from "../supabase/functions/_shared/voice_settlement";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -104,9 +107,16 @@ describe("stuck reservation alerts", () => {
     expect(stuckReservationIds({ finished_reservation_ids: "v3:abc" })).toEqual([]);
     expect(
       stuckReservationIds({
-        finished_reservation_ids: [" v3:one ", "", "   ", 4, null, "v3:two"]
+        finished_reservation_ids: [" v3:one ", "", "   ", 4, null, "v3:two", "v3:one"]
       })
     ).toEqual(["v3:one", "v3:two"]);
+    expect(unsettledReservationIds(null)).toEqual([]);
+    expect(unsettledReservationIds(undefined)).toEqual([]);
+    expect(unsettledReservationIds({})).toEqual([]);
+    expect(unsettledReservationIds({ unsettled_reservation_ids: "v3:abc" })).toEqual([]);
+    expect(
+      unsettledReservationIds({ unsettled_reservation_ids: [" v3:stuck ", "", 2, "v3:stuck"] })
+    ).toEqual(["v3:stuck"]);
   });
 
   const env = (name: string) =>
@@ -141,6 +151,48 @@ describe("stuck reservation alerts", () => {
     );
     expect(two).toBe("sent");
     expect(subject).toBe("2 voice reservations still active after the call ended");
+    let text = "";
+    const warned = await alertStuckReservations(
+      env,
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { subject: string; text: string };
+        subject = body.subject;
+        text = body.text;
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      ["v3:one"],
+      "recovered_warn"
+    );
+    expect(warned).toBe("sent");
+    expect(subject).toBe("Warning: 1 voice reservation settled after the call ended");
+    expect(text).toContain("This is a warning");
+    const repeated = await alertStuckReservations(
+      env,
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { subject: string; text: string };
+        subject = body.subject;
+        text = body.text;
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      ["v3:one", "v3:two"],
+      "recovered_error",
+      3
+    );
+    expect(repeated).toBe("sent");
+    expect(subject).toContain("keeps happening");
+    expect(text).toContain("recovered stuck reservation 3");
+    const uncounted = await alertStuckReservations(
+      env,
+      async (_url, init) => {
+        text = (JSON.parse(String(init?.body ?? "{}")) as { text: string }).text;
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      ["v3:one"],
+      "recovered_error",
+      Number.NaN
+    );
+    expect(uncounted).toBe("sent");
+    expect(text).toContain("keeps happening within 24 hours");
     expect(
       await alertStuckReservations(
         () => undefined,
@@ -174,15 +226,24 @@ describe("telnyx-voice-call-end skips settlement on never-answered hangup", () =
 });
 
 describe("voice-settlement-sweep pages when it closes a stuck reservation", () => {
-  it("looks up the last alert before writing one, then emails", () => {
-    const lookup = sweepSrc.indexOf('eq("event", "voice_reservation_stuck_alert")');
+  it("reads incident history before it writes, and logs a settle at info", () => {
+    const lookup = sweepSrc.indexOf(
+      'in("event", ["voice_reservation_stuck_alert", "voice_reservation_stuck_clear"])'
+    );
+    const email = sweepSrc.indexOf("await alertStuckReservations");
     const write = sweepSrc.indexOf('event: "voice_reservation_stuck_alert"');
     expect(lookup).toBeGreaterThan(-1);
-    expect(write).toBeGreaterThan(lookup);
+    expect(email).toBeGreaterThan(lookup);
+    expect(write).toBeGreaterThan(email);
+    expect(sweepSrc).toContain("shouldRecordVoiceIncident");
     expect(sweepSrc).toContain("stuckReservationIds");
+    expect(sweepSrc).toContain("unsettledReservationIds");
+    expect(sweepSrc).toContain("planVoiceReservationIncident");
     expect(sweepSrc).toContain("alertStuckReservations");
-    expect(sweepSrc).toContain("shouldSendAdminAlert");
     expect(sweepSrc).toContain("voice_reservation_stuck_active");
+    expect(sweepSrc).toContain("voice_reservation_stuck_clear");
+    expect(sweepSrc).toContain("level: plan.active.level");
+    expect(sweepSrc).not.toContain("shouldSendAdminAlert");
   });
 });
 
