@@ -17,9 +17,11 @@
 --
 -- close_sms_reply_burst runs after a claim. If a newer replyable text is
 -- still inside the quiet window and the anchor has not hit the cap, the
--- claim is handed back. Otherwise every other pending replyable text in
--- the burst is marked done (last_error coalesced_into:<anchor>) and the
--- joined text is stored on the anchor so a retry still sees the whole burst.
+-- claim is handed back. Otherwise the contiguous chain (each text within
+-- 12 seconds of the previous one, none past 60 seconds after the first)
+-- is marked done (last_error coalesced_into:<anchor>) and the joined text
+-- is stored on the anchor so a retry still sees the whole burst. A text
+-- a minute later stays pending for its own turn.
 --
 -- 12 seconds and 60 seconds are lockstep with SMS_REPLY_QUIET_MS and
 -- SMS_REPLY_QUIET_MAX_MS in supabase/functions/_shared/sms_reply_window.ts.
@@ -195,7 +197,7 @@ declare
   v_business_id uuid;
   v_customer_e164 text;
   v_job public.sms_inbound_jobs%rowtype;
-  v_newest timestamptz;
+  v_cursor timestamptz;
   v_not_before timestamptz;
   v_now timestamptz := pg_catalog.now();
   v_ids uuid[] := '{}'::uuid[];
@@ -254,23 +256,47 @@ begin
     return jsonb_build_object('action', 'reply', 'burst_text', '', 'parts', 0);
   end if;
 
-  select max(created_at) into v_newest
-  from public.sms_inbound_jobs
-  where business_id = v_job.business_id
-    and customer_e164 = v_job.customer_e164
-    and status = 'pending'
-    and deleted_at is null
-    and staff_kind is null
-    and coalesce(suppress_reply, false) = false;
+  v_text := public.sms_inbound_job_text(v_job.payload);
+  if v_text <> '' then
+    v_parts := array_append(v_parts, v_text);
+  end if;
 
-  -- A newer bubble is still inside the quiet window, and the anchor has
-  -- not hit the cap. Hand the claim back and slide.
-  if v_newest is not null
-     and v_newest > v_now - interval '12 seconds'
+  -- Contiguous chain only: each next text within 12 seconds of the previous
+  -- one, and none past 60 seconds after the anchor. A text a minute later
+  -- is the next turn (the 2026-07-13 FIFO test). A sibling already stamped
+  -- into a future window is that next turn too.
+  v_cursor := v_job.created_at;
+  for v_row in
+    select id, payload, created_at, reply_not_before
+    from public.sms_inbound_jobs
+    where business_id = v_job.business_id
+      and customer_e164 = v_job.customer_e164
+      and status = 'pending'
+      and deleted_at is null
+      and staff_kind is null
+      and coalesce(suppress_reply, false) = false
+      and id <> v_job.id
+      and created_at >= v_job.created_at
+    order by created_at, id
+  loop
+    exit when v_row.created_at > v_job.created_at + interval '60 seconds';
+    exit when v_row.created_at > v_cursor + interval '12 seconds';
+    exit when v_row.reply_not_before is not null and v_row.reply_not_before > v_now;
+    v_ids := array_append(v_ids, v_row.id);
+    v_text := public.sms_inbound_job_text(v_row.payload);
+    if v_text <> '' then
+      v_parts := array_append(v_parts, v_text);
+    end if;
+    v_cursor := v_row.created_at;
+  end loop;
+
+  -- The latest text in THIS chain is still inside the quiet window, and the
+  -- anchor has not hit the cap. Hand the claim back. v_ids is discarded.
+  if v_cursor > v_now - interval '12 seconds'
      and v_job.created_at > v_now - interval '60 seconds' then
     v_not_before := least(
       v_job.created_at + interval '60 seconds',
-      v_newest + interval '12 seconds'
+      v_cursor + interval '12 seconds'
     );
     v_not_before := greatest(coalesce(v_job.reply_not_before, v_not_before), v_not_before);
     update public.sms_inbound_jobs
@@ -284,30 +310,6 @@ begin
       and status = 'processing';
     return jsonb_build_object('action', 'wait', 'reply_not_before', v_not_before);
   end if;
-
-  v_text := public.sms_inbound_job_text(v_job.payload);
-  if v_text <> '' then
-    v_parts := array_append(v_parts, v_text);
-  end if;
-
-  for v_row in
-    select id, payload
-    from public.sms_inbound_jobs
-    where business_id = v_job.business_id
-      and customer_e164 = v_job.customer_e164
-      and status = 'pending'
-      and deleted_at is null
-      and staff_kind is null
-      and coalesce(suppress_reply, false) = false
-      and (reply_not_before is null or reply_not_before <= v_now)
-    order by created_at, id
-  loop
-    v_ids := array_append(v_ids, v_row.id);
-    v_text := public.sms_inbound_job_text(v_row.payload);
-    if v_text <> '' then
-      v_parts := array_append(v_parts, v_text);
-    end if;
-  end loop;
 
   if cardinality(v_ids) > 0 then
     update public.sms_inbound_jobs
