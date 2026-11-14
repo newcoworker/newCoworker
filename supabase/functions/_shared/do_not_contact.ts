@@ -14,6 +14,7 @@
  */
 
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "./sms_prompt_lines.ts";
+import { edgeMessage, type EdgeLocale } from "./edge_messages.ts";
 
 // deno-lint-ignore no-explicit-any
 export type DoNotContactClient = any;
@@ -83,6 +84,113 @@ export function clipQuote(raw: string): string {
   const cleaned = raw.replace(/\s+/g, " ").trim();
   if (cleaned.length <= DO_NOT_CONTACT_QUOTE_MAX) return cleaned;
   return `${cleaned.slice(0, DO_NOT_CONTACT_QUOTE_MAX - 3).trimEnd()}...`;
+}
+
+/**
+ * Tags that mean "keep following up". A contact who asked to stop must not
+ * carry them: the board would keep showing them as an active lead, and a
+ * tag-triggered flow could re-enroll them. Stripped by applyDoNotContact
+ * (case-insensitively); every other tag survives untouched.
+ */
+export const DO_NOT_CONTACT_STRIP_TAGS = ["Needs Follow Up", "Engaged"] as const;
+
+/**
+ * Deterministic high-confidence explicit-stop detector for natural-language
+ * SMS. Bare STOP keywords never reach this (telnyx-sms-inbound handles them
+ * first); this is for sentences like Susan Nelson's "I don't need a
+ * realtor. Please stop now." (Nov 4, job 8bb51e8c), which the old path let
+ * through to a cadence resume, a not_ready classification, and a false
+ * "I have removed you from our list" reply.
+ *
+ * Conservative by construction, and deliberately narrower than the model
+ * classifier: it fires only on explicit stop-contact phrasing, and the
+ * deny list below excludes every benign use the classifier's system
+ * instruction names ("stop by the office", "stop, I'll call you back",
+ * "don't stop calling"). Anything ambiguous falls through to the model.
+ */
+const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
+  /\bstop by\b/,
+  /\bcall (you|me) back\b/,
+  /\bcall me later\b/,
+  /\b(calling|texting|contacting) me later\b/,
+  /\bdon'?t stop\b/,
+  /\bdo not stop\b/,
+  /\bkeep (texting|calling|contacting|messaging)\b/,
+  /\bhold on\b/,
+  // A channel preference, not a stop: "don't call me, just text me".
+  /\bdon'?t call me\b.*\btext me\b/,
+  /\btext me instead\b/,
+  /\bjust text me\b/,
+  // "take me off the Tuesday waitlist" is not "take me off your list".
+  /\b(take|remove) me off the \w+ waitlist\b/
+];
+
+const EXPLICIT_STOP_PATTERNS: RegExp[] = [
+  // "please stop" and "stop sending" alone are not enough. "Please stop
+  // the reminders for the 3pm class" is a schedule ask. Susan Nelson's
+  // "Please stop now." still matches "stop now" below.
+  /\bstop (texting|calling|contacting|messaging|emailing) me\b/,
+  /\bstop contacting\b/,
+  /\bstop calling\b/,
+  /\bstop now\b/,
+  /\bstop sending (me )?(texts|messages|emails|sms)\b/,
+  /\bdo not (text|call|contact|message|email) me\b/,
+  /\bdon'?t (text|call|contact|message|email) me\b/,
+  /\bnever (text|call|contact|message|email) me\b/,
+  // "remove me" and "take me off" alone match a class or a session.
+  // Only a list or a mailing is an unambiguous opt-out.
+  /\bremove me from (your|the) (contact |mailing )?list\b/,
+  /\btake me off (your|the) (contact |mailing )?list\b/,
+  /\bleave me alone\b/,
+  /\bquit (texting|calling|contacting|messaging) me\b/,
+  /\bunsubscribe me\b/,
+  /\bno more (texts|calls|messages)\b/
+];
+
+/** True when the text is a high-confidence explicit request to stop contact. */
+export function matchesExplicitStopRequest(text: string): boolean {
+  // iOS Smart Punctuation sends U+2019. The deny list is written with a
+  // straight apostrophe, so a curly one used to miss "don't stop" and
+  // then match "stop calling".
+  const normalized = text
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+  for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
+    if (deny.test(normalized)) return false;
+  }
+  return EXPLICIT_STOP_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/**
+ * The neutral acknowledgment for a stop request that could NOT be
+ * persisted. It thanks the sender and says the request was passed on, and
+ * deliberately claims no removal: the Susan Nelson reply ("I have removed
+ * you from our list...") was sent while the flag write had failed.
+ */
+export const DO_NOT_CONTACT_NEUTRAL_ACK =
+  "Thanks for letting us know. I have passed your request to the team.";
+
+/**
+ * The fixed reply for a natural-language stop, chosen ONLY on whether the
+ * opt-out and the do-not-contact flag were both stored. `true` is one plain
+ * confirmation ("Understood, you won't hear from us again."). It is not the
+ * carrier STOP boilerplate, and it is not a model sentence: the model reply
+ * to Gina Consul (BA Fitness, Nov 12, "Stop texting me.") was "Please stop
+ * messaging me. I have removed you from our list...", which speaks as the
+ * customer and claims a removal the database did not hold. `false` is the
+ * neutral acknowledgment, which names no removal. Callers send this only
+ * after the writes, or after the retry budget is spent.
+ */
+export function stopReplyText(persisted: boolean, locale: EdgeLocale = "en"): string {
+  if (!persisted) {
+    return locale === "es"
+      ? edgeMessage("SMS_NATURAL_STOP_NEUTRAL", "es")
+      : DO_NOT_CONTACT_NEUTRAL_ACK;
+  }
+  return edgeMessage("SMS_NATURAL_STOP_REPLY", locale);
 }
 
 /**
@@ -238,6 +346,10 @@ export type ApplyDoNotContactResult =
       scheduledSweepComplete: boolean;
       unsubscribedProspects: number;
       prospectsSweepComplete: boolean;
+      /** Follow-up tags stripped from the contact (original casing). */
+      strippedTags: string[];
+      /** False when the tag write failed; the flag itself still stands. */
+      tagsSweepComplete: boolean;
     }
   | { ok: false; reason: "bad_phone" | "flag_write_failed" };
 
@@ -247,6 +359,7 @@ type ContactHit = {
   alias_e164s: string[];
   display_name: string | null;
   do_not_contact: boolean;
+  tags: string[];
 };
 
 function identityNumbers(phone: string, contact: ContactHit | null): string[] {
@@ -265,7 +378,7 @@ async function findContact(
 ): Promise<ContactHit | null> {
   const { data, error } = (await client
     .from("contacts")
-    .select("id, customer_e164, alias_e164s, display_name, do_not_contact")
+    .select("id, customer_e164, alias_e164s, display_name, do_not_contact, tags")
     .eq("business_id", businessId)
     .or(contactMatchOr(phone))
     .limit(CONTACT_MATCH_LIMIT)) as DbResult;
@@ -279,7 +392,10 @@ async function findContact(
       ? row.alias_e164s.filter((n): n is string => typeof n === "string")
       : [],
     display_name: typeof row.display_name === "string" ? row.display_name : null,
-    do_not_contact: row.do_not_contact === true
+    do_not_contact: row.do_not_contact === true,
+    tags: Array.isArray(row.tags)
+      ? row.tags.filter((t): t is string => typeof t === "string")
+      : []
   };
 }
 
@@ -502,6 +618,48 @@ async function unsubscribeProspects(
 }
 
 /**
+ * Strip active-follow-up tags (Needs Follow Up, Engaged) from the contact,
+ * preserving every unrelated tag. Case-insensitive on purpose: the board
+ * writes "Needs Follow Up" and flows write "needs follow up" alike, and a
+ * strip that misses a casing variant leaves the lead looking active. The
+ * stripped names are returned in their stored casing so the owner alert
+ * can name them: that return value is the provenance record, the row keeps
+ * only the surviving tags. Idempotent: a contact with nothing to strip
+ * costs no write. A failed write is reported, never thrown: the flag
+ * already stands, and the lifecycle guard below refuses to re-add them.
+ */
+async function stripFollowUpTags(
+  client: DoNotContactClient,
+  contactId: string,
+  currentTags: string[],
+  nowIso: string
+): Promise<{ stripped: string[]; complete: boolean }> {
+  const strip = new Set(
+    DO_NOT_CONTACT_STRIP_TAGS.map((tag) => tag.trim().toLowerCase())
+  );
+  const stripped: string[] = [];
+  const next: string[] = [];
+  for (const tag of currentTags) {
+    if (strip.has(tag.trim().toLowerCase())) {
+      if (!stripped.includes(tag)) stripped.push(tag);
+    } else {
+      next.push(tag);
+    }
+  }
+  if (stripped.length === 0) return { stripped: [], complete: true };
+  const { error } = (await client
+    .from("contacts")
+    .update({ tags: next, updated_at: nowIso })
+    .eq("id", contactId)
+    .select("id")) as DbResult;
+  if (error) {
+    console.error("do_not_contact tag strip", error.message);
+    return { stripped: [], complete: false };
+  }
+  return { stripped, complete: true };
+}
+
+/**
  * Set the flag and stop follow-up work for this contact. Never throws for a
  * bad phone. A failed flag write returns ok: false and cancels nothing,
  * because the step skip would not see the flag. Cancel failures after a
@@ -520,6 +678,7 @@ export async function applyDoNotContact(
   if (!written) return { ok: false, reason: "flag_write_failed" };
   const numbers = identityNumbers(phone, contact);
   const quote = clipQuote(input.quote);
+  const tags = await stripFollowUpTags(client, written.id, contact?.tags ?? [], nowIso);
   const runs = await cancelRuns(client, input.businessId, numbers, nowIso, quote);
   const scheduled = await cancelScheduled(client, input.businessId, numbers);
   const prospects = await unsubscribeProspects(
@@ -541,7 +700,9 @@ export async function applyDoNotContact(
     canceledScheduled: scheduled.canceled,
     scheduledSweepComplete: scheduled.complete,
     unsubscribedProspects: prospects.count,
-    prospectsSweepComplete: prospects.complete
+    prospectsSweepComplete: prospects.complete,
+    strippedTags: tags.stripped,
+    tagsSweepComplete: tags.complete
   };
 }
 
@@ -606,12 +767,57 @@ export async function postDoNotContactReview(args: {
       signal: AbortSignal.timeout(DO_NOT_CONTACT_REVIEW_TIMEOUT_MS)
     });
     if (!res.ok) return "failed";
-    const json = (await res.json()) as { ok?: unknown; data?: { flagged?: unknown } };
+    const json = (await res.json()) as {
+      ok?: unknown;
+      data?: { flagged?: unknown; terminal?: unknown };
+    };
     if (json.ok !== true) return "failed";
-    return json.data?.flagged === true ? "flagged" : "clear";
+    if (json.data?.flagged === true) return "flagged";
+    // A 200 with flagged false is a real "not a stop" only when the route
+    // settled it (terminal true, or an older body that omits terminal).
+    // model_failed and flag_write_failed return flagged false AND terminal
+    // false. Those must retry. Treating them as "clear" let the coworker
+    // reply anyway.
+    if (json.data?.terminal === false) return "failed";
+    return "clear";
   } catch {
     return "failed";
   }
+}
+
+/**
+ * The same post, retried on transport or route failures. "failed" is the
+ * only retryable outcome: "flagged" and "clear" are decisions (a "clear"
+ * after an explicit stop means the classifier disagreed, which the caller
+ * resolves with the deterministic local apply, not with another identical
+ * call), and "skipped" means the route is not configured, which a retry
+ * cannot fix. A caller that needs to know whether the review ran at all
+ * must inspect the returned status, never assume a post happened: the old
+ * sms-inbound-worker call ignored it entirely, which is how a failed
+ * review still produced a "removed you" reply.
+ */
+export async function postDoNotContactReviewWithRetry(args: {
+  platformBaseUrl: string;
+  bearer: string;
+  body: Record<string, unknown>;
+  fetchFn?: typeof fetch;
+  /** Attempts including the first. Defaults to 3. */
+  attempts?: number;
+  /** Delay between attempts in milliseconds. Defaults to 250. */
+  delayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<DoNotContactPostResult> {
+  const attempts = Math.max(1, args.attempts ?? 3);
+  const delayMs = Math.max(0, args.delayMs ?? 250);
+  const sleep =
+    args.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let last: DoNotContactPostResult = "failed";
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    last = await postDoNotContactReview(args);
+    if (last !== "failed") return last;
+    if (attempt < attempts - 1 && delayMs > 0) await sleep(delayMs);
+  }
+  return last;
 }
 
 async function insertDashboardNotice(
@@ -657,7 +863,7 @@ export async function ensureStopIsDoNotContact(args: {
   keyword: string;
   fetchFn?: typeof fetch;
 }): Promise<"remote" | "local" | "local_failed"> {
-  const posted = await postDoNotContactReview({
+  const posted = await postDoNotContactReviewWithRetry({
     platformBaseUrl: args.platformBaseUrl,
     bearer: args.bearer,
     fetchFn: args.fetchFn,
