@@ -1283,10 +1283,11 @@ serve(async (req: Request) => {
         : forceEmailForSmsCap
           ? `\n\n${monthlySmsLimitNote}`
           : "";
-    const baseText =
-      phiFree?.emailBody ??
-      `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
-    const textBody = `${baseText}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
+    const plainBody = phiFree
+      ? `${phiFree.emailBody}${noteSuffix}`
+      : `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
+    const textBody = `${plainBody}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
+    const phiNote = noteSuffix.trim();
     for (const recipient of alertRecipients) {
       try {
         const html = buildBrandedEmailHtml({
@@ -1294,7 +1295,10 @@ serve(async (req: Request) => {
           documentTitle: subject,
           heading: phiFree?.emailHeading ?? subject,
           bodyBlocks: phiFree
-            ? [{ kind: "text" as const, text: phiFree.emailBody }]
+            ? [
+                { kind: "text" as const, text: phiFree.emailBody },
+                ...(phiNote ? [{ kind: "text" as const, text: phiNote }] : [])
+              ]
             : [
                 { kind: "text", text: "Your AI Coworker flagged an urgent event." },
                 { kind: "text", text: `Summary: ${summary}` },
