@@ -81,7 +81,11 @@ const PEOPLE: Array<[string, string]> = [
   ["김민수", "김민수"],
   ["علي", "علي"],
   ["राजेश", "राजेश"],
-  ["Ana Cruz", "Ana"]
+  ["Ana Cruz", "Ana"],
+  ["John Smith 2", "John"],
+  ["Robert 2nd", "Robert"],
+  ["José García 3", "José"],
+  ["Mary-Jane 2", "Mary-Jane"]
 ];
 
 describe("greetingFirstName", () => {
@@ -103,6 +107,8 @@ describe("greetingFirstName", () => {
       "none",
       "unknown",
       "24 Hour Towing",
+      "3M",
+      "A1 Roofing",
       "TJ PRO",
       "AMY PRO",
       "JR VAN",

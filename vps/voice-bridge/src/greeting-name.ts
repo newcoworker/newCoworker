@@ -278,6 +278,13 @@ function isAllCapsAcronym(original: string): boolean {
   return !COMMON_GIVEN_NAMES.has(first);
 }
 
+/** A digit in the first word is a business signal (24 Hour, A1, 3M). A later digit is a suffix or a CRM duplicate (John Smith 2, Robert 2nd). */
+function firstWordHasDigit(trimmed: string): boolean {
+  const space = trimmed.search(/\s/u);
+  const raw = space === -1 ? trimmed : trimmed.slice(0, space);
+  return /\d/.test(raw);
+}
+
 function tokenIsNonPerson(token: string): boolean {
   const letters = token.replace(/[^\p{L}]/gu, "");
   if (letters.length <= 1) return true;
@@ -291,7 +298,7 @@ export function isNonPersonContactName(raw: string | null | undefined): boolean 
   if (!trimmed) return false;
   const compact = trimmed.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (compact.length > 0 && PLACEHOLDER_COMPACT.has(compact)) return true;
-  if (/&/.test(trimmed) || /\d/.test(trimmed)) return true;
+  if (/&/.test(trimmed) || firstWordHasDigit(trimmed)) return true;
   if (classifyTokens(trimmed).some((token) => BUSINESS_TOKENS.has(token))) return true;
   if (isAllCapsAcronym(trimmed)) return true;
   const first = firstToken(trimmed);
