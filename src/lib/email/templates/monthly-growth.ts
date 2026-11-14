@@ -35,6 +35,7 @@ import {
   type GrowthMonth,
   type GrowthReport
 } from "@/lib/analytics/growth-report";
+import { greetingFirstName } from "../../../../supabase/functions/_shared/greeting_name";
 
 export type MonthlyGrowthEmailInput = {
   report: GrowthReport;
@@ -74,26 +75,6 @@ function nextMonthOf(month: string): string {
   const [y, m] = month.split("-").map(Number);
   return new Date(Date.UTC(y!, m!, 1)).toISOString().slice(0, 7);
 }
-
-/**
- * First words that mean the "owner name" is a mailbox or a collective, not a
- * person. Greeting a team inbox by its first word produces "Hi Support," and
- * "Hi The,".
- */
-const NON_PERSON_FIRST_WORDS = new Set([
-  "the",
-  "team",
-  "support",
-  "admin",
-  "info",
-  "sales",
-  "billing",
-  "accounts",
-  "office",
-  "contact",
-  "hello",
-  "hi"
-]);
 
 /**
  * Words that, appended to the business name, make the whole thing the
@@ -158,12 +139,12 @@ function greetingSuffix(
     if (rest.length > 0 && rest.every((w) => ORG_SUFFIX_WORDS.has(w))) return "";
   }
 
-  // `split(sep, 1).join("")` rather than `[0]`: indexing needs a fallback for
-  // an empty result that split can never produce, and an unreachable fallback
-  // is a branch nothing can test.
-  const first = name.split(/\s+/, 1).join("");
-  if (NON_PERSON_FIRST_WORDS.has(first.toLowerCase())) return "";
-  return ` ${first}`;
+  // Mailbox words (Support, The) and business-style labels (A & A, Top
+  // Solutions LLC) are not a person's first name. The shared helper owns
+  // that list so SMS, voice, and this email cannot drift.
+  const greeted = greetingFirstName(name);
+  if (!greeted) return "";
+  return ` ${greeted}`;
 }
 
 /** Minutes render whole; everything else is a plain count. */

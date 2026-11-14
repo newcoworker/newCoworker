@@ -221,6 +221,10 @@ describe("enrollment vars", () => {
     expect(leadFirstName("  none  ")).toBe("there");
     expect(leadFirstName("None Smith")).toBe("there");
     expect(leadFirstName("Pagt")).toBe("Pagt");
+    expect(leadFirstName("A & A")).toBe("there");
+    expect(leadFirstName("Top Choice Roofing")).toBe("there");
+    expect(leadFirstName("María José")).toBe("María");
+    expect(leadFirstName("Mary-Jane Watson")).toBe("Mary-Jane");
     expect(usableLeadName(" none ")).toBe("");
     expect(enrollmentEmail("not-an-email")).toBe("");
     expect(enrollmentEmail(" none ")).toBe("");

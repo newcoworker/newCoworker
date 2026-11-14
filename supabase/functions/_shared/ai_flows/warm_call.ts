@@ -23,6 +23,7 @@ import {
   type AdminAlertEnv,
   type AdminAlertFetch
 } from "../admin_alert_email.ts";
+import { greetingFirstName } from "../greeting_name.ts";
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "../sms_prompt_lines.ts";
 import { truncateAtWord } from "../text_truncate.ts";
 import { capacityRetryPlan } from "./capacity_retry.ts";
@@ -87,14 +88,20 @@ export function warmCallContinues(outcome: WarmCallOutcome): "yes" | "no" {
   return CONTINUES.has(outcome) ? "yes" : "no";
 }
 
-const PLACEHOLDER_NAMES = new Set(["", "none", "unknown", "there", "n/a", "na", "n.a."]);
-
-/** First token of a person name, or "" when it is missing or a stand-in. */
+/** Greeting first name, or "" when the label is missing or not a person. */
 export function warmCallFirstName(raw: string | null | undefined): string {
-  const token = (raw ?? "").trim().split(/\s+/)[0] || "";
-  const cleaned = token.replace(/[^\p{L}\p{M}'.-]/gu, "");
-  if (PLACEHOLDER_NAMES.has(cleaned.toLowerCase())) return "";
-  return cleaned;
+  return greetingFirstName(raw);
+}
+
+/**
+ * First word of a business name, even when the whole label is not a person.
+ * The stored-name guard compares against this, so "Acme" is still dropped
+ * when the business is "Acme Solutions".
+ */
+function businessFirstWord(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.split(/\s+/, 1).join("").replace(/^[^\p{L}\p{M}]+|[^\p{L}\p{M}]+$/gu, "");
 }
 
 /** Outcome var plus the companion a later booking text gates on. */
@@ -111,26 +118,6 @@ export function warmCallOfferBody(leadFirst: string): string {
   const who = leadFirst.trim() || "this lead";
   return `Reply 1 and I'll call you, then connect ${who}.`;
 }
-
-/**
- * First words that mean the stored "owner name" is a mailbox or a
- * collective, not a person. Same list as the monthly-growth greeting:
- * "Hi Support," and "Hi The," are the bug.
- */
-const NON_PERSON_FIRST_WORDS = new Set([
-  "the",
-  "team",
-  "support",
-  "admin",
-  "info",
-  "sales",
-  "billing",
-  "accounts",
-  "office",
-  "contact",
-  "hello",
-  "hi"
-]);
 
 /**
  * Words that, appended to the business name, make the whole thing the
@@ -173,10 +160,7 @@ export function warmCallPersonFirstName(
     const rest = folded.slice(business.length).split(/[^a-z0-9]+/).filter(Boolean);
     if (rest.length > 0 && rest.every((word) => ORG_SUFFIX_WORDS.has(word))) return "";
   }
-  const first = warmCallFirstName(name);
-  if (!first) return "";
-  if (NON_PERSON_FIRST_WORDS.has(first.toLowerCase())) return "";
-  return first;
+  return warmCallFirstName(name);
 }
 
 /**
@@ -198,7 +182,7 @@ export function resolveWarmCallOwnerFirst(args: {
   const fromProfile = warmCallPersonFirstName(args.ownerName, business);
   if (fromProfile) return fromProfile;
   const stored = warmCallFirstName(args.storedFirst);
-  const bizFirst = warmCallFirstName(business);
+  const bizFirst = businessFirstWord(business);
   if (stored && bizFirst && stored.toLowerCase() === bizFirst.toLowerCase()) return "";
   return stored;
 }
