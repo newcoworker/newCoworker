@@ -73,6 +73,28 @@ export function intakeOpener(
  * they are read by the owner, not the caller.
  */
 /**
+ * What the assistant does when the seller asks what the home would sell
+ * for, what it is worth, or for comparable sales (call 486375c4, Susan
+ * Nelson: "I'm just wondering what the hell it would sell for"). The
+ * assistant there pivoted to appraiser timing and the question was never
+ * captured or routed, so the owner never saw it.
+ *
+ * Three rules, each load-bearing:
+ *
+ *   1. NEVER invent a valuation, and never quote an unverified portal
+ *      estimate (like $393K) as if it were verified. NO_INVENTED_FIGURE_LINE
+ *      already bans invented figures in general; this names the exact
+ *      question where the model reaches for one.
+ *   2. CAPTURE it: address plus the valuation or comps request go in
+ *      `capture_lead` notes, so the finished-call owner SMS carries it.
+ *   3. ROUTE it as a callback promise, not a number: the team follows up
+ *      with real comps. Intake has no owner-notification tool on purpose
+ *      (capture_lead only), so the capture IS the handoff.
+ */
+export const HOME_VALUE_LINE =
+  "HOME VALUE OR COMPS QUESTION: If they ask what the home would sell for, what it is worth, or for comparable sales, do not invent a price and never quote a portal estimate as if it were a verified valuation. Say honestly that you do not have a verified valuation on this call, ask for the property address if you do not have it yet, and record the question in `capture_lead` notes as a valuation or comps request, with the address, so the team can follow up with real comps. Promise a callback from the team about it, never a number.";
+
+/**
  * Recognize a bridged leg that reached a machine instead of the seller.
  *
  * Names the carrier signatures verbatim ("is not available", "please record
@@ -292,6 +314,10 @@ export function intakeSystemInstruction(
         : `When you have what you need, let them know someone from ${businessName} will call them back shortly about their home, thank them, and wrap up.`
     );
   }
+  // Every intake branch gets the home-value rule: the question arrives on
+  // both live-transfer and outbound calls, and a pivot to appraiser timing
+  // without a capture is how the owner never hears about it (call 486375c4).
+  lines.push(HOME_VALUE_LINE);
   // The referral partner's details often reach us AFTER the call starts (or
   // never). If the caller expects us to already have them, own it briefly and
   // ask instead of stalling or pretending to look something up.
