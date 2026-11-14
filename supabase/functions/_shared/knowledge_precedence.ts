@@ -201,12 +201,35 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
   return out;
 }
 
-/** True when this escalation-list item names a situation the authority handles. */
-function itemIsDirectEscalation(item: string, direct: ReadonlySet<DirectSituation>): boolean {
-  const lower = item.toLowerCase();
-  if (direct.has("reschedule") && /\breschedul/.test(lower)) return true;
-  if (direct.has("cancellation") && /\bcancell/.test(lower)) return true;
-  return false;
+/**
+ * Remove handled-situation words from one list item. A mixed item such as
+ * "reschedules or cancellations" keeps the situation that is still escalated.
+ * An item that is only a handled situation is dropped.
+ */
+function scrubDirectWords(
+  item: string,
+  direct: ReadonlySet<DirectSituation>
+): { text: string | null; changed: boolean } {
+  let next = item;
+  let changed = false;
+  if (direct.has("reschedule") && /\breschedul/i.test(next)) {
+    next = next.replace(/\breschedul\w*/gi, "");
+    changed = true;
+  }
+  if (direct.has("cancellation") && /\bcancel/i.test(next)) {
+    next = next.replace(/\bcancel\w*/gi, "");
+    changed = true;
+  }
+  if (!changed) return { text: item, changed: false };
+  next = next
+    .replace(/\s+or\s+or\s+/gi, " or ")
+    .replace(/^\s*or\s+/i, "")
+    .replace(/\s+or\s*$/i, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^[, ]+|[, ]+$/g, "")
+    .trim();
+  if (!/[a-z]/i.test(next)) return { text: null, changed: true };
+  return { text: next, changed: true };
 }
 
 /**
@@ -234,8 +257,11 @@ function rewriteListClause(
     .split(",")
     .map((part) => part.trim().replace(/^or\s+/i, ""))
     .filter((part) => part.length > 0);
-  const kept = items.filter((item) => !itemIsDirectEscalation(item, direct));
-  if (kept.length === items.length) return { text: list, changed: false };
+  const scrubbed = items.map((item) => scrubDirectWords(item, direct));
+  if (scrubbed.every((item) => !item.changed)) return { text: list, changed: false };
+  const kept = scrubbed
+    .map((item) => item.text)
+    .filter((item): item is string => item !== null && item.length > 0);
   if (kept.length === 0) return { text: null, changed: true };
   if (kept.length === 1) return { text: kept[0] as string, changed: true };
   const last = kept[kept.length - 1] as string;
@@ -265,6 +291,8 @@ function rewriteEscalationLists(line: string, direct: ReadonlySet<DirectSituatio
 
 function rewriteWhenInDoubt(line: string): string {
   if (!/when in doubt/i.test(line)) return line;
+  // Style notes ("when in doubt, keep it short") are not escalation lines.
+  if (!/\bescalat|\bhand off\b|\bhandoff\b/i.test(line)) return line;
   return line.replace(
     /when in doubt,[^.\n]*\.?/i,
     "When in doubt on something the knowledge document does not already tell you to handle, hand off rather than guessing."
@@ -369,6 +397,13 @@ export function directHandlingTurnLine(args: {
  * The knowledge document forbids swapping a booking URL for a short link.
  * The SMS worker then leaves calendly.com intact on that reply.
  */
+/** True when this inbound text is asking to move or drop a booking. */
+export function inboundAsksToChangeBooking(text: string): boolean {
+  return /\breschedul|\bcancel|\bmove (?:it|my|the|our|this)\b|\bcan(?:not|'t) make\b|\bwon'?t make\b|\bnot going to make\b/i.test(
+    text
+  );
+}
+
 export function schedulingLinksStayRaw(authority: string): boolean {
   const text = authority.toLowerCase();
   return (

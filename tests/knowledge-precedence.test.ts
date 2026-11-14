@@ -4,6 +4,7 @@ import {
   directHandlingSituations,
   directHandlingTurnLine,
   guardLeadPricingReply,
+  inboundAsksToChangeBooking,
   KNOWLEDGE_WINS_LINE,
   memoryForPrompt,
   moneySlots,
@@ -343,6 +344,20 @@ describe("handling instructions win over escalation lines", () => {
     );
     expect(unchangedHandoff).toContain("refunds, payments");
     expect(memoryForPrompt(KYP_HANDLING, "- Keep replies short")).toBe("- Keep replies short");
+    expect(memoryForPrompt(KYP_HANDLING, "- When in doubt, keep the tone warm.")).toBe(
+      "- When in doubt, keep the tone warm."
+    );
+    const mixed = memoryForPrompt(
+      "Reschedules are handled directly.",
+      "- escalate to Sam on reschedules or cancellations, disputes."
+    );
+    expect(mixed).toMatch(/cancellations/);
+    expect(mixed).toMatch(/disputes/);
+    expect(mixed).not.toMatch(/\breschedules\b/);
+    expect(inboundAsksToChangeBooking("I need to reschedule my call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please cancel tomorrow.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I cannot make the call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("What is the price?")).toBe(false);
     expect(memoryForPrompt(KYP_HANDLING, "")).toBe("");
 
     const rescheduleLine = directHandlingTurnLine({

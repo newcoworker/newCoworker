@@ -51,6 +51,7 @@ import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from
 import {
   directHandlingTurnLine,
   guardLeadPricingReply,
+  inboundAsksToChangeBooking,
   schedulingLinksStayRaw
 } from "../_shared/knowledge_precedence.ts";
 import {
@@ -2513,11 +2514,16 @@ serve(async (req: Request) => {
           if (!handlingConfig.error && handlingRow) {
             const identityMd = typeof handlingRow.identity_md === "string" ? handlingRow.identity_md : "";
             const soulMd = typeof handlingRow.soul_md === "string" ? handlingRow.soul_md : "";
-            handlingLine = directHandlingTurnLine({
-              identityMd,
-              specificInstruction: soulMd,
-              rescheduleUrl: booking.rescheduleUrl
-            });
+            // Only when this text is about moving or dropping a booking.
+            // An unrelated message must not be told to send a link or to
+            // mark the turn as fully handled.
+            handlingLine = inboundAsksToChangeBooking(inboundText)
+              ? directHandlingTurnLine({
+                  identityMd,
+                  specificInstruction: soulMd,
+                  rescheduleUrl: booking.rescheduleUrl
+                })
+              : null;
             keepCalendlyRaw = schedulingLinksStayRaw(`${identityMd}\n${soulMd}`);
           }
         } catch (handlingErr) {
