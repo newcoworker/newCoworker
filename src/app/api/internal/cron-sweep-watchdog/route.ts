@@ -76,6 +76,17 @@ async function runSweep(request: Request): Promise<Response> {
     // seven healthy dailies reported STOPPED. The RPC aggregates
     // server-side (latest row per sweep, plus every failing row, both
     // bounded) so its result cannot grow with fleet chatter.
+    //
+    // The latest-row half probes cron_sweep_runs_nondirect_latest_idx once
+    // per sweep (source <> 'direct', ordered by sweep then finished_at).
+    // DISTINCT ON could not use (sweep, source, finished_at) because the
+    // inequality on source sits in the middle of that key, so it sorted the
+    // window, spilled to disk, and hit the Data API role's 8s statement
+    // timeout once the ledger held a few hundred thousand rows. The two
+    // LIMIT 1 reads below have to stay LIMIT 1 with the source filter: the
+    // oldest finished_at rides cron_sweep_runs_finished_idx, and yesterday's
+    // summary rides the same partial index. Dropping either makes them sort
+    // the ledger too.
     const [runsResult, oldestResult, httpResult, prevResult, fallbackResult] = await Promise.all([
       supabase.rpc("cron_sweep_run_evidence", { since_minutes: LOOKBACK_MINUTES }),
       // The ledger's own age. Without it, every sweep looks "missing" on the
