@@ -87,6 +87,7 @@ tests/e2e/kyp-owner-sms-operator.e2e.test.ts
 tests/e2e/kyp-timezone-context.e2e.test.ts
 tests/e2e/preferred-name-and-lifecycle.e2e.test.ts
 tests/e2e/reply-reasoning.e2e.test.ts
+tests/e2e/human-request-intent-support.e2e.test.ts
 tests/e2e/sms-call-promise.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-human-handoff.e2e.test.ts
