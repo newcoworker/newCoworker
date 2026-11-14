@@ -2,16 +2,19 @@ import { describe, expect, it, vi } from "vitest";
 
 // The Meta CAPI stage hook (first thing tag_changed contact events do) makes
 // its own DB reads; mocking it keeps the scripted result sequences unshifted
-// (it has its own suite). Same mock as tests/pipelines-lifecycle-apply.test.ts.
-vi.mock("../supabase/functions/_shared/ai_flows/meta_capi.ts", () => ({
+// (it has its own suite). The unit file lives in tests/, so its mock is
+// "../supabase/...". This file lives in tests/e2e/, so the same modules are
+// two levels up. A single "../" resolves to tests/supabase/, which does not
+// exist, and the spies then never see the calls.
+vi.mock("../../supabase/functions/_shared/ai_flows/meta_capi.ts", () => ({
   recordStageChangeForMeta: vi.fn(async () => false)
 }));
 const applyGoalEvent = vi.fn(async (..._args: unknown[]) => ({ jumped: 0 }));
 const enqueueContactEventRuns = vi.fn(async (..._args: unknown[]) => 0);
-vi.mock("../supabase/functions/_shared/ai_flows/goal_events.ts", () => ({
+vi.mock("../../supabase/functions/_shared/ai_flows/goal_events.ts", () => ({
   applyGoalEvent: (...args: unknown[]) => applyGoalEvent(...args)
 }));
-vi.mock("../supabase/functions/_shared/ai_flows/contact_events.ts", () => ({
+vi.mock("../../supabase/functions/_shared/ai_flows/contact_events.ts", () => ({
   enqueueContactEventRuns: (...args: unknown[]) => enqueueContactEventRuns(...args)
 }));
 

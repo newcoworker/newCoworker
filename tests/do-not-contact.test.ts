@@ -900,6 +900,16 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("text me instead")).toBe(false);
     expect(matchesExplicitStopRequest("take me off the Tuesday waitlist")).toBe(false);
     expect(matchesExplicitStopRequest("Take me off your list")).toBe(true);
+    expect(matchesExplicitStopRequest("Please remove me from your list")).toBe(true);
+  });
+
+  it("leaves class, session, and reminder wording to the classifier", () => {
+    expect(matchesExplicitStopRequest("take me off tomorrow's 6am class")).toBe(false);
+    expect(matchesExplicitStopRequest("remove me from the Thursday session")).toBe(false);
+    expect(matchesExplicitStopRequest("please stop the reminders for the 3pm class")).toBe(false);
+    expect(matchesExplicitStopRequest("please stop")).toBe(false);
+    expect(matchesExplicitStopRequest("stop sending")).toBe(false);
+    expect(matchesExplicitStopRequest("stop sending me texts")).toBe(true);
   });
 
   it("does not flag deferrals or benign uses of stop", () => {

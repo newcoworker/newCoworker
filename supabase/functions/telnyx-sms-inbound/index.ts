@@ -6181,9 +6181,10 @@ serve(async (req: Request) => {
       );
     }
 
-    // Safe Mode could not forward. Store the stop now, then leave a pending
-    // job so the worker still forwards the text to the owner. Sending the
-    // confirmation here is safe: the worker uses the same idempotency key.
+    // Safe Mode could not forward. Store the stop, insert a pending job so
+    // the worker can still put the text on the owner's phone, and return
+    // before wait-resume and flow enqueue. Falling through used to resume
+    // the cadence and start a new run after the opt-out was already stored.
     if (
       safeModeForwardDeferred &&
       from &&
@@ -6192,6 +6193,20 @@ serve(async (req: Request) => {
     ) {
       const persisted = await persistExplicitStop(inboundSmsBody(payload));
       if (persisted instanceof Response) return persisted;
+      const { error: deferredJobErr } = await supabase.from("sms_inbound_jobs").insert({
+        business_id: businessId,
+        telnyx_event_id: eventId,
+        payload: envelope as unknown as Record<string, unknown>,
+        status: "pending",
+        suppress_reply: true,
+        customer_e164: from,
+        outbound_idempotency_key: crypto.randomUUID(),
+        channel: inboundChannel
+      });
+      if (deferredJobErr && (deferredJobErr as { code?: string }).code !== "23505") {
+        console.error("safe mode explicit stop job insert", deferredJobErr);
+        return new Response("Queue error", { status: 500 });
+      }
       if (canAutoReply) {
         const send = await sendOperationalSms(supabase, businessId, {
           apiKey: telnyxApiKey,
@@ -6208,6 +6223,22 @@ serve(async (req: Request) => {
           });
         }
       }
+      await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+        to,
+        event_id: eventId,
+        business_id: businessId,
+        dnc: persisted.dnc,
+        safe_mode_deferred: true
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          compliance: "explicit_stop",
+          dnc: persisted.dnc,
+          safe_mode_deferred: true
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
     }
 
     // Persist the inbound job BEFORE wait-resume / trigger evaluation so a

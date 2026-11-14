@@ -126,21 +126,25 @@ const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
 ];
 
 const EXPLICIT_STOP_PATTERNS: RegExp[] = [
-  /\bplease stop\b/,
+  // "please stop" and "stop sending" alone are not enough. "Please stop
+  // the reminders for the 3pm class" is a schedule ask. Susan Nelson's
+  // "Please stop now." still matches "stop now" below.
   /\bstop (texting|calling|contacting|messaging|emailing) me\b/,
   /\bstop contacting\b/,
   /\bstop calling\b/,
   /\bstop now\b/,
+  /\bstop sending (me )?(texts|messages|emails|sms)\b/,
   /\bdo not (text|call|contact|message|email) me\b/,
   /\bdon'?t (text|call|contact|message|email) me\b/,
   /\bnever (text|call|contact|message|email) me\b/,
-  /\bremove me\b/,
-  /\btake me off\b/,
+  // "remove me" and "take me off" alone match a class or a session.
+  // Only a list or a mailing is an unambiguous opt-out.
+  /\bremove me from (your|the) (contact |mailing )?list\b/,
+  /\btake me off (your|the) (contact |mailing )?list\b/,
   /\bleave me alone\b/,
   /\bquit (texting|calling|contacting|messaging) me\b/,
   /\bunsubscribe me\b/,
-  /\bno more (texts|calls|messages)\b/,
-  /\bstop sending\b/
+  /\bno more (texts|calls|messages)\b/
 ];
 
 /** True when the text is a high-confidence explicit request to stop contact. */
