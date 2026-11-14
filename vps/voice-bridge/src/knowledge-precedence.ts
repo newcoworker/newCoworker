@@ -223,8 +223,8 @@ function scrubDirectWords(
   if (!changed) return { text: item, changed: false };
   next = next
     .replace(/\s+or\s+or\s+/gi, " or ")
-    .replace(/^\s*or\s+/i, "")
-    .replace(/\s+or\s*$/i, "")
+    .replace(/^\s*(?:or|and)\s+/i, "")
+    .replace(/\s+(?:or|and)\s*$/i, "")
     .replace(/\s{2,}/g, " ")
     .replace(/^[, ]+|[, ]+$/g, "")
     .trim();
@@ -234,8 +234,9 @@ function scrubDirectWords(
 
 /**
  * A line whose only job is to escalate a situation the authority handles.
- * A line that also says to believe the client, or that still names a
- * dispute, a price, or an upset client, is rewritten instead of dropped.
+ * A line that also says to believe the client, that still names a dispute,
+ * a price, or an upset client, or that keeps any other list item after the
+ * handled words are removed, is rewritten instead of dropped.
  */
 function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituation>): boolean {
   const lower = line.toLowerCase();
@@ -250,6 +251,9 @@ function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituat
   // A line that still names an unhandled situation is rewritten, not dropped.
   if (mentionsReschedule && !direct.has("reschedule")) return false;
   if (mentionsCancel && !direct.has("cancellation")) return false;
+  // "escalate reschedules, legal issues, billing" must keep legal and billing.
+  const rewritten = rewriteEscalationLists(line, direct);
+  if (rewritten !== line && !isBlankInstruction(rewritten)) return false;
   return true;
 }
 
@@ -394,31 +398,58 @@ export function directHandlingTurnLine(args: {
   const linkSentence = hasBookingLink
     ? `This booking's reschedule link is ${url}. Send that exact link in the same reply. A reschedule link lets them pick the new time and updates this booking.`
     : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply. That scheduling link starts a new booking. It does not by itself move an existing one.";
+  // A reschedule that is also a dispute, a price question, or an upset
+  // client still gets the link, and the owner still gets told.
+  const mixedEscalation =
+    typeof args.inboundText === "string" && inboundAlsoNeedsEscalation(args.inboundText);
+  const handoffSentence = mixedEscalation
+    ? `This message also raises a dispute, a pricing question, or an upset or confused client. Handle ${named} in this same reply, and also call notify_team for that other part. Do not wait for them to name a new time before sending the link. The reasoning handoff flag is true.`
+    : `Do not call notify_team for ${named}. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. This turn is fully handled, so the reasoning handoff flag is false.`;
   return [
     `Handling precedence: the knowledge document or a specific instruction handles ${named} directly. That wins over any memory line that says to escalate ${named}, including a generic when-in-doubt handoff.`,
     `If this person asks about ${named}, reply in one message: a friendly acknowledgement that uses their first name, a thanks for letting you know, and one link. Use the first name on this reply even when other rules say most texts need no name.`,
     linkSentence,
-    `Do not call notify_team for ${named}. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. This turn is fully handled, so the reasoning handoff flag is false.`,
+    handoffSentence,
     "Still escalate disputes, pricing questions, and an upset or confused client."
   ].join(" ");
+}
+
+/** True when the same text also needs an owner, even if a booking change is handled. */
+function inboundAlsoNeedsEscalation(text: string): boolean {
+  return /\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b/.test(
+    text.toLowerCase()
+  );
 }
 
 /**
  * The knowledge document forbids swapping a booking URL for a short link.
  * The SMS worker then leaves calendly.com intact on that reply.
  */
+// "reschedule" and "rescheduling" are requests. "rescheduled" is past tense.
+const LIVE_RESCHEDULE_RE = /\breschedule\b|\brescheduling\b/;
+// A word or two may sit between the determiner and the booking noun
+// ("move my booked call", "cannot make a booked call").
+const MOVE_BOOKING_RE =
+  /\bmove it\b|\bmove (?:my|the|our|this|a|an)(?: [a-z]+){0,3} (?:appointment|booking|call|meeting)\b/;
+const CANNOT_MAKE_RE =
+  /\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:(?:the|my|our|this|a|an) )?(?:[a-z]+ ){0,3}?(?:appointment|booking|call|meeting))\b/;
+const CANCEL_BOOKING_RE =
+  /\bcancel\w*\s+(?:(?:my|the|our|this|a|an|tomorrow'?s)\s+)?(?:[a-z]+\s+){0,3}?(?:appointment|booking|call|meeting)\b/;
+const ASK_TO_CANCEL_RE = /\b(?:need to|want to|have to|please|can you|could you|i'd like to) cancel\b/;
+const CANCEL_SERVICE_RE =
+  /\bcancel\w*\s+(?:the |my |our )?(?:service|account|subscription|plan|membership)\b/;
+
 /** True when this inbound text is asking to move or drop a booking. */
 function situationsAsked(text: string): Set<DirectSituation> {
   const lower = text.toLowerCase();
   const asked = new Set<DirectSituation>();
-  if (
-    /\breschedul/.test(lower) ||
-    /\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower) ||
-    /\b(?:can(?:not|'t)|won'?t|not going to) make\b/.test(lower)
-  ) {
+  // Past tense ("I already rescheduled") is not a new reschedule ask.
+  if (LIVE_RESCHEDULE_RE.test(lower) || MOVE_BOOKING_RE.test(lower) || CANNOT_MAKE_RE.test(lower)) {
     asked.add("reschedule");
   }
-  if (/\bcancel/.test(lower)) asked.add("cancellation");
+  if (CANCEL_BOOKING_RE.test(lower) || (ASK_TO_CANCEL_RE.test(lower) && !CANCEL_SERVICE_RE.test(lower))) {
+    asked.add("cancellation");
+  }
   return asked;
 }
 
@@ -437,24 +468,11 @@ export function inboundAsksToChangeBooking(text: string): boolean {
   ) {
     return false;
   }
-  // "reschedule" and "rescheduling" are requests. "rescheduled" alone is past tense.
-  if (/\breschedule\b/.test(lower) || /\brescheduling\b/.test(lower)) return true;
-  if (/\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower)) {
-    return true;
-  }
-  if (
-    /\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:the |my |our )?(?:appointment|booking|call|meeting))\b/.test(
-      lower
-    )
-  ) {
-    return true;
-  }
-  if (/\bcancel\w*\s+(?:my |the |our |this |tomorrow'?s )?(?:appointment|booking|call|meeting)\b/.test(lower)) {
-    return true;
-  }
-  if (/\b(?:need to|want to|have to|please|can you|could you|i'd like to) cancel\b/.test(lower)) {
-    return !/\bcancel\w*\s+(?:the |my |our )?(?:service|account|subscription|plan|membership)\b/.test(lower);
-  }
+  if (LIVE_RESCHEDULE_RE.test(lower)) return true;
+  if (MOVE_BOOKING_RE.test(lower)) return true;
+  if (CANNOT_MAKE_RE.test(lower)) return true;
+  if (CANCEL_BOOKING_RE.test(lower)) return true;
+  if (ASK_TO_CANCEL_RE.test(lower)) return !CANCEL_SERVICE_RE.test(lower);
   return false;
 }
 

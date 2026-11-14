@@ -399,7 +399,61 @@ describe("handling instructions win over escalation lines", () => {
       inboundText: "Please cancel the appointment."
     });
     expect(cancelAsk).toBeNull();
+    const pastRescheduleIsNotTheAsk = directHandlingTurnLine({
+      identityMd: "Reschedules are handled directly.",
+      inboundText: "I need to cancel. I already rescheduled last week."
+    });
+    expect(pastRescheduleIsNotTheAsk).toBeNull();
+    const keptOtherTopics = memoryForPrompt(
+      "Reschedules are handled directly.",
+      "- escalate to James on reschedules, legal issues, billing, partners."
+    );
+    expect(keptOtherTopics).toMatch(/legal issues/);
+    expect(keptOtherTopics).toMatch(/billing/);
+    expect(keptOtherTopics).toMatch(/partners/);
+    expect(keptOtherTopics).not.toMatch(/\breschedules\b/);
+    const pureAsk = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule my call.",
+      rescheduleUrl: "https://calendly.com/reschedulings/pure"
+    });
+    expect(pureAsk).toMatch(/handoff flag is false/);
+    expect(pureAsk).toMatch(/Do not call notify_team/);
+    const mixedAsk = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule, and I am upset about the price.",
+      rescheduleUrl: "https://calendly.com/reschedulings/mixed"
+    });
+    expect(mixedAsk).toContain("https://calendly.com/reschedulings/mixed");
+    expect(mixedAsk).toMatch(/call notify_team for that other part/);
+    expect(mixedAsk).toMatch(/handoff flag is true/);
+    expect(mixedAsk).not.toMatch(/handoff flag is false/);
     expect(inboundAsksToChangeBooking("I cannot make the call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I cannot make a booked call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please move my booked call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please cancel my booked appointment.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I cannot make the payment.")).toBe(false);
+    expect(
+      directHandlingTurnLine({
+        identityMd: KYP_HANDLING,
+        inboundText: "Please move my booked call."
+      })
+    ).toMatch(/handles reschedules directly/i);
+    expect(
+      directHandlingTurnLine({
+        identityMd: KYP_HANDLING,
+        inboundText: "I cannot make a booked call."
+      })
+    ).toMatch(/handles reschedules directly/i);
+    expect(
+      directHandlingTurnLine({
+        identityMd: KYP_HANDLING,
+        inboundText: "Please cancel the service."
+      })
+    ).toBeNull();
+    expect(
+      directHandlingTurnLine({ identityMd: KYP_HANDLING, inboundText: "What time is it?" })
+    ).toBeNull();
     expect(inboundAsksToChangeBooking("I can't make it.")).toBe(true);
     expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
     expect(inboundAsksToChangeBooking("What is your cancellation policy?")).toBe(false);
