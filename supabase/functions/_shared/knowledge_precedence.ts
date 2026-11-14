@@ -194,7 +194,7 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
     if (/do not escalate.{0,40}reschedul|never escalate.{0,40}reschedul|don't escalate.{0,40}reschedul/.test(line)) {
       out.add("reschedule");
     }
-    if (/do not escalate.{0,40}cancell|never escalate.{0,40}cancell|don't escalate.{0,40}cancell/.test(line)) {
+    if (/do not escalate.{0,40}cancel|never escalate.{0,40}cancel|don't escalate.{0,40}cancel/.test(line)) {
       out.add("cancellation");
     }
   }
@@ -245,7 +245,7 @@ function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituat
     return false;
   }
   if (direct.has("reschedule") && /\breschedul/.test(lower)) return true;
-  if (direct.has("cancellation") && /\bcancell/.test(lower)) return true;
+  if (direct.has("cancellation") && /\bcancel/.test(lower)) return true;
   return false;
 }
 
@@ -304,7 +304,7 @@ function stripHandoffAlternative(line: string, direct: ReadonlySet<DirectSituati
   const lower = line.toLowerCase();
   const mentions =
     (direct.has("reschedule") && /\breschedul/.test(lower)) ||
-    (direct.has("cancellation") && /\bcancell/.test(lower));
+    (direct.has("cancellation") && /\bcancel/.test(lower));
   if (!mentions) return line;
   return line.replace(/\s+or hand off to [^.\n]+/i, "");
 }
@@ -399,9 +399,11 @@ export function directHandlingTurnLine(args: {
  */
 /** True when this inbound text is asking to move or drop a booking. */
 export function inboundAsksToChangeBooking(text: string): boolean {
-  return /\breschedul|\bcancel|\bmove (?:it|my|the|our|this)\b|\bcan(?:not|'t) make\b|\bwon'?t make\b|\bnot going to make\b/i.test(
-    text
-  );
+  const booking = "(?:appointment|booking|call|meeting)";
+  return new RegExp(
+    `\\breschedul|\\bcancel\\w*\\s+(?:my |the |our |this |tomorrow'?s )?${booking}\\b|\\bmove (?:my|the|our|this) ${booking}\\b|\\b(?:can(?:not|'t)|won'?t|not going to) make (?:the |my |our )?${booking}\\b`,
+    "i"
+  ).test(text);
 }
 
 export function schedulingLinksStayRaw(authority: string): boolean {

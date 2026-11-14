@@ -297,7 +297,8 @@ describe("handling instructions win over escalation lines", () => {
     for (const phrase of [
       "Do not escalate cancellations.",
       "Never escalate a cancellation.",
-      "Don't escalate cancelling."
+      "Don't escalate cancelling.",
+      "Do not escalate canceled bookings."
     ]) {
       expect(directHandlingSituations(phrase).has("cancellation")).toBe(true);
     }
@@ -355,9 +356,18 @@ describe("handling instructions win over escalation lines", () => {
     expect(mixed).toMatch(/disputes/);
     expect(mixed).not.toMatch(/\breschedules\b/);
     expect(inboundAsksToChangeBooking("I need to reschedule my call.")).toBe(true);
-    expect(inboundAsksToChangeBooking("Please cancel tomorrow.")).toBe(true);
+    expect(inboundAsksToChangeBooking("Please cancel the appointment.")).toBe(true);
     expect(inboundAsksToChangeBooking("I cannot make the call.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
+    expect(inboundAsksToChangeBooking("What is your cancellation policy?")).toBe(false);
+    expect(inboundAsksToChangeBooking("Please cancel the service.")).toBe(false);
     expect(inboundAsksToChangeBooking("What is the price?")).toBe(false);
+    expect(
+      reconcileEscalationLine(
+        "- Escalate canceled appointments to the owner.",
+        directHandlingSituations("Cancellations are handled directly.")
+      )
+    ).toBeNull();
     expect(memoryForPrompt(KYP_HANDLING, "")).toBe("");
 
     const rescheduleLine = directHandlingTurnLine({
