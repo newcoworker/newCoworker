@@ -242,7 +242,7 @@ function scrubDirectWords(
 
 /** Topics that still go to the owner when a booking change is handled directly. */
 const OWNER_TOPIC_RE =
-  /\bdisputes?\b|\bcomplaints?\b|\bpric(?:e|es|ing)\b|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/;
+  /\bdisputes?\b|\bcomplaints?\b|\bpric(?:e|es|ing)\b|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/i;
 
 /**
  * A line whose only job is to escalate a situation the authority handles.
@@ -303,16 +303,18 @@ function scrubUnrecognizedEscalation(line: string, direct: ReadonlySet<DirectSit
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([,.])/g, "$1")
     .trim();
-  // "Escalate reschedules to James Smith" must not become "Escalate to James Smith."
-  // A topic named in the same sentence (legal issues, a price, billing) stays.
-  if (
-    /^\s*[-*•]?\s*(?:escalat\w*|hand off|handoff)\s+to\b/i.test(next) &&
-    !OWNER_TOPIC_RE.test(next) &&
-    !/\bbilling\b|\blegal\b|\bpartners?\b/i.test(next)
-  ) {
-    return "";
-  }
+  // "Escalate to James Smith" is only a target. A clause after the target stays:
+  // "Escalate to James if the client threatens to sue."
+  if (isOnlyHandoffTarget(next)) return "";
   return next;
+}
+
+/** True when the sentence is only "escalate/hand off to <who>", with no later clause. */
+function isOnlyHandoffTarget(line: string): boolean {
+  const core = line.replace(/^\s*[-*•]\s*/, "").replace(/\.\s*$/, "").trim();
+  const match = core.match(/^(?:escalat\w*|hand off|handoff)\s+to\s+(.+)$/i);
+  if (!match) return false;
+  return !/\b(?:if|when|about|for|unless|because|while|who|that)\b/i.test(match[1]);
 }
 
 function rewriteListClause(

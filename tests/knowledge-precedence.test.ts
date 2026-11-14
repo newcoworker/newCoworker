@@ -460,6 +460,24 @@ describe("handling instructions win over escalation lines", () => {
         directHandlingSituations("Reschedules are handled directly.")
       )
     ).toBe("- Escalate to James about the price.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to James if the client threatens to sue.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Escalate to James if the client threatens to sue.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to James for angry clients.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Escalate to James for angry clients.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to legal.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBeNull();
     expect(directHandlingSituations("Reschedules are not handled directly.").has("reschedule")).toBe(
       false
     );
