@@ -111,9 +111,23 @@ values ('sms', now()), ('chat', now()), ('voice', now())
 on conflict (resource) do nothing;
 
 -- Pack balances must accept the same fractions the ledger stores (MMS is 2.2).
+-- The server refuses to change the type of a column named in a trigger's
+-- UPDATE OF list (SQLSTATE 0A000). trg_auto_reload_stamp_sms_bonus, from
+-- 20260822070521, is AFTER UPDATE OF texts_remaining. Drop it, widen both
+-- columns, then create that same trigger again. These three statements stay
+-- in this file so the migration transaction covers all of them: a failure
+-- rolls the drop back. The trigger function is unchanged. It only reads
+-- NEW.business_id and stamps the SMS auto-reload rule. No view, and no
+-- other trigger, names texts_purchased or texts_remaining.
+drop trigger if exists trg_auto_reload_stamp_sms_bonus on public.sms_bonus_grants;
+
 alter table public.sms_bonus_grants
   alter column texts_purchased type numeric,
   alter column texts_remaining type numeric;
+
+create trigger trg_auto_reload_stamp_sms_bonus
+  after update of texts_remaining on public.sms_bonus_grants
+  for each row execute function public.usage_pack_auto_reload_stamp_sms();
 
 -- Additional packs do not expire. Null means no expiry. The next migration
 -- drops NOT NULL on the SMS and voice columns and clears existing dates
