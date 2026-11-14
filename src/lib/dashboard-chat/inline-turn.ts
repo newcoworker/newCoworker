@@ -69,10 +69,7 @@ import {
   toolStepsForAsk,
   UNKNOWN_ASK
 } from "@/lib/dashboard-chat/ask-classifier";
-import {
-  customerTextWithHistory,
-  guardOutgoingTimeConfirmation
-} from "@/lib/calendar-tools/availability-guard";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 import {
   groundUncommittedClaims,
   phoneCandidates,
@@ -824,6 +821,36 @@ async function retryEmptySummary(args: {
 }
 
 /**
+ * True when the owner is asking for a reporting answer about their booking
+ * link (who opened or clicked it, how many, a clicks report), not asking
+ * the coworker to confirm a time. A reporting reply names leads and click
+ * timestamps and links the booking page, which the customer availability
+ * guard reads as a slot confirmation and overwrites with a slot refusal
+ * (Brett, Nov 6 2026: "Who has opened my booking link this past week?"
+ * lost its report twice). Reporting asks skip that guard entirely; a
+ * genuine calendar operational ask ("tell them 5pm works", "book them")
+ * still runs through it.
+ */
+function isOwnerAnalyticsAsk(userMessage: string): boolean {
+  const text = userMessage.replace(/^\[(?:Dashboard|SMS|Call|Webchat)\]\s+/, "");
+  if (/\blink opener/i.test(text)) return true;
+  if (/\bwho\b[^.?!]{0,80}\b(opened|clicked|viewed|visited)\b/i.test(text)) return true;
+  if (
+    /\b(opened|clicked|clicks|opens)\b[^.?!]{0,40}\bbooking link\b/i.test(text) ||
+    /\bbooking link\b[^.?!]{0,40}\b(opened|clicked|clicks|opens)\b/i.test(text)
+  ) {
+    return true;
+  }
+  if (/\bhow many\b[^.?!]{0,60}\b(opened|clicked|booked|visits|clicks)\b/i.test(text)) return true;
+  if (
+    /\b(report|analytics|summary)\b[^.?!]{0,40}\b(booking link|opens|clicks)\b/i.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Run one inline chat turn. Returns the final assistant text plus any
  * drafts created along the way. `ok:false` means the caller should fall
  * back to the worker path (text-only turns) or surface an honest failure
@@ -1374,15 +1401,20 @@ export async function runInlineChatTurn(
       });
     }
   });
-  fallback = (
-    await guardOutgoingTimeConfirmation({
-      businessId: args.businessId,
-      reply: fallback,
-      customerText: customerTextWithHistory({
-        current: args.userMessage,
-        historyText: args.systemInstruction
-      })
-    })
-  ).reply;
+  // Owner turns are not customer turns: the customer guard reads the
+  // owner's own message as the lead's ask, and the system instruction as
+  // history, so a clock anywhere in the prompt made any reply with a link
+  // look like a slot confirmation. The guard now gets only the owner's
+  // message, and a reporting ask skips it outright (see
+  // isOwnerAnalyticsAsk): a link-openers report is never a slot claim.
+  fallback = isOwnerAnalyticsAsk(args.userMessage)
+    ? fallback
+    : (
+        await guardOutgoingTimeConfirmation({
+          businessId: args.businessId,
+          reply: fallback,
+          customerText: args.userMessage
+        })
+      ).reply;
   return { ok: true, content: fallback, drafts };
 }

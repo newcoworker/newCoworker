@@ -168,7 +168,7 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
 
     expect(app.telnyxSends.length).toBe(sendsBefore + 1);
     expect(app.telnyxSends[sendsBefore].body.text).toBe(
-      "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up."
+      "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you."
     );
     expect(app.telnyxSends[sendsBefore].body.text).not.toContain("1:00 PM");
     expect(await smsLinkRows(biz)).toHaveLength(0);

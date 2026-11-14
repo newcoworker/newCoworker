@@ -96,7 +96,7 @@ function makeDb(opts: {
     },
     from: (table: string) => {
       const builder: Record<string, unknown> = {};
-      for (const m of ["select", "eq", "contains", "limit", "or"]) {
+      for (const m of ["select", "eq", "contains", "limit", "or", "filter"]) {
         builder[m] = (...args: unknown[]) => {
           if (table === "email_log") ownershipCalls.push({ name: m, args });
           if (table === "contacts") contactCalls.push({ name: m, args });
@@ -217,10 +217,10 @@ describe("docExtract", () => {
     expect(
       ownershipCalls.some(
         (c) =>
-          c.name === "contains" &&
+          c.name === "filter" &&
           c.args[0] === "attachments" &&
-          JSON.stringify(c.args[1]) ===
-            JSON.stringify([{ storage_path: "inbound/msg1/0-renewal.pdf" }])
+          c.args[1] === "cs" &&
+          c.args[2] === JSON.stringify([{ storage_path: "inbound/msg1/0-renewal.pdf" }])
       )
     ).toBe(true);
     const call = okGenerate.mock.calls[0][0] as Record<string, unknown>;

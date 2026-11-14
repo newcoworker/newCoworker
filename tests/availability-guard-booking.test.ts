@@ -422,3 +422,319 @@ describe("availability guard fallback wording", () => {
     }
   });
 });
+
+describe("availability guard existing-booking claim without a clock (Tony Buzinski)", () => {
+  const TONY_NOW = new Date("2026-11-03T15:00:00.000Z");
+  const TONY_BOOKING = "2026-11-03T16:30:00.000Z"; // 10:30 AM CST, 11:30 AM EST
+  const TONY_HISTORY =
+    "Can we meet Tuesday at 10:30 AM CST?\nHere is my booking link: https://calendly.com/kyp/intro\ni already made an appointment";
+  const TONY_REPLY =
+    "You are all set! Here is your Zoom link: https://us06web.zoom.us/j/123456789";
+
+  it("passes a claimed existing booking with no instant and skips the slot lookup", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: TONY_REPLY, rewritten: false, reason: "existing_booking" });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("matches the same instant named in the other zone (10:30 CST is 11:30 EST)", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "You are confirmed for 11:30 AM EST, here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        customerText: "Can we meet Tuesday at 11:30 AM EST?",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => [{ startIso: TONY_BOOKING }]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({
+      reply: "You are confirmed for 11:30 AM EST, here is your Zoom link: https://us06web.zoom.us/j/123456789",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("matches an offset-less provider start read as zone wall time", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "You are confirmed for 10:30 AM CST, here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        customerText: "Can we meet Tuesday at 10:30 AM CST?",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => [{ startIso: "2026-11-03T10:30:00" }]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("existing_booking");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("falls through to the slot check when the claim has no booking behind it", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => []) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("not_a_confirmation");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("fails open when the claimed-booking lookup throws, without a slot lookup", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => {
+          throw new Error("ledger down");
+        }) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: TONY_REPLY, rewritten: false, reason: "not_a_confirmation" });
+    expect(findSlots).not.toHaveBeenCalled();
+
+    const stringThrown = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => {
+          throw "ledger down";
+        }) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(stringThrown).toEqual({
+      reply: TONY_REPLY,
+      rewritten: false,
+      reason: "not_a_confirmation"
+    });
+  });
+
+  it("passes a non-confirmation reply with no booking claim straight through", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "Thanks, talk soon!",
+        customerText: "Can we meet Tuesday at 10:30 AM CST?",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({
+      reply: "Thanks, talk soon!",
+      rewritten: false,
+      reason: "not_a_confirmation"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+  });
+
+  it("skips the booking lookup when no instant parsed and no booking is claimed", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "That time works.",
+        customerText: "around 5pm PST",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("ambiguous_or_unparsed");
+  });
+
+  it("does not pass on a booking at a different time when the zone is unusable", async () => {
+    const findSlots = vi.fn(openSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONFIRM,
+        customerText: ASK,
+        now: NOW,
+        timezone: "Bogus/Zone",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => [{ startIso: "2026-10-29T16:00:00.000Z" }]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("verified_open");
+    expect(findSlots).toHaveBeenCalled();
+  });
+
+  it("passes a claimed booking even when the reply names a clock and needs a check", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "You are confirmed for 10:30 AM CST, here is your Zoom link: https://us06web.zoom.us/j/123456789",
+        customerText: "i already made an appointment for 10:30 AM CST",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => [{ startIso: TONY_BOOKING }]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({
+      reply: "You are confirmed for 10:30 AM CST, here is your Zoom link: https://us06web.zoom.us/j/123456789",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("does not pass a bare 'I already have your number' off as an existing-booking claim", async () => {
+    // cursor/bugbot broad-claim-passes-any-booking: the old claim regex
+    // matched "I already have" with no booking object, so "That time
+    // works" skipped the slot check whenever the lead held any future
+    // booking. The claim now needs a booking object, so the reply is
+    // rewritten as unparsed instead of passing on a booking it never
+    // claimed.
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "That time works",
+        customerText: "I already have your number",
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("ambiguous_or_unparsed");
+  });
+
+  it("passes a claimed booking with no identity straight through, no lookup", async () => {
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: TONY_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: TONY_REPLY, rewritten: false, reason: "not_a_confirmation" });
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+  });
+
+  it("passes a claimed booking on the default lookup when no lookup dep is given", async () => {
+    findUpcomingMock.mockReset().mockResolvedValue([{ startIso: TONY_BOOKING }]);
+    const findSlots = vi.fn(closedSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: TONY_REPLY,
+        customerText: TONY_HISTORY,
+        now: TONY_NOW,
+        timezone: "America/Chicago",
+        customerPhone: "+17788919520"
+      },
+      { findSlots: findSlots as never, notifyTeam: async () => {} }
+    );
+    expect(result).toEqual({ reply: TONY_REPLY, rewritten: false, reason: "existing_booking" });
+    expect(findUpcomingMock).toHaveBeenCalledWith(BIZ, {
+      phones: ["+17788919520"],
+      email: null
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+});
