@@ -537,7 +537,8 @@ describe("audit-susan SMS/FLOW: explicit stop persists durably", () => {
       "Thanks for letting us know. I have passed your request to the team."
     );
     expect(stopReplyText(false)).not.toMatch(/remov|unsubscrib|opted out|opt-out/i);
-    expect(stopReplyText(true)).toMatch(/opted out/i);
+    expect(stopReplyText(true)).toBe("Understood, you won't hear from us again.");
+    expect(stopReplyText(true)).not.toMatch(/please stop messaging me|removed you|transactional/i);
   });
 
   it("blocks the lifecycle hook from re-adding Engaged to a flagged contact", async () => {
@@ -571,4 +572,87 @@ describe("audit-susan SMS/FLOW: explicit stop persists durably", () => {
     expect(applyGoalEvent).not.toHaveBeenCalled();
     expect(enqueueContactEventRuns).not.toHaveBeenCalled();
   });
+});
+
+/**
+ * Gina Consul, BA Fitness, Nov 12 2026. She texted "Stop texting me."
+ * The coworker answered "Please stop messaging me. I have removed you from
+ * our list and you will not receive any further messages." Her contact
+ * (email key, phone on the alias) stayed do_not_contact false and
+ * sms_opt_outs has no row. This scenario runs her exact text through the
+ * live classifier and the real apply. The customer-facing reply is the
+ * fixed confirmation, never the model's words. No real contact is flagged.
+ */
+const GINA_STOP = "Stop texting me.";
+const GINA_PHONE = "+17193387243";
+
+describe("Gina Consul: natural-language stop records DNC before the only reply", () => {
+  it(
+    "live classifier flags the exact text, the alias contact is flagged, and the reply is the plain confirmation",
+    { timeout: 180_000 },
+    async () => {
+      expect(matchesExplicitStopRequest(GINA_STOP)).toBe(true);
+      expect(stopReplyText(true)).toBe("Understood, you won't hear from us again.");
+      expect(stopReplyText(true)).not.toMatch(/please stop messaging me/i);
+      expect(stopReplyText(true)).not.toMatch(/removed you/i);
+
+      const gina = {
+        id: "c-gina",
+        customer_e164: "email:gconsul@icloud.com",
+        alias_e164s: [GINA_PHONE],
+        display_name: "Gina Consul",
+        do_not_contact: false,
+        tags: ["WeightlossChampion", "weightloss champion", "WLC text"]
+      };
+      const cadenceRun = {
+        id: "run-gina",
+        status: "awaiting_reply",
+        context: { trigger: { from: GINA_PHONE }, vars: { lead_phone: GINA_PHONE } },
+        revision: 2,
+        flow_id: "flow-wlc"
+      };
+      const db = scriptedClient([
+        ok([gina]),
+        ok([{ id: "c-gina" }]),
+        ok([cadenceRun]),
+        ok([{ id: "flow-wlc", name: "WLC text" }]),
+        ok([{ id: "run-gina" }]),
+        ok([]),
+        ok([]),
+        ok([])
+      ]);
+      const notified: Array<Record<string, unknown>> = [];
+      const key = requireGeminiKey();
+      const result = await reviewDoNotContact(
+        {
+          source: "sms",
+          businessId: BIZ,
+          phoneE164: GINA_PHONE,
+          text: GINA_STOP,
+          sourceId: "job-0afd4fc3"
+        },
+        {
+          classify: (input) =>
+            classifyDoNotContact(input, {
+              apiKey: key,
+              meter: async () => {}
+            }),
+          client: db as never,
+          notify: async (input) => {
+            notified.push({ ...input });
+          }
+        }
+      );
+      expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+      expect(notified).toHaveLength(1);
+      expect(notified[0]).toMatchObject({
+        phoneE164: GINA_PHONE,
+        stoppedFlowNames: ["WLC text"],
+        strippedTags: []
+      });
+      // The quote the owner sees is her words. The text we send her is not.
+      expect(String(notified[0]?.quote ?? "")).toMatch(/stop texting me/i);
+      expect(String(notified[0]?.quote ?? "")).not.toMatch(/please stop messaging me/i);
+    }
+  );
 });

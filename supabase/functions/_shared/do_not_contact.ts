@@ -14,7 +14,7 @@
  */
 
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "./sms_prompt_lines.ts";
-import { edgeMessage } from "./edge_messages.ts";
+import { edgeMessage, type EdgeLocale } from "./edge_messages.ts";
 
 // deno-lint-ignore no-explicit-any
 export type DoNotContactClient = any;
@@ -157,15 +157,18 @@ export const DO_NOT_CONTACT_NEUTRAL_ACK =
   "Thanks for letting us know. I have passed your request to the team.";
 
 /**
- * The fixed reply for an explicit stop, chosen ONLY on whether the stop
- * was durably persisted. `true` is the carrier opt-out confirmation (the
- * same text the bare-STOP path sends); `false` is the neutral
- * acknowledgment, which names no removal. The sms-inbound-worker calls
- * this instead of composing its own text, so no model-generated wording
- * can promise a removal the database does not hold.
+ * The fixed reply for a natural-language stop, chosen ONLY on whether the
+ * opt-out and the do-not-contact flag were both stored. `true` is one plain
+ * confirmation ("Understood, you won't hear from us again."). It is not the
+ * carrier STOP boilerplate, and it is not a model sentence: the model reply
+ * to Gina Consul (BA Fitness, Nov 12, "Stop texting me.") was "Please stop
+ * messaging me. I have removed you from our list...", which speaks as the
+ * customer and claims a removal the database did not hold. `false` is the
+ * neutral acknowledgment, which names no removal. Callers send this only
+ * after the writes, or after the retry budget is spent.
  */
-export function stopReplyText(persisted: boolean): string {
-  return persisted ? edgeMessage("SMS_STOP_REPLY", "en") : DO_NOT_CONTACT_NEUTRAL_ACK;
+export function stopReplyText(persisted: boolean, locale: EdgeLocale = "en"): string {
+  return persisted ? edgeMessage("SMS_NATURAL_STOP_REPLY", locale) : DO_NOT_CONTACT_NEUTRAL_ACK;
 }
 
 /**

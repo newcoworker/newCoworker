@@ -6096,7 +6096,7 @@ serve(async (req: Request) => {
           messagingProfileId,
           fromE164: smsFromE164,
           toE164: from!,
-          text: edgeMessage("SMS_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
           idempotencyKey: stopReplyIdem
         });
         if (!send.ok) {

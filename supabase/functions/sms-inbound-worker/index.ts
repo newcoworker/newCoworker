@@ -1388,13 +1388,20 @@ serve(async (req: Request) => {
       });
     }
 
-    // Plain-language "please stop calling me" (any language). STOP keywords
-    // never reach this worker. The review status is INSPECTED now, never
-    // ignored: the old call awaited the post and dropped the result, which
-    // is how a failed review still produced a "removed you" reply. A staff
-    // text must not flag the owner.
+    // Gina Consul, Nov 12 ("Stop texting me."): decide an explicit stop
+    // before the classifier and before any coworker reply. The production
+    // job reached Rowboat, which answered in her voice ("Please stop
+    // messaging me. I have removed you from our list...") and wrote neither
+    // the opt-out nor the do-not-contact flag. STOP keywords never reach
+    // this worker. A staff text must not flag the owner.
+    const explicitStop =
+      !job.staff_kind && fromE164 !== "" && matchesExplicitStopRequest(userText);
+    // Anything the regex does not catch still goes through the review.
+    // The status is inspected: the old call awaited the post and dropped
+    // the result, which is how a failed review still produced a "removed
+    // you" reply (Susan Nelson, Nov 4).
     let dncReview: DoNotContactPostResult | null = null;
-    if (!job.staff_kind && fromE164 && userText.trim()) {
+    if (!explicitStop && !job.staff_kind && fromE164 && userText.trim()) {
       const platformBase =
         Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
         Deno.env.get("AIFLOW_PLATFORM_URL") ??
@@ -1419,25 +1426,19 @@ serve(async (req: Request) => {
       }
     }
 
-    // Deterministic stop confirmation (Susan Nelson, Nov 4): when the
-    // review flagged this contact, or the text is a high-confidence
-    // explicit stop, the reply is a FIXED confirmation, never a
-    // model-generated one. The webhook already handles the normal path
-    // before the wait-resume; a text that reaches the worker is a second
-    // copy or a webhook-side failure, and it gets the same treatment.
-    // Removal is only ever claimed after durable persistence succeeded
-    // (the remote review, or the local apply below). On a write failure
-    // the job is left pending for a bounded retry with no reply yet, and
-    // only out of budget does it close with a neutral acknowledgment that
-    // promises nothing.
-    const explicitStop =
-      !job.staff_kind && fromE164 !== "" && matchesExplicitStopRequest(userText);
+    // Fixed confirmation only, and only after both writes. The webhook
+    // handles the same text before wait-resume; a job that reaches here is
+    // a second copy or a webhook-side failure. On a write failure the job
+    // stays pending for a bounded retry with no reply yet, and only out of
+    // budget does it close with a neutral acknowledgment that promises nothing.
     if (explicitStop || dncReview === "flagged") {
-      let persisted = dncReview === "flagged";
-      if (!persisted && fromE164) {
-        // The classifier disagreed ("clear") or the route could not be
-        // reached ("failed"/"skipped"): the deterministic match outranks
-        // both, so apply locally instead of trusting the model.
+      // Both records, then the reply. A review that already flagged wrote
+      // the do-not-contact flag but not the carrier opt-out; the opt-out
+      // still has to land before the confirmation, or later automated
+      // sends that only check sms_is_opted_out would keep going.
+      let optOutOk = false;
+      let dncOk = dncReview === "flagged";
+      if (fromE164) {
         try {
           const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
             p_business_id: job.business_id,
@@ -1447,20 +1448,24 @@ serve(async (req: Request) => {
           if (optErr) {
             console.error("sms_set_opt_out (worker explicit stop)", optErr);
           } else {
-            const applied = await applyDoNotContact(supabase, {
-              businessId: job.business_id,
-              phoneE164: fromE164,
-              source: "sms",
-              sourceId: job.id,
-              quote: userText,
-              reason: "asked not to be contacted"
-            });
-            persisted = applied.ok;
+            optOutOk = true;
+            if (!dncOk) {
+              const applied = await applyDoNotContact(supabase, {
+                businessId: job.business_id,
+                phoneE164: fromE164,
+                source: "sms",
+                sourceId: job.id,
+                quote: userText,
+                reason: "asked not to be contacted"
+              });
+              dncOk = applied.ok;
+            }
           }
         } catch (err) {
           console.error("do_not_contact worker explicit stop", err);
         }
       }
+      const persisted = optOutOk && dncOk;
       if (!persisted && job.attempt_count < MAX_ATTEMPTS) {
         await supabase
           .from("sms_inbound_jobs")
