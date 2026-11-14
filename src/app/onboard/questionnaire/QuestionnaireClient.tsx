@@ -159,9 +159,12 @@ function QuestionnaireForm({
   const [form, setForm] = useState<FormData>(EMPTY_FORM);
   // handleAdvanceStep awaits the email check. The `form` value closed over
   // at click time would drop keystrokes typed while that request is in
-  // flight, then write the older industry and CRM back over them.
+  // flight, then write the older industry and CRM back over them. The ref
+  // is updated in an effect, not during render.
   const formRef = useRef(form);
-  formRef.current = form;
+  useEffect(() => {
+    formRef.current = form;
+  }, [form]);
   const [hydrated, setHydrated] = useState(false);
   // Country prefix for BARE phone digits ("+1" default; a typed "+" always
   // wins over it). Seeded after hydration: a +52 draft phone restores "+52",
