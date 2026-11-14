@@ -153,6 +153,15 @@ export type ActionRenderResult = {
   html: string;
   /** Base64 JPEG captured AFTER the actions, when the request asked for one. */
   screenshotBase64?: string;
+  /**
+   * List-page debug capture for a forEachLink loop: the screenshot and HTML
+   * source of the LIST page, taken before performForEach navigated away.
+   * Present only when the loop found nothing or any item failed, so a clean
+   * sweep pays no extra payload. Absent on an older render service.
+   */
+  screenshotBeforeBase64?: string;
+  /** List-page HTML source paired with `screenshotBeforeBase64`. */
+  pageSourceBefore?: string;
   /** Present only for a forEachLink loop; summarizes the per-item outcomes. */
   forEach?: ForEachSummary;
   /**
@@ -180,6 +189,12 @@ export function parseActionResponse(body: unknown, requestedUrl: string): Action
   const html = typeof b.html === "string" ? b.html : "";
   const screenshotBase64 =
     typeof b.screenshotBase64 === "string" && b.screenshotBase64 ? b.screenshotBase64 : undefined;
+  const screenshotBeforeBase64 =
+    typeof b.screenshotBeforeBase64 === "string" && b.screenshotBeforeBase64
+      ? b.screenshotBeforeBase64
+      : undefined;
+  const pageSourceBefore =
+    typeof b.pageSourceBefore === "string" && b.pageSourceBefore ? b.pageSourceBefore : undefined;
   const forEach = parseForEach(b.forEach);
   const actionStartedAt =
     typeof b.actionStartedAt === "string" && b.actionStartedAt.trim()
@@ -191,6 +206,8 @@ export function parseActionResponse(body: unknown, requestedUrl: string): Action
     text,
     html,
     ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(screenshotBeforeBase64 ? { screenshotBeforeBase64 } : {}),
+    ...(pageSourceBefore ? { pageSourceBefore } : {}),
     ...(forEach ? { forEach } : {}),
     ...(actionStartedAt ? { actionStartedAt } : {})
   };
