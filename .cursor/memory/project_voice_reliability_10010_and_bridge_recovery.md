@@ -28,6 +28,24 @@ Each inbound call re-reads the heartbeat: forward to
 `business_telnyx_settings.forward_to_e164`, or reject with USER_BUSY so
 carrier voicemail can take it. No reservation on those paths.
 
+A bridge that has never heartbeated is not a stale incident while
+`provisioning_jobs.status` is `queued` or `running`. That row is the
+orchestrator's own "still provisioning" flag: it stays open until
+`orchestrateProvisioning` returns, which is after remote deploy. The
+2026-11-12 JBB Healthcare page (`9b72a870-f1a3-4b38-a448-93378da3d952`)
+fired at "bridge stale (last: never)" while deploy was still in progress
+and the VM was already running. The health cron drops that case before
+the `voice_bridge_stale` error log, the ops email, and auto-recovery.
+It does not write an outage telemetry row, so the later first heartbeat
+does not send a recovery mail. A heartbeat that exists and is older than
+300 seconds is still paged during provisioning. After the job is
+`succeeded`, `failed`, or missing, a never-heartbeated bridge is paged.
+A failed read of `provisioning_jobs` does not suppress: the cron pages.
+The admin `POST /api/provisioning` route writes that same signup job
+before it runs, and closes over the request's owner email and phone
+because those are not job columns. Signup, the watchdog, size migration,
+and term renewal already did.
+
 Auto-recovery waits for **2 consecutive** `voice_bridge_stale` rows (about 10
 minutes; a prior row within 12 minutes still counts). Then it reads Hostinger
 state. The Edge function does not have `HOSTINGER_API_TOKEN` (that secret
