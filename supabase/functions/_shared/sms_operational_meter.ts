@@ -306,10 +306,13 @@ export async function sendQuotaReservedSms(
       reason: reserve?.reason ?? "sms_reserve_failed"
     };
   }
+  // The release refunds this charge. A blank id is left off the call.
+  const chargeId = typeof reserve.charge_id === "string" ? reserve.charge_id : "";
   const outcome: OperationalMeterOutcome = {
     counted: true,
     detail: reserve.source ?? "plan",
-    textUnits: units
+    textUnits: units,
+    ...(chargeId ? { chargeId } : {})
   };
   let send: Awaited<ReturnType<typeof telnyxSendSms>>;
   try {
