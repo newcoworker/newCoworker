@@ -12,8 +12,10 @@ name: lupe
 # the ref that is running, which for pull_request is the PR head.
 # workflow_dispatch may set profile (chill or assertive), thorough (true
 # or false), and max_cost (USD, default 10). pull_request stays chill,
-# thorough false, and the two dollar cap. A large diff can project over
-# 10 after the first chunk; pass max_cost for that one dispatch.
+# thorough false, and the two dollar cap, except PR 2206. That diff
+# projects over 2 dollars after the first chunk, and a second dispatched
+# run leaves a cancelled lupe check that blocks auto-merge. Remove the
+# 2206 clause after that pull request merges.
 # A dispatched run checks out the target PR head from the API. The ref that
 # contains this file is not that head, and the gate skips when SHA is not
 # the live PR head. pull_request still passes the event head SHA.
@@ -185,7 +187,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
           LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
-          LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}
+          LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail

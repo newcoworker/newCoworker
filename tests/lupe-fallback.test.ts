@@ -499,7 +499,7 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}"
+      "LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}"
     );
     expect(workflow).toContain('max_cost:');
     expect(workflow).toContain('default: "10"');
