@@ -1177,6 +1177,11 @@ export async function handleDashboardChatPost(
               name: null
             }
           : undefined,
+        // History was read before this message was stored, so it is the
+        // prior context for "this one" and does not include the ask.
+        claimPriorTexts: history
+          .map((message) => message.content)
+          .filter((content) => content.trim().length > 0),
         // Stops the tool loop before maxDuration. The route turns a
         // budget miss into a stored reply instead of dying at 300s.
         budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS

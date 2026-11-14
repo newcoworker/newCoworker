@@ -1264,6 +1264,124 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     });
   });
 
+  it("records Amy's Elfy Potter claim and the natural assignment wordings", async () => {
+    const claimLead = vi.fn(async () => ({
+      ok: true,
+      message: "Elfy Potter is now assigned to Jason Lane."
+    }));
+    const chatStep = vi.fn();
+    const roster = async () => [
+      { id: "jason", name: "Jason Lane", phone_e164: "+16025550102", active: true }
+    ];
+    const caller = {
+      role: "owner" as const,
+      email: "amy@example.com",
+      phoneE164: "+16025550100",
+      name: "Amy"
+    };
+    for (const [userMessage, lead, teammateName] of [
+      ["[SMS from owner] Jason is claiming the lead Elfy Potter", "Elfy Potter", "Jason"],
+      ["assign Elfy to Jason", "Elfy", "Jason"],
+      ["Jason is taking Elfy", "Elfy", "Jason"],
+      ["Please assign the lead ELFY to Jason.", "ELFY", "Jason"]
+    ] as const) {
+      claimLead.mockClear();
+      const res = await runInlineChatTurn(
+        baseArgs({ userMessage, claimCaller: caller }),
+        { chatStep, claimLead, listClaimRoster: roster }
+      );
+      expect(claimLead).toHaveBeenCalledWith(
+        expect.objectContaining({ lead, teammateName, businessId: BIZ })
+      );
+      expect(res.ok).toBe(true);
+    }
+    expect(chatStep).not.toHaveBeenCalled();
+  });
+
+  it("resolves 'Jason's got this one' from the prior text, and asks when that text does not name one lead", async () => {
+    const claimLead = vi.fn(async () => ({
+      ok: true,
+      message: "Elfy Potter is now assigned to Jason Lane."
+    }));
+    const chatStep = vi.fn();
+    const roster = async () => [
+      { id: "jason", name: "Jason Lane", phone_e164: "+16025550102", active: true }
+    ];
+    const caller = {
+      role: "owner" as const,
+      email: "amy@example.com",
+      phoneE164: "+16025550100",
+      name: "Amy"
+    };
+    const resolved = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "Jason's got this one",
+        claimCaller: caller,
+        claimPriorTexts: [
+          'New text reply from Elfy Potter: "Today if possible"'
+        ]
+      }),
+      { chatStep, claimLead, listClaimRoster: roster }
+    );
+    expect(chatStep).not.toHaveBeenCalled();
+    expect(claimLead).toHaveBeenCalledWith(
+      expect.objectContaining({ lead: "Elfy Potter", teammateName: "Jason" })
+    );
+    expect(resolved.ok).toBe(true);
+
+    claimLead.mockClear();
+    const omitted = await runInlineChatTurn(
+      baseArgs({ userMessage: "Jason's got this one", claimCaller: caller }),
+      { chatStep, claimLead, listClaimRoster: roster }
+    );
+    expect(omitted.ok).toBe(true);
+    if (omitted.ok) expect(omitted.content).toContain("Which lead?");
+
+    for (const claimPriorTexts of [
+      [] as string[],
+      ["Elfy Potter or Collin W are both waiting"]
+    ]) {
+      const asked = await runInlineChatTurn(
+        baseArgs({
+          userMessage: "Jason's got this one",
+          claimCaller: caller,
+          claimPriorTexts
+        }),
+        { chatStep, claimLead, listClaimRoster: roster }
+      );
+      expect(asked.ok).toBe(true);
+      if (asked.ok) expect(asked.content).toContain("Which lead?");
+    }
+    expect(claimLead).not.toHaveBeenCalled();
+    expect(chatStep).not.toHaveBeenCalled();
+  });
+
+  it("lets the model answer a 'got this one' sentence whose subject is not on the roster", async () => {
+    const claimLead = vi.fn();
+    const chatStep = vi.fn(async () => textStep("Tell me more about that."));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "Bob's got this one",
+        claimCaller: {
+          role: "owner",
+          email: "amy@example.com",
+          phoneE164: "+16025550100",
+          name: "Amy"
+        }
+      }),
+      {
+        chatStep,
+        claimLead,
+        listClaimRoster: async () => [
+          { id: "jason", name: "Jason Lane", phone_e164: "+16025550102", active: true }
+        ]
+      }
+    );
+    expect(claimLead).not.toHaveBeenCalled();
+    expect(chatStep).toHaveBeenCalled();
+    expect(res.ok).toBe(true);
+  });
+
   it("answers honestly when the claim command throws", async () => {
     const chatStep = vi.fn();
     for (const failure of ["roster down", new Error("roster down")]) {
