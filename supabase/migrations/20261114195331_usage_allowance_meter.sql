@@ -258,9 +258,12 @@ $function$;
 
 -- grants: none (sms_meter_position): security definer helper, called only from the allowance meter
 -- Position of the current SMS window. untracked is date-bucket usage that
--- has no charge (older sends, or a seeded daily_usage row). Charges on the
--- anchor morning belong to the previous window and are removed from this
--- one even though their usage_date equals the new window's date.
+-- has no charge (older sends, or a seeded daily_usage row). The end date is
+-- included because the hours before the anchor on the renewal date are still
+-- this window. Timestamp filters then keep only charges inside
+-- [window_start, window_end). Charges on the anchor morning of the start
+-- date belong to the previous window and are removed from this one even
+-- though their usage_date equals the new window's date.
 create or replace function public.sms_meter_position(p_business_id uuid)
 returns jsonb
 language plpgsql
@@ -294,7 +297,7 @@ begin
   from public.daily_usage du
   where du.business_id = p_business_id
     and du.usage_date >= v_start_date
-    and du.usage_date < v_end_date;
+    and du.usage_date <= v_end_date;
 
   select
     coalesce(sum(c.units), 0),
@@ -316,7 +319,7 @@ begin
     and c.resource = 'sms'
     and c.status = 'settled'
     and (c.created_at at time zone 'utc')::date >= v_start_date
-    and (c.created_at at time zone 'utc')::date < v_end_date;
+    and (c.created_at at time zone 'utc')::date <= v_end_date;
 
   return jsonb_build_object(
     'window_start', v_start,

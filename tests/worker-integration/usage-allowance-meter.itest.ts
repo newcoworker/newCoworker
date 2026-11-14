@@ -323,6 +323,70 @@ describe("usage allowance meter (SQL)", () => {
     expect(Number((data as { sent_units: number }).sent_units)).toBe(4);
   });
 
+  it("counts the renewal-morning charge and ignores the hour after the anchor", async () => {
+    const id = await makeStarter("Allowance renewal morning");
+    const anchor = new Date(Date.UTC(2026, 9, 18, 15, 0, 0));
+    const { error: subErr } = await db.from("subscriptions").insert({
+      id: randomUUID(),
+      business_id: id,
+      tier: "starter",
+      status: "active",
+      stripe_subscription_id: `sub_${randomUUID()}`,
+      stripe_current_period_start: anchor.toISOString()
+    });
+    if (subErr) throw new Error(subErr.message);
+
+    const mid = new Date(Date.UTC(2026, 9, 20, 12, 0, 0)).toISOString();
+    const renewalMorning = new Date(Date.UTC(2026, 10, 18, 10, 0, 0)).toISOString();
+    const afterAnchor = new Date(Date.UTC(2026, 10, 18, 16, 0, 0)).toISOString();
+    const { error: chargeErr } = await db.from("usage_meter_charges").insert([
+      {
+        business_id: id,
+        resource: "sms",
+        created_at: mid,
+        window_start: anchor.toISOString(),
+        units: 3,
+        plan_units: 3,
+        overage_units: 0,
+        grant_debits: [],
+        source: "reserve",
+        status: "settled"
+      },
+      {
+        business_id: id,
+        resource: "sms",
+        created_at: renewalMorning,
+        window_start: anchor.toISOString(),
+        units: 7,
+        plan_units: 7,
+        overage_units: 0,
+        grant_debits: [],
+        source: "reserve",
+        status: "settled"
+      },
+      {
+        business_id: id,
+        resource: "sms",
+        created_at: afterAnchor,
+        window_start: new Date(Date.UTC(2026, 10, 18, 15, 0, 0)).toISOString(),
+        units: 9,
+        plan_units: 9,
+        overage_units: 0,
+        grant_debits: [],
+        source: "reserve",
+        status: "settled"
+      }
+    ]);
+    if (chargeErr) throw new Error(chargeErr.message);
+
+    const { data, error } = await db.rpc("usage_allowance_snapshot", {
+      p_business_id: id,
+      p_resource: "sms"
+    });
+    expect(error).toBeNull();
+    expect(Number((data as { sent_units: number }).sent_units)).toBe(10);
+  });
+
   it("pays prior AI overflow before the new pack raises the cap, and purchased credit does not expire", async () => {
     const id = await seedBusiness(db, "Allowance chat paydown");
     const windowStart = new Date(Date.now() - 5 * 24 * 3600 * 1000);

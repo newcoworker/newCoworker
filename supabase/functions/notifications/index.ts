@@ -1027,7 +1027,13 @@ serve(async (req: Request) => {
         if (recovered?.ok) reserve = recovered;
       }
       if (reserve?.ok) {
-        smsMeter = { counted: true, detail: reserve.source ?? "plan", textUnits: units };
+        const chargeId = typeof reserve.charge_id === "string" ? reserve.charge_id : "";
+        smsMeter = {
+          counted: true,
+          detail: reserve.source ?? "plan",
+          textUnits: units,
+          ...(chargeId ? { chargeId } : {})
+        };
       } else {
         smsMeter = {
           counted: false,
