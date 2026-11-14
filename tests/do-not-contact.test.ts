@@ -1070,6 +1070,10 @@ describe("stopReplyText", () => {
   it("names no removal when persistence failed", () => {
     expect(stopReplyText(false)).toBe(DO_NOT_CONTACT_NEUTRAL_ACK);
     expect(stopReplyText(false)).not.toMatch(/remov|unsubscrib|opted out|opt-out/i);
+    expect(stopReplyText(false, "es")).toBe(
+      "Gracias por avisarnos. He pasado su solicitud al equipo."
+    );
+    expect(stopReplyText(false, "es")).not.toMatch(/remov|unsubscrib|opted out|opt-out/i);
   });
 });
 
