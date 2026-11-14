@@ -9,6 +9,7 @@ import {
   attachLikelyCauses,
   computeStaleBridges,
   computeStuckSettlements,
+  dropNeverHeartbeatWhileProvisioning,
   attachVmPowerToStaleBridges,
   countBoxRows,
   countCentralRows,
@@ -165,6 +166,220 @@ describe("computeStaleBridges", () => {
     ];
     const out = computeStaleBridges(rows, NOW_MS, 300);
     expect(out.map((b) => b.business_id)).toEqual(["biz-unmuted", "biz-null-mute"]);
+  });
+});
+
+describe("dropNeverHeartbeatWhileProvisioning", () => {
+  const jbb = "9b72a870-f1a3-4b38-a448-93378da3d952";
+
+  function neverRow(businessId: string) {
+    return {
+      business_id: businessId,
+      bridge_last_heartbeat_at: null as string | null,
+      telnyx_connection_id: `conn-${businessId}`
+    };
+  }
+
+  it("does not page or email a never-heartbeat while the provisioning job is still open, and does not recover it later", async () => {
+    const never = computeStaleBridges([neverRow(jbb)], NOW_MS, 300);
+    expect(never).toEqual([
+      { business_id: jbb, bridge_last_heartbeat_at: null, age_seconds: -1 }
+    ]);
+    const load = vi.fn(async () => new Map([[jbb, "running"]]));
+    const pageable = await dropNeverHeartbeatWhileProvisioning(never, load);
+    expect(pageable).toEqual([]);
+    expect(load).toHaveBeenCalledWith([jbb]);
+
+    const during = planVoiceHealthEmails({
+      nowMs: NOW_MS,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: pageable,
+      stuck: [],
+      history: [],
+      bridgeRows: [{ business_id: jbb, bridge_last_heartbeat_at: null, business_name: "JBB Healthcare, LLC" }]
+    });
+    expect(during).toEqual([]);
+
+    const heartbeat = new Date(NOW_MS + 3 * 60 * 1000).toISOString();
+    const after = planVoiceHealthEmails({
+      nowMs: NOW_MS + 4 * 60 * 1000,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [],
+      bridgeRows: [
+        {
+          business_id: jbb,
+          bridge_last_heartbeat_at: heartbeat,
+          business_name: "JBB Healthcare, LLC"
+        }
+      ]
+    });
+    expect(after).toEqual([]);
+  });
+
+  it("treats a queued job the same as a running one, and still pages every other status", async () => {
+    const heartbeat = new Date(NOW_MS - 600_000).toISOString();
+    const rows = [
+      neverRow("queued"),
+      neverRow("running"),
+      neverRow("succeeded"),
+      neverRow("failed"),
+      neverRow("absent"),
+      neverRow("blank"),
+      neverRow("bogus"),
+      {
+        business_id: "stale-while-open",
+        bridge_last_heartbeat_at: heartbeat,
+        telnyx_connection_id: "conn-stale"
+      }
+    ];
+    const stale = computeStaleBridges(rows, NOW_MS, 300);
+    const load = vi.fn(
+      async () =>
+        new Map<string, string | null>([
+          ["queued", "queued"],
+          ["running", "running"],
+          ["succeeded", "succeeded"],
+          ["failed", "failed"],
+          ["blank", null],
+          ["bogus", "paused"],
+          ["stale-while-open", "running"]
+        ])
+    );
+    const pageable = await dropNeverHeartbeatWhileProvisioning(stale, load);
+    expect(pageable.map((bridge) => bridge.business_id)).toEqual([
+      "succeeded",
+      "failed",
+      "absent",
+      "blank",
+      "bogus",
+      "stale-while-open"
+    ]);
+    expect(load).toHaveBeenCalledWith([
+      "queued",
+      "running",
+      "succeeded",
+      "failed",
+      "absent",
+      "blank",
+      "bogus"
+    ]);
+    expect(formatStaleBridgeLogMessage(pageable[0])).toContain("last: never");
+
+    const opened = planVoiceHealthEmails({
+      nowMs: NOW_MS,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: pageable.filter((bridge) => bridge.business_id === "succeeded"),
+      stuck: [],
+      history: [],
+      bridgeRows: [
+        {
+          business_id: "succeeded",
+          bridge_last_heartbeat_at: null,
+          business_name: "JBB Healthcare, LLC"
+        }
+      ]
+    });
+    expect(opened).toHaveLength(1);
+    expect(opened[0].kind).toBe("outage");
+    const record = opened[0].kind === "outage" ? outageAlertTelemetry(opened[0].records[0]) : null;
+    expect(record?.payload.heartbeat_at).toBeNull();
+
+    const recoveredAt = new Date(NOW_MS + 6 * 60 * 1000).toISOString();
+    const recovered = planVoiceHealthEmails({
+      nowMs: NOW_MS + 6 * 60 * 1000,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [
+        {
+          event_type: record?.event ?? "",
+          created_at: new Date(NOW_MS).toISOString(),
+          payload: record?.payload
+        }
+      ],
+      bridgeRows: [
+        {
+          business_id: "succeeded",
+          bridge_last_heartbeat_at: recoveredAt,
+          business_name: "JBB Healthcare, LLC"
+        }
+      ]
+    });
+    expect(recovered.map((mail) => mail.kind)).toEqual(["recovered"]);
+
+    const staleAfter = computeStaleBridges(
+      [
+        {
+          business_id: "succeeded",
+          bridge_last_heartbeat_at: heartbeat,
+          telnyx_connection_id: "conn-succeeded"
+        }
+      ],
+      NOW_MS,
+      300
+    );
+    const stillStale = await dropNeverHeartbeatWhileProvisioning(
+      staleAfter,
+      async () => new Map([["succeeded", "succeeded"]])
+    );
+    const staleMail = planVoiceHealthEmails({
+      nowMs: NOW_MS,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: stillStale,
+      stuck: [],
+      history: [],
+      bridgeRows: [
+        {
+          business_id: "succeeded",
+          bridge_last_heartbeat_at: heartbeat,
+          business_name: "JBB Healthcare, LLC"
+        }
+      ]
+    });
+    expect(stillStale).toHaveLength(1);
+    expect(staleMail.map((mail) => mail.kind)).toEqual(["outage"]);
+  });
+
+  it("pages a never-heartbeat when the provisioning ledger cannot be read", async () => {
+    const never = computeStaleBridges([neverRow(jbb)], NOW_MS, 300);
+    const pageable = await dropNeverHeartbeatWhileProvisioning(never, async () => null);
+    expect(pageable).toEqual(never);
+    const mailed = planVoiceHealthEmails({
+      nowMs: NOW_MS,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: pageable,
+      stuck: [],
+      history: [],
+      bridgeRows: [{ business_id: jbb, bridge_last_heartbeat_at: null }]
+    });
+    expect(mailed.map((mail) => mail.kind)).toEqual(["outage"]);
+  });
+
+  it("does not read the ledger when every stale bridge has heartbeated before", async () => {
+    const heartbeat = new Date(NOW_MS - 600_000).toISOString();
+    const stale = computeStaleBridges(
+      [
+        {
+          business_id: jbb,
+          bridge_last_heartbeat_at: heartbeat,
+          telnyx_connection_id: "conn"
+        }
+      ],
+      NOW_MS,
+      300
+    );
+    const load = vi.fn(async () => new Map([[jbb, "running"]]));
+    const pageable = await dropNeverHeartbeatWhileProvisioning(stale, load);
+    expect(pageable).toEqual(stale);
+    expect(load).not.toHaveBeenCalled();
   });
 });
 
@@ -1691,8 +1906,13 @@ describe("voice health cron stays on the auto-recovery path", () => {
   it("plans recovery before it writes this sweep's stale row, and mails per outage", () => {
     const recover = handler.indexOf("runStaleBridgeRecoveries");
     const staleLog = handler.indexOf('event: "voice_bridge_stale"');
+    const drop = handler.indexOf("await dropNeverHeartbeatWhileProvisioning(");
     expect(recover).toBeGreaterThan(-1);
     expect(staleLog).toBeGreaterThan(recover);
+    expect(drop).toBeGreaterThan(-1);
+    expect(drop).toBeLessThan(staleLog);
+    expect(handler).toContain('from("provisioning_jobs")');
+    expect(handler).toContain("provisioning_jobs select failed");
     expect(handler).toContain("planVoiceHealthEmails");
     expect(handler).toContain("loadBridgeActivityCounts");
     expect(handler).toContain("also_close");
