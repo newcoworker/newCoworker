@@ -99,6 +99,26 @@ describe("buildCustomerPreamble", () => {
     expect(out).not.toContain("Pinned notes");
   });
 
+  it("does not turn a business label into a first name", () => {
+    for (const display_name of ["A & A", "Top Choice Roofing LLC"]) {
+      const out = buildCustomerPreamble({
+        memory: {
+          customer_e164: CUSTOMER,
+          display_name,
+          summary_md: null,
+          pinned_md: null,
+          total_interaction_count: 1,
+          last_channel: "sms",
+          last_interaction_at: "2026-11-01T15:00:00Z"
+        }
+      });
+      expect(out).toContain(`The saved name "${display_name}"`);
+      expect(out).toContain("Hi there");
+      expect(out).not.toContain('Address this person as "A"');
+      expect(out).not.toContain('Address this person as "Top"');
+    }
+  });
+
   it("addresses multi-word stored names by the politely-cased FIRST name (Truly, Jul 21 2026)", () => {
     // The SMS assistant parroted "shabir gulamhussein lukmanji" verbatim in
     // 9 of 12 replies, the preamble now instructs the first name, cased,
@@ -147,6 +167,10 @@ describe("buildCustomerPreamble", () => {
       expect(politeFirstName("McKenna Reyes")).toBe("McKenna");
       expect(politeFirstName("  ana cruz ")).toBe("Ana");
       expect(politeFirstName("   ")).toBe("");
+      expect(politeFirstName("Mary-Jane Watson")).toBe("Mary-Jane");
+      expect(politeFirstName("José García")).toBe("José");
+      expect(politeFirstName("A & A")).toBe("");
+      expect(politeFirstName("Top Choice Roofing")).toBe("");
     });
   });
 
