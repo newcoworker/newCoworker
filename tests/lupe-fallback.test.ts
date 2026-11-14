@@ -491,7 +491,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).not.toContain("AUTHORIZATION");
     expect(workflow).toContain("INPUT_PROVIDER=anthropic");
     // pull_request falls through to chill, thorough false, and $2.
-    // workflow_dispatch uses the inputs and a $10 cap.
+    // workflow_dispatch uses the inputs. max_cost defaults to 10.
     expect(workflow).toContain(
       "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
     );
@@ -499,8 +499,10 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
+      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}"
     );
+    expect(workflow).toContain('max_cost:');
+    expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
     // Dispatch resolves the target PR head. pull_request keeps the event SHA
