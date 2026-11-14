@@ -231,6 +231,22 @@ describe("the surface's own configuration is what gets applied", () => {
     });
   });
 
+  it("passes earlier messages as claim context and leaves out the one being answered", async () => {
+    await runOwnerSurfaceTurn(
+      args({
+        history: [
+          { role: "user", content: 'New text reply from Elfy Potter: "Today if possible"' },
+          { role: "assistant", content: "Got it." },
+          { role: "user", content: "Jason's got this one" }
+        ]
+      })
+    );
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].claimPriorTexts).toEqual([
+      'New text reply from Elfy Potter: "Today if possible"',
+      "Got it."
+    ]);
+  });
+
   it("files flow edits against the speaker's channel identity", async () => {
     await runOwnerSurfaceTurn(args({ speakerRef: "+15555550129" }));
     expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].flowEditActor).toBe("+15555550129");
