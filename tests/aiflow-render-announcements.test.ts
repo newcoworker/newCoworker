@@ -639,6 +639,57 @@ describe("dismissReferralExchangeAnnouncements", () => {
   });
 });
 
+describe("the forEachLink loop captures the list page before navigating away", () => {
+  const server = readFileSync(new URL("../vps/aiflow-render/server.mjs", import.meta.url), "utf8");
+  const start = server.indexOf("async function respondWithActions(");
+  const fnBody = server.slice(start, server.indexOf("POST /pdf", start));
+  const branchStart = fnBody.indexOf("if (forEachLink) {");
+  const branch = fnBody.slice(branchStart, fnBody.indexOf("// When debug capture is on", branchStart));
+
+  it("imports the overlay dismisser into the render service", () => {
+    const impEnd = server.indexOf('from "./actions.mjs"');
+    expect(impEnd).toBeGreaterThan(-1);
+    expect(server.slice(impEnd - 500, impEnd)).toContain("dismissBlockingOverlays");
+  });
+
+  it("dismisses a blocking modal before capturing the list page", () => {
+    // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) over
+    // the list page would otherwise be the debug screenshot instead of the
+    // list, and every per-item click would pay the interception retry.
+    // The dismisser only ever clicks safelisted close/agreement controls,
+    // so this cannot advance a wizard the list page opened on purpose.
+    const dismissAt = branch.indexOf("await dismissBlockingOverlays(page)");
+    const shotAt = branch.indexOf("captureScreenshot(page)");
+    expect(dismissAt).toBeGreaterThan(-1);
+    expect(shotAt).toBeGreaterThan(dismissAt);
+  });
+
+  it("captures the list-page screenshot and source before performForEach navigates away", () => {
+    const shotAt = branch.indexOf("const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;");
+    const srcAt = branch.indexOf("const beforeSource = wantListDebug ? await capturePageSource(page) : null;");
+    const loopAt = branch.indexOf("await performForEach(page, forEachLink, actions, forEachMatch)");
+    expect(shotAt).toBeGreaterThan(-1);
+    expect(srcAt).toBeGreaterThan(shotAt);
+    expect(loopAt).toBeGreaterThan(srcAt);
+  });
+
+  it("returns the list-page evidence when the loop found nothing or any item failed", () => {
+    expect(branch).toContain("const listDebug = fe.items === 0 || fe.failed > 0;");
+    expect(branch).toContain("html: listDebug && beforeSource ? beforeSource : \"\"");
+    expect(branch).toContain("...(beforeBase64 && listDebug ? { screenshotBeforeBase64: beforeBase64 } : {})");
+    expect(branch).toContain("...(beforeSource && listDebug ? { pageSourceBefore: beforeSource } : {})");
+  });
+
+  it("captures only when debug or a screenshot was asked for, so clean sweeps pay nothing extra", () => {
+    expect(branch).toContain("const wantListDebug = wantDebug || wantScreenshot;");
+    // The before fields ride the diagnostic flag only: a clean sweep
+    // returns no list capture.
+    expect(branch.indexOf("screenshotBeforeBase64")).toBeGreaterThan(
+      branch.indexOf("const listDebug")
+    );
+  });
+});
+
 describe("the lead screenshot path dismisses before it captures", () => {
   const server = readFileSync(new URL("../vps/aiflow-render/server.mjs", import.meta.url), "utf8");
   const redeploy = readFileSync(
