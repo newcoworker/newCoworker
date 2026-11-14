@@ -118,6 +118,50 @@ describe("resolveCallAlert", () => {
     expect(resolved).toEqual({ kind: "text", text: SPOKEN });
   });
 
+  it("does not let a later hello hide an earlier call where they asked for something", () => {
+    const askedAt = NOW - 30 * 60 * 1000;
+    const helloAt = askedAt + 8 * 60 * 1000;
+    const resolved = resolveCallAlert(
+      [
+        call({
+          id: "hello",
+          startedAt: at(helloAt),
+          summary: "The caller said hello and hung up.",
+          summarizedAt: at(helloAt + 60_000),
+          callerTurns: ["Hello?"]
+        }),
+        call({
+          id: "asked",
+          startedAt: at(askedAt),
+          summary: SPOKEN,
+          summarizedAt: at(askedAt + 60_000),
+          callerTurns: ["Please call me back about selling the house"]
+        })
+      ],
+      NOW
+    );
+    expect(resolved).toEqual({ kind: "text", text: SPOKEN });
+  });
+
+  it("still quotes a hello when that is all the caller said", () => {
+    const started = NOW - 20 * 60 * 1000;
+    const resolved = resolveCallAlert(
+      [
+        call({
+          id: "only-hello",
+          startedAt: at(started),
+          summarizedAt: at(started + 60_000),
+          summary: null,
+          callerTurns: ["Hello?"]
+        })
+      ],
+      NOW
+    );
+    expect(resolved.kind).toBe("text");
+    if (resolved.kind !== "text") return;
+    expect(resolved.text).toContain("Hello?");
+  });
+
   it("uses the caller's words when the sweep has not written a summary", () => {
     const started = NOW - 30 * 60 * 1000;
     const resolved = resolveCallAlert(

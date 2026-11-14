@@ -94,8 +94,18 @@ function clipAlertSentence(text: string): string {
   return `${trimmed.slice(0, ALERT_CALL_TEXT_MAX - 3).trimEnd()}...`;
 }
 
+function wordCount(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+/** Any caller words, including a bare hello. Enough to stop waiting on the sweep. */
 function callerSpoke(call: AlertCall): boolean {
-  return pickCallerHighlights(call.callerTurns, 3).length > 0;
+  return call.callerTurns.some((turn) => turn.trim().length > 0);
+}
+
+/** More than a greeting. A later "Hello?" must not hide an earlier real ask. */
+function callerAsked(call: AlertCall): boolean {
+  return call.callerTurns.some((turn) => wordCount(turn) > 2);
 }
 
 function textFromCall(call: AlertCall): string {
@@ -125,8 +135,9 @@ export function callSummaryPending(call: AlertCall, nowMs: number): boolean {
  * Inbound only: an outbound cadence summary is what we said, not what they
  * asked. The newest inbound call wins when the caller spoke or it is the
  * only record. A silent redial inside the burst yields to the earlier call
- * where they actually talked. A call that is still open, with nothing
- * written yet, waits.
+ * where they actually talked. A later "Hello?" is a greeting, not that ask.
+ * A call that is still open, with nothing written yet, waits, unless an
+ * earlier call in the same burst already has the ask.
  */
 function startedMs(call: AlertCall): number | null {
   if (!call.startedAt) return null;
@@ -149,14 +160,16 @@ export function resolveCallAlert(calls: readonly AlertCall[], nowMs: number): Ca
   if (inbound.length === 0) return { kind: "fallback" };
 
   const newest = inbound[0];
-  if (callSummaryPending(newest.call, nowMs)) {
+  const burst = inbound.filter((item) => newest.started - item.started <= CALL_ALERT_BURST_MS);
+  const earlierAsk = burst.some((item) => item !== newest && callerAsked(item.call));
+  if (callSummaryPending(newest.call, nowMs) && !earlierAsk) {
     return { kind: "wait", resumeAtMs: nowMs + CALL_ALERT_POLL_MS };
   }
 
-  const burst = inbound.filter((item) => newest.started - item.started <= CALL_ALERT_BURST_MS);
   const chosen =
-    burst.find((item) => callerSpoke(item.call)) ??
-    burst.find((item) => Boolean(item.call.summary?.trim()));
+    burst.find((item) => callerAsked(item.call)) ??
+    burst.find((item) => Boolean(item.call.summary?.trim())) ??
+    burst.find((item) => callerSpoke(item.call));
   if (!chosen) return { kind: "fallback" };
   return { kind: "text", text: textFromCall(chosen.call) };
 }
