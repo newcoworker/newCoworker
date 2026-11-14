@@ -4,6 +4,11 @@
  * Scheduled every 5 minutes by `schedule_voice_bridge_health_alerts.sql`.
  * Alerts on:
  *   - Stale bridge heartbeats (`business_telnyx_settings.bridge_last_heartbeat_at` > threshold).
+ *     A bridge that has never heartbeated is skipped while that tenant's
+ *     `provisioning_jobs` row is still queued or running. The VM and DID
+ *     can be ready before the voice bridge process starts. Once the job
+ *     leaves that state, a never-heartbeated bridge is paged. A skipped
+ *     check writes no outage row, so it does not send a recovery mail.
  *   - Stuck `voice_settlements` rows (`finalized_at IS NULL` with old `first_signal_at`).
  *
  * Always records a `voice_bridge_health_check` telemetry event.
@@ -51,6 +56,7 @@ import {
   attachVmPowerToStaleBridges,
   computeStaleBridges,
   computeStuckSettlements,
+  dropNeverHeartbeatWhileProvisioning,
   countBoxRows,
   countCentralRows,
   formatAlertEmailBody,
@@ -167,16 +173,40 @@ serve(async (req: Request) => {
     return new Response("select failed", { status: 500 });
   }
 
-  const staleBridges = computeStaleBridges(
-    (bridgeRows ?? []) as Array<{
-      business_id: string;
-      bridge_last_heartbeat_at: string | null;
-      telnyx_connection_id: string | null;
-      bridge_stale_alert_muted: boolean | null;
-      forward_to_e164: string | null;
-    }>,
-    nowMs,
-    bridgeStaleSeconds
+  // Drop a never-heartbeated bridge while its provisioning job is still
+  // open, before telemetry, recovery, the error log, and the email. A
+  // failed ledger read returns null and the bridge is paged.
+  const staleBridges = await dropNeverHeartbeatWhileProvisioning(
+    computeStaleBridges(
+      (bridgeRows ?? []) as Array<{
+        business_id: string;
+        bridge_last_heartbeat_at: string | null;
+        telnyx_connection_id: string | null;
+        bridge_stale_alert_muted: boolean | null;
+        forward_to_e164: string | null;
+      }>,
+      nowMs,
+      bridgeStaleSeconds
+    ),
+    async (businessIds) => {
+      const { data, error } = await supabase
+        .from("provisioning_jobs")
+        .select("business_id, status")
+        .in("business_id", businessIds);
+      if (error) {
+        console.error("provisioning_jobs select failed", error);
+        return null;
+      }
+      const statuses = new Map<string, string | null>();
+      for (const row of (data ?? []) as Array<{
+        business_id?: string;
+        status?: string | null;
+      }>) {
+        if (typeof row.business_id !== "string" || row.business_id.length === 0) continue;
+        statuses.set(row.business_id, typeof row.status === "string" ? row.status : null);
+      }
+      return statuses;
+    }
   );
   const stuckSettlements = computeStuckSettlements(
     (settleRows ?? []) as Array<{
