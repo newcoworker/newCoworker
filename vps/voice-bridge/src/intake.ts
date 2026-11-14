@@ -5,6 +5,7 @@
  */
 import { currentDateTimeLine } from "./datetime-line.js";
 import { applyStandardLeadHeader } from "./lead-alert-header.js";
+import { guardOwnerFacingAlertText } from "./owner-alert-text.js";
 import {
   END_CALL_STAY_SILENT,
   NO_INVENTED_CONTACT_LINE,
@@ -720,9 +721,12 @@ export function composeIntakeLeadSms(input: {
   }
   const text = lines.join("\n");
   const headed = input.runVars !== undefined ? applyStandardLeadHeader(text, input.runVars) : text;
+  // A captured field or briefing can still hold a flow reason code. Replace
+  // it before the length cap so a sliced token cannot leak through.
+  const guarded = guardOwnerFacingAlertText(headed);
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
-  const body = headed.length > budget ? headed.slice(0, budget) : headed;
+  const body = guarded.length > budget ? guarded.slice(0, budget) : guarded;
   return input.starFrame ? `${STAR_ROW}\n${body.trim()}\n${STAR_ROW}` : body;
 }
