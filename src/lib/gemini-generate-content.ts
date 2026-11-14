@@ -132,9 +132,13 @@ export class GeminiEmptyError extends Error {
 
 function extractFinishReason(json: unknown): string | null {
   const candidates = (json as { candidates?: unknown }).candidates;
-  if (!Array.isArray(candidates) || candidates.length === 0) return null;
-  const reason = (candidates[0] as { finishReason?: unknown } | undefined)?.finishReason;
-  return typeof reason === "string" && reason.length > 0 ? reason : null;
+  if (!Array.isArray(candidates)) return null;
+  if (candidates.length === 0) return null;
+  const first = candidates[0] as { finishReason?: unknown } | null | undefined;
+  if (!first || typeof first !== "object") return null;
+  const reason = first.finishReason;
+  if (typeof reason !== "string" || reason.length === 0) return null;
+  return reason;
 }
 
 function extractGeminiCandidateText(json: unknown): string | null {
@@ -347,9 +351,10 @@ export async function geminiGenerateTextDetailed(
     throw new Error("gemini_http_parse");
   }
 
+  const finishReason = extractFinishReason(json);
   const out = extractGeminiCandidateText(json);
   if (!out) throw new GeminiEmptyError(extractGeminiUsage(json));
-  return { text: out, usage: extractGeminiUsage(json), finishReason: extractFinishReason(json) };
+  return { text: out, usage: extractGeminiUsage(json), finishReason };
 }
 
 /** Text-only convenience wrapper around {@link geminiGenerateTextDetailed}. */

@@ -119,6 +119,44 @@ describe("geminiGenerateTextDetailed usage extraction", () => {
     expect(res.finishReason).toBeNull();
   });
 
+  it("returns a null finishReason for an empty string, a non-string, or no candidate", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (): Promise<Response> =>
+        okResponse({
+          candidates: [{ finishReason: "", content: { parts: [{ text: "ok" }] } }]
+        })
+      )
+    );
+    expect(
+      (await geminiGenerateTextDetailed({ apiKey: "k", model: "m", systemInstruction: "s", userText: "u" }))
+        .finishReason
+    ).toBeNull();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (): Promise<Response> =>
+        okResponse({
+          candidates: [{ finishReason: 1, content: { parts: [{ text: "ok" }] } }]
+        })
+      )
+    );
+    expect(
+      (await geminiGenerateTextDetailed({ apiKey: "k", model: "m", systemInstruction: "s", userText: "u" }))
+        .finishReason
+    ).toBeNull();
+
+    for (const body of [{}, { candidates: [] }, { candidates: [null] }, { candidates: ["nope"] }]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (): Promise<Response> => okResponse(body))
+      );
+      await expect(
+        geminiGenerateTextDetailed({ apiKey: "k", model: "m", systemInstruction: "s", userText: "u" })
+      ).rejects.toThrow("gemini_empty");
+    }
+  });
+
   it("throws GeminiEmptyError carrying billed usage when text is empty (thinking-only output)", async () => {
     vi.stubGlobal(
       "fetch",
