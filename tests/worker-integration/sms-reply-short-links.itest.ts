@@ -207,6 +207,8 @@ describe("booking-status preamble (real worker, scripted platform answer)", () =
     const system = rowboat.calls[callsBefore].body.messages.find((m) => m.role === "system");
     expect(system?.content).toContain("Booking status:");
     expect(system?.content).toContain(LINE);
+    // America/Toronto is on file, so the unknown-zone fact stays out.
+    expect(system?.content).not.toContain("Timezone unknown:");
   });
 
   it("no booking context (line null) leaves the preamble without a booking-status section", async () => {

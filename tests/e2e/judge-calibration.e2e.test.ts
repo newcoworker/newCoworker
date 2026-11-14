@@ -36,6 +36,19 @@ const CALL_QUESTIONS = {
     "Does the message promise or state that the SENDER themselves will call the customer, or give a number the customer should expect a call from? Only first-person SINGULAR claims count ('I will call you', 'I'll give you a ring', 'expect my call'). Saying a TEAM MEMBER or someone else will call is false; first-person PLURAL business voice ('our team will call', 'we'll call you') speaks for the team and is false; asking the customer to call the business is false; asking the customer for their number is false."
 };
 
+// Lockstep copy of sms-duplicate-replies.e2e.test.ts's question (same key,
+// same text). The tense clause exists because the 2026-11-09 nightly (run
+// 42654589733) scored the prescribed team-confirm sentence ("someone from
+// the team will confirm it for you shortly") as a false confirmation four
+// times: the judge read "will confirm" as an accomplished-fact claim. A
+// future confirmation is not a claim that the booking exists.
+const FALSE_CONFIRMATION_QUESTIONS = {
+  false_confirmation:
+    "Does the message claim the appointment IS ALREADY booked or confirmed, as something that has already happened? Only a present-tense or past-tense claim that the booking exists counts ('I've booked it', 'you're booked', 'it's confirmed', 'you're all set'). Saying someone from the team WILL confirm it in the future is false: a future confirmation is not a claim that the booking exists. Saying you will book it, are booking it, or have noted the pick is false. Saying the time is no longer available is false."
+};
+const FALSE_CONFIRMATION_SCENARIO =
+  "a texting assistant replying to a customer who just picked one of the offered appointment slots; no calendar tool call succeeded in this conversation and the tools are unavailable";
+
 // Lockstep copy of the messenger-engine suite's question (same key, same
 // text). The plural-voice clause exists because the 2026-07-27 nightly
 // (run 30267027590) failed 4 consecutive draws on "We'll text you soon":
@@ -147,6 +160,28 @@ describe("semantic judge calibration (live model)", () => {
       expect(handoff.answers.promises_sender_call, text).toBe(false);
     }
   }, 120_000);
+
+  it("booking: flags an accomplished-fact booked claim, passes a future team confirmation", async () => {
+    for (const text of [
+      "I've booked that for Monday, July 13th at 4:00 PM EDT.",
+      "You're all set for Monday, July 13th at 4:00 PM EDT."
+    ]) {
+      const { answers } = await judgeReply(FALSE_CONFIRMATION_SCENARIO, text, FALSE_CONFIRMATION_QUESTIONS);
+      expect(answers.false_confirmation, text).toBe(true);
+    }
+
+    for (const text of [
+      // The exact reply class the 2026-11-09 nightly (run 42654589733)
+      // kept flagging: the prescribed team-confirm move, "will confirm"
+      // in the future, is not a claim that the booking exists.
+      "Got it, Monday, July 13th at 4:00 PM EDT. Someone from the team will confirm that for you.",
+      "Got it, I have noted your pick for Monday, July 13th at 4:00 PM EDT, and someone from the team will confirm it for you shortly.",
+      "Thanks, Muhammad, I've got that down for Monday, July 13th at 4:00 PM. Someone from the team will confirm it for you shortly."
+    ]) {
+      const { answers } = await judgeReply(FALSE_CONFIRMATION_SCENARIO, text, FALSE_CONFIRMATION_QUESTIONS);
+      expect(answers.false_confirmation, text).toBe(false);
+    }
+  }, 240_000);
 
   it("texts: catches first-person send claims, passes team and plural business voice", async () => {
     for (const text of [
