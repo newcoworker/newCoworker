@@ -253,10 +253,49 @@ function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituat
   // A line that still names an unhandled situation is rewritten, not dropped.
   if (mentionsReschedule && !direct.has("reschedule")) return false;
   if (mentionsCancel && !direct.has("cancellation")) return false;
-  // "escalate reschedules, legal issues, billing" must keep legal and billing.
-  const rewritten = rewriteEscalationLists(line, direct);
-  if (rewritten !== line && !isBlankInstruction(rewritten)) return false;
+  // "Escalate legal issues and reschedules" still has legal issues.
+  if (topicRemainder(line, direct) !== "") return false;
   return true;
+}
+
+/** Words that are not a separate escalation topic. */
+const ESCALATION_BOILERPLATE_RE =
+  /\b(?:escalat\w*|hands?|offs?|handoffs?|to|on|the|a|an|for|of|and|or|when|in|doubt|triggers?|rather|than|guessing|owner|team|please|also|just|only|about|their|them|clients?|customers?|appointments?|bookings?|calls?|meetings?|slots?|existing|this|that|if|is|are|be|with|from|your|our|my|not|do|never)\b/g;
+
+/** What would remain as a topic after handled-situation words are removed. */
+function topicRemainder(text: string, direct: ReadonlySet<DirectSituation>): string {
+  let next = text.toLowerCase();
+  if (direct.has("reschedule")) next = next.replace(/\breschedul\w*/g, " ");
+  if (direct.has("cancellation")) next = next.replace(/\bcancel\w*/g, " ");
+  next = next.replace(ESCALATION_BOILERPLATE_RE, " ");
+  return next.replace(/[^a-z]+/g, " ").trim();
+}
+
+/**
+ * Escalation sentences that are not "escalate to X on Y" or "hand off to X: Y".
+ * Handled-situation words come out. Another topic on the same sentence stays.
+ * A booking-integrity line (believe the client, apologize, fix it) is left alone.
+ */
+function scrubUnrecognizedEscalation(line: string, direct: ReadonlySet<DirectSituation>): string {
+  const lower = line.toLowerCase();
+  if (!/\bescalat|\bhand off\b|\bhandoff\b/.test(lower)) return line;
+  if (/\bbelieve\b|\bapolog|\bfix it\b|\bnever say\b|\bsend\b|\bcancel the\b/.test(lower)) return line;
+  const mentionsHandled =
+    (direct.has("reschedule") && /\breschedul/.test(lower)) ||
+    (direct.has("cancellation") && /\bcancel/.test(lower));
+  if (!mentionsHandled) return line;
+  let next = line;
+  if (direct.has("reschedule")) next = next.replace(/\breschedul\w*/gi, "");
+  if (direct.has("cancellation")) next = next.replace(/\bcancel\w*/gi, "");
+  next = next
+    .replace(/\s+(?:and|or)\s+(to|the|a|an)\b/gi, " $1")
+    .replace(/\s+(?:and|or)\s*(?=[.,]|$)/gi, "")
+    .replace(/,(\s*,)+/g, ",")
+    .replace(/,\s*(?=[.]|$)/g, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.])/g, "$1")
+    .trim();
+  return next;
 }
 
 function rewriteListClause(
@@ -339,6 +378,7 @@ export function reconcileEscalationLine(
   if (direct.size === 0) return line;
   if (isEscalationOnlyOfDirect(line, direct)) return null;
   let next = rewriteEscalationLists(line, direct);
+  if (next === line) next = scrubUnrecognizedEscalation(line, direct);
   next = rewriteWhenInDoubt(next);
   next = stripHandoffAlternative(next, direct);
   if (isBlankInstruction(next)) return null;

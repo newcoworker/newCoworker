@@ -412,6 +412,30 @@ describe("handling instructions win over escalation lines", () => {
     expect(keptOtherTopics).toMatch(/billing/);
     expect(keptOtherTopics).toMatch(/partners/);
     expect(keptOtherTopics).not.toMatch(/\breschedules\b/);
+    expect(
+      reconcileEscalationLine(
+        "- Escalate legal issues and reschedules to the owner.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Escalate legal issues to the owner.");
+    const proseCancel = reconcileEscalationLine(
+      "- Escalate reschedules and cancellations.",
+      directHandlingSituations("Reschedules are handled directly.")
+    );
+    expect(proseCancel).toMatch(/cancellations/);
+    expect(proseCancel).not.toMatch(/reschedules/);
+    expect(
+      reconcileEscalationLine(
+        "- Escalate billing and cancellations.",
+        directHandlingSituations("Cancellations are handled directly.")
+      )
+    ).toBe("- Escalate billing.");
+    expect(
+      reconcileEscalationLine(
+        "- Escalate legal issues, reschedules, and cancellations.",
+        directHandlingSituations(KYP_HANDLING)
+      )
+    ).toBe("- Escalate legal issues.");
     const pureAsk = directHandlingTurnLine({
       identityMd: KYP_HANDLING,
       inboundText: "I need to reschedule my call.",
