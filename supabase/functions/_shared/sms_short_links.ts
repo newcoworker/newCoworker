@@ -190,6 +190,19 @@ export function trimTrailingUrlPunctuation(raw: string): string {
 }
 
 /**
+ * Whether a URL is hosted on the app's own origin (the short-link base
+ * host, www-insensitive, subdomains included). A portal link such as
+ * agents.listwithclever.com is NOT our host, even though it arrives in an
+ * owner alert the same way a dashboard link does.
+ */
+export function isOwnHostUrl(url: string, baseUrl: string): boolean {
+  const baseHost = urlHostname(baseUrl);
+  if (!baseHost) return false;
+  const host = urlHostname(url);
+  return host === baseHost || host.endsWith(`.${baseHost}`);
+}
+
+/**
  * Distinct shortenable URLs in a message body, longest first.
  *
  * Longest-first matters for the replacement pass: when one URL is a prefix
@@ -335,6 +348,14 @@ export type ShortenSmsBodyOptions = {
    * subdomain; see isNeverShortenUrl.
    */
   neverShortenDomains?: readonly unknown[];
+  /**
+   * False keeps third-party URLs untouched and shortens only URLs hosted on
+   * the app's own origin. Owner alerts carry portal links
+   * (agents.listwithclever.com) whose real destination iMessage should
+   * unfurl; wrapping one in /s/<code> hides it behind "newcoworker.com".
+   * Defaults to true, so every existing caller is unchanged.
+   */
+  shortenExternalUrls?: boolean;
   randomBytes?: RandomBytes;
 };
 
@@ -429,9 +450,16 @@ export async function shortenSmsBodyUrls(
     return { text: opts.text, links: [] };
   }
   const urls = extractShortenableUrls(opts.text, baseUrl, opts.neverShortenDomains ?? []);
+  // Owner alerts (shortenExternalUrls: false) keep third-party portal links
+  // full so the owner sees and taps the real destination; only our own
+  // dashboard links still shrink to /s/<code>.
+  const shortenable =
+    opts.shortenExternalUrls === false
+      ? urls.filter((url) => isOwnHostUrl(url, baseUrl))
+      : urls;
   let text = opts.text;
   const links: ShortenedLink[] = [];
-  for (const originalUrl of urls) {
+  for (const originalUrl of shortenable) {
     const code = await insertShortLink(db, opts, originalUrl);
     if (!code) continue;
     text = text.split(originalUrl).join(shortLinkUrl(baseUrl, code));
