@@ -202,8 +202,7 @@ describe("resolveCallAlert", () => {
     );
     expect(resolved.kind).toBe("text");
     if (resolved.kind !== "text") return;
-    expect(resolved.text).toContain("Please call me back about the house");
-    expect(resolved.text.startsWith("They called. They said:")).toBe(true);
+    expect(resolved.text).toBe("Please call me back about the house");
   });
 
   it("clips a very long summary", () => {
@@ -459,13 +458,14 @@ describe("prepareOwnerAlertMessage", () => {
     const prepared = await prepareOwnerAlertMessage(db, {
       businessId: BIZ,
       vars: { lead_phone: PHONE },
-      message: "customer_called",
+      message: AMY_TEMPLATE,
       nowMs: NOW
     });
     expect(prepared.kind).toBe("text");
     if (prepared.kind !== "text") return;
-    expect(prepared.text).toContain("Please call me back about selling the house");
+    expect(prepared.text).toContain('They said: "Please call me back about selling the house"');
     expect(prepared.text).not.toMatch(/\bcustomer_called\b/);
+    expect(prepared.text).not.toContain("They called. They said:");
     const asked = db.calls.find(
       (call) =>
         call.table === "voice_call_transcript_turns" &&

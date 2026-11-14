@@ -111,8 +111,10 @@ function callerAsked(call: AlertCall): boolean {
 function textFromCall(call: AlertCall): string {
   const summary = call.summary?.trim() ?? "";
   if (summary) return clipAlertSentence(summary);
+  // The words only. Alert templates already say "They said:", and a second
+  // "They called. They said:" inside the quotes reads as a doubled sentence.
   const highlights = pickCallerHighlights(call.callerTurns, 3);
-  return clipAlertSentence(`They called. They said: ${highlights.join(" ")}`);
+  return clipAlertSentence(highlights.join(" "));
 }
 
 /** A summary is still expected: the call is open, or it ended recently and the sweep has not finished. */
