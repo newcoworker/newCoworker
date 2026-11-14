@@ -110,6 +110,11 @@ function makeDb(opts: {
         seen.push({ op: "contains", table, value });
         return chain();
       };
+      builder.filter = (column: string, operator: string, value: unknown) => {
+        seen.push({ op: "filter", table, column, operator, value });
+        if (operator === "cs") state.contains = value;
+        return chain();
+      };
       builder.order = () => chain();
       builder.eq = (column: string, value: unknown) => {
         state.filters[column] = value;
@@ -670,9 +675,11 @@ describe("referenced screenshot scan", () => {
     );
     expect(paths.excludedBusinessIds).toEqual([]);
     expect(db.seen).toContainEqual({
-      op: "contains",
+      op: "filter",
       table: "email_log",
-      value: [{ bucket: AIFLOW_SCREENSHOT_BUCKET }]
+      column: "attachments",
+      operator: "cs",
+      value: JSON.stringify([{ bucket: AIFLOW_SCREENSHOT_BUCKET }])
     });
     expect(db.seen).toContainEqual(
       expect.objectContaining({

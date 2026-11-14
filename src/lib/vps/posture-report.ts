@@ -9,7 +9,7 @@
 
 import {
   checkVpsBillingPosture,
-  isLapseRiskFinding,
+  postureFindingLabel,
   selectEmailWorthyFindings,
   type BillingPostureDeps,
   type BillingPostureFinding
@@ -26,10 +26,7 @@ type PostureReportInput = {
 };
 
 function label(finding: BillingPostureFinding, held: ReadonlySet<BillingPostureFinding>): string {
-  if (held.has(finding)) {
-    return "LAPSE RISK, emailed only if this lookup already failed in the last 48h";
-  }
-  return isLapseRiskFinding(finding) ? "LAPSE RISK" : "advisory";
+  return postureFindingLabel(finding, { heldAsFirstDayFlake: held.has(finding) });
 }
 
 function visibleFindings(input: PostureReportInput): BillingPostureFinding[] {

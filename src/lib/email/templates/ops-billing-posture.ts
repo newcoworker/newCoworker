@@ -16,11 +16,22 @@
  * human but not a renewal change, so they never trigger the lapse warning and
  * never inherit the "flip the renewal toggle" closing, which for them would
  * be an instruction to break a perfectly healthy box.
+ *
+ * An unreachable VM lookup (`tenant_vm_unreachable`: HTTP 5xx, timeout,
+ * network error, HTTP 404, or any other lookup failure) is a third case.
+ * It can still be ACTION REQUIRED, once a Hostinger flake repeats inside
+ * 48h or on a hard miss, but it is not a lapse risk. The subject and body
+ * say "live boxes at risk of lapsing" only when a genuine auto-renew,
+ * paid-through, or deletion finding is in the digest.
  */
 
 import { buildBrandedEmailHtml } from "@/lib/email/branded-html";
 import { opsNotificationEmail } from "@/lib/email/templates/ops-vps-deletion";
-import { isLapseRiskFinding, type BillingPostureFinding } from "@/lib/vps/billing-posture";
+import {
+  ADVISORY_FINDING_KINDS,
+  isLapseRiskFinding,
+  type BillingPostureFinding
+} from "@/lib/vps/billing-posture";
 
 export type OpsBillingPostureInput = {
   findings: BillingPostureFinding[];
@@ -63,18 +74,53 @@ function findingLine(finding: BillingPostureFinding): string {
     finding.expiresAt && finding.kind !== "pool_box_lapsed_retired"
       ? `, period ends ${finding.expiresAt}`
       : "";
-  // Three tags, not two. An advisory finding does need a human, but not the
+  // Four tags, not two. An advisory finding does need a human, but not the
   // renewal action the closing line describes, so it must not carry the same
-  // tag as a box that is about to be deleted. The closing text refers to this
-  // tag by name, so it has to actually appear on the line.
+  // tag as a box that is about to be deleted. An unreachable lookup can be
+  // ACTION REQUIRED without being a lapse: the closing refers to the VM
+  // lookup tag by name, so it has to actually appear on the line.
   const healed = finding.autoHealed
     ? " [AUTO-HEALED]"
-    : isLapseRiskFinding(finding)
-      ? " [ACTION REQUIRED]"
-      : " [REVIEW: reconciliation note]";
+    : finding.kind === "tenant_vm_unreachable"
+      ? " [ACTION REQUIRED: VM lookup]"
+      : isLapseRiskFinding(finding)
+        ? " [ACTION REQUIRED]"
+        : " [REVIEW: reconciliation note]";
   // online_tenant_no_box is about a tenant, not a box, so there is no VM id.
   const subject = finding.vmId === null ? who : `VM ${finding.vmId} / ${who}`;
   return `${subject}: ${finding.detail}${expires}${healed}`;
+}
+
+function lookupIntro(scanned: string, actionCount: number, advisoryCount: number): string {
+  const base =
+    `${scanned} found ${actionCount} finding(s) that need a human. ` +
+    "A tenant VM lookup failed, so this run could not read that box's renewal state. " +
+    "A failed lookup is not a renewal problem and is not evidence the box will be deleted.";
+  if (advisoryCount === 0) return base;
+  return `${base} Other lines are reconciliation notes.`;
+}
+
+function lapseClosing(advisoryCount: number, unreachableCount: number): string {
+  let text =
+    "Auto-healed findings need no action. For renewal findings: hPanel -> Billing -> Subscriptions, and flip the renewal toggle to match the assignment.";
+  if (advisoryCount > 0) {
+    text +=
+      " Lines tagged REVIEW are NOT renewal problems: do not touch their toggle, follow the line itself.";
+  }
+  if (unreachableCount > 0) {
+    text +=
+      " Lines tagged VM lookup are NOT renewal problems: do not touch their toggle because a lookup failed.";
+  }
+  return text;
+}
+
+function lookupClosing(advisoryCount: number): string {
+  let text =
+    "No renewal toggle to flip for a lookup failure. Read the line, check Hostinger, and leave auto-renew as it is until a lookup succeeds.";
+  if (advisoryCount > 0) {
+    text += " Lines tagged REVIEW are reconciliation notes, not lookup failures.";
+  }
+  return text;
 }
 
 export function buildOpsBillingPostureEmail(
@@ -84,16 +130,21 @@ export function buildOpsBillingPostureEmail(
   // Split by what the operator is actually being asked to DO. The lapse
   // framing and the "flip the renewal toggle" instruction are correct only
   // for the auto-renew directions; applying them to an advisory finding
-  // tells the operator to disable renewal on a healthy tenant box.
+  // tells the operator to disable renewal on a healthy tenant box, and
+  // applying them to an unreachable lookup tells the operator a box is
+  // lapsing when the lookup never read its renewal state.
   const lapseRisk = needsHuman.filter(isLapseRiskFinding);
-  const advisory = needsHuman.filter((f) => !isLapseRiskFinding(f));
+  const unreachable = needsHuman.filter((f) => f.kind === "tenant_vm_unreachable");
+  const advisory = needsHuman.filter((f) => ADVISORY_FINDING_KINDS.has(f.kind));
   const actionCount = needsHuman.length;
   const subject =
     lapseRisk.length > 0
       ? `[ops] ACTION REQUIRED: ${actionCount} VPS billing posture finding(s), live boxes at risk of lapsing`
-      : advisory.length > 0
-        ? `[ops] VPS billing posture: ${advisory.length} finding(s) to review`
-        : `[ops] VPS billing posture: ${input.findings.length} finding(s) auto-healed`;
+      : unreachable.length > 0
+        ? `[ops] ACTION REQUIRED: ${actionCount} VPS billing posture finding(s)`
+        : advisory.length > 0
+          ? `[ops] VPS billing posture: ${advisory.length} finding(s) to review`
+          : `[ops] VPS billing posture: ${input.findings.length} finding(s) auto-healed`;
 
   const scanned = `The daily VPS billing-posture check (${input.checkedTenantVms} tenant VMs, ${input.checkedPoolBoxes} pooled boxes)`;
 
@@ -103,26 +154,30 @@ export function buildOpsBillingPostureEmail(
   // run (four lapsed pool boxes reaped, say) that described nothing in the
   // body and made routine cleanup read as an incident. An operator who is
   // startled by a digest that turns out to be nothing learns to skim it, and
-  // then skims the one that matters.
+  // then skims the one that matters. The deletion sentence stays only when a
+  // finding is a real lapse risk. An unreachable lookup, even one that is
+  // ACTION REQUIRED because it repeated, does not get that sentence.
   const intro =
     lapseRisk.length > 0
       ? `${scanned} found ${actionCount} finding(s) that need a human. A live tenant's box with auto-renew off gets DELETED by Hostinger at its paid period's end.`
-      : advisory.length > 0
-        ? `${scanned} found ${advisory.length} finding(s) to review. Nothing is at risk of lapsing: these are reconciliation notes, not renewal problems.`
-        : `${scanned} found nothing that needs a human. Everything below was already handled by the check itself.`;
+      : unreachable.length > 0
+        ? lookupIntro(scanned, actionCount, advisory.length)
+        : advisory.length > 0
+          ? `${scanned} found ${advisory.length} finding(s) to review. Nothing is at risk of lapsing: these are reconciliation notes, not renewal problems.`
+          : `${scanned} found nothing that needs a human. Everything below was already handled by the check itself.`;
 
   // The renewal-toggle instruction is appended only when something in the
-  // body actually needs it. An advisory-only digest that ended with it would
-  // be inviting the operator to turn off renewal on a box that is fine.
+  // body actually needs it. An advisory-only or lookup-only digest that
+  // ended with it would be inviting the operator to turn off renewal on a
+  // box whose billing state this run did not even read.
   const closing =
     lapseRisk.length > 0
-      ? "Auto-healed findings need no action. For renewal findings: hPanel -> Billing -> Subscriptions, and flip the renewal toggle to match the assignment." +
-        (advisory.length > 0
-          ? " Lines tagged REVIEW are NOT renewal problems: do not touch their toggle, follow the line itself."
-          : "")
-      : advisory.length > 0
-        ? "No renewal toggle to flip. Each line says what to reconcile and where to read the real number."
-        : "No action needed. Auto-healed means renewal was re-enabled, or a lapsed pool box was retired from inventory.";
+      ? lapseClosing(advisory.length, unreachable.length)
+      : unreachable.length > 0
+        ? lookupClosing(advisory.length)
+        : advisory.length > 0
+          ? "No renewal toggle to flip. Each line says what to reconcile and where to read the real number."
+          : "No action needed. Auto-healed means renewal was re-enabled, or a lapsed pool box was retired from inventory.";
 
   const textLines = [intro, input.findings.map(findingLine).join("\n"), closing];
   const text = textLines.join("\n\n");
