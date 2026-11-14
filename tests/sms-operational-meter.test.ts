@@ -25,6 +25,28 @@ describe("meterOperationalSms", () => {
     expect(await meterOperationalSms(s, BIZ)).toEqual({ counted: true, detail: "plan", textUnits: 1 });
   });
 
+  it("keeps a string charge id on the outcome and drops a blank one", async () => {
+    const withId = supa(async () => ({
+      data: { counted: true, source: "plan", charge_id: "chg-1" },
+      error: null
+    }));
+    expect(await meterOperationalSms(withId, BIZ, 2)).toEqual({
+      counted: true,
+      detail: "plan",
+      textUnits: 2,
+      chargeId: "chg-1"
+    });
+    const blank = supa(async () => ({
+      data: { counted: true, source: "bonus", charge_id: "" },
+      error: null
+    }));
+    expect(await meterOperationalSms(blank, BIZ)).toEqual({
+      counted: true,
+      detail: "bonus",
+      textUnits: 1
+    });
+  });
+
   it("reports not-counted reasons without throwing", async () => {
     const s = supa(async () => ({ data: { counted: false, reason: "no_business" }, error: null }));
     expect(await meterOperationalSms(s, BIZ)).toEqual({ counted: false, detail: "no_business", textUnits: 1 });
@@ -82,6 +104,19 @@ describe("releaseOperationalSms", () => {
       p_business_id: BIZ,
       p_refund_bonus: false,
       p_text_units: 1
+    });
+
+    await releaseOperationalSms(s, BIZ, {
+      counted: true,
+      detail: "plan",
+      textUnits: 2,
+      chargeId: "chg-1"
+    });
+    expect(s.rpc).toHaveBeenLastCalledWith("release_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_refund_bonus: false,
+      p_text_units: 2,
+      p_charge_id: "chg-1"
     });
   });
 

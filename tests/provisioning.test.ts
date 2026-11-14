@@ -316,6 +316,9 @@ describe("provisioning/orchestrate", () => {
     // builder reads GEMINI_LIVE_SESSION_MAX_MS ?? "" and a leaked shell export
     // would leave the empty-fallback branch uncovered.
     delete process.env.GEMINI_LIVE_SESSION_MAX_MS;
+    // Same scrub: a leaked shell export would hide the empty-fallback branch
+    // of VOICE_BRIDGE_SMS_RELOAD_SECRET ?? "".
+    delete process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET;
     vi.clearAllMocks();
     vi.mocked(getBusiness).mockResolvedValue({
       business_type: "real_estate",
@@ -890,6 +893,7 @@ describe("provisioning/orchestrate", () => {
     expect(cmd).toContain("OWNER_CHAT_MODEL=''");
     expect(cmd).toContain("APP_BASE_URL=''");
     expect(cmd).toContain("VOICE_BRIDGE_SRC=''");
+    expect(cmd).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET=''");
     expect(cmd).toContain("SUPABASE_SERVICE_KEY=''");
     expect(cmd).toContain("NOTIFICATIONS_WEBHOOK_TOKEN=''");
   });
@@ -1614,6 +1618,7 @@ describe("provisioning/orchestrate", () => {
     process.env.VOICE_BRIDGE_SRC = "/opt/newcoworker-repo/vps/voice-bridge";
     process.env.VOICE_NAME = "Puck";
     process.env.SMS_CHAT_MODEL = "gemini-2.5-flash-lite";
+    process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET = "bridge-reload-secret";
     const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("42"));
     const remoteExec = vi.fn().mockResolvedValue(okExec());
     await orchestrateProvisioning(
@@ -1629,6 +1634,7 @@ describe("provisioning/orchestrate", () => {
     expectDeployHasEnv(cmd, "VOICE_BRIDGE_SRC", "/opt/newcoworker-repo/vps/voice-bridge");
     expectDeployHasEnv(cmd, "VOICE_NAME", "Puck");
     expectDeployHasEnv(cmd, "SMS_CHAT_MODEL", "gemini-2.5-flash-lite");
+    expectDeployHasEnv(cmd, "VOICE_BRIDGE_SMS_RELOAD_SECRET", "bridge-reload-secret");
   });
 
   it("per-tenant enterprise model overrides win over platform env", async () => {

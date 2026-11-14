@@ -66,6 +66,16 @@
 #                               deploy keeps whatever is in the box's existing
 #                               /opt/voice-bridge/.env; blank means the
 #                               bridge's in-code default (14 minutes).
+#   VOICE_BRIDGE_SMS_RELOAD_SECRET, optional bearer the bridge sends to
+#                               POST /api/internal/usage-pack-auto-reload-now
+#                               and to no other route. Not INTERNAL_CRON_SECRET.
+#                               The app env of the same name must be the same
+#                               string. When unset or blank the deploy keeps
+#                               whatever is already in /opt/voice-bridge/.env.
+#                               A non-blank value overwrites it (rotation).
+#                               Blank on a brand-new box skips the one
+#                               auto-reload retry; the monthly cap refusal
+#                               still stands.
 #   VOICE_BRIDGE_SRC, optional; path on VPS to copy bridge source from
 #                               (default: /opt/newcoworker-repo/vps/voice-bridge).
 #                               Operator is responsible for syncing the repo to
@@ -2434,6 +2444,21 @@ if [[ -f "${VOICE_BRIDGE_DEST}/docker-compose.yml" ]]; then
     fi
     effective_gemini_live_session_max_ms="${GEMINI_LIVE_SESSION_MAX_MS:-${prev_gemini_live_session_max_ms:-}}"
 
+    # Bridge-only SMS auto-reload bearer. Same preserve ladder as the session
+    # cap: a blank deploy env (watchdog resume, or a runner that has not been
+    # given the secret yet) must not wipe a value already on the box. A
+    # non-blank value is the rotation.
+    prev_sms_reload_secret=""
+    if [[ -f "${VOICE_BRIDGE_DEST}/.env" ]]; then
+      prev_sms_reload_secret=$(
+        grep -E '^VOICE_BRIDGE_SMS_RELOAD_SECRET=' "${VOICE_BRIDGE_DEST}/.env" 2>/dev/null \
+          | tail -n 1 \
+          | cut -d= -f2- \
+          | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+      ) || true
+    fi
+    effective_sms_reload_secret="${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}"
+
     cat > .env <<VBENV_EOF
 STREAM_URL_SIGNING_SECRET=${STREAM_URL_SIGNING_SECRET:-}
 SUPABASE_URL=${SUPABASE_URL:-}
@@ -2482,6 +2507,10 @@ ROWBOAT_GATEWAY_TOKEN=${ROWBOAT_GATEWAY_TOKEN:-}
 # from the gateway token does not leave the bridge presenting a stale bearer
 # and silently degrading every caller's history to empty.
 DATA_API_TOKENS=${DATA_API_TOKENS:-}
+# Bearer for POST /api/internal/usage-pack-auto-reload-now only. Not the
+# cron secret. Blank skips the one auto-reload retry. Preserved across
+# deploys that do not pass a new value (see the ladder above).
+VOICE_BRIDGE_SMS_RELOAD_SECRET=${effective_sms_reload_secret}
 VBENV_EOF
     chmod 600 .env
 

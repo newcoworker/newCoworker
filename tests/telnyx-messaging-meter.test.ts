@@ -179,6 +179,73 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
     expect(rpc).not.toHaveBeenCalledWith("release_sms_outbound_slot", expect.anything());
   });
 
+  it("returns the reserve charge id on a successful SMS send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, charge_id: "chg-sms" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ data: { id: "m-chg" } })
+    });
+    const sent = await sendTelnyxSms(
+      { apiKey: "k", messagingProfileId: "p" },
+      "+15550001111",
+      "Hi",
+      { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+    );
+    expect(sent).toEqual({ id: "m-chg", channel: "sms", chargeId: "chg-sms" });
+  });
+
+  it("returns the reserve charge id on a successful RCS send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, source: "plan", charge_id: "chg-rcs" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ data: { id: "rcs-chg" } })
+    });
+    const sent = await sendTelnyxSms(
+      { apiKey: "k", messagingProfileId: "p", fromE164: "+15550009999", rcsAgentId: "agent_1" },
+      "+15550001111",
+      "Hi",
+      { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+    );
+    expect(sent).toEqual({ id: "rcs-chg", channel: "rcs", chargeId: "chg-rcs" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.telnyx.com/v2/messages/rcs");
+  });
+
+  it("refunds that charge id when Telnyx rejects the send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, source: "bonus", charge_id: "chg-rel" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      text: () => Promise.resolve("no")
+    });
+    await expect(
+      sendTelnyxSms({ apiKey: "k", messagingProfileId: "p" }, "+15550001111", "Hi", {
+        fetchImpl: fetchMock as typeof fetch,
+        meterBusinessId: "biz-1"
+      })
+    ).rejects.toThrow("Telnyx SMS error");
+    expect(rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: "biz-1",
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-rel"
+    });
+  });
+
   it("reserves one unit per part for a long body and refunds the same on failure", async () => {
     // Amy's real ai_flow message length: 1,342 GSM chars = 9 parts. Under the
     // old message-denominated meter this billed 9 parts and counted 1, the
