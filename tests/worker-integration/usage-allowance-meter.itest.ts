@@ -325,7 +325,20 @@ describe("usage allowance meter (SQL)", () => {
 
   it("counts the renewal-morning charge and ignores the hour after the anchor", async () => {
     const id = await makeStarter("Allowance renewal morning");
-    const anchor = new Date(Date.UTC(2026, 9, 18, 15, 0, 0));
+    // Ten days back, at 15:00 UTC, so the current window always contains
+    // "now" and the renewal morning is that window's end date. Fixed 2026
+    // dates would miss the window once the clock passed them.
+    const anchor = new Date();
+    anchor.setUTCDate(anchor.getUTCDate() - 10);
+    anchor.setUTCHours(15, 0, 0, 0);
+    const renewal = new Date(anchor);
+    renewal.setUTCMonth(renewal.getUTCMonth() + 1);
+    const mid = new Date(anchor.getTime() + 2 * 24 * 3600 * 1000);
+    mid.setUTCHours(12, 0, 0, 0);
+    const renewalMorning = new Date(renewal);
+    renewalMorning.setUTCHours(10, 0, 0, 0);
+    const afterAnchor = new Date(renewal);
+    afterAnchor.setUTCHours(16, 0, 0, 0);
     const { error: subErr } = await db.from("subscriptions").insert({
       id: randomUUID(),
       business_id: id,
@@ -335,15 +348,11 @@ describe("usage allowance meter (SQL)", () => {
       stripe_current_period_start: anchor.toISOString()
     });
     if (subErr) throw new Error(subErr.message);
-
-    const mid = new Date(Date.UTC(2026, 9, 20, 12, 0, 0)).toISOString();
-    const renewalMorning = new Date(Date.UTC(2026, 10, 18, 10, 0, 0)).toISOString();
-    const afterAnchor = new Date(Date.UTC(2026, 10, 18, 16, 0, 0)).toISOString();
     const { error: chargeErr } = await db.from("usage_meter_charges").insert([
       {
         business_id: id,
         resource: "sms",
-        created_at: mid,
+        created_at: mid.toISOString(),
         window_start: anchor.toISOString(),
         units: 3,
         plan_units: 3,
@@ -355,7 +364,7 @@ describe("usage allowance meter (SQL)", () => {
       {
         business_id: id,
         resource: "sms",
-        created_at: renewalMorning,
+        created_at: renewalMorning.toISOString(),
         window_start: anchor.toISOString(),
         units: 7,
         plan_units: 7,
@@ -367,8 +376,8 @@ describe("usage allowance meter (SQL)", () => {
       {
         business_id: id,
         resource: "sms",
-        created_at: afterAnchor,
-        window_start: new Date(Date.UTC(2026, 10, 18, 15, 0, 0)).toISOString(),
+        created_at: afterAnchor.toISOString(),
+        window_start: renewal.toISOString(),
         units: 9,
         plan_units: 9,
         overage_units: 0,
@@ -385,6 +394,77 @@ describe("usage allowance meter (SQL)", () => {
     });
     expect(error).toBeNull();
     expect(Number((data as { sent_units: number }).sent_units)).toBe(10);
+  });
+
+  it("releases a charge against the day it was written, not today", async () => {
+    const id = await makeStarter("Allowance release day");
+    const written = new Date();
+    written.setUTCDate(written.getUTCDate() - 1);
+    written.setUTCHours(23, 30, 0, 0);
+    const writtenDate = written.toISOString().slice(0, 10);
+    const today = new Date().toISOString().slice(0, 10);
+    const chargeId = randomUUID();
+    const { error: usageErr } = await db.from("daily_usage").insert([
+      {
+        business_id: id,
+        usage_date: writtenDate,
+        voice_minutes_used: 0,
+        sms_sent: 1,
+        sms_text_units: 4,
+        calls_made: 0,
+        peak_concurrent_calls: 0,
+        updated_at: written.toISOString()
+      },
+      {
+        business_id: id,
+        usage_date: today,
+        voice_minutes_used: 0,
+        sms_sent: 2,
+        sms_text_units: 2,
+        calls_made: 0,
+        peak_concurrent_calls: 0,
+        updated_at: new Date().toISOString()
+      }
+    ]);
+    if (usageErr) throw new Error(usageErr.message);
+    const { error: chargeErr } = await db.from("usage_meter_charges").insert({
+      id: chargeId,
+      business_id: id,
+      resource: "sms",
+      created_at: written.toISOString(),
+      window_start: written.toISOString(),
+      units: 4,
+      plan_units: 4,
+      overage_units: 0,
+      grant_debits: [],
+      source: "reserve",
+      status: "settled"
+    });
+    if (chargeErr) throw new Error(chargeErr.message);
+
+    const { error: releaseErr } = await db.rpc("release_sms_outbound_slot", {
+      p_business_id: id,
+      p_refund_bonus: false,
+      p_text_units: 4,
+      p_charge_id: chargeId
+    });
+    expect(releaseErr).toBeNull();
+
+    const { data: rows, error: readErr } = await db
+      .from("daily_usage")
+      .select("usage_date, sms_sent, sms_text_units")
+      .eq("business_id", id);
+    if (readErr) throw new Error(readErr.message);
+    const byDate = new Map(
+      (rows as Array<{ usage_date: string; sms_sent: number; sms_text_units: number }>).map((row) => [
+        row.usage_date,
+        row
+      ])
+    );
+    expect(Number(byDate.get(writtenDate)?.sms_sent)).toBe(0);
+    expect(Number(byDate.get(writtenDate)?.sms_text_units)).toBe(0);
+    expect(Number(byDate.get(today)?.sms_sent)).toBe(2);
+    expect(Number(byDate.get(today)?.sms_text_units)).toBe(2);
   });
 
   it("pays prior AI overflow before the new pack raises the cap, and purchased credit does not expire", async () => {
