@@ -3441,8 +3441,32 @@ serve(async (req: Request) => {
         console.warn("staff sms reply looks cut off and was not sent", job.id, incomplete);
         await clearJobReplyCache(supabase, job.id);
         await deleteShortLinks(supabase, shortenedLinks);
-        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
         const detail = `incomplete_sms:${incomplete}`;
+        // An owner turn can commit tools (send a text, start a flow) before
+        // this reply is cached. Clearing the cache and putting the job back
+        // to pending makes the next claim run that turn again. Dead-letter
+        // it, the same choice as a failed cache write. A teammate reply has
+        // no operator tools, so that one still retries until the attempt cap.
+        if (job.staff_kind === "owner") {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+          await systemLog(supabase, {
+            businessId: job.business_id,
+            source: "sms_worker",
+            level: "warn",
+            event: "sms_reply_incomplete",
+            message: `Owner reply not sent: it looks cut off (${incomplete}). The turn was not run again, because tools from the first turn may already have committed.`,
+            payload: { job_id: job.id, attempt: job.attempt_count, reason: incomplete, staff_kind: "owner" }
+          });
+          processed += 1;
+          continue;
+        }
+        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
         if (deadLetter) {
           await supabase.rpc("complete_sms_inbound_job", {
             p_job_id: job.id,
