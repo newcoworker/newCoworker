@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { parseOwnerClaimCommand } from "../supabase/functions/_shared/owner_claim_command";
+import {
+  leadNameFromContext,
+  parseOwnerClaimCommand
+} from "../supabase/functions/_shared/owner_claim_command";
 import { resumeStaffParkedWait } from "../supabase/functions/_shared/ai_flows/staff_wait_answer";
 
 describe("parseOwnerClaimCommand", () => {
@@ -68,6 +71,190 @@ describe("parseOwnerClaimCommand", () => {
       lead: "water damage",
       teammate: "Insurance"
     });
+  });
+
+  it("parses Amy's Elfy Potter text as Jason claiming Elfy, not the words 'the lead'", () => {
+    // sms_inbound_jobs 03aac9a1-91d7-40a9-9b77-c360311da9b0, 2026-11-08.
+    // The old parse kept "the lead" on the name, and the lookup said it
+    // could not find a contact named "the lead Elfy Potter".
+    expect(
+      parseOwnerClaimCommand("[SMS from owner] Jason is claiming the lead Elfy Potter")
+    ).toEqual({
+      lead: "Elfy Potter",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Jason is claiming the lead for Elfy Potter")).toEqual({
+      lead: "Elfy Potter",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Jason is claiming the lead, Elfy Potter")).toEqual({
+      lead: "Elfy Potter",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Please assign the lead ELFY to Jason.")).toEqual({
+      lead: "ELFY",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("assign Elfy to Jason")).toEqual({
+      lead: "Elfy",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Jason is taking Elfy")).toEqual({
+      lead: "Elfy",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Assign the lead Collin to Amy.")).toEqual({
+      lead: "Collin",
+      teammate: "Amy"
+    });
+    expect(parseOwnerClaimCommand("David claimed Melanie Williamson.")).toEqual({
+      lead: "Melanie Williamson",
+      teammate: "David"
+    });
+    expect(parseOwnerClaimCommand("David Lane claimed Dan Jackson")).toEqual({
+      lead: "Dan Jackson",
+      teammate: "David Lane"
+    });
+    expect(parseOwnerClaimCommand("assign Elfy to me")).toEqual({
+      lead: "Elfy",
+      teammate: null
+    });
+    expect(parseOwnerClaimCommand("I'm taking Elfy")).toEqual({
+      lead: "Elfy",
+      teammate: null
+    });
+    expect(parseOwnerClaimCommand("I will be taking Elfy Potter")).toEqual({
+      lead: "Elfy Potter",
+      teammate: null
+    });
+    expect(parseOwnerClaimCommand("could you assign Elfy to Jason?")).toEqual({
+      lead: "Elfy",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Please, assign Elfy to Jason thanks")).toEqual({
+      lead: "Elfy",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("I have got Elfy")).toEqual({
+      lead: "Elfy",
+      teammate: null
+    });
+  });
+
+  it("treats 'this one' and a bare 'the lead' as the lead already in view", () => {
+    expect(parseOwnerClaimCommand("Jason's got this one")).toEqual({
+      lead: "",
+      teammate: "Jason",
+      recentLead: true
+    });
+    expect(parseOwnerClaimCommand("Jason’s got this one")).toEqual({
+      lead: "",
+      teammate: "Jason",
+      recentLead: true
+    });
+    expect(parseOwnerClaimCommand("Jason has got Elfy")).toEqual({
+      lead: "Elfy",
+      teammate: "Jason"
+    });
+    expect(parseOwnerClaimCommand("Jason got this one")).toEqual({
+      lead: "",
+      teammate: "Jason",
+      recentLead: true
+    });
+    expect(parseOwnerClaimCommand("Assign this lead to Amy.")).toEqual({
+      lead: "",
+      teammate: "Amy",
+      recentLead: true
+    });
+    expect(parseOwnerClaimCommand("Jason is claiming the lead")).toEqual({
+      lead: "",
+      teammate: "Jason",
+      recentLead: true
+    });
+    expect(parseOwnerClaimCommand("I've got this one")).toEqual({
+      lead: "",
+      teammate: null,
+      recentLead: true
+    });
+  });
+
+  it("leaves non-claims and non-names for the model", () => {
+    expect(parseOwnerClaimCommand("Jason took the day off")).toBeNull();
+    expect(parseOwnerClaimCommand("The seller's got a new roof")).toBeNull();
+    expect(parseOwnerClaimCommand("Is it assigned to me?")).toBeNull();
+    expect(parseOwnerClaimCommand("Claim now: https://agents.example/claim")).toBeNull();
+    expect(parseOwnerClaimCommand("can you assign the listing agreement to Jason")).toBeNull();
+    expect(parseOwnerClaimCommand("assign Elfy to Jason to confirm tomorrow")).toBeNull();
+    expect(parseOwnerClaimCommand("A is taking Elfy")).toBeNull();
+    expect(parseOwnerClaimCommand("Jason is taking A")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason claimed Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason claimed Elfy")).toBeNull();
+    expect(parseOwnerClaimCommand("Has Jason got this one?")).toBeNull();
+    expect(parseOwnerClaimCommand("Did Jason take Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("Jason claimed Elfy?")).toBeNull();
+    expect(parseOwnerClaimCommand("I got it")).toBeNull();
+    expect(parseOwnerClaimCommand("I got this")).toBeNull();
+    expect(parseOwnerClaimCommand("Jason is taking Elfy2")).toBeNull();
+    expect(
+      parseOwnerClaimCommand("Jason is taking Ann Bea Cia Dia Eve Fae")
+    ).toBeNull();
+  });
+});
+
+describe("leadNameFromContext", () => {
+  it("reads Elfy from the text that was on the thread before the claim", () => {
+    expect(
+      leadNameFromContext([
+        'New text reply from Elfy Potter: "Today if possible" Click here to respond'
+      ])
+    ).toBe("Elfy Potter");
+    const hole: string[] = ["F, Collin"];
+    hole.length = 2;
+    expect(leadNameFromContext(hole)).toBe("Collin");
+    expect(leadNameFromContext(["F, Collin", ""])).toBe("Collin");
+    expect(leadNameFromContext(["F, Collin", "   "])).toBe("Collin");
+    expect(leadNameFromContext(["from Elfy Potter, from Collin W"])).toBeNull();
+    expect(leadNameFromContext(["Elfy Potter called"])).toBe("Elfy Potter");
+    expect(leadNameFromContext(["from Elfy Potter\nF, Elfy Potter"])).toBe("Elfy Potter");
+    expect(leadNameFromContext(["Collin, F"])).toBe("Collin");
+    expect(leadNameFromContext(["Name: Elfy Potter"])).toBe("Elfy Potter");
+    const sparse: string[] = [];
+    sparse[1] = "F, Collin";
+    expect(leadNameFromContext(sparse)).toBe("Collin");
+    expect(leadNameFromContext(["New text reply from Elfy Potter in Chandler"])).toBe(
+      "Elfy Potter"
+    );
+    expect(leadNameFromContext(["from Elfy Potter and Collin W"])).toBeNull();
+    expect(leadNameFromContext(["Lead: Elfy Potter or Collin W"])).toBeNull();
+    expect(leadNameFromContext(["Lead: Elfy Potter of Chandler"])).toBe("Elfy Potter");
+    expect(leadNameFromContext(["Realtor.com Lead: Elfy Potter 262-661-1061"])).toBe(
+      "Elfy Potter"
+    );
+  });
+
+  it("asks by returning null when the newest line names two people or nobody", () => {
+    expect(leadNameFromContext(["Elfy Potter or Collin W are both waiting"])).toBeNull();
+    expect(leadNameFromContext(["thanks"])).toBeNull();
+    expect(leadNameFromContext(["In Chandler today"])).toBeNull();
+    expect(leadNameFromContext(["from the office"])).toBeNull();
+    expect(leadNameFromContext([])).toBeNull();
+    expect(
+      leadNameFromContext([
+        "from Amy's assistant: offered simultaneously to Dave Lane, Gabrielle Mota"
+      ])
+    ).toBeNull();
+    expect(
+      leadNameFromContext([
+        "from Amy's assistant",
+        'New text reply from Elfy Potter: "I can do between 2-4 today"'
+      ])
+    ).toBe("Elfy Potter");
+    expect(
+      leadNameFromContext([
+        'New text reply from Elfy Potter: "Today if possible"',
+        "Got it."
+      ])
+    ).toBe("Elfy Potter");
   });
 });
 
