@@ -63,7 +63,9 @@ describe("clientFirstNameFromTitle", () => {
     expect(clientFirstNameFromTitle("Connect", "A")).toBe("");
     expect(clientFirstNameFromTitle("Connect", "Guest")).toBe("");
     expect(clientFirstNameFromTitle("Top Solutions LLC")).toBe("");
-    expect(clientFirstNameFromTitle("Connect - Top Jane")).toBe("Jane");
+    expect(clientFirstNameFromTitle("Connect - Top Jane")).toBe("");
+    expect(clientFirstNameFromTitle("Top Choice Jane")).toBe("");
+    expect(clientFirstNameFromTitle("Top Solutions LLC", "José García")).toBe("José");
     expect(clientFirstNameFromTitle("Connect", "A & A")).toBe("");
     expect(clientFirstNameFromTitle("Connect", "Top Choice Roofing")).toBe("");
     expect(clientFirstNameFromTitle("Connect", "José García")).toBe("José");

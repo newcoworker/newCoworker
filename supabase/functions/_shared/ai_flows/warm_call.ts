@@ -93,6 +93,17 @@ export function warmCallFirstName(raw: string | null | undefined): string {
   return greetingFirstName(raw);
 }
 
+/**
+ * First word of a business name, even when the whole label is not a person.
+ * The stored-name guard compares against this, so "Acme" is still dropped
+ * when the business is "Acme Solutions".
+ */
+function businessFirstWord(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.split(/\s+/, 1).join("").replace(/^[^\p{L}\p{M}]+|[^\p{L}\p{M}]+$/gu, "");
+}
+
 /** Outcome var plus the companion a later booking text gates on. */
 export function warmCallProducedVars(saveAs: string | undefined): [string, string] {
   const name = (saveAs ?? "").trim() || WARM_CALL_DEFAULT_SAVE_AS;
@@ -171,7 +182,7 @@ export function resolveWarmCallOwnerFirst(args: {
   const fromProfile = warmCallPersonFirstName(args.ownerName, business);
   if (fromProfile) return fromProfile;
   const stored = warmCallFirstName(args.storedFirst);
-  const bizFirst = warmCallFirstName(business);
+  const bizFirst = businessFirstWord(business);
   if (stored && bizFirst && stored.toLowerCase() === bizFirst.toLowerCase()) return "";
   return stored;
 }

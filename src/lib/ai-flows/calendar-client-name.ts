@@ -90,7 +90,9 @@ export function clientFirstNameFromTitle(title: string, guestName?: string | nul
   for (const token of nameTokens(title)) {
     if (TITLE_NOISE.has(token.toLowerCase())) continue;
     const greet = greetingFirstName(token);
-    if (!greet) continue;
+    // A business-style word ends the title. Do not greet with a later
+    // fragment of the same label ("Top Jane" is not Jane).
+    if (!greet) break;
     return greet;
   }
   const guest = (guestName ?? "").trim();
