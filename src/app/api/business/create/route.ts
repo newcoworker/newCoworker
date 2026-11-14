@@ -11,6 +11,7 @@ import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { resolveBusinessCountry } from "@/lib/plans/business-country";
 import { normalizePreferredAreaCode } from "@/lib/telnyx/did-search-plan";
 import { teamSizeBucketToInt } from "@/lib/onboarding/intakeOptions";
+import { boundedBusinessTypeField, persistedCrmString } from "@/lib/onboarding/selectionFields";
 import { createOnboardingToken, createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { logger } from "@/lib/logger";
 import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
@@ -26,7 +27,7 @@ const schema = z.object({
   // Known slug or free-text custom industry (onboarding "Other" flow);
   // capped to match /api/account/business-profile so a value saved at
   // signup never becomes unsaveable from Settings later.
-  businessType: z.string().trim().max(120).optional(),
+  businessType: boundedBusinessTypeField().optional(),
   ownerName: z.string().optional(),
   phone: z.string().optional(),
   /**
@@ -40,7 +41,7 @@ const schema = z.object({
   serviceArea: z.string().optional(),
   typicalInquiry: z.string().optional(),
   teamSize: z.string().optional(),
-  crmUsed: z.string().optional(),
+  crmUsed: persistedCrmString.optional(),
   /** IANA timezone auto-detected from the owner's browser; validated below. */
   timezone: z.string().trim().min(1).max(64).optional()
 });

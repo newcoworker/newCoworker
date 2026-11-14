@@ -38,6 +38,7 @@ import {
   DEFAULT_BUSINESS_TYPE,
   deriveBusinessTypeSelection,
   isBusinessTypeSelectionComplete,
+  normalizePersistedBusinessType,
   serializeBusinessTypeSelection
 } from "@/lib/onboarding/businessTypes";
 import {
@@ -46,6 +47,7 @@ import {
   TEAM_SIZE_OPTIONS,
   deriveCrmSelection,
   isCrmSelectionComplete,
+  normalizePersistedCrm,
   serializeCrmSelection
 } from "@/lib/onboarding/intakeOptions";
 function isValidEmailAddress(value: string): boolean {
@@ -155,6 +157,14 @@ function QuestionnaireForm({
 
   const [step, setStep] = useState<Step>(1);
   const [form, setForm] = useState<FormData>(EMPTY_FORM);
+  // handleAdvanceStep awaits the email check. The `form` value closed over
+  // at click time would drop keystrokes typed while that request is in
+  // flight, then write the older industry and CRM back over them. The ref
+  // is updated in an effect, not during render.
+  const formRef = useRef(form);
+  useEffect(() => {
+    formRef.current = form;
+  }, [form]);
   const [hydrated, setHydrated] = useState(false);
   // Country prefix for BARE phone digits ("+1" default; a typed "+" always
   // wins over it). Seeded after hydration: a +52 draft phone restores "+52",
@@ -322,9 +332,20 @@ function QuestionnaireForm({
   useEffect(() => {
     if (!hydrated) return;
     try {
+      // Persist a trimmed copy. The React state keeps trailing spaces so
+      // the Other inputs can accept a second word; this draft must not.
       localStorage.setItem(
         DRAFT_STORAGE_KEY,
-        JSON.stringify({ step, form, signupEmail, phonePrefix })
+        JSON.stringify({
+          step,
+          form: {
+            ...form,
+            businessType: normalizePersistedBusinessType(form.businessType),
+            crmUsed: normalizePersistedCrm(form.crmUsed)
+          },
+          signupEmail,
+          phonePrefix
+        })
       );
     } catch { /* quota exceeded, non-critical */ }
   }, [step, form, signupEmail, phonePrefix, hydrated]);
@@ -536,6 +557,8 @@ function QuestionnaireForm({
       tier,
       billingPeriod: period,
       ...form,
+      businessType: normalizePersistedBusinessType(form.businessType),
+      crmUsed: normalizePersistedCrm(form.crmUsed),
       assistantChat: storedAssistantChat
     };
   }
@@ -935,6 +958,19 @@ function QuestionnaireForm({
 
       setError(null);
 
+      // Step 1 advance is a save boundary. Trim the form as it stands
+      // AFTER the email check. The click-time `form` snapshot would replace
+      // a second word typed while that request was in flight, and the
+      // website preview would send those older words too.
+      const latestForm = formRef.current;
+      const persistedBusinessType = normalizePersistedBusinessType(latestForm.businessType);
+      setForm((prev) => {
+        const businessType = normalizePersistedBusinessType(prev.businessType);
+        const crmUsed = normalizePersistedCrm(prev.crmUsed);
+        if (businessType === prev.businessType && crmUsed === prev.crmUsed) return prev;
+        return { ...prev, businessType, crmUsed };
+      });
+
       // Fire the website-summary preview in the background. This feeds
       // the Step-2 chat with crawl-derived business context so the model
       // can reference the user's site instead of asking "do you have a
@@ -951,7 +987,7 @@ function QuestionnaireForm({
       // again, and the cached `websiteMd` (still tagged with the old
       // URL) gets thrown out by `setWebsiteMd("")` so the new URL
       // is what the chat sees.
-      const currentUrl = form.websiteUrl?.trim() ?? "";
+      const currentUrl = latestForm.websiteUrl?.trim() ?? "";
       if (currentUrl && currentUrl !== websiteMdSourceUrl) {
         const requestedUrl = currentUrl;
         // Clear any previous summary so the chat doesn't keep sending
@@ -974,8 +1010,8 @@ function QuestionnaireForm({
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 websiteUrl: requestedUrl,
-                businessName: form.businessName,
-                businessType: form.businessType
+                businessName: latestForm.businessName,
+                businessType: persistedBusinessType
               }),
               signal: controller.signal
             });

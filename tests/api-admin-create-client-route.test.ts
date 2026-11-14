@@ -78,6 +78,16 @@ describe("api/admin/create-client route", () => {
     );
   });
 
+  it("trims a custom industry before createBusiness", async () => {
+    const res = await POST(
+      makeRequest({ ...BASE_BODY, tier: "standard", businessType: " Drone Photography " })
+    );
+    expect(res.status).toBe(200);
+    expect(createBusiness).toHaveBeenCalledWith(
+      expect.objectContaining({ businessType: "Drone Photography" })
+    );
+  });
+
   it("rejects an invalid vpsSize", async () => {
     const res = await POST(
       makeRequest({ ...BASE_BODY, tier: "enterprise", vpsSize: "kvm999" })
