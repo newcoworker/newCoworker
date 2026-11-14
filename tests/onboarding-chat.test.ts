@@ -292,6 +292,25 @@ describe("onboarding chat helpers", () => {
     expect(realEstate.soulMd).toContain("Fair Housing Act");
     expect(salon.soulMd).toContain("## Compliance");
     expect(salon.soulMd).not.toContain("Fair Housing Act");
+
+    // Save-boundary trim happens before identity.md is compiled, so a
+    // trailing space never lands in the industry line, and " other "
+    // is the collision label rather than the bare sentinel.
+    const spaced = compileRowboatMarkdownDrafts(
+      { businessType: " Drone Photography ", businessName: "Skyframe" },
+      profile
+    );
+    expect(spaced.identityMd).toContain("Industry: Drone Photography");
+    expect(spaced.identityMd).not.toContain("Industry:  Drone");
+    const otherWord = compileIdentityMd({ businessType: " other " }, profile);
+    expect(otherWord).toContain("Industry: Other");
+    expect(compileIdentityMd({ businessType: "   " }, profile)).toContain("Industry: unspecified");
+    const paddedRealEstate = compileRowboatMarkdownDrafts(
+      { businessType: " real_estate " },
+      profile
+    );
+    expect(paddedRealEstate.identityMd).toContain("Industry: Real Estate");
+    expect(paddedRealEstate.soulMd).toContain("Fair Housing Act");
   });
 
   it("uses fallback copy when context and profile details are sparse", () => {

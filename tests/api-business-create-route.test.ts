@@ -107,6 +107,31 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     });
   });
 
+  it("trims custom industry and CRM before createBusiness, and stores typed 'other' as the label", async () => {
+    const res = await POST(
+      jsonRequest(
+        baseBody({
+          businessType: " Drone Photography ",
+          crmUsed: "Other: Wise Agent "
+        })
+      )
+    );
+    expect(res.status).toBe(200);
+    expect(createBusiness).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessType: "Drone Photography",
+        crmUsed: "Other: Wise Agent"
+      })
+    );
+
+    vi.mocked(createBusiness).mockClear();
+    const collision = await POST(jsonRequest(baseBody({ businessType: " other " })));
+    expect(collision.status).toBe(200);
+    expect(createBusiness).toHaveBeenCalledWith(
+      expect.objectContaining({ businessType: "Other" })
+    );
+  });
+
   it("tags the HQ contact for an enterprise questionnaire too", async () => {
     const res = await POST(
       jsonRequest(baseBody({ tier: "enterprise", phone: "+1 602 555 0100" }))
