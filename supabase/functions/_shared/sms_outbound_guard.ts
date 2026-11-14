@@ -27,6 +27,11 @@ const TRAILING_OPT_OUT =
  * Words that cannot finish a sentence. The two HQ follow-ups ended on
  * "went" and "am" with no object, then "Reply STOP to opt out." was appended.
  */
+/**
+ * Only words that cannot finish a normal text. "going", "then", "you", and
+ * "not" are absent on purpose: "the run kept going", "see you then", "thank
+ * you", and "why not" are complete. The HQ failures ended on "went" and "am".
+ */
 const DANGLING_LAST_WORD = new Set([
   "a",
   "an",
@@ -41,25 +46,13 @@ const DANGLING_LAST_WORD = new Set([
   "on",
   "into",
   "onto",
-  "by",
-  "as",
   "and",
   "but",
   "or",
   "nor",
-  "so",
-  "yet",
   "my",
   "your",
   "our",
-  "their",
-  "his",
-  "her",
-  "its",
-  "this",
-  "that",
-  "these",
-  "those",
   "am",
   "is",
   "are",
@@ -72,45 +65,8 @@ const DANGLING_LAST_WORD = new Set([
   "i'm",
   "i",
   "we",
-  "you",
-  "they",
-  "he",
-  "she",
-  "it",
   "went",
-  "going",
-  "gonna",
-  "just",
-  "really",
-  "very",
-  "also",
-  "not",
-  "because",
-  "if",
-  "when",
-  "while",
-  "although",
-  "though",
-  "than",
-  "then",
-  "have",
-  "has",
-  "had",
-  "will",
-  "would",
-  "can",
-  "could",
-  "should",
-  "may",
-  "might",
-  "must",
-  "do",
-  "does",
-  "did",
-  "about",
-  "like",
-  "via",
-  "per"
+  "gonna"
 ]);
 
 /** A partner control token ("Y", "1", "OK"). Not a sentence, so no footer. */

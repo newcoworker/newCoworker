@@ -87,6 +87,9 @@ describe("the two HQ follow-ups are refused", () => {
     const first = "Hi Camalott, this is Brian from North. Thanks for your interest! Reply STOP to opt out.";
     expect(smsBodyIncompleteReason(first)).toBeNull();
     expect(smsBodyIncompleteReason("On my way")).toBeNull();
+    expect(smsBodyIncompleteReason("the run kept going")).toBeNull();
+    expect(smsBodyIncompleteReason("see you then")).toBeNull();
+    expect(smsBodyIncompleteReason("thank you")).toBeNull();
     expect(smsBodyIncompleteReason("Thanks.")).toBeNull();
     expect(smsBodyIncompleteReason("See you then…")).toBeNull();
     expect(smsBodyIncompleteReason("Y")).toBeNull();

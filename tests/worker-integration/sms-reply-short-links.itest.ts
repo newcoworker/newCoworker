@@ -145,7 +145,7 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
     );
   });
 
-  it("a reply with no shortenable URLs sends unchanged and mints no link rows", async () => {
+  it("a reply with no shortenable URLs mints no link rows and adds the opt-out line once", async () => {
     const biz = await seedSendableBusiness("IT no-links reply");
     // Not a time confirmation. Agreeing to "1:00 PM" is rewritten unless a
     // calendar check succeeds, which this harness does not provide.
@@ -155,7 +155,9 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
     await tickSmsWorker();
 
     expect(app.telnyxSends.length).toBe(sendsBefore + 1);
-    expect(app.telnyxSends[sendsBefore].body.text).toBe("Sounds good, I'll send that over.");
+    expect(app.telnyxSends[sendsBefore].body.text).toBe(
+      "Sounds good, I'll send that over. Reply STOP to opt out."
+    );
     expect(await smsLinkRows(biz)).toHaveLength(0);
   });
 
@@ -168,7 +170,7 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
 
     expect(app.telnyxSends.length).toBe(sendsBefore + 1);
     expect(app.telnyxSends[sendsBefore].body.text).toBe(
-      "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you."
+      "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you. Reply STOP to opt out."
     );
     expect(app.telnyxSends[sendsBefore].body.text).not.toContain("1:00 PM");
     expect(await smsLinkRows(biz)).toHaveLength(0);
