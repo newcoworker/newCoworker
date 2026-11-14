@@ -186,16 +186,73 @@ function isPlausibleSurname(token: string): boolean {
   return true;
 }
 
-/** Three-letter all-caps tokens that are brands, not given names. */
-const KNOWN_SHORT_BRANDS = new Set(["aaa", "ibm"]);
-
-function hasVowel(token: string): boolean {
-  return /[aeiouy]/i.test(token);
-}
+/**
+ * Three-letter given names that lead forms shout in all caps. A lone
+ * all-caps word of this length is a brand (UPS, ADT, USA) unless it is
+ * one of these. Two-letter initials are handled separately.
+ */
+const COMMON_GIVEN_NAMES = new Set([
+  "abe",
+  "ada",
+  "ali",
+  "amy",
+  "ana",
+  "ann",
+  "ava",
+  "bea",
+  "ben",
+  "bob",
+  "dee",
+  "eli",
+  "eva",
+  "eve",
+  "gia",
+  "hal",
+  "ian",
+  "ida",
+  "ira",
+  "jan",
+  "jay",
+  "joe",
+  "jon",
+  "joy",
+  "ken",
+  "kim",
+  "lea",
+  "leo",
+  "liz",
+  "lou",
+  "luz",
+  "lyn",
+  "mae",
+  "max",
+  "may",
+  "mel",
+  "mia",
+  "nan",
+  "ned",
+  "pam",
+  "pat",
+  "peg",
+  "ray",
+  "rob",
+  "rod",
+  "ron",
+  "roy",
+  "sal",
+  "sam",
+  "sue",
+  "ted",
+  "tia",
+  "tim",
+  "tom",
+  "val",
+  "zoe"
+]);
 
 /**
- * All-caps brand: IBM, AAA, a vowelless token (XYZ), or a short token with
- * no surname after it (TJ PRO, AMY PRO). A shouted personal name stays a
+ * All-caps brand: UPS, ADT, IBM, AAA, CRM, or a short token with no
+ * surname after it (TJ PRO, AMY PRO). A shouted personal name stays a
  * person: SHABIR LUKMANJI, BOB, AMY LEE, JOE KIM, JOE NG, and two-letter
  * initials with a surname (AJ Smith, JR Lopez, TJ Lee).
  */
@@ -207,16 +264,13 @@ function isAllCapsAcronym(original: string): boolean {
   if (!tokens.every((token) => token.length <= 3)) return false;
   if (tokens.length === 1) {
     const only = tokens.join("");
-    if (KNOWN_SHORT_BRANDS.has(only)) return true;
     if (only.length <= 2) return false;
-    return !hasVowel(only);
+    return !COMMON_GIVEN_NAMES.has(only);
   }
   const first = tokens[0];
-  const surnameFollows = tokens.slice(1).some(isPlausibleSurname);
-  if (surnameFollows && (first.length <= 2 || (first.length === 3 && hasVowel(first)))) {
-    return false;
-  }
-  return true;
+  if (!tokens.slice(1).some(isPlausibleSurname)) return true;
+  if (first.length <= 2) return false;
+  return !COMMON_GIVEN_NAMES.has(first);
 }
 
 function tokenIsNonPerson(token: string): boolean {

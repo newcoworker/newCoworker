@@ -37,7 +37,13 @@ const BUSINESS = [
   "IBM",
   "AAA",
   "CRM",
-  "CRM ABC"
+  "CRM ABC",
+  "UPS",
+  "ADT",
+  "AIG",
+  "USA",
+  "GEO",
+  "UPS LEE"
 ];
 const PEOPLE: Array<[string, string]> = [
   ["José García", "José"],

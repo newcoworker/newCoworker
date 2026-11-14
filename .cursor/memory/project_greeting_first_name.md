@@ -17,9 +17,11 @@ only derivation. It returns "" for company suffixes (LLC, Inc, Co), "&",
 single letters, short all-caps brands (IBM, KYP ADS), leading words such as
 Top, Best, Pro, and tokens such as Solutions, Group, Services. Callers then
 greet with no name, or with "Hi there". A shouted personal name
-(SHABIR LUKMANJI) stays a person. Two-letter initials stay a person when a
-surname follows (AJ Smith, JR Lopez, TJ Lee, JR Ng). Hyphenated, accented,
-and Spanish names stay people.
+(SHABIR LUKMANJI) stays a person. A lone three-letter all-caps word stays a
+person only when it is a common given name (BOB, TOM, SAM), so UPS, ADT, and
+USA do not. Two-letter initials stay a person when a surname follows
+(AJ Smith, JR Lopez, TJ Lee, JR Ng), and so does a common given name plus a
+surname (AMY LEE, JOE KIM). Hyphenated, accented, and Spanish names stay people.
 
 Wired through: AiFlow `.first` / `.last`, SMS preamble (and its edge twin),
 `SMS_CONVERSATION_QUALITY_LINE`, follow-up cadence, warm-call lead text,
