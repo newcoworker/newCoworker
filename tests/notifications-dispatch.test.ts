@@ -1049,6 +1049,26 @@ describe("notifications/dispatch", () => {
       expect(smsRow?.status).toBe("sent");
     });
 
+    it("copies the meter charge id onto the owner_alert outbound log", async () => {
+      vi.mocked(sendTelnyxSms).mockResolvedValue({
+        id: "tx-charge",
+        channel: "sms",
+        chargeId: "ch-alert"
+      } as never);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(outboundLogInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: "owner_alert",
+          telnyx_message_id: "tx-charge",
+          meter_charge_id: "ch-alert"
+        })
+      );
+    });
+
     it("logs from_e164 null when the resolved config has no from number", async () => {
       vi.mocked(getTelnyxMessagingForBusiness).mockResolvedValue({
         apiKey: "k",
