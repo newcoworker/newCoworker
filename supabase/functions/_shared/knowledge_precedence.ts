@@ -295,6 +295,10 @@ function scrubUnrecognizedEscalation(line: string, direct: ReadonlySet<DirectSit
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([,.])/g, "$1")
     .trim();
+  // "Escalate reschedules to James" must not become a catch-all "Escalate to James."
+  if (/^\s*[-*•]?\s*(?:escalat\w*|hand off|handoff)\s+to\s+[A-Za-z]+\.?\s*$/i.test(next)) {
+    return "";
+  }
   return next;
 }
 
