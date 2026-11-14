@@ -630,6 +630,100 @@ describe("notifications/dispatch", () => {
     expect(smsRow?.status).toBe("failed");
   });
 
+  describe("monthly SMS cap (Nov 6 2026 hard-stop)", () => {
+    const capRows = (channel: string) =>
+      vi
+        .mocked(insertNotification)
+        .mock.calls.map((c) => c[0] as Record<string, unknown>)
+        .filter((r) => r.delivery_channel === channel);
+
+    it("records skipped:monthly_sms_limit (not failed) when the cap refuses the SMS leg", async () => {
+      // Pin the email mock: the previous test rejects it, and clearAllMocks
+      // keeps implementations, so without this the email leg fails here.
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows).toHaveLength(1);
+      expect(smsRows[0]?.status).toBe("skipped");
+      expect((smsRows[0]?.payload as Record<string, unknown>).reason).toBe("monthly_sms_limit");
+      // A skipped channel is a decision, not a fault: no System Errors card.
+      expect(recordSystemLog).not.toHaveBeenCalled();
+      // The SMS leg reserves a slot (no meterMode override) and the other
+      // channels still deliver.
+      expect(vi.mocked(sendTelnyxSms).mock.calls[0][3]).not.toHaveProperty("meterMode");
+      expect(capRows("email")[0]?.status).toBe("sent");
+      expect(capRows("dashboard")[0]?.status).toBe("sent");
+    });
+
+    it("force-enables the email fallback once for an SMS-only owner, with the cap note", async () => {
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false
+      } as never);
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows[0]?.status).toBe("skipped");
+      expect((smsRows[0]?.payload as Record<string, unknown>).reason).toBe("monthly_sms_limit");
+      expect(sendOwnerEmail).toHaveBeenCalledTimes(1);
+      const opts = vi.mocked(sendOwnerEmail).mock.calls[0][3] as { text?: string; html?: string };
+      expect(opts.text).toContain(
+        "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts."
+      );
+      expect(opts.html).toContain("monthly SMS limit has been reached");
+      expect(capRows("email").some((r) => r.status === "sent")).toBe(true);
+    });
+
+    it("does not force-enable email when the owner is unsubscribed", async () => {
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false,
+        unsubscribed_at: "2026-05-01T00:00:00Z"
+      } as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(sendOwnerEmail).not.toHaveBeenCalled();
+      expect(capRows("sms")[0]?.status).toBe("skipped");
+    });
+
+    it("sends the fallback email once for a team broadcast capped on every phone", async () => {
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false
+      } as never);
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Follow up with Richard",
+        kind: "sms_team_notify",
+        contactE164: LEAD_PHONE
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows).toHaveLength(2);
+      expect(smsRows.every((r) => r.status === "skipped")).toBe(true);
+      expect(
+        smsRows.every((r) => (r.payload as Record<string, unknown>).reason === "monthly_sms_limit")
+      ).toBe(true);
+      expect(sendOwnerEmail).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("records skipped:no_email when no email recipient resolvable", async () => {
     delete process.env.ADMIN_EMAIL;
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
@@ -930,6 +1024,23 @@ describe("notifications/dispatch", () => {
         telnyx_message_id: "tx-123",
         channel: "sms"
       });
+      vi.mocked(sendTelnyxSms).mockResolvedValue({
+        id: "tx-charged",
+        channel: "sms",
+        chargeId: "chg-dispatch"
+      } as never);
+      outboundLogInsert.mockClear();
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Take over with +15555550123",
+        kind: "urgent_alert"
+      });
+      expect(outboundLogInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meter_charge_id: "chg-dispatch",
+          telnyx_message_id: "tx-charged"
+        })
+      );
       // The sent history row is unaffected by the log write.
       const smsRow = vi
         .mocked(insertNotification)

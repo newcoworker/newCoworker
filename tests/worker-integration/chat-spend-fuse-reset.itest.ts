@@ -209,12 +209,16 @@ describe("chat spend fuse follows the effective cap on the meter itself", () => 
     await record(db, businessId, 6_000_000, STARTER_BASE);
     expect(await fuseAt(db, businessId)).not.toBeNull();
 
-    // Starter base $5 + $1 pack = $6. Spend is $6, still at the cap.
+    // The $1 of spend above the $5 base is a prior window (this row is dated
+    // October, the subscription window is the current month). The first $1
+    // pack pays that overflow and does not raise the current cap, so the
+    // fuse stays set.
     await grantChat(db, businessId, 1_000_000);
     expect(await fuseAt(db, businessId)).not.toBeNull();
 
-    // Another $1 makes the cap $7. Spend $6 is under it.
-    await grantChat(db, businessId, 1_000_000);
+    // Another $2 leaves $1 after any leftover overflow. Spend $6 is under
+    // the $5 base plus that $1.
+    await grantChat(db, businessId, 2_000_000);
     expect(await fuseAt(db, businessId)).toBeNull();
   });
 

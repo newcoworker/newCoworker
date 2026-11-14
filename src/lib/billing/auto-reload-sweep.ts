@@ -233,14 +233,12 @@ async function applyGrant(params: {
 }): Promise<{ ok: boolean; sourceId: string; reason?: string }> {
   const spec = GRANT_SPEC[params.candidate.category];
   const sourceId = `pi_${params.paymentIntentId}`;
-  // Same expiry rule as every other pack purchase: a pack must stay usable
-  // for at least 30 days even when bought on the period's last day.
-  const plus30 = new Date(params.now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  // Additional packs do not expire. The monthly plan allowance is what resets.
   const { data, error } = await params.db.rpc(spec.rpc, {
     p_business_id: params.candidate.businessId,
     p_checkout_session_id: sourceId,
     [spec.amountParam]: params.grantUnits,
-    p_expires_at: plus30.toISOString()
+    p_expires_at: null
   });
   if (error) return { ok: false, sourceId, reason: error.message };
   const payload = (data ?? {}) as { ok?: boolean; reason?: string };

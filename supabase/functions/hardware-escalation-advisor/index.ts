@@ -37,7 +37,7 @@ import {
   buildEscalationAdviceEmail,
   evaluateEscalationSignals,
   isAdvisorFleetCandidate,
-  smsTextUnitsFromBillingWindow,
+  smsBreakdownFromBillingWindow,
   weeklyPeriodKey,
   type AdvisorAutoReload,
   type AdvisorBusiness,
@@ -159,7 +159,7 @@ serve(async (req: Request) => {
   //
   // A failed read fails the run. Storing zero for a tenant we could not
   // measure would drop them out of the digest.
-  const smsPeriodUnits = new Map<string, number>();
+  const smsPeriodUnits = new Map<string, ReturnType<typeof smsBreakdownFromBillingWindow>>();
   try {
     await Promise.all(
       businesses.map(async (biz) => {
@@ -167,7 +167,7 @@ serve(async (req: Request) => {
           p_business_id: biz.id
         });
         if (error) throw new Error(error.message);
-        smsPeriodUnits.set(biz.id, smsTextUnitsFromBillingWindow(data));
+        smsPeriodUnits.set(biz.id, smsBreakdownFromBillingWindow(data));
       })
     );
   } catch (err) {
@@ -362,7 +362,7 @@ serve(async (req: Request) => {
         .select("business_id, seconds_remaining")
         .in("business_id", ids)
         .is("voided_at", null)
-        .gt("expires_at", nowIso)
+        .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
         .order("business_id", { ascending: true })
         .range(from, to)
     );
@@ -373,7 +373,7 @@ serve(async (req: Request) => {
           .select("business_id, texts_remaining")
           .in("business_id", ids)
           .is("voided_at", null)
-          .gt("expires_at", nowIso)
+          .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
           .order("business_id", { ascending: true })
           .range(from, to)
     );
@@ -459,7 +459,11 @@ serve(async (req: Request) => {
       windowStartYmd: windowStartDate,
       windowEndYmd: now.toISOString().slice(0, 10),
       windowVoiceSeconds: voiceSecondsByBiz.get(biz.id) ?? 0,
-      billingPeriodSmsUnits: smsPeriodUnits.get(biz.id) ?? 0,
+      billingPeriodSmsUnits: smsPeriodUnits.get(biz.id)?.sent ?? 0,
+      smsPlanCap: smsPeriodUnits.get(biz.id)?.planCap,
+      smsPackUsed: smsPeriodUnits.get(biz.id)?.packUsed,
+      smsOverage: smsPeriodUnits.get(biz.id)?.overage,
+      smsPacks: smsPeriodUnits.get(biz.id)?.packs,
       onBoxErrorCount: errorCounts.get(biz.id) ?? 0,
       hostMetrics: metricsByBiz.get(biz.id) ?? [],
       localModelTurns: localTurnsByBiz.get(biz.id) ?? 0,

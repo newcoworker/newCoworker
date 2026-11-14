@@ -56,6 +56,10 @@
  * Supabase for each business so a fleet redeploy does not blank the bridge.
  *
  * Optional:
+ *   VOICE_BRIDGE_SMS_RELOAD_SECRET, written into voice-bridge .env. The app
+ *      must have the same value. It authenticates only
+ *      POST /api/internal/usage-pack-auto-reload-now. It is not
+ *      INTERNAL_CRON_SECRET. Blank keeps the value already on the box.
  *   INTERNAL_CRON_SECRET, written into chat-worker .env (summarizer callback)
  *   CLOUDFLARE_TUNNEL_TOKEN, omit on redeploy if tunnel already on host;
  *      empty avoids re-running `cloudflared service install`

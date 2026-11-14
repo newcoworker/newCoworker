@@ -19,6 +19,7 @@ export type SmsReserve = {
   reason?: string;
   source?: string;
   window_start?: string | null;
+  charge_id?: string | null;
 };
 
 type RpcResult = { data: unknown; error: { message: string } | null };

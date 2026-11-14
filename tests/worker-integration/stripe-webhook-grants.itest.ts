@@ -54,7 +54,6 @@ vi.mock("@/lib/stripe/client", async (importOriginal) => {
 const { POST } = await import("@/app/api/webhooks/stripe/route");
 
 const STRIPE_SUB_ID = "sub_itest_webhook";
-const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 function daysFromNow(days: number): string {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
@@ -172,16 +171,15 @@ describe("Stripe webhook grants against real Postgres", () => {
     }
   });
 
-  describe("the expiry rule is max(period end, purchased + 30 days)", () => {
-    it("uses the period end when it is further out", async () => {
+  describe("additional packs do not store an expiry", () => {
+    it("stores null when the billing period ends further out", async () => {
       const sessionId = `cs_${randomUUID()}`;
-      const periodEndSec = epochDaysFromNow(45);
       subscriptionRetrieve.mockResolvedValue(
         makeSubscription({
           id: STRIPE_SUB_ID,
           status: "active",
           current_period_start: epochDaysFromNow(-10),
-          current_period_end: periodEndSec,
+          current_period_end: epochDaysFromNow(45),
           items: { object: "list", data: [] }
         })
       );
@@ -202,12 +200,11 @@ describe("Stripe webhook grants against real Postgres", () => {
         (r) => r.stripe_checkout_session_id === sessionId
       );
       expect(row).toBeDefined();
-      expect(Date.parse(row!.expires_at as string)).toBe(periodEndSec * 1000);
+      expect(row!.expires_at).toBeNull();
     });
 
-    it("uses purchased + 30 days when the period ends sooner", async () => {
+    it("stores null when the billing period ends sooner than 30 days", async () => {
       const sessionId = `cs_${randomUUID()}`;
-      const createdSec = Math.floor(Date.now() / 1000);
       subscriptionRetrieve.mockResolvedValue(
         makeSubscription({
           id: STRIPE_SUB_ID,
@@ -226,7 +223,7 @@ describe("Stripe webhook grants against real Postgres", () => {
             businessId,
             units: 500,
             sessionId,
-            over: { created: createdSec }
+            over: { created: Math.floor(Date.now() / 1000) }
           })
         )
       );
@@ -235,9 +232,7 @@ describe("Stripe webhook grants against real Postgres", () => {
         (r) => r.stripe_checkout_session_id === sessionId
       );
       expect(row).toBeDefined();
-      // A pack must always be usable for at least 30 days, even when bought
-      // on the last day of a billing period.
-      expect(Date.parse(row!.expires_at as string)).toBe(createdSec * 1000 + THIRTY_DAYS_MS);
+      expect(row!.expires_at).toBeNull();
     });
   });
 

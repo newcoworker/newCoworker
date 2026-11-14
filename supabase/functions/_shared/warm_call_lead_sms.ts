@@ -105,13 +105,15 @@ async function releaseSlot(
   db: Db,
   businessId: string,
   units: number,
-  bonus: boolean
+  bonus: boolean,
+  chargeId?: string | null
 ): Promise<void> {
   try {
     const { error } = await db.rpc("release_sms_outbound_slot", {
       p_business_id: businessId,
       p_refund_bonus: bonus,
-      p_text_units: units
+      p_text_units: units,
+      ...(chargeId ? { p_charge_id: chargeId } : {})
     });
     if (error) console.error("warm lead follow-up: release slot failed", error.message);
   } catch (err) {
@@ -385,7 +387,12 @@ export async function sendWarmCallLeadFollowUp(
     await releaseClaim(db, callControlId);
     return { status: "failed", reason: "sms_reserve_failed" };
   }
-  const slot = reserve.data as { ok?: boolean; reason?: string; source?: string } | null;
+  const slot = reserve.data as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    charge_id?: string | null;
+  } | null;
   if (!slot?.ok) {
     return { status: "skipped", reason: `sms_cap:${slot?.reason ?? "monthly_sms_limit"}` };
   }
@@ -411,14 +418,14 @@ export async function sendWarmCallLeadFollowUp(
     });
   } catch (err) {
     console.error("warm lead follow-up: telnyx threw", err);
-    await releaseSlot(db, businessId, units, slot.source === "bonus");
+    await releaseSlot(db, businessId, units, slot.source === "bonus" || slot.source === "split", slot.charge_id);
     await releaseClaim(db, callControlId);
     await deleteShortLinks(db, shortened.links);
     return { status: "failed", reason: "telnyx_error" };
   }
   if (!warmFollowUpLanded(sent)) {
     console.error("warm lead follow-up: telnyx rejected", sent.status);
-    await releaseSlot(db, businessId, units, slot.source === "bonus");
+    await releaseSlot(db, businessId, units, slot.source === "bonus" || slot.source === "split", slot.charge_id);
     await releaseClaim(db, callControlId);
     await deleteShortLinks(db, shortened.links);
     return { status: "failed", reason: `telnyx_${sent.status}` };

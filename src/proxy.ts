@@ -187,8 +187,10 @@ export async function proxy(request: NextRequest, event?: NextFetchEvent) {
     // Same rationale as the /api/rowboat and /api/webhooks exemptions above.
     !pathname.startsWith("/api/voice/tools/") &&
     // /api/internal/* are server-to-server cron/worker endpoints
-    // authenticated solely by `Authorization: Bearer INTERNAL_CRON_SECRET`
-    // (assertCronAuth), never by a session cookie. The VPS chat-worker's
+    // authenticated by `Authorization: Bearer INTERNAL_CRON_SECRET`
+    // (assertCronAuth), never by a session cookie. usage-pack-auto-reload-now
+    // also accepts the voice-bridge SMS reload token, and no other route does.
+    // The VPS chat-worker's
     // rolling-summary callback (/api/internal/dashboard-chat-summarize)
     // sends no Origin header, so CSRF was 403ing it on every turn and
     // silently disabling thread summarization. Same rationale as the

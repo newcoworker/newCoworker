@@ -117,7 +117,8 @@ import {
   type UntextableSmsEmailOutcome
 } from "../_shared/ai_flows/untextable_sms.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
-import { sendOperationalSms } from "../_shared/sms_operational_meter.ts";
+import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
+import { sendAdminAlertEmail } from "../_shared/admin_alert_email.ts";
 import { resolveRcsAgentId } from "../_shared/channel_settings.ts";
 import {
   buildClassifyPrompt,
@@ -4668,16 +4669,23 @@ async function sendTeammateSms(
     const cfg = await messagingConfig(supabase, run.business_id);
     if (!cfg || !toE164) return;
     const body = prepareSmsBody(`[AiFlow] ${text}`);
-    const send = await sendOperationalSms(supabase, run.business_id, {
+    const send = await sendQuotaReservedSms(supabase, run.business_id, {
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
       fromE164: cfg.from,
       toE164,
       text: body,
       idempotencyKey
-    });
+    }, { surface: "teammate_sms" });
     if (!send.ok) {
-      console.error("teammate sms", send.status, send.body.slice(0, 200));
+      // A cap refusal lands here exactly like a carrier rejection: the
+      // outcome is already recorded in scope, and the once-per-window cap
+      // alert (fired inside the helper) tells the owner texting is paused.
+      console.error(
+        "teammate sms",
+        send.capped ? "monthly_sms_limit" : send.status,
+        send.body.slice(0, 200)
+      );
       return;
     }
     await logOutboundSms(supabase, run, {
@@ -7770,14 +7778,14 @@ async function deliverClaimAlertSms(
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) return { ok: false };
   const body = prepareSmsBody(text);
-  const send = await sendOperationalSms(supabase, run.business_id, {
+  const send = await sendQuotaReservedSms(supabase, run.business_id, {
     apiKey: cfg.apiKey,
     messagingProfileId: cfg.profile,
     fromE164: cfg.from,
     toE164: to,
     text: body,
     idempotencyKey: `aiflow-claim-by-hand:${run.id}:${to}`
-  });
+  }, { surface: "claim_alert" });
   if (!send.ok) return { ok: false };
   await logOutboundSms(supabase, run, {
     to,
@@ -8681,7 +8689,13 @@ async function sendSmsStep(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: toE164 }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, toE164);
     if (recovered?.ok) reserve = recovered;
@@ -8701,8 +8715,9 @@ async function sendSmsStep(
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
   };
@@ -8939,7 +8954,13 @@ async function sendGroupSmsStep(
     }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(
       supabase,
@@ -8982,8 +9003,9 @@ async function sendGroupSmsStep(
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
   };
@@ -9873,13 +9895,13 @@ async function notifyOwnerStep(
     const alphaApiKey = cfg?.apiKey ?? Deno.env.get("TELNYX_API_KEY") ?? "";
     if (alphaProfile && alphaApiKey) {
       const alphaText = prepareSmsBody(withAlphaNoReplyLine(`[AiFlow] ${action.message}`));
-      const alphaSend = await sendOperationalSms(supabase, run.business_id, {
+      const alphaSend = await sendQuotaReservedSms(supabase, run.business_id, {
         apiKey: alphaApiKey,
         messagingProfileId: alphaProfile,
         toE164: destination,
         text: alphaText,
         idempotencyKey: `aiflow-notify-alpha:${run.id}:${index}`
-      });
+      }, { surface: "notify_owner_alpha" });
       if (alphaSend.ok) {
         await logOutboundSms(supabase, run, {
           to: destination,
@@ -9893,6 +9915,22 @@ async function notifyOwnerStep(
           business_id: run.business_id
         });
         return { kind: "ok", result: { notified: destination, channel: "alpha_sms" } };
+      }
+      if (alphaSend.capped) {
+        // The monthly cap refused the text; the content goes by email with
+        // the cap explanation, exactly like the unreachable-number path
+        // below. If even the email post fails, throw so the run retries.
+        const fb = await emailFallback("monthly_sms_limit");
+        if (fb === "post_failed") {
+          await releaseClaim();
+          throw new Error("notify_owner email fallback post failed (monthly_sms_limit)");
+        }
+        await telemetryRecord(supabase, "ai_flow_notify_owner_email_fallback", {
+          run_id: run.id,
+          business_id: run.business_id,
+          reason: "monthly_sms_limit"
+        });
+        return { kind: "ok", result: { notified: "email", fallback: "monthly_sms_limit" } };
       }
       await telemetryRecord(supabase, "ai_flow_notify_owner_alpha_sms_failed", {
         run_id: run.id,
@@ -9980,8 +10018,9 @@ async function notifyOwnerStep(
       shortenExternalUrls: false
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
-    // Metered (never refused) owner traffic, Jul 14 2026 policy.
-    const send = await sendOperationalSms(supabase, run.business_id, {
+    // Quota-reserved owner traffic: refused at the monthly cap (after one
+    // auto-reload retry), with the content falling back to email below.
+    const send = await sendQuotaReservedSms(supabase, run.business_id, {
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
       fromE164: cfg.from,
@@ -9994,8 +10033,34 @@ async function notifyOwnerStep(
       // Domestic long-code only. The alpha and email paths above return
       // before this send, so an international owner never gets the image.
       ...(mediaUrls && mediaUrls.length > 0 ? { mediaUrls } : {})
-    });
+    }, { surface: "notify_owner" });
     if (!send.ok) {
+      // The monthly cap refused the text: same shape as the permanent
+      // carrier-rejection branch below, but with the cap reason, so the
+      // owner learns texting is paused and how to resume it. A failed
+      // email post falls through to the throw so the run retries.
+      if (send.capped) {
+        const fb = await emailFallback("monthly_sms_limit");
+        if (fb !== "post_failed") {
+          await deleteShortLinks(supabase, shortened.links);
+          await systemLog(supabase, {
+            businessId: run.business_id,
+            source: "aiflow",
+            level: "warn",
+            event: "notify_owner_sms_capped_email_fallback",
+            message: "notify_owner SMS refused at the monthly cap; content delivered by email",
+            payload: { run_id: run.id, flow_id: run.flow_id, to: destination }
+          });
+          await telemetryRecord(supabase, "ai_flow_notify_owner_email_fallback", {
+            run_id: run.id,
+            business_id: run.business_id,
+            reason: "monthly_sms_limit"
+          });
+          // The notification went out (by email), so the cooldown claim
+          // stays. `sent` remains false but we return before the catch.
+          return { kind: "ok", result: { notified: "email", fallback: "monthly_sms_limit" } };
+        }
+      }
       // A permanent carrier rejection (4xx, not 408/429) cannot change on
       // retry, so the content falls back to email NOW, with neutral
       // wording: a rejection of a reachable number can be OUR fault (the
@@ -10126,20 +10191,25 @@ async function notifyLeadOwnerStep(
   }
 
   // --- resolve the owning employee ----------------------------------------
-  let member: { id: string; name: string; phone: string } | null = null;
+  let member: { id: string; name: string; phone: string; email: string | null } | null = null;
   if (ownerEmployeeId) {
     try {
       const { data } = await supabase
         .from("ai_flow_team_members")
-        .select("id, name, phone_e164, active")
+        .select("id, name, phone_e164, email, active")
         .eq("business_id", run.business_id)
         .eq("id", ownerEmployeeId)
         .maybeSingle();
       const m = data as
-        | { id?: string; name?: string; phone_e164?: string | null; active?: boolean }
+        | { id?: string; name?: string; phone_e164?: string | null; email?: string | null; active?: boolean }
         | null;
       if (m?.id && m.active && m.phone_e164?.trim()) {
-        member = { id: m.id, name: m.name ?? "", phone: m.phone_e164.trim() };
+        member = {
+          id: m.id,
+          name: m.name ?? "",
+          phone: m.phone_e164.trim(),
+          email: m.email?.trim() || null
+        };
       }
     } catch (e) {
       console.error("notify_lead_owner member lookup", e);
@@ -10152,7 +10222,9 @@ async function notifyLeadOwnerStep(
   // keeps today's ladder as the fail direction.
   if (!member && contactId) {
     const solo = await resolveSoloOwner(supabase, run.business_id);
-    if (solo) member = { id: solo.memberId, name: solo.name, phone: solo.phone };
+    if (solo) {
+      member = { id: solo.memberId, name: solo.name, phone: solo.phone, email: solo.email };
+    }
   }
 
   /**
@@ -10206,6 +10278,22 @@ async function notifyLeadOwnerStep(
     const recipients = memberRecipients;
     const notified: string[] = [];
     let mediaSent = false;
+    // When the monthly cap refuses a teammate's text, the content still
+    // reaches them: their roster email first, else the owner-notify
+    // fallback (owner email + dashboard). Only the primary (the lead's
+    // owner) gets the fallback; a claimer copy failing must not re-page
+    // the owner about a text they already have.
+    let emailFallbackUsed = false;
+    const capFallback = async (recipientEmail: string | null, phone: string): Promise<boolean> => {
+      if (recipientEmail) {
+        const sentEmail = await emailTeammateAlert({
+          toEmail: recipientEmail,
+          text: `${action.message}\n\n${MONTHLY_SMS_LIMIT_FALLBACK_NOTE}`
+        });
+        if (sentEmail) return true;
+      }
+      return emailOwnerSmsFallback(supabase, run, index, action.message, phone);
+    };
     if (cfg) {
       let primary = true;
       for (const recipient of recipients) {
@@ -10243,9 +10331,9 @@ async function notifyLeadOwnerStep(
         // short link the teammate already received.
         let sent = false;
         try {
-          // Operational teammate traffic, like owner notices: metered, never
-          // refused, a forwarded lead reply must not be dropped at the cap.
-          const send = await sendOperationalSms(supabase, run.business_id, {
+          // Quota-reserved teammate traffic: refused at the monthly cap,
+          // with the content falling back to email (primary only, below).
+          const send = await sendQuotaReservedSms(supabase, run.business_id, {
             apiKey: cfg.apiKey,
             messagingProfileId: cfg.profile,
             fromE164: cfg.from,
@@ -10253,7 +10341,23 @@ async function notifyLeadOwnerStep(
             text,
             idempotencyKey,
             ...(ownerMedia ? { mediaUrls: ownerMedia } : {})
-          });
+          }, { surface: "notify_lead_owner" });
+          if (send.capped) {
+            if (!isOwner) {
+              console.error("notify_lead_owner claimer capped", recipient.phone);
+              await deleteShortLinks(supabase, shortened.links);
+              continue;
+            }
+            const delivered = await capFallback(member?.email ?? null, recipient.phone);
+            if (!delivered) {
+              throw new Error(
+                "notify_lead_owner email fallback post failed (monthly_sms_limit)"
+              );
+            }
+            emailFallbackUsed = true;
+            await deleteShortLinks(supabase, shortened.links);
+            continue;
+          }
           if (!send.ok) throw new Error(`notify_lead_owner telnyx ${send.status}`);
           sent = true;
           const outboundLogId = await logOutboundSms(supabase, run, {
@@ -10300,8 +10404,9 @@ async function notifyLeadOwnerStep(
       result: {
         target: "contact_owner",
         member_id: member.id,
-        notified: recipients[0].phone,
+        notified: emailFallbackUsed ? "email" : recipients[0].phone,
         media_sent: mediaSent,
+        ...(emailFallbackUsed ? { fallback: "monthly_sms_limit" } : {}),
         ...(notified.length > 1 ? { also_notified: notified.slice(1) } : {}),
         matched_by: matchedBy,
         ...(cfg ? {} : { note: "messaging not configured; send skipped" })
@@ -10451,7 +10556,7 @@ async function sendClaimerNotice(
   const media = domesticMmsUrls(claimer.phone, [screenshotUrl]);
   let sent = false;
   try {
-    const send = await sendOperationalSms(supabase, run.business_id, {
+    const send = await sendQuotaReservedSms(supabase, run.business_id, {
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
       fromE164: cfg.from,
@@ -10459,7 +10564,15 @@ async function sendClaimerNotice(
       text,
       idempotencyKey: `aiflow-lead-owner:${run.id}:${index}:claimer`,
       ...(media ? { mediaUrls: media } : {})
-    });
+    }, { surface: "notify_lead_owner_claimer" });
+    if (send.capped) {
+      // A claimer copy is secondary: the lead owner already has the alert
+      // (or their own email fallback). Log the cap and skip the copy
+      // rather than failing a step that already delivered.
+      console.error("notify_lead_owner claimer capped", claimer.phone);
+      await deleteShortLinks(supabase, shortened.links);
+      return null;
+    }
     if (!send.ok) throw new Error(`notify_lead_owner claimer telnyx ${send.status}`);
     sent = true;
     const outboundLogId = await logOutboundSms(supabase, run, {
@@ -10511,12 +10624,21 @@ async function alertBroadcastTeam(
 ): Promise<StepOutcome | null> {
   const { data, error } = await supabase
     .from("ai_flow_team_members")
-    .select("id, name, phone_e164, active, team_broadcast_enabled, tags")
+    .select("id, name, phone_e164, email, active, team_broadcast_enabled, tags")
     .eq("business_id", run.business_id)
     .eq("active", true);
   if (error) {
     console.error("notify_lead_owner team alert roster read", error);
     return null;
+  }
+  // Email by phone for the cap fallback: the shared broadcast selector
+  // strips roster rows down to id/name/phone, so the map is built here
+  // from the raw rows before selection.
+  const emailByPhone = new Map<string, string>();
+  for (const row of (data ?? []) as Array<{ phone_e164?: string | null; email?: string | null }>) {
+    const phone = (row.phone_e164 ?? "").trim();
+    const email = (row.email ?? "").trim();
+    if (phone && email) emailByPhone.set(phone, email);
   }
   // Eligibility and the fail-safe tag filter live in `_shared`, so this path
   // and the urgent-alert dispatcher cannot drift apart on who counts as the
@@ -10555,6 +10677,7 @@ async function alertBroadcastTeam(
     };
   }
   const notified: string[] = [];
+  const emailNotified: string[] = [];
   let mediaSent = false;
   for (const t of availableTargets) {
     const phone = t.phone;
@@ -10575,7 +10698,7 @@ async function alertBroadcastTeam(
     const teamMedia = domesticMmsUrls(phone, [screenshotUrl]);
     let sent = false;
     try {
-      const send = await sendOperationalSms(supabase, run.business_id, {
+      const send = await sendQuotaReservedSms(supabase, run.business_id, {
         apiKey: cfg.apiKey,
         messagingProfileId: cfg.profile,
         fromE164: cfg.from,
@@ -10585,7 +10708,27 @@ async function alertBroadcastTeam(
         idempotencyKey: `aiflow-team-alert:${run.id}:${index}:${t.id}`,
         text,
         ...(teamMedia ? { mediaUrls: teamMedia } : {})
-      });
+      }, { surface: "broadcast_team" });
+      if (send.capped) {
+        // The monthly cap refused this teammate's text: email them when a
+        // roster email is on file, else leave them unreached (the caller
+        // falls through to the owner when NOBODY was reached). The cap
+        // alert itself already went out once for the window.
+        const teammateEmail = emailByPhone.get(phone);
+        const emailed = teammateEmail
+          ? await emailTeammateAlert({
+              toEmail: teammateEmail,
+              text: `${action.message}\n\n${MONTHLY_SMS_LIMIT_FALLBACK_NOTE}`
+            })
+          : false;
+        await deleteShortLinks(supabase, shortened.links);
+        if (emailed) {
+          emailNotified.push(phone);
+        } else {
+          console.error("notify_lead_owner team alert capped", phone);
+        }
+        continue;
+      }
       if (!send.ok) throw new Error(`team alert telnyx ${send.status}`);
       sent = true;
       const outboundLogId = await logOutboundSms(supabase, run, {
@@ -10616,7 +10759,7 @@ async function alertBroadcastTeam(
       console.error("notify_lead_owner team alert send", phone, e);
     }
   }
-  if (notified.length === 0) return null;
+  if (notified.length === 0 && emailNotified.length === 0) return null;
   appendActionTaken(
     scope,
     `alerted the team (${availableTargets.map((t) => t.name || t.phone).join(", ")}), nobody owns this lead`
@@ -10626,6 +10769,7 @@ async function alertBroadcastTeam(
     result: {
       target: "team_broadcast",
       notified,
+      ...(emailNotified.length > 0 ? { notified_by_email: emailNotified } : {}),
       media_sent: mediaSent,
       ...(action.teamTag
         ? { tag: action.teamTag, tag_matched: broadcastTagMatched(rosterRows, action.teamTag) }
@@ -11118,14 +11262,28 @@ async function sendWarmCallFailureSms(
   const generation = warmCallFailureGeneration(scope.vars[genVar]);
   scope.vars[genVar] = String(generation);
   try {
-    const send = await sendOperationalSms(supabase, run.business_id, {
+    const send = await sendQuotaReservedSms(supabase, run.business_id, {
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
       fromE164: cfg.from,
       toE164: to,
       text: notice,
       idempotencyKey: warmCallFailureIdempotencyKey(run.id, generation)
-    });
+    }, { surface: "warm_call_failure" });
+    if (send.capped) {
+      // The monthly cap refused the failure notice: the owner still learns
+      // the warm call failed, by email, so the dead call is not silent.
+      // A failed email post only logs; this helper never throws by design.
+      const emailed = await emailOwnerSmsFallback(
+        supabase,
+        run,
+        fallbackStepIndexFor(`warm-call-failure:${run.id}:${generation}`),
+        notice,
+        to
+      );
+      if (!emailed) console.error("warm call failure email fallback post failed");
+      return;
+    }
     if (!send.ok) {
       console.error("warm call failure sms", send.status, send.body.slice(0, 200));
       return;
@@ -14360,7 +14518,13 @@ async function sendOfferSms(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: to }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, to);
     if (recovered?.ok) reserve = recovered;
@@ -14405,8 +14569,9 @@ async function sendOfferSms(
   } catch (e) {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: run.business_id,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: reserveUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: reserveUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (error) console.error("release_sms_outbound_slot", error);
     throw e;
@@ -14455,6 +14620,72 @@ async function alertSmsCapOnce(
     bearer: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
     payload: { surface }
   });
+}
+
+/**
+ * Explanation appended to a cap-fallback email, mirroring the
+ * owner_notify_fallback note in the notifications function.
+ */
+const MONTHLY_SMS_LIMIT_FALLBACK_NOTE =
+  "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts.";
+
+/**
+ * Email one alert text to a teammate whose SMS was refused at the monthly
+ * cap. Best-effort via Resend; false means no mail went out and the caller
+ * should fall back to the owner-notify route instead.
+ */
+async function emailTeammateAlert(args: { toEmail: string; text: string }): Promise<boolean> {
+  const resendKey = Deno.env.get("RESEND_API_KEY") ?? "";
+  if (!resendKey) return false;
+  const from = Deno.env.get("MAILER_EMAIL")?.trim() || "New Coworker <contact@newcoworker.com>";
+  const result = await sendAdminAlertEmail(
+    fetch,
+    { to: args.toEmail, from, resendKey },
+    { subject: "New Coworker alert", text: args.text }
+  );
+  return result === "sent";
+}
+
+/**
+ * Stable per-send fallback step index for `sendOwnerNotifyFallback` dedupe
+ * in sends that carry no step index (route_to_team owner SMS, warm-call
+ * failure notices). The idempotency key already uniquely identifies the
+ * send within the run, so its hash keeps per-send dedupe without threading
+ * an index through a dozen call sites. FNV-1a, non-negative.
+ */
+function fallbackStepIndexFor(key: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return Math.abs(hash);
+}
+
+/**
+ * Route an owner SMS that the monthly cap refused through the email
+ * fallback. Returns true when the content reached the owner by email.
+ * Never throws: callers decide whether a failed post fails the run.
+ */
+async function emailOwnerSmsFallback(
+  supabase: Supabase,
+  run: RunRow,
+  stepIndex: number,
+  message: string,
+  phone: string | null
+): Promise<boolean> {
+  const result = await sendOwnerNotifyFallback(supabase, {
+    businessId: run.business_id,
+    runId: run.id,
+    stepIndex,
+    message,
+    reason: "monthly_sms_limit",
+    phone,
+    detail: null,
+    notifyUrl: `${Deno.env.get("SUPABASE_URL") ?? ""}/functions/v1/notifications`,
+    bearer: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
+  });
+  return result !== "post_failed";
 }
 
 /**
@@ -14591,15 +14822,29 @@ async function sendOwnerSms(
   }
   const alertText = await decorateOwnerAlertText(supabase, run, text);
   const body = prepareSmsBody(`[AiFlow] ${alertText}`);
-  // Metered (never refused) owner traffic, Jul 14 2026 policy.
-  const send = await sendOperationalSms(supabase, run.business_id, {
+  // Quota-reserved owner traffic: refused at the monthly cap, with the
+  // content falling back to email. The idempotency key already uniquely
+  // identifies this send within the run, so its hash is the fallback
+  // step index (this helper carries no step index of its own).
+  const send = await sendQuotaReservedSms(supabase, run.business_id, {
     apiKey: cfg.apiKey,
     messagingProfileId: cfg.profile,
     fromE164: cfg.from,
     toE164: forward,
     text: body,
     idempotencyKey
-  });
+  }, { surface: "route_to_team_owner" });
+  if (send.capped) {
+    const emailed = await emailOwnerSmsFallback(
+      supabase,
+      run,
+      fallbackStepIndexFor(idempotencyKey),
+      body,
+      forward
+    );
+    if (!emailed) throw new Error("route_to_team owner email fallback post failed (monthly_sms_limit)");
+    return;
+  }
   if (!send.ok) throw new Error(`route_to_team owner sms telnyx ${send.status}`);
   await logOutboundSms(supabase, run, {
     to: forward,

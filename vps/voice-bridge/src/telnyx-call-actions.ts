@@ -5,6 +5,7 @@
  * dependencies.
  */
 
+import { smsDestinationCountry, smsDestinationMultiplier } from "./sms-destination-rates.js";
 import { smsTextUnits } from "./sms-text-units.js";
 
 export type TelnyxTransferOptions = {
@@ -322,9 +323,8 @@ export type TelnyxSmsOptions = {
 /**
  * Minimal outbound SMS helper for the bridge's operational alerts
  * (missed-call fallback, intake lead summary, transfer pre-alert). The
- * transport itself does not meter; every caller counts a successful send
- * through meterBridgeOperationalSms, the same operational ledger the
- * notifications function uses.
+ * transport itself does not meter; deliverBridgeOperationalSms reserves a
+ * slot before sending and releases it when Telnyx rejects.
  */
 export async function telnyxSendPlainSms(
   apiKey: string,
@@ -355,6 +355,110 @@ export async function telnyxSendPlainSms(
     return { ok: res.ok, status: res.status, body: text.slice(0, 500) };
   } catch (err) {
     return { ok: false, status: 0, body: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Once-per-period key for the bridge's SMS cap alert (YYYY-MM-DD).
+ * Lockstep copy of smsCapPeriodKey in
+ * supabase/functions/_shared/cap_alerts.ts: the bridge is its own package
+ * and cannot import Edge/Deno modules. The reserve RPC carries no
+ * window_start today, so the fallback (UTC month start) is the live path;
+ * a window the RPC reports later still wins.
+ */
+function bridgeSmsCapPeriodKey(
+  windowStart?: string | null,
+  now: Date = new Date()
+): string {
+  const trimmed = typeof windowStart === "string" ? windowStart.slice(0, 10) : "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString()
+    .slice(0, 10);
+}
+
+/**
+ * Fire the once-per-window sms_cap_reached alert from the bridge. Mirror
+ * of sendCapAlertOnce in supabase/functions/_shared/cap_alerts.ts, kept
+ * local for the same standalone reason as the period key above: the mark
+ * RPC claims the guard BEFORE the post, and a failed post rolls the claim
+ * back so the next capped refusal retries instead of the owner staying
+ * silent for the window. Never throws. Without a notify URL/bearer the
+ * alert is skipped (warned), the refusal itself still stands.
+ */
+async function sendBridgeCapAlertOnce(params: {
+  supabase: BridgeMeterClient;
+  businessId: string;
+  periodKey: string;
+  surface: BridgeOperationalSmsSource;
+  notifyUrl?: string;
+  bearer?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  if (!params.notifyUrl || !params.bearer) {
+    console.warn(
+      `voice-bridge: cap alert skipped for ${params.businessId} (no notify URL/bearer)`
+    );
+    return;
+  }
+  const unmark = async () => {
+    try {
+      const { error } = await params.supabase.rpc("unmark_usage_cap_alert", {
+        p_business_id: params.businessId,
+        p_cap_kind: "sms_monthly",
+        p_period_key: params.periodKey
+      });
+      if (error) console.error("voice-bridge: cap_alert unmark failed", error.message);
+    } catch (err) {
+      console.error(
+        "voice-bridge: cap_alert unmark failed",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  };
+  let marked = false;
+  try {
+    const { data, error } = await params.supabase.rpc("mark_usage_cap_alert", {
+      p_business_id: params.businessId,
+      p_cap_kind: "sms_monthly",
+      p_period_key: params.periodKey
+    });
+    if (error) {
+      console.error("voice-bridge: cap_alert mark failed", error.message);
+      return;
+    }
+    if (data !== true) return;
+    marked = true;
+    const doFetch = params.fetchImpl ?? fetch;
+    const res = await doFetch(params.notifyUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.bearer}`
+      },
+      body: JSON.stringify({
+        type: "INSERT",
+        table: "coworker_logs",
+        record: {
+          id: crypto.randomUUID(),
+          business_id: params.businessId,
+          task_type: "sms_cap_reached",
+          status: "urgent_alert",
+          log_payload: { period_key: params.periodKey, surface: params.surface },
+          created_at: new Date().toISOString()
+        }
+      })
+    });
+    if (!res.ok) {
+      console.error("voice-bridge: cap_alert post failed", res.status);
+      await unmark();
+    }
+  } catch (err) {
+    console.error(
+      "voice-bridge: cap_alert unexpected",
+      err instanceof Error ? err.message : String(err)
+    );
+    if (marked) await unmark();
   }
 }
 
@@ -444,6 +548,7 @@ export async function recordBridgeOutboundSms(
     body: string;
     source: BridgeOperationalSmsSource;
     telnyxMessageId: string | null;
+    meterChargeId?: string | null;
   }
 ): Promise<void> {
   try {
@@ -456,7 +561,8 @@ export async function recordBridgeOutboundSms(
       run_id: null,
       flow_id: null,
       telnyx_message_id: row.telnyxMessageId,
-      channel: "sms"
+      channel: "sms",
+      ...(row.meterChargeId ? { meter_charge_id: row.meterChargeId } : {})
     });
     if (error) {
       console.warn(
@@ -469,9 +575,94 @@ export async function recordBridgeOutboundSms(
   }
 }
 
+/** Reserve result shape from try_reserve_sms_outbound_slot. */
+export type BridgeSmsReserve = {
+  ok?: boolean;
+  reason?: string;
+  source?: string;
+  window_start?: string | null;
+  charge_id?: string | null;
+};
+
 /**
- * Send one operational bridge SMS, meter it, and record the exact body in
- * sms_outbound_log. A failed Telnyx call meters nothing and writes no row.
+ * How long to wait for an in-flight pack purchase before the last reserve.
+ * Same wait as retrySmsReserveAfterAutoReload.
+ */
+const BRIDGE_RELOAD_WAIT_MS = 1500;
+
+/**
+ * One auto-reload, then reserve again.
+ *
+ * Lockstep with recoverMonthlySmsReserve in
+ * supabase/functions/_shared/sms_cap_recovery.ts. The bridge package cannot
+ * import that file (tsconfig rootDir is src). Missing app URL or bearer
+ * returns null immediately, which is the old "alert and stop" behavior.
+ * The bearer is VOICE_BRIDGE_SMS_RELOAD_SECRET, not INTERNAL_CRON_SECRET.
+ */
+async function retryBridgeSmsReserveAfterAutoReload(opts: {
+  businessId: string;
+  textUnits: number;
+  destinationE164: string;
+  rpc: BridgeMeterClient["rpc"];
+  appUrl?: string;
+  bearer?: string;
+  fetchFn?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<BridgeSmsReserve | null> {
+  const appUrl = (opts.appUrl ?? "").trim().replace(/\/$/, "");
+  const bearer = (opts.bearer ?? "").trim();
+  if (!appUrl || !bearer) return null;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const wait =
+    opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const reserve = async (): Promise<BridgeSmsReserve | null> => {
+    const { data, error } = await opts.rpc("try_reserve_sms_outbound_slot", {
+      p_business_id: opts.businessId,
+      p_text_units: opts.textUnits,
+      p_destination_e164: opts.destinationE164
+    });
+    if (error || data === null || typeof data !== "object") return null;
+    return data as BridgeSmsReserve;
+  };
+  let outcome = "unavailable";
+  try {
+    const res = await fetchFn(`${appUrl}/api/internal/usage-pack-auto-reload-now`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearer}`,
+        Origin: appUrl
+      },
+      body: JSON.stringify({ businessId: opts.businessId, category: "sms" })
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { data?: { outcome?: string } };
+    outcome = body.data?.outcome ?? "unavailable";
+  } catch {
+    return null;
+  }
+  const again = await reserve();
+  if (again?.ok) return again;
+  if (outcome === "granted" || outcome === "in_flight") {
+    await wait(BRIDGE_RELOAD_WAIT_MS);
+    const third = await reserve();
+    if (third?.ok) return third;
+  }
+  return null;
+}
+
+/**
+ * Send one operational bridge SMS under the same monthly hard stop as the
+ * Edge senders (PO review, PR #2206): reserve a slot via
+ * try_reserve_sms_outbound_slot BEFORE Telnyx, retry once after a
+ * bridge-scoped auto-reload when the reason is the monthly cap, REFUSE at
+ * the cap (one once-per-window cap alert, then nothing goes out), and
+ * release the reservation when Telnyx rejects so a failed send never burns
+ * quota. A successful send records the exact body in sms_outbound_log; the
+ * reserve already counted it, so there is no post-send meter call (that
+ * would double count). A failed Telnyx call meters nothing and writes no
+ * row. `capped` tells the caller the refusal was the monthly cap, not a
+ * transport failure, so the call sites log it instead of a send error.
  */
 export async function deliverBridgeOperationalSms(params: {
   supabase: BridgeSmsLogClient;
@@ -483,7 +674,80 @@ export async function deliverBridgeOperationalSms(params: {
   text: string;
   source: BridgeOperationalSmsSource;
   fetchImpl?: typeof fetch;
-}): Promise<TelnyxActionResult> {
+  /** `${SUPABASE_URL}/functions/v1/notifications`; without it the cap alert is skipped but the refusal stands. */
+  capAlertNotifyUrl?: string;
+  /** Service-role key (or notifications webhook token) for the cap alert post. */
+  capAlertBearer?: string;
+  /** App origin. With reloadBearer, one auto-reload is attempted before the cap alert. */
+  reloadAppUrl?: string;
+  /** VOICE_BRIDGE_SMS_RELOAD_SECRET. Never the cron secret. */
+  reloadBearer?: string;
+  /** Test hook for the in-flight pack wait. */
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<TelnyxActionResult & { capped?: boolean }> {
+  const units =
+    smsTextUnits(params.text) *
+    smsDestinationMultiplier(smsDestinationCountry(params.toE164));
+  // Named type, not `as typeof reserve`: the typeof query reads the
+  // narrowed (still null) type at the assignment and collapses the
+  // variable to never below (same trap as notifications/index.ts).
+  let reserve: BridgeSmsReserve | null = null;
+  try {
+    const { data, error } = await params.supabase.rpc("try_reserve_sms_outbound_slot", {
+      p_business_id: params.businessId,
+      p_text_units: units,
+      p_destination_e164: params.toE164
+    });
+    if (error) {
+      console.error(
+        `voice-bridge: sms reserve failed (${params.businessId}): ${error.message}`
+      );
+      return { ok: false, status: 0, body: "sms_reserve_failed", capped: false };
+    }
+    reserve = (data ?? null) as BridgeSmsReserve | null;
+  } catch (err) {
+    console.error(
+      `voice-bridge: sms reserve threw (${params.businessId}): ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return { ok: false, status: 0, body: "sms_reserve_failed", capped: false };
+  }
+  if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+    const recovered = await retryBridgeSmsReserveAfterAutoReload({
+      businessId: params.businessId,
+      textUnits: units,
+      destinationE164: params.toE164,
+      rpc: (fn, args) => params.supabase.rpc(fn, args),
+      appUrl: params.reloadAppUrl,
+      bearer: params.reloadBearer,
+      fetchFn: params.fetchImpl,
+      sleep: params.sleep
+    });
+    if (recovered?.ok) reserve = recovered;
+  }
+  if (!reserve?.ok) {
+    // A ledger outage must not become an unmetered send: refuse, and only
+    // the monthly cap spends the once-per-window alert.
+    if (reserve?.reason === "monthly_sms_limit") {
+      await sendBridgeCapAlertOnce({
+        supabase: params.supabase,
+        businessId: params.businessId,
+        periodKey: bridgeSmsCapPeriodKey(reserve?.window_start),
+        surface: params.source,
+        notifyUrl: params.capAlertNotifyUrl,
+        bearer: params.capAlertBearer,
+        fetchImpl: params.fetchImpl
+      });
+      return { ok: false, status: 0, body: "monthly_sms_limit", capped: true };
+    }
+    return {
+      ok: false,
+      status: 0,
+      body: reserve?.reason ?? "sms_reserve_failed",
+      capped: false
+    };
+  }
   const res = await telnyxSendPlainSms(
     params.apiKey,
     {
@@ -494,19 +758,38 @@ export async function deliverBridgeOperationalSms(params: {
     },
     params.fetchImpl
   );
-  if (!res.ok) return res;
-  await meterBridgeOperationalSms(
-    params.supabase,
-    params.businessId,
-    smsTextUnits(params.text)
-  );
+  if (!res.ok) {
+    // The send never left Telnyx: give the reserved slot back, refunding
+    // bonus texts when the reserve consumed them.
+    try {
+      const { error } = await params.supabase.rpc("release_sms_outbound_slot", {
+        p_business_id: params.businessId,
+        p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+        p_text_units: units,
+        ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
+      });
+      if (error) {
+        console.warn(
+          `voice-bridge: sms release failed (${params.businessId}): ${error.message}`
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `voice-bridge: sms release threw (${params.businessId}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    return { ...res, capped: false };
+  }
   await recordBridgeOutboundSms(params.supabase, {
     businessId: params.businessId,
     toE164: params.toE164,
     fromE164: params.fromE164,
     body: params.text,
     source: params.source,
-    telnyxMessageId: telnyxMessageIdFromSendBody(res.body)
+    telnyxMessageId: telnyxMessageIdFromSendBody(res.body),
+    meterChargeId: typeof reserve.charge_id === "string" ? reserve.charge_id : null
   });
-  return res;
+  return { ...res, capped: false };
 }

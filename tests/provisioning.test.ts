@@ -316,6 +316,9 @@ describe("provisioning/orchestrate", () => {
     // builder reads GEMINI_LIVE_SESSION_MAX_MS ?? "" and a leaked shell export
     // would leave the empty-fallback branch uncovered.
     delete process.env.GEMINI_LIVE_SESSION_MAX_MS;
+    // Same scrub: a leaked shell export would hide the empty-fallback branch
+    // of VOICE_BRIDGE_SMS_RELOAD_SECRET ?? "".
+    delete process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET;
     vi.clearAllMocks();
     vi.mocked(getBusiness).mockResolvedValue({
       business_type: "real_estate",
@@ -890,6 +893,7 @@ describe("provisioning/orchestrate", () => {
     expect(cmd).toContain("OWNER_CHAT_MODEL=''");
     expect(cmd).toContain("APP_BASE_URL=''");
     expect(cmd).toContain("VOICE_BRIDGE_SRC=''");
+    expect(cmd).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET=''");
     expect(cmd).toContain("SUPABASE_SERVICE_KEY=''");
     expect(cmd).toContain("NOTIFICATIONS_WEBHOOK_TOKEN=''");
   });
@@ -923,9 +927,9 @@ describe("provisioning/orchestrate", () => {
       expect.objectContaining({ fromE164: "+15559990000" }),
       "+15555550129",
       expect.stringContaining("Your New Coworker is live!"),
-      // Metered like every send (nothing exempt), operational mode: counted
-      // against the pool but never refused at the cap.
-      { meterBusinessId: "biz-own-did", meterMode: "operational" }
+      // Quota-reserved (Nov 6 2026 hard-stop): counted against the pool
+      // and refused at the monthly cap.
+      { meterBusinessId: "biz-own-did" }
     );
     // The owner notice must land in sms_outbound_log (source owner_notify) so
     // it renders in the dashboard Texts owner thread like AiFlow notices do
@@ -1152,8 +1156,9 @@ describe("provisioning/orchestrate", () => {
         expect.anything(),
         "+15555550129",
         expect.stringContaining("Your New Coworker is live!"),
-        expect.objectContaining({ meterMode: "operational" })
+        expect.objectContaining({ meterBusinessId: "biz-onboard-phone" })
       );
+      expect(vi.mocked(sendTelnyxSms).mock.calls[0][3]).not.toHaveProperty("meterMode");
     } finally {
       vi.mocked(getBusiness).mockResolvedValue({ business_type: "real_estate" } as never);
     }
@@ -1613,6 +1618,7 @@ describe("provisioning/orchestrate", () => {
     process.env.VOICE_BRIDGE_SRC = "/opt/newcoworker-repo/vps/voice-bridge";
     process.env.VOICE_NAME = "Puck";
     process.env.SMS_CHAT_MODEL = "gemini-2.5-flash-lite";
+    process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET = "bridge-reload-secret";
     const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("42"));
     const remoteExec = vi.fn().mockResolvedValue(okExec());
     await orchestrateProvisioning(
@@ -1628,6 +1634,7 @@ describe("provisioning/orchestrate", () => {
     expectDeployHasEnv(cmd, "VOICE_BRIDGE_SRC", "/opt/newcoworker-repo/vps/voice-bridge");
     expectDeployHasEnv(cmd, "VOICE_NAME", "Puck");
     expectDeployHasEnv(cmd, "SMS_CHAT_MODEL", "gemini-2.5-flash-lite");
+    expectDeployHasEnv(cmd, "VOICE_BRIDGE_SMS_RELOAD_SECRET", "bridge-reload-secret");
   });
 
   it("per-tenant enterprise model overrides win over platform env", async () => {

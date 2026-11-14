@@ -116,8 +116,8 @@ describe("manual packs and recurring add-on packs share one grant table", () => 
     businessId = await seedBusiness(db, "Pack key coexistence itest");
     await seedActiveSubscription(db, businessId);
 
-    // 1. The tenant buys a pack by hand through Checkout. Expiry deliberately
-    //    LATER than the add-on's so FIFO ordering is observable below.
+    // 1. The tenant buys a pack by hand through Checkout, before the add-on,
+    //    so oldest-purchase order is observable below.
     const { error } = await db.rpc("apply_sms_bonus_grant_from_checkout", {
       p_business_id: businessId,
       p_checkout_session_id: manualSession,
@@ -127,8 +127,7 @@ describe("manual packs and recurring add-on packs share one grant table", () => 
     if (error) throw new Error(`manual grant: ${error.message}`);
 
     // 2. Their renewal invoice pays, and the recurring add-on grants through
-    //    the real production helper. Its expiry is max(period end, +30d),
-    //    which lands before the manual grant's 60 days.
+    //    the real production helper. It is purchased after the manual pack.
     await applyMembershipPackAddonsFromInvoice({
       invoice: paidInvoice(invoiceId),
       stripeSubscription: addonSubscription(),
@@ -199,7 +198,7 @@ describe("manual packs and recurring add-on packs share one grant table", () => 
     expect(await smsBonusRemaining(db, businessId)).toBe(before + ADDON_TEXTS);
   });
 
-  it("drains the earliest-expiring grant first, whatever wrote it", async () => {
+  it("drains the oldest purchase first, whatever wrote it", async () => {
     // Consumption must not care which purchase path created the row.
     const { error } = await db.from("daily_usage").insert({
       business_id: businessId,
@@ -218,10 +217,9 @@ describe("manual packs and recurring add-on packs share one grant table", () => 
     const rows = await smsGrantRows(db, businessId);
     const manual = rows.find((r) => r.stripe_checkout_session_id === manualSession);
     const addon = rows.find((r) => r.stripe_checkout_session_id === addonKey);
-    // The add-on expires first (period end / +30d) so it pays, and the
-    // manual pack bought for 60 days is untouched.
-    expect(addon?.texts_remaining).toBe(ADDON_TEXTS - 1);
-    expect(manual?.texts_remaining).toBe(MANUAL_TEXTS);
+    // The manual pack was purchased first, so it pays. The add-on is untouched.
+    expect(manual?.texts_remaining).toBe(MANUAL_TEXTS - 1);
+    expect(addon?.texts_remaining).toBe(ADDON_TEXTS);
   });
 
   it("claws back one source without touching the others", async () => {
@@ -233,12 +231,12 @@ describe("manual packs and recurring add-on packs share one grant table", () => 
     });
     if (error) throw new Error(`void: ${error.message}`);
 
-    // Only the manual pack's remaining balance leaves; the two add-on
-    // grants survive untouched.
-    expect(await smsBonusRemaining(db, businessId)).toBe(before - MANUAL_TEXTS);
+    // The previous test already spent one manual text. Only that leftover
+    // leaves. Both add-on grants survive untouched.
+    expect(await smsBonusRemaining(db, businessId)).toBe(before - (MANUAL_TEXTS - 1));
     const rows = await smsGrantRows(db, businessId);
     expect(rows.find((r) => r.stripe_checkout_session_id === addonKey)?.texts_remaining).toBe(
-      ADDON_TEXTS - 1
+      ADDON_TEXTS
     );
   });
 

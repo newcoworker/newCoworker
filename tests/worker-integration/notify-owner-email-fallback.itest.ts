@@ -225,4 +225,84 @@ describe("notify_owner email fallback (real worker)", () => {
     expect((notify?.result as { notified?: string }).notified).toBe("+16025550188");
     expect(await fallbackRows(biz, runId)).toHaveLength(0);
   });
+
+  it("a capped (monthly SMS limit) owner still gets the content by email, and the one cap alert goes out", async () => {
+    const biz = await seedBusiness(db, "IT notify fallback capped");
+    // Starter cap is 150 units; the standard seed would need 5000.
+    const { error: tierErr } = await db
+      .from("businesses")
+      .update({ tier: "starter" })
+      .eq("id", biz);
+    if (tierErr) throw new Error(`tier: ${tierErr.message}`);
+    await seedSmsConfig(biz, "+16025550188");
+    // The cap alert SMS needs a phone on the notifications target; the
+    // forwarding number above is the worker's, not the alert target.
+    const { error: prefsErr } = await db
+      .from("notification_preferences")
+      .insert({ business_id: biz, phone_number: "+16025550188" });
+    if (prefsErr) throw new Error(`prefs: ${prefsErr.message}`);
+    // Exhaust the starter cap in the current window (weighted-sms-metering
+    // seeding: 15 messages at 150 units = the full allowance).
+    const today = new Date().toISOString().slice(0, 10);
+    const { error: seedErr } = await db.from("daily_usage").upsert(
+      {
+        business_id: biz,
+        usage_date: today,
+        voice_minutes_used: 0,
+        sms_sent: 15,
+        sms_text_units: 150,
+        calls_made: 0,
+        peak_concurrent_calls: 0,
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: "business_id,usage_date" }
+    );
+    if (seedErr) throw new Error(`daily_usage: ${seedErr.message}`);
+    const flowId = await createFlow(db, biz, notifyFlow());
+
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, {});
+    await tickWorker();
+
+    // The run completes (never dead-letters on the cap) with the content
+    // delivered by email.
+    expect((await getRun(db, runId)).status).toBe("done");
+    const notify = (await getSteps(db, runId)).find((s) => s.step_type === "notify_owner");
+    expect(notify?.status).toBe("done");
+    expect((notify?.result as { notified?: string }).notified).toBe("email");
+    expect((notify?.result as { fallback?: string }).fallback).toBe("monthly_sms_limit");
+
+    const rows = await fallbackRows(biz, runId);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.payload.fallbackReason === "monthly_sms_limit")).toBe(true);
+    const sms = rows.find((r) => r.delivery_channel === "sms");
+    expect(sms?.status).toBe("skipped");
+    const dashboard = rows.find((r) => r.delivery_channel === "dashboard");
+    expect(dashboard?.status).toBe("sent");
+
+    // No owner_notify text was attempted for this run.
+    const { data: sends } = await db
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("source", "owner_notify");
+    expect((sends ?? []).length).toBe(0);
+
+    // The single once-per-window cap alert went out as its own SMS, and
+    // the guard row exists so a second capped send cannot spend another.
+    const { data: capRows } = await db
+      .from("notifications")
+      .select("delivery_channel, status, payload")
+      .eq("business_id", biz)
+      .eq("payload->>taskType", "sms_cap_reached");
+    const capSms = (capRows ?? []).find((r) => r.delivery_channel === "sms") as
+      | { status: string }
+      | undefined;
+    expect(capSms?.status).toBe("sent");
+    const { data: alertRows } = await db
+      .from("usage_cap_alerts")
+      .select("business_id, cap_kind, period_key")
+      .eq("business_id", biz)
+      .eq("cap_kind", "sms_monthly");
+    expect((alertRows ?? []).length).toBe(1);
+  });
 });

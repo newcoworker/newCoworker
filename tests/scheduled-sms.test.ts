@@ -677,6 +677,32 @@ describe("scheduled SMS dispatch", () => {
       (await processDueScheduledSms(supabase, { ...baseOpts, fetchFn })).outcomes[0]
     ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
     expect(releaseCalls).toEqual([{ p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1 }]);
+
+    const charged: Array<Record<string, unknown>> = [];
+    const { supabase: chargedDb } = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "plan", charge_id: "chg-sched" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          charged.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    expect(
+      (await processDueScheduledSms(chargedDb, { ...baseOpts, fetchFn })).outcomes[0]
+    ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
+    expect(charged).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: false,
+        p_text_units: 1,
+        p_charge_id: "chg-sched"
+      }
+    ]);
   });
 
   it("releases the slot when fetch itself throws and logs release failures", async () => {
