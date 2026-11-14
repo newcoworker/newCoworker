@@ -8,6 +8,7 @@ import {
   loadRecentOutboundReplies,
   nextReplyNotBefore,
   replyIsRedundant,
+  shouldDropRedundantReply,
   burstContinues,
   replyWindowStillOpen,
   slideReplyNotBefore,
@@ -107,6 +108,10 @@ describe("given a reply that was just sent or is in flight", () => {
     expect(replyIsRedundant("the signup link https://www.newcoworker.com/signup", [SIGNUP_A])).toBe( // pragma: allowlist secret
       true
     );
+    expect(shouldDropRedundantReply("Very", SIGNUP_B, [SIGNUP_A])).toBe(true);
+    expect(shouldDropRedundantReply("How much is the standard plan?", SIGNUP_A, [SIGNUP_A])).toBe(
+      false
+    );
   });
 
   it("then a blank, a tiny ack, and a new question with the same link are not redundant", () => {
@@ -153,7 +158,7 @@ describe("the SQL window matches the constants", () => {
 
   it("the worker closes the burst and refuses a redundant send", () => {
     expect(worker).toContain("closeSmsReplyBurst");
-    expect(worker).toContain("replyIsRedundant");
+    expect(worker).toContain("shouldDropRedundantReply");
     expect(worker).toContain("formatRecentReplyBlock");
     expect(worker).toContain("SMS_BURST_ANSWER_NOTE");
     expect(worker).toContain("suppressed_redundant_reply");
@@ -202,14 +207,19 @@ describe("loadRecentOutboundReplies", () => {
     const { db, calls } = makeDb([
       {
         data: [
-          { status: "done", assistant_reply_text: PRICING, rowboat_reply_cached: null },
+          ...Array.from({ length: 9 }, () => ({
+            status: "done",
+            assistant_reply_text: null,
+            rowboat_reply_cached: null
+          })),
+          { status: "processing", assistant_reply_text: null, rowboat_reply_cached: SIGNUP_A },
           { status: "done", assistant_reply_text: "   ", rowboat_reply_cached: null },
           { status: "done", assistant_reply_text: null, rowboat_reply_cached: "nope" },
-          { status: "processing", assistant_reply_text: null, rowboat_reply_cached: SIGNUP_A },
           { status: "processing", assistant_reply_text: null, rowboat_reply_cached: "  " },
           { status: "processing", assistant_reply_text: null, rowboat_reply_cached: null },
           { status: "pending", assistant_reply_text: "not sent", rowboat_reply_cached: "also no" },
-          { status: "dead_letter", assistant_reply_text: "failed", rowboat_reply_cached: null }
+          { status: "dead_letter", assistant_reply_text: "failed", rowboat_reply_cached: null },
+          { status: "done", assistant_reply_text: PRICING, rowboat_reply_cached: null }
         ]
       }
     ]);
@@ -221,7 +231,9 @@ describe("loadRecentOutboundReplies", () => {
     ]);
     expect(calls.find((c) => c.name === "neq")?.args).toEqual(["id", "job-now"]);
     expect(calls.find((c) => c.name === "is")?.args).toEqual(["deleted_at", null]);
-    expect(calls.find((c) => c.name === "limit")?.args).toEqual([8]);
+    const order = calls.find((c) => c.name === "order");
+    expect(order?.args).toEqual(["updated_at", { ascending: false }]);
+    expect(calls.find((c) => c.name === "limit")?.args).toEqual([40]);
   });
 
   it("returns nothing when the query is empty, null, or broken", async () => {

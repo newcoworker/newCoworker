@@ -58,7 +58,7 @@ import {
   closeSmsReplyBurst,
   formatRecentReplyBlock,
   loadRecentOutboundReplies,
-  replyIsRedundant,
+  shouldDropRedundantReply,
   SMS_BURST_ANSWER_NOTE
 } from "../_shared/sms_reply_window.ts";
 import { escalateToHuman } from "../_shared/needs_human.ts";
@@ -2978,7 +2978,7 @@ serve(async (req: Request) => {
         // still cached on an in-flight job, must not go out. Checked on the
         // text we would send (after shortening) and before that text is
         // cached, so a Telnyx retry cannot deliver it later.
-        if (!isStaff && replyIsRedundant(reply, recentReplies)) {
+        if (!isStaff && shouldDropRedundantReply(userText, reply, recentReplies)) {
           await deleteShortLinks(supabase, shortenedLinks);
           shortenedLinks = [];
           await supabase.rpc("complete_sms_inbound_job", {

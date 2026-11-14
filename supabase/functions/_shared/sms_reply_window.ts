@@ -49,7 +49,7 @@ export const SMS_REPLY_REDUNDANCY_WINDOW_MS = 120_000;
  * and on the pricing reply versus the first signup reply so they do not:
  * the pricing text had no link, and "I'm interested" still deserved one.
  */
-const REDUNDANT_JACCARD = 0.42;
+const REDUNDANT_JACCARD = 0.75;
 
 /**
  * When the new reply carries a URL the recent reply already used, most of
@@ -198,6 +198,20 @@ export function replyIsRedundant(candidate: string, recentReplies: readonly stri
   return false;
 }
 
+/**
+ * Whether to drop this reply instead of sending it. A question from the
+ * texter always gets an answer, even when the wording overlaps a recent
+ * text. A near-copy, or a paraphrase that repeats a link just sent, does not.
+ */
+export function shouldDropRedundantReply(
+  inbound: string,
+  candidate: string,
+  recentReplies: readonly string[]
+): boolean {
+  if (inbound.includes("?")) return false;
+  return replyIsRedundant(candidate, recentReplies);
+}
+
 // deno-lint-ignore no-explicit-any
 type AnyClient = any;
 
@@ -242,19 +256,22 @@ export async function loadRecentOutboundReplies(
       .neq("id", excludeJobId)
       .gte("updated_at", cutoff)
       .is("deleted_at", null)
-      .order("updated_at", { ascending: true })
-      .limit(8);
+      // Newest first, and wider than the prompt cap. Coalesced siblings and
+      // other rows with no reply body share this window. Limiting to the
+      // eight oldest before filtering dropped the reply that just went out.
+      .order("updated_at", { ascending: false })
+      .limit(40);
     if (error) {
       console.error("sms_reply_window: recent replies", error);
       return [];
     }
     const rows = (data ?? []) as RecentReplyRow[];
-    const out: string[] = [];
+    const newestFirst: string[] = [];
     for (const row of rows) {
       const body = recentReplyBody(row);
-      if (body) out.push(body);
+      if (body) newestFirst.push(body);
     }
-    return out;
+    return newestFirst.slice(0, 8).reverse();
   } catch (e) {
     console.error("loadRecentOutboundReplies", e);
     return [];
