@@ -5471,9 +5471,14 @@ export const POST = withSweepRun("analytics-snapshot-sweep", runSweep);
 `withSweepRun` (`src/lib/cron/sweep-run.ts`) writes one
 `public.cron_sweep_runs` row per run: `sweep`, `started_at`, `finished_at`,
 `duration_ms`, `ok`, `error_count`, a capped `errors` list, and the sweep's
-own counts as `summary`. Rows are kept 30 days by the
-`cron-sweep-runs-prune` job, long enough to watch a duration curve bend
-toward the 150s ceiling before it gets there.
+own counts as `summary`. Rows are kept for 30 days, long enough to watch a
+duration curve bend toward the 150s ceiling and longer than the watchdog's
+8-day lookback. `cron-sweep-runs-prune` deletes at most 5,000 of the expired
+rows per run and fires hourly at :55 UTC, so a backlog of a few hundred
+thousand rows drains in small transactions instead of one delete that can
+time out and roll back. The watchdog's latest-row read probes
+`cron_sweep_runs_nondirect_latest_idx` once per sweep (non-direct rows,
+ordered by sweep then newest `finished_at`) and does not sort the table.
 
 Four properties this depends on, none of them incidental:
 
