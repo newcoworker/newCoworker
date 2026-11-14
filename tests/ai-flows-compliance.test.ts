@@ -169,6 +169,10 @@ describe("prepareSmsBody", () => {
     expect(out.length).toBeLessThanOrEqual(1600);
     expect(out.endsWith(footer)).toBe(true);
     expect(capSmsBody(`See you tomorrow. ${STOP_SUFFIX_ES}`, 1600)).toBe(`See you tomorrow. ${STOP_SUFFIX_ES}`);
+    const responde = "Responde STOP para cancelar.";
+    const longResponde = capSmsBody(`${"palabra ".repeat(300)} ${responde}`, 1600);
+    expect(longResponde.length).toBeLessThanOrEqual(1600);
+    expect(longResponde.endsWith(responde)).toBe(true);
   });
 });
 

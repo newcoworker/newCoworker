@@ -14,14 +14,11 @@
  * what broke partner replies that expect the literal body.
  */
 
-import { ensureStopLanguage, stopSuffixForLocale } from "./ai_flows/compliance.ts";
+import { ensureStopLanguage, splitTrailingOptOut, stopSuffixForLocale } from "./ai_flows/compliance.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
 
 // deno-lint-ignore no-explicit-any
 type Db = any;
-
-const TRAILING_OPT_OUT =
-  /(?:^|\s)(?:reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?)\s*$/i;
 
 /**
  * Words that cannot finish a sentence. The two HQ follow-ups ended on
@@ -80,7 +77,7 @@ export function stripTrailingOptOutFooter(body: string): string {
   let previous = "";
   while (text && text !== previous) {
     previous = text;
-    text = text.replace(TRAILING_OPT_OUT, "").trim();
+    text = splitTrailingOptOut(text)?.content.trim() ?? text;
   }
   return text;
 }

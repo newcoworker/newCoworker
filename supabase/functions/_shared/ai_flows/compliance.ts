@@ -71,12 +71,24 @@ export const UCS2_MAX_SENDABLE_CHARS = 670;
 export const SMS_MAX_BODY_CHARS = 1500;
 
 /**
- * A trailing opt-out sentence. Length caps cut the end of the body, which is
- * exactly where this sentence sits, so a cap has to peel it off, shorten the
- * words in front, and put the same sentence back.
+ * One trailing opt-out sentence, in every wording this product sends.
+ * "Reply STOP to opt out." and "Responde ALTO para cancelar." are the lead
+ * footers. Spanish HELP and START replies say "Responda STOP para cancelar."
+ * and a model may write "Responde STOP para cancelar." The stripper and the
+ * length cap both use this, so a sentence the history check counts is also
+ * a sentence we can peel off and put back.
  */
-const TRAILING_OPT_OUT_FOOTER =
-  /(?:reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?|responda\s+stop\s+para\s+cancelar\.?)\s*$/i;
+const TRAILING_OPT_OUT_SENTENCE =
+  /(?:^|\s)(reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?|responda\s+stop\s+para\s+cancelar\.?|responde\s+stop\s+para\s+cancelar\.?)\s*$/i;
+
+/** The trailing opt-out sentence, or null when the body does not end with one. */
+export function splitTrailingOptOut(body: string): { content: string; footer: string } | null {
+  const trimmed = body.trimEnd();
+  const match = TRAILING_OPT_OUT_SENTENCE.exec(trimmed);
+  const footer = match?.[1]?.trim();
+  if (!match || !footer) return null;
+  return { content: trimmed.slice(0, match.index).trimEnd(), footer };
+}
 
 /**
  * Shorten `body` to `maxChars` without dropping a trailing opt-out sentence.
@@ -86,9 +98,9 @@ const TRAILING_OPT_OUT_FOOTER =
 export function capSmsBody(body: string, maxChars: number): string {
   if (maxChars <= 0) return "";
   if (body.length <= maxChars) return body;
-  const match = TRAILING_OPT_OUT_FOOTER.exec(body);
-  const footer = match ? match[0].trim() : "";
-  const content = match && footer ? body.slice(0, match.index).trimEnd() : body;
+  const split = splitTrailingOptOut(body);
+  const footer = split?.footer ?? "";
+  const content = split ? split.content : body;
   const room = footer ? maxChars - footer.length - (content.length > 0 ? 1 : 0) : maxChars;
   if (room <= 0) return footer.slice(0, maxChars);
   if (content.length <= room) {

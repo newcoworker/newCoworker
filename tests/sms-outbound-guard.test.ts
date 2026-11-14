@@ -138,6 +138,8 @@ describe("the footer is added once per thread", () => {
     expect(bodyHasOptOutInstruction("Responde STOP para cancelar.")).toBe(true);
     expect(bodyHasOptOutInstruction("un costo muy alto")).toBe(false);
     expect(stripTrailingOptOutFooter("I need to stop by tomorrow.")).toBe("I need to stop by tomorrow.");
+    expect(stripTrailingOptOutFooter("Hasta manana. Responda STOP para cancelar.")).toBe("Hasta manana.");
+    expect(stripTrailingOptOutFooter("Hasta manana. Responde STOP para cancelar.")).toBe("Hasta manana.");
   });
 });
 
