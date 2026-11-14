@@ -720,7 +720,7 @@ ROWBOAT_INSTRUCTIONS=${ROWBOAT_INSTRUCTIONS:-"You are a professional AI coworker
 # should be followed by a vault sync when memory was edited, so the filtered
 # bullets land in the instructions.
 KNOWLEDGE_WINS_LINE="When the knowledge document (identity) or a specific instruction says how to handle a situation, the knowledge document wins over a generic or conflicting escalation line in memory. Do not escalate a situation the knowledge document tells you to handle yourself, including a reschedule or a cancellation when it says those are handled directly. Still escalate disputes, pricing questions, and an upset or confused client when the knowledge document or a specific instruction says to. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts."
-if [[ -n "${IDENTITY_MD}" && -n "${MEMORY_MD}" ]]; then
+if [[ -n "${IDENTITY_MD}${SOUL_MD}" && -n "${MEMORY_MD}" ]]; then
   ROWBOAT_INSTRUCTIONS="${ROWBOAT_INSTRUCTIONS}"$'\n\n'"${KNOWLEDGE_WINS_LINE}"
 fi
 

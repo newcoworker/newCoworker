@@ -238,7 +238,9 @@ describe("handling instructions win over escalation lines", () => {
     expect(withLink).toMatch(/handoff flag is false/i);
     const fallback = directHandlingTurnLine({ identityMd: KYP_HANDLING, rescheduleUrl: "  " });
     expect(fallback).toMatch(/scheduling link the knowledge document names/i);
+    expect(fallback).toMatch(/does not by itself move/i);
     expect(fallback).not.toContain("reschedulings");
+    expect(withLink).toMatch(/updates this booking/i);
     expect(directHandlingTurnLine({ identityMd: "We run ads." })).toBeNull();
     expect(schedulingLinksStayRaw(KYP_HANDLING)).toBe(true);
     expect(schedulingLinksStayRaw("Always send the full calendly.com address.")).toBe(true);
@@ -254,12 +256,21 @@ describe("handling instructions win over escalation lines", () => {
     expect(directHandlingSituations("Handled directly on cancellations.").has("cancellation")).toBe(
       true
     );
-    expect(directHandlingSituations("You handle scheduling for this desk.").has("reschedule")).toBe(
-      true
-    );
+    expect(directHandlingSituations("You handle scheduling for this desk.").size).toBe(0);
     expect(
-      directHandlingSituations("Answer it yourself when the meeting moves.").has("cancellation")
+      directHandlingSituations("You handle scheduling when they need to reschedule.").has(
+        "reschedule"
+      )
     ).toBe(true);
+    expect(directHandlingSituations("Answer it yourself when the meeting moves.").size).toBe(0);
+    expect(
+      directHandlingSituations("Answer it yourself if they need to cancel.").has("cancellation")
+    ).toBe(true);
+    expect(
+      directHandlingSituations(
+        "Answer it yourself.\n\nThe booking page is here. Someone may reschedule later."
+      ).size
+    ).toBe(0);
     expect(
       directHandlingSituations("If they need to reschedule, cancel the existing booking.").has(
         "reschedule"
@@ -300,7 +311,7 @@ describe("handling instructions win over escalation lines", () => {
       reconcileEscalationLine("escalate to Sam on reschedules.", rescheduleOnly)
     ).toBeNull();
 
-    const both = directHandlingSituations(KYP_HANDLING);
+    expect(directHandlingSituations(KYP_HANDLING).has("reschedule")).toBe(true);
     expect(reconcileEscalationLine("- Keep replies short", new Set())).toBe("- Keep replies short");
     expect(
       memoryForPrompt(
@@ -334,9 +345,19 @@ describe("handling instructions win over escalation lines", () => {
     expect(memoryForPrompt(KYP_HANDLING, "- Keep replies short")).toBe("- Keep replies short");
     expect(memoryForPrompt(KYP_HANDLING, "")).toBe("");
 
+    const rescheduleLine = directHandlingTurnLine({
+      identityMd: "Reschedules are handled directly.",
+      rescheduleUrl: "https://calendly.com/reschedulings/only-reschedule"
+    });
+    expect(rescheduleLine).toMatch(/handles reschedules directly/i);
+    expect(rescheduleLine).not.toMatch(/cancellations/);
+    expect(rescheduleLine).toContain("https://calendly.com/reschedulings/only-reschedule");
     const cancelOnly = "Cancellations are handled directly.";
     const cancelLine = directHandlingTurnLine({ identityMd: cancelOnly, rescheduleUrl: null });
+    expect(cancelLine).toMatch(/handles cancellations directly/i);
+    expect(cancelLine).not.toMatch(/handles reschedules/i);
     expect(cancelLine).toMatch(/scheduling link/i);
+    expect(cancelLine).toMatch(/does not by itself move/i);
     expect(cancelLine).not.toContain("https://");
   });
 

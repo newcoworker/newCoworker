@@ -161,7 +161,7 @@ export function composeVaultPromptSection(snapshot: VaultSnapshot): string {
       sections.push("=== memory.md (relevant long-form memory) ===", safeMemory);
     }
   }
-  if (snapshot.identity.trim() && snapshot.memory.trim()) {
+  if ((snapshot.identity.trim() || snapshot.soul.trim()) && snapshot.memory.trim()) {
     sections.push(KNOWLEDGE_WINS_LINE);
   }
   return sections.join("\n\n");

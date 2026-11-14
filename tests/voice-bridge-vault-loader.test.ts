@@ -168,6 +168,22 @@ describe("composeVaultPromptSection", () => {
     expect(output.indexOf("knowledge document")).toBeGreaterThan(idxMemory);
   });
 
+  it("adds the precedence line when only soul and memory are present", () => {
+    const output = composeVaultPromptSection({
+      soul: "Reschedules are handled directly.",
+      identity: "",
+      memory: "- Escalate reschedules to the owner.\n- Keep replies short",
+      website: "",
+      profile: "",
+      documents: "",
+      totalChars: 0,
+      presentFiles: ["soul", "memory"]
+    });
+    expect(output).toContain("knowledge document wins");
+    expect(output).not.toMatch(/Escalate reschedules/);
+    expect(output).toContain("Keep replies short");
+  });
+
   it("omits missing sections entirely", () => {
     const output = composeVaultPromptSection({
       soul: "",

@@ -170,31 +170,33 @@ export function stripConflictingBullets(
  */
 export function directHandlingSituations(authority: string): ReadonlySet<DirectSituation> {
   const out = new Set<DirectSituation>();
-  const text = authority.toLowerCase();
-  if (!text.trim()) return out;
-  if (/reschedul\w{0,8}[^\n]{0,80}handled directly|handled directly[^\n]{0,80}reschedul/.test(text)) {
-    out.add("reschedule");
-  }
-  if (/cancell?ations?[^\n]{0,80}handled directly|handled directly[^\n]{0,80}cancell?ations?/.test(text)) {
-    out.add("cancellation");
-  }
-  if (/you handle scheduling|answer it yourself/.test(text) && /schedul|reschedul|booking|meeting/.test(text)) {
-    out.add("reschedule");
-    out.add("cancellation");
-  }
-  if (
-    /need to reschedule[\s\S]{0,180}cancel the existing booking|cannot make a booked[\s\S]{0,180}cancel the existing booking|asks to move it[\s\S]{0,180}cancel the existing booking/.test(
-      text
-    )
-  ) {
-    out.add("reschedule");
-    out.add("cancellation");
-  }
-  if (/do not escalate[^\n]{0,80}reschedul|never escalate[^\n]{0,80}reschedul|don't escalate[^\n]{0,80}reschedul/.test(text)) {
-    out.add("reschedule");
-  }
-  if (/do not escalate[^\n]{0,80}cancell|never escalate[^\n]{0,80}cancell|don't escalate[^\n]{0,80}cancell/.test(text)) {
-    out.add("cancellation");
+  if (!authority.trim()) return out;
+  // One line at a time. A phrase in identity must not combine with an
+  // unrelated phrase in soul, and a cancel instruction must sit on the
+  // same line as the situation it handles.
+  for (const rawLine of authority.split("\n")) {
+    const line = rawLine.toLowerCase().trim();
+    if (!line) continue;
+    if (/reschedul\w{0,8}.{0,80}handled directly|handled directly.{0,80}reschedul/.test(line)) {
+      out.add("reschedule");
+    }
+    if (/cancell?ations?.{0,80}handled directly|handled directly.{0,80}cancell?ations?/.test(line)) {
+      out.add("cancellation");
+    }
+    if (/cancel the existing booking/.test(line) && /reschedul|asks to move it|cannot make a booked/.test(line)) {
+      out.add("reschedule");
+      out.add("cancellation");
+    }
+    if (/you handle scheduling|answer it yourself/.test(line)) {
+      if (/reschedul/.test(line)) out.add("reschedule");
+      if (/\bcancel/.test(line)) out.add("cancellation");
+    }
+    if (/do not escalate.{0,40}reschedul|never escalate.{0,40}reschedul|don't escalate.{0,40}reschedul/.test(line)) {
+      out.add("reschedule");
+    }
+    if (/do not escalate.{0,40}cancell|never escalate.{0,40}cancell|don't escalate.{0,40}cancell/.test(line)) {
+      out.add("cancellation");
+    }
   }
   return out;
 }
@@ -343,15 +345,22 @@ export function directHandlingTurnLine(args: {
     .join("\n\n");
   const direct = directHandlingSituations(authority);
   if (!direct.has("reschedule") && !direct.has("cancellation")) return null;
+  const named = [
+    direct.has("reschedule") ? "reschedules" : "",
+    direct.has("cancellation") ? "cancellations" : ""
+  ]
+    .filter((part) => part.length > 0)
+    .join(" and ");
   const url = (args.rescheduleUrl ?? "").trim();
-  const linkSentence = /^https?:\/\//i.test(url)
-    ? `This booking's reschedule link is ${url}. Send that exact link in the same reply.`
-    : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply.";
+  const hasBookingLink = direct.has("reschedule") && /^https?:\/\//i.test(url);
+  const linkSentence = hasBookingLink
+    ? `This booking's reschedule link is ${url}. Send that exact link in the same reply. A reschedule link lets them pick the new time and updates this booking.`
+    : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply. That scheduling link starts a new booking. It does not by itself move an existing one.";
   return [
-    "Handling precedence: the knowledge document or a specific instruction handles reschedules and cancellations directly. That wins over any memory line that says to escalate them, including a generic when-in-doubt handoff.",
-    "If this person asks to reschedule, move a booking, cancel, or says they cannot make a booked time, reply in one message: a friendly acknowledgement that uses their first name, a thanks for letting you know, and one link. Use the first name on this reply even when other rules say most texts need no name.",
+    `Handling precedence: the knowledge document or a specific instruction handles ${named} directly. That wins over any memory line that says to escalate ${named}, including a generic when-in-doubt handoff.`,
+    `If this person asks about ${named}, reply in one message: a friendly acknowledgement that uses their first name, a thanks for letting you know, and one link. Use the first name on this reply even when other rules say most texts need no name.`,
     linkSentence,
-    "Do not call notify_team for that request. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. A reschedule link lets them pick the new time and updates this booking. This turn is fully handled, so the reasoning handoff flag is false.",
+    `Do not call notify_team for ${named}. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. This turn is fully handled, so the reasoning handoff flag is false.`,
     "Still escalate disputes, pricing questions, and an upset or confused client."
   ].join(" ");
 }
