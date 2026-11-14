@@ -248,6 +248,8 @@ import {
   streetFollowUpIdempotencyKey
 } from "../_shared/ai_flows/lead_alert_header.ts";
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
+import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
+import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
@@ -9751,10 +9753,9 @@ async function notifyOwnerStep(
   action: Extract<StepAction, { kind: "notify_owner" }>,
   mediaUrls?: string[]
 ): Promise<StepOutcome> {
-  action = {
-    ...action,
-    message: await decorateOwnerAlertText(supabase, run, action.message)
-  };
+  const rendered = await renderOwnerAlert(supabase, run, action.message);
+  if (rendered.kind === "wait") return rendered.wait;
+  action = { ...action, message: rendered.text };
   await telemetryRecord(supabase, "ai_flow_notify_owner", {
     run_id: run.id,
     business_id: run.business_id,
@@ -10138,10 +10139,12 @@ async function notifyLeadOwnerStep(
   scope: Scope,
   action: Extract<StepAction, { kind: "notify_lead_owner" }>
 ): Promise<StepOutcome> {
-  action = {
-    ...action,
-    message: await decorateOwnerAlertText(supabase, run, action.message, { stamp: false })
-  };
+  const rendered = await renderOwnerAlert(supabase, run, action.message, {
+    stamp: false,
+    phone: action.phone
+  });
+  if (rendered.kind === "wait") return rendered.wait;
+  action = { ...action, message: rendered.text };
   // --- locate the contact -------------------------------------------------
   let contactId: string | null = null;
   let ownerEmployeeId: string | null = null;
@@ -14891,12 +14894,52 @@ async function decorateOwnerAlertText(
   // omitUnknownLeadType: a batch run with no lead context at all (a weekly
   // portal sweep) must not gain a "Lead type: Unknown" line it never asked
   // for; a real lead run still has a lead var and keeps it.
-  const body = applyStandardLeadHeader(text, vars, {
-    extraFields: fields,
-    omitUnknownLeadType: true
-  });
+  const body = guardOwnerFacingAlertText(
+    applyStandardLeadHeader(text, vars, {
+      extraFields: fields,
+      omitUnknownLeadType: true
+    })
+  );
   if (opts?.stamp !== false) stampOwnerAlert(vars, body);
   return body;
+}
+
+/**
+ * Substitute a call summary for `customer_called` before any channel sends,
+ * and wait when the voice pipeline has not written it yet. Other owner
+ * strings (claim mail, route offers) go through decorateOwnerAlertText,
+ * which still rewrites a leftover reason code to a plain sentence.
+ */
+async function renderOwnerAlert(
+  supabase: Supabase,
+  run: RunRow,
+  message: string,
+  opts?: { stamp?: boolean; phone?: string }
+): Promise<{ kind: "text"; text: string } | { kind: "wait"; wait: StepOutcome }> {
+  const trigger = asRecord(run.context?.trigger);
+  const prepared = await prepareOwnerAlertMessage(supabase, {
+    businessId: run.business_id,
+    vars: liveRunVars(run),
+    phone: opts?.phone,
+    from: trigger.from,
+    message,
+    skipLookup: isTestModeTrigger(trigger)
+  });
+  if (prepared.kind === "wait") {
+    return {
+      kind: "wait",
+      wait: {
+        kind: "defer",
+        resumeAtMs: prepared.resumeAtMs,
+        reason: "call_summary_pending",
+        event: "ai_flow_owner_alert_awaiting_call_summary"
+      }
+    };
+  }
+  return {
+    kind: "text",
+    text: await decorateOwnerAlertText(supabase, run, prepared.text, opts)
+  };
 }
 
 async function maybeSendStreetAddressFollowUp(

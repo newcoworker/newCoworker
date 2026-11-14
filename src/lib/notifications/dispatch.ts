@@ -70,6 +70,10 @@ import {
   type ContactOwnerTarget
 } from "../../../supabase/functions/_shared/contact_owner_target";
 import { recordUnownedLeadAlert } from "../../../supabase/functions/_shared/unowned_lead_alerts";
+import {
+  guardOwnerAlertField,
+  guardOwnerFacingAlertText
+} from "../../../supabase/functions/_shared/owner_alert_text";
 import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
@@ -645,7 +649,13 @@ export async function dispatchUrgentNotification(
   const dashboardUrl = phiFree
     ? `${appUrl}/dashboard`
     : `${appUrl}${input.ctaPath ?? "/dashboard"}`;
-  const summary = input.summary;
+  // Every channel below (SMS, email, push, dashboard, and the chat apps)
+  // sends this text. A flow reason code must not survive onto any of them.
+  const summary = guardOwnerFacingAlertText(input.summary);
+  const smsBody = guardOwnerAlertField(input.smsBody);
+  const emailBody = guardOwnerAlertField(input.emailBody);
+  const emailSubject = guardOwnerAlertField(input.emailSubject);
+  const emailHeading = guardOwnerAlertField(input.emailHeading);
   const kind = input.kind;
   const payload: Record<string, unknown> = {
     summary,
@@ -837,12 +847,12 @@ export async function dispatchUrgentNotification(
     const templated = phiFree ? undefined : input.emailTemplate?.(ownerLocale);
     const subject =
       phiFreeEmail?.emailSubject ??
-      input.emailSubject ??
+      emailSubject ??
       templated?.subject ??
       emailCopy.common.urgentSubject.replace("{summary}", summary);
     const body =
       (phiFreeEmail?.emailBody ??
-        input.emailBody ??
+        emailBody ??
         templated?.body ??
         `${emailCopy.common.urgentBody.replace("{summary}", summary)}\n\nView details: ${dashboardUrl}`) +
       (fallbackNote ? `\n\n${fallbackNote}` : "");
@@ -857,7 +867,7 @@ export async function dispatchUrgentNotification(
         siteUrl: appUrl,
         documentTitle: subject,
         // Falling back to the subject keeps every existing alert byte-identical.
-        heading: phiFreeEmail?.emailHeading ?? input.emailHeading ?? templated?.heading ?? subject,
+        heading: phiFreeEmail?.emailHeading ?? emailHeading ?? templated?.heading ?? subject,
         bodyBlocks: bodyParagraphs.map((t) => ({ kind: "text" as const, text: t })),
         cta: {
           label: input.ctaLabel ?? templated?.ctaLabel ?? emailCopy.common.openDashboard,
@@ -1045,7 +1055,7 @@ export async function dispatchUrgentNotification(
       // trim trailing periods so the alert never reads "dashboard.. Details:".
       const alertLine =
         phiFree?.smsBody ??
-        input.smsBody ??
+        smsBody ??
         `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
       // The claim affordance goes on ONLY when a team broadcast is about to
       // record a row for the digit to attach to. Inviting "1" on an
@@ -1225,7 +1235,7 @@ export async function dispatchUrgentNotification(
     // trim trailing periods so the alert never reads "dashboard.. Details:".
     const text =
       phiFree?.smsBody ??
-      input.smsBody ??
+      smsBody ??
       `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
     try {
       // Owner alerts follow the owner's saved UI language, keyed to the
@@ -1311,7 +1321,7 @@ export async function dispatchUrgentNotification(
   } else {
     const text =
       phiFree?.smsBody ??
-      input.smsBody ??
+      smsBody ??
       `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
     try {
       const delivered = await deliverSlackAlert({
@@ -1388,7 +1398,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverTelegramAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
@@ -1457,7 +1467,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverTeamsAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
@@ -1534,7 +1544,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverGoogleChatAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
