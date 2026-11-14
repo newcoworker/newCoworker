@@ -299,6 +299,11 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/workflow run lupe.yml/);
     expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
     expect(res.workflows).toMatch(/pr_number=44/);
+    // -f would POST the contents lookup, and that endpoint 404s even when
+    // the file is on the branch. The ref has to ride the query string.
+    expect(res.log).toMatch(
+      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=cursor\/example-a8f4\t--jq\t\.path/
+    );
   });
 
   it("resolves the PR from the commit when the payload omitted it", () => {
