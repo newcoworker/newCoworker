@@ -97,6 +97,22 @@ export function nextReplyNotBefore(
   return Math.min(anchorCreatedAtMs + maxMs, triggeringCreatedAtMs + quietMs);
 }
 
+/**
+ * Whether a new text still belongs to the open burst. It has to land within
+ * the quiet gap of the previous bubble and inside the cap measured from the
+ * first text. Outside that, it is its own turn and must not push the first
+ * reply later.
+ */
+export function burstContinues(
+  anchorCreatedAtMs: number,
+  previousCreatedAtMs: number,
+  triggeringCreatedAtMs: number
+): boolean {
+  if (triggeringCreatedAtMs > anchorCreatedAtMs + SMS_REPLY_QUIET_MAX_MS) return false;
+  if (triggeringCreatedAtMs > previousCreatedAtMs + SMS_REPLY_QUIET_MS) return false;
+  return true;
+}
+
 /** Never move an existing stamp earlier. */
 export function slideReplyNotBefore(
   currentMs: number | null,

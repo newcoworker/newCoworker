@@ -96,6 +96,7 @@ as $$
 declare
   v_trigger public.sms_inbound_jobs%rowtype;
   v_anchor public.sms_inbound_jobs%rowtype;
+  v_prev timestamptz;
   v_not_before timestamptz;
   v_processing boolean;
 begin
@@ -170,6 +171,34 @@ begin
     return null;
   end if;
 
+  -- The bubble this text follows. A gap over 12 seconds, or a text past
+  -- the 60 second cap, is a new turn: do not push the first reply later.
+  select created_at into v_prev
+  from public.sms_inbound_jobs
+  where business_id = p_business_id
+    and customer_e164 = p_customer_e164
+    and status = 'pending'
+    and deleted_at is null
+    and staff_kind is null
+    and coalesce(suppress_reply, false) = false
+    and (created_at, id) < (v_trigger.created_at, v_trigger.id)
+  order by created_at desc, id desc
+  limit 1;
+
+  if found and (
+       v_trigger.created_at > v_prev + interval '12 seconds'
+    or v_trigger.created_at > v_anchor.created_at + interval '60 seconds'
+  ) then
+    v_not_before := v_trigger.created_at + interval '12 seconds';
+    update public.sms_inbound_jobs
+    set
+      reply_not_before = greatest(coalesce(reply_not_before, v_not_before), v_not_before),
+      updated_at = pg_catalog.now()
+    where id = v_trigger.id
+      and status = 'pending';
+    return v_not_before;
+  end if;
+
   v_not_before := least(
     v_anchor.created_at + interval '60 seconds',
     v_trigger.created_at + interval '12 seconds'
@@ -184,6 +213,41 @@ begin
     and status = 'pending';
 
   return v_not_before;
+end;
+$$;
+
+-- Unsuppress and slide in one transaction. Two round trips left a gap where
+-- claim_sms_inbound_jobs could take the job with a null reply_not_before
+-- (immediately claimable) and answer the first bubble alone. Looking the
+-- job up by event id also covers a webhook retry that did not insert a new
+-- row, so that retry still slides.
+create or replace function public.unsuppress_and_slide_sms_reply(
+  p_business_id uuid,
+  p_telnyx_event_id text,
+  p_customer_e164 text
+) returns timestamptz
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_id uuid;
+begin
+  update public.sms_inbound_jobs
+  set
+    suppress_reply = false,
+    updated_at = pg_catalog.now()
+  where business_id = p_business_id
+    and telnyx_event_id = p_telnyx_event_id
+    and status = 'pending'
+    and deleted_at is null
+  returning id into v_id;
+
+  if v_id is null or p_customer_e164 is null or btrim(p_customer_e164) = '' then
+    return null;
+  end if;
+
+  return public.slide_sms_reply_window(p_business_id, p_customer_e164, v_id);
 end;
 $$;
 
@@ -401,10 +465,16 @@ grant execute on function public.slide_sms_reply_window(uuid, text, uuid) to ser
 revoke execute on function public.close_sms_reply_burst(uuid) from public;
 grant execute on function public.close_sms_reply_burst(uuid) to service_role;
 
+revoke execute on function public.unsuppress_and_slide_sms_reply(uuid, text, text) from public;
+grant execute on function public.unsuppress_and_slide_sms_reply(uuid, text, text) to service_role;
+
 grant execute on function public.claim_sms_inbound_jobs(integer) to service_role;
 
 comment on function public.slide_sms_reply_window(uuid, text, uuid) is
-  'Slides the quiet window for one contact when a replyable inbound SMS is queued. 12s quiet, 60s cap from the first text. A processing job is left alone; the new text gets its own window.';
+  'Slides the quiet window for one contact when a replyable inbound SMS is queued. Extends the open burst only when the new text is within 12s of the previous bubble and inside the 60s cap. Otherwise the new text gets its own window and the first reply is not delayed.';
+
+comment on function public.unsuppress_and_slide_sms_reply(uuid, text, text) is
+  'Clears suppress_reply and slides the quiet window in one transaction, looked up by telnyx event id so a webhook retry still slides.';
 
 comment on function public.close_sms_reply_burst(uuid) is
   'After a claim: wait and release if a newer text is still inside the quiet window, otherwise mark the rest of the burst done and store the joined text on the anchor.';

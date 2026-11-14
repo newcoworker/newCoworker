@@ -131,16 +131,18 @@ describe("given Tom Granata's burst", () => {
     expect((await clock(third)).reply_not_before).toBeNull();
   });
 
-  it("then the cap stops the window at 60 seconds after the first text", async () => {
-    const biz = await seedBusiness(db, "IT sms burst cap");
-    const anchorAt = new Date(Date.now() - 90_000);
+  it("a text outside the 12 second chain does not delay the first reply", async () => {
+    const biz = await seedBusiness(db, "IT sms burst separate");
+    const anchorAt = new Date(Date.now() - 30_000);
     const anchor = await seedJob(biz, "How much", { created_at: anchorAt.toISOString() });
     await slide(biz, anchor);
-    const later = await seedJob(biz, "Very");
+    const held = Date.parse((await clock(anchor)).reply_not_before ?? "");
+    expect(held).toBeLessThan(Date.now());
+    const later = await seedJob(biz, "Still here");
     await slide(biz, later);
-    const notBefore = Date.parse((await clock(anchor)).reply_not_before ?? "");
-    expect(Math.abs(notBefore - (anchorAt.getTime() + 60_000))).toBeLessThan(2_000);
-    expect(notBefore).toBeLessThan(Date.now());
+    const after = Date.parse((await clock(anchor)).reply_not_before ?? "");
+    expect(Math.abs(after - held)).toBeLessThan(2_000);
+    expect(Date.parse((await clock(later)).reply_not_before ?? "")).toBeGreaterThan(Date.now());
   });
 
   it("then one tick answers all three texts, and a second tick does not answer again", async () => {

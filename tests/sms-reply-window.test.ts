@@ -8,6 +8,7 @@ import {
   loadRecentOutboundReplies,
   nextReplyNotBefore,
   replyIsRedundant,
+  burstContinues,
   replyWindowStillOpen,
   slideReplyNotBefore,
   SMS_BURST_ANSWER_NOTE,
@@ -158,11 +159,19 @@ describe("the SQL window matches the constants", () => {
     expect(worker).toContain("suppressed_redundant_reply");
   });
 
-  it("the webhook slides the window only after the job is replyable", () => {
-    const flip = webhook.indexOf("suppress_reply: false");
-    const slide = webhook.indexOf("slide_sms_reply_window");
-    expect(flip).toBeGreaterThan(-1);
-    expect(slide).toBeGreaterThan(flip);
+  it("the webhook unsuppresses and slides in one call", () => {
+    const gate = webhook.indexOf("if (!(suppressingRunQueued || waitOwnsCoworker))");
+    const slide = webhook.indexOf("unsuppress_and_slide_sms_reply", gate);
+    expect(gate).toBeGreaterThan(-1);
+    expect(slide).toBeGreaterThan(gate);
+    expect(sql).toContain("unsuppress_and_slide_sms_reply");
+  });
+
+  it("a text outside the quiet chain does not extend the first reply", () => {
+    expect(burstContinues(0, 0, 5_000)).toBe(true);
+    expect(burstContinues(0, 10_000, 21_000)).toBe(true);
+    expect(burstContinues(0, 0, 13_000)).toBe(false);
+    expect(burstContinues(0, 50_000, 61_000)).toBe(false);
   });
 });
 

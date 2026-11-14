@@ -762,6 +762,28 @@ function inboundPayloadText(p: Record<string, unknown>): string {
   return inboundSmsBody(p);
 }
 
+/** First photo on a bubble this anchor absorbed, or null. */
+async function firstCoalescedBurstImage(
+  supabase: SupabaseClient,
+  businessId: string,
+  anchorId: string
+): Promise<TelnyxInboundImage | null> {
+  const { data, error } = await supabase
+    .from("sms_inbound_jobs")
+    .select("payload")
+    .eq("business_id", businessId)
+    .eq("last_error", `coalesced_into:${anchorId}`)
+    .order("created_at", { ascending: true })
+    .limit(8);
+  if (error || !data) return null;
+  for (const row of data as { payload: unknown }[]) {
+    const envelope = row.payload as { data?: { payload?: Record<string, unknown> } } | null;
+    const images = telnyxInboundImages(envelope?.data?.payload ?? {});
+    if (images.length > 0) return images[0];
+  }
+  return null;
+}
+
 // ── Inbound MMS photos as edit sources ──────────────────────────────────────
 // Same bucket + `<businessId>/<uuid>.<ext>` shape the generate_image tools
 // write, so the tool's business-scoped ref validation covers stored inbound
@@ -1035,7 +1057,7 @@ serve(async (req: Request) => {
     const payload = envelope?.data?.payload ?? {};
     const fromRaw = telnyxMessagingPhoneString(payload, "from");
     const fromE164 = normalizeE164(fromRaw);
-    const inboundImages = telnyxInboundImages(payload);
+    let inboundImages = telnyxInboundImages(payload);
     // A photo with no caption is a real message (e.g. "edit this picture" is
     // coming next, or the photo IS the ask), give the model a stand-in text
     // instead of dead-lettering the job as empty.
@@ -1102,6 +1124,13 @@ serve(async (req: Request) => {
       if (closed.burstText.length > 0) {
         userText = closed.burstText;
         multiPartBurst = closed.parts >= 2;
+      }
+      // A photo on a later bubble is not on this job's payload. The joined
+      // text already names it. Attach the first sibling image so the model
+      // gets an image reference, or the resend line when the download fails.
+      if (multiPartBurst && inboundImages.length === 0) {
+        const siblingImage = await firstCoalescedBurstImage(supabase, job.business_id, job.id);
+        if (siblingImage) inboundImages = [siblingImage];
       }
     }
 

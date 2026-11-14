@@ -6253,24 +6253,16 @@ serve(async (req: Request) => {
     // only when no suppressing flow queued and the wait does not own the
     // coworker. An explicit stop never reaches this insert.
     const inboundIdempotencyKey = crypto.randomUUID();
-    const { data: persistedJob, error: persistErr } = await supabase
-      .from("sms_inbound_jobs")
-      .insert({
-        business_id: businessId,
-        telnyx_event_id: eventId,
-        payload: envelope as unknown as Record<string, unknown>,
-        status: "pending",
-        suppress_reply: true,
-        customer_e164: from,
-        outbound_idempotency_key: inboundIdempotencyKey,
-        channel: inboundChannel
-      })
-      .select("id")
-      .maybeSingle();
-    const inboundJobId =
-      !persistErr && persistedJob && typeof (persistedJob as { id?: unknown }).id === "string"
-        ? (persistedJob as { id: string }).id
-        : null;
+    const { error: persistErr } = await supabase.from("sms_inbound_jobs").insert({
+      business_id: businessId,
+      telnyx_event_id: eventId,
+      payload: envelope as unknown as Record<string, unknown>,
+      status: "pending",
+      suppress_reply: true,
+      customer_e164: from,
+      outbound_idempotency_key: inboundIdempotencyKey,
+      channel: inboundChannel
+    });
     if (persistErr && (persistErr as { code?: string }).code !== "23505") {
       console.error("sms queue insert", persistErr);
       return new Response("Queue error", { status: 500 });
@@ -6343,24 +6335,26 @@ serve(async (req: Request) => {
         });
 
     if (!(suppressingRunQueued || waitOwnsCoworker)) {
-      const { error: unsuppressErr } = await supabase
-        .from("sms_inbound_jobs")
-        .update({ suppress_reply: false })
-        .eq("business_id", businessId)
-        .eq("telnyx_event_id", eventId)
-        .eq("status", "pending");
-      if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
-      // Slide only after the job is replyable. A flow that owns the turn
-      // leaves suppress_reply true and is claimed on the next tick, so a
-      // cadence is not held for the quiet window. A duplicate webhook
-      // (23505, no new id) does not slide: the original insert owns the clock.
-      if (inboundJobId && from) {
-        const { error: slideErr } = await supabase.rpc("slide_sms_reply_window", {
+      // One transaction: flip suppress_reply and slide the quiet window.
+      // Two calls left a gap where a tick could claim the job with no
+      // reply_not_before and answer the first bubble alone. The event id
+      // finds the row on a webhook retry that did not insert a new job.
+      // A flow that owns the turn never enters here, so a cadence is not held.
+      if (from) {
+        const { error: slideErr } = await supabase.rpc("unsuppress_and_slide_sms_reply", {
           p_business_id: businessId,
-          p_customer_e164: from,
-          p_job_id: inboundJobId
+          p_telnyx_event_id: eventId,
+          p_customer_e164: from
         });
-        if (slideErr) console.error("slide_sms_reply_window", slideErr);
+        if (slideErr) console.error("unsuppress_and_slide_sms_reply", slideErr);
+      } else {
+        const { error: unsuppressErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({ suppress_reply: false })
+          .eq("business_id", businessId)
+          .eq("telnyx_event_id", eventId)
+          .eq("status", "pending");
+        if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
       }
     }
 
