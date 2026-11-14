@@ -246,6 +246,100 @@ describe("handling instructions win over escalation lines", () => {
     expect(schedulingLinksStayRaw("We are a friendly team.")).toBe(false);
   });
 
+  it("covers each way a document can claim a situation, and each list rewrite", () => {
+    expect(directHandlingSituations("   ").size).toBe(0);
+    expect(directHandlingSituations("Handled directly: reschedules wait.").has("reschedule")).toBe(
+      true
+    );
+    expect(directHandlingSituations("Handled directly on cancellations.").has("cancellation")).toBe(
+      true
+    );
+    expect(directHandlingSituations("You handle scheduling for this desk.").has("reschedule")).toBe(
+      true
+    );
+    expect(
+      directHandlingSituations("Answer it yourself when the meeting moves.").has("cancellation")
+    ).toBe(true);
+    expect(
+      directHandlingSituations("If they need to reschedule, cancel the existing booking.").has(
+        "reschedule"
+      )
+    ).toBe(true);
+    expect(
+      directHandlingSituations("If they cannot make a booked call, cancel the existing booking.").has(
+        "cancellation"
+      )
+    ).toBe(true);
+    expect(
+      directHandlingSituations("If someone asks to move it, cancel the existing booking.").has(
+        "reschedule"
+      )
+    ).toBe(true);
+    for (const phrase of [
+      "Do not escalate reschedules.",
+      "Never escalate a reschedule.",
+      "Don't escalate rescheduling."
+    ]) {
+      expect(directHandlingSituations(phrase).has("reschedule")).toBe(true);
+    }
+    for (const phrase of [
+      "Do not escalate cancellations.",
+      "Never escalate a cancellation.",
+      "Don't escalate cancelling."
+    ]) {
+      expect(directHandlingSituations(phrase).has("cancellation")).toBe(true);
+    }
+
+    const rescheduleOnly = directHandlingSituations("Reschedules are handled directly.");
+    expect(
+      reconcileEscalationLine("- Escalate the design review.", rescheduleOnly)
+    ).toBe("- Escalate the design review.");
+    expect(reconcileEscalationLine("- Keep it.", rescheduleOnly)).toBe("- Keep it.");
+    expect(reconcileEscalationLine("- Escalation triggers:", rescheduleOnly)).toBeNull();
+    expect(
+      reconcileEscalationLine("escalate to Sam on reschedules.", rescheduleOnly)
+    ).toBeNull();
+
+    const both = directHandlingSituations(KYP_HANDLING);
+    expect(reconcileEscalationLine("- Keep replies short", new Set())).toBe("- Keep replies short");
+    expect(
+      memoryForPrompt(
+        "Reschedules are handled directly. Pricing is separate.",
+        "- Pricing note. escalate to Sam on reschedules."
+      )
+    ).not.toMatch(/on reschedules/);
+    const oneLeft = memoryForPrompt(
+      KYP_HANDLING,
+      "- escalate to James on reschedules, disputes."
+    );
+    expect(oneLeft).toMatch(/escalate to James on disputes/i);
+    expect(oneLeft).not.toMatch(/reschedules/);
+    const noOr = memoryForPrompt(
+      KYP_HANDLING,
+      "- Hand off to James: cancellations, refunds, payments."
+    );
+    expect(noOr).toMatch(/refunds, payments/);
+    expect(noOr).not.toMatch(/cancellations/);
+    const emptiedHandoff = memoryForPrompt(
+      KYP_HANDLING,
+      "- Hand off to James: reschedules, cancellations. Pricing is noted separately."
+    );
+    expect(emptiedHandoff).not.toMatch(/reschedules|cancellations/);
+    expect(emptiedHandoff).toMatch(/Pricing is noted separately/);
+    const unchangedHandoff = memoryForPrompt(
+      KYP_HANDLING,
+      "- Hand off to James: refunds, payments."
+    );
+    expect(unchangedHandoff).toContain("refunds, payments");
+    expect(memoryForPrompt(KYP_HANDLING, "- Keep replies short")).toBe("- Keep replies short");
+    expect(memoryForPrompt(KYP_HANDLING, "")).toBe("");
+
+    const cancelOnly = "Cancellations are handled directly.";
+    const cancelLine = directHandlingTurnLine({ identityMd: cancelOnly, rescheduleUrl: null });
+    expect(cancelLine).toMatch(/scheduling link/i);
+    expect(cancelLine).not.toContain("https://");
+  });
+
   it("does not treat an explicit handled-directly phrase as optional", () => {
     const authority = "Reschedules and cancellations are handled directly.";
     const direct = directHandlingSituations(authority);
