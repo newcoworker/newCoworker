@@ -22,6 +22,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { KNOWLEDGE_WINS_LINE, memoryForPrompt } from "./knowledge-precedence.js";
 
 export type VaultSnapshot = {
   soul: string;
@@ -152,7 +153,16 @@ export function composeVaultPromptSection(snapshot: VaultSnapshot): string {
     );
   }
   if (snapshot.memory) {
-    sections.push("=== memory.md (relevant long-form memory) ===", snapshot.memory);
+    // Same filter the Rowboat instructions use: a memory escalation line
+    // does not outvote the knowledge document or soul. The raw file on
+    // disk stays the owner's document.
+    const safeMemory = memoryForPrompt(snapshot.identity, snapshot.memory, snapshot.soul).trim();
+    if (safeMemory) {
+      sections.push("=== memory.md (relevant long-form memory) ===", safeMemory);
+    }
+  }
+  if (snapshot.identity.trim() && snapshot.memory.trim()) {
+    sections.push(KNOWLEDGE_WINS_LINE);
   }
   return sections.join("\n\n");
 }

@@ -94,6 +94,8 @@ export type ContactBookingContext = {
   status: ContactBookingStatus;
   /** One model-facing line for the reply preamble; null when status is none. */
   line: string | null;
+  /** This booking's Calendly reschedule URL, when the invitee has one. */
+  rescheduleUrl?: string;
 };
 
 export type ContactBookingContextDeps = AttendeeBookingDeps & {
@@ -227,16 +229,21 @@ function formatBookingStartLocal(startIso: string, timezone: string | null | und
 export function bookingContextLine(
   status: Exclude<ContactBookingStatus, "none">,
   event: { name: string; startIso: string },
-  opts: { rescheduledAway?: boolean; timezone?: string | null } = {}
+  opts: { rescheduledAway?: boolean; timezone?: string | null; rescheduleUrl?: string | null } = {}
 ): string {
   const what = `"${event.name}" starting ${formatBookingStartLocal(event.startIso, opts.timezone)}`;
+  const link = (opts.rescheduleUrl ?? "").trim();
+  const withLink = (sentence: string): string =>
+    link && (status === "booked" || status === "rescheduled")
+      ? `${sentence} Reschedule link for this booking: ${link}`
+      : sentence;
   if (status === "booked") {
-    return `This contact has an upcoming booking: ${what}.`;
+    return withLink(`This contact has an upcoming booking: ${what}.`);
   }
   if (status === "rescheduled") {
-    return (
+    return withLink(
       `This contact has an upcoming booking: ${what}, they RESCHEDULED it from an ` +
-      `earlier time, so if they mention having moved or proposed a new time, this is it.`
+        `earlier time, so if they mention having moved or proposed a new time, this is it.`
     );
   }
   return opts.rescheduledAway
@@ -564,8 +571,10 @@ export async function contactBookingContextForPhone(
       // REPLACEMENT slot of a reschedule, exactly the state the agent kept
       // denying.
       const status = active.rescheduled ? "rescheduled" : "booked";
+      const rescheduleUrl = active.rescheduleUrl?.trim() || "";
       return {
         status,
+        ...(rescheduleUrl ? { rescheduleUrl } : {}),
         line: bookingContextLine(
           status,
           {
@@ -574,7 +583,7 @@ export async function contactBookingContextForPhone(
             name: active.name ?? "Appointment",
             startIso: active.startIso
           },
-          { timezone }
+          { timezone, rescheduleUrl }
         )
       };
     }

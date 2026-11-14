@@ -23,6 +23,7 @@
 import { chunkMemorySection, splitMemorySections } from "@/lib/dashboard-chat/memory-append";
 import {
   memoryForPrompt,
+  reconcileEscalationMemory,
   stripConflictingBullets,
   textConflictsWithAuthority
 } from "../../../supabase/functions/_shared/knowledge_precedence";
@@ -119,7 +120,7 @@ export function selectMemoryForQuestion(
     ? rawBlocks
         .map((block) => ({
           ...block,
-          text: stripConflictingBullets(block.text, authority).kept
+          text: stripConflictingBullets(reconcileEscalationMemory(block.text, authority), authority).kept
         }))
         .filter((block) => block.text.trim().length > 0 && !textConflictsWithAuthority(block.text, authority))
     : rawBlocks;

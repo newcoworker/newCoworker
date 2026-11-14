@@ -165,6 +165,7 @@ describe("composeVaultPromptSection", () => {
     expect(idxMemory).toBeGreaterThan(idxDocuments);
     // The documents section carries the share-on-request guidance.
     expect(output).toContain("document_share");
+    expect(output.indexOf("knowledge document")).toBeGreaterThan(idxMemory);
   });
 
   it("omits missing sections entirely", () => {

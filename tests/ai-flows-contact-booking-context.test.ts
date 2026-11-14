@@ -209,6 +209,16 @@ describe("bookingContextLine", () => {
       "rescheduled their"
     );
   });
+
+  it("appends the booking reschedule link on an active booking and not on a cancel", () => {
+    const url = "https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    expect(bookingContextLine("booked", ev, { rescheduleUrl: url })).toContain(
+      `Reschedule link for this booking: ${url}`
+    );
+    expect(bookingContextLine("rescheduled", ev, { rescheduleUrl: `  ${url}  ` })).toContain(url);
+    expect(bookingContextLine("canceled", ev, { rescheduleUrl: url })).not.toContain(url);
+    expect(bookingContextLine("booked", ev, { rescheduleUrl: "   " })).not.toContain("Reschedule link");
+  });
 });
 
 describe("contactBookingContextForPhone", () => {
@@ -367,6 +377,24 @@ describe("contactBookingContextForPhone", () => {
     expect((listCall?.[2] as Cfg).params?.invitee_email).toBe("tim@trustyourtalent.ca");
     const minStart = Date.parse((listCall?.[2] as Cfg).params?.min_start_time ?? "");
     expect(Math.abs(minStart - Date.now())).toBeLessThan(60_000);
+  });
+
+  it("carries the invitee's Calendly reschedule url onto the preamble line", async () => {
+    const url = "https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    const request = calendlyFake(
+      { active: [event("EV1", FUTURE, "Free Strategy Call")] },
+      { EV1: [{ status: "active", email: "tim@trustyourtalent.ca", reschedule_url: ` ${url} ` }] }
+    );
+    const out = await contactBookingContextForPhone(
+      BIZ,
+      PHONE,
+      deps({ request }),
+      fakeDb([CONTACT_ROW]),
+      "America/Toronto"
+    );
+    expect(out.status).toBe("booked");
+    expect(out.rescheduleUrl).toBe(url);
+    expect(out.line).toContain(`Reschedule link for this booking: ${url}`);
   });
 
   it("reports a replacement slot (old_invitee) as rescheduled", async () => {

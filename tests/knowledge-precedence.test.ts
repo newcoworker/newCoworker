@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   assertsBanned,
+  directHandlingSituations,
+  directHandlingTurnLine,
   guardLeadPricingReply,
   KNOWLEDGE_WINS_LINE,
   memoryForPrompt,
   moneySlots,
   policyClaims,
+  reconcileEscalationLine,
   safePricingSentence,
+  schedulingLinksStayRaw,
   stripConflictingBullets,
   textConflictsWithAuthority
 } from "../supabase/functions/_shared/knowledge_precedence";
@@ -166,5 +170,87 @@ describe("knowledge precedence", () => {
     const invented = guardLeadPricingReply("The plan is $400 a week.", tiers);
     expect(invented).not.toContain("$400");
     expect(invented).toContain("$100 a week");
+  });
+});
+
+/**
+ * KYP Ads, Nov 2026: Ferky asked to reschedule. The knowledge document says
+ * to cancel the booking and handle scheduling in the reply. Memory said to
+ * escalate reschedules and cancellations to James, and that generic line won.
+ */
+const KYP_HANDLING = [
+  "## Scheduling changes",
+  "- When someone says they need to reschedule, cannot make a booked call, or asks to move it, cancel the existing booking straight away. Do not wait for them to propose a new time first.",
+  "- After cancelling, ask what day and time works and help them rebook.",
+  "- Never answer a question like this by saying you will check with James, notify the team, or have someone follow up. You handle scheduling. Answer it yourself, in that message.",
+  "LINKS MUST BE THE REAL CALENDLY URL",
+  "- Always send the full calendly.com address.",
+  "- Never send a short link or any other shortened or branded redirect for a booking."
+].join("\n");
+
+const KYP_MEMORY = [
+  "- Hand off to James: discounts, complaints, disputes, cancellations, refunds, payments, anything involving Meta account access or permissions, any promise of specific results, questions about restricted categories like crypto, supplements, MLM, or financial products.",
+  "- Booking integrity: always believe the client regarding their own booking status (reschedules, cancellations, or new times). Never say 'I don't have a record of that' or argue; apologize and fix it or hand off to James.",
+  "- Escalation triggers: escalate to James on reschedules, cancellations, disputes, pricing questions, or if the client tone is upset or confused. When in doubt, hand off to James rather than providing a wrong confident answer.",
+  "- Keep replies short"
+].join("\n");
+
+describe("handling instructions win over escalation lines", () => {
+  it("given the knowledge document handles a reschedule, a memory line that escalates it loses and dispute escalation stays", () => {
+    expect(directHandlingSituations(KYP_HANDLING).has("reschedule")).toBe(true);
+    expect(directHandlingSituations(KYP_HANDLING).has("cancellation")).toBe(true);
+    const safe = memoryForPrompt(KYP_HANDLING, KYP_MEMORY);
+    expect(safe).not.toMatch(/escalate to James on reschedules/i);
+    expect(safe).toMatch(
+      /escalate to James on disputes, pricing questions, or if the client tone is upset or confused/i
+    );
+    expect(safe).toMatch(/discounts, complaints, disputes, refunds, payments/);
+    expect(safe).not.toMatch(/disputes, cancellations/);
+    expect(safe).toMatch(/believe the client regarding their own booking status \(reschedules, cancellations/);
+    expect(safe).not.toMatch(/or hand off to James/i);
+    expect(safe).toMatch(/does not already tell you to handle/);
+    expect(safe).toContain("Keep replies short");
+    expect(KNOWLEDGE_WINS_LINE.toLowerCase()).toContain("specific instruction");
+    expect(KNOWLEDGE_WINS_LINE.toLowerCase()).toContain("upset or confused");
+  });
+
+  it("given only a specific instruction, that instruction still beats a generic reschedule escalation", () => {
+    const memory = [
+      "- Escalate reschedules to the owner.",
+      "- Escalation triggers: escalate to James on disputes, pricing questions, or an upset or confused client."
+    ].join("\n");
+    const safe = memoryForPrompt("We run ads.", memory, "Reschedules are handled directly.");
+    expect(safe).not.toMatch(/Escalate reschedules/);
+    expect(safe).toMatch(/disputes, pricing questions, or an upset or confused client/i);
+    expect(directHandlingSituations("We are a friendly team.").size).toBe(0);
+    expect(reconcileEscalationLine("- Keep replies short", directHandlingSituations(KYP_HANDLING))).toBe(
+      "- Keep replies short"
+    );
+  });
+
+  it("names the booking reschedule link when one exists, and the scheduling link otherwise", () => {
+    const url = "https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    const withLink = directHandlingTurnLine({ identityMd: KYP_HANDLING, rescheduleUrl: url });
+    expect(withLink).toContain(url);
+    expect(withLink).toMatch(/do not call notify_team/i);
+    expect(withLink).toMatch(/handoff flag is false/i);
+    const fallback = directHandlingTurnLine({ identityMd: KYP_HANDLING, rescheduleUrl: "  " });
+    expect(fallback).toMatch(/scheduling link the knowledge document names/i);
+    expect(fallback).not.toContain("reschedulings");
+    expect(directHandlingTurnLine({ identityMd: "We run ads." })).toBeNull();
+    expect(schedulingLinksStayRaw(KYP_HANDLING)).toBe(true);
+    expect(schedulingLinksStayRaw("Always send the full calendly.com address.")).toBe(true);
+    expect(schedulingLinksStayRaw("Links must be the real calendly URL.")).toBe(true);
+    expect(schedulingLinksStayRaw("We are a friendly team.")).toBe(false);
+  });
+
+  it("does not treat an explicit handled-directly phrase as optional", () => {
+    const authority = "Reschedules and cancellations are handled directly.";
+    const direct = directHandlingSituations(authority);
+    expect(direct.has("reschedule")).toBe(true);
+    expect(direct.has("cancellation")).toBe(true);
+    expect(
+      memoryForPrompt("", "- Escalate cancellations to the owner.", authority)
+    ).not.toMatch(/cancellations to the owner/i);
   });
 });

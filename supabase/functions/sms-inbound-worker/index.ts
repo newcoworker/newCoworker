@@ -48,7 +48,11 @@ import {
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
 import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
-import { guardLeadPricingReply } from "../_shared/knowledge_precedence.ts";
+import {
+  directHandlingTurnLine,
+  guardLeadPricingReply,
+  schedulingLinksStayRaw
+} from "../_shared/knowledge_precedence.ts";
 import {
   applyLeadFacingSourceNames,
   leadSourceSpeechInstruction
@@ -516,12 +520,13 @@ async function customerTextForAvailability(
   return availabilityCustomerText({ userText, texterTranscript: prior, ownerBodies });
 }
 
-/** One texter's booking-status preamble line from the platform, or null. */
+/** One texter's booking-status preamble line, plus a per-booking reschedule URL. */
 async function fetchContactBookingLine(
   businessId: string,
   phone: string,
   timezone: string | null
-): Promise<string | null> {
+): Promise<{ line: string | null; rescheduleUrl: string | null }> {
+  const empty = { line: null, rescheduleUrl: null };
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -530,7 +535,7 @@ async function fetchContactBookingLine(
     .trim()
     .replace(/\/$/, "");
   const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
-  if (!base || !secret) return null;
+  if (!base || !secret) return empty;
   try {
     const res = await fetch(`${base}/api/internal/contact-booking-context`, {
       method: "POST",
@@ -544,16 +549,20 @@ async function fetchContactBookingLine(
     if (!res.ok) {
       console.error("contact booking context answered", res.status);
       await res.body?.cancel();
-      return null;
+      return empty;
     }
     const payload = (await res.json().catch(() => null)) as {
-      data?: { line?: string | null };
+      data?: { line?: string | null; rescheduleUrl?: string | null };
     } | null;
     const line = payload?.data?.line;
-    return typeof line === "string" && line.trim() ? line.trim() : null;
+    const rescheduleUrl = payload?.data?.rescheduleUrl;
+    return {
+      line: typeof line === "string" && line.trim() ? line.trim() : null,
+      rescheduleUrl: typeof rescheduleUrl === "string" && rescheduleUrl.trim() ? rescheduleUrl.trim() : null
+    };
   } catch (e) {
     console.error("contact booking context unreachable", e);
-    return null;
+    return empty;
   }
 }
 
@@ -2390,6 +2399,9 @@ serve(async (req: Request) => {
     const mailboxLine = cachedResend ? null : await fetchConnectedMailboxLine(job.business_id);
 
     let customerPreamble: string;
+    // A knowledge document that forbids short booking links keeps calendly.com
+    // raw on this reply. Staff turns and cached re-sends leave it false.
+    let keepCalendlyRaw = false;
     // Set only on customer turns: an automation just texted this contact and
     // no Rowboat thread exists yet, and/or the inbound is a reaction we let
     // through (see the block below).
@@ -2481,10 +2493,37 @@ serve(async (req: Request) => {
       // Skipped entirely on cached re-sends (Telnyx retries), no Rowboat
       // turn runs there, so the preamble is never used and the platform
       // round-trip would be pure added latency.
-      const bookingLine = cachedResend
-        ? null
+      const booking = cachedResend
+        ? { line: null, rescheduleUrl: null }
         : await fetchContactBookingLine(job.business_id, fromE164, businessTimezone);
-      const bookingStatus = bookingLine ? `Booking status: ${bookingLine}` : null;
+      const bookingStatus = booking.line ? `Booking status: ${booking.line}` : null;
+      // Knowledge document and soul win over a memory escalation line on
+      // this turn, even before the next vault sync rewrites Rowboat's
+      // stored instructions. Fail open: a config read error leaves the
+      // preamble without the extra line.
+      let handlingLine: string | null = null;
+      if (!cachedResend) {
+        try {
+          const handlingConfig = await supabase
+            .from("business_configs")
+            .select("identity_md, soul_md")
+            .eq("business_id", job.business_id)
+            .maybeSingle();
+          const handlingRow = handlingConfig.data as { identity_md?: unknown; soul_md?: unknown } | null;
+          if (!handlingConfig.error && handlingRow) {
+            const identityMd = typeof handlingRow.identity_md === "string" ? handlingRow.identity_md : "";
+            const soulMd = typeof handlingRow.soul_md === "string" ? handlingRow.soul_md : "";
+            handlingLine = directHandlingTurnLine({
+              identityMd,
+              specificInstruction: soulMd,
+              rescheduleUrl: booking.rescheduleUrl
+            });
+            keepCalendlyRaw = schedulingLinksStayRaw(`${identityMd}\n${soulMd}`);
+          }
+        } catch (handlingErr) {
+          console.error("direct handling line", handlingErr);
+        }
+      }
       // Sales mode is null for every tenant who leaves the toggle off, so
       // the preamble stays byte-identical. Skipped on cached re-sends for
       // the same reason as the booking line.
@@ -2567,7 +2606,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
+      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // The whole customer preamble is what the model uses to write back to
@@ -2940,7 +2979,9 @@ serve(async (req: Request) => {
             baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
             toE164: fromE164,
             shorteningEnabled: replySmsShortening.shorteningEnabled,
-            neverShortenDomains: replySmsShortening.neverShortenDomains
+            neverShortenDomains: keepCalendlyRaw
+              ? [...replySmsShortening.neverShortenDomains, "calendly.com"]
+              : replySmsShortening.neverShortenDomains
           });
           reply = shortened.text;
           shortenedLinks = shortened.links;

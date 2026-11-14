@@ -416,7 +416,8 @@ describe("lookupProviderBookingsForAttendee", () => {
               {
                 status: "active",
                 text_reminder_number: "613-606-7906",
-                old_invitee: "https://api.calendly.com/scheduled_events/OLD/invitees/I1"
+                old_invitee: "https://api.calendly.com/scheduled_events/OLD/invitees/I1",
+                reschedule_url: "https://calendly.com/reschedulings/abc"
               }
             ]
           }
@@ -433,7 +434,8 @@ describe("lookupProviderBookingsForAttendee", () => {
     expect(res.ok && res.bookings[0]).toMatchObject({
       eventId: "EVA",
       name: "Appointment",
-      rescheduled: true
+      rescheduled: true,
+      rescheduleUrl: "https://calendly.com/reschedulings/abc"
     });
   });
 

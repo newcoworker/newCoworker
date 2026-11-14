@@ -2,15 +2,29 @@
  * Knowledge document (identity_md) wins over memory on conflicts.
  *
  * Memory is an append-only log that can keep a price the owner has already
- * corrected in the knowledge document. Prompt assembly, ranked retrieval,
- * and the lead-reply guard all read claims through this module so a stale
- * bullet cannot outvote the document, especially on pricing and policy.
+ * corrected in the knowledge document, or an escalation line that
+ * contradicts a handling instruction the tenant already wrote. Prompt
+ * assembly, ranked retrieval, and the lead-reply guard all read claims
+ * through this module so a stale bullet cannot outvote the document.
  *
- * Pure. Both the Next runtime and the Deno SMS worker import it.
+ * Precedence, most specific first:
+ *   1. The knowledge document, and any specific instruction (soul, or a
+ *      line that says how to handle one situation).
+ *   2. A generic or conflicting escalation line in memory.
+ * Disputes, pricing questions, and an upset or confused client still
+ * escalate when the authority says so. A reschedule or cancellation the
+ * authority says to handle directly does not.
+ *
+ * Pure. Both the Next runtime and the Deno SMS worker import it. The
+ * voice bridge keeps a byte copy (vps/voice-bridge/src/knowledge-precedence.ts)
+ * because that image cannot import this file.
  */
 
 export const KNOWLEDGE_WINS_LINE =
-  "When the knowledge document (identity) and memory disagree, the knowledge document wins, especially on pricing and policy. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts.";
+  "When the knowledge document (identity) or a specific instruction says how to handle a situation, the knowledge document wins over a generic or conflicting escalation line in memory. Do not escalate a situation the knowledge document tells you to handle yourself, including a reschedule or a cancellation when it says those are handled directly. Still escalate disputes, pricing questions, and an upset or confused client when the knowledge document or a specific instruction says to. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts.";
+
+/** Situations a tenant can take away from a generic escalation line. */
+export type DirectSituation = "reschedule" | "cancellation";
 
 export type MoneySlots = {
   /** First figure for the unit. The safe fallback sentence uses this. */
@@ -149,13 +163,228 @@ export function stripConflictingBullets(
 }
 
 /**
- * Memory text safe to put in a prompt next to the knowledge document.
- * Conflicting bullets and conflicting prose lines are omitted. The stored
- * document is not modified here.
+ * Situations the authority tells the coworker to handle, instead of
+ * escalating. "Handled directly" is the explicit form. A scheduling
+ * instruction that says to cancel the booking and answer it yourself is
+ * the same claim when the tenant never used those two words (KYP Ads).
  */
-export function memoryForPrompt(identityMd: string, memoryMd: string): string {
-  if (!identityMd.trim()) return memoryMd;
-  const stripped = stripConflictingBullets(memoryMd, identityMd).kept;
+export function directHandlingSituations(authority: string): ReadonlySet<DirectSituation> {
+  const out = new Set<DirectSituation>();
+  const text = authority.toLowerCase();
+  if (!text.trim()) return out;
+  if (/reschedul\w{0,8}[^\n]{0,80}handled directly|handled directly[^\n]{0,80}reschedul/.test(text)) {
+    out.add("reschedule");
+  }
+  if (/cancell?ations?[^\n]{0,80}handled directly|handled directly[^\n]{0,80}cancell?ations?/.test(text)) {
+    out.add("cancellation");
+  }
+  if (/you handle scheduling|answer it yourself/.test(text) && /schedul|reschedul|booking|meeting/.test(text)) {
+    out.add("reschedule");
+    out.add("cancellation");
+  }
+  if (
+    /need to reschedule[\s\S]{0,180}cancel the existing booking|cannot make a booked[\s\S]{0,180}cancel the existing booking|asks to move it[\s\S]{0,180}cancel the existing booking/.test(
+      text
+    )
+  ) {
+    out.add("reschedule");
+    out.add("cancellation");
+  }
+  if (/do not escalate[^\n]{0,80}reschedul|never escalate[^\n]{0,80}reschedul|don't escalate[^\n]{0,80}reschedul/.test(text)) {
+    out.add("reschedule");
+  }
+  if (/do not escalate[^\n]{0,80}cancell|never escalate[^\n]{0,80}cancell|don't escalate[^\n]{0,80}cancell/.test(text)) {
+    out.add("cancellation");
+  }
+  return out;
+}
+
+/** True when this escalation-list item names a situation the authority handles. */
+function itemIsDirectEscalation(item: string, direct: ReadonlySet<DirectSituation>): boolean {
+  const lower = item.toLowerCase();
+  if (direct.has("reschedule") && /\breschedul/.test(lower)) return true;
+  if (direct.has("cancellation") && /\bcancell/.test(lower)) return true;
+  return false;
+}
+
+/**
+ * A line whose only job is to escalate a situation the authority handles.
+ * A line that also says to believe the client, or that still names a
+ * dispute, a price, or an upset client, is rewritten instead of dropped.
+ */
+function isEscalationOnlyOfDirect(line: string, direct: ReadonlySet<DirectSituation>): boolean {
+  const lower = line.toLowerCase();
+  if (!/\bescalat|\bhand off\b|\bhandoff\b/.test(lower)) return false;
+  if (/\bbelieve\b|\bapolog|\bfix it\b|\bnever say\b|\bsend\b|\bcancel the\b/.test(lower)) return false;
+  if (/\bdisputes?\b|\bcomplaints?\b|\bpric|\bupset\b|\bconfused\b|\brefunds?\b|\bpayments?\b|\bdiscounts?\b/.test(lower)) {
+    return false;
+  }
+  if (direct.has("reschedule") && /\breschedul/.test(lower)) return true;
+  if (direct.has("cancellation") && /\bcancell/.test(lower)) return true;
+  return false;
+}
+
+function rewriteListClause(
+  list: string,
+  direct: ReadonlySet<DirectSituation>
+): { text: string | null; changed: boolean } {
+  const items = list
+    .split(",")
+    .map((part) => part.trim().replace(/^or\s+/i, ""))
+    .filter((part) => part.length > 0);
+  const kept = items.filter((item) => !itemIsDirectEscalation(item, direct));
+  if (kept.length === items.length) return { text: list, changed: false };
+  if (kept.length === 0) return { text: null, changed: true };
+  if (kept.length === 1) return { text: kept[0] as string, changed: true };
+  const last = kept[kept.length - 1] as string;
+  const head = kept.slice(0, -1).join(", ");
+  const joinOr = /\bor\b/i.test(list);
+  return { text: joinOr ? `${head}, or ${last}` : `${head}, ${last}`, changed: true };
+}
+
+function rewriteEscalationLists(line: string, direct: ReadonlySet<DirectSituation>): string {
+  if (!/escalate to |hand off to /i.test(line)) return line;
+  let next = line.replace(/escalate to ([^.\n]{1,80}?) on ([^.\n]+)/i, (full, _who: string, list: string) => {
+    const filtered = rewriteListClause(list, direct);
+    if (!filtered.changed) return full;
+    if (!filtered.text) return "";
+    const onAt = full.toLowerCase().indexOf(" on ");
+    return `${full.slice(0, onAt + 4)}${filtered.text}`;
+  });
+  next = next.replace(/hand off to ([^:\n]{1,80}): ([^.\n]+)/i, (full, _who: string, list: string) => {
+    const filtered = rewriteListClause(list, direct);
+    if (!filtered.changed) return full;
+    if (!filtered.text) return "";
+    const colon = full.indexOf(":");
+    return `${full.slice(0, colon + 1)} ${filtered.text}`;
+  });
+  return next.replace(/[ \t]{2,}/g, " ").replace(/\s+\./g, ".");
+}
+
+function rewriteWhenInDoubt(line: string): string {
+  if (!/when in doubt/i.test(line)) return line;
+  return line.replace(
+    /when in doubt,[^.\n]*\.?/i,
+    "When in doubt on something the knowledge document does not already tell you to handle, hand off rather than guessing."
+  );
+}
+
+/** "fix it or hand off to James" loses the handoff when this line is about a handled situation. */
+function stripHandoffAlternative(line: string, direct: ReadonlySet<DirectSituation>): string {
+  const lower = line.toLowerCase();
+  const mentions =
+    (direct.has("reschedule") && /\breschedul/.test(lower)) ||
+    (direct.has("cancellation") && /\bcancell/.test(lower));
+  if (!mentions) return line;
+  return line.replace(/\s+or hand off to [^.\n]+/i, "");
+}
+
+function isBlankInstruction(line: string): boolean {
+  const core = line
+    .replace(/^\s*[-*•]\s*/, "")
+    .replace(/escalation triggers:\s*/i, "")
+    .trim();
+  return core.length === 0 || /^[:.\s]+$/.test(core);
+}
+
+/**
+ * One memory line with handled situations removed from its escalation
+ * list. Null means the line should not enter the prompt. The original
+ * string is returned when nothing conflicts.
+ */
+export function reconcileEscalationLine(
+  line: string,
+  direct: ReadonlySet<DirectSituation>
+): string | null {
+  if (direct.size === 0) return line;
+  if (isEscalationOnlyOfDirect(line, direct)) return null;
+  let next = rewriteEscalationLists(line, direct);
+  next = rewriteWhenInDoubt(next);
+  next = stripHandoffAlternative(next, direct);
+  if (isBlankInstruction(next)) return null;
+  return next;
+}
+
+/**
+ * Memory text with escalation lines reconciled against the authority.
+ * The stored document is not modified here.
+ */
+export function reconcileEscalationMemory(memoryMd: string, authority: string): string {
+  const direct = directHandlingSituations(authority);
+  if (direct.size === 0 || !memoryMd) return memoryMd;
+  const kept: string[] = [];
+  let changed = false;
+  for (const line of memoryMd.split("\n")) {
+    const next = reconcileEscalationLine(line, direct);
+    if (next === null) {
+      changed = true;
+      continue;
+    }
+    if (next !== line) changed = true;
+    kept.push(next);
+  }
+  if (!changed) return memoryMd;
+  return kept.join("\n");
+}
+
+/**
+ * Per-turn instruction for a customer who may ask to move a booking.
+ * Null when the authority does not handle reschedules or cancellations.
+ * The booking's own reschedule link wins. Otherwise the model uses the
+ * scheduling link the knowledge document names.
+ */
+export function directHandlingTurnLine(args: {
+  identityMd: string;
+  specificInstruction?: string;
+  rescheduleUrl?: string | null;
+}): string | null {
+  const authority = [args.identityMd, args.specificInstruction ?? ""]
+    .filter((part) => part.trim())
+    .join("\n\n");
+  const direct = directHandlingSituations(authority);
+  if (!direct.has("reschedule") && !direct.has("cancellation")) return null;
+  const url = (args.rescheduleUrl ?? "").trim();
+  const linkSentence = /^https?:\/\//i.test(url)
+    ? `This booking's reschedule link is ${url}. Send that exact link in the same reply.`
+    : "No per-booking reschedule link is listed. Send the scheduling link the knowledge document names for this situation, in the same reply.";
+  return [
+    "Handling precedence: the knowledge document or a specific instruction handles reschedules and cancellations directly. That wins over any memory line that says to escalate them, including a generic when-in-doubt handoff.",
+    "If this person asks to reschedule, move a booking, cancel, or says they cannot make a booked time, acknowledge them in a friendly way and send one link in this same reply.",
+    linkSentence,
+    "Do not call notify_team for that request. Do not say you will ask the owner or the team. Do not wait for them to name a new time before sending the link. A reschedule link lets them pick the new time and updates this booking. This turn is fully handled, so the reasoning handoff flag is false.",
+    "Still escalate disputes, pricing questions, and an upset or confused client."
+  ].join(" ");
+}
+
+/**
+ * The knowledge document forbids swapping a booking URL for a short link.
+ * The SMS worker then leaves calendly.com intact on that reply.
+ */
+export function schedulingLinksStayRaw(authority: string): boolean {
+  const text = authority.toLowerCase();
+  return (
+    /never send a [^.\n]{0,60}short link/.test(text) ||
+    /always send the full calendly\.com/.test(text) ||
+    /links must be the real calendly/.test(text)
+  );
+}
+
+/**
+ * Memory text safe to put in a prompt next to the knowledge document.
+ * Conflicting escalation lines are reconciled first, then conflicting
+ * price bullets and prose lines are omitted. `specificInstruction` is
+ * soul.md or any other tenant instruction that says how to handle one
+ * situation. The stored document is not modified here.
+ */
+export function memoryForPrompt(
+  identityMd: string,
+  memoryMd: string,
+  specificInstruction = ""
+): string {
+  const authority = [identityMd, specificInstruction].filter((part) => part.trim()).join("\n\n");
+  const reconciled = authority.trim() ? reconcileEscalationMemory(memoryMd, authority) : memoryMd;
+  if (!identityMd.trim()) return reconciled;
+  const stripped = stripConflictingBullets(reconciled, identityMd).kept;
   const lines = stripped.split("\n").filter((line) => {
     if (!line.trim()) return true;
     if (/^\s*[-*•]\s+/.test(line) || /^\s*#{1,6}\s+/.test(line) || /^---\s*$/.test(line.trim())) {

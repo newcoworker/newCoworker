@@ -200,7 +200,11 @@ export async function buildBusinessContextBlock(
         ? `… (older content truncated)\n${s.slice(-BUSINESS_CONTEXT_MAX_CHARS)}`
         : s;
     const identity = (config.identity_md ?? "").trim();
-    const memory = memoryForPrompt(identity, (config.memory_md ?? "").trim()).trim();
+    const memory = memoryForPrompt(
+      identity,
+      (config.memory_md ?? "").trim(),
+      (config.soul_md ?? "").trim()
+    ).trim();
     // Best-effort: a tables read that fails must not cost the owner their
     // identity and memory context, which is the load-bearing half.
     let tablesMd = "";
@@ -235,7 +239,7 @@ export async function buildBusinessContextBlock(
       "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):"
     ];
     if (identity) parts.push(`# identity.md\n${clipHead(identity)}`);
-    if (identity && memory) parts.push(KNOWLEDGE_WINS_LINE);
+    if ((identity || (config.soul_md ?? "").trim()) && memory) parts.push(KNOWLEDGE_WINS_LINE);
     if (memory) parts.push(`# memory.md\n${clipTail(memory)}`);
     if (tablesMd) parts.push(tablesMd);
     return parts.join("\n\n");
