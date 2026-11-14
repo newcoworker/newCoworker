@@ -290,9 +290,13 @@ begin
     v_cursor := v_row.created_at;
   end loop;
 
-  -- The latest text in THIS chain is still inside the quiet window, and the
-  -- anchor has not hit the cap. Hand the claim back. v_ids is discarded.
-  if v_cursor > v_now - interval '12 seconds'
+  -- A LATER text in this chain is still inside the quiet window, and the
+  -- anchor has not hit the cap. Hand the claim back. The anchor alone does
+  -- not count: a single text is held by reply_not_before, which claim
+  -- already honored, and holding it again would swallow every fresh job
+  -- that never called slide (the 5xx retry tests). v_ids is discarded.
+  if v_cursor > v_job.created_at
+     and v_cursor > v_now - interval '12 seconds'
      and v_job.created_at > v_now - interval '60 seconds' then
     v_not_before := least(
       v_job.created_at + interval '60 seconds',
