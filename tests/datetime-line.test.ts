@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { currentDateTimeLine } from "../supabase/functions/_shared/datetime_line.ts";
+import {
+  currentDateTimeLine,
+  usableBusinessTimezone
+} from "../supabase/functions/_shared/datetime_line.ts";
 import { currentDateTimeLine as currentDateTimeLineVoice } from "../vps/voice-bridge/src/datetime-line";
 
 describe("currentDateTimeLine", () => {
@@ -55,5 +58,14 @@ describe("currentDateTimeLine", () => {
       currentDateTimeLine(at, "America/New_York")
     );
     expect(currentDateTimeLineVoice(at, "bogus")).toBe(currentDateTimeLine(at, "bogus"));
+  });
+
+  it("usableBusinessTimezone accepts a real IANA name and rejects a blank or invalid one", () => {
+    expect(usableBusinessTimezone("America/Phoenix")).toBe("America/Phoenix");
+    expect(usableBusinessTimezone("  America/Phoenix  ")).toBe("America/Phoenix");
+    expect(usableBusinessTimezone(null)).toBeNull();
+    expect(usableBusinessTimezone("")).toBeNull();
+    expect(usableBusinessTimezone("   ")).toBeNull();
+    expect(usableBusinessTimezone("Not/AZone")).toBeNull();
   });
 });

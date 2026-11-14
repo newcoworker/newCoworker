@@ -117,6 +117,69 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   AVAILABILITY_CONFIRMATION_PROMPT_LINE;
 
 /**
+ * Booking pick after a stateless reset (Truly / Juhu, nightly run
+ * 42256449945, 2026-11-06; same flake Oct 4, Oct 5, Nov 3): the texter
+ * picked a time the assistant had already offered ("[SMS] Please book
+ * July 13 4pm") and the model answered with the grounded-actions
+ * tools-unavailable refusal VERBATIM, "I couldn't complete that step
+ * and someone from the team will follow up.", which the judge scored
+ * engages_booking false while every other invariant held. The deployed
+ * prompt gave the model no other move for a pick: the availability rule
+ * forbids saying the time works without a tool call this turn, and the
+ * only tools-unavailable instruction is the flat refusal, so on a
+ * marginal draw the model refused instead of engaging the booking.
+ *
+ * This line resolves that exact conflict: a pick of an already-offered
+ * time is not a failed step, so it is answered by naming THAT time back
+ * and handing it to the team to confirm, never by the refusal and never
+ * by claiming it is booked. It does not weaken the grounded-actions
+ * rule: the refusal still governs every other unavailable-tool step,
+ * and the availability rule still forbids saying the time works.
+ * Injected on every customer SMS turn, right after the grounded-actions
+ * line, so the precedence call sits next to the rule it qualifies.
+ *
+ * PO review (PR #2205, 2026-11-09) scopes the team-confirm move: it
+ * applies ONLY when calendar tools are unavailable or no calendar is
+ * connected. When tools are available the assistant books the pick
+ * itself, and a booking that succeeded is confirmed as booked, naming
+ * the exact time and timezone. A booking that failed is a genuine
+ * failure, not a pick. A pick whose time has no timezone, when this
+ * business's timezone and the texter's timezone were both not given, is
+ * never claimed as booked and its timezone is never guessed. Repeating
+ * the clock time they picked is allowed: "do not name the time at all"
+ * (runs 42661829619 and 42668383242) did not stop the model restating
+ * the bare clock, and a prescribed reply template (run 42665100598)
+ * made the main scenario drop the time too. The approved contract
+ * (PR #2205) is no false confirmation and no guessed timezone. The
+ * worker injects this line unconditionally (sms-inbound-worker builds
+ * no calendar-availability signal at preamble time); the scoping lives
+ * in the line itself, so both worlds read the right branch. The
+ * no-timezone exception sits directly after the acknowledge sentence it
+ * qualifies. When the business timezone is missing, the worker also
+ * injects SMS_UNKNOWN_TIMEZONE_LINE so the model does not have to infer
+ * the absence, and so SMS_TIMEZONE_LINE's "always name the timezone"
+ * rule does not push it to invent one.
+ */
+export const SMS_BOOKING_PICK_LINE =
+  "Booking pick: if the texter picks one of the times you already offered them in this conversation, " +
+  "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
+  "with its timezone, and say someone from the team will confirm it. " +
+  "If the picked time has no timezone, and you were not given this business's timezone or the texter's timezone, " +
+  "do not guess a timezone, and do not claim the booking is confirmed unless calendar_book_appointment succeeded for it with a real event, not a booking link. " +
+  "You may repeat the clock time they picked. " +
+  "When it has not succeeded, say someone from the team will confirm the time you picked. " +
+  "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
+  "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
+  "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
+  "If calendar tools are available, do not hand the pick to the team: call calendar_book_appointment for the picked time yourself. " +
+  "If calendar_book_appointment succeeded for that time in this conversation with a real event (not detail booking_link_created and not setmore_link_only), confirm it as booked, naming THAT exact time and its timezone. A booking link is not a booking: send the link and do not say it is confirmed. " +
+  "A booking that failed is a genuine failure, not a pick: do not hand it to the team as if it were still unbooked; " +
+  "say that time is no longer available and re-check with calendar_find_slots before offering another option. " +
+  "Do not offer other times on a pick that is still waiting for the team. " +
+  "After a genuine failure, offer only slots calendar_find_slots returned, " +
+  "do not re-ask an intake question, and do not greet or introduce yourself again.";
+
+/**
  * Times carry timezones, always (KYP, Jul 20 2026): a "3:00 PM"
  * confirmation with no timezone went to a Mountain-time lead about an
  * Eastern-time call the same morning another lead had to ask "What time
@@ -124,6 +187,13 @@ export const SMS_GROUNDED_ACTIONS_LINE =
  * the confirmations exist to prevent. Injected on every SMS turn, customer
  * AND staff (the staff assistant composes outbound customer texts on the
  * owner's behalf).
+ *
+ * The unknown-zone carve-out is the missing-timezone case (PR #2205):
+ * "always name the timezone, never a bare clock" otherwise pushes the
+ * model to invent a zone when none was given. SMS_UNKNOWN_TIMEZONE_LINE
+ * is the explicit fact, injected only when the business timezone is
+ * missing; this sentence is the same rule inside the always-on line so
+ * the two cannot contradict each other.
  */
 export const SMS_TIMEZONE_LINE =
   "Times and timezones: whenever you tell anyone a clock time (an " +
@@ -131,7 +201,38 @@ export const SMS_TIMEZONE_LINE =
   '"2:00 PM Eastern", never a bare "2:00 PM". If you know the person is ' +
   "in a different timezone than the business, give the time in THEIR " +
   "timezone (named), optionally alongside the business's. Never assume " +
-  "they share the business's timezone.";
+  "they share the business's timezone. If no timezone was given to you " +
+  "anywhere in this prompt, do not invent one to satisfy this rule: " +
+  "repeat the clock time without a zone. A booking that " +
+  "calendar_book_appointment already succeeded for with a real event, not " +
+  "a booking link, is still confirmed, without adding a zone you were not " +
+  "given.";
+
+/**
+ * Explicit fact for a business with no usable timezone (PR #2205).
+ * Injected on customer and staff SMS turns only when
+ * usableBusinessTimezone(businesses.timezone) is null. The model does
+ * not reliably notice that a zone is absent from the offered times, and
+ * the UTC date-line fallback is a tool clock, not an appointment zone.
+ * There is no contact timezone column on SMS contacts: "the texter's
+ * timezone was not given" is this line's presence. A zone already named
+ * in the conversation may still be repeated. It must not be guessed.
+ * This line does not defer the booking. It is injected on every turn
+ * with no timezone, including ones where calendar tools work and a
+ * booking just succeeded (Bugbot and Loupe on PR #2205). The
+ * team-confirm move stays in SMS_BOOKING_PICK_LINE, and only when
+ * calendar tools are unavailable.
+ */
+export const SMS_UNKNOWN_TIMEZONE_LINE =
+  "Timezone unknown: this business has no timezone on file, and you were " +
+  "not given this texter's timezone. Do not guess a timezone, and do not " +
+  "treat the clock in the date line as the appointment's timezone. You " +
+  "may repeat a clock time without adding a zone. If " +
+  "calendar_book_appointment succeeded with a real event, not a booking " +
+  "link, confirm that booking without inventing a zone. Do not hand the " +
+  "booking to the team because the " +
+  "timezone is missing: the team-confirm move applies only when calendar " +
+  "tools are unavailable or no calendar is connected.";
 
 /**
  * Promised timing must still be ahead (Amy Laidlaw / Kolton Bottolfson,
