@@ -224,6 +224,8 @@ describe("leadNameFromContext", () => {
     expect(leadNameFromContext(["New text reply from Elfy Potter in Chandler"])).toBe(
       "Elfy Potter"
     );
+    expect(leadNameFromContext(["from Elfy Potter and Collin W"])).toBeNull();
+    expect(leadNameFromContext(["Lead: Elfy Potter or Collin W"])).toBeNull();
     expect(leadNameFromContext(["Lead: Elfy Potter of Chandler"])).toBe("Elfy Potter");
     expect(leadNameFromContext(["Realtor.com Lead: Elfy Potter 262-661-1061"])).toBe(
       "Elfy Potter"

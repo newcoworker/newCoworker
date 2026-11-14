@@ -316,14 +316,18 @@ function tidyContextName(raw: string): string | null {
 
 /**
  * "from Elfy Potter in Chandler" captures four words. Keep the name and
- * stop at the preposition. A noise word such as "assistant" rejects the
- * whole phrase, so "from Amy's assistant" is not a lead named Amy.
+ * stop at the preposition. "and" or "or" means two people, so the phrase
+ * is not one lead. A noise word such as "assistant" rejects the whole
+ * phrase, so "from Amy's assistant" is not a lead named Amy.
  */
+const NAME_SPLIT = new Set(["and", "or"]);
+
 function explicitLeadName(raw: string): string | null {
   const tokens = raw.trim().split(/\s+/).filter((token) => token.length > 0);
   const kept: string[] = [];
   for (const token of tokens) {
     const lower = token.toLowerCase().replace(/^[.!,;:]+|[.!,;:]+$/g, "");
+    if (NAME_SPLIT.has(lower)) return null;
     if (FUNCTION_WORD.has(lower)) break;
     if (CONTEXT_NOISE.has(lower)) return null;
     kept.push(token.replace(/^[.!,;:]+|[.!,;:]+$/g, ""));
