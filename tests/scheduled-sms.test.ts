@@ -705,6 +705,40 @@ describe("scheduled SMS dispatch", () => {
     ]);
   });
 
+  it("refunds the reserve charge id when Telnyx rejects a scheduled send", async () => {
+    const releaseCalls: Array<Record<string, unknown>> = [];
+    const { supabase } = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "split", charge_id: "ch-sched" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          releaseCalls.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      text: vi.fn().mockResolvedValue("nope")
+    }) as unknown as typeof fetch;
+
+    expect(
+      (await processDueScheduledSms(supabase, { ...baseOpts, fetchFn })).outcomes[0]
+    ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
+    expect(releaseCalls).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: true,
+        p_text_units: 1,
+        p_charge_id: "ch-sched"
+      }
+    ]);
+  });
+
   it("releases the slot when fetch itself throws and logs release failures", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const releaseCalls: Array<Record<string, unknown>> = [];
