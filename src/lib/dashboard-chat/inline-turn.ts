@@ -82,7 +82,10 @@ import { resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import { VTT_MIME_TYPE, vttToPlainText } from "@/lib/transcripts/vtt";
-import { parseOwnerClaimCommand } from "../../../supabase/functions/_shared/owner_claim_command";
+import {
+  leadNameFromContext,
+  parseOwnerClaimCommand
+} from "../../../supabase/functions/_shared/owner_claim_command";
 import {
   claimTeammateIsOnRoster,
   listActiveClaimRoster,
@@ -950,11 +953,18 @@ export async function runInlineChatTurn(
      */
     calendarSearchAudience?: "owner" | "customer";
     /**
-     * Verified speaker for claim_lead. When set, "I'm claiming X" and
-     * "NAME is/will be claiming X" run claim_lead directly and skip the
-     * model, so update_contact cannot take the assignment instead.
+     * Verified speaker for claim_lead. When set, a claim or assignment
+     * sentence ("I'm claiming X", "NAME is claiming the lead X",
+     * "assign X to NAME", "NAME is taking X", "NAME's got this one") runs
+     * claim_lead directly and skips the model, so update_contact cannot
+     * take the assignment instead.
      */
     claimCaller?: ClaimActor;
+    /**
+     * Messages before this one, oldest first. "Jason's got this one" uses
+     * them to name the lead. Do not include the message being answered.
+     */
+    claimPriorTexts?: readonly string[];
   },
   deps: InlineTurnDeps = {}
 ): Promise<InlineTurnResult> {
@@ -1001,12 +1011,25 @@ export async function runInlineChatTurn(
       // on the roster, so the model still answers. Only "I" and a roster
       // name skip the model.
       if (onRoster) {
+        let lead = parsed.lead;
+        if (parsed.recentLead) {
+          const named = leadNameFromContext(args.claimPriorTexts ?? []);
+          if (!named) {
+            return {
+              ok: true,
+              content:
+                'Which lead? Name them, for example: "Jason is claiming Elfy Potter."',
+              drafts: []
+            };
+          }
+          lead = named;
+        }
         /* c8 ignore next -- production default; tests inject claimLead */
         const claim = deps.claimLead ?? runClaimLead;
         try {
           const claimed = await claim({
             businessId: args.businessId,
-            lead: parsed.lead,
+            lead,
             teammateName: parsed.teammate,
             actor: args.claimCaller
           });
