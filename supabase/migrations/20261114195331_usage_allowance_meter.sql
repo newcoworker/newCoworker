@@ -611,6 +611,7 @@ as $function$
 declare
   v_units numeric := greatest(1, coalesce(p_text_units, 1));
   v_today date := (now() at time zone 'utc')::date;
+  v_charge_date date;
   v_charge public.usage_meter_charges%rowtype;
   v_updated int;
   elem record;
@@ -651,13 +652,17 @@ begin
           and g.business_id = p_business_id;
       end loop;
 
+      -- Decrement the day the charge was written. A release after UTC
+      -- midnight must not take the units off today's row when today
+      -- already has its own sends.
+      v_charge_date := (v_charge.created_at at time zone 'utc')::date;
       update public.daily_usage du
       set
         sms_sent = greatest(0, du.sms_sent - 1),
         sms_text_units = greatest(0, du.sms_text_units - v_charge.units),
         updated_at = now()
       where du.business_id = p_business_id
-        and du.usage_date = v_today
+        and du.usage_date = v_charge_date
         and du.sms_sent > 0;
       get diagnostics v_updated = row_count;
 
