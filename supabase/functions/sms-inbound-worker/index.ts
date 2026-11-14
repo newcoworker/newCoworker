@@ -54,6 +54,13 @@ import {
   leadSourceSpeechInstruction
 } from "../_shared/leads/public_lead_source.ts";
 import { loadRecentSmsTranscript } from "../_shared/sms_transcript.ts";
+import {
+  closeSmsReplyBurst,
+  formatRecentReplyBlock,
+  loadRecentOutboundReplies,
+  replyIsRedundant,
+  SMS_BURST_ANSWER_NOTE
+} from "../_shared/sms_reply_window.ts";
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import {
@@ -1032,9 +1039,15 @@ serve(async (req: Request) => {
     // A photo with no caption is a real message (e.g. "edit this picture" is
     // coming next, or the photo IS the ask), give the model a stand-in text
     // instead of dead-lettering the job as empty.
-    const userText =
+    let userText =
       inboundPayloadText(payload).trim() ||
       (inboundImages.length > 0 ? "(The texter sent a photo with no text.)" : "");
+    // Set when close_sms_reply_burst joined more than one inbound into this turn.
+    let multiPartBurst = false;
+    // Replies already delivered or cached for this contact, so a later run
+    // can see them and so a paraphrase is not sent. Empty for staff and for
+    // a cached Telnyx retry, which must re-send the reply it already composed.
+    let recentReplies: string[] = [];
 
     const target = classifyReplyTarget({ fromRaw, fromE164, text: userText });
     // `!fromE164` is implied by a non-reply target, and restating it is what
@@ -1074,6 +1087,22 @@ serve(async (req: Request) => {
       });
       processed += 1;
       continue;
+    }
+
+    // Quiet window. A burst from one contact is one reply. `wait` means a
+    // newer text slid the window and the claim is already back to pending.
+    // `skip` means the row is no longer ours. An empty reply (lookup
+    // failure) answers this one text.
+    if (!job.staff_kind && !job.suppress_reply) {
+      const closed = await closeSmsReplyBurst(supabase, job.id);
+      if (closed.action === "wait" || closed.action === "skip") {
+        processed += 1;
+        continue;
+      }
+      if (closed.burstText.length > 0) {
+        userText = closed.burstText;
+        multiPartBurst = closed.parts >= 2;
+      }
     }
 
     // Defense in depth against the telnyx-sms-inbound gate: flags can flip
@@ -2280,16 +2309,17 @@ serve(async (req: Request) => {
         .eq("business_id", job.business_id)
         .or(`customer_e164.eq.${fromE164},alias_e164s.cs.{${fromE164}}`)
         .maybeSingle();
-      const inboundText = inboundPayloadText(payload);
       // Detect + persist through the shared helper, reusing the contacts row
       // already read above (no second query). The suppressed branch calls the
       // same helper, so a flow-owned turn records language identically.
+      // userText is the burst when several bubbles were joined, so a later
+      // bubble is what the language detector sees.
       const { detected, threadLanguage: smsThreadLanguage } =
         await detectAndPersistCustomerLanguage({
           supabase,
           businessId: job.business_id,
           customerE164: fromE164,
-          text: inboundText,
+          text: userText,
           defaultLanguage: businessDefaultLang,
           supported: businessSupportedLangs,
           state: contactLanguageStateFromRow(memoryRow)
@@ -2358,7 +2388,8 @@ serve(async (req: Request) => {
       // they are joined rather than one winning.
       const notes = [
         freshThread && lastFlowMessage ? formatFlowAnswerNote(lastFlowMessage) : null,
-        reactionNote
+        reactionNote,
+        multiPartBurst ? SMS_BURST_ANSWER_NOTE : null
       ].filter((n): n is string => Boolean(n));
       flowAnswerNote = notes.length > 0 ? notes.join(" ") : null;
       // Cross-channel timeline, FRESH THREADS ONLY: a conversation Rowboat
@@ -2416,6 +2447,21 @@ serve(async (req: Request) => {
       // before caching/sending, so the customer never sees it. Customer path
       // only, staff chat is internal and needs no lead-facing rationale.
       customerPreamble += REASONING_PROMPT_INSTRUCTION;
+    }
+
+    // A reply that just went out, or one still cached on an in-flight job,
+    // has to be in the prompt. Rowboat's own history does not include a
+    // send that has not been accepted yet, and a stateful thread still
+    // paraphrased the signup link on the Tom Granata burst.
+    if (!isStaff && !cachedResend) {
+      recentReplies = await loadRecentOutboundReplies(
+        supabase,
+        job.business_id,
+        fromE164,
+        job.id
+      );
+      const recentBlock = formatRecentReplyBlock(recentReplies);
+      if (recentBlock) customerPreamble += `\n\n${recentBlock}`;
     }
 
     // Inbound MMS photo → stored edit source. Only when the reply path is
@@ -2897,6 +2943,46 @@ serve(async (req: Request) => {
           convId = parsed.retriedStateless
             ? (stableConvId || (parsed.conversationId ?? "").trim() || undefined)
             : (stableConvId || (parsed.conversationId ?? "").trim() || existingConv || undefined);
+        }
+
+        // A later run that only paraphrases a reply already sent, or one
+        // still cached on an in-flight job, must not go out. Checked on the
+        // text we would send (after shortening) and before that text is
+        // cached, so a Telnyx retry cannot deliver it later.
+        if (!isStaff && replyIsRedundant(reply, recentReplies)) {
+          await deleteShortLinks(supabase, shortenedLinks);
+          shortenedLinks = [];
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "done",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: "suppressed_redundant_reply"
+          });
+          await clearJobReplyCache(supabase, job.id);
+          const { error: redundantMemErr } = await supabase.rpc("record_customer_interaction", {
+            p_business_id: job.business_id,
+            p_customer_e164: fromE164,
+            p_channel: "sms",
+            p_display_name: null
+          });
+          if (redundantMemErr) {
+            console.error("record_customer_interaction (redundant sms)", redundantMemErr);
+          }
+          await telemetryRecord(supabase, "sms_worker_suppressed_redundant_reply", {
+            job_id: job.id,
+            business_id: job.business_id
+          });
+          await systemLog(supabase, {
+            businessId: job.business_id,
+            source: "sms_worker",
+            level: "info",
+            event: "sms_reply_suppressed_redundant",
+            message: `No second reply sent to ${fromE164}: a reply covering this text was already sent or is in flight`,
+            payload: { job_id: job.id, preview: userText.slice(0, 120) }
+          });
+          processed += 1;
+          continue;
         }
 
         // Denormalize the normalized customer E.164 onto the job row
