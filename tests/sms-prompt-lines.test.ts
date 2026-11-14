@@ -107,6 +107,8 @@ describe("SMS prompt lines", () => {
     );
     expect(SMS_BOOKING_PICK_LINE).toContain("If calendar_book_appointment succeeded");
     expect(SMS_BOOKING_PICK_LINE).toContain("confirm it as booked");
+    expect(SMS_BOOKING_PICK_LINE).toContain("not detail booking_link_created and not setmore_link_only");
+    expect(SMS_BOOKING_PICK_LINE).toContain("A booking link is not a booking");
     expect(SMS_BOOKING_PICK_LINE).toContain("naming THAT exact time and its timezone");
     // A failed booking is a genuine failure, not a pick: never hand it to
     // the team as if it were still unbooked.
@@ -132,14 +134,14 @@ describe("SMS prompt lines", () => {
     expect(SMS_TIMEZONE_LINE).toContain("If no timezone was given to you");
     expect(SMS_TIMEZONE_LINE).toContain("do not invent one to satisfy this rule");
     expect(SMS_TIMEZONE_LINE).toContain(
-      "calendar_book_appointment already succeeded for is still confirmed"
+      "already succeeded for with a real event, not a booking link, is still confirmed"
     );
     expect(SMS_TIMEZONE_LINE).not.toContain("do not claim the appointment is booked");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("this business has no timezone on file");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("not given this texter's timezone");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("Do not guess a timezone");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain(
-      "If calendar_book_appointment succeeded, confirm that booking"
+      "succeeded with a real event, not a booking link, confirm that booking"
     );
     expect(SMS_UNKNOWN_TIMEZONE_LINE).not.toContain("someone from the team will confirm");
   });

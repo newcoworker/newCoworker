@@ -164,14 +164,14 @@ export const SMS_BOOKING_PICK_LINE =
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
   "If the picked time has no timezone, and you were not given this business's timezone or the texter's timezone, " +
-  "do not guess a timezone, and do not claim the booking is confirmed unless calendar_book_appointment succeeded for it. " +
+  "do not guess a timezone, and do not claim the booking is confirmed unless calendar_book_appointment succeeded for it with a real event, not a booking link. " +
   "You may repeat the clock time they picked. " +
   "When it has not succeeded, say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
   "If calendar tools are available, do not hand the pick to the team: call calendar_book_appointment for the picked time yourself. " +
-  "If calendar_book_appointment succeeded for that time in this conversation, confirm it as booked, naming THAT exact time and its timezone. " +
+  "If calendar_book_appointment succeeded for that time in this conversation with a real event (not detail booking_link_created and not setmore_link_only), confirm it as booked, naming THAT exact time and its timezone. A booking link is not a booking: send the link and do not say it is confirmed. " +
   "A booking that failed is a genuine failure, not a pick: do not hand it to the team as if it were still unbooked; " +
   "say that time is no longer available and re-check with calendar_find_slots before offering another option. " +
   "Do not offer other times on a pick that is still waiting for the team. " +
@@ -203,8 +203,9 @@ export const SMS_TIMEZONE_LINE =
   "they share the business's timezone. If no timezone was given to you " +
   "anywhere in this prompt, do not invent one to satisfy this rule: " +
   "repeat the clock time without a zone. A booking that " +
-  "calendar_book_appointment already succeeded for is still confirmed, " +
-  "without adding a zone you were not given.";
+  "calendar_book_appointment already succeeded for with a real event, not " +
+  "a booking link, is still confirmed, without adding a zone you were not " +
+  "given.";
 
 /**
  * Explicit fact for a business with no usable timezone (PR #2205).
@@ -226,8 +227,9 @@ export const SMS_UNKNOWN_TIMEZONE_LINE =
   "not given this texter's timezone. Do not guess a timezone, and do not " +
   "treat the clock in the date line as the appointment's timezone. You " +
   "may repeat a clock time without adding a zone. If " +
-  "calendar_book_appointment succeeded, confirm that booking without " +
-  "inventing a zone. Do not hand the booking to the team because the " +
+  "calendar_book_appointment succeeded with a real event, not a booking " +
+  "link, confirm that booking without inventing a zone. Do not hand the " +
+  "booking to the team because the " +
   "timezone is missing: the team-confirm move applies only when calendar " +
   "tools are unavailable or no calendar is connected.";
 
