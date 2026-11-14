@@ -47,7 +47,11 @@ afterAll(async () => {
 
 function envelope(text: string, media = false): Record<string, unknown> {
   const payload: Record<string, unknown> = { from: { phone_number: TOM }, text };
-  if (media) payload.media = [{ url: "https://example.test/photo.jpg" }];
+  if (media) {
+    payload.media = [
+      { url: "https://tlnx-mms-media.telnyx.com/photo.jpg", content_type: "image/jpeg" }
+    ];
+  }
   return { data: { payload } };
 }
 
@@ -235,6 +239,54 @@ describe("given Tom Granata's burst", () => {
     expect(body.action).toBe("reply");
     expect(body.parts).toBe(2);
     expect(body.burst_text).toContain("(The texter sent a photo with no text.)");
+  });
+
+  it("a contact card with no caption is not called a photo", async () => {
+    const { data, error } = await db.rpc("sms_inbound_job_text", {
+      p_payload: {
+        data: {
+          payload: {
+            text: "",
+            media: [{ url: "https://tlnx-mms-media.telnyx.com/card.vcf", content_type: "text/vcard" }]
+          }
+        }
+      }
+    });
+    if (error) throw new Error(error.message);
+    expect(data).toBe("");
+  });
+
+  it("a follow-up still in flow evaluation holds the first reply", async () => {
+    const biz = await seedBusiness(db, "IT sms burst held sibling");
+    const first = await seedJob(biz, "How much", {
+      created_at: new Date(Date.now() - 4_000).toISOString(),
+      status: "processing",
+      attempt_count: 1
+    });
+    const second = await seedJob(biz, "Very", { suppress_reply: true });
+    const { data, error } = await db.rpc("close_sms_reply_burst", { p_job_id: first });
+    if (error) throw new Error(error.message);
+    expect((data as { action: string }).action).toBe("wait");
+    expect((await clock(first)).status).toBe("pending");
+    expect((await clock(second)).status).toBe("pending");
+    expect((await clock(second)).last_error).toBeNull();
+  });
+
+  it("an older flow-owned text does not hold the first reply", async () => {
+    const biz = await seedBusiness(db, "IT sms burst old suppressed");
+    const base = Date.now() - 3 * 60_000;
+    const first = await seedJob(biz, "How much", {
+      created_at: new Date(base).toISOString(),
+      status: "processing",
+      attempt_count: 1
+    });
+    await seedJob(biz, "booked", {
+      created_at: new Date(base + 2_000).toISOString(),
+      suppress_reply: true
+    });
+    const { data, error } = await db.rpc("close_sms_reply_burst", { p_job_id: first });
+    if (error) throw new Error(error.message);
+    expect((data as { action: string }).action).toBe("reply");
   });
 });
 

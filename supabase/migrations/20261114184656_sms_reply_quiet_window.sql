@@ -77,8 +77,13 @@ as $$
         end
       ) as body,
       case
-        when jsonb_typeof(p_payload #> '{data,payload,media}') = 'array'
-          then jsonb_array_length(p_payload #> '{data,payload,media}')
+        when lower(btrim(coalesce(p_payload #>> '{data,payload,media,0,content_type}', '')))
+          in ('image/jpeg', 'image/png', 'image/webp')
+          or lower(btrim(coalesce(p_payload #>> '{data,payload,media,1,content_type}', '')))
+            in ('image/jpeg', 'image/png', 'image/webp')
+          or lower(btrim(coalesce(p_payload #>> '{data,payload,media,2,content_type}', '')))
+            in ('image/jpeg', 'image/png', 'image/webp')
+        then 1
         else 0
       end as photos
   ) v;
@@ -301,6 +306,7 @@ declare
   v_row record;
   v_text text;
   v_burst text;
+  v_held timestamptz;
 begin
   if p_job_id is null then
     return jsonb_build_object('action', 'skip');
@@ -385,6 +391,45 @@ begin
     end if;
     v_cursor := v_row.created_at;
   end loop;
+
+  -- A follow-up is inserted with suppress_reply still true while the webhook
+  -- evaluates flows. That row is not part of the chain above, so a window
+  -- that expires during the evaluation would answer the first bubble alone.
+  -- Only a sibling inserted in the last 20 seconds is still in that
+  -- evaluation. An older suppressed row is flow-owned and must not hold
+  -- the reply.
+  select created_at into v_held
+  from public.sms_inbound_jobs
+  where business_id = v_job.business_id
+    and customer_e164 = v_job.customer_e164
+    and status = 'pending'
+    and deleted_at is null
+    and staff_kind is null
+    and coalesce(suppress_reply, false)
+    and created_at >= v_job.created_at
+    and created_at <= v_job.created_at + interval '60 seconds'
+    and created_at <= v_cursor + interval '12 seconds'
+    and created_at > v_now - interval '20 seconds'
+  order by created_at, id
+  limit 1;
+
+  if found then
+    v_not_before := least(
+      v_job.created_at + interval '60 seconds',
+      greatest(v_now + interval '5 seconds', v_held + interval '12 seconds')
+    );
+    v_not_before := greatest(coalesce(v_job.reply_not_before, v_not_before), v_not_before);
+    update public.sms_inbound_jobs
+    set
+      status = 'pending',
+      processing_started_at = null,
+      attempt_count = greatest(0, attempt_count - 1),
+      reply_not_before = v_not_before,
+      updated_at = v_now
+    where id = v_job.id
+      and status = 'processing';
+    return jsonb_build_object('action', 'wait', 'reply_not_before', v_not_before);
+  end if;
 
   -- A LATER text in this chain is still inside the quiet window, and the
   -- anchor has not hit the cap. Hand the claim back. The anchor alone does
