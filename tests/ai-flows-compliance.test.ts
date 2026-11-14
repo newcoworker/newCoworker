@@ -28,6 +28,11 @@ describe("ensureStopLanguage", () => {
   it("supports a custom suffix", () => {
     expect(ensureStopLanguage("Yo", "Txt STOP to end.")).toBe("Yo Txt STOP to end.");
   });
+  it("still appends when the body only uses stop as an ordinary word", () => {
+    expect(ensureStopLanguage("Can we stop by tomorrow?")).toBe(
+      `Can we stop by tomorrow? ${STOP_SUFFIX}`
+    );
+  });
 });
 
 describe("gsmSafeSmsText", () => {

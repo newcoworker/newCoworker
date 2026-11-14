@@ -42,16 +42,25 @@ export function stopSuffixForLocale(locale?: string | null): string {
 }
 
 /**
- * Guarantee an opt-out instruction in a cold-outbound body. Idempotent: if the
- * body already mentions STOP it is returned unchanged; an empty body becomes
- * just the suffix.
+ * True when the text already tells the recipient to reply STOP or ALTO.
+ * The bare word does not count: "stop by" and "un costo muy alto" are
+ * ordinary language, and a first text that says them still needs the footer.
+ */
+export function bodyHasOptOutInstruction(body: string): boolean {
+  return (
+    /\breply\s+stop\b/i.test(body) ||
+    /\bresponda\s+stop\b/i.test(body) ||
+    /\bresponde\s+stop\b/i.test(body) ||
+    /\b(?:responde|respondiendo|responda|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
+  );
+}
+
+/**
+ * Guarantee an opt-out instruction in a cold-outbound body. Idempotent when
+ * the body already contains one. An empty body becomes just the suffix.
  */
 export function ensureStopLanguage(body: string, suffix: string = STOP_SUFFIX): string {
-  // "ALTO" only counts as existing opt-out language in an actual opt-out
-  // instruction ("responde/envía ALTO ..."), the bare word is everyday
-  // Spanish ("un costo muy alto") and must not skip the required footer.
-  if (/\bstop\b/i.test(body)) return body;
-  if (/\b(responde|respondiendo|env[ií]a|texto|manda)\s+alto\b/i.test(body)) return body;
+  if (bodyHasOptOutInstruction(body)) return body;
   const trimmed = body.trim();
   return trimmed.length > 0 ? `${trimmed} ${suffix}` : suffix;
 }

@@ -14,7 +14,14 @@
  * what broke partner replies that expect the literal body.
  */
 
-import { ensureStopLanguage, splitTrailingOptOut, stopSuffixForLocale } from "./ai_flows/compliance.ts";
+import {
+  bodyHasOptOutInstruction,
+  ensureStopLanguage,
+  splitTrailingOptOut,
+  stopSuffixForLocale
+} from "./ai_flows/compliance.ts";
+
+export { bodyHasOptOutInstruction };
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -61,16 +68,6 @@ export function isSmsControlToken(body: string): boolean {
  */
 const OPT_OUT_HISTORY_PHRASES = ["Reply STOP", "Responde ALTO", "Responda STOP", "Responde STOP"] as const;
 
-/** True when the text already tells the recipient to reply STOP or ALTO. */
-export function bodyHasOptOutInstruction(body: string): boolean {
-  return (
-    /\breply\s+stop\b/i.test(body) ||
-    /\bresponda\s+stop\b/i.test(body) ||
-    /\bresponde\s+stop\b/i.test(body) ||
-    /\b(?:responde|respondiendo|responda|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
-  );
-}
-
 /** Drop one trailing opt-out sentence, English or Spanish. The words in the middle stay. */
 export function stripTrailingOptOutFooter(body: string): string {
   let text = body.trim();
@@ -116,6 +113,10 @@ export function applyLeadOptOutFooter(
   const content = stripTrailingOptOutFooter(body);
   if (!content || isSmsControlToken(content)) return content;
   if (opts.alreadyOnThread) return content;
+  // The strip above removed a trailing footer. Putting it back must look for
+  // a real instruction, not the word "stop": "Come stop by tomorrow." is not
+  // an opt-out line, and it still has to carry one on the first text.
+  if (bodyHasOptOutInstruction(content)) return content;
   return ensureStopLanguage(content, stopSuffixForLocale(opts.locale));
 }
 
