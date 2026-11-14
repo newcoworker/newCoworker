@@ -1024,6 +1024,23 @@ describe("notifications/dispatch", () => {
         telnyx_message_id: "tx-123",
         channel: "sms"
       });
+      vi.mocked(sendTelnyxSms).mockResolvedValue({
+        id: "tx-charged",
+        channel: "sms",
+        chargeId: "chg-dispatch"
+      } as never);
+      outboundLogInsert.mockClear();
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Take over with +15555550123",
+        kind: "urgent_alert"
+      });
+      expect(outboundLogInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meter_charge_id: "chg-dispatch",
+          telnyx_message_id: "tx-charged"
+        })
+      );
       // The sent history row is unaffected by the log write.
       const smsRow = vi
         .mocked(insertNotification)

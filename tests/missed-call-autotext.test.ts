@@ -406,6 +406,33 @@ describe("missed-call auto-text helper", () => {
     expect(outcome).toEqual({ status: "failed", reason: "telnyx_422" });
     expect(releaseCalls).toEqual([{ p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1 }]);
     expect(insert).not.toHaveBeenCalled();
+
+    const charged: Array<Record<string, unknown>> = [];
+    const chargedDb = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_mark_missed_call_autotext") return { data: "ledger-1", error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "plan", charge_id: "chg-auto" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          charged.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    expect(
+      await sendMissedCallAutotext(chargedDb.supabase, { ...baseOpts, fetchFn })
+    ).toEqual({ status: "failed", reason: "telnyx_422" });
+    expect(charged).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: false,
+        p_text_units: 1,
+        p_charge_id: "chg-auto"
+      }
+    ]);
   });
 
   it("releases the metered slot but keeps the dedup row when fetch itself throws", async () => {
@@ -430,6 +457,33 @@ describe("missed-call auto-text helper", () => {
     expect(outcome).toEqual({ status: "failed", reason: "network down" });
     expect(releaseCalls).toEqual([{ p_business_id: "biz-1", p_refund_bonus: false, p_text_units: 1 }]);
     expect(deleteFn).not.toHaveBeenCalled();
+
+    const charged: Array<Record<string, unknown>> = [];
+    const chargedDb = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_mark_missed_call_autotext") return { data: "ledger-1", error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "bonus", charge_id: "chg-throw" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          charged.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    expect(
+      await sendMissedCallAutotext(chargedDb.supabase, { ...baseOpts, fetchFn })
+    ).toEqual({ status: "failed", reason: "network down" });
+    expect(charged).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: true,
+        p_text_units: 1,
+        p_charge_id: "chg-throw"
+      }
+    ]);
   });
 
   it("stringifies non-Error fetch throws while releasing the slot", async () => {

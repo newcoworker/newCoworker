@@ -88,6 +88,13 @@ const CAP_ALERT_NOTIFY_URL = SUPABASE_URL
   ? `${SUPABASE_URL.replace(/\/$/, "")}/functions/v1/notifications`
   : "";
 const CAP_ALERT_BEARER = SUPABASE_SERVICE_KEY;
+/**
+ * One auto-reload before the cap refusal, same as the Edge senders.
+ * VOICE_BRIDGE_SMS_RELOAD_SECRET is accepted only by
+ * /api/internal/usage-pack-auto-reload-now. Blank skips the retry.
+ */
+const SMS_RELOAD_APP_URL = (process.env.APP_BASE_URL ?? "").trim().replace(/\/$/, "");
+const SMS_RELOAD_BEARER = (process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET ?? "").trim();
 const BUSINESS_ID = process.env.BUSINESS_ID ?? "";
 /** Min ms between `voice_active_sessions.last_seen_at` writes per call (audio ~50/s otherwise). */
 const LAST_SEEN_UPDATE_INTERVAL_MS = (() => {
@@ -680,7 +687,9 @@ async function sendMissedCallSms(params: {
     text,
     source: "voice_missed_live",
     capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
-    capAlertBearer: CAP_ALERT_BEARER
+    capAlertBearer: CAP_ALERT_BEARER,
+    reloadAppUrl: SMS_RELOAD_APP_URL,
+    reloadBearer: SMS_RELOAD_BEARER
   });
   if (res.capped) {
     console.warn("voice-bridge: fallback SMS refused at monthly cap", res.body);
@@ -970,7 +979,9 @@ async function sendIntakeLeadSms(params: {
     text,
     source: "voice_owner_summary",
     capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
-    capAlertBearer: CAP_ALERT_BEARER
+    capAlertBearer: CAP_ALERT_BEARER,
+    reloadAppUrl: SMS_RELOAD_APP_URL,
+    reloadBearer: SMS_RELOAD_BEARER
   });
   if (res.capped) {
     console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
@@ -1013,7 +1024,9 @@ async function sendTransferPreAlertSms(params: {
       text: body,
       source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
-      capAlertBearer: CAP_ALERT_BEARER
+      capAlertBearer: CAP_ALERT_BEARER,
+      reloadAppUrl: SMS_RELOAD_APP_URL,
+      reloadBearer: SMS_RELOAD_BEARER
     });
     if (res.capped) {
       console.warn("voice-bridge: transfer pre-alert SMS refused at monthly cap", res.body);

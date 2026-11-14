@@ -44,6 +44,8 @@ type RpcCall = [string, Record<string, unknown>];
  */
 function bridgeStub(opts: {
   reserve?: (args: Record<string, unknown>) => { data: unknown; error: { message: string } | null };
+  /** Shifted in order. Used when the auto-reload path reserves more than once. */
+  reserveQueue?: Array<{ data: unknown; error: { message: string } | null }>;
   mark?: boolean;
   onInsert?: (values: Record<string, unknown>) => void;
   rpcThrows?: (fn: string) => boolean;
@@ -55,6 +57,8 @@ function bridgeStub(opts: {
     rpcCalls.push([fn, args]);
     if (opts.rpcThrows?.(fn)) throw new Error(`${fn} down`);
     if (fn === "try_reserve_sms_outbound_slot") {
+      const queued = opts.reserveQueue?.shift();
+      if (queued) return queued;
       return opts.reserve
         ? opts.reserve(args)
         : { data: { ok: true, source: "plan" }, error: null };
@@ -327,6 +331,202 @@ describe("deliverBridgeOperationalSms hard stop", () => {
         p_business_id: BIZ,
         p_refund_bonus: false,
         p_text_units: smsTextUnits("intake summary")
+      }
+    ]);
+  });
+
+  const RELOAD_URL = "https://app.example.com/api/internal/usage-pack-auto-reload-now";
+  const TELNYX_URL = "https://api.telnyx.com/v2/messages";
+  const reloadParams = {
+    reloadAppUrl: "https://app.example.com",
+    reloadBearer: "bridge-reload-secret"
+  };
+
+  function reloadFetch(opts: {
+    reload?: { ok: boolean; status: number; json?: () => Promise<unknown>; text?: () => Promise<string> };
+    telnyx?: { ok: boolean; status: number; body: string };
+  }) {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      if (String(url) === RELOAD_URL) {
+        const reload = opts.reload ?? {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: { outcome: "granted" } })
+        };
+        return {
+          ok: reload.ok,
+          status: reload.status,
+          json: reload.json ?? (async () => ({})),
+          text: reload.text ?? (async () => "")
+        };
+      }
+      if (String(url) === TELNYX_URL) {
+        const t = opts.telnyx ?? {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ data: { id: "msg-1" } })
+        };
+        return { ok: t.ok, status: t.status, text: async () => t.body };
+      }
+      return { ok: false, status: 404, text: async () => "unexpected" };
+    }) as unknown as typeof fetch;
+    return { fetchImpl, calls };
+  }
+
+  const capped = { data: { ok: false, reason: "monthly_sms_limit", window_start: "2026-11-01" }, error: null };
+  const opened = { data: { ok: true, source: "bonus", charge_id: "chg-bridge" }, error: null };
+
+  it("retries the reserve after one auto-reload and sends without a cap alert", async () => {
+    const { supabase, rpcCalls, logs } = bridgeStub({ reserveQueue: [capped, opened] });
+    const { fetchImpl, calls } = reloadFetch({});
+    const res = await deliverBridgeOperationalSms({
+      ...baseParams,
+      ...reloadParams,
+      supabase: supabase as never,
+      fetchImpl
+    });
+    expect(res.ok).toBe(true);
+    expect(res.capped).toBe(false);
+    expect(calls.map((c) => c.url)).toEqual([RELOAD_URL, TELNYX_URL]);
+    const reload = calls[0]?.init;
+    expect(reload?.headers).toMatchObject({
+      Authorization: "Bearer bridge-reload-secret",
+      Origin: "https://app.example.com"
+    });
+    expect(JSON.parse(String(reload?.body))).toEqual({ businessId: BIZ, category: "sms" });
+    expect(rpcCalls.filter(([fn]) => fn === "try_reserve_sms_outbound_slot")).toHaveLength(2);
+    expect(rpcCalls.some(([fn]) => fn === "mark_usage_cap_alert")).toBe(false);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]?.meter_charge_id).toBe("chg-bridge");
+  });
+
+  it("waits once when the pack is in flight, then sends on the third reserve", async () => {
+    const slept: number[] = [];
+    const { supabase, rpcCalls } = bridgeStub({ reserveQueue: [capped, capped, opened] });
+    const { fetchImpl, calls } = reloadFetch({
+      reload: { ok: true, status: 200, json: async () => ({ data: { outcome: "in_flight" } }) }
+    });
+    const res = await deliverBridgeOperationalSms({
+      ...baseParams,
+      ...reloadParams,
+      supabase: supabase as never,
+      fetchImpl,
+      sleep: async (ms) => {
+        slept.push(ms);
+      }
+    });
+    expect(res.ok).toBe(true);
+    expect(slept).toEqual([1500]);
+    expect(rpcCalls.filter(([fn]) => fn === "try_reserve_sms_outbound_slot")).toHaveLength(3);
+    expect(calls.map((c) => c.url)).toEqual([RELOAD_URL, TELNYX_URL]);
+  });
+
+  it("alerts when the reload cannot help and the later reserve is still capped", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const slept: number[] = [];
+      const { supabase, rpcCalls } = bridgeStub({
+        reserveQueue: [capped, capped, capped]
+      });
+      const { fetchImpl, calls } = reloadFetch({
+        reload: { ok: true, status: 200, json: async () => ({ data: { outcome: "granted" } }) }
+      });
+      const res = await deliverBridgeOperationalSms({
+        ...baseParams,
+        ...reloadParams,
+        supabase: supabase as never,
+        fetchImpl,
+        sleep: async (ms) => {
+          slept.push(ms);
+        }
+      });
+      expect(res).toMatchObject({ ok: false, capped: true });
+      expect(slept).toEqual([1500]);
+      expect(calls.map((c) => c.url)).toEqual([RELOAD_URL, NOTIFY_URL]);
+      expect(rpcCalls.filter(([fn]) => fn === "try_reserve_sms_outbound_slot")).toHaveLength(3);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("does not wait when the reload outcome is not a purchase", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const slept: number[] = [];
+      const { supabase, rpcCalls } = bridgeStub({ reserveQueue: [capped, capped] });
+      const { fetchImpl } = reloadFetch({
+        reload: { ok: true, status: 200, json: async () => ({ data: {} }) }
+      });
+      const res = await deliverBridgeOperationalSms({
+        ...baseParams,
+        ...reloadParams,
+        supabase: supabase as never,
+        fetchImpl,
+        sleep: async (ms) => {
+          slept.push(ms);
+        }
+      });
+      expect(res).toMatchObject({ ok: false, capped: true });
+      expect(slept).toEqual([]);
+      expect(rpcCalls.filter(([fn]) => fn === "try_reserve_sms_outbound_slot")).toHaveLength(2);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("alerts without a second reserve when the reload HTTP call fails or throws", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const failed = bridgeStub({ reserveQueue: [capped, opened] });
+      const http = reloadFetch({ reload: { ok: false, status: 403 } });
+      const resHttp = await deliverBridgeOperationalSms({
+        ...baseParams,
+        ...reloadParams,
+        supabase: failed.supabase as never,
+        fetchImpl: http.fetchImpl
+      });
+      expect(resHttp).toMatchObject({ ok: false, capped: true });
+      expect(failed.rpcCalls.filter(([fn]) => fn === "try_reserve_sms_outbound_slot")).toHaveLength(1);
+      expect(http.calls.map((c) => c.url)).toEqual([RELOAD_URL, NOTIFY_URL]);
+
+      const threw = bridgeStub({ reserveQueue: [capped] });
+      const boom = vi.fn(async () => {
+        throw new Error("socket");
+      }) as unknown as typeof fetch;
+      const resBoom = await deliverBridgeOperationalSms({
+        ...baseParams,
+        ...reloadParams,
+        supabase: threw.supabase as never,
+        fetchImpl: boom
+      });
+      expect(resBoom).toMatchObject({ ok: false, capped: true });
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("refunds the charge id when Telnyx rejects a reloaded reserve", async () => {
+    const { supabase, rpcCalls, logs } = bridgeStub({ reserveQueue: [capped, opened] });
+    const { fetchImpl } = reloadFetch({
+      telnyx: { ok: false, status: 422, body: "rejected" }
+    });
+    const res = await deliverBridgeOperationalSms({
+      ...baseParams,
+      ...reloadParams,
+      supabase: supabase as never,
+      fetchImpl
+    });
+    expect(res.ok).toBe(false);
+    expect(logs).toHaveLength(0);
+    expect(rpcCalls).toContainEqual([
+      "release_sms_outbound_slot",
+      {
+        p_business_id: BIZ,
+        p_refund_bonus: true,
+        p_text_units: smsTextUnits("intake summary"),
+        p_charge_id: "chg-bridge"
       }
     ]);
   });

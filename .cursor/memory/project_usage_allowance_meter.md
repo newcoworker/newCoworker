@@ -34,6 +34,14 @@ pays older windows' uncovered overflow first.
 Voice already splits included seconds then bonus grants and stores
 `bonus_grant_allocations`. The voice snapshot lists remaining and expiry. It
 does not re-settle calls. The voice plan card still uses `voicePlanMeter`.
+
+The voice bridge retries one SMS auto-reload before the cap alert, same as
+the Edge senders. It authenticates with `VOICE_BRIDGE_SMS_RELOAD_SECRET`,
+checked only by `POST /api/internal/usage-pack-auto-reload-now`. It is not
+`INTERNAL_CRON_SECRET`. The full client deploy writes it into
+`/opt/voice-bridge/.env`. A voice-bridge-only redeploy does not. Blank keeps
+a value already on the box. The app value and the deploy-runner value must
+be the same string. The name was not set on Vercel when this shipped.
 SMS and AI plan cards do not. Their TypeScript grant meters were removed so
 a second formula cannot drift from the snapshot.
 
