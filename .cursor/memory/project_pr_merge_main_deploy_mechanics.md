@@ -58,6 +58,11 @@ call to POST, and that endpoint then returns 404 even when
 `.github/workflows/lupe.yml` is on the branch. Pass `ref` in the query string.
 `check_run` loads `lupe-bugbot-wake.sh` from the default branch, so a fix on
 a pull request head does not change the wake until that fix is on main.
+`workflow_dispatch` takes `max_cost` (default 10). A two-chunk review can
+project over that default after the first chunk is billed. `pull_request`
+stays at 2. Pass a higher `max_cost` on that one dispatch. The projection is
+the first chunk's cost times the chunk count, so a cap under that projection
+stops the run before the remaining chunks.
 
 ## label-dependabot-check-skips
 
