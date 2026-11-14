@@ -28,31 +28,12 @@ const TRAILING_OPT_OUT =
  * "went" and "am" with no object, then "Reply STOP to opt out." was appended.
  */
 /**
- * Only words that cannot finish a normal text. "going", "then", "you", and
- * "not" are absent on purpose: "the run kept going", "see you then", "thank
- * you", and "why not" are complete. The HQ failures ended on "went" and "am".
+ * Copulas and the verb from the HQ clip. Prepositions and pronouns are
+ * absent on purpose: "Count me in", "thank you", and "see you then" are
+ * finished texts, and refusing them would fail the AiFlow step.
+ * The two real failures ended on "went" and "am", with no closing punctuation.
  */
 const DANGLING_LAST_WORD = new Set([
-  "a",
-  "an",
-  "the",
-  "to",
-  "of",
-  "for",
-  "with",
-  "from",
-  "at",
-  "in",
-  "on",
-  "into",
-  "onto",
-  "and",
-  "but",
-  "or",
-  "nor",
-  "my",
-  "your",
-  "our",
   "am",
   "is",
   "are",
@@ -63,8 +44,6 @@ const DANGLING_LAST_WORD = new Set([
   "being",
   "im",
   "i'm",
-  "i",
-  "we",
   "went",
   "gonna"
 ]);
@@ -155,14 +134,26 @@ async function readColumn(
 ): Promise<string[] | null> {
   try {
     const filtered = typeof selected.eq === "function" ? selected.eq(phoneColumn, phone) : selected;
-    const narrowed = filtered as {
+    const withDeleted =
+      filtered && typeof (filtered as { is?: unknown }).is === "function"
+        ? (filtered as { is: (column: string, value: null) => unknown }).is("deleted_at", null)
+        : filtered;
+    // Ask the database for a row that already contains the opt-out sentence.
+    // A plain limit of recent rows misses the original STOP once a thread is
+    // long, because later sends no longer repeat it.
+    const phrase = `${column}.ilike.%Reply STOP%,${column}.ilike.%Responde ALTO%`;
+    const matched =
+      withDeleted && typeof (withDeleted as { or?: unknown }).or === "function"
+        ? (withDeleted as { or: (filters: string) => unknown }).or(phrase)
+        : withDeleted;
+    const narrowed = matched as {
       limit?: (n: number) => unknown;
       maybeSingle?: () => unknown;
       then?: (onFulfilled: (value: ReadResult) => unknown, onRejected?: (reason: unknown) => unknown) => unknown;
     };
     const pending =
       typeof narrowed.limit === "function"
-        ? narrowed.limit(40)
+        ? narrowed.limit(1)
         : typeof narrowed.maybeSingle === "function"
           ? narrowed.maybeSingle()
           : narrowed;

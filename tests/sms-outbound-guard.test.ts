@@ -33,6 +33,9 @@ function chain(result: ReadResult | "throw") {
     is() {
       return api;
     },
+    or() {
+      return api;
+    },
     not() {
       return api;
     },
@@ -90,6 +93,8 @@ describe("the two HQ follow-ups are refused", () => {
     expect(smsBodyIncompleteReason("the run kept going")).toBeNull();
     expect(smsBodyIncompleteReason("see you then")).toBeNull();
     expect(smsBodyIncompleteReason("thank you")).toBeNull();
+    expect(smsBodyIncompleteReason("Count me in")).toBeNull();
+    expect(smsBodyIncompleteReason("Sounds good, I'm in")).toBeNull();
     expect(smsBodyIncompleteReason("Thanks.")).toBeNull();
     expect(smsBodyIncompleteReason("See you then…")).toBeNull();
     expect(smsBodyIncompleteReason("Y")).toBeNull();
