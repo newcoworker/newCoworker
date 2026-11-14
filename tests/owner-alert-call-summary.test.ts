@@ -143,6 +143,31 @@ describe("resolveCallAlert", () => {
     expect(resolved).toEqual({ kind: "text", text: SPOKEN });
   });
 
+  it("does not let a silent redial's summary hide an earlier short answer", () => {
+    const answeredAt = NOW - 25 * 60 * 1000;
+    const silentAt = answeredAt + 6 * 60 * 1000;
+    const resolved = resolveCallAlert(
+      [
+        call({
+          id: "silent",
+          startedAt: at(silentAt),
+          summary: "The transcript ended before the caller stated a request.",
+          summarizedAt: at(silentAt + 60_000),
+          callerTurns: []
+        }),
+        call({
+          id: "short",
+          startedAt: at(answeredAt),
+          summary: "They want a callback tomorrow.",
+          summarizedAt: at(answeredAt + 60_000),
+          callerTurns: ["Yes", "Tomorrow"]
+        })
+      ],
+      NOW
+    );
+    expect(resolved).toEqual({ kind: "text", text: "They want a callback tomorrow." });
+  });
+
   it("still quotes a hello when that is all the caller said", () => {
     const started = NOW - 20 * 60 * 1000;
     const resolved = resolveCallAlert(
@@ -201,7 +226,8 @@ describe("resolveCallAlert", () => {
           id: "older",
           startedAt: at(NOW - 20 * 60 * 1000),
           summary: SPOKEN,
-          summarizedAt: at(NOW - 19 * 60 * 1000)
+          summarizedAt: at(NOW - 19 * 60 * 1000),
+          callerTurns: ["Please call me back about selling the house"]
         }),
         call({
           id: "open",

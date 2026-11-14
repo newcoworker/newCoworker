@@ -136,8 +136,7 @@ export function callSummaryPending(call: AlertCall, nowMs: number): boolean {
  * asked. The newest inbound call wins when the caller spoke or it is the
  * only record. A silent redial inside the burst yields to the earlier call
  * where they actually talked. A later "Hello?" is a greeting, not that ask.
- * A call that is still open, with nothing written yet, waits, unless an
- * earlier call in the same burst already has the ask.
+ * A call that is still open, with nothing written yet, waits.
  */
 function startedMs(call: AlertCall): number | null {
   if (!call.startedAt) return null;
@@ -160,16 +159,20 @@ export function resolveCallAlert(calls: readonly AlertCall[], nowMs: number): Ca
   if (inbound.length === 0) return { kind: "fallback" };
 
   const newest = inbound[0];
-  const burst = inbound.filter((item) => newest.started - item.started <= CALL_ALERT_BURST_MS);
-  const earlierAsk = burst.some((item) => item !== newest && callerAsked(item.call));
-  if (callSummaryPending(newest.call, nowMs) && !earlierAsk) {
+  // An open call still waits, even when an earlier call already has an ask.
+  // What they say on this call is not on file yet.
+  if (callSummaryPending(newest.call, nowMs)) {
     return { kind: "wait", resumeAtMs: nowMs + CALL_ALERT_POLL_MS };
   }
 
+  const burst = inbound.filter((item) => newest.started - item.started <= CALL_ALERT_BURST_MS);
+  // A real ask, then any caller words (including yes/no and hello), then a
+  // summary with no caller words. A silent redial's summary must not hide
+  // an earlier call of short answers.
   const chosen =
     burst.find((item) => callerAsked(item.call)) ??
-    burst.find((item) => Boolean(item.call.summary?.trim())) ??
-    burst.find((item) => callerSpoke(item.call));
+    burst.find((item) => callerSpoke(item.call)) ??
+    burst.find((item) => Boolean(item.call.summary?.trim()));
   if (!chosen) return { kind: "fallback" };
   return { kind: "text", text: textFromCall(chosen.call) };
 }
