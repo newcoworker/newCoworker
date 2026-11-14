@@ -262,6 +262,9 @@ function isAllCapsAcronym(original: string): boolean {
   const lettersOnly = original.replace(/[^\p{L}]/gu, "");
   if (lettersOnly.length === 0) return false;
   if (lettersOnly !== lettersOnly.toUpperCase()) return false;
+  // Caseless scripts (CJK, Arabic, Hebrew, Indic) compare equal to their
+  // own upper and lower case. They are names, not IBM-style brands.
+  if (lettersOnly === lettersOnly.toLowerCase()) return false;
   const tokens = classifyTokens(original);
   if (!tokens.every((token) => token.length <= 3)) return false;
   if (tokens.length === 1) {
