@@ -435,6 +435,39 @@ describe("missed-call auto-text helper", () => {
     ]);
   });
 
+  it("refunds the reserve charge id when Telnyx rejects or the fetch throws", async () => {
+    const releaseCalls: Array<Record<string, unknown>> = [];
+    const rpc = (fn: string, args: Record<string, unknown>) => {
+      if (fn === "sms_is_opted_out") return { data: false, error: null };
+      if (fn === "try_mark_missed_call_autotext") return { data: "ledger-1", error: null };
+      if (fn === "try_reserve_sms_outbound_slot") {
+        return { data: { ok: true, source: "split", charge_id: "ch-auto" }, error: null };
+      }
+      if (fn === "release_sms_outbound_slot") {
+        releaseCalls.push(args);
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    };
+    const rejected = makeSupabase({ rpc });
+    const rejectFetch = vi.fn().mockResolvedValue({ ok: false, status: 422 }) as unknown as typeof fetch;
+    expect(await sendMissedCallAutotext(rejected.supabase, { ...baseOpts, fetchFn: rejectFetch })).toEqual({
+      status: "failed",
+      reason: "telnyx_422"
+    });
+
+    const thrown = makeSupabase({ rpc });
+    const throwFetch = vi.fn().mockRejectedValue(new Error("network down")) as unknown as typeof fetch;
+    expect(await sendMissedCallAutotext(thrown.supabase, { ...baseOpts, fetchFn: throwFetch })).toEqual({
+      status: "failed",
+      reason: "network down"
+    });
+    expect(releaseCalls).toEqual([
+      { p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1, p_charge_id: "ch-auto" },
+      { p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1, p_charge_id: "ch-auto" }
+    ]);
+  });
+
   it("releases the metered slot but keeps the dedup row when fetch itself throws", async () => {
     const releaseCalls: Array<Record<string, unknown>> = [];
     const { supabase, deleteFn } = makeSupabase({
