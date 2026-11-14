@@ -508,3 +508,18 @@ override, the tools preamble, and the claim_lead description all say
 that, so the model is not sent to claim_lead for a job it cannot do.
 An empty wrap-up retries once with no tools when the
 turn still has time, then builds the sentence from the tool result.
+
+**The lead-role word is not part of the name.** On 2026-11-08 Amy texted
+"Jason is claiming the lead Elfy Potter" (sms_inbound_jobs
+`03aac9a1-91d7-40a9-9b77-c360311da9b0`). The parser kept "the lead" on the
+name, and the reply was "I couldn't find a contact named the lead Elfy
+Potter." Nothing was assigned. She then wrote "Please assign the lead ELFY
+to Jason." which the model handled. The parser now strips a leading "the
+lead" / "this lead" / "lead for" / "lead named", and it also accepts
+"assign X to NAME", "NAME is taking X", "NAME claimed/took X", and
+"NAME's got X" when both sides are people's names. "this one", "this
+lead", and a bare "the lead" mean the lead already in the thread: one
+clear name in the prior messages is used, two names ask which lead, and
+the model still answers when the teammate is not on the roster. "Jason
+took the day off" is not a claim. A text claim still does not stop a
+Needs Follow Up cadence.
