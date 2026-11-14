@@ -14,6 +14,8 @@
  * implementations against each other so a one-sided edit is loud.
  */
 
+import { greetingFirstName, nonPersonGreetingLine } from "./greeting_name.ts";
+
 export type EdgeCustomerMemoryChannel = "sms" | "voice" | "dashboard";
 
 export type EdgeCustomerMemoryRow = {
@@ -27,20 +29,11 @@ export type EdgeCustomerMemoryRow = {
 };
 
 /**
- * Twin of src/lib/customer-memory/preamble.ts `politeFirstName`, the
- * addressing name: first word of the stored name, politely cased (see the
- * canonical copy for the Truly Jul 21 rationale). Keep in sync; the parity
- * test pins both.
+ * Twin of src/lib/customer-memory/preamble.ts `politeFirstName`. Both call
+ * greetingFirstName. The parity test pins the preambles against each other.
  */
 export function politeFirstNameForEdge(displayName: string): string {
-  const trimmed = displayName.trim();
-  const space = trimmed.search(/\s/);
-  const first = space === -1 ? trimmed : trimmed.slice(0, space);
-  if (first.length === 0) return first;
-  if (first === first.toLowerCase() || (first === first.toUpperCase() && first.length >= 4)) {
-    return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
-  }
-  return first;
+  return greetingFirstName(displayName);
 }
 
 export function buildCustomerPreambleForEdge(memory: EdgeCustomerMemoryRow): string | null {
@@ -69,11 +62,15 @@ export function buildCustomerPreambleForEdge(memory: EdgeCustomerMemoryRow): str
   ];
   if (name) {
     const addressAs = politeFirstNameForEdge(name);
-    // Multi-word stored names only, see the canonical twin (Bugbot Low, PR #823).
-    const stored = /\s/.test(name) ? ` (their stored full name is "${name}")` : "";
-    lines.push(
-      `Address this person as "${addressAs}"${stored}, use that name SPARINGLY (most replies need no name at all) and never recite their full name in normal conversation. The stored name takes precedence over any different or longer name that appears in lead forms, automation context, earlier messages, or the pinned notes and rolling summary below (unless they explicitly ask you to use another name).`
-    );
+    if (addressAs) {
+      // Multi-word stored names only, see the canonical twin (Bugbot Low, PR #823).
+      const stored = /\s/.test(name) ? ` (their stored full name is "${name}")` : "";
+      lines.push(
+        `Address this person as "${addressAs}"${stored}, use that name SPARINGLY (most replies need no name at all) and never recite their full name in normal conversation. The stored name takes precedence over any different or longer name that appears in lead forms, automation context, earlier messages, or the pinned notes and rolling summary below (unless they explicitly ask you to use another name).`
+      );
+    } else {
+      lines.push(nonPersonGreetingLine(name));
+    }
     lines.push("");
   }
   if (pinned) {

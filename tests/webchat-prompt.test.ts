@@ -46,6 +46,16 @@ describe("visitorContextLine", () => {
     expect(line).toContain("phone: +15551234567");
     expect(line).not.toContain("email:");
     expect(visitorContextLine({ email: "a@b.com" })).toContain("email: a@b.com");
+    expect(visitorContextLine({ email: "a@b.com" })).not.toContain("saved label");
+  });
+
+  it("greets a real name and refuses a business label", () => {
+    expect(visitorContextLine({ name: "María José" })).toContain('Greet them as "María"');
+    const business = visitorContextLine({ name: "A & A" });
+    expect(business).toContain("saved label: A & A");
+    expect(business).toContain("Hi there");
+    expect(business).not.toContain('Greet them as "A"');
+    expect(visitorContextLine({ name: "Top Choice Roofing" })).not.toContain('Greet them as "Top"');
   });
 });
 

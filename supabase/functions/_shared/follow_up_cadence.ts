@@ -11,6 +11,7 @@
  * runs. Gaps may only stay flat or grow, so a schedule cannot get more
  * frequent later.
  */
+import { greetingFirstName } from "./greeting_name.ts";
 import { STOP_SUFFIX } from "./ai_flows/compliance.ts";
 import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
 import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
@@ -637,16 +638,20 @@ export function cadenceIdempotencySuffix(
 }
 
 /**
- * Name to put in the greeting. The step's name var wins. When it is empty,
- * use the first word of the full name so a lead stored only as "Ada Lane"
- * is not greeted as "there".
+ * Name to put in the greeting. The step's name var wins when it is a
+ * person. When it is empty, "none", or a business-style label, use the
+ * greeting first name of the full name so "Ada Lane" is not greeted as
+ * "there" and "A & A" / "Top Choice Roofing" are.
  */
 export function cadenceGreetingName(primary: string, fullName: string): string {
-  const direct = primary.trim();
-  if (direct && direct.toLowerCase() !== "none") return direct;
-  const full = fullName.trim();
-  if (!full || full.toLowerCase() === "none") return direct;
-  return full.split(/\s+/)[0].replace(/[{}]/g, "");
+  const direct = primary.trim().replace(/[{}]/g, "");
+  if (direct && direct.toLowerCase() !== "none") {
+    const greeted = greetingFirstName(direct);
+    if (greeted) return greeted;
+  }
+  const full = fullName.trim().replace(/[{}]/g, "");
+  if (!full || full.toLowerCase() === "none") return "";
+  return greetingFirstName(full);
 }
 
 export type CadenceSendStatus = "sent" | "opted_out" | "skipped" | "failed";

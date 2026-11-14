@@ -69,6 +69,8 @@ describe("SMS prompt lines", () => {
       "rather than restating your previous message"
     );
     expect(SMS_CONVERSATION_QUALITY_LINE).toContain("never ask for information you already have");
+    expect(SMS_CONVERSATION_QUALITY_LINE).toContain("Never pull a first name out of a business");
+    expect(SMS_CONVERSATION_QUALITY_LINE).toContain("Hi there");
   });
 
   it("staff claims: never promise a lead is theirs (Jason Lane, 2026-08-31)", () => {

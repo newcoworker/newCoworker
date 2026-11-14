@@ -8,6 +8,7 @@
  * (supabase/functions/ai-flow-worker/index.ts), which calls these helpers to
  * decide what to do and to transform fetched page text.
  */
+import { greetingFirstName, isNonPersonContactName } from "../greeting_name.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE_EXTRACTION
@@ -176,13 +177,15 @@ export function resolvePath(scope: Record<string, unknown>, path: string): unkno
 
 /**
  * Name-part suffixes: any string value in scope can be addressed as
- * `{{vars.lead_name.first}}` (the first whitespace-separated word) or
+ * `{{vars.lead_name.first}}` (the greeting first name) or
  * `{{vars.lead_name.last}}` (everything AFTER the first word, remainder,
  * not last word, so compound surnames like "de la Cruz" survive). A
  * single-word value has an empty `.last`, which collapseEmpty rendering
- * already tidies. Backward-compatible: these dotted paths previously
- * resolved undefined (a string has no properties under resolvePath) and
- * rendered "".
+ * already tidies. A business, brand, or other non-person label
+ * ("A & A", "Top Choice Roofing", "Acme LLC") renders BOTH parts empty
+ * so a template cannot greet "Hey A" or "Hey Top". Backward-compatible:
+ * these dotted paths previously resolved undefined (a string has no
+ * properties under resolvePath) and rendered "".
  */
 const NAME_PART_SUFFIXES = new Set(["first", "last"]);
 
@@ -204,18 +207,12 @@ export function resolvePlaceholder(scope: Record<string, unknown>, path: string)
   if (trimmed === "") return "";
   const spaceIdx = trimmed.search(/\s/);
   if (suffix === "first") {
-    // Politely cased: lead forms deliver raw lowercase names ("shabir"),
-    // and a greeting should read "Hi Shabir!" (Truly, Jul 21 2026). Casing
-    // is corrected only when the token carries none of its own, all-lower,
-    // or all-UPPER beyond initials length, so "McKenna" and "JD" survive.
-    // `.last` stays verbatim (compound surnames like "de la Cruz" must not
-    // be re-cased).
-    const first = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
-    if (first === first.toLowerCase() || (first === first.toUpperCase() && first.length >= 4)) {
-      return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
-    }
-    return first;
+    // Politely cased person name, or "" for a business-style label
+    // (Truly, Jul 21 2026 casing, plus the non-person rule). `.last`
+    // stays verbatim for a real surname ("de la Cruz" is not re-cased).
+    return greetingFirstName(trimmed);
   }
+  if (isNonPersonContactName(trimmed)) return "";
   return spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 }
 
