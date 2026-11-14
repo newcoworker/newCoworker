@@ -40,6 +40,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Check for a shared mechanism first](feedback_check_for_a_shared_mechanism_first.md) - grep scripts/oneshot for the task's noun
 - [supabase start skips migrations](project_supabase_start_skips_migrations.md) - only db reset applies them; start reuses the old volume
 - [Weighted SMS metering shipped](project_weighted_sms_metering.md) - text units since #1189; seed both usage columns in tests
+- [Usage allowance meter](project_usage_allowance_meter.md) - one snapshot for plan card, usage panel, and ops email; additional packs do not expire; only the monthly plan allowance resets
 - [SMS send logging split](project_sms_send_logging_split.md) - coworker replies live on sms_inbound_jobs; voice-bridge operational texts and missed-call autotexts are sms_outbound_log rows the dashboard thread reads
 - [Natural-language SMS stop](project_natural_language_sms_stop.md) - "Stop texting me." stores opt-out and do-not-contact before any reply; the only text is the plain confirmation; keyword STOP keeps the carrier line; Gina's contact is email-keyed with the phone on the alias
 - [SMS reply quiet window](project_sms_reply_quiet_window.md) - sliding 12s quiet, 60s cap from the first text; the 5s near-duplicate window only drops identical wording and did not coalesce Tom Granata's burst on 2026-11-13

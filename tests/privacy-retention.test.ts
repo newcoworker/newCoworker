@@ -40,7 +40,8 @@ const PRUNED_TABLES = [
   "lead_submissions",
   "booking_waitlist",
   "calendar_booking_dedupe",
-  "voice_handoff_sessions"
+  "voice_handoff_sessions",
+  "usage_meter_charges"
 ] as const;
 
 /** Central-only tables (not residency-moved): pruned with box: null. */
@@ -57,7 +58,8 @@ const CENTRAL_ONLY_TABLES = new Set<string>([
   "lead_submissions",
   "booking_waitlist",
   "calendar_booking_dedupe",
-  "voice_handoff_sessions"
+  "voice_handoff_sessions",
+  "usage_meter_charges"
 ]);
 
 /** The subset that also lives on a residency box. */
@@ -122,10 +124,10 @@ describe("pruneExpiredContent, central-only tenants", () => {
     expect(res.tables.every((t) => t.box === null)).toBe(true);
     expect(res.tables.find((t) => t.table === "email_log")?.central).toBe(2);
     expect(res.tables.find((t) => t.table === "notifications")?.central).toBe(0);
-    // 20 central round trips (the messenger_conversations candidate scan
-    // finds nothing by default, so its disqualify + delete never run), no
-    // data-api construction.
-    expect(db.from).toHaveBeenCalledTimes(20);
+    // One central round trip per pruned table (the messenger_conversations
+    // candidate scan finds nothing by default, so its disqualify + delete
+    // never run), no data-api construction.
+    expect(db.from).toHaveBeenCalledTimes(PRUNED_TABLES.length);
   });
 
   it("prunes only fully dead messenger conversations (in-window messages disqualify)", async () => {
@@ -243,6 +245,23 @@ describe("pruneExpiredContent, central-only tenants", () => {
     const res = await pruneExpiredContent(BIZ, 90, { client: db as never, now: () => NOW });
     expect(res.tables.find((t) => t.table === "email_log")?.central).toBe(0);
     expect(db.storage.from).not.toHaveBeenCalled();
+  });
+
+  it("ages out refunded allowance charges and does not delete settled ledger rows", async () => {
+    const db = makeCentralDb({
+      usage_meter_charges: { data: [{ id: "refunded-1" }], error: null }
+    });
+    const res = await pruneExpiredContent(BIZ, 90, { client: db as never, now: () => NOW });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "usage_meter_charges");
+    const chain = db.from.mock.results[idx]?.value as { eq: ReturnType<typeof vi.fn>; lt: ReturnType<typeof vi.fn> };
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(chain.eq).toHaveBeenCalledWith("status", "refunded");
+    expect(chain.lt).toHaveBeenCalledWith("created_at", CUTOFF_90);
+    expect(res.tables.find((t) => t.table === "usage_meter_charges")).toEqual({
+      table: "usage_meter_charges",
+      central: 1,
+      box: null
+    });
   });
 
   it.each(PRUNED_TABLES)("throws loudly when the central delete on %s fails", async (table) => {

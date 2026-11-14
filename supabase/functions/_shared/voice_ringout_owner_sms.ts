@@ -16,7 +16,7 @@
  * Telnyx Idempotency-Key is the backstop for a send that Telnyx accepted
  * and our HTTP client still reported as failed.
  */
-import { sendOperationalSms } from "./sms_operational_meter.ts";
+import { sendQuotaReservedSms } from "./sms_operational_meter.ts";
 import {
   composeRingoutOwnerSms,
   readRingoutOwnerContext,
@@ -207,9 +207,9 @@ export async function sendRingoutOwnerSms(
     noAnswerSummaryNote: read.noAnswerSummaryNote
   });
 
-  let send: { ok: boolean; body: string };
+  let send: { ok: boolean; body: string; capped: boolean };
   try {
-    send = await sendOperationalSms(supabase, args.businessId, {
+    send = await sendQuotaReservedSms(supabase, args.businessId, {
       apiKey: deps.apiKey,
       messagingProfileId: profile,
       fromE164,
@@ -217,11 +217,18 @@ export async function sendRingoutOwnerSms(
       text,
       idempotencyKey: `ringout-owner:${args.callControlId}`,
       fetchImpl: deps.fetchImpl
-    });
+    }, { surface: "ringout_owner_sms" });
   } catch (err) {
     console.error("ring-out owner SMS: send threw", err);
     await releaseClaim(supabase, args.callControlId);
     return { sent: false, reason: "send_failed" };
+  }
+  if (send.capped) {
+    // The monthly cap refused the ring-out notice: release the claim so a
+    // later window can retry, and report the cap (the once-per-window cap
+    // alert already went out from the helper).
+    await releaseClaim(supabase, args.callControlId);
+    return { sent: false, reason: "monthly_sms_limit" };
   }
   if (!send.ok) {
     console.error("ring-out owner SMS: send failed", send.body.slice(0, 200));

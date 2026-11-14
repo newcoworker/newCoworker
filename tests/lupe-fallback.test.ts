@@ -299,6 +299,11 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/workflow run lupe.yml/);
     expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
     expect(res.workflows).toMatch(/pr_number=44/);
+    // -f would POST the contents lookup, and that endpoint 404s even when
+    // the file is on the branch. The ref has to ride the query string.
+    expect(res.log).toMatch(
+      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=cursor\/example-a8f4\t--jq\t\.path/
+    );
   });
 
   it("resolves the PR from the commit when the payload omitted it", () => {
@@ -486,7 +491,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).not.toContain("AUTHORIZATION");
     expect(workflow).toContain("INPUT_PROVIDER=anthropic");
     // pull_request falls through to chill, thorough false, and $2.
-    // workflow_dispatch uses the inputs and a $10 cap.
+    // workflow_dispatch uses the inputs. max_cost defaults to 10.
     expect(workflow).toContain(
       "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
     );
@@ -494,8 +499,10 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
+      "LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}"
     );
+    expect(workflow).toContain('max_cost:');
+    expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
     // Dispatch resolves the target PR head. pull_request keeps the event SHA

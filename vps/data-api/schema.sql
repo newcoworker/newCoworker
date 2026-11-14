@@ -478,6 +478,11 @@ alter table sms_outbound_log add column if not exists scheduled_sms_id uuid;
 alter table sms_outbound_log add column if not exists deleted_at timestamp with time zone;
 alter table sms_outbound_log add column if not exists deleted_by uuid;
 alter table sms_outbound_log add column if not exists destination_country text;
+alter table sms_outbound_log add column if not exists text_units numeric;
+alter table sms_outbound_log add column if not exists plan_units numeric;
+alter table sms_outbound_log add column if not exists pack_units numeric;
+alter table sms_outbound_log add column if not exists overage_units numeric;
+alter table sms_outbound_log add column if not exists meter_charge_id uuid;
 
 do $$ declare c record; begin
   for c in select conname from pg_constraint

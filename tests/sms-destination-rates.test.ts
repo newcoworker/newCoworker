@@ -13,6 +13,13 @@ import {
   smsDestinationCountry as edgeCountry,
   smsDestinationMultiplier as edgeMultiplier
 } from "../supabase/functions/_shared/sms_destination_rates";
+import {
+  SMS_DIAL_CODES as BRIDGE_DIAL_CODES,
+  SMS_DESTINATION_MULTIPLIERS as BRIDGE_MULTIPLIERS,
+  SMS_DESTINATION_DENYLIST as BRIDGE_DENYLIST,
+  smsDestinationCountry as bridgeCountry,
+  smsDestinationMultiplier as bridgeMultiplier
+} from "../vps/voice-bridge/src/sms-destination-rates";
 
 describe("smsDestinationCountry", () => {
   it("resolves by longest prefix", () => {
@@ -100,5 +107,23 @@ describe("edge lockstep copy", () => {
     }
     expect(edgeCountry(null)).toBe(smsDestinationCountry(null));
     expect(edgeCountry(undefined)).toBe(smsDestinationCountry(undefined));
+  });
+});
+
+describe("voice-bridge lockstep copy", () => {
+  it("data tables are identical", () => {
+    expect(BRIDGE_DIAL_CODES).toEqual(SMS_DIAL_CODES);
+    expect(BRIDGE_MULTIPLIERS).toEqual(SMS_DESTINATION_MULTIPLIERS);
+    expect([...BRIDGE_DENYLIST].sort()).toEqual([...SMS_DESTINATION_DENYLIST].sort());
+  });
+
+  it("functions agree on a fixture matrix", () => {
+    const cases = ["+16025550100", "+447911123456", "+525512345678", "+8816214567890", ""];
+    for (const c of cases) {
+      expect(bridgeCountry(c)).toBe(smsDestinationCountry(c));
+      expect(bridgeMultiplier(bridgeCountry(c))).toBe(smsDestinationMultiplier(smsDestinationCountry(c)));
+    }
+    expect(bridgeCountry(null)).toBeNull();
+    expect(bridgeMultiplier(null)).toBe(1);
   });
 });

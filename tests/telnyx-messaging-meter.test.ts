@@ -93,6 +93,36 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     // Nothing counted → nothing released even if later steps failed.
   });
 
+  it("refunds the operational charge id, including a split", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "meter_sms_operational_send") {
+        return Promise.resolve({
+          data: { counted: true, source: "split", charge_id: "chg-op" },
+          error: null
+        });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      text: () => Promise.resolve("err")
+    });
+    await expect(
+      sendTelnyxSms(
+        { apiKey: "k", messagingProfileId: "p" },
+        "+15145188192",
+        "Alert",
+        { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
+      )
+    ).rejects.toThrow("Telnyx SMS error");
+    expect(rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: "biz-1",
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-op"
+    });
+  });
+
   it("releases (with bonus refund) when a bonus-counted send fails at Telnyx", async () => {
     rpc.mockImplementation((name: string) => {
       if (name === "meter_sms_operational_send") {
@@ -177,6 +207,73 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
       p_destination_e164: "+15550001111"
     });
     expect(rpc).not.toHaveBeenCalledWith("release_sms_outbound_slot", expect.anything());
+  });
+
+  it("returns the reserve charge id on a successful SMS send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, charge_id: "chg-sms" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ data: { id: "m-chg" } })
+    });
+    const sent = await sendTelnyxSms(
+      { apiKey: "k", messagingProfileId: "p" },
+      "+15550001111",
+      "Hi",
+      { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+    );
+    expect(sent).toEqual({ id: "m-chg", channel: "sms", chargeId: "chg-sms" });
+  });
+
+  it("returns the reserve charge id on a successful RCS send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, source: "plan", charge_id: "chg-rcs" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ data: { id: "rcs-chg" } })
+    });
+    const sent = await sendTelnyxSms(
+      { apiKey: "k", messagingProfileId: "p", fromE164: "+15550009999", rcsAgentId: "agent_1" },
+      "+15550001111",
+      "Hi",
+      { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+    );
+    expect(sent).toEqual({ id: "rcs-chg", channel: "rcs", chargeId: "chg-rcs" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.telnyx.com/v2/messages/rcs");
+  });
+
+  it("refunds that charge id when Telnyx rejects the send", async () => {
+    rpc.mockImplementation((name: string) => {
+      if (name === "try_reserve_sms_outbound_slot") {
+        return Promise.resolve({ data: { ok: true, source: "bonus", charge_id: "chg-rel" }, error: null });
+      }
+      return Promise.resolve({ error: null });
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      text: () => Promise.resolve("no")
+    });
+    await expect(
+      sendTelnyxSms({ apiKey: "k", messagingProfileId: "p" }, "+15550001111", "Hi", {
+        fetchImpl: fetchMock as typeof fetch,
+        meterBusinessId: "biz-1"
+      })
+    ).rejects.toThrow("Telnyx SMS error");
+    expect(rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: "biz-1",
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-rel"
+    });
   });
 
   it("reserves one unit per part for a long body and refunds the same on failure", async () => {

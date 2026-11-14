@@ -22,16 +22,6 @@ import {
   type MembershipPackAddonMetaEntry
 } from "@/lib/billing/membership-pack-addons";
 
-function invoiceExpiresAt(invoice: Stripe.Invoice, periodEnd: Date): Date {
-  const createdSec =
-    typeof invoice.created === "number" && Number.isFinite(invoice.created)
-      ? invoice.created
-      : Math.floor(Date.now() / 1000);
-  const purchasedAt = new Date(createdSec * 1000);
-  const plus30Ms = purchasedAt.getTime() + 30 * 24 * 60 * 60 * 1000;
-  return periodEnd.getTime() >= plus30Ms ? periodEnd : new Date(plus30Ms);
-}
-
 function sourceIdForGrant(
   invoiceId: string,
   category: "voice" | "sms" | "chat",
@@ -187,7 +177,6 @@ export async function applyMembershipPackAddonsFromInvoice(params: {
 
   const months = commitmentMonthsFromStripeSubscription(stripeSubscription);
   const parsed = parseMembershipPackAddonMetadata(metadata);
-  const expiresAt = invoiceExpiresAt(invoice, new Date(endIso)).toISOString();
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
 
@@ -199,7 +188,7 @@ export async function applyMembershipPackAddonsFromInvoice(params: {
       p_business_id: businessId,
       p_checkout_session_id: sourceId,
       p_seconds_purchased: amount,
-      p_expires_at: expiresAt
+      p_expires_at: null
     });
     if (error) {
       logger.error("membership_pack_addon voice grant failed", {
@@ -242,7 +231,7 @@ export async function applyMembershipPackAddonsFromInvoice(params: {
       p_business_id: businessId,
       p_checkout_session_id: sourceId,
       p_texts_purchased: amount,
-      p_expires_at: expiresAt
+      p_expires_at: null
     });
     if (error) {
       logger.error("membership_pack_addon sms grant failed", {
@@ -272,7 +261,7 @@ export async function applyMembershipPackAddonsFromInvoice(params: {
       p_business_id: businessId,
       p_checkout_session_id: sourceId,
       p_credit_micros: amount,
-      p_expires_at: expiresAt
+      p_expires_at: null
     });
     if (error) {
       logger.error("membership_pack_addon chat grant failed", {

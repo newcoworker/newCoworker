@@ -14,13 +14,12 @@ import { seedBusiness, serviceDb, withTransientRetry } from "./harness";
  * proves the route passes the right arguments and nothing about what the
  * database then does with them. Idempotency lives in a UNIQUE constraint, the
  * entitlement check lives in a subquery, and the spillover lives in an
- * `order by expires_at ... for update`; none of those can be asserted against
+ * `order by purchased_at ... for update`; none of those can be asserted against
  * a mock.
  *
- * Scope note: the expiry VALUE (max(period end, purchased + 30d)) is computed
- * app-side in the Stripe webhook, so it is asserted in
- * stripe-webhook-grants.itest.ts. What this file pins is that the RPC stores
- * the timestamp it is handed and that every balance reader honours it.
+ * Additional packs do not expire. The grant RPCs ignore p_expires_at and
+ * store null. A null date still counts. A date that is already in the past
+ * is still hidden by the readers, which is what the backfill clears.
  */
 
 const ACTIVE_SUB = "sub_itest_active";
@@ -114,8 +113,12 @@ async function voiceBonusAvailable(db: SupabaseClient, businessId: string): Prom
       .eq("business_id", businessId)
   );
   const now = Date.now();
-  return (data as Array<{ seconds_remaining: number; expires_at: string; voided_at: string | null }>)
-    .filter((g) => g.voided_at === null && Date.parse(g.expires_at) > now)
+  return (data as Array<{ seconds_remaining: number; expires_at: string | null; voided_at: string | null }>)
+    .filter(
+      (g) =>
+        g.voided_at === null &&
+        (g.expires_at == null || Date.parse(g.expires_at) > now)
+    )
     .reduce((sum, g) => sum + g.seconds_remaining, 0);
 }
 
@@ -278,20 +281,30 @@ describe("usage-pack grant RPCs against real Postgres", () => {
     });
   });
 
-  describe("expiry is honoured by the balance readers", () => {
-    it("excludes an already-expired grant from every balance", async () => {
+  describe("additional packs do not expire", () => {
+    it("stores null and still counts a pack when the expiry argument is already past", async () => {
       const expired = await seedBusiness(db, "Usage pack grants itest (expired)");
       await seedActiveSubscription(db, expired);
 
-      await grantVoice(db, expired, `cs_${randomUUID()}`, 1_200, daysFromNow(-1));
-      await grantSms(db, expired, `cs_${randomUUID()}`, 500, daysFromNow(-1));
-      await grantChat(db, expired, `cs_${randomUUID()}`, 5_000_000, daysFromNow(-1));
+      const voiceSession = `cs_${randomUUID()}`;
+      const smsSession = `cs_${randomUUID()}`;
+      const chatSession = `cs_${randomUUID()}`;
+      await grantVoice(db, expired, voiceSession, 1_200, daysFromNow(-1));
+      await grantSms(db, expired, smsSession, 500, daysFromNow(-1));
+      await grantChat(db, expired, chatSession, 5_000_000, daysFromNow(-1));
 
-      // The rows exist; they simply do not count.
       expect(await countGrants(db, "sms_bonus_grants", expired)).toBe(1);
-      expect(await voiceBonusAvailable(db, expired)).toBe(0);
-      expect(await smsBonusRemaining(db, expired)).toBe(0);
-      expect(await chatCreditMicros(db, expired)).toBe(0);
+      expect(await voiceBonusAvailable(db, expired)).toBe(1_200);
+      expect(await smsBonusRemaining(db, expired)).toBe(500);
+      expect(await chatCreditMicros(db, expired)).toBe(5_000_000);
+
+      const { data: smsRow, error } = await db
+        .from("sms_bonus_grants")
+        .select("expires_at")
+        .eq("stripe_checkout_session_id", smsSession)
+        .single();
+      if (error) throw new Error(error.message);
+      expect((smsRow as { expires_at: string | null }).expires_at).toBeNull();
     });
   });
 
@@ -658,7 +671,7 @@ describe("usage-pack grant RPCs against real Postgres", () => {
       expect(await smsBonusRemaining(db, spillover)).toBe(500);
     });
 
-    it("drains the earliest-expiring pack first", async () => {
+    it("drains the oldest purchase first", async () => {
       const fifo = await seedBusiness(db, "Usage pack grants itest (sms fifo)");
       await seedActiveSubscription(db, fifo);
       const { error } = await db.from("daily_usage").insert({
@@ -689,8 +702,10 @@ describe("usage-pack grant RPCs against real Postgres", () => {
           r.texts_remaining
         ])
       );
-      expect(bySession.get(soonSession)).toBe(9);
-      expect(bySession.get(laterSession)).toBe(10);
+      // laterSession was purchased first, so it pays. The sooner date is
+      // not stored and does not change the order.
+      expect(bySession.get(soonSession)).toBe(10);
+      expect(bySession.get(laterSession)).toBe(9);
     });
   });
 
@@ -870,9 +885,15 @@ describe("voice low-balance alerts count purchased bonus seconds", () => {
     expect(await claimedTargets(businessId)).toHaveLength(1);
   });
 
-  it("ignores an expired pack, which cannot pay for a call", async () => {
+  it("ignores a stored past expiry, which cannot pay for a call", async () => {
     const businessId = await seedExhaustedVoiceTenant("Voice low balance itest (expired pack)");
-    await grantVoice(db, businessId, `cs_${randomUUID()}`, 1_800, daysFromNow(-1));
+    const session = `cs_${randomUUID()}`;
+    await grantVoice(db, businessId, session, 1_800);
+    const { error } = await db
+      .from("voice_bonus_grants")
+      .update({ expires_at: daysFromNow(-1) })
+      .eq("stripe_checkout_session_id", session);
+    if (error) throw new Error(error.message);
     expect(await claimedTargets(businessId)).toHaveLength(1);
   });
 

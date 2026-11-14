@@ -84,7 +84,7 @@ import {
   type WtOutcome
 } from "../_shared/warm_transfer_notify.ts";
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
-import { sendOperationalSms } from "../_shared/sms_operational_meter.ts";
+import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { starBlock } from "../_shared/star_block.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
@@ -249,7 +249,7 @@ async function notifyWarmCallUnplaced(
     return;
   }
   try {
-    const sent = await sendOperationalSms(supabase, businessId, {
+    const sent = await sendQuotaReservedSms(supabase, businessId, {
       apiKey,
       messagingProfileId: profile,
       ...(from ? { fromE164: from } : {}),
@@ -259,8 +259,10 @@ async function notifyWarmCallUnplaced(
         warm.flow_run.run_id,
         warm.owner_leg_id
       )
-    });
-    if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
+    }, { surface: "warm_call_failure_notice" });
+    if (sent.capped) {
+      console.error("warm call: failure notice capped", "monthly_sms_limit");
+    } else if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
   } catch (err) {
     console.error("warm call: failure notice threw", err);
   }
@@ -2247,7 +2249,13 @@ async function meteredWarmTransferSend(
     console.error("warm-transfer notify: reserve slot failed", reserveErr);
     return { ok: false, reason: "reserve_error" };
   }
-  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    window_start?: string | null;
+    charge_id?: string | null;
+  } | null;
   if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
     const recovered = await retrySmsReserveAfterAutoReload({
       businessId,
@@ -2291,8 +2299,9 @@ async function meteredWarmTransferSend(
     // isn't billed for a message that never went out.
     const { error: relErr } = await supabase.rpc("release_sms_outbound_slot", {
       p_business_id: businessId,
-      p_refund_bonus: reserve.source === "bonus",
-      p_text_units: sendUnits
+      p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+      p_text_units: sendUnits,
+      ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
     });
     if (relErr) console.error("warm-transfer notify: release slot failed", relErr);
     return { ok: false, reason: "send_failed" };

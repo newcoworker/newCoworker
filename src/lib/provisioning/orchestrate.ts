@@ -2824,6 +2824,13 @@ async function runOrchestrator(
     // the shared gateway token. Falls back to NEXT_PUBLIC_APP_URL so local
     // and preview deployments work without a separate knob.
     ["APP_BASE_URL", process.env.APP_BASE_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? ""],
+    // Bearer the voice bridge presents to POST /api/internal/usage-pack-auto-reload-now
+    // only. Not INTERNAL_CRON_SECRET: that secret opens every internal route,
+    // and this one is checked by that single endpoint. Blank skips the
+    // bridge's one auto-reload retry. deploy-client.sh keeps a value already
+    // on the box when this is blank, so a resume that does not pass secrets
+    // does not wipe a rotation.
+    ["VOICE_BRIDGE_SMS_RELOAD_SECRET", process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET ?? ""],
     ["VOICE_BRIDGE_SRC", process.env.VOICE_BRIDGE_SRC ?? ""],
     // Shared bearer the ai-flow-worker (Supabase Edge) sends to this tenant's
     // render sidecar. deploy-client.sh only stands the sidecar up on non-starter
@@ -3058,13 +3065,14 @@ async function runOrchestrator(
         } else {
           const cfg = await getTelnyxMessagingForBusiness(businessId);
           const liveSmsBody = `Your New Coworker is live! Dashboard: ${dashboardUrl}`;
-          // Metered like every send (nothing is exempt), in operational mode:
-          // counted against the pool but never refused at the cap.
+          // Quota-reserved (Nov 6 2026 hard-stop): refused at the monthly
+          // cap; the outer catch logs it and provisioning continues (the
+          // owner email above already went out).
           const sent = await sendTelnyxSms(
             { ...cfg, fromE164: tenantFrom },
             notifyPhone,
             liveSmsBody,
-            { meterBusinessId: businessId, meterMode: "operational" }
+            { meterBusinessId: businessId }
           );
           // Durable log so the owner's first text shows in the dashboard Texts
           // thread like every other owner notice (AiFlow owner_notify does the

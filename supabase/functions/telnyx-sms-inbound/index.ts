@@ -40,7 +40,10 @@ import {
 // Operational sends (acks, compliance replies, owner forwards) are METERED
 // against the tenant's monthly pool like all traffic (Jul 14 2026 policy)
 // but never refused, see _shared/sms_operational_meter.ts.
-import { sendOperationalSms } from "../_shared/sms_operational_meter.ts";
+import {
+  sendOperationalSms,
+  sendQuotaReservedSms
+} from "../_shared/sms_operational_meter.ts";
 import { smsTextUnits } from "../_shared/sms_text_units.ts";
 import {
   internationalGatewayFrom,
@@ -724,14 +727,14 @@ async function consumeAmbiguousOfferReply(args: {
   const ackFrom =
     (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
   if (telnyxApiKey && ackProfile && from) {
-    const send = await sendOperationalSms(supabase, businessId, {
+    const send = await sendQuotaReservedSms(supabase, businessId, {
       apiKey: telnyxApiKey,
       messagingProfileId: ackProfile,
       fromE164: ackFrom,
       toE164: from,
       text: args.text,
       idempotencyKey: `${eventId}:${args.keySuffix ?? "offer-reply-ambiguous"}`
-    });
+    }, { surface: "offer_reply_ack" });
     if (!send.ok) console.error("ambiguous offer reply ack", send.status, send.body.slice(0, 300));
     else ackSent = args.text;
   }
@@ -902,28 +905,28 @@ async function consumeAlertClaim(args: {
     (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
   let ackSent: string | null = null;
   if (telnyxApiKey && ackProfile && from) {
-    const send = await sendOperationalSms(supabase, businessId, {
+    const send = await sendQuotaReservedSms(supabase, businessId, {
       apiKey: telnyxApiKey,
       messagingProfileId: ackProfile,
       fromE164: ackFrom,
       toE164: from,
       text,
       idempotencyKey: `${eventId}:alert-claim`
-    });
+    }, { surface: "alert_claim_ack" });
     if (!send.ok) console.error("alert claim ack", send.status, send.body.slice(0, 300));
     else ackSent = text;
     // Stand-down for everyone else who was texted. Per recipient, so one
     // failed send cannot suppress the rest.
     for (const other of others) {
       const standDown = `${label} was just claimed by a teammate, you're all set, no action needed.`;
-      const s2 = await sendOperationalSms(supabase, businessId, {
+      const s2 = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: other,
         text: standDown,
         idempotencyKey: `${eventId}:alert-claim-standdown:${other}`
-      });
+      }, { surface: "alert_claim_standdown" });
       if (!s2.ok) console.error("alert claim stand-down", other, s2.status);
     }
   }
@@ -1024,27 +1027,27 @@ async function consumeBookingClaim(args: {
     (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
   let ackSent: string | null = null;
   if (telnyxApiKey && ackProfile && from) {
-    const send = await sendOperationalSms(supabase, businessId, {
+    const send = await sendQuotaReservedSms(supabase, businessId, {
       apiKey: telnyxApiKey,
       messagingProfileId: ackProfile,
       fromE164: ackFrom,
       toE164: from,
       text,
       idempotencyKey: `${eventId}:booking-claim`
-    });
+    }, { surface: "booking_claim_ack" });
     if (!send.ok) console.error("booking claim ack", send.status, send.body.slice(0, 300));
     else ackSent = text;
     // Stand-down per recipient, so one failed send cannot suppress the rest.
     for (const other of others) {
       const standDown = `The booking (${label}${when}) was just claimed by a teammate, you're all set, no action needed.`;
-      const s2 = await sendOperationalSms(supabase, businessId, {
+      const s2 = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: other,
         text: standDown,
         idempotencyKey: `${eventId}:booking-claim-standdown:${other}`
-      });
+      }, { surface: "booking_claim_standdown" });
       if (!s2.ok) console.error("booking claim stand-down", other, s2.status);
     }
   }
@@ -1245,14 +1248,14 @@ async function tryAgentClaimWithTimeframe(args: LiveClaimArgs): Promise<Response
       args.smsFromE164;
     if (args.telnyxApiKey && ackProfile && from) {
       const text = claimAckText(args.ackLeadLabel);
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: args.telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:offer-claim-named`
-      });
+      }, { surface: "offer_claim_ack" });
       if (!send.ok) console.error("named claim ack", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -1539,14 +1542,14 @@ async function consumeOwnerBlockedClaim(
     (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
   if (telnyxApiKey && ackProfile && from) {
     const text = ownerConflictReplyText(ownerName, leadLabel);
-    const send = await sendOperationalSms(supabase, businessId, {
+    const send = await sendQuotaReservedSms(supabase, businessId, {
       apiKey: telnyxApiKey,
       messagingProfileId: ackProfile,
       fromE164: ackFrom,
       toE164: from,
       text,
       idempotencyKey: `${eventId}:owner-conflict`
-    });
+    }, { surface: "owner_conflict_reply" });
     if (!send.ok) console.error("owner-conflict claim reply", send.status, send.body.slice(0, 300));
     else ackSent = text;
   }
@@ -1612,14 +1615,14 @@ async function consumeRacedOfferReply(
       (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
     if (telnyxApiKey && ackProfile && from) {
       const text = "Thanks, looks like this lead's already been handled.";
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:offer-reply-raced`
-      });
+      }, { surface: "offer_reply_ack" });
       if (!send.ok) console.error("raced offer reply ack", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -1730,14 +1733,14 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
   const ack = async (text: string, keySuffix: string): Promise<void> => {
     let ackSent: string | null = null;
     if (canAck) {
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:${keySuffix}`
-      });
+      }, { surface: "late_claim_ack" });
       if (!send.ok) console.error("late-claim ack reply", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -2298,14 +2301,14 @@ async function tryWarmCallRestart(args: WarmCallRestartArgs): Promise<Response |
   const ack = async (text: string, keySuffix: string): Promise<void> => {
     let ackSent: string | null = null;
     if (canAck) {
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:${keySuffix}`
-      });
+      }, { surface: "warm_call_restart_ack" });
       if (!send.ok) console.error("warm-call restart ack", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -2490,14 +2493,14 @@ async function tryStaleOfferAck(args: StaleOfferAckArgs): Promise<Response | nul
   const ackText = staleOfferAckText(stale);
   let ackSent: string | null = null;
   if (canAck) {
-    const send = await sendOperationalSms(supabase, businessId, {
+    const send = await sendQuotaReservedSms(supabase, businessId, {
       apiKey: telnyxApiKey,
       messagingProfileId: ackProfile,
       fromE164: ackFrom,
       toE164: from,
       text: ackText,
       idempotencyKey: `${eventId}:stale-offer-ack`
-    });
+    }, { surface: "stale_offer_ack" });
     if (!send.ok) {
       console.error("stale offer ack reply", send.status, send.body.slice(0, 300));
     } else {
@@ -2626,14 +2629,14 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   const ack = async (text: string, keySuffix: string): Promise<Response> => {
     let ackSent: string | null = null;
     if (telnyxApiKey && ackProfile) {
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:${keySuffix}`
-      });
+      }, { surface: "follow_up_ack" });
       if (!send.ok) console.error("follow-up ack reply", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -3457,14 +3460,14 @@ async function tryUnclaim(args: UnclaimArgs): Promise<Response | null> {
   const ack = async (text: string, keySuffix: string): Promise<void> => {
     let ackSent: string | null = null;
     if (canAck) {
-      const send = await sendOperationalSms(supabase, businessId, {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: ackProfile,
         fromE164: ackFrom,
         toE164: from,
         text,
         idempotencyKey: `${eventId}:${keySuffix}`
-      });
+      }, { surface: "unclaim_ack" });
       if (!send.ok) console.error("unclaim ack reply", send.status, send.body.slice(0, 300));
       else ackSent = text;
     }
@@ -4801,14 +4804,14 @@ serve(async (req: Request) => {
               typeof prevRouting.warm_call_lead === "string" ? prevRouting.warm_call_lead : "";
             const text = warmCallClaimAck(named.trim() || leadLabelFromVars(vars));
             if (canAck) {
-              const send = await sendOperationalSms(supabase, businessId, {
+              const send = await sendQuotaReservedSms(supabase, businessId, {
                 apiKey: telnyxApiKey,
                 messagingProfileId: ackProfile,
                 fromE164: ackFrom,
                 toE164: from,
                 text,
                 idempotencyKey: `${eventId}:warm-call-claim`
-              });
+              }, { surface: "warm_call_claim_ack" });
               if (!send.ok) {
                 console.error("warm-call claim ack", send.status, send.body.slice(0, 300));
               } else {
@@ -4958,14 +4961,14 @@ serve(async (req: Request) => {
                 : approvalDecisionAck(decision, actionLabel);
               let ackSent: string | null = null;
               if (canAck) {
-                const send = await sendOperationalSms(supabase, businessId, {
+                const send = await sendQuotaReservedSms(supabase, businessId, {
                   apiKey: telnyxApiKey,
                   messagingProfileId: ackProfile,
                   fromE164: ackFrom,
                   toE164: from,
                   text: ack,
                   idempotencyKey: `${eventId}:approval-ack`
-                });
+                }, { surface: "approval_ack" });
                 if (!send.ok) {
                   console.error("approval ack reply", send.status, send.body.slice(0, 300));
                 } else {
@@ -5058,14 +5061,14 @@ serve(async (req: Request) => {
                 : "That request was already handled, no change made.";
               let ackSent: string | null = null;
               if (canAck) {
-                const send = await sendOperationalSms(supabase, businessId, {
+                const send = await sendQuotaReservedSms(supabase, businessId, {
                   apiKey: telnyxApiKey,
                   messagingProfileId: ackProfile,
                   fromE164: ackFrom,
                   toE164: from,
                   text: ack,
                   idempotencyKey: `${eventId}:approval-modify-ack`
-                });
+                }, { surface: "approval_modify_ack" });
                 if (!send.ok) {
                   console.error("approval modify ack", send.status, send.body.slice(0, 300));
                 } else {
@@ -5348,14 +5351,14 @@ serve(async (req: Request) => {
         if (telnyxApiKey && fwdProfile && ownerCell && from !== ownerCell) {
           const rawBody = inboundSmsBody(payload).slice(0, 1000);
           const who = member.name?.trim() || from;
-          const send = await sendOperationalSms(supabase, businessId, {
+          const send = await sendQuotaReservedSms(supabase, businessId, {
             apiKey: telnyxApiKey,
             messagingProfileId: fwdProfile,
             fromE164: fwdFrom,
             toE164: ownerCell,
             text: `[Team] ${who}: ${rawBody}`.slice(0, 1600),
             idempotencyKey: `${eventId}:team-forward`
-          });
+          }, { surface: "team_forward" });
           if (!send.ok) {
             console.error("team member forward", send.status, send.body.slice(0, 300));
           }
@@ -5491,14 +5494,14 @@ serve(async (req: Request) => {
           .in("id", choice.promptIds)
           .is("answered_at", null);
         if (stageErr) console.error("owner reply stage", stageErr);
-        const askSend = await sendOperationalSms(supabase, businessId, {
+        const askSend = await sendQuotaReservedSms(supabase, businessId, {
           apiKey: telnyxApiKey,
           messagingProfileId: relayProfile,
           fromE164: relayFrom,
           toE164: from,
           text: choice.askText,
           idempotencyKey: `${eventId}:owner-relay-which`
-        });
+        }, { surface: "owner_relay_which" });
         if (!askSend.ok) {
           console.error("owner reply which", askSend.status, askSend.body.slice(0, 300));
           return new Response(JSON.stringify({ ok: false, error: "owner_relay_which_failed" }), {
@@ -5546,21 +5549,33 @@ serve(async (req: Request) => {
           p_destination_e164: prompt.customer_e164
         }
       );
-      const reserve = reserveRaw as { ok?: boolean; source?: string } | null;
+      const reserve = reserveRaw as {
+        ok?: boolean;
+        source?: string;
+        charge_id?: string | null;
+      } | null;
       if (reserveErr || !reserve?.ok) {
         // Over cap (or reserve error): never silently drop, tell the
-        // owner why nothing went out. The prompt stays pending. This ack
-        // is a REAL Telnyx send, so it is METERED like everything else
-        // (operational mode: counted as plan, bonus, or visible overage,
-        // but never refused; a failure notice must always deliver).
-        await sendOperationalSms(supabase, businessId, {
+        // owner why nothing went out. The prompt stays pending. The
+        // notice is itself quota-reserved: at the cap the helper fires
+        // the once-per-window cap alert instead (that alert IS the
+        // owner's notice), and ackSent stays null when nothing went out.
+        const noticeText = `Couldn't send your reply to ${customerLabel}, monthly SMS limit reached.`;
+        const noticeSend = await sendQuotaReservedSms(supabase, businessId, {
           apiKey: telnyxApiKey,
           messagingProfileId: relayProfile,
           fromE164: relayFrom,
           toE164: from,
-          text: `Couldn't send your reply to ${customerLabel}, monthly SMS limit reached.`,
+          text: noticeText,
           idempotencyKey: `${eventId}:owner-relay-cap`
-        });
+        }, { surface: "owner_relay_cap" });
+        if (!noticeSend.ok) {
+          console.error(
+            "owner relay cap notice",
+            noticeSend.capped ? "monthly_sms_limit" : noticeSend.status,
+            noticeSend.body.slice(0, 300)
+          );
+        }
         await persistOfferReplyJob({
           supabase,
           businessId,
@@ -5569,7 +5584,7 @@ serve(async (req: Request) => {
           from,
           staffKind: "owner",
           staffName: teamMember?.name ?? null,
-          ackSent: `Couldn't send your reply to ${customerLabel}, monthly SMS limit reached.`
+          ackSent: noticeSend.ok ? noticeText : null
         });
         await telemetryRecord(supabase, "sms_owner_reply_relay", {
           business_id: businessId,
@@ -5601,8 +5616,9 @@ serve(async (req: Request) => {
         // fall through to the normal staff path.
         await supabase.rpc("release_sms_outbound_slot", {
           p_business_id: businessId,
-          p_refund_bonus: reserve.source === "bonus",
-          p_text_units: relayUnits
+          p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+          p_text_units: relayUnits,
+          ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
         });
         return null;
       }
@@ -5624,8 +5640,9 @@ serve(async (req: Request) => {
           .eq("id", prompt.id);
         await supabase.rpc("release_sms_outbound_slot", {
           p_business_id: businessId,
-          p_refund_bonus: reserve.source === "bonus",
-          p_text_units: relayUnits
+          p_refund_bonus: reserve.source === "bonus" || reserve.source === "split",
+          p_text_units: relayUnits,
+          ...(typeof reserve.charge_id === "string" ? { p_charge_id: reserve.charge_id } : {})
         });
         return new Response(
           JSON.stringify({ ok: false, error: "owner_relay_send_failed" }),
@@ -5687,14 +5704,14 @@ serve(async (req: Request) => {
         console.error("owner relay correction note", noteErr);
       }
       const ack = buildOwnerReplyAck(customerLabel);
-      const ackSend = await sendOperationalSms(supabase, businessId, {
+      const ackSend = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: telnyxApiKey,
         messagingProfileId: relayProfile,
         fromE164: relayFrom,
         toE164: from,
         text: ack,
         idempotencyKey: `${eventId}:owner-relay-ack`
-      });
+      }, { surface: "owner_relay_ack" });
       if (!ackSend.ok) {
         console.error("owner relay ack", ackSend.status, ackSend.body.slice(0, 300));
       }
@@ -5809,14 +5826,14 @@ serve(async (req: Request) => {
         // + destination.
         const canForward = Boolean(telnyxApiKey && fwdProfile && gate.forwardToE164);
         if (canForward) {
-          const send = await sendOperationalSms(supabase, businessId, {
+          const send = await sendQuotaReservedSms(supabase, businessId, {
             apiKey: telnyxApiKey,
             messagingProfileId: fwdProfile,
             fromE164: fwdFrom,
             toE164: gate.forwardToE164,
             text: forwardText,
             idempotencyKey: `${eventId}:safe-mode-forward`
-          });
+          }, { surface: "safe_mode_forward" });
           if (!send.ok) {
             console.error("sms_inbound safe mode forward", send.status, send.body.slice(0, 300));
             await telemetryRecord(supabase, "sms_inbound_safe_mode_forward_failed", {

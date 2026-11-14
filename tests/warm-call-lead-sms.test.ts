@@ -34,6 +34,7 @@ function harness(over: {
 } = {}) {
   const inserts: Array<{ table: string; values: Record<string, unknown> }> = [];
   const rpcs: string[] = [];
+  const rpcCalls: Array<{ name: string; args: unknown }> = [];
   const tables: Record<string, Spec> = {
     business_telnyx_settings: {
       data: { telnyx_messaging_profile_id: "prof", telnyx_sms_from_e164: "+15550001111" },
@@ -117,14 +118,15 @@ function harness(over: {
       };
       return api;
     },
-    rpc(name: string) {
+    rpc(name: string, args?: unknown) {
       rpcs.push(name);
+      rpcCalls.push({ name, args });
       const spec = rpcMap[name];
       if (spec === "throw") return Promise.reject(new Error(`${name} down`));
       return Promise.resolve(spec ?? { data: null, error: null });
     }
   };
-  return { db, inserts, rpcs };
+  return { db, inserts, rpcs, rpcCalls };
 }
 
 function args(over: Partial<WarmLeadFollowUpArgs> = {}): WarmLeadFollowUpArgs {
@@ -484,6 +486,26 @@ describe("sendWarmCallLeadFollowUp", () => {
     ).toBe("telnyx_400");
     expect(rejected.rpcs).toContain("release_sms_outbound_slot");
     expect(rejected.rpcs).toContain("voice_release_warm_lead_followup");
+    const charged = harness({
+      rpc: {
+        try_reserve_sms_outbound_slot: {
+          data: { ok: true, source: "plan", charge_id: "chg-warm" },
+          error: null
+        }
+      }
+    });
+    expect(
+      (await sendWarmCallLeadFollowUp(charged.db, args({ fetchImpl }))).reason
+    ).toBe("telnyx_400");
+    expect(charged.rpcCalls).toContainEqual({
+      name: "release_sms_outbound_slot",
+      args: {
+        p_business_id: "biz-1",
+        p_refund_bonus: false,
+        p_text_units: expect.any(Number),
+        p_charge_id: "chg-warm"
+      }
+    });
     const boom = harness({
       rpc: {
         try_reserve_sms_outbound_slot: { data: { ok: true, source: "plan" }, error: null },

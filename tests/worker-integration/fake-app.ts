@@ -19,7 +19,11 @@
  *   - POST /v2/messages, a Telnyx /v2/messages stand-in (the suite points
  *     the worker's TELNYX_API_BASE here): records the send and answers with
  *     a fresh message id, so the reply pipeline's DELIVERED body (e.g. the
- *     short-linked text) is assertable end to end.
+ *     short-linked text) is assertable end to end. The Telnyx
+ *     Idempotency-Key header is recorded per send, so a retried forward or
+ *     alert can prove it replayed with the same key. scriptTelnyxError
+ *     fails the NEXT send(s) with an HTTP status instead, so a release /
+ *     retry lifecycle is assertable without a real carrier rejection.
  *   - POST /emails, a Resend /emails stand-in (the suite points the worker's
  *     RESEND_API_BASE here): records the send and answers with a fresh id,
  *     so a flow email's DELIVERED recipient/subject/body is assertable.
@@ -41,6 +45,7 @@ export type RecordedBookingContextCall = {
 
 export type RecordedTelnyxSend = {
   authorization: string | null;
+  idempotencyKey: string | null;
   body: { to?: string; from?: string; text?: string; messaging_profile_id?: string };
 };
 
@@ -62,6 +67,8 @@ export type FakeApp = {
   scriptPrecheckError(status: number): void;
   /** Queue the NEXT booking-context answer (FIFO, its own queue). */
   scriptBookingContext(line: string | null): void;
+  /** Fail the NEXT Telnyx send(s) with an HTTP status (FIFO, its own queue). */
+  scriptTelnyxError(status: number): void;
   pendingScripts(): number;
   clearScript(): void;
   close(): Promise<void>;
@@ -105,6 +112,7 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
   const bookingContextCalls: RecordedBookingContextCall[] = [];
   const bookingContextScripted: Array<string | null> = [];
   const telnyxSends: RecordedTelnyxSend[] = [];
+  const telnyxScripted: Array<{ status: number }> = [];
   const resendSends: RecordedResendSend[] = [];
 
   const server: Server = createServer((req, res) => {
@@ -156,7 +164,18 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
         } catch {
           return answer(400, { errors: [{ detail: "bad json" }] });
         }
-        telnyxSends.push({ authorization: req.headers.authorization ?? null, body });
+        const idem = req.headers["idempotency-key"];
+        telnyxSends.push({
+          authorization: req.headers.authorization ?? null,
+          idempotencyKey: Array.isArray(idem) ? idem[0] ?? null : idem ?? null,
+          body
+        });
+        const failure = telnyxScripted.shift();
+        if (failure) {
+          return answer(failure.status, {
+            errors: [{ detail: "scripted telnyx failure" }]
+          });
+        }
         return answer(200, { data: { id: `fake-tx-${telnyxSends.length}` } });
       }
       if (req.url === "/emails") {
@@ -201,10 +220,14 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
     scriptBookingContext: (line: string | null) => {
       bookingContextScripted.push(line);
     },
-    pendingScripts: () => scripted.length + bookingContextScripted.length,
+    scriptTelnyxError: (status: number) => {
+      telnyxScripted.push({ status });
+    },
+    pendingScripts: () => scripted.length + bookingContextScripted.length + telnyxScripted.length,
     clearScript: () => {
       scripted.length = 0;
       bookingContextScripted.length = 0;
+      telnyxScripted.length = 0;
     },
     close: () =>
       new Promise<void>((resolve, reject) => {

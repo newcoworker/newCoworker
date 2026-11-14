@@ -53,6 +53,20 @@ success. `cursor-automerge.sh` requires lupe SUCCESS plus zero unresolved
 review threads. Bugbot SUCCESS is not a substitute. It ignores a non-success
 Bugbot once lupe is SUCCESS. Still do not merge when Loupe did not conclude
 SUCCESS, and still do not treat "the other checks are green" as the review.
+The wake's file check must be a GET. `gh api -f ref=` switches the contents
+call to POST, and that endpoint then returns 404 even when
+`.github/workflows/lupe.yml` is on the branch. Pass `ref` in the query string.
+`check_run` loads `lupe-bugbot-wake.sh` from the default branch, so a fix on
+a pull request head does not change the wake until that fix is on main.
+`workflow_dispatch` takes `max_cost` (default 10). A two-chunk review can
+project over that default after the first chunk is billed. `pull_request`
+stays at 2. The projection is the first chunk's cost times the chunk count,
+so a cap under that projection stops the run before the remaining chunks.
+Do not start a second lupe run to raise the cap. `lupe.yml` cancels the
+in-progress run, and `cursor-automerge.sh` treats that cancelled check as a
+non-success even when the later run succeeded. PR 2206 is the one exception
+in the workflow: its pull_request cap is 50 so the single run can finish.
+Remove that clause after 2206 merges.
 
 ## label-dependabot-check-skips
 

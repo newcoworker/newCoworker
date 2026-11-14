@@ -314,6 +314,28 @@ describe("deploy-client.sh git refresh", () => {
   });
 });
 
+describe("voice-bridge SMS reload secret", () => {
+  const shell = readFileSync(join(__dirname, "../vps/scripts/deploy-client.sh"), "utf8");
+  const orchestrate = readFileSync(join(__dirname, "../src/lib/provisioning/orchestrate.ts"), "utf8");
+  const redeploy = readFileSync(join(__dirname, "../scripts/lib/deploy-client-run.ts"), "utf8");
+
+  it("reaches new and existing boxes through the full client deploy, not the cron secret", () => {
+    const open = "cat > .env <<VBENV_EOF";
+    const start = shell.indexOf(open);
+    const end = shell.indexOf("\nVBENV_EOF", start + open.length);
+    const bridgeEnv = shell.slice(start, end);
+    expect(bridgeEnv).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET=${effective_sms_reload_secret}");
+    expect(bridgeEnv).not.toContain("INTERNAL_CRON_SECRET");
+    expect(shell).toContain("effective_sms_reload_secret=\"${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}\"");
+    expect(orchestrate).toContain(
+      '["VOICE_BRIDGE_SMS_RELOAD_SECRET", process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET ?? ""]'
+    );
+    expect(redeploy).toContain(
+      '["VOICE_BRIDGE_SMS_RELOAD_SECRET", process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET ?? ""]'
+    );
+  });
+});
+
 describe("redeploy-deploy-client script", () => {
   const text = readFileSync(join(__dirname, "../scripts/redeploy-deploy-client.ts"), "utf8");
   const run = readFileSync(join(__dirname, "../scripts/lib/deploy-client-run.ts"), "utf8");

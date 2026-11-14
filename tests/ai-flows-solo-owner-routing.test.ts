@@ -138,8 +138,10 @@ describe("maybeSoloOwnerKeep: notice copy", () => {
 
 describe("notify_lead_owner: solo rung", () => {
   it("fills the member only when a contact exists and nobody is stamped", () => {
+    // The solo owner's roster email rides along so a cap-refused text can
+    // fall back to their email instead of paging the owner a second time.
     expect(worker).toMatch(
-      /if \(!member && contactId\) \{\s*\n\s*const solo = await resolveSoloOwner\(supabase, run\.business_id\);\s*\n\s*if \(solo\) member = \{ id: solo\.memberId, name: solo\.name, phone: solo\.phone \};/
+      /if \(!member && contactId\) \{\s*\n\s*const solo = await resolveSoloOwner\(supabase, run\.business_id\);\s*\n\s*if \(solo\) \{\s*\n\s*member = \{ id: solo\.memberId, name: solo\.name, phone: solo\.phone, email: solo\.email \};/
     );
   });
 });
