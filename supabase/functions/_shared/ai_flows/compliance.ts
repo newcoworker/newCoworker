@@ -71,6 +71,36 @@ export const UCS2_MAX_SENDABLE_CHARS = 670;
 export const SMS_MAX_BODY_CHARS = 1500;
 
 /**
+ * A trailing opt-out sentence. Length caps cut the end of the body, which is
+ * exactly where this sentence sits, so a cap has to peel it off, shorten the
+ * words in front, and put the same sentence back.
+ */
+const TRAILING_OPT_OUT_FOOTER =
+  /(?:reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?|responda\s+stop\s+para\s+cancelar\.?)\s*$/i;
+
+/**
+ * Shorten `body` to `maxChars` without dropping a trailing opt-out sentence.
+ * A body that already fits is returned unchanged. A cut lands on a word
+ * boundary and marks the dropped words with "...".
+ */
+export function capSmsBody(body: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (body.length <= maxChars) return body;
+  const match = TRAILING_OPT_OUT_FOOTER.exec(body);
+  const footer = match ? match[0].trim() : "";
+  const content = match && footer ? body.slice(0, match.index).trimEnd() : body;
+  const room = footer ? maxChars - footer.length - (content.length > 0 ? 1 : 0) : maxChars;
+  if (room <= 0) return footer.slice(0, maxChars);
+  if (content.length <= room) {
+    return footer && content ? `${content} ${footer}` : footer || content;
+  }
+  const truncateBudget = room - ELLIPSIS_GROWTH;
+  const cut = truncateBudget <= 0 ? "" : gsmSafeSmsText(truncateAtWord(content, truncateBudget));
+  const fitted = footer ? (cut ? `${cut} ${footer}` : footer) : cut;
+  return fitted.length <= maxChars ? fitted : fitted.slice(0, maxChars);
+}
+
+/**
  * Characters that LOOK like a space but are not GSM-7, replaced with a plain
  * ASCII space. One of them anywhere re-encodes the whole message as UCS-2 and
  * cuts the per-segment budget from 153 characters to 67, so a message that
@@ -145,11 +175,9 @@ export function prepareSmsBody(
     // Word-boundary cut with a visible "..." marker, not a bare mid-word
     // slice (the Amy Laidlaw case in text_truncate.ts, where an alert ended
     // "Bud" and the budget figure vanished with no sign anything was
-    // dropped). truncateAtWord marks the cut with a "…", which gsmSafeSmsText
-    // then expands to three ASCII characters, so the budget has to reserve
-    // the two it grows by or this re-overflows the very cap it enforces.
-    const budget = opts.requireStop ? SMS_MAX_BODY_CHARS - suffix.length - 1 : SMS_MAX_BODY_CHARS;
-    body = gsmSafeSmsText(truncateAtWord(body, budget - ELLIPSIS_GROWTH));
+    // dropped). A trailing opt-out sentence is kept: the cap cuts the words
+    // in front of it, then puts the same sentence back on the end.
+    body = capSmsBody(body, SMS_MAX_BODY_CHARS);
     if (opts.requireStop) body = ensureStopLanguage(body, suffix);
   }
   return body;

@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   SMS_MAX_BODY_CHARS,
   STOP_SUFFIX,
+  STOP_SUFFIX_ES,
   UCS2_MAX_SENDABLE_CHARS,
+  capSmsBody,
   ensureStopLanguage,
   gsmSafeSmsText,
   isRecipientOptedOut,
@@ -154,6 +156,19 @@ describe("prepareSmsBody", () => {
     expect(out.length).toBeLessThanOrEqual(SMS_MAX_BODY_CHARS);
     expect(out.endsWith(STOP_SUFFIX)).toBe(true);
     expect(out).toContain("...");
+  });
+  it("keeps a footer that was already on a long body when STOP is not requested again", () => {
+    const out = prepareSmsBody(`${"word ".repeat(400)} ${STOP_SUFFIX}`);
+    expect(out.length).toBeLessThanOrEqual(SMS_MAX_BODY_CHARS);
+    expect(out.endsWith(STOP_SUFFIX)).toBe(true);
+    expect(out).toContain("...");
+  });
+  it("keeps the Spanish catalog footer when a hard length cap would otherwise slice it off", () => {
+    const footer = "Responda STOP para cancelar.";
+    const out = capSmsBody(`${"palabra ".repeat(300)} ${footer}`, 1600);
+    expect(out.length).toBeLessThanOrEqual(1600);
+    expect(out.endsWith(footer)).toBe(true);
+    expect(capSmsBody(`See you tomorrow. ${STOP_SUFFIX_ES}`, 1600)).toBe(`See you tomorrow. ${STOP_SUFFIX_ES}`);
   });
 });
 

@@ -134,6 +134,8 @@ describe("the footer is added once per thread", () => {
   it("recognizes an opt-out instruction and leaves ordinary Spanish alone", () => {
     expect(bodyHasOptOutInstruction("Reply STOP to opt out.")).toBe(true);
     expect(bodyHasOptOutInstruction("Responde ALTO para cancelar.")).toBe(true);
+    expect(bodyHasOptOutInstruction("Responda STOP para cancelar.")).toBe(true);
+    expect(bodyHasOptOutInstruction("Responde STOP para cancelar.")).toBe(true);
     expect(bodyHasOptOutInstruction("un costo muy alto")).toBe(false);
     expect(stripTrailingOptOutFooter("I need to stop by tomorrow.")).toBe("I need to stop by tomorrow.");
   });
@@ -380,7 +382,9 @@ describe("guardLeadOutboundSms", () => {
         {
           or: [
             [{ column: "body", op: "ilike", value: "%Reply STOP%" }],
-            [{ column: "body", op: "ilike", value: "%Responde ALTO%" }]
+            [{ column: "body", op: "ilike", value: "%Responde ALTO%" }],
+            [{ column: "body", op: "ilike", value: "%Responda STOP%" }],
+            [{ column: "body", op: "ilike", value: "%Responde STOP%" }]
           ]
         }
       ]

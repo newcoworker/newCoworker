@@ -56,11 +56,21 @@ export function isSmsControlToken(body: string): boolean {
   return text.length <= 4;
 }
 
+/**
+ * Phrases that already told the recipient how to opt out. The lead footer is
+ * "Reply STOP" or "Responde ALTO". Spanish HELP and START catalog replies say
+ * "Responda STOP para cancelar." instead, and that still counts: the next
+ * text in the thread must not add a second line.
+ */
+const OPT_OUT_HISTORY_PHRASES = ["Reply STOP", "Responde ALTO", "Responda STOP", "Responde STOP"] as const;
+
 /** True when the text already tells the recipient to reply STOP or ALTO. */
 export function bodyHasOptOutInstruction(body: string): boolean {
   return (
     /\breply\s+stop\b/i.test(body) ||
-    /\b(?:responde|respondiendo|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
+    /\bresponda\s+stop\b/i.test(body) ||
+    /\bresponde\s+stop\b/i.test(body) ||
+    /\b(?:responde|respondiendo|responda|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
   );
 }
 
@@ -141,7 +151,7 @@ async function readColumn(
     // Ask the database for a row that already contains the opt-out sentence.
     // A plain limit of recent rows misses the original STOP once a thread is
     // long, because later sends no longer repeat it.
-    const phrase = `${column}.ilike.%Reply STOP%,${column}.ilike.%Responde ALTO%`;
+    const phrase = OPT_OUT_HISTORY_PHRASES.map((item) => `${column}.ilike.%${item}%`).join(",");
     const matched =
       withDeleted && typeof (withDeleted as { or?: unknown }).or === "function"
         ? (withDeleted as { or: (filters: string) => unknown }).or(phrase)
@@ -229,10 +239,9 @@ export async function leadThreadHasOptOutFooter(
           { column: "to_e164", op: "eq", value: phone },
           { column: "deleted_at", op: "is", value: null },
           {
-            or: [
-              [{ column: "body", op: "ilike", value: "%Reply STOP%" }],
-              [{ column: "body", op: "ilike", value: "%Responde ALTO%" }]
-            ]
+            or: OPT_OUT_HISTORY_PHRASES.map((item) => [
+              { column: "body", op: "ilike", value: `%${item}%` }
+            ])
           }
         ],
         limit: 1

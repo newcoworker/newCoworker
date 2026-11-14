@@ -103,7 +103,7 @@ import {
   detectAndPersistCustomerLanguage
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
-import { gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
+import { capSmsBody, gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
 import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
@@ -3474,9 +3474,12 @@ serve(async (req: Request) => {
         continue;
       }
     }
+    // The length cap cuts the end of the text. Peel a trailing opt-out
+    // sentence off first so the slice cannot take the STOP line with it.
+    const smsCap = rcsAgentIdForUnits ? 3072 : 1600;
+    const meteredReply = capSmsBody(reply, smsCap);
     const replyUnits =
-      smsTextUnits(reply.slice(0, rcsAgentIdForUnits ? 3072 : 1600)) *
-      smsDestinationMultiplier(smsDestinationCountry(fromE164));
+      smsTextUnits(meteredReply) * smsDestinationMultiplier(smsDestinationCountry(fromE164));
     const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
       "try_reserve_sms_outbound_slot",
       { p_business_id: job.business_id, p_text_units: replyUnits, p_destination_e164: fromE164 }
@@ -3561,7 +3564,7 @@ serve(async (req: Request) => {
 
     const msgBody: Record<string, unknown> = {
       to: fromE164,
-      text: reply.slice(0, 1600),
+      text: capSmsBody(reply, 1600),
       messaging_profile_id: messagingProfileId
     };
     // International customers get replies from the P2P gateway (their
@@ -3607,7 +3610,7 @@ serve(async (req: Request) => {
             // fallback leg is capped, Telnyx limits fallback text to 3072,
             // matching sendTelnyxRcsWithFallback in telnyx_sms_compliance.ts.
             agent_message: { content_message: { text: reply } },
-            sms_fallback: { from: platformFrom, text: reply.slice(0, 3072) }
+            sms_fallback: { from: platformFrom, text: capSmsBody(reply, 3072) }
           })
         });
         if (rcsRes.ok) {
