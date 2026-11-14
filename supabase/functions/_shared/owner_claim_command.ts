@@ -314,7 +314,25 @@ function tidyContextName(raw: string): string | null {
   return name;
 }
 
-function collectMatches(text: string, pattern: RegExp): string[] {
+/**
+ * "from Elfy Potter in Chandler" captures four words. Keep the name and
+ * stop at the preposition. A noise word such as "assistant" rejects the
+ * whole phrase, so "from Amy's assistant" is not a lead named Amy.
+ */
+function explicitLeadName(raw: string): string | null {
+  const tokens = raw.trim().split(/\s+/).filter((token) => token.length > 0);
+  const kept: string[] = [];
+  for (const token of tokens) {
+    const lower = token.toLowerCase().replace(/^[.!,;:]+|[.!,;:]+$/g, "");
+    if (FUNCTION_WORD.has(lower)) break;
+    if (CONTEXT_NOISE.has(lower)) return null;
+    kept.push(token.replace(/^[.!,;:]+|[.!,;:]+$/g, ""));
+  }
+  if (kept.length === 0) return null;
+  return tidyContextName(kept.join(" "));
+}
+
+function collectMatches(text: string, pattern: RegExp, explicit = false): string[] {
   const found: string[] = [];
   for (const match of text.matchAll(pattern)) {
     // Every pattern has one required capture. matchAll does not yield a hit
@@ -322,7 +340,7 @@ function collectMatches(text: string, pattern: RegExp): string[] {
     const captured = match[1];
     /* c8 ignore next */
     if (captured === undefined) continue;
-    const name = tidyContextName(captured);
+    const name = explicit ? explicitLeadName(captured) : tidyContextName(captured);
     if (!name || found.includes(name)) continue;
     found.push(name);
   }
@@ -351,7 +369,7 @@ export function leadNameFromContext(texts: readonly string[]): string | null {
     ];
     const explicit: string[] = [];
     for (const pattern of explicitPatterns) {
-      for (const name of collectMatches(text, pattern)) {
+      for (const name of collectMatches(text, pattern, true)) {
         if (!explicit.includes(name)) explicit.push(name);
       }
     }

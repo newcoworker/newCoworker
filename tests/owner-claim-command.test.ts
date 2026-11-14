@@ -221,6 +221,10 @@ describe("leadNameFromContext", () => {
     const sparse: string[] = [];
     sparse[1] = "F, Collin";
     expect(leadNameFromContext(sparse)).toBe("Collin");
+    expect(leadNameFromContext(["New text reply from Elfy Potter in Chandler"])).toBe(
+      "Elfy Potter"
+    );
+    expect(leadNameFromContext(["Lead: Elfy Potter of Chandler"])).toBe("Elfy Potter");
     expect(leadNameFromContext(["Realtor.com Lead: Elfy Potter 262-661-1061"])).toBe(
       "Elfy Potter"
     );
@@ -229,6 +233,7 @@ describe("leadNameFromContext", () => {
   it("asks by returning null when the newest line names two people or nobody", () => {
     expect(leadNameFromContext(["Elfy Potter or Collin W are both waiting"])).toBeNull();
     expect(leadNameFromContext(["thanks"])).toBeNull();
+    expect(leadNameFromContext(["In Chandler today"])).toBeNull();
     expect(leadNameFromContext(["from the office"])).toBeNull();
     expect(leadNameFromContext([])).toBeNull();
     expect(
