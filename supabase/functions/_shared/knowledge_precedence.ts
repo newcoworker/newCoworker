@@ -421,7 +421,20 @@ function situationsAsked(text: string): Set<DirectSituation> {
 export function inboundAsksToChangeBooking(text: string): boolean {
   const lower = text.toLowerCase();
   if (/\b(?:reschedule|cancellation) policy\b/.test(lower)) return false;
-  if (/\breschedul/.test(lower)) return true;
+  // "Did my reschedule go through?" and "I already canceled" are status
+  // questions, not a request to change the booking again.
+  if (
+    /\b(?:did|was|were|already|received|go through|confirm)\b/.test(lower) &&
+    /\b(?:reschedul|cancel)/.test(lower) &&
+    !/\b(?:need to|want to|have to|please)\b/.test(lower)
+  ) {
+    return false;
+  }
+  if (/\brescheduled\b/.test(lower) && !/\b(?:need|want|have) to reschedule\b/.test(lower)) {
+    // Past tense alone is not a new request. Keep looking for a cancel ask.
+  } else if (/\breschedul/.test(lower)) {
+    return true;
+  }
   if (/\bmove it\b|\bmove (?:my|the|our|this) (?:appointment|booking|call|meeting)\b/.test(lower)) {
     return true;
   }
