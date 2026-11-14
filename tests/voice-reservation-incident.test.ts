@@ -251,6 +251,43 @@ describe("planVoiceReservationIncident", () => {
     expect(stillOpen.alert).toBeNull();
   });
 
+  it("closes an open incident when the slot is gone and this check settled nothing", () => {
+    const closed = planVoiceReservationIncident({
+      settledIds: [],
+      unsettledIds: [],
+      logs: [alertLog({ level: "error", id: 6 })],
+      nowMs: NOW,
+      historyAvailable: true
+    });
+    expect(closed.active).toBeNull();
+    expect(closed.alert).toBeNull();
+    expect(closed.clear).toMatchObject({
+      level: "info",
+      payload: { call_control_ids: [] }
+    });
+
+    const alreadyClear = planVoiceReservationIncident({
+      settledIds: ["", "   "],
+      unsettledIds: [],
+      logs: [
+        alertLog({ level: "error", id: 6 }),
+        { event: CLEAR, createdAt: "2026-11-12T15:20:00.000Z", id: 7 }
+      ],
+      nowMs: NOW,
+      historyAvailable: true
+    });
+    expect(alreadyClear).toEqual({ active: null, alert: null, clear: null });
+
+    const unknown = planVoiceReservationIncident({
+      settledIds: [],
+      unsettledIds: [],
+      logs: [alertLog({ level: "error", id: 6 })],
+      nowMs: NOW,
+      historyAvailable: false
+    });
+    expect(unknown).toEqual({ active: null, alert: null, clear: null });
+  });
+
   it("does nothing when both id lists are empty", () => {
     expect(
       planVoiceReservationIncident({

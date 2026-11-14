@@ -53,78 +53,79 @@ serve(async (req: Request) => {
   // A reservation that outlived its call blocks the next warm-call claim.
   // Settled ids are a cleanup. Unsettled ids are still active. Read the
   // open incident BEFORE writing, so this check does not count itself.
+  // An empty check still reads history: the webhook or the stale sweep
+  // can free a slot this check did not settle, and that open incident
+  // has to close or the next one stays silent.
   const settledIds = stuckReservationIds(summary);
   const unsettledIds = unsettledReservationIds(summary);
-  if (settledIds.length > 0 || unsettledIds.length > 0) {
-    let historyAvailable = true;
-    let logs: VoiceHealthLog[] = [];
-    const { data: history, error: historyErr } = await supabase
-      .from("system_logs")
-      .select("id, created_at, event, level, payload")
-      .in("event", ["voice_reservation_stuck_alert", "voice_reservation_stuck_clear"])
-      .is("business_id", null)
-      .order("created_at", { ascending: false })
-      .limit(20);
-    if (historyErr) {
-      historyAvailable = false;
-      console.error("voice_reservation_stuck_alert lookup", historyErr);
-    } else {
-      logs = ((history ?? []) as Array<Record<string, unknown>>).map((row) => ({
-        id: typeof row.id === "number" || typeof row.id === "string" ? row.id : null,
-        createdAt: typeof row.created_at === "string" ? row.created_at : null,
-        event: typeof row.event === "string" ? row.event : undefined,
-        level: typeof row.level === "string" ? row.level : null,
-        payload:
-          row.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
-            ? (row.payload as Record<string, unknown>)
-            : null
-      }));
-    }
-    const plan = planVoiceReservationIncident({
-      settledIds,
-      unsettledIds,
-      logs,
-      nowMs: Date.now(),
-      historyAvailable
+  let historyAvailable = true;
+  let logs: VoiceHealthLog[] = [];
+  const { data: history, error: historyErr } = await supabase
+    .from("system_logs")
+    .select("id, created_at, event, level, payload")
+    .in("event", ["voice_reservation_stuck_alert", "voice_reservation_stuck_clear"])
+    .is("business_id", null)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  if (historyErr) {
+    historyAvailable = false;
+    console.error("voice_reservation_stuck_alert lookup", historyErr);
+  } else {
+    logs = ((history ?? []) as Array<Record<string, unknown>>).map((row) => ({
+      id: typeof row.id === "number" || typeof row.id === "string" ? row.id : null,
+      createdAt: typeof row.created_at === "string" ? row.created_at : null,
+      event: typeof row.event === "string" ? row.event : undefined,
+      level: typeof row.level === "string" ? row.level : null,
+      payload:
+        row.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
+          ? (row.payload as Record<string, unknown>)
+          : null
+    }));
+  }
+  const plan = planVoiceReservationIncident({
+    settledIds,
+    unsettledIds,
+    logs,
+    nowMs: Date.now(),
+    historyAvailable
+  });
+  if (plan.active) {
+    await systemLog(supabase, {
+      source: "voice",
+      level: plan.active.level,
+      event: "voice_reservation_stuck_active",
+      message: plan.active.message,
+      payload: plan.active.payload
     });
-    if (plan.active) {
-      await systemLog(supabase, {
-        source: "voice",
-        level: plan.active.level,
-        event: "voice_reservation_stuck_active",
-        message: plan.active.message,
-        payload: plan.active.payload
-      });
-    }
-    if (plan.alert) {
-      await systemLog(supabase, {
-        source: "voice",
-        level: plan.alert.level,
-        event: "voice_reservation_stuck_alert",
-        message: plan.alert.message,
-        payload: plan.alert.payload
-      });
-      const rawIds = plan.alert.payload.call_control_ids;
-      const ids = Array.isArray(rawIds)
-        ? rawIds.filter((id): id is string => typeof id === "string")
-        : [];
-      await alertStuckReservations(
-        (name) => Deno.env.get(name),
-        (url, init) => fetch(url, init),
-        ids,
-        plan.alert.emailMode,
-        plan.alert.streak
-      );
-    }
-    if (plan.clear) {
-      await systemLog(supabase, {
-        source: "voice",
-        level: plan.clear.level,
-        event: "voice_reservation_stuck_clear",
-        message: plan.clear.message,
-        payload: plan.clear.payload
-      });
-    }
+  }
+  if (plan.alert) {
+    await systemLog(supabase, {
+      source: "voice",
+      level: plan.alert.level,
+      event: "voice_reservation_stuck_alert",
+      message: plan.alert.message,
+      payload: plan.alert.payload
+    });
+    const rawIds = plan.alert.payload.call_control_ids;
+    const ids = Array.isArray(rawIds)
+      ? rawIds.filter((id): id is string => typeof id === "string")
+      : [];
+    await alertStuckReservations(
+      (name) => Deno.env.get(name),
+      (url, init) => fetch(url, init),
+      ids,
+      plan.alert.emailMode,
+      plan.alert.streak
+    );
+  }
+  if (plan.clear) {
+    await systemLog(supabase, {
+      source: "voice",
+      level: plan.clear.level,
+      event: "voice_reservation_stuck_clear",
+      message: plan.clear.message,
+      payload: plan.clear.payload
+    });
   }
 
   return new Response(JSON.stringify({ ok: true, ...summary }), {

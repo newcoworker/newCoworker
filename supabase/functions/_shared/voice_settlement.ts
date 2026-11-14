@@ -262,7 +262,9 @@ function clearLog(ids: readonly string[]): VoiceReservationPlan["clear"] {
  *
  * Unsettled ids are still stuck. That is a system error immediately. An
  * open warning is promoted once. An open error stays quiet until a later
- * check finds nothing unsettled and writes the clear.
+ * check finds nothing unsettled, or nothing at all, and writes the clear.
+ * Nothing at all still closes it: the webhook or the stale-reservation
+ * sweep can free the slot without this check settling it.
  *
  * When the history read failed, a still-stuck set is an error (a missed
  * page costs more than a repeat) and a recovered settle stays a warning
@@ -278,7 +280,13 @@ export function planVoiceReservationIncident(args: {
   const unsettled = stringIds(args.unsettledIds);
   const settled = stringIds(args.settledIds).filter((id) => !unsettled.includes(id));
   const empty: VoiceReservationPlan = { active: null, alert: null, clear: null };
-  if (settled.length === 0 && unsettled.length === 0) return empty;
+  if (settled.length === 0 && unsettled.length === 0) {
+    if (!args.historyAvailable) return empty;
+    const priorAlert = newestLog(args.logs, VOICE_ALERT_EVENT);
+    const priorClear = newestLog(args.logs, VOICE_CLEAR_EVENT);
+    if (!incidentIsOpen(priorAlert, priorClear)) return empty;
+    return { active: null, alert: null, clear: clearLog([]) };
+  }
 
   const active = activeLog(settled);
   if (!args.historyAvailable) {
