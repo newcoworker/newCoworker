@@ -615,6 +615,85 @@ describe("sendQuotaReservedSms", () => {
     expect(s.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
   });
 
+  it("refunds the reserved charge when the send never left Telnyx", async () => {
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") {
+        return {
+          data: { ok: true, source: "bonus", charge_id: "chg-quota", window_start: "2026-11-01T00:00:00Z" },
+          error: null
+        };
+      }
+      return { data: null, error: null };
+    });
+    const res = await sendQuotaReservedSms(
+      s,
+      BIZ,
+      sendParams(failFetch() as unknown as typeof fetch),
+      { notifyUrl: "https://supa.example/functions/v1/notifications", bearer: "svc" }
+    );
+    expect(res.ok).toBe(false);
+    expect(res.capped).toBe(false);
+    expect(s.rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-quota"
+    });
+  });
+
+  it("omits a blank reserved charge id from the release", async () => {
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") {
+        return {
+          data: { ok: true, source: "plan", charge_id: "", window_start: "2026-11-01T00:00:00Z" },
+          error: null
+        };
+      }
+      return { data: null, error: null };
+    });
+    const res = await sendQuotaReservedSms(
+      s,
+      BIZ,
+      sendParams(failFetch() as unknown as typeof fetch),
+      { notifyUrl: "https://supa.example/functions/v1/notifications", bearer: "svc" }
+    );
+    expect(res.ok).toBe(false);
+    expect(s.rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_refund_bonus: false,
+      p_text_units: 1
+    });
+  });
+
+  it("refunds the reserved charge when the send transport throws", async () => {
+    const s = supa(async (fn) => {
+      if (fn === "try_reserve_sms_outbound_slot") {
+        return {
+          data: { ok: true, source: "split", charge_id: "chg-throw", window_start: "2026-11-01T00:00:00Z" },
+          error: null
+        };
+      }
+      return { data: null, error: null };
+    });
+    const throwingFetch = vi.fn(async () => {
+      throw new TypeError("fetch failed");
+    });
+    await expect(
+      sendQuotaReservedSms(
+        s,
+        BIZ,
+        sendParams(throwingFetch as unknown as typeof fetch),
+        { notifyUrl: "https://supa.example/functions/v1/notifications", bearer: "svc" }
+      )
+    ).rejects.toThrow("fetch failed");
+    expect(s.rpc).toHaveBeenCalledWith("release_sms_outbound_slot", {
+      p_business_id: BIZ,
+      p_refund_bonus: true,
+      p_text_units: 1,
+      p_charge_id: "chg-throw"
+    });
+  });
+
   it("releases the reserved slot when the send never left Telnyx", async () => {
     const s = supa(async (fn) => {
       if (fn === "try_reserve_sms_outbound_slot") return reserveOk("bonus");
