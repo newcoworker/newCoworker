@@ -83,7 +83,12 @@ describe("SMS prompt lines", () => {
     expect(SMS_BOOKING_PICK_LINE).toContain("A pick is not a step that failed");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not answer it with the tools-unavailable refusal");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not claim it is booked or confirmed");
-    expect(SMS_BOOKING_PICK_LINE).toContain("Do not offer other times");
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "Do not offer other times on a pick that is still waiting for the team"
+    );
+    expect(SMS_BOOKING_PICK_LINE).toContain(
+      "After a genuine failure, offer only slots calendar_find_slots returned"
+    );
     expect(SMS_BOOKING_PICK_LINE).toContain("do not re-ask an intake question");
     expect(SMS_BOOKING_PICK_LINE).toContain("do not greet or introduce yourself again");
     // PO block (PR #2205, 2026-11-09): the team-confirm move applies ONLY
@@ -126,13 +131,17 @@ describe("SMS prompt lines", () => {
     expect(SMS_TIMEZONE_LINE).toContain('never a bare "2:00 PM"');
     expect(SMS_TIMEZONE_LINE).toContain("If no timezone was given to you");
     expect(SMS_TIMEZONE_LINE).toContain("do not invent one to satisfy this rule");
-    expect(SMS_TIMEZONE_LINE).toContain("do not claim the appointment is booked");
+    expect(SMS_TIMEZONE_LINE).toContain(
+      "calendar_book_appointment already succeeded for is still confirmed"
+    );
+    expect(SMS_TIMEZONE_LINE).not.toContain("do not claim the appointment is booked");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("this business has no timezone on file");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("not given this texter's timezone");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain("Do not guess a timezone");
     expect(SMS_UNKNOWN_TIMEZONE_LINE).toContain(
-      "unless calendar_book_appointment succeeded"
+      "If calendar_book_appointment succeeded, confirm that booking"
     );
+    expect(SMS_UNKNOWN_TIMEZONE_LINE).not.toContain("someone from the team will confirm");
   });
 
   it("conversation quality: the anti-repetition rule (Derek's verbatim repeat)", () => {

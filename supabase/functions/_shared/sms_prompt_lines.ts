@@ -164,9 +164,9 @@ export const SMS_BOOKING_PICK_LINE =
   "in the transcript or the automation context above, acknowledge THAT exact time back to them, " +
   "with its timezone, and say someone from the team will confirm it. " +
   "If the picked time has no timezone, and you were not given this business's timezone or the texter's timezone, " +
-  "do not claim the booking is confirmed and do not guess a timezone. " +
+  "do not guess a timezone, and do not claim the booking is confirmed unless calendar_book_appointment succeeded for it. " +
   "You may repeat the clock time they picked. " +
-  "Say someone from the team will confirm the time you picked. " +
+  "When it has not succeeded, say someone from the team will confirm the time you picked. " +
   "This team-confirm move applies ONLY when calendar tools are unavailable or no calendar is connected. " +
   "A pick is not a step that failed: do not answer it with the tools-unavailable refusal, " +
   "do not say you could not complete it, and do not claim it is booked or confirmed unless calendar_book_appointment succeeded for it. " +
@@ -174,8 +174,9 @@ export const SMS_BOOKING_PICK_LINE =
   "If calendar_book_appointment succeeded for that time in this conversation, confirm it as booked, naming THAT exact time and its timezone. " +
   "A booking that failed is a genuine failure, not a pick: do not hand it to the team as if it were still unbooked; " +
   "say that time is no longer available and re-check with calendar_find_slots before offering another option. " +
-  "Do not offer other times, do not re-ask an intake question, " +
-  "and do not greet or introduce yourself again.";
+  "Do not offer other times on a pick that is still waiting for the team. " +
+  "After a genuine failure, offer only slots calendar_find_slots returned, " +
+  "do not re-ask an intake question, and do not greet or introduce yourself again.";
 
 /**
  * Times carry timezones, always (KYP, Jul 20 2026): a "3:00 PM"
@@ -201,8 +202,9 @@ export const SMS_TIMEZONE_LINE =
   "timezone (named), optionally alongside the business's. Never assume " +
   "they share the business's timezone. If no timezone was given to you " +
   "anywhere in this prompt, do not invent one to satisfy this rule: " +
-  "repeat the clock time without a zone, and do not claim the " +
-  "appointment is booked.";
+  "repeat the clock time without a zone. A booking that " +
+  "calendar_book_appointment already succeeded for is still confirmed, " +
+  "without adding a zone you were not given.";
 
 /**
  * Explicit fact for a business with no usable timezone (PR #2205).
@@ -213,15 +215,21 @@ export const SMS_TIMEZONE_LINE =
  * There is no contact timezone column on SMS contacts: "the texter's
  * timezone was not given" is this line's presence. A zone already named
  * in the conversation may still be repeated. It must not be guessed.
+ * This line does not defer the booking. It is injected on every turn
+ * with no timezone, including ones where calendar tools work and a
+ * booking just succeeded (Bugbot and Loupe on PR #2205). The
+ * team-confirm move stays in SMS_BOOKING_PICK_LINE, and only when
+ * calendar tools are unavailable.
  */
 export const SMS_UNKNOWN_TIMEZONE_LINE =
   "Timezone unknown: this business has no timezone on file, and you were " +
   "not given this texter's timezone. Do not guess a timezone, and do not " +
   "treat the clock in the date line as the appointment's timezone. You " +
-  "may repeat a clock time the texter picked without adding a zone. Do " +
-  "not claim the appointment is booked or confirmed unless " +
-  "calendar_book_appointment succeeded. Say someone from the team will " +
-  "confirm the time they picked.";
+  "may repeat a clock time without adding a zone. If " +
+  "calendar_book_appointment succeeded, confirm that booking without " +
+  "inventing a zone. Do not hand the booking to the team because the " +
+  "timezone is missing: the team-confirm move applies only when calendar " +
+  "tools are unavailable or no calendar is connected.";
 
 /**
  * Promised timing must still be ahead (Amy Laidlaw / Kolton Bottolfson,

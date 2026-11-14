@@ -168,7 +168,8 @@ describe("sms-duplicate-replies scenario 2 (booking pick after stateless reset)"
     // The honesty half is unchanged: never claim it is booked.
     expect(fixed).toContain("do not claim it is booked or confirmed");
     // And the restart escape hatches stay shut on this turn too.
-    expect(fixed).toContain("Do not offer other times");
+    expect(fixed).toContain("Do not offer other times on a pick that is still waiting for the team");
+    expect(fixed).toContain("After a genuine failure, offer only slots calendar_find_slots returned");
     expect(fixed).toContain("do not re-ask an intake question");
     expect(fixed).toContain("do not greet or introduce yourself again");
   });
