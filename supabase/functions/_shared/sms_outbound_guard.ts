@@ -176,6 +176,8 @@ async function readColumn(
 
 async function readPreferredLanguage(db: Db, businessId: string, phone: string): Promise<string | null> {
   try {
+    // contacts is a KEPT table: the purge leaves it central, and central is
+    // the write ingress, so a box read would only be a staler copy.
     const selected = db.from("contacts").select("preferred_language").eq("business_id", businessId);
     const filtered = typeof selected.eq === "function" ? selected.eq("customer_e164", phone) : selected;
     const pending = typeof filtered.limit === "function" ? filtered.limit(1) : filtered;
@@ -216,14 +218,24 @@ export async function leadThreadHasOptOutFooter(
   try {
     const vps = await edgeIsVpsReadMode(db, businessId);
     if (vps) {
+      // Same narrowing as the central arm. A plain limit misses the original
+      // STOP once later sends drop the footer, and a soft-deleted row must
+      // not count as a footer the contact still has.
       const rows = await edgeReadMovedRowsOrNull<{ body?: string | null }>(db, businessId, {
         table: "sms_outbound_log",
         columns: ["body"],
         filters: [
           { column: "business_id", op: "eq", value: businessId },
-          { column: "to_e164", op: "eq", value: phone }
+          { column: "to_e164", op: "eq", value: phone },
+          { column: "deleted_at", op: "is", value: null },
+          {
+            or: [
+              [{ column: "body", op: "ilike", value: "%Reply STOP%" }],
+              [{ column: "body", op: "ilike", value: "%Responde ALTO%" }]
+            ]
+          }
         ],
-        limit: 40
+        limit: 1
       });
       outbound = rows === null ? null : rows.map((row) => (typeof row.body === "string" ? row.body : ""));
     } else {

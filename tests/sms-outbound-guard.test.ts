@@ -349,23 +349,42 @@ describe("guardLeadOutboundSms", () => {
     expect(again).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
   });
 
-  it("reads a vps tenant's outbound log from the box", async () => {
+  it("reads a vps tenant's outbound log from the box, matching the opt-out phrase", async () => {
     const vpsId = "biz-vps-footer";
+    const seen: unknown[] = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({
-        ok: true,
-        json: async () => ({
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        seen.push(init?.body ? JSON.parse(init.body) : null);
+        return {
           ok: true,
-          rows: [{ body: "Hi. Reply STOP to opt out." }, { body: null }]
-        })
-      }))
+          json: async () => ({
+            ok: true,
+            rows: [{ body: "Hi. Reply STOP to opt out." }, { body: null }]
+          })
+        };
+      })
     );
     const vps = db({
       businesses: { data: { data_residency_mode: "vps" }, error: null },
       vps_gateway_tokens: { data: { token: "tok" }, error: null }
     });
     expect(await leadThreadHasOptOutFooter(vps, vpsId, "+15551212000")).toBe(true);
+    expect(seen[0]).toMatchObject({
+      table: "sms_outbound_log",
+      limit: 1,
+      filters: [
+        { column: "business_id", op: "eq", value: vpsId },
+        { column: "to_e164", op: "eq", value: "+15551212000" },
+        { column: "deleted_at", op: "is", value: null },
+        {
+          or: [
+            [{ column: "body", op: "ilike", value: "%Reply STOP%" }],
+            [{ column: "body", op: "ilike", value: "%Responde ALTO%" }]
+          ]
+        }
+      ]
+    });
     __clearEdgeResidencyModeCache();
     vi.stubGlobal(
       "fetch",
