@@ -37,8 +37,9 @@ pull request. Bugbot SUCCESS does not skip it and is not a substitute for
 the cursor-automerge gate. Loupe still runs when Bugbot is missing, NEUTRAL
 (including a spend-cap pause), failure, cancelled, timed_out, skipped, or
 action_required. `.github/workflows/lupe.yml` is that review (profile chill,
-max cost 2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.2`, which // pragma: allowlist secret
-enables Sonnet 5.5. Review, verify, and deep use
+max cost 2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.6`, which // pragma: allowlist secret
+enables Sonnet 5.5. The tag points at commit
+d65dd99036de5739cba651c61a10f48691e31ca3. Review, verify, and deep use
 `claude-sonnet-5-5`. Triage stays `claude-haiku-4-5`. Provider stays
 `anthropic`. A late Bugbot non-success dispatches from `lupe-bugbot-wake.yml`
 only when this head has no in-progress `lupe` check and no `loupe-reviewed`
@@ -62,6 +63,9 @@ a pull request head does not change the wake until that fix is on main.
 project over that default after the first chunk is billed. `pull_request`
 stays at 2. The projection is the first chunk's cost times the chunk count,
 so a cap under that projection stops the run before the remaining chunks.
+v0.2.2-nc.6 also compares a single chunk's actual cost to that same cap and
+fails the run when the chunk is over it. That check uses the existing caps.
+It does not raise them.
 Do not start a second lupe run to raise the cap. `lupe.yml` cancels the
 in-progress run, and `cursor-automerge.sh` treats that cancelled check as a
 non-success even when the later run succeeded. PR 2206 is the one exception
