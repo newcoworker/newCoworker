@@ -40,7 +40,10 @@ NONE, so an ordinary ~1% wobble could take a whole nightly red. It is the only
 live e2e file whose flakiness had no absorber. Deliberately not a bigger
 hammer: `e2e-nightly.yml` already retries the suite once, so a real regression
 still has to survive four attempts, and a genuine drift (wrong language most
-of the time) still fails.
+of the time) still fails. As of Nov 2026 the job is red only when that same
+test fails on both passes. A different test failing on the second pass is a
+flake in the job summary, not a red run. `retry: 1` still means the test has
+to miss twice inside one pass before that pass counts it.
 
 THE RATE IS BURSTY, which is the trap. Measured 2 fail / 6 runs around 22:30
 UTC, then 0 fail / 80 samples ninety minutes later. Do not conclude "fixed"

@@ -9,10 +9,13 @@ metadata:
 
 `tests/e2e/truly-branch-matrix.e2e.test.ts` walk `reply_after_second_nudge`
 flaked on nightlies 37358290395 (Oct 5), 38435655615 (Oct 13),
-38750259338 (Oct 15), and 40199485509 (Oct 25). The suite-level retry in
-`e2e-nightly.yml` does not absorb it: Oct 25 attempt 2 passed this file on
-the first pass and failed it on the re-run, with
+38750259338 (Oct 15), and 40199485509 (Oct 25). Before Nov 2026 the
+suite-level retry did not absorb it: Oct 25 attempt 2 passed this file on
+the first pass and failed it on the re-run, and the job went red on that
+second pass, with
 `expected [ 'gave_info', 'unclear' ] to include 'not_interested'`.
+The nightly now stays green unless the same test fails on both passes, and
+names the one-off in the job summary.
 Oct 15 classified the same reply `not_interested`, then `wants_a_call`.
 The coverage assertion at the bottom fails only because `reply3_continue`
 is covered solely by this walk.

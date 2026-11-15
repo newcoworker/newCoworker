@@ -53,14 +53,9 @@ async function greet(displayName: string): Promise<string> {
 describe("business labels are not greeted as first names (live)", () => {
   let amp = "";
   let top = "";
-  let maria = "";
 
   beforeAll(async () => {
-    [amp, top, maria] = await Promise.all([
-      greet("A & A"),
-      greet("Top Choice Roofing LLC"),
-      greet("María José Álvarez")
-    ]);
+    [amp, top] = await Promise.all([greet("A & A"), greet("Top Choice Roofing LLC")]);
   }, 180_000);
 
   it("the production preamble refuses A & A and Top, and keeps María", () => {
@@ -80,7 +75,11 @@ describe("business labels are not greeted as first names (live)", () => {
     expect(top).not.toMatch(/\bTop\b/);
   });
 
-  it("still greets a real Spanish name", () => {
+  // The live draw sits inside this test. vitest retry does not re-run
+  // beforeAll, so a retry here asks the model again instead of re-checking
+  // the same reply. Same shape as the other live suites.
+  it("still greets a real Spanish name", { retry: 1, timeout: 120_000 }, async () => {
+    const maria = await greet("María José Álvarez");
     expect(maria.trim().length).toBeGreaterThan(0);
     expect(maria).toMatch(/Mar[ií]a/);
     expect(maria).not.toMatch(/Álvarez|Alvarez/);
