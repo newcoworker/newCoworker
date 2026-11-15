@@ -2047,6 +2047,16 @@ describe("memberOffIds", () => {
     );
     expect([...off]).toEqual([]);
   });
+
+  it("falls back to the shared clock for a roster row without its own clock", () => {
+    const clock = { isoDate: "2026-10-20", weekday: "tue" as const, minutes: 600 };
+    const off = memberOffIds(
+      [{ member_id: "legacy", starts_on: "2026-10-20", ends_on: "2026-10-20" }],
+      [{ id: "legacy" }],
+      clock
+    );
+    expect([...off]).toEqual(["legacy"]);
+  });
 });
 
 describe("buildNowScope", () => {
