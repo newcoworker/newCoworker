@@ -360,7 +360,7 @@ export function currentCustomerTurn(customerText: string): string {
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
 const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|(?<!isn't )(?<!isn\u2019t )(?<!isn\u02BCt )(?<!aren't )(?<!aren\u2019t )(?<!aren\u02BCt )(?<!is not )(?<!are not )(?<!not )booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
 const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
@@ -376,7 +376,13 @@ export function customerTurnRequestsCalendarEmail(text: string): boolean {
  * object only as the noun phrase right after the claim verb ("I already
  * have a call", "a follow-up call"): a later callback ask ("can your
  * team call me") is not a booking (cursor/bugbot
- * call-claim-pattern-still-misfires). */
+ * call-claim-pattern-still-misfires). A negated "booking" verb is not
+ * the object either: "I already got the link, it isn't booking" reports
+ * a link failure, it does not claim a booking, so the "booking"
+ * alternative carries negative lookbehinds for isn't / aren't / is not /
+ * are not / not (product-owner isnt-booking-gap: without them the claim
+ * regex swallowed the failure phrase and the reply-level guard check
+ * never fired). */
 export function customerTurnClaimsExistingBooking(text: string): boolean {
   return EXISTING_BOOKING_CLAIM_RE.test(text);
 }
@@ -415,10 +421,15 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * reading. "didn't book" counts as well, erring fail-safe: "it
  * didn't book" is a failure report, and "I didn't book yet" keeping
  * the clock is an accepted over-check in the safe direction.
+ * "isn't booking" / "is not booking" and the plural "aren't" /
+ * "are not" forms are failures too (product-owner isnt-booking-gap):
+ * "booking" joins the isn't/not verb lists and "aren't" joins the
+ * contraction branches, since "they aren't booking" is the same
+ * failure report with a plural subject.
  */
 const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
 const LINK_FAILURE_RE =
-  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:working|loading|opening|loaded)\b|\bnot (?:working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
+  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\baren['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\bnot (?:booking|working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
 export function customerTurnAlreadyHasLink(text: string): boolean {
   return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
 }
