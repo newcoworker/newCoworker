@@ -24,6 +24,7 @@
 
 import { telnyxSendSms } from "./telnyx_sms_compliance.ts";
 import { gsmSafeSmsText } from "./ai_flows/compliance.ts";
+import { guardLeadOutboundSms } from "./sms_outbound_guard.ts";
 import { resolveRcsAgentId } from "./channel_settings.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "./cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
@@ -244,7 +245,21 @@ async function dispatchOne(
 
     // Metered on the normalized body so the units charged describe the bytes
     // that go on the wire, not the ones the model happened to type.
-    const outboundBody = dispatchBody(row);
+    // Owner-typed rows stay verbatim. Model-written rows get the shared
+    // once-per-thread footer, and a cut-off sentence is not sent.
+    let outboundBody = dispatchBody(row);
+    if (row.created_by === "sms_coworker" || row.created_by === "warm_call_followup") {
+      const guarded = await guardLeadOutboundSms(supabase, {
+        businessId: row.business_id,
+        toE164: row.to_e164,
+        body: outboundBody
+      });
+      if (!guarded.ok) {
+        console.warn("scheduled sms looks cut off and was not sent", row.id, guarded.reason);
+        return await fail(`incomplete_sms:${guarded.reason}`);
+      }
+      outboundBody = guarded.text;
+    }
     const scheduledUnits =
       smsTextUnits(outboundBody) * smsDestinationMultiplier(smsDestinationCountry(row.to_e164));
     const { data: reserveRaw, error: reserveErr } = await supabase.rpc(

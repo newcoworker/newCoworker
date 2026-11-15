@@ -564,7 +564,12 @@ describe("deliverWarmCallSummary", () => {
       meter
     });
     expect(generate).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "gemini-3.5-flash-lite", apiKey: "key-1", thinkingLevel: "low" })
+      expect.objectContaining({
+        model: "gemini-3.5-flash-lite",
+        apiKey: "key-1",
+        thinkingLevel: "minimal",
+        maxOutputTokens: 1024
+      })
     );
     expect(meter).toHaveBeenCalledWith(
       expect.objectContaining({ surface: "warm_call_lead_followup", outputChars: "Hi Ada, it is Brian.".length })
@@ -576,6 +581,118 @@ describe("deliverWarmCallSummary", () => {
     else process.env.TELNYX_API_KEY = prevTelnyx;
     if (prevModel === undefined) delete process.env.GEMINI_CALL_SUMMARY_MODEL;
     else process.env.GEMINI_CALL_SUMMARY_MODEL = prevModel;
+  });
+
+  it("retries a cut-off rewrite once, then keeps a complete second draft", async () => {
+    process.env.GOOGLE_API_KEY = "key-1";
+    delete process.env.GEMINI_CALL_SUMMARY_MODEL;
+    const generate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: "Hi Camalott, I tried reaching you earlier, but my call went",
+        usage: { promptTokens: 10, outputTokens: 396 }
+      })
+      .mockResolvedValueOnce({
+        text: "Hi Camalott, I tried you earlier and the call went to voicemail. Call or text me back anytime.",
+        usage: { promptTokens: 10, outputTokens: 40 },
+        finishReason: "STOP"
+      });
+    const meter = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      const text = await opts.rewrite?.("prompt");
+      expect(text).toContain("voicemail");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call lead follow-up rewrite was cut off, trying once more",
+      expect.objectContaining({ finishReason: null })
+    );
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  it("gives up after a second cut-off rewrite and uses the generic note", async () => {
+    process.env.GOOGLE_API_KEY = "key-1";
+    const generate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: "Hi Tom, I called earlier.",
+        usage: { promptTokens: 4, outputTokens: 396 },
+        finishReason: "MAX_TOKENS"
+      })
+      .mockResolvedValueOnce({
+        text: "Hi Tom, I called earlier.",
+        usage: { promptTokens: 4, outputTokens: 20 },
+        finishReason: "LENGTH"
+      });
+    const meter = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      await expect(opts.rewrite?.("prompt")).rejects.toThrow("incomplete_sms");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call lead follow-up rewrite was still cut off, using the generic note",
+      expect.objectContaining({ finishReason: "LENGTH" })
+    );
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  it("logs a null finish reason when a second dangling rewrite has none", async () => {
+    process.env.GOOGLE_API_KEY = "key-1";
+    const generate = vi.fn().mockResolvedValue({
+      text: "Hi Tom, I am",
+      usage: { promptTokens: 2, outputTokens: 8 }
+    });
+    const meter = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      await expect(opts.rewrite?.("prompt")).rejects.toThrow("incomplete_sms");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call lead follow-up rewrite was still cut off, using the generic note",
+      expect.objectContaining({ finishReason: null })
+    );
+    delete process.env.GOOGLE_API_KEY;
   });
 
   it("uses the summary model override and the GEMINI_API_KEY fallback", async () => {

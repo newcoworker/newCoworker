@@ -1,0 +1,448 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { STOP_SUFFIX, STOP_SUFFIX_ES } from "../supabase/functions/_shared/ai_flows/compliance";
+import { __clearEdgeResidencyModeCache } from "../supabase/functions/_shared/residency";
+import {
+  applyLeadOptOutFooter,
+  bodyHasOptOutInstruction,
+  guardLeadOutboundSms,
+  isSmsControlToken,
+  leadThreadHasOptOutFooter,
+  smsBodyIncompleteReason,
+  stripTrailingOptOutFooter
+} from "../supabase/functions/_shared/sms_outbound_guard";
+
+const CAMALOTT_RAW = "Hi Camalott, I tried reaching you earlier, but my call went";
+const CAMALOTT_SENT = `${CAMALOTT_RAW} Reply STOP to opt out.`;
+const TOM_RAW = "Hi Tom, I am Brian from North. I am";
+const TOM_SENT = `${TOM_RAW} Reply STOP to opt out.`;
+
+type ReadResult = { data: unknown; error: { message: string } | null };
+
+function chain(result: ReadResult | "throw") {
+  const settle = () => {
+    if (result === "throw") throw new Error("down");
+    return result;
+  };
+  const api = {
+    select() {
+      return api;
+    },
+    eq() {
+      return api;
+    },
+    is() {
+      return api;
+    },
+    or() {
+      return api;
+    },
+    not() {
+      return api;
+    },
+    order() {
+      return api;
+    },
+    limit() {
+      const run = () => Promise.resolve().then(settle);
+      return {
+        then(onFulfilled: (value: ReadResult) => unknown, onRejected?: (reason: unknown) => unknown) {
+          return run().then(onFulfilled, onRejected);
+        },
+        maybeSingle() {
+          return run();
+        }
+      };
+    },
+    maybeSingle() {
+      return Promise.resolve().then(settle);
+    }
+  };
+  return api;
+}
+
+function db(tables: Record<string, ReadResult | "throw">) {
+  return {
+    from(table: string) {
+      return chain(tables[table] ?? { data: [], error: null });
+    }
+  };
+}
+
+afterEach(() => {
+  __clearEdgeResidencyModeCache();
+  vi.unstubAllGlobals();
+});
+
+describe("the two HQ follow-ups are refused", () => {
+  it("treats Camalott's cut-off voicemail text as unfinished, with or without the footer glued on", () => {
+    expect(smsBodyIncompleteReason(CAMALOTT_RAW)).toBe("dangling_word");
+    expect(smsBodyIncompleteReason(CAMALOTT_SENT)).toBe("dangling_word");
+    expect(stripTrailingOptOutFooter(CAMALOTT_SENT)).toBe(CAMALOTT_RAW);
+  });
+
+  it("treats Tom's cut-off introduction as unfinished, with or without the footer glued on", () => {
+    expect(smsBodyIncompleteReason(TOM_RAW)).toBe("dangling_word");
+    expect(smsBodyIncompleteReason(TOM_SENT)).toBe("dangling_word");
+    expect(stripTrailingOptOutFooter(TOM_SENT)).toBe(TOM_RAW);
+  });
+
+  it("keeps a finished first text and a casual text", () => {
+    const first = "Hi Camalott, this is Brian from North. Thanks for your interest! Reply STOP to opt out.";
+    expect(smsBodyIncompleteReason(first)).toBeNull();
+    expect(smsBodyIncompleteReason("On my way")).toBeNull();
+    expect(smsBodyIncompleteReason("the run kept going")).toBeNull();
+    expect(smsBodyIncompleteReason("see you then")).toBeNull();
+    expect(smsBodyIncompleteReason("thank you")).toBeNull();
+    expect(smsBodyIncompleteReason("Count me in")).toBeNull();
+    expect(smsBodyIncompleteReason("Sounds good, I'm in")).toBeNull();
+    expect(smsBodyIncompleteReason("Thanks.")).toBeNull();
+    expect(smsBodyIncompleteReason("See you then…")).toBeNull();
+    expect(smsBodyIncompleteReason("Y")).toBeNull();
+    expect(smsBodyIncompleteReason("Hold on,")).toBe("dangling_punctuation");
+    expect(smsBodyIncompleteReason("One more thing -")).toBe("dangling_punctuation");
+    expect(smsBodyIncompleteReason("Reply STOP to opt out.")).toBe("empty");
+  });
+});
+
+describe("the footer is added once per thread", () => {
+  it("appends on the first text and strips it from a later one", () => {
+    expect(applyLeadOptOutFooter("See you tomorrow.", { alreadyOnThread: false })).toBe(
+      `See you tomorrow. ${STOP_SUFFIX}`
+    );
+    expect(
+      applyLeadOptOutFooter(`See you tomorrow. ${STOP_SUFFIX}`, { alreadyOnThread: true })
+    ).toBe("See you tomorrow.");
+    expect(
+      applyLeadOptOutFooter("Hasta manana.", { alreadyOnThread: false, locale: "es" })
+    ).toBe(`Hasta manana. ${STOP_SUFFIX_ES}`);
+    expect(
+      applyLeadOptOutFooter(`Hasta manana. ${STOP_SUFFIX_ES}`, { alreadyOnThread: true, locale: "es" })
+    ).toBe("Hasta manana.");
+  });
+
+  it("does not rewrite a control token or an empty body", () => {
+    expect(isSmsControlToken("Y")).toBe(true);
+    expect(isSmsControlToken("1")).toBe(true);
+    expect(isSmsControlToken("OK")).toBe(true);
+    expect(isSmsControlToken("Hi")).toBe(false);
+    expect(isSmsControlToken("Yes")).toBe(false);
+    expect(isSmsControlToken("Sure")).toBe(false);
+    expect(isSmsControlToken("Hi.")).toBe(false);
+    expect(isSmsControlToken("Hello")).toBe(false);
+    expect(isSmsControlToken("Hi there")).toBe(false);
+    expect(isSmsControlToken("")).toBe(false);
+    expect(
+      applyLeadOptOutFooter("Come stop by tomorrow. Reply STOP to opt out.", { alreadyOnThread: false })
+    ).toBe("Come stop by tomorrow. Reply STOP to opt out.");
+    expect(applyLeadOptOutFooter("Can we stop by tomorrow?", { alreadyOnThread: false })).toBe(
+      "Can we stop by tomorrow? Reply STOP to opt out."
+    );
+    expect(
+      applyLeadOptOutFooter("I already said reply STOP if you need to, see you tomorrow.", {
+        alreadyOnThread: false
+      })
+    ).toBe("I already said reply STOP if you need to, see you tomorrow.");
+    expect(applyLeadOptOutFooter("Hi", { alreadyOnThread: false })).toBe(
+      "Hi Reply STOP to opt out."
+    );
+    expect(applyLeadOptOutFooter("Yes", { alreadyOnThread: false })).toBe(
+      "Yes Reply STOP to opt out."
+    );
+    expect(applyLeadOptOutFooter("Y", { alreadyOnThread: false })).toBe("Y");
+    expect(applyLeadOptOutFooter("   ", { alreadyOnThread: false })).toBe("");
+  });
+
+  it("recognizes an opt-out instruction and leaves ordinary Spanish alone", () => {
+    expect(bodyHasOptOutInstruction("Reply STOP to opt out.")).toBe(true);
+    expect(bodyHasOptOutInstruction("Responde ALTO para cancelar.")).toBe(true);
+    expect(bodyHasOptOutInstruction("Responda STOP para cancelar.")).toBe(true);
+    expect(bodyHasOptOutInstruction("Responde STOP para cancelar.")).toBe(true);
+    expect(bodyHasOptOutInstruction("un costo muy alto")).toBe(false);
+    expect(stripTrailingOptOutFooter("I need to stop by tomorrow.")).toBe("I need to stop by tomorrow.");
+    expect(stripTrailingOptOutFooter("Hasta manana. Responda STOP para cancelar.")).toBe("Hasta manana.");
+    expect(stripTrailingOptOutFooter("Hasta manana. Responde STOP para cancelar.")).toBe("Hasta manana.");
+  });
+});
+
+describe("guardLeadOutboundSms", () => {
+  const biz = "biz-footer";
+
+  it("refuses the cut-off bodies before it looks at history", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: CAMALOTT_SENT
+    });
+    expect(out).toEqual({ ok: false, reason: "dangling_word" });
+  });
+
+  it("appends the footer when the thread has no earlier instruction", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "See you tomorrow."
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+
+  it("strips the footer when an earlier text already carried it", async () => {
+    const out = await guardLeadOutboundSms(
+      db({
+        sms_outbound_log: {
+          data: [{ body: "Hi. Reply STOP to opt out." }, { body: null }],
+          error: null
+        }
+      }),
+      { businessId: biz, toE164: "+15551212000", body: `See you tomorrow. ${STOP_SUFFIX}` }
+    );
+    expect(out).toEqual({ ok: true, text: "See you tomorrow." });
+  });
+
+  it("counts an assistant reply as an earlier instruction", async () => {
+    const out = await guardLeadOutboundSms(
+      db({
+        sms_inbound_jobs: {
+          data: { assistant_reply_text: "Responde ALTO para cancelar." },
+          error: null
+        }
+      }),
+      { businessId: biz, toE164: "+15551212000", body: "Claro.", locale: "es" }
+    );
+    expect(out).toEqual({ ok: true, text: "Claro." });
+  });
+
+  it("uses the contact language when the caller does not pass one", async () => {
+    const out = await guardLeadOutboundSms(
+      db({
+        contacts: { data: [{ preferred_language: "es" }], error: null }
+      }),
+      { businessId: biz, toE164: "+15551212000", body: "Hasta manana." }
+    );
+    expect(out).toEqual({ ok: true, text: `Hasta manana. ${STOP_SUFFIX_ES}` });
+  });
+
+  it("leaves the body unchanged when history cannot be read", async () => {
+    const out = await guardLeadOutboundSms(
+      db({ sms_outbound_log: "throw" }),
+      { businessId: biz, toE164: "+15551212000", body: "See you tomorrow." }
+    );
+    expect(out).toEqual({ ok: true, text: "See you tomorrow." });
+    const erred = await guardLeadOutboundSms(
+      db({ sms_inbound_jobs: { data: null, error: { message: "nope" } } }),
+      { businessId: biz, toE164: "+15551212000", body: "See you tomorrow." }
+    );
+    expect(erred).toEqual({ ok: true, text: "See you tomorrow." });
+  });
+
+  it("returns the trimmed body when there is no recipient", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "   ",
+      body: "  See you tomorrow.  "
+    });
+    expect(out).toEqual({ ok: true, text: "See you tomorrow." });
+  });
+
+  it("appends for a group only when every recipient is new, and strips when every one has the footer", async () => {
+    const fresh = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: ["+15551110000", "+15552220000"],
+      body: "Hello both."
+    });
+    expect(fresh).toEqual({ ok: true, text: `Hello both. ${STOP_SUFFIX}` });
+    const known = await guardLeadOutboundSms(
+      db({
+        sms_outbound_log: { data: [{ body: "Hi. Reply STOP to opt out." }], error: null }
+      }),
+      {
+        businessId: biz,
+        toE164: ["+15551110000", "+15552220000"],
+        body: `Hello both. ${STOP_SUFFIX}`
+      }
+    );
+    expect(known).toEqual({ ok: true, text: "Hello both." });
+  });
+
+  it("leaves a group body unchanged when one recipient's history cannot be read", async () => {
+    let calls = 0;
+    const flaky = {
+      from(table: string) {
+        if (table === "sms_outbound_log") {
+          calls += 1;
+          return chain(calls === 1 ? "throw" : { data: [], error: null });
+        }
+        return chain({ data: [], error: null });
+      }
+    };
+    const out = await guardLeadOutboundSms(flaky, {
+      businessId: biz,
+      toE164: ["+15551110000", "+15552220000"],
+      body: "Hello both."
+    });
+    expect(out).toEqual({ ok: true, text: "Hello both." });
+  });
+
+  it("reads history from a thenable client and a thrown non-Error", async () => {
+    const thenable = {
+      then(onFulfilled: (value: ReadResult) => unknown) {
+        return Promise.resolve({ data: [{ body: "" }], error: null }).then(onFulfilled);
+      }
+    };
+    const bare = {
+      from() {
+        return { select: () => ({ eq: () => thenable }) };
+      }
+    };
+    expect(await leadThreadHasOptOutFooter(bare, "biz-thenable", "+15551212000")).toBe(false);
+    const stringThrow = {
+      from() {
+        return {
+          select() {
+            return this;
+          },
+          eq() {
+            return this;
+          },
+          limit() {
+            return Promise.reject("boom");
+          }
+        };
+      }
+    };
+    expect(await leadThreadHasOptOutFooter(stringThrow, "biz-string-throw", "+15551212000")).toBeNull();
+  });
+
+  it("reads a preferred language stored as one object", async () => {
+    const out = await guardLeadOutboundSms(
+      db({ contacts: { data: { preferred_language: "en" }, error: null } }),
+      { businessId: "biz-en-object", toE164: "+15551212000", body: "See you tomorrow." }
+    );
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+
+  it("answers null when the phone or business is blank, and false when nothing was sent", async () => {
+    expect(await leadThreadHasOptOutFooter(db({}), "  ", "+1555")).toBeNull();
+    expect(await leadThreadHasOptOutFooter(db({}), biz, "  ")).toBeNull();
+    expect(await leadThreadHasOptOutFooter(db({}), biz, "+15551212000")).toBe(false);
+  });
+
+  it("reads a single history row and a maybeSingle client", async () => {
+    const single = db({
+      sms_outbound_log: { data: { body: "Reply STOP to opt out." }, error: null }
+    });
+    expect(await leadThreadHasOptOutFooter(single, biz, "+15551212000")).toBe(true);
+    const maybe = {
+      from() {
+        const once = { maybeSingle: () => Promise.resolve({ data: null, error: null }) };
+        return { select: () => ({ eq: () => once }) };
+      }
+    };
+    expect(await leadThreadHasOptOutFooter(maybe, "biz-maybe", "+15551212000")).toBe(false);
+    const preferred = await guardLeadOutboundSms(maybe, {
+      businessId: "biz-maybe-lang",
+      toE164: "+15551212000",
+      body: "See you tomorrow."
+    });
+    expect(preferred).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+
+  it("treats a missing result and a contact-language miss as unknown language, English footer", async () => {
+    const empty = {
+      from(table: string) {
+        if (table === "contacts") return chain({ data: [{ preferred_language: "fr" }], error: null });
+        if (table === "sms_outbound_log") return chain({ data: null, error: null });
+        return chain({ data: [], error: null });
+      }
+    };
+    const out = await guardLeadOutboundSms(empty, {
+      businessId: "biz-lang",
+      toE164: "+15551212000",
+      body: "See you tomorrow."
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+    const thrown = {
+      from(table: string) {
+        if (table === "contacts") return chain("throw");
+        return chain({ data: [], error: null });
+      }
+    };
+    const again = await guardLeadOutboundSms(thrown, {
+      businessId: "biz-lang-2",
+      toE164: "+15551212000",
+      body: "See you tomorrow."
+    });
+    expect(again).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+
+  it("reads a vps tenant's outbound log from the box, matching the opt-out phrase", async () => {
+    const vpsId = "biz-vps-footer";
+    const seen: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        seen.push(init?.body ? JSON.parse(init.body) : null);
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            rows: [{ body: "Hi. Reply STOP to opt out." }, { body: null }]
+          })
+        };
+      })
+    );
+    const vps = db({
+      businesses: { data: { data_residency_mode: "vps" }, error: null },
+      vps_gateway_tokens: { data: { token: "tok" }, error: null }
+    });
+    expect(await leadThreadHasOptOutFooter(vps, vpsId, "+15551212000")).toBe(true);
+    expect(seen[0]).toMatchObject({
+      table: "sms_outbound_log",
+      limit: 1,
+      filters: [
+        { column: "business_id", op: "eq", value: vpsId },
+        { column: "to_e164", op: "eq", value: "+15551212000" },
+        { column: "deleted_at", op: "is", value: null },
+        {
+          or: [
+            [{ column: "body", op: "ilike", value: "%Reply STOP%" }],
+            [{ column: "body", op: "ilike", value: "%Responde ALTO%" }],
+            [{ column: "body", op: "ilike", value: "%Responda STOP%" }],
+            [{ column: "body", op: "ilike", value: "%Responde STOP%" }]
+          ]
+        }
+      ]
+    });
+    __clearEdgeResidencyModeCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ ok: true, rows: { map() { throw "boom"; } } })
+      }))
+    );
+    const badRows = db({
+      businesses: { data: { data_residency_mode: "vps" }, error: null },
+      vps_gateway_tokens: { data: { token: "tok" }, error: null }
+    });
+    expect(await leadThreadHasOptOutFooter(badRows, "biz-vps-bad-rows", "+15551212000")).toBeNull();
+    __clearEdgeResidencyModeCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ ok: true, rows: 1 })
+      }))
+    );
+    const thrownRows = db({
+      businesses: { data: { data_residency_mode: "vps" }, error: null },
+      vps_gateway_tokens: { data: { token: "tok" }, error: null }
+    });
+    expect(await leadThreadHasOptOutFooter(thrownRows, "biz-vps-throw-rows", "+15551212000")).toBeNull();
+    __clearEdgeResidencyModeCache();
+    const down = db({
+      businesses: { data: { data_residency_mode: "vps" }, error: null },
+      vps_gateway_tokens: "throw"
+    });
+    expect(await leadThreadHasOptOutFooter(down, "biz-vps-down", "+15551212000")).toBeNull();
+  });
+});

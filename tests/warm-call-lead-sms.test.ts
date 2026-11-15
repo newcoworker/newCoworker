@@ -285,6 +285,34 @@ describe("sendWarmCallLeadFollowUp", () => {
     });
   });
 
+  it("does not repeat the footer, and does not send Camalott's cut-off rewrite", async () => {
+    const { db } = harness({
+      tables: {
+        sms_outbound_log: {
+          data: [{ body: "Hi Camalott, this is Brian from North. Reply STOP to opt out." }],
+          error: null
+        }
+      }
+    });
+    const fetchImpl = vi.fn(okFetch());
+    const result = await sendWarmCallLeadFollowUp(
+      db,
+      args({
+        leadFirst: "Camalott",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        summary:
+          "The call went to a voicemail system indicating the number was not available, and no business was discussed.",
+        rewrite: async () => "Hi Camalott, I tried reaching you earlier, but my call went"
+      })
+    );
+    expect(result).toEqual({ status: "sent" });
+    const body = JSON.parse((fetchImpl.mock.calls[0][1] as RequestInit).body as string).text as string;
+    expect(body).toContain("just tried you");
+    expect(body).not.toContain("my call went");
+    expect(body).not.toContain("Reply STOP");
+    expect(body).not.toContain("http");
+  });
+
   it("sends from the profile or a stored name when the roster does not", async () => {
     const profile = harness({
       tables: {

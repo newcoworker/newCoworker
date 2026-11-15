@@ -97,6 +97,13 @@ export function ownerOperatorRetryDisposition(
     return "fallback";
   }
   if (lastError === OWNER_OPERATOR_OVER_CAP_MARKER) return "over_cap";
+  // A cut-off owner reply is not a reason to run the operator again. The
+  // first turn may already have committed tools. The worker dead-letters
+  // that job; if one is still pending with this marker, stay on the
+  // fallback persona.
+  if (typeof lastError === "string" && lastError.startsWith("incomplete_sms:")) {
+    return "fallback";
+  }
   return "run";
 }
 
