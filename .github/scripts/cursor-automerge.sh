@@ -2,7 +2,8 @@
 # Squash-merge a Cloud Agent PR only when the repo merge policy is satisfied.
 #
 # Cloud Agent PRs are opened as the human who started the run (not cursor[bot]),
-# on a branch named `cursor/...`. Dependabot's automerge keys on the bot author
+# on a branch whose name starts with a prefix in AUTOMERGE_BRANCH_PREFIXES
+# (cursor/ and muse/ today). Dependabot's automerge keys on the bot author
 # and a label; that cannot see these PRs. This script is the same strict gate
 # plus two extras Dependabot does not need:
 #   - Loupe (the lupe check) must have concluded SUCCESS. That Anthropic
@@ -19,15 +20,59 @@
 #
 # Drafts are skipped: that is the hold. Convert back to draft to stop a merge.
 # Fork PRs are skipped: workflow_run / check_run run with a write token.
+# A pull request whose base is not DEFAULT_BRANCH is skipped. Stacked PRs
+# qualify again after the base merges and GitHub retargets them (or the
+# branch is rebased) onto the default branch. The same gates then apply.
 # Expected env: GH_TOKEN, REPO, EVENT_NAME, HEAD_SHA, HEAD_BRANCH.
 # POLL_SECONDS defaults to 30 (the documented two-poll gap); tests set 0.
 # MERGE_RETRY_SLEEP defaults to attempt*5; tests set 0.
+# AUTOMERGE_BRANCH_PREFIXES is the only prefix allowlist. An unset value
+# defaults to "cursor/ muse/". An explicit empty value matches nothing.
+# Each entry must end with / so muse/ does not match museum/.
 set -euo pipefail
 
 POLL_SECONDS="${POLL_SECONDS:-30}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
+# ${var-default} keeps an explicit empty string empty. ${var:-default} would
+# silently restore the default and merge branches the operator meant to stop.
+AUTOMERGE_BRANCH_PREFIXES="${AUTOMERGE_BRANCH_PREFIXES-cursor/ muse/}"
+DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+
+# Fail closed before any merge decision. An entry without a trailing slash
+# would match a longer name (muse matching museum).
+validate_automerge_prefixes() {
+  local prefix
+  local saw=0
+  for prefix in $AUTOMERGE_BRANCH_PREFIXES; do
+    saw=1
+    case "$prefix" in
+      */) ;;
+      *)
+        echo "AUTOMERGE_BRANCH_PREFIXES entry '$prefix' must end with / so it cannot match a longer branch name."
+        exit 1
+        ;;
+    esac
+  done
+  if [ "$saw" -eq 0 ]; then
+    echo "AUTOMERGE_BRANCH_PREFIXES is empty; refusing to match any branch."
+    exit 1
+  fi
+}
+
+# True when head_ref starts with one allowlisted prefix.
+head_matches_automerge_prefix() {
+  local head_ref="$1"
+  local prefix
+  [ -n "$head_ref" ] || return 1
+  for prefix in $AUTOMERGE_BRANCH_PREFIXES; do
+    case "$head_ref" in
+      "$prefix"*) return 0 ;;
+    esac
+  done
+  return 1
+}
 
 # True when the pull request is already merged. A GITHUB_TOKEN merge does
 # not emit a push, so the caller must still dispatch CI on main.
@@ -105,8 +150,8 @@ stack_merge() {
   meta=$(gh pr view "$pr" --repo "$REPO" --json baseRefName,headRefOid)
   base=$(printf '%s' "$meta" | jq -r '.baseRefName // empty')
   sha=$(printf '%s' "$meta" | jq -r '.headRefOid // empty')
-  if [ "$base" != "main" ]; then
-    echo "PR #$pr is based on ${base:-<unknown>}, not main. Refusing the async merge: it would also land the open pull requests below this one without their own gate."
+  if [ "$base" != "$DEFAULT_BRANCH" ]; then
+    echo "PR #$pr is based on ${base:-<unknown>}, not ${DEFAULT_BRANCH}. Refusing the async merge: it would also land the open pull requests below this one without their own gate."
     return 1
   fi
   if ! body=$(gh api --method PUT \
@@ -209,26 +254,36 @@ dispatch_main_ci() {
 gate_reasons() {
   local pr="$1"
   AI_REVIEWER=""
-  local pr_json cur_sha state is_draft head_ref merge_state
+  local pr_json cur_sha state is_draft head_ref base_ref merge_state
   local checks filtered incomplete not_success bugbot lupe lupe_ok
   local status_json status_total status_state unresolved
 
   pr_json=$(gh pr view "$pr" --repo "$REPO" \
-    --json headRefOid,headRefName,state,isDraft,mergeStateStatus,isCrossRepository)
+    --json headRefOid,headRefName,baseRefName,state,isDraft,mergeStateStatus,isCrossRepository)
   cur_sha=$(echo "$pr_json"     | jq -r '.headRefOid')
   state=$(echo "$pr_json"       | jq -r '.state')
   is_draft=$(echo "$pr_json"    | jq -r '.isDraft')
   head_ref=$(echo "$pr_json"    | jq -r '.headRefName')
+  base_ref=$(echo "$pr_json"    | jq -r '.baseRefName // empty')
   merge_state=$(echo "$pr_json" | jq -r '.mergeStateStatus')
   is_cross=$(echo "$pr_json"    | jq -r '.isCrossRepository')
 
   [ "$state" = "OPEN" ]     || { echo "PR #$pr is $state"; return 0; }
   [ "$is_draft" = "false" ] || { echo "PR #$pr is a draft"; return 0; }
   [ "$is_cross" = "false" ] || { echo "PR #$pr is from a fork (isCrossRepository=$is_cross)"; return 0; }
-  case "$head_ref" in
-    cursor/*) ;;
-    *) echo "PR #$pr head is $head_ref, not cursor/"; return 0 ;;
-  esac
+  if ! head_matches_automerge_prefix "$head_ref"; then
+    echo "PR #$pr head is $head_ref, not an automerge branch (prefixes: ${AUTOMERGE_BRANCH_PREFIXES})"
+    return 0
+  fi
+  # Stacked PRs target another pull request, not the default branch. Merging
+  # one from here would land work that has not passed this gate on its own,
+  # or would land it before its base exists on the default branch. After the
+  # base merges, GitHub retargets this PR (or a rebase does) and the next
+  # sweep evaluates it normally.
+  if [ "$base_ref" != "$DEFAULT_BRANCH" ]; then
+    echo "PR #$pr is based on ${base_ref:-<unknown>}, not ${DEFAULT_BRANCH}. Skipping: a pull request whose base is not the default branch is not auto-merged. It qualifies again after that base merges and GitHub retargets this PR onto ${DEFAULT_BRANCH} (or the branch is rebased there)."
+    return 0
+  fi
 
   if [ -n "${HEAD_SHA:-}" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
     if [ "$cur_sha" != "$HEAD_SHA" ]; then
@@ -352,12 +407,21 @@ evaluate_pr() {
   dispatch_main_ci
 }
 
+validate_automerge_prefixes
+
 PR_NUMBERS=""
 case "$EVENT_NAME" in
   schedule|workflow_dispatch)
-    PR_NUMBERS=$(gh pr list --repo "$REPO" --state open --limit 100 \
-      --json number,headRefName,isDraft \
-      --jq '.[] | select((.headRefName | startswith("cursor/")) and (.isDraft == false)) | .number')
+    list_json=$(gh pr list --repo "$REPO" --state open --limit 100 \
+      --json number,headRefName,isDraft)
+    PR_NUMBERS=""
+    while IFS=$'\t' read -r number head_ref is_draft; do
+      [ -n "$number" ] || continue
+      [ "$is_draft" = "false" ] || continue
+      if head_matches_automerge_prefix "$head_ref"; then
+        PR_NUMBERS="${PR_NUMBERS}${PR_NUMBERS:+ }${number}"
+      fi
+    done < <(printf '%s\n' "$list_json" | jq -r '.[] | [.number, .headRefName, (.isDraft | tostring)] | @tsv')
     echo "Sweep: considering PR(s): ${PR_NUMBERS:-<none>}"
     ;;
   *)

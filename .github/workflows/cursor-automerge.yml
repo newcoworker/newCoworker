@@ -2,8 +2,10 @@ name: Cursor auto-merge
 
 # Squash-merges a Cloud Agent PR once the repo merge policy is satisfied.
 # Companion to dependabot-automerge.yml. Cloud Agent PRs are opened as the
-# human who started the run, on a `cursor/` branch, so the Dependabot author
-# + label gate cannot see them.
+# human who started the run, on a head branch in AUTOMERGE_BRANCH_PREFIXES
+# (cursor/ and muse/ today, in .github/scripts/cursor-automerge.sh), so the
+# Dependabot author + label gate cannot see them. That script is the only
+# prefix allowlist. This workflow does not repeat it.
 #
 # Extra gates Dependabot does not use:
 #   - Loupe (the lupe check) must conclude SUCCESS. That Anthropic review
@@ -23,6 +25,11 @@ name: Cursor auto-merge
 # status (Vercel), schedule, plus check_run so a Bugbot completion or a
 # lupe SUCCESS that lands after the last Actions job still re-evaluates.
 # Re-checking after Bugbot SUCCESS is not approval by itself.
+#
+# workflow_run is not filtered by branch prefix. The script skips a head
+# that is not on AUTOMERGE_BRANCH_PREFIXES, and it skips a pull request
+# whose base is not the default branch. Adding a prefix is one line in
+# the script, not a second conditional here.
 
 on:
   workflow_run:
@@ -48,8 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     if: >-
       (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.event == 'pull_request' &&
-       startsWith(github.event.workflow_run.head_branch, 'cursor/')) ||
+       github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'check_run' &&
        github.event.check_run.conclusion == 'success' &&
        (github.event.check_run.name == 'Cursor Bugbot' ||
@@ -74,5 +80,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EXCLUDE_CHECKS: '["label-dependabot","auto-merge","cursor-auto-merge","lupe-bugbot-wake"]'
         run: bash .github/scripts/cursor-automerge.sh

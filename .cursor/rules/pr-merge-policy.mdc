@@ -67,14 +67,17 @@ again.
 ## Cloud Agent PRs merge themselves
 
 `.github/workflows/cursor-automerge.yml` squash-merges a ready (non-draft)
-`cursor/` PR when this policy is satisfied, including lupe SUCCESS.
+PR whose head branch starts with a prefix in `AUTOMERGE_BRANCH_PREFIXES`
+(`cursor/` and `muse/` today, in `.github/scripts/cursor-automerge.sh`)
+when this policy is satisfied, including lupe SUCCESS.
 Bugbot SUCCESS is not a substitute (the ruleset omits Bugbot so
-Dependabot is not deadlocked). Cloud
+Dependabot is not deadlocked). A pull request whose base is not the
+default branch is skipped until it targets that branch. Cloud
 Agents must not stop to ask for a merge, and must not stop the task at
 "PR opened." Mark the PR ready and keep working: fix Bugbot or Loupe findings,
 watch the push-to-main run, do post-merge steps. The Action is the merge.
 A GITHUB_TOKEN merge does not emit a push event, so the Action then
 dispatches CI on main (`workflow_dispatch`) which is what applies
 migrations and deploys production. Convert back to draft to hold. Forks
-are skipped. Human-authored PRs that are not on a `cursor/` branch still
+are skipped. Human-authored PRs that are not on an allowlisted branch still
 squash-merge by hand.
