@@ -34,3 +34,5 @@ Near-duplicate inbound texts from the same contact within 5 seconds (`9 ok` and 
 Do not text or email Tiffany, James, or Elizabeth about this. No KYP oneshot.
 
 Nov 15 2026 nightly (`voice-tools.e2e.test.ts`, run 43735803185): the caller confirmed 10:00Z and the model booked offered slot 13:00Z. `bookingSlotDecision` refuses that write. The voice bridge keeps the latest `calendar_find_slots` menu (`rememberOfferedSlots`) and the caller's words, and returns `unconfirmed_slot` before the book HTTP call. One offered slot, with no conflicting confirmation, still books. The voice bridge copy of the pure module changed, so the voice bridge needs a redeploy. Do not redeploy without Brian's approval.
+
+`bookCalendarAppointment` runs the same decision when the caller passes `slotOffer`. Website chat and Messenger pass the menu from the turn. SMS Rowboat has no thread on the webhook, so it loads the recent inbound texts and passes those as `callerText` with an empty menu: a named clock still refuses a different start. A lookup failure books as before. Dashboard bookings do not pass `slotOffer`.

@@ -50,8 +50,11 @@ import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import {
   executeWebchatEngineTool,
   WEBCHAT_TOOL_DECLARATIONS,
+  webchatBookSlotOffer,
+  type WebchatToolExecutorDeps,
   type WebchatToolResult
 } from "@/lib/webchat/engine-tools";
+import { rememberOfferedSlots } from "../../../supabase/functions/_shared/availability_confirmation";
 import { captureMessengerLead } from "@/lib/messenger/lead-capture";
 import {
   contactBookingContextForPhone,
@@ -278,7 +281,8 @@ export type MessengerGeminiTurnDeps = {
   executeTool?: (
     businessId: string,
     name: string,
-    args: unknown
+    args: unknown,
+    slotOffer?: WebchatToolExecutorDeps
   ) => Promise<WebchatToolResult>;
   meter?: typeof meterGeminiSpendForBusiness;
   env?: Record<string, string | undefined>;
@@ -338,8 +342,9 @@ export async function runMessengerGeminiTurn(
   const chatStep = deps.chatStep ?? geminiChatStep;
   const executeTool =
     deps.executeTool ??
-    ((businessId: string, name: string, toolArgs: unknown) =>
+    ((businessId: string, name: string, toolArgs: unknown, extra?: WebchatToolExecutorDeps) =>
       executeWebchatEngineTool(businessId, name, toolArgs, {
+        ...extra,
         // Rollup attribution follows the conversation's platform:
         // whatsapp leads tag contacts 'whatsapp', Messenger/IG 'messenger'.
         captureLead: (bid, captureArgs) =>
@@ -556,6 +561,7 @@ export async function runMessengerGeminiTurn(
   let sawUsage = false;
   let outputCharsEstimate = 0;
   let toolRounds = 0;
+  const offeredSlots: string[] = [];
   const inputChars =
     systemInstruction.length +
     args.history.reduce((sum, m) => sum + m.content.length, 0);
@@ -595,13 +601,21 @@ export async function runMessengerGeminiTurn(
       if (step.functionCalls.length > 0 && step.modelContent && !isFinalRound) {
         toolRounds += 1;
         const results: Array<{ name: string; response: unknown }> = [];
+        const callerText = args.history
+          .filter((row) => row.role === "user")
+          .map((row) => row.content)
+          .join("\n");
         for (const call of step.functionCalls) {
           let result: WebchatToolResult;
           try {
-            result =
-              call.name === "schedule_text"
-                ? await runScheduleText(call.args)
+            if (call.name === "schedule_text") {
+              result = await runScheduleText(call.args);
+            } else {
+              const offer = webchatBookSlotOffer(call.name, offeredSlots, callerText);
+              result = offer
+                ? await executeTool(args.businessId, call.name, call.args, offer)
                 : await executeTool(args.businessId, call.name, call.args);
+            }
           } catch (err) {
             // One broken tool must not kill the turn, the model gets a
             // structured failure to explain.
@@ -612,6 +626,7 @@ export async function runMessengerGeminiTurn(
             });
             result = { ok: false, detail: "internal_error" };
           }
+          rememberOfferedSlots(call.name, result, offeredSlots);
           results.push({ name: call.name, response: result });
         }
         contents.push(step.modelContent);

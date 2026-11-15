@@ -73,6 +73,7 @@ import {
 } from "@/lib/documents/tool-handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { smsCallerTextForBooking } from "@/lib/calendar-tools/sms-booking-caller";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import {
   listAiFlowsTool,
@@ -742,11 +743,26 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       // surfaces (texting/webchat twins), a dashboard_ booking is the
       // owner's own action.
       const bookSurface = toolSurface(name);
+      const callerText =
+        bookSurface === "sms"
+          ? await smsCallerTextForBooking(businessId, parsed.data.attendeePhone)
+          : "";
       const booked = await bookCalendarAppointment(
         businessId,
         parsed.data,
         null,
-        bookSurface === "dashboard" ? {} : { alertSurface: bookSurface }
+        {
+          ...(bookSurface === "dashboard" ? {} : { alertSurface: bookSurface }),
+          ...(callerText
+            ? {
+                slotOffer: {
+                  offeredStarts: [],
+                  callerText,
+                  businessTimezone: parsed.data.timezone ?? null
+                }
+              }
+            : {})
+        }
       );
       if (
         !booked.ok &&

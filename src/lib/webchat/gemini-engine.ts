@@ -61,8 +61,12 @@ import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import {
   executeWebchatEngineTool,
   WEBCHAT_TOOL_DECLARATIONS,
+  webchatBookSlotOffer,
   type WebchatToolResult
 } from "@/lib/webchat/engine-tools";
+import {
+  rememberOfferedSlots
+} from "../../../supabase/functions/_shared/availability_confirmation";
 import type { PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
 
@@ -142,7 +146,8 @@ export type WebchatGeminiTurnDeps = {
   executeTool?: (
     businessId: string,
     name: string,
-    args: unknown
+    args: unknown,
+    slotOffer?: { slotOffer: { offeredStarts: string[]; callerText: string } }
   ) => Promise<WebchatToolResult>;
   meter?: typeof meterGeminiSpendForBusiness;
   env?: Record<string, string | undefined>;
@@ -283,6 +288,7 @@ export async function runWebchatGeminiTurn(
   let sawUsage = false;
   let outputCharsEstimate = 0;
   let toolRounds = 0;
+  const offeredSlots: string[] = [];
 
   // The turn's cost, mirrored from the meter's own math so the number the
   // caller persists per conversation equals the number the pool records.
@@ -329,7 +335,10 @@ export async function runWebchatGeminiTurn(
         for (const call of step.functionCalls) {
           let result: WebchatToolResult;
           try {
-            result = await executeTool(args.businessId, call.name, call.args);
+            const offer = webchatBookSlotOffer(call.name, offeredSlots, userTurn);
+            result = offer
+              ? await executeTool(args.businessId, call.name, call.args, offer)
+              : await executeTool(args.businessId, call.name, call.args);
           } catch (err) {
             // One broken tool must not kill the turn, the model gets a
             // structured failure to explain, same as the webhook path.
@@ -340,6 +349,7 @@ export async function runWebchatGeminiTurn(
             });
             result = { ok: false, detail: "internal_error" };
           }
+          rememberOfferedSlots(call.name, result, offeredSlots);
           results.push({ name: call.name, response: result });
         }
         contents.push(step.modelContent);

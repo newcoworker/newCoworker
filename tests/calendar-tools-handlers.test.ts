@@ -4450,3 +4450,42 @@ describe("getWorkspaceBusyBlocks skipSelectedSources", () => {
     expect(microsoft).toEqual({ busy: [], complete: true });
   });
 });
+
+describe("bookCalendarAppointment slot confirmation", () => {
+  const ARGS = {
+    startIso: "2026-11-16T13:00:00.000Z",
+    endIso: "2026-11-16T13:30:00.000Z",
+    summary: "Gel manicure",
+    attendeeName: "Sarah"
+  };
+
+  it("refuses a slot the caller did not confirm before any provider write", async () => {
+    const result = await bookCalendarAppointment(BIZ, ARGS, null, {
+      alertSurface: "sms",
+      slotOffer: {
+        offeredStarts: ["2026-11-16T10:00:00.000Z", ARGS.startIso],
+        callerText: "10:00 UTC works, please book it.",
+        businessTimezone: "UTC"
+      }
+    });
+    expect(result.ok).toBe(false);
+    expect(result.detail).toBe("unconfirmed_slot");
+    expect(result.message).toContain("2026-11-16T10:00:00.000Z");
+    expect(claimBookingDedupe).not.toHaveBeenCalled();
+    expect(getCustomerMemory).not.toHaveBeenCalled();
+  });
+
+  it("books the confirmed slot and resolves the business zone when none was passed", async () => {
+    vi.mocked(getBusinessTimezone).mockResolvedValue("UTC");
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
+    const result = await bookCalendarAppointment(BIZ, ARGS, null, {
+      alertSurface: "voice",
+      slotOffer: {
+        offeredStarts: [ARGS.startIso],
+        callerText: "13:00 UTC works"
+      }
+    });
+    expect(result.detail).toBe("calendar_not_connected");
+    expect(claimBookingDedupe).toHaveBeenCalled();
+  });
+});

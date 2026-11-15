@@ -254,6 +254,16 @@ export function webchatBookFailureGuidance(detail: string): string {
   );
 }
 
+/** Book calls carry the offered menu so the shared handler can refuse the wrong slot. */
+export function webchatBookSlotOffer(
+  toolName: string,
+  offeredStarts: readonly string[],
+  callerText: string
+): { slotOffer: { offeredStarts: string[]; callerText: string } } | undefined {
+  if (!toolName.endsWith("calendar_book_appointment")) return undefined;
+  return { slotOffer: { offeredStarts: [...offeredStarts], callerText } };
+}
+
 /** Same copy the tool-call route returns for a Settings-disabled tool. */
 export const WEBCHAT_TOOL_DISABLED_MESSAGE =
   "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked.";
@@ -266,6 +276,12 @@ export type WebchatToolExecutorDeps = {
   searchEvents?: typeof searchCalendarEventsTool;
   bookAppointment?: typeof bookCalendarAppointment;
   shareDocument?: typeof shareDocumentTool;
+  /** Offered slots and the visitor's words, so a book can refuse the wrong one. */
+  slotOffer?: {
+    offeredStarts: readonly string[];
+    callerText: string;
+    businessTimezone?: string | null;
+  };
 };
 
 /**
@@ -340,7 +356,8 @@ export async function executeWebchatEngineTool(
       // booking for an unowned contact pages the owner
       // (unassigned_booking_alerts, on by default).
       const booked = await bookAppointment(businessId, parsed.data, null, {
-        alertSurface: "webchat"
+        alertSurface: "webchat",
+        ...(deps.slotOffer ? { slotOffer: deps.slotOffer } : {})
       });
       if (
         !booked.ok &&

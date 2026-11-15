@@ -506,6 +506,41 @@ describe("runMessengerGeminiTurn", () => {
     });
   });
 
+  it("passes the find-slots menu and the visitor text into a book call", async () => {
+    const ten = "2026-11-16T10:00:00.000Z";
+    const one = "2026-11-16T13:00:00.000Z";
+    const deps = makeDeps({
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce({
+          text: null,
+          functionCalls: [
+            { name: "webchat_calendar_find_slots", args: {} },
+            { name: "webchat_calendar_book_appointment", args: { startIso: one } }
+          ],
+          modelContent: { role: "model", parts: [{ text: "checking" }] },
+          usage: { promptTokens: 10, outputTokens: 2 }
+        })
+        .mockResolvedValueOnce(textStep("I can book 10:00.")),
+      executeTool: vi.fn(async (_biz, name: string) =>
+        name === "webchat_calendar_find_slots"
+          ? { ok: true, data: { slots: [{ startIso: ten }, { startIso: one }] } }
+          : { ok: true, data: { eventId: "evt" } }
+      )
+    });
+    await runMessengerGeminiTurn(
+      { ...ARGS, history: [msg(1, "user", "tomorrow"), msg(2, "user", "10:00 UTC works")] },
+      deps
+    );
+    expect(deps.executeTool).toHaveBeenNthCalledWith(
+      2,
+      BIZ,
+      "webchat_calendar_book_appointment",
+      { startIso: one },
+      { slotOffer: { offeredStarts: [ten, one], callerText: "tomorrow\n10:00 UTC works" } }
+    );
+  });
+
   it("feeds a structured failure to the model when a tool handler throws", async () => {
     const deps = makeDeps({
       chatStep: vi
