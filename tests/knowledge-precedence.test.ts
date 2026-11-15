@@ -575,6 +575,17 @@ describe("handling instructions win over escalation lines", () => {
       directHandlingTurnLine({ identityMd: KYP_HANDLING, inboundText: "What time is it?" })
     ).toBeNull();
     expect(inboundAsksToChangeBooking("I can't make it.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I can't make it work.")).toBe(false);
+    expect(inboundAsksToChangeBooking("I can't make it happen.")).toBe(false);
+    expect(directHandlingSituations("Reschedules are handled directly by James.").has("reschedule")).toBe(
+      false
+    );
+    expect(
+      directHandlingSituations("Cancellations are handled directly by the owner.").has("cancellation")
+    ).toBe(false);
+    expect(directHandlingSituations("Reschedules are handled directly by you.").has("reschedule")).toBe(
+      true
+    );
     expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
     expect(inboundAsksToChangeBooking("What is your cancellation policy?")).toBe(false);
     expect(inboundAsksToChangeBooking("Please cancel the service.")).toBe(false);

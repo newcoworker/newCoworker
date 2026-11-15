@@ -179,14 +179,18 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
     if (!line) continue;
     // "not handled directly" is a refusal, not a claim.
     const negatesHandled = /(?:\b(?:not|never|no)\b|n't)\s+handled directly/.test(line);
+    // "handled directly by James" is the owner, not the coworker.
+    const handledBySomeoneElse = /handled directly by (?!you\b)/.test(line);
     if (
       !negatesHandled &&
+      !handledBySomeoneElse &&
       /reschedul\w{0,8}.{0,80}handled directly|handled directly.{0,80}reschedul/.test(line)
     ) {
       out.add("reschedule");
     }
     if (
       !negatesHandled &&
+      !handledBySomeoneElse &&
       /cancell?ations?.{0,80}handled directly|handled directly.{0,80}cancell?ations?/.test(line)
     ) {
       out.add("cancellation");
@@ -489,7 +493,7 @@ const MOVE_BOOKING_RE = new RegExp(
   `\\bmove it\\b|\\bmove (?:my|the|our|this|a|an) (?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting)\\b`
 );
 const CANNOT_MAKE_RE = new RegExp(
-  `\\b(?:can(?:not|'t)|won'?t|not going to) make (?:it|(?:(?:the|my|our|this|a|an) )?(?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting))\\b`
+  `\\b(?:can(?:not|'t)|won'?t|not going to) make (?:it(?!\\s+[a-z])|(?:(?:the|my|our|this|a|an) )?(?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting))\\b`
 );
 const CANCEL_BOOKING_RE = new RegExp(
   `\\bcancel\\w*\\s+(?:(?:my|the|our|this|a|an|tomorrow'?s)\\s+)?(?:(?:${BOOKING_ADJECTIVE})\\s+)?(?:appointment|booking|call|meeting)\\b`
