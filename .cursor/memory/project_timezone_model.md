@@ -18,7 +18,7 @@ Runtime order, in `supabase/functions/_shared/timezone.ts` (`resolveTimezone`, w
 - Recipient (texts, calls, quiet hours): contact, then location, then business. The teammate zone is never consulted.
 - Staff (schedules, offer windows, staff alerts): team member, then location, then business.
 
-A step zone may be omitted or the sentinel `recipient` (resolve at run time). An explicit IANA name still wins. An unresolvable zone fails closed: defer, do not send. Area-code inference is the lowest-confidence source and is not built yet. When it is, a send that used it may go out only in the overlap of the inferred window and the location window.
+A step zone may be omitted or the sentinel `recipient` (resolve at run time). An explicit IANA name still wins. `smsQuietDecision` and `timeWindowDecision` fail closed on an unresolvable zone: they defer one hour (`UNRESOLVED_ZONE_DEFER_MS`) and try again. A malformed clock still means there is no window. Offer deadlines stay fail-open so a bad zone does not erase a staff claim timer. Area-code inference is the lowest-confidence source and is not built yet. When it is, a send that used it may go out only in the overlap of the inferred window and the location window.
 
 The clinic sheet targets live in `clinic_sheet_targets`, one row per tab,
 pointing at `business_locations`, so each sheet carries its clinic's wall
