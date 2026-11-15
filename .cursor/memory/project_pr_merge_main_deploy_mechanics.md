@@ -157,20 +157,25 @@ checks are pending on at least two consecutive polls spaced ~30s apart, and
 confirm `mergeStateStatus` is `CLEAN`. `label-dependabot` always shows
 `skipping` on human PRs and is not a blocker, see
 [[project_label_dependabot_check_skips]]. `cursor-auto-merge` is the same
-kind of plumbing skip on non-`cursor/` PRs (and `auto-merge` on
-non-Dependabot PRs); neither is a blocker. For the separate trap on the
+kind of plumbing skip on branches outside `AUTOMERGE_BRANCH_PREFIXES`
+(`cursor/` and `muse/` today) and `auto-merge` is the same on
+non-Dependabot PRs; neither is a blocker. For the separate trap on the
 post-merge side, see [[project_main_run_watch_trap]].
 
 ## cursor-cloud-agent-automerge
 
 Cloud Agent PRs are authored as the human who started the run, on a
-`cursor/` branch. Dependabot auto-merge cannot see them (it keys on the
-bot author and the `dependabot-automerge` label).
+head branch in `AUTOMERGE_BRANCH_PREFIXES` (`cursor/` and `muse/` today,
+the only list, in `.github/scripts/cursor-automerge.sh`). Dependabot
+auto-merge cannot see them (it keys on the bot author and the
+`dependabot-automerge` label).
 `.github/workflows/cursor-automerge.yml` squash-merges those PRs when the
 repo merge policy is satisfied, including the two extras the GitHub
 ruleset does not require: lupe SUCCESS (Bugbot SUCCESS is not a
 substitute), and `mergeStateStatus` CLEAN on two consecutive reads.
-Forks and drafts are skipped. Convert
+Forks and drafts are skipped. A pull request whose base is not the
+default branch is skipped until that base merges and GitHub retargets
+the PR (or the branch is rebased) onto the default branch. Convert
 back to draft to stop a merge. The workflow file always loads from the
 default branch; do not add a `pull_request` trigger that would run the
 copy from the PR under evaluation.
