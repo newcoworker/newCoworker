@@ -25,6 +25,10 @@ name: Cursor auto-merge
 # status (Vercel), schedule, plus check_run and check_suite so a Bugbot
 # completion or a lupe SUCCESS that lands after the last Actions job still
 # re-evaluates. Re-checking after Bugbot SUCCESS is not approval by itself.
+# A check_suite success from any app only triggers a re-evaluation: the
+# script re-reads live state and still requires lupe SUCCESS, every check
+# green, CLEAN on two reads, and no unresolved threads, so a suite from
+# an app other than Bugbot or Loupe cannot bypass any gate.
 # check_suite only fires for suites an external app created; GitHub Actions
 # suites do not trigger it, so CI completion still comes via workflow_run.
 # There is no workflow trigger for review-thread resolution
@@ -62,11 +66,16 @@ jobs:
   cursor-auto-merge:
     name: cursor-auto-merge
     runs-on: ubuntu-latest
-    # One evaluation at a time: two runs deciding on the same PR could both
-    # pass the gate and race the merge. Queued runs wait; none is cancelled,
-    # so a queued re-evaluation still happens.
+    # One evaluation per PR at a time: two runs deciding on the same PR
+    # could both pass the gate and race the merge. The group is keyed by
+    # head branch so runs for different PRs never block each other, and
+    # sweeps (schedule / workflow_dispatch) fall back to github.run_id,
+    # so each sweep gets its own group and sweeps never cancel each other.
+    # With cancel-in-progress false, GitHub keeps at most one pending run per group.
+    # A newer pending run for the same PR supersedes the older one, which is
+    # safe because the newer run re-reads live state before deciding anything.
     concurrency:
-      group: cursor-auto-merge
+      group: cursor-auto-merge-${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || github.event.check_suite.head_branch || github.run_id }}
       cancel-in-progress: false
     if: >-
       (github.event_name == 'workflow_run' &&

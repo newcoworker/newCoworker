@@ -955,7 +955,7 @@ describe("cursor auto-merge wiring", () => {
     expect(src).not.toMatch(/startsWith\(github\.event\.workflow_run\.head_branch/);
   });
 
-  it("re-evaluates on check suite completion and serializes runs", () => {
+  it("re-evaluates on check suite completion and serializes runs per PR", () => {
     const src = readFileSync(WORKFLOW, "utf8");
     expect(src).toContain("check_suite:");
     expect(src).toContain("types: [completed]");
@@ -963,8 +963,20 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("github.event.check_suite.head_sha");
     expect(src).toContain("github.event.check_suite.head_branch");
     expect(src).toContain("concurrency:");
-    expect(src).toContain("group: cursor-auto-merge");
+    // One global group drops a queued run for PR A when PR B arrives:
+    // GitHub keeps at most one pending run per group, so the group must
+    // be keyed per PR head branch, with sweeps falling back to a unique
+    // run id so they never cancel each other.
+    expect(src).toContain(
+      "group: cursor-auto-merge-${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || github.event.check_suite.head_branch || github.run_id }}"
+    );
     expect(src).toContain("cancel-in-progress: false");
+    // The old "none is cancelled" claim was wrong for a shared group.
+    expect(src).not.toContain("none is cancelled");
+    expect(src).toContain("at most one pending run per group");
+    // A check_suite success from any app only triggers a re-evaluation;
+    // the script gates still decide, so it cannot bypass them.
+    expect(src).toContain("cannot bypass any gate");
   });
 
   it("does not use a review-thread trigger: GitHub has none, the sweep is the backstop", () => {
