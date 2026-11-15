@@ -98,9 +98,14 @@ export async function readLiveCallState(
 }
 
 /** One line for dry-run output: live and stale counts, or plainly unknown. */
-export function formatLiveCallState(state: LiveCallState | null): string {
+export function formatLiveCallState(
+  state: LiveCallState | null,
+  force = false
+): string {
   if (state === null) {
-    return "live=unknown (could not read voice_active_sessions; a real run would skip this box)";
+    return force
+      ? "live=unknown (could not read voice_active_sessions; --force: box would be redeployed anyway and any live calls hung up)"
+      : "live=unknown (could not read voice_active_sessions; a real run would skip this box)";
   }
   return `live=${state.live} stale=${state.stale}`;
 }

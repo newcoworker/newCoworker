@@ -142,12 +142,18 @@ async function main(): Promise<void> {
     process.stdout.write(
       `[redeploy-deploy-client] dry-run: ${targets.length} target(s) at ${source.commit}. No SSH, no token mint.\n`
     );
-    process.stdout.write(
-      `[redeploy-deploy-client] dry-run: each box waits up to ${args.drainTimeoutSecs}s for live calls to end first; a box whose calls do not end in time is skipped and the run exits 1.\n`
-    );
+    if (args.force) {
+      process.stdout.write(
+        `[redeploy-deploy-client] dry-run: --force: each box would be redeployed immediately; any live calls would be hung up.\n`
+      );
+    } else {
+      process.stdout.write(
+        `[redeploy-deploy-client] dry-run: each box waits up to ${args.drainTimeoutSecs}s for live calls to end first; a box whose calls do not end in time is skipped and the run exits 1.\n`
+      );
+    }
     for (const t of targets) {
       const state = await readLiveCallState(t.businessId);
-      process.stdout.write(`DRY  ${t.businessId} vps=${t.hostingerVpsId} tier=${t.tier} ${formatLiveCallState(state)}\n`);
+      process.stdout.write(`DRY  ${t.businessId} vps=${t.hostingerVpsId} tier=${t.tier} ${formatLiveCallState(state, args.force)}\n`);
     }
     process.exit(0);
   }

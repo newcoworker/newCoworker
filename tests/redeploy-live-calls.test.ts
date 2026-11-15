@@ -255,6 +255,19 @@ describe("formatLiveCallState", () => {
       "live=unknown (could not read voice_active_sessions; a real run would skip this box)"
     );
   });
+
+  it("with --force, an unreadable state says the box would be redeployed anyway", () => {
+    expect(formatLiveCallState(null, true)).toBe(
+      "live=unknown (could not read voice_active_sessions; --force: box would be redeployed anyway and any live calls hung up)"
+    );
+  });
+
+  it("with --force, the live count is still printed so the operator sees who would be dropped", () => {
+    expect(formatLiveCallState(state(2, 1), true)).toBe("live=2 stale=1");
+    expect(formatLiveCallState(null, false)).toBe(
+      "live=unknown (could not read voice_active_sessions; a real run would skip this box)"
+    );
+  });
 });
 
 describe("describeDrainTimeout", () => {
@@ -359,6 +372,17 @@ describe("redeploy-deploy-client drain wiring", () => {
     expect(text.indexOf("formatLiveCallState", dryRunAt)).toBeGreaterThan(dryRunAt);
     // The literal live= line is built by formatLiveCallState in the lib module.
     expect(lib).toContain("live=");
+  });
+
+  it("a --force dry run predicts an immediate redeploy, not a wait and skip", () => {
+    const dryRunAt = text.indexOf('process.argv.includes("--dry-run")');
+    expect(dryRunAt).toBeGreaterThan(-1);
+    const dryRunEnd = text.indexOf("process.exit(0);", dryRunAt);
+    expect(dryRunEnd).toBeGreaterThan(dryRunAt);
+    const dryRun = text.slice(dryRunAt, dryRunEnd);
+    expect(dryRun).toContain("formatLiveCallState(state, args.force)");
+    expect(dryRun).toContain("would be redeployed immediately");
+    expect(dryRun).toContain("live calls would be hung up");
   });
 
   it("states the timeout behavior in plain words in the script output", () => {
