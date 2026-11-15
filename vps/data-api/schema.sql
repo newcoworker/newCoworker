@@ -39,6 +39,8 @@ create table if not exists contacts (
   marketing_unsubscribed_at timestamp with time zone,
   preferred_language text,
   language_source text,
+  timezone text,
+  timezone_source text,
   lead_source text,
   phone_unreachable_at timestamp with time zone,
   phone_unreachable_reason text,
@@ -46,6 +48,8 @@ create table if not exists contacts (
   constraint customer_memories_pkey PRIMARY KEY (id),
   constraint contacts_email_key_matches_email CHECK (((customer_e164 !~~ 'email:%'::text) OR (lower(COALESCE(email, ''::text)) = SUBSTRING(lower(customer_e164) FROM 7)))),
   constraint contacts_language_source_check CHECK (((language_source IS NULL) OR (language_source = ANY (ARRAY['detected'::text, 'owner_set'::text])))),
+  constraint contacts_timezone_len_chk CHECK (((timezone IS NULL) OR ((char_length(timezone) >= 1) AND (char_length(timezone) <= 60)))),
+  constraint contacts_timezone_source_check CHECK (((timezone_source IS NULL) OR (timezone_source = ANY (ARRAY['owner'::text, 'contact_said'::text, 'address'::text, 'area_code'::text, 'location'::text, 'import'::text])))),
   constraint contacts_lead_source_len_chk CHECK (((lead_source IS NULL) OR (char_length(lead_source) <= 120))),
   constraint contacts_name_source_chk CHECK ((name_source = ANY (ARRAY['auto'::text, 'manual'::text]))),
   constraint contacts_sms_reply_mode_chk CHECK ((sms_reply_mode = ANY (ARRAY['auto'::text, 'suppress'::text, 'forward_owner'::text]))),
@@ -78,6 +82,8 @@ alter table contacts add column if not exists birthday date;
 alter table contacts add column if not exists marketing_unsubscribed_at timestamp with time zone;
 alter table contacts add column if not exists preferred_language text;
 alter table contacts add column if not exists language_source text;
+alter table contacts add column if not exists timezone text;
+alter table contacts add column if not exists timezone_source text;
 alter table contacts add column if not exists lead_source text;
 alter table contacts add column if not exists do_not_contact boolean not null default false;
 alter table contacts add column if not exists do_not_contact_at timestamp with time zone;
@@ -97,6 +103,8 @@ do $$ declare c record; begin
 end $$;
 alter table contacts add constraint contacts_email_key_matches_email CHECK (((customer_e164 !~~ 'email:%'::text) OR (lower(COALESCE(email, ''::text)) = SUBSTRING(lower(customer_e164) FROM 7))));
 alter table contacts add constraint contacts_language_source_check CHECK (((language_source IS NULL) OR (language_source = ANY (ARRAY['detected'::text, 'owner_set'::text]))));
+alter table contacts add constraint contacts_timezone_len_chk CHECK (((timezone IS NULL) OR ((char_length(timezone) >= 1) AND (char_length(timezone) <= 60))));
+alter table contacts add constraint contacts_timezone_source_check CHECK (((timezone_source IS NULL) OR (timezone_source = ANY (ARRAY['owner'::text, 'contact_said'::text, 'address'::text, 'area_code'::text, 'location'::text, 'import'::text]))));
 alter table contacts add constraint contacts_lead_source_len_chk CHECK (((lead_source IS NULL) OR (char_length(lead_source) <= 120)));
 alter table contacts add constraint contacts_name_source_chk CHECK ((name_source = ANY (ARRAY['auto'::text, 'manual'::text])));
 alter table contacts add constraint contacts_sms_reply_mode_chk CHECK ((sms_reply_mode = ANY (ARRAY['auto'::text, 'suppress'::text, 'forward_owner'::text])));
