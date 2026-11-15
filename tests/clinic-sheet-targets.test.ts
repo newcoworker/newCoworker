@@ -194,7 +194,7 @@ describe("loadClinicSheetTargets", () => {
     // One bad row fails the whole load: a half-loaded target list would
     // silently drop a clinic. Each variant below hits a distinct guard
     // in parseTargetRow, and the 100% coverage threshold pins them all.
-    const badRows: Array<Record<string, unknown> | unknown[]> = [
+    const badRows: Array<unknown> = [
       targetRow({ spreadsheet_id: 42 }),
       targetRow({ spreadsheet_id: "  " }),
       targetRow({ clinic_name: "" }),
