@@ -314,13 +314,16 @@ export function decideNightlyVerdict(pass1: unknown, pass2: unknown, exits?: Pas
     unexplainedExit("Pass 2", exits?.pass2, right.report, saw2)
   ].filter((message): message is string => Boolean(message));
 
-  if (persistent.length === 0 && flakes.length === 0) {
-    if (reportClaimsFailure(left.report)) {
-      infra.push("Pass 1 reported a failure but no failed test was identified.");
-    }
-    if (reportClaimsFailure(right.report)) {
-      infra.push("Pass 2 reported a failure but no failed test was identified.");
-    }
+  // Per pass. A named flake on one pass must not hide a failure the other
+  // pass reported without a failed assertion (an afterAll throw: success
+  // is false, every test passed, numFailedTests stays 0). unexplainedExit
+  // returns early when the report already claims failure, so this is the
+  // path that keeps that shape red.
+  if (reportClaimsFailure(left.report) && !saw1) {
+    infra.push("Pass 1 reported a failure but no failed test was identified.");
+  }
+  if (reportClaimsFailure(right.report) && !saw2) {
+    infra.push("Pass 2 reported a failure but no failed test was identified.");
   }
 
   return withSummary({

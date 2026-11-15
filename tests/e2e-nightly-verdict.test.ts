@@ -323,6 +323,27 @@ describe("decideNightlyVerdict", () => {
     expect(verdict.infra).toEqual(["Pass 1 reported a failure but no failed test was identified."]);
   });
 
+  it("fails the job when pass 2 claims a failure no test explains, even if pass 1 only flaked", () => {
+    // afterAll throws: the file is failed, every assertion passed, and
+    // numFailedTests stays 0. Pass 1's named miss is a flake. That flake
+    // must not hide the unnamed pass 2 failure.
+    const pass1 = report([named(GREETING, [GREETING_SUITE], GREETING_TITLE, "failed", "no María")]);
+    const pass2 = report([named(GREETING, [GREETING_SUITE], GREETING_TITLE, "passed")], {
+      success: false,
+      numFailedTests: 0,
+      numFailedTestSuites: 1
+    });
+    const file = pass2.testResults[0] as { status: string; message: string };
+    file.status = "failed";
+    file.message = "afterAll hook failed";
+    const verdict = decideNightlyVerdict(pass1, pass2, { pass1: 1, pass2: 1 });
+    expect(verdict.red).toBe(true);
+    expect(verdict.infra).toEqual(["Pass 2 reported a failure but no failed test was identified."]);
+    expect(verdict.flakes.map((item) => item.file)).toEqual([GREETING]);
+    expect(verdict.summary).toContain("Infra or gate failure. This job is red.");
+    expect(verdict.summary).toContain(GREETING_TITLE);
+  });
+
   it("treats an unknown assertion status as failed", () => {
     const odd = report([named(GREETING, [GREETING_SUITE], GREETING_TITLE, "broken")]);
     const passed = report([named(GREETING, [GREETING_SUITE], GREETING_TITLE, "passed")]);
