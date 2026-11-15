@@ -156,11 +156,11 @@ export function buildAgentInstructions(
   const website = trim(config.website_md);
   const documents = trim(documentsMd);
   // The stored memory.md file stays the owner's document. The instructions
-  // string drops bullets that contradict the knowledge document, which is
-  // what the customer-facing coworker actually reads.
-  const memory = memoryForPrompt(identity, trim(config.memory_md)).trim();
+  // string drops bullets that contradict the knowledge document or a
+  // specific instruction in soul, which is what the coworker actually reads.
+  const memory = memoryForPrompt(identity, trim(config.memory_md), soul).trim();
   const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
-  if (identity && memory) parts.push(KNOWLEDGE_WINS_LINE);
+  if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
   return parts.join("\n\n");
 }

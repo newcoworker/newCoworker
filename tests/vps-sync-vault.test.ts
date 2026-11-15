@@ -256,6 +256,18 @@ describe("buildAgentInstructions", () => {
     expect(out.indexOf("Management is $100 a week")).toBeLessThan(out.indexOf("# memory"));
   });
 
+  it("drops a reschedule escalation that soul says to handle, and keeps dispute escalation", () => {
+    const out = buildAgentInstructions({
+      ...FULL_CONFIG,
+      identity_md: "We run ads.",
+      soul_md: "Reschedules are handled directly.",
+      memory_md: "- Escalate reschedules to the owner.\n- Escalate disputes to the owner."
+    });
+    expect(out).not.toMatch(/Escalate reschedules/);
+    expect(out).toMatch(/Escalate disputes/);
+    expect(out).toContain(KNOWLEDGE_WINS_LINE);
+  });
+
   it("seeds the same precedence line from deploy-client.sh", () => {
     const bash = readFileSync("vps/scripts/deploy-client.sh", "utf8");
     expect(bash).toContain(KNOWLEDGE_WINS_LINE);
