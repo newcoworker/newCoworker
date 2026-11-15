@@ -33,9 +33,22 @@
  *   npx tsx scripts/redeploy-deploy-client.ts --business <uuid>
  *   npx tsx scripts/redeploy-deploy-client.ts --dry-run
  *   npx tsx scripts/redeploy-deploy-client.ts --json
+ *   npx tsx scripts/redeploy-deploy-client.ts --force
+ *   npx tsx scripts/redeploy-deploy-client.ts --drain-timeout-secs 300
  *
- * `--dry-run` resolves the ref and lists targets. It does not SSH, mint a
- * gateway token, or touch a tunnel.
+ * `--dry-run` resolves the ref, lists targets, and reports each target's
+ * live-call state. It does not SSH, mint a gateway token, or touch a tunnel.
+ * The live-call check is a read-only Supabase query, so reporting it
+ * changes nothing.
+ *
+ * Live calls: before each box the script polls `voice_active_sessions`
+ * until no call is live, checking every 15s for at most
+ * `--drain-timeout-secs` (default 600, 10 minutes). On timeout the box is
+ * SKIPPED: no SSH, no token mint, no deploy. The run continues with the
+ * next box and exits 1, so a skip never reads as done. Re-run later, or
+ * pass --force to redeploy anyway and hang up the live calls. A live-call
+ * check that itself fails skips the box the same way: "we could not tell"
+ * is never downgraded to "safe to drop calls".
  *
  * Per-tenant gateway token: each box is deployed with its OWN unique gateway
  * token (the bearer / Rowboat tool-call JWT secret / outbound API key), resolved
@@ -82,11 +95,17 @@ import {
   type TenantVpsRedeployResult
 } from "./lib/redeploy-tenant-vps";
 import { redeployDeployClientTarget } from "./lib/deploy-client-run";
+import {
+  describeDrainTimeout,
+  formatLiveCallState,
+  readLiveCallState,
+  waitForLiveCallsToEnd
+} from "./lib/redeploy-live-calls";
 
 async function main(): Promise<void> {
   const args = parseTenantVpsRedeployArgs(
     process.argv.slice(2),
-    "Usage: tsx scripts/redeploy-deploy-client.ts [--ref main] [--business <uuid>] [--dry-run] [--json]\n"
+    "Usage: tsx scripts/redeploy-deploy-client.ts [--ref main] [--business <uuid>] [--dry-run] [--json] [--force] [--drain-timeout-secs <n>]\n"
   );
   ensureNextPublicSupabaseUrlOrExit();
   const hostingerToken = requireServiceRoleAndHostingerToken();
@@ -123,8 +142,12 @@ async function main(): Promise<void> {
     process.stdout.write(
       `[redeploy-deploy-client] dry-run: ${targets.length} target(s) at ${source.commit}. No SSH, no token mint.\n`
     );
+    process.stdout.write(
+      `[redeploy-deploy-client] dry-run: each box waits up to ${args.drainTimeoutSecs}s for live calls to end first; a box whose calls do not end in time is skipped and the run exits 1.\n`
+    );
     for (const t of targets) {
-      process.stdout.write(`DRY  ${t.businessId} vps=${t.hostingerVpsId} tier=${t.tier}\n`);
+      const state = await readLiveCallState(t.businessId);
+      process.stdout.write(`DRY  ${t.businessId} vps=${t.hostingerVpsId} tier=${t.tier} ${formatLiveCallState(state)}\n`);
     }
     process.exit(0);
   }
@@ -132,8 +155,41 @@ async function main(): Promise<void> {
   const results: TenantVpsRedeployResult[] = [];
   for (const t of targets) {
     process.stderr.write(`\n=== ${t.businessId} (vps=${t.hostingerVpsId}) ===\n`);
+    let drainWaitedMs = 0;
+    let liveCallsAtStart = 0;
+    if (args.force) {
+      process.stderr.write(
+        `[redeploy-deploy-client] WARN: --force: redeploying even if calls are live; live calls on this box will be hung up.\n`
+      );
+    } else {
+      const drain = await waitForLiveCallsToEnd(t.businessId, {
+        timeoutMs: args.drainTimeoutSecs * 1000
+      });
+      drainWaitedMs = drain.waitedMs;
+      liveCallsAtStart = drain.liveAtStart;
+      if (!drain.drained) {
+        const detail = describeDrainTimeout(drain, args.drainTimeoutSecs * 1000);
+        process.stderr.write(`[redeploy-deploy-client] ${detail}\n`);
+        results.push({
+          ...t,
+          ok: false,
+          detail,
+          drainWaitedMs,
+          liveCallsAtStart
+        });
+        if (!args.json) {
+          process.stdout.write(`SKIP ${t.businessId} detail=${detail}\n`);
+        }
+        continue;
+      }
+      if (drain.waitedMs > 0) {
+        process.stderr.write(
+          `[redeploy-deploy-client] live calls on ${t.businessId} ended after ${Math.round(drain.waitedMs / 1000)}s; proceeding.\n`
+        );
+      }
+    }
     const r = await redeployDeployClientTarget(t, args.ref, hostingerToken, source);
-    results.push(r);
+    results.push({ ...r, drainWaitedMs, liveCallsAtStart });
     if (args.json) continue;
     if (r.ok) {
       process.stdout.write(`OK  ${t.businessId} (ip=${r.publicIp}) ref=${args.ref}\n`);
