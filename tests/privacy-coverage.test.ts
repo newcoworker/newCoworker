@@ -214,6 +214,8 @@ const EXEMPT: Record<string, string> = {
   business_agents: "owner agent definitions",
   business_channel_settings: "channel configuration",
   business_configs: "tenant configuration",
+  business_locations:
+    "a place the business operates: its own name, address, hours, and timezone. Not an end-customer record. Rows cascade with the business",
   business_services: "service catalog",
   business_telnyx_settings: "telephony configuration",
   business_voice_quota_lock: "advisory lock row",
