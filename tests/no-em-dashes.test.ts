@@ -98,7 +98,9 @@ function guardedFiles(): string[] {
     // day it lands rather than the day someone notices.
     ...readdirSync(workflowsDir)
       .filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"))
-      .map((f) => `.github/workflows/${f}`)
+      .map((f) => `.github/workflows/${f}`),
+    // The nightly failure email body is built from this script's summary.
+    ".github/scripts/e2e-nightly-verdict.ts"
   ];
 }
 

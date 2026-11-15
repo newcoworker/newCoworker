@@ -38,9 +38,10 @@ THE ACTUAL FIX was `retry: 1` on the file's three cases.
 `hq-inbox-classify.e2e.test.ts` retries 21 of its 22 cases; this file retried
 NONE, so an ordinary ~1% wobble could take a whole nightly red. It is the only
 live e2e file whose flakiness had no absorber. Deliberately not a bigger
-hammer: `e2e-nightly.yml` already retries the suite once, so a real regression
-still has to survive four attempts, and a genuine drift (wrong language most
-of the time) still fails.
+hammer: as of Nov 15 2026 the nightly reruns the suite once and is red only
+when the same test fails both passes, so a genuine drift (wrong language
+most of the time) still fails the job. A single-pass miss is a flake
+warning ([[project_nightly_e2e_verdict]]).
 
 THE RATE IS BURSTY, which is the trap. Measured 2 fail / 6 runs around 22:30
 UTC, then 0 fail / 80 samples ninety minutes later. Do not conclude "fixed"
