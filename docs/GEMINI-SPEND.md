@@ -57,8 +57,11 @@ fail-open to per-change on any read error.
 - **Main-push dedupe** — a merge commit with a tree identical to the merged
   PR head whose e2e check passed skips the paid calls (dependabot excluded:
   its PR-side e2e is a secretless no-op, so main is its real coverage).
-- **Nightly full run** — `.github/workflows/e2e-nightly.yml` executes the
+- **Nightly full run**: `.github/workflows/e2e-nightly.yml` executes the
   complete suite daily on main, bounding live-model-drift exposure to a day.
+  When the first pass fails it runs the suite once more. The job fails only
+  when the same test fails both passes, or when a pass has no usable report.
+  A one-pass miss is a flake in the job summary, not a red run.
 
 Each run appends billed tokens to `test-results/e2e-gemini-usage.jsonl`
 (`tests/e2e/usage-log.ts`) and reports a per-model table in the job summary

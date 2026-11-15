@@ -82,10 +82,11 @@ const ENGLISH_MARKERS = /\b(hello|hi|the|and|you|your|i|we|house|home|sell|offer
  * hq-inbox-classify.e2e.test.ts retries 21 of its 22 cases; this file retried
  * none, which is why an ordinary ~1% wobble could take the whole nightly red.
  *
- * This deliberately does NOT reach for a bigger hammer. The suite already
- * retries once at the workflow level, so a real regression still has to
- * survive four attempts to go unnoticed, and a genuine drift (the model
- * answering in the wrong language most of the time) still fails.
+ * This deliberately does NOT reach for a bigger hammer. The nightly job
+ * reruns the suite once and is red only when the same test fails both
+ * passes, so a genuine drift (the model answering in the wrong language
+ * most of the time) still fails the job. A single-pass miss is a flake
+ * warning.
  */
 describe("the interpreter relays a colleague's English to a Spanish caller", () => {
   it("renders the colleague's turn in the caller's language, not an answer", { retry: 1, timeout: 120_000 }, async () => {

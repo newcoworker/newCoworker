@@ -563,7 +563,8 @@ jobs:
   # Admin cost toggle (Admin → Gemini → "CI live e2e"): when the stored
   # mode is "nightly-only", the scope script skips the paid calls on EVERY
   # per-change run, the nightly cron becomes the only live coverage and
-  # emails the admin on failure. Read live from
+  # emails the admin when the same test fails both passes, or a pass is
+  # infra. A one-pass flake does not send mail. Read live from
   # /api/public/ci-e2e-mode with fail-open to per-change.
   e2e:
     name: E2E (live AI + AiFlows)

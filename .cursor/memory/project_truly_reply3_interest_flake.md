@@ -38,5 +38,11 @@ in the test utterance. Accepted labels stay `gave_info` and `unclear`.
 `not_interested` still fails. The verbatim Truly categories were not edited
 (that would be a tenant oneshot; the fixture stays the production definition).
 
+As of Nov 15 2026 the nightly verdict is the intersection of the two
+passes ([[project_nightly_e2e_verdict]]). A miss on only the re-run, which
+is what Oct 25 did, is a flake warning and does not fail the job. The
+utterance fix still stands: at a 25% off-arm rate both passes can still
+hit `not_interested`.
+
 Related: [[project_translator_interpret_flake]],
 [[feedback_score_prompt_changes_against_outcomes]].
