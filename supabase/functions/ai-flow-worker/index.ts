@@ -1456,6 +1456,26 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
+  // Contact-ref fallback for the recipient clock: when no phone key named
+  // the contact above, the first send_sms step pointing at a saved contact
+  // still identifies them. Best-effort, like the phone-key read. A phone key
+  // names the recipient even when its row has no stored zone, so the toRef
+  // contact's clock is never borrowed while one exists (#2262: a phone key
+  // beats the toRef clock).
+  if (!scope.contactTimezone && !contactZonePhoneKey) {
+    const refStep = flat.find(
+      (e) => e.step.type === "send_sms" && e.step.toRef?.source === "contact"
+    );
+    const ref = refStep?.step.type === "send_sms" ? refStep.step.toRef : undefined;
+    if (ref) {
+      try {
+        const hit = await resolveContactRef(supabase, run.business_id, ref);
+        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+      } catch (e) {
+        console.error("executeRun contact-ref timezone", e);
+      }
+    }
+  }
 
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
