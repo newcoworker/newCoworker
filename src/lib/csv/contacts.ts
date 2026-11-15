@@ -18,10 +18,10 @@
  *     is merged in: new tags are added, tags already on the contact stay,
  *     and nothing is removed. Each newly added tag fires `tag_changed`.
  *   * New phone whose EMAIL matches exactly ONE existing customer profile →
- *     the same person's second number (CustomerLinker-style email
- *     cross-conflict resolution): the existing profile is updated and the
- *     new number is recorded in its alias_e164s, so texts/calls from it
- *     resolve to that profile instead of forking a duplicate person.
+ *     the same person (CustomerLinker-style email cross-conflict
+ *     resolution). A phone-keyed profile keeps its key and records the
+ *     new number in alias_e164s. An email-keyed profile is rekeyed so
+ *     the phone is the primary key and the address stays in email.
  *     Ambiguous emails (2+ matches) or non-customer matches fall through
  *     to a plain create.
  *   * No contact yet → create.
