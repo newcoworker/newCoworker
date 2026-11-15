@@ -921,9 +921,19 @@ export function bookingSlotDecision(args: {
     const message = (iso: string | null) =>
       `The caller confirmed ${named(iso)}. Book that slot only. Call calendar_book_appointment again for that time, not ${requested}. Do not book a different slot.`;
     if (offered.length > 0) {
+      const sameHour =
+        matched.length > 1 &&
+        new Set(matched.map((start) => wallHourMinute(start, bookingZone(clock, args.businessTimezone))!.hour)).size === 1;
+      // One clock on several days is still that clock. Accept the requested
+      // start when it is one of those days. 10:00 and 22:00 are different
+      // hours, so an am/pm ambiguity still refuses every one of them.
+      if (matched.length === 1 && sameExactInstant(matched[0], requested)) return null;
+      if (sameHour && matched.some((start) => sameExactInstant(start, requested))) return null;
       const confirmed = matched.length === 1 ? matched[0] : null;
-      if (confirmed && sameExactInstant(confirmed, requested)) return null;
-      return slotRefusal(requested, offered, label, confirmed, message(confirmed));
+      const text = sameHour
+        ? `The caller confirmed ${label}. That clock is open at ${matched.join(", ")}. Book one of those starts, not ${requested}.`
+        : message(confirmed);
+      return slotRefusal(requested, offered, label, confirmed, text);
     }
     if (clockMatchesIso(clock, requested, args.businessTimezone)) return null;
     return slotRefusal(requested, offered, label, null, message(null));
