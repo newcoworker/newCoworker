@@ -371,7 +371,10 @@ type PruneClient = {
         column: string,
         value: string
       ) => {
-        select: (columns: string) => Promise<{ data: unknown; error: { message: string } | null }>;
+        // PromiseLike, not Promise: the real service client's chain is a
+        // thenable filter builder, not a full Promise, and this function
+        // only awaits the result.
+        select: (columns: string) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
       };
     };
   };
