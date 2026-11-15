@@ -21,6 +21,7 @@ import {
   prepareSmsBody,
   isRecipientOptedOut
 } from "./ai_flows/compliance.ts";
+import { guardLeadOutboundSms } from "./sms_outbound_guard.ts";
 import {
   acceptWarmCallLeadFollowUp,
   resolveWarmCallOwnerFirst,
@@ -194,7 +195,10 @@ async function composeBody(args: WarmLeadFollowUpArgs, ownerFirst: string, busin
         businessName
       })
     );
-    return acceptWarmCallLeadFollowUp(raw) ?? generic;
+    const accepted = acceptWarmCallLeadFollowUp(raw);
+    if (accepted) return accepted;
+    console.warn("warm lead follow-up: rewrite rejected, using the generic note");
+    return generic;
   } catch (err) {
     console.error("warm lead follow-up: rewrite failed", err);
     return generic;
@@ -321,7 +325,22 @@ export async function sendWarmCallLeadFollowUp(
   const personal = stripWarmCallLeadUrls(
     await composeBody(args, identity.ownerFirst, identity.businessName)
   );
-  const text = prepareSmsBody(personal, { requireStop: true });
+  const guarded = await guardLeadOutboundSms(db, {
+    businessId,
+    toE164: leadE164,
+    body: personal
+  });
+  // composeBody already swaps a cut-off rewrite for the generic note, so this
+  // refusal is a backstop for a body that check cannot see.
+  /* c8 ignore start */
+  if (!guarded.ok) {
+    console.warn("warm lead follow-up: text looks cut off and was not sent", guarded.reason);
+    await releaseClaim(db, callControlId);
+    return { status: "skipped", reason: `incomplete_sms:${guarded.reason}` };
+  }
+  /* c8 ignore stop */
+  // The footer decision already happened. prepareSmsBody must not append it again.
+  const text = prepareSmsBody(guarded.text);
 
   const nowMs = args.nowMs ?? Date.now();
   const quiet = await quietHoursForRun(db, args.runId, nowMs);
@@ -366,7 +385,7 @@ export async function sendWarmCallLeadFollowUp(
   // A link that shortening minted does not belong in this note. Drop the
   // rows and the URL. An empty list is a no-op.
   await deleteShortLinks(db, shortened.links);
-  const outboundBody = prepareSmsBody(stripWarmCallLeadUrls(shortened.text), { requireStop: true });
+  const outboundBody = prepareSmsBody(stripWarmCallLeadUrls(shortened.text));
 
   const units =
     smsTextUnits(outboundBody) * smsDestinationMultiplier(smsDestinationCountry(leadE164));

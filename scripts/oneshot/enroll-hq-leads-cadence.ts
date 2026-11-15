@@ -325,7 +325,6 @@ export function greetingProblems(body: string, name: string): string | null {
   if (body.includes("{{")) return "greeting left a template token";
   if (/\bnone\b/i.test(body)) return "greeting contains none";
   if (body.includes("\u2014") || body.includes("\u2013")) return "greeting contains a dash the house style forbids";
-  if (!body.includes("Reply STOP to opt out.")) return "text is missing the STOP line";
   if (!body.includes("Brian")) return "text does not name Brian";
   return null;
 }
@@ -362,8 +361,8 @@ export function phoneOnlyEmailTouchSubstitutes(
   if (sent.action !== "send_sms") {
     return { ok: false, reason: `an email touch with no address was ${sent.action}` };
   }
-  if (!sent.body.includes("Reply STOP to opt out.") || /say stop/i.test(sent.body)) {
-    return { ok: false, reason: "the substituted text did not use the text copy" };
+  if (/say stop/i.test(sent.body)) {
+    return { ok: false, reason: "the substituted text used the email copy" };
   }
   const greeted = greetingProblems(sent.body, "there");
   if (greeted) return { ok: false, reason: greeted };

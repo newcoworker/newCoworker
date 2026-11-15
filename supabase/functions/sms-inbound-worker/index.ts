@@ -103,7 +103,8 @@ import {
   detectAndPersistCustomerLanguage
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
-import { gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
+import { capSmsBody, gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
+import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
   parseTapback,
@@ -3379,9 +3380,130 @@ serve(async (req: Request) => {
       }
     }
     reply = gsmSafeSmsText(reply);
+    if (!isStaff) {
+      const guarded = await guardLeadOutboundSms(supabase, {
+        businessId: job.business_id,
+        toE164: fromE164,
+        body: reply
+      });
+      if (!guarded.ok) {
+        console.warn("sms reply looks cut off and was not sent", job.id, guarded.reason);
+        await clearJobReplyCache(supabase, job.id);
+        await deleteShortLinks(supabase, shortenedLinks);
+        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
+        const detail = `incomplete_sms:${guarded.reason}`;
+        if (deadLetter) {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+        } else {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({
+              status: "pending",
+              processing_started_at: null,
+              last_error: detail,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", job.id);
+        }
+        await systemLog(supabase, {
+          businessId: job.business_id,
+          source: "sms_worker",
+          level: "warn",
+          event: "sms_reply_incomplete",
+          message: `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
+          payload: { job_id: job.id, attempt: job.attempt_count, reason: guarded.reason }
+        });
+        if (deadLetter) {
+          await escalateToHuman(supabase, {
+            businessId: job.business_id,
+            contactE164: fromE164,
+            reason:
+              "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
+            intent: "no_reply_sent",
+            inboundPreview: userText.slice(0, 300),
+            notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+            bearer: serviceKey
+          });
+        }
+        processed += 1;
+        continue;
+      }
+      reply = gsmSafeSmsText(guarded.text);
+    } else {
+      const incomplete = smsBodyIncompleteReason(reply);
+      if (incomplete) {
+        console.warn("staff sms reply looks cut off and was not sent", job.id, incomplete);
+        await clearJobReplyCache(supabase, job.id);
+        await deleteShortLinks(supabase, shortenedLinks);
+        const detail = `incomplete_sms:${incomplete}`;
+        // An owner turn can commit tools (send a text, start a flow) before
+        // this reply is cached. Clearing the cache and putting the job back
+        // to pending makes the next claim run that turn again. Dead-letter
+        // it, the same choice as a failed cache write. A teammate reply has
+        // no operator tools, so that one still retries until the attempt cap.
+        if (job.staff_kind === "owner") {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+          await systemLog(supabase, {
+            businessId: job.business_id,
+            source: "sms_worker",
+            level: "warn",
+            event: "sms_reply_incomplete",
+            message: `Owner reply not sent: it looks cut off (${incomplete}). The turn was not run again, because tools from the first turn may already have committed.`,
+            payload: { job_id: job.id, attempt: job.attempt_count, reason: incomplete, staff_kind: "owner" }
+          });
+          processed += 1;
+          continue;
+        }
+        const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
+        if (deadLetter) {
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "dead_letter",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: convId ?? null,
+            p_last_error: detail
+          });
+        } else {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({
+              status: "pending",
+              processing_started_at: null,
+              last_error: detail,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", job.id);
+        }
+        await systemLog(supabase, {
+          businessId: job.business_id,
+          source: "sms_worker",
+          level: "warn",
+          event: "sms_reply_incomplete",
+          message: `Staff reply not sent: it looks cut off (${incomplete}).`,
+          payload: { job_id: job.id, attempt: job.attempt_count, reason: incomplete }
+        });
+        processed += 1;
+        continue;
+      }
+    }
+    // The length cap cuts the end of the text. Peel a trailing opt-out
+    // sentence off first so the slice cannot take the STOP line with it.
+    const smsCap = rcsAgentIdForUnits ? 3072 : 1600;
+    const meteredReply = capSmsBody(reply, smsCap);
     const replyUnits =
-      smsTextUnits(reply.slice(0, rcsAgentIdForUnits ? 3072 : 1600)) *
-      smsDestinationMultiplier(smsDestinationCountry(fromE164));
+      smsTextUnits(meteredReply) * smsDestinationMultiplier(smsDestinationCountry(fromE164));
     const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
       "try_reserve_sms_outbound_slot",
       { p_business_id: job.business_id, p_text_units: replyUnits, p_destination_e164: fromE164 }
@@ -3466,7 +3588,7 @@ serve(async (req: Request) => {
 
     const msgBody: Record<string, unknown> = {
       to: fromE164,
-      text: reply.slice(0, 1600),
+      text: capSmsBody(reply, 1600),
       messaging_profile_id: messagingProfileId
     };
     // International customers get replies from the P2P gateway (their
@@ -3512,7 +3634,7 @@ serve(async (req: Request) => {
             // fallback leg is capped, Telnyx limits fallback text to 3072,
             // matching sendTelnyxRcsWithFallback in telnyx_sms_compliance.ts.
             agent_message: { content_message: { text: reply } },
-            sms_fallback: { from: platformFrom, text: reply.slice(0, 3072) }
+            sms_fallback: { from: platformFrom, text: capSmsBody(reply, 3072) }
           })
         });
         if (rcsRes.ok) {

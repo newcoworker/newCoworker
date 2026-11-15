@@ -86,7 +86,7 @@ describe("HQ decay schedule", () => {
     expect(first.delayMinutes).toBe(180);
     expect(first.channel).toBe("sms");
     expect(first.smsBody).toContain(SIGNUP);
-    expect(first.smsBody).toContain("Reply STOP to opt out.");
+    expect(first.smsBody).not.toContain("Reply STOP to opt out.");
     expect(first.smsBody).toContain("Brian");
     expect(first.smsBody).toContain(SALES_MODE_BRAND);
     expect(first.smsBody).toContain("{{vars.lead_first_name}}");
@@ -111,7 +111,7 @@ describe("builders", () => {
     expect(cadence.touches.map((t) => t.delayMinutes)).toEqual([...FIRST_WEEK_DELAYS]);
     expect(cadence.touches[0].smsBody).toContain("Northwind");
     expect(cadence.touches[0].smsBody).not.toMatch(/https?:/);
-    expect(cadence.touches[0].smsBody).toContain("Reply STOP to opt out.");
+    expect(cadence.touches[0].smsBody).not.toContain("Reply STOP to opt out.");
     expect(cadence.quietHours.timezone).toBe("America/Chicago");
     expect(cadenceProblems(cadence)).toEqual([]);
   });
@@ -299,8 +299,8 @@ describe("cadenceProblems", () => {
     phone.touches[0].smsBody = `${base.touches[0].smsBody} 555-123-4567`;
     expect(cadenceProblems(phone).join(" ")).toMatch(/phone number/);
     const noStop = withTouches([180], ["sms"]);
-    noStop.touches[0].smsBody = "Hello there";
-    expect(cadenceProblems(noStop).join(" ")).toMatch(/STOP/);
+    noStop.touches[0].smsBody = "Hello there.";
+    expect(cadenceProblems(noStop)).toEqual([]);
     const noSay = withTouches([180], ["email"]);
     noSay.touches[0].emailBody = "Hello there";
     expect(cadenceProblems(noSay).join(" ")).toMatch(/say stop/);

@@ -114,6 +114,11 @@ describe("ownerOperatorRetryDisposition", () => {
   it("keeps a spend-cap refusal on the local model", () => {
     expect(ownerOperatorRetryDisposition(OWNER_OPERATOR_OVER_CAP_MARKER)).toBe("over_cap");
   });
+
+  it("does not re-enter the engine when the previous reply was cut off", () => {
+    expect(ownerOperatorRetryDisposition("incomplete_sms:dangling_word")).toBe("fallback");
+    expect(ownerOperatorRetryDisposition("incomplete_sms:dangling_punctuation")).toBe("fallback");
+  });
 });
 
 describe("platformOwnsOwnerTurn", () => {

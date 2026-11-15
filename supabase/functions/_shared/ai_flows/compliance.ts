@@ -42,16 +42,25 @@ export function stopSuffixForLocale(locale?: string | null): string {
 }
 
 /**
- * Guarantee an opt-out instruction in a cold-outbound body. Idempotent: if the
- * body already mentions STOP it is returned unchanged; an empty body becomes
- * just the suffix.
+ * True when the text already tells the recipient to reply STOP or ALTO.
+ * The bare word does not count: "stop by" and "un costo muy alto" are
+ * ordinary language, and a first text that says them still needs the footer.
+ */
+export function bodyHasOptOutInstruction(body: string): boolean {
+  return (
+    /\breply\s+stop\b/i.test(body) ||
+    /\bresponda\s+stop\b/i.test(body) ||
+    /\bresponde\s+stop\b/i.test(body) ||
+    /\b(?:responde|respondiendo|responda|env[ií]a|envia|texto|manda)\s+alto\b/i.test(body)
+  );
+}
+
+/**
+ * Guarantee an opt-out instruction in a cold-outbound body. Idempotent when
+ * the body already contains one. An empty body becomes just the suffix.
  */
 export function ensureStopLanguage(body: string, suffix: string = STOP_SUFFIX): string {
-  // "ALTO" only counts as existing opt-out language in an actual opt-out
-  // instruction ("responde/envía ALTO ..."), the bare word is everyday
-  // Spanish ("un costo muy alto") and must not skip the required footer.
-  if (/\bstop\b/i.test(body)) return body;
-  if (/\b(responde|respondiendo|env[ií]a|texto|manda)\s+alto\b/i.test(body)) return body;
+  if (bodyHasOptOutInstruction(body)) return body;
   const trimmed = body.trim();
   return trimmed.length > 0 ? `${trimmed} ${suffix}` : suffix;
 }
@@ -69,6 +78,51 @@ export const UCS2_MAX_SENDABLE_CHARS = 670;
  * (10 × 153 = 1530), minus headroom for the appended STOP suffix.
  */
 export const SMS_MAX_BODY_CHARS = 1500;
+
+/**
+ * One trailing opt-out sentence, in every wording this product sends.
+ * "Reply STOP to opt out." and "Responde ALTO para cancelar." are the lead
+ * footers. Spanish HELP and START replies say "Responda STOP para cancelar."
+ * and a model may write "Responde STOP para cancelar." The stripper and the
+ * length cap both use this, so a sentence the history check counts is also
+ * a sentence we can peel off and put back.
+ */
+const TRAILING_OPT_OUT_SENTENCE =
+  /(?:^|\s)(reply\s+stop\s+to\s+opt\s+out\.?|responde\s+alto\s+para\s+cancelar\.?|responda\s+stop\s+para\s+cancelar\.?|responde\s+stop\s+para\s+cancelar\.?)\s*$/i;
+
+/** The trailing opt-out sentence, or null when the body does not end with one. */
+export function splitTrailingOptOut(body: string): { content: string; footer: string } | null {
+  const trimmed = body.trimEnd();
+  const match = TRAILING_OPT_OUT_SENTENCE.exec(trimmed);
+  const footer = match?.[1]?.trim();
+  if (!match || !footer) return null;
+  return { content: trimmed.slice(0, match.index).trimEnd(), footer };
+}
+
+/**
+ * Shorten `body` to `maxChars` without dropping a trailing opt-out sentence.
+ * A body that already fits is returned unchanged. A cut lands on a word
+ * boundary and marks the dropped words with "...".
+ */
+export function capSmsBody(body: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (body.length <= maxChars) return body;
+  const split = splitTrailingOptOut(body);
+  const footer = split?.footer ?? "";
+  const content = split ? split.content : body;
+  const room = footer ? maxChars - footer.length - (content.length > 0 ? 1 : 0) : maxChars;
+  if (room <= 0) return footer.slice(0, maxChars);
+  if (content.length <= room) {
+    // `footer` is present whenever this line runs: a body with no footer that
+    // is already over the cap goes to the truncate path below, because
+    // `content` is the whole body and `room` is the cap.
+    return content ? `${content} ${footer}` : footer;
+  }
+  const truncateBudget = room - ELLIPSIS_GROWTH;
+  const cut = truncateBudget <= 0 ? "" : gsmSafeSmsText(truncateAtWord(content, truncateBudget));
+  const fitted = footer ? (cut ? `${cut} ${footer}` : footer) : cut;
+  return fitted.length <= maxChars ? fitted : fitted.slice(0, maxChars);
+}
 
 /**
  * Characters that LOOK like a space but are not GSM-7, replaced with a plain
@@ -145,11 +199,9 @@ export function prepareSmsBody(
     // Word-boundary cut with a visible "..." marker, not a bare mid-word
     // slice (the Amy Laidlaw case in text_truncate.ts, where an alert ended
     // "Bud" and the budget figure vanished with no sign anything was
-    // dropped). truncateAtWord marks the cut with a "…", which gsmSafeSmsText
-    // then expands to three ASCII characters, so the budget has to reserve
-    // the two it grows by or this re-overflows the very cap it enforces.
-    const budget = opts.requireStop ? SMS_MAX_BODY_CHARS - suffix.length - 1 : SMS_MAX_BODY_CHARS;
-    body = gsmSafeSmsText(truncateAtWord(body, budget - ELLIPSIS_GROWTH));
+    // dropped). A trailing opt-out sentence is kept: the cap cuts the words
+    // in front of it, then puts the same sentence back on the end.
+    body = capSmsBody(body, SMS_MAX_BODY_CHARS);
     if (opts.requireStop) body = ensureStopLanguage(body, suffix);
   }
   return body;

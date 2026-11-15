@@ -183,10 +183,11 @@ describe("scheduled SMS dispatch", () => {
 
       await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
 
-      const clean = TIMED.replace(/\u202F/g, " ");
+      const clean = `${TIMED.replace(/\u202F/g, " ").trim()} Reply STOP to opt out.`;
       // 3 segments, not the 6 the identical-looking text costs as UCS-2, and
       // the meter, the wire, and the log all have to see the same string or
-      // the tenant is billed for bytes that were never sent.
+      // the tenant is billed for bytes that were never sent. The STOP line
+      // is appended because this number has no earlier opt-out footer.
       expect(rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
         p_business_id: "biz-1",
         p_text_units: 3,
@@ -195,6 +196,45 @@ describe("scheduled SMS dispatch", () => {
       const [, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(JSON.parse((init as { body: string }).body).text).toBe(clean);
       expect(insert).toHaveBeenCalledWith(expect.objectContaining({ body: clean }));
+    });
+
+    it("does not send a cut-off coworker text", async () => {
+      const { supabase, update } = makeSupabase({
+        claim: {
+          data: [{ ...ROW, body: "Hi Pat, I am", created_by: "sms_coworker" }],
+          error: null
+        }
+      });
+      const fetchFn = okFetch();
+      const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+      expect(result.outcomes).toEqual([
+        { id: "sched-1", status: "failed", detail: "incomplete_sms:dangling_word" }
+      ]);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "failed", error: "incomplete_sms:dangling_word" })
+      );
+    });
+
+    it("appends the footer on a warm-call follow-up that is the first text", async () => {
+      const { supabase } = makeSupabase({
+        claim: {
+          data: [
+            {
+              ...ROW,
+              body: "Hi Doug, Brian from North here, just tried you. Call or text me back anytime.",
+              created_by: "warm_call_followup"
+            }
+          ],
+          error: null
+        }
+      });
+      const fetchFn = okFetch("msg_warm");
+      await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+      const [, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(JSON.parse((init as { body: string }).body).text).toBe(
+        "Hi Doug, Brian from North here, just tried you. Call or text me back anytime. Reply STOP to opt out."
+      );
     });
 
     it("meters and sends an owner row verbatim, at its real UCS-2 cost", async () => {

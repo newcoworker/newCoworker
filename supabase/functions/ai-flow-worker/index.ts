@@ -278,6 +278,7 @@ import {
   isRecipientOptedOut,
   prepareSmsBody
 } from "../_shared/ai_flows/compliance.ts";
+import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
 import {
   cadenceGreetingName,
   cadenceIdempotencySuffix,
@@ -8675,13 +8676,59 @@ async function sendSmsStep(
     };
   }
 
+  // Footer once per thread, and never a cut-off sentence. Done before the
+  // reserve so the metered units match the body that can actually go out.
+  // A history read that fails leaves the authored body unchanged.
+  let outboundSource = bodyText;
+  if (!internalAgentSend) {
+    const guarded = await guardLeadOutboundSms(supabase, {
+      businessId: run.business_id,
+      toE164,
+      body: bodyText,
+      locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null
+    });
+    if (!guarded.ok) {
+      console.warn("send_sms: text looks cut off and was not sent", guarded.reason);
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_sms_incomplete",
+        message: `send_sms refused: the text to ${toE164} looks cut off (${guarded.reason})`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, to: toE164, reason: guarded.reason }
+      });
+      return {
+        kind: "fail",
+        error: `send_sms: the text looks cut off (${guarded.reason}) and was not sent`
+      };
+    }
+    outboundSource = guarded.text;
+  } else {
+    // Teammate and owner alerts are authored templates. "Heads up:" and
+    // "FAILED:" are finished on purpose. Refusing them failed the rest of
+    // the run. Log the shape and send. Lead texts still refuse a cut-off,
+    // because that is the shape that reached Camalott and Tom.
+    const incomplete = smsBodyIncompleteReason(bodyText);
+    if (incomplete) {
+      console.warn("send_sms: internal text looks unfinished and was sent", incomplete);
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_sms_incomplete",
+        message: `send_sms: the text to ${toE164} looks unfinished (${incomplete}) and was sent, so the rest of the run is not lost`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, to: toE164, reason: incomplete }
+      });
+    }
+  }
+
   // Billable units for this send, computed on the prepared body BEFORE link
   // shortening (the reserve deliberately precedes link minting, and
   // shortening only ever shrinks the body, so this is a tight upper bound
   // of what Telnyx bills). Passed to release below so a failed send refunds
   // exactly what was reserved.
   const reserveUnits =
-    smsTextUnits(prepareSmsBody(bodyText), {
+    smsTextUnits(prepareSmsBody(outboundSource), {
       mediaCount: mediaUrls.length
     }) * smsDestinationMultiplier(destinationCountry);
   const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
@@ -8730,13 +8777,13 @@ async function sendSmsStep(
   // send below cleans its rows up, no live redirects for texts nobody got.
   // Strictly fail-safe: any error leaves the original URL and the send
   // proceeds.
-  let outboundBody = bodyText;
+  let outboundBody = outboundSource;
   let shortenedLinks: Awaited<ReturnType<typeof shortenSmsBodyUrls>>["links"] = [];
   if (!internalAgentSend) {
     const smsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
     const shortened = await shortenSmsBodyUrls(supabase, {
       businessId: run.business_id,
-      text: bodyText,
+      text: outboundSource,
       source: "ai_flow",
       baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
       toE164,
@@ -8749,10 +8796,9 @@ async function sendSmsStep(
     shortenedLinks = shortened.links;
   }
 
-  // No auto-appended opt-out footer on AiFlow sends. The "Reply STOP to opt out."
-  // suffix corrupts control replies (e.g. the literal "Y" a partner system expects)
-  // and was never part of these message bodies. We still normalize to GSM-safe text
-  // and cap length via prepareSmsBody; STOP/HELP handling lives in the inbound path.
+  // The opt-out footer was already applied once per thread (or left off a
+  // control token). prepareSmsBody only normalizes encoding and length.
+  // STOP/HELP/START keyword replies are a different path and stay intact.
   const text = prepareSmsBody(outboundBody);
 
   try {
@@ -8927,6 +8973,35 @@ async function sendGroupSmsStep(
     (u): u is string => typeof u === "string" && u.length > 0
   );
 
+  const groupGuarded = await guardLeadOutboundSms(supabase, {
+    businessId: run.business_id,
+    toE164: recipients,
+    body: action.body,
+    locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null
+  });
+  if (!groupGuarded.ok) {
+    console.warn("send_sms: group text looks cut off and was not sent", groupGuarded.reason);
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_sms_incomplete",
+      message: `send_sms refused: the group text looks cut off (${groupGuarded.reason})`,
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        step_index: index,
+        to: recipients,
+        reason: groupGuarded.reason
+      }
+    });
+    return {
+      kind: "fail",
+      error: `send_sms: the text looks cut off (${groupGuarded.reason}) and was not sent`
+    };
+  }
+  const groupBody = groupGuarded.text;
+
   // Billable units: Telnyx bills a group MMS PER RECIPIENT LEG (and the
   // group_mms endpoint bills as MMS even when text-only), so the reserve
   // charges recipients x MMS units in one atomic call. The old behavior
@@ -8942,7 +9017,7 @@ async function sendGroupSmsStep(
         (sum, r) => sum + MMS_TEXT_UNITS * smsDestinationMultiplier(smsDestinationCountry(r)),
         0
       )
-    : smsTextUnits(prepareSmsBody(action.body), {
+    : smsTextUnits(prepareSmsBody(groupBody), {
         mediaCount: groupMediaUrls.length
       }) * smsDestinationMultiplier(smsDestinationCountry(recipients[0]));
   const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
@@ -8989,7 +9064,7 @@ async function sendGroupSmsStep(
   const groupSmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
   const groupShortened = await shortenSmsBodyUrls(supabase, {
     businessId: run.business_id,
-    text: action.body,
+    text: groupBody,
     source: "ai_flow",
     baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
     flowId: run.flow_id,

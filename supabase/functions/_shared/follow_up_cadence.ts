@@ -12,7 +12,6 @@
  * frequent later.
  */
 import { greetingFirstName } from "./greeting_name.ts";
-import { STOP_SUFFIX } from "./ai_flows/compliance.ts";
 import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
 import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
 
@@ -197,9 +196,8 @@ function copyProblems(label: string, text: string, kind: "sms" | "email" | "subj
   if (/enquir/i.test(text)) out.push(`${label} uses the British spelling enquiry`);
   if (/ai receptionist/i.test(text)) out.push(`${label} calls the product an AI receptionist`);
   if (/(?:\+?\d[\d\s().-]{8,}\d)/.test(text)) out.push(`${label} contains a phone number`);
-  if (kind === "sms" && !/\bstop\b/i.test(text)) {
-    out.push(`${label} must tell the person to reply STOP`);
-  }
+  // The STOP / ALTO line is not stored in the text. guardLeadOutboundSms
+  // adds it on the first outbound in the thread and leaves it off later ones.
   if (kind === "email" && !/say stop/i.test(text)) {
     out.push(`${label} must tell the person to say stop`);
   }
@@ -395,8 +393,8 @@ function sentences(input: {
   if (!link) {
     const sms =
       variant === 0
-        ? `Hi ${name}, it's ${sender} from ${brand}. Reply here when you are ready and I will help you get started. ${STOP_SUFFIX}`
-        : `Hi ${name}, ${sender} at ${brand} again. Reply here whenever you want to get started. ${STOP_SUFFIX}`;
+        ? `Hi ${name}, it's ${sender} from ${brand}. Reply here when you are ready and I will help you get started.`
+        : `Hi ${name}, ${sender} at ${brand} again. Reply here whenever you want to get started.`;
     return {
       sms,
       subject: `A note from ${brand}`,
@@ -406,8 +404,8 @@ function sentences(input: {
   if (family === "signup") {
     const sms =
       variant === 0
-        ? `Hi ${name}, it's ${sender} from ${brand}. You can create your account and sign up here: ${link} ${STOP_SUFFIX}`
-        : `Hi ${name}, ${sender} at ${brand} again. Signup takes a few minutes whenever you are ready: ${link} ${STOP_SUFFIX}`;
+        ? `Hi ${name}, it's ${sender} from ${brand}. You can create your account and sign up here: ${link}`
+        : `Hi ${name}, ${sender} at ${brand} again. Signup takes a few minutes whenever you are ready: ${link}`;
     const subject = variant === 0 ? `Create your ${brand} account` : `Your ${brand} signup link`;
     return {
       sms,
@@ -417,8 +415,8 @@ function sentences(input: {
   }
   const sms =
     variant === 0
-      ? `Hi ${name}, it's ${sender} from ${brand}. The onboarding questionnaire is the fastest way to get your AI coworker set up: ${link} ${STOP_SUFFIX}`
-      : `Hi ${name}, still glad you asked about ${brand}. Start the onboarding questionnaire here: ${link} ${STOP_SUFFIX}`;
+      ? `Hi ${name}, it's ${sender} from ${brand}. The onboarding questionnaire is the fastest way to get your AI coworker set up: ${link}`
+      : `Hi ${name}, still glad you asked about ${brand}. Start the onboarding questionnaire here: ${link}`;
   const subject = variant === 0 ? `Your ${brand} onboarding link` : `Ready to set up your AI coworker?`;
   return {
     sms,
