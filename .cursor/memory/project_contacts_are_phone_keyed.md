@@ -55,8 +55,22 @@ in JS. `*` is REFUSED by the address shape check in `contact_key.ts`
 (`isEmailKeyAddress`, a forward scan, not a regex) rather than escaped:
 the filter parser turns it into `%` while parsing, before SQL sees it.
 
-**Still phone-only, deliberately:** merge (`merge_customer_memories` records the
-folded key in `alias_e164s`) and the SMS reply-mode toggle.
+**A usable phone does not stay an alias of an email key.** When a dialable
+E.164 number is attached to an `email:<addr>` contact (CSV or Follow Up Boss
+import, an alias hit in `record_customer_interaction`, lead sight, or a
+pasted follow-up phone), `promote_email_contact_to_phone` makes that number
+`customer_e164` and leaves the address in `email`. If another contact is
+already keyed by the phone, the email-keyed row is merged into it: tags,
+memories, interaction counts, do-not-contact, and STOP move with it, and a
+`stop` opt-out is never downgraded. `alias_e164s` still collects numbers
+only, never the `email:` key. Email-only contacts with no phone stay
+email-keyed. The operator backfill is
+`debug/rekey-email-contacts-to-phone.ts` (`--dry-run` default, `--apply`
+requires `--tenant`). It does not run on deploy.
+
+**Still phone-only, deliberately:** the owner merge route (both sides must
+already be E.164; `merge_customer_memories` records the folded number in
+`alias_e164s`) and the SMS reply-mode toggle.
 
 **Live wiring, checked 2026-08-18:** Amy's `Clever Lead - Accept` and `New Lead
 Intake` already pass `emailVar` to `upsert_customer`, so they file phoneless
