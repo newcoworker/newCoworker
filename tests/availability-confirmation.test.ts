@@ -1437,6 +1437,11 @@ describe("booking slot confirmation", () => {
 
   it("follows a re-offer: the latest clock wins and the old slot is refused", () => {
     const reoffered = [ONE, THREE];
+    const monday = "2026-11-16T09:00:00.000Z";
+    const tuesday = "2026-11-17T09:00:00.000Z";
+    const wednesday = "2026-11-18T09:00:00.000Z";
+    expect(decide(tuesday, [monday, tuesday, wednesday], "9:00 UTC works")).toBeNull();
+    expect(decide(TEN, [monday, tuesday, wednesday], "9:00 UTC works")?.message).toContain(tuesday);
     expect(decide(ONE, reoffered, "10:00 UTC works\n13:00 UTC works, please book it.")).toBeNull();
     expect(decide(TEN, reoffered, "10:00 UTC works\n13:00 UTC works, please book it.")?.data.confirmedStartIso).toBe(ONE);
     expect(decide(ONE, MENU, "10:00 or 13:00 UTC?")?.message).toContain("has not confirmed");
