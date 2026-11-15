@@ -216,6 +216,8 @@ const EXEMPT: Record<string, string> = {
   business_configs: "tenant configuration",
   business_locations:
     "a place the business operates: its own name, address, hours, and timezone. Not an end-customer record. Rows cascade with the business",
+  clinic_sheet_targets:
+    "which Google Sheets the clinic reader polls and which location each tab belongs to: spreadsheet id, tab gid, clinic name, and the 10-Day flag. Tenant configuration, not an end-customer record: no patient names or phones live here. Rows cascade with the business and with the location",
   business_services: "service catalog",
   business_telnyx_settings: "telephony configuration",
   business_voice_quota_lock: "advisory lock row",

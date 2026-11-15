@@ -31,7 +31,9 @@ const TARGET: ClinicSheetTarget = {
   spreadsheetId: "sheet-1",
   sheetGid: 7,
   clinicName: "Eros Vitality",
-  require10Day: false
+  require10Day: false,
+  locationId: "loc-eros",
+  timezone: "America/New_York"
 };
 
 const GRID = [
@@ -72,6 +74,8 @@ type DbState = {
   tabWriteError: boolean;
   releaseResult: true | false | "error" | "throw" | "throw-string";
   releaseCalls: string[];
+  targetRows: Array<Record<string, unknown>>;
+  targetsError: { message: string } | null;
 };
 
 function makeDb(state: DbState) {
@@ -87,6 +91,21 @@ function makeDb(state: DbState) {
   });
   return {
     from(table: string) {
+      if (table === "clinic_sheet_targets") {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  order() {
+                    return Promise.resolve({ data: state.targetRows, error: state.targetsError });
+                  }
+                };
+              }
+            };
+          }
+        };
+      }
       if (table === "clinic_sheet_poll_gate") {
         return {
           update(patch: Record<string, unknown>) {
@@ -242,6 +261,17 @@ function state(partial: Partial<DbState> = {}): DbState {
     tabWriteError: false,
     releaseResult: true,
     releaseCalls: [],
+    targetRows: [
+      {
+        spreadsheet_id: "sheet-1",
+        sheet_gid: 7,
+        clinic_name: "Eros Vitality",
+        require_10_day: false,
+        location_id: "loc-eros",
+        business_locations: { timezone: "America/New_York" }
+      }
+    ],
+    targetsError: null,
     ...partial
   };
 }
@@ -539,6 +569,8 @@ describe("pollClinicSheets", () => {
           lead_name: "Ada Lovelace",
           lead_email: "",
           clinic_name: "Eros Vitality",
+          clinic_location_id: "loc-eros",
+          clinic_timezone: "America/New_York",
           sheet_spreadsheet_id: "sheet-1",
           sheet_gid: 7,
           sheet_row: 2,
@@ -559,6 +591,72 @@ describe("pollClinicSheets", () => {
     });
     expect(again.enqueued).toBe(0);
     expect(processWebhookFlowEvent).not.toHaveBeenCalled();
+  });
+
+  it("loads targets from the table when none are injected", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Tab", values: GRID }
+    });
+    const dbState = state({
+      baseline: true,
+      ready: true,
+      targetRows: [
+        {
+          spreadsheet_id: "sheet-1",
+          sheet_gid: 7,
+          clinic_name: "Eros Vitality",
+          require_10_day: false,
+          location_id: "loc-eros",
+          business_locations: { timezone: "America/New_York" }
+        },
+        {
+          spreadsheet_id: "sheet-2",
+          sheet_gid: 9,
+          clinic_name: "Dane Functional Health",
+          require_10_day: true,
+          location_id: "loc-dane",
+          business_locations: { timezone: "America/Los_Angeles" }
+        }
+      ]
+    });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.sheets).toBe(2);
+    expect(result.enqueued).toBe(1);
+    expect(processWebhookFlowEvent).toHaveBeenCalledWith(
+      "d2d421a8-47ef-4a1d-b8af-7e86a02a95f1",
+      expect.objectContaining({
+        data: expect.objectContaining({
+          clinic_name: "Eros Vitality",
+          clinic_location_id: "loc-eros",
+          clinic_timezone: "America/New_York"
+        })
+      }),
+      expect.anything(),
+      { origin: "internal" }
+    );
+  });
+
+  it("fails the tick when the targets table cannot be read", async () => {
+    const dbState = state({ targetsError: { message: "targets down" } });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      db: makeDb(dbState) as never,
+      log: recordSystemLog
+    });
+    expect(result.failed).toBe(1);
+    expect(result.enqueued).toBe(0);
+    expect(result.sheets).toBe(0);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "clinic_sheet_targets_failed", level: "error" })
+    );
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
   });
 
   it("does not mark a phone seen when the handoff throws", async () => {
@@ -863,7 +961,9 @@ describe("pollClinicSheets", () => {
     spreadsheetId: "sheet-2",
     sheetGid: 9,
     clinicName: "Dane Functional Health",
-    require10Day: true
+    require10Day: true,
+    locationId: "loc-dane",
+    timezone: "America/Los_Angeles"
   };
 
   it("skips an overlapping tick without reading or logging", async () => {

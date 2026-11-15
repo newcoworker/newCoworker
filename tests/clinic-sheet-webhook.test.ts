@@ -13,17 +13,33 @@ vi.mock("@/lib/db/system-logs", () => ({
 
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
-  CLINIC_SHEET_TARGETS,
   CLINIC_SHEETS_BUSINESS_ID,
-  CLINIC_SHEETS_SOURCE
+  CLINIC_SHEETS_SOURCE,
+  type ClinicSheetTarget
 } from "@/lib/clinic-sheets/config";
 import { ingestClinicSheetPush } from "@/lib/clinic-sheets/webhook";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const SECRET = "clinic-sheet-test-secret";
-const nj = CLINIC_SHEET_TARGETS[0];
-const dane = CLINIC_SHEET_TARGETS[2];
+// The seeded targets, mirrored here so the bodies stay readable. The
+// migration test pins the same rows in the seed SQL.
+const nj: ClinicSheetTarget = {
+  spreadsheetId: "1Tkrjlaw9ja-q8d9POQjft1gqVDMsjj-b6IQqnqLJnSI",
+  sheetGid: 660314714,
+  clinicName: "New Jersey Weight Loss Company",
+  require10Day: false,
+  locationId: "loc-nj",
+  timezone: "America/New_York"
+};
+const dane: ClinicSheetTarget = {
+  spreadsheetId: "1vq2cHQnbVWmS1vyuTi6SJRBctBbyFEO1BzXLZm1QyAA",
+  sheetGid: 38901107,
+  clinicName: "Dane Functional Health",
+  require10Day: true,
+  locationId: "loc-dane",
+  timezone: "America/Los_Angeles"
+};
 
 type Store = {
   baseline: { ready: boolean } | null;
@@ -33,7 +49,20 @@ type Store = {
   insertError: { code: string } | null;
   forceDuplicate: boolean;
   inserted: Array<{ spreadsheet_id: string; phone_e164: string }>;
+  targetRows: Array<Record<string, unknown>>;
+  targetsError: { message: string } | null;
 };
+
+function targetRow(target: ClinicSheetTarget) {
+  return {
+    spreadsheet_id: target.spreadsheetId,
+    sheet_gid: target.sheetGid,
+    clinic_name: target.clinicName,
+    require_10_day: target.require10Day,
+    location_id: target.locationId,
+    business_locations: { timezone: target.timezone }
+  };
+}
 
 function store(partial: Partial<Store> = {}): Store {
   return {
@@ -44,6 +73,8 @@ function store(partial: Partial<Store> = {}): Store {
     insertError: null,
     forceDuplicate: false,
     inserted: [],
+    targetRows: [targetRow(nj), targetRow(dane)],
+    targetsError: null,
     ...partial
   };
 }
@@ -51,6 +82,19 @@ function store(partial: Partial<Store> = {}): Store {
 function makeDb(state: Store) {
   return {
     from(table: string) {
+      if (table === "clinic_sheet_targets") {
+        return {
+          select() {
+            return this;
+          },
+          eq() {
+            return this;
+          },
+          order() {
+            return Promise.resolve({ data: state.targetRows, error: state.targetsError });
+          }
+        };
+      }
       if (table === "clinic_sheet_baselines") {
         return {
           select() {
@@ -127,8 +171,10 @@ function push(
   deps?: { db?: unknown; enqueue?: unknown; log?: unknown }
 ) {
   const input = { presentedSecret: presented, body };
-  if (!deps) return ingestClinicSheetPush(input);
-  return ingestClinicSheetPush(input, deps as never);
+  // Targets are injected by default; the table-load path has its own
+  // tests below that call ingestClinicSheetPush directly.
+  const withTargets = { targets: [nj, dane], ...(deps ?? {}) };
+  return ingestClinicSheetPush(input, withTargets as never);
 }
 
 describe("ingestClinicSheetPush", () => {
@@ -331,6 +377,8 @@ describe("ingestClinicSheetPush", () => {
           lead_phone: "+14805550100",
           lead_email: "ada@example.com",
           clinic_name: nj.clinicName,
+          clinic_location_id: nj.locationId,
+          clinic_timezone: nj.timezone,
           first_name: "Ada",
           last_name: "Lovelace",
           sheet_spreadsheet_id: nj.spreadsheetId,
@@ -496,5 +544,36 @@ describe("ingestClinicSheetPush", () => {
     const result = await push(njBody(), SECRET, { db: makeDb(state) });
     expect(result).toEqual({ ok: true, data: { enqueued: true } });
     expect(state.inserted).toHaveLength(1);
+  });
+
+  it("loads targets from the table when none are injected", async () => {
+    const state = store();
+    const result = await ingestClinicSheetPush(
+      { presentedSecret: SECRET, body: njBody() },
+      { db: makeDb(state) as never }
+    );
+    expect(result).toEqual({ ok: true, data: { enqueued: true } });
+    const data = vi.mocked(processWebhookFlowEvent).mock.calls[0][1]
+      .data as Record<string, unknown>;
+    expect(data.clinic_location_id).toBe("loc-nj");
+    expect(data.clinic_timezone).toBe("America/New_York");
+  });
+
+  it("returns 500 when the targets table cannot be read", async () => {
+    const state = store({ targetsError: { message: "targets down" } });
+    const result = await ingestClinicSheetPush(
+      { presentedSecret: SECRET, body: njBody() },
+      { db: makeDb(state) as never }
+    );
+    expect(result).toEqual({
+      ok: false,
+      code: "INTERNAL_SERVER_ERROR",
+      message: "Could not read the clinic sheet targets"
+    });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "clinic_sheet_targets_failed", level: "error" }),
+      expect.anything()
+    );
+    expect(processWebhookFlowEvent).not.toHaveBeenCalled();
   });
 });
