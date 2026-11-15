@@ -3342,9 +3342,10 @@ async function applyPastedIdentity(
 }
 
 /**
- * An email-keyed contact cannot be called. A pasted phone becomes the key:
- * the existing phone row when there is one, otherwise this same row moved
- * onto the number. A failed write leaves the email key in place.
+ * An email-keyed contact cannot be called. A pasted phone becomes the key
+ * through promote_email_contact_to_phone: the same row when the number is
+ * free, or the contact that already owns the number, with this profile
+ * merged in. A failed write leaves the email key in place.
  */
 async function promoteEmailKeyedFollowUp(
   // deno-lint-ignore no-explicit-any
@@ -3355,39 +3356,34 @@ async function promoteEmailKeyedFollowUp(
 ): Promise<{ contactId: string; name: string; phone: string; tags: string[] }> {
   const phone = parsed.phone.trim();
   if (!phone || !contact.phone.startsWith("email:")) return contact;
-  const phoneRow = await findContactByIdentity(supabase, businessId, phone, "");
-  const phoneKey = (phoneRow?.customer_e164 ?? "").trim();
-  if (phoneRow?.id && phoneKey === phone) {
-    const filed = await applyPastedIdentity(
-      supabase,
-      businessId,
-      phoneRow,
-      parsed.name || contact.name,
-      parsed.email
-    );
-    return {
-      contactId: filed.contactId || phoneRow.id,
-      name: filed.name || contact.name,
-      phone,
-      tags: filed.tags.length > 0 ? filed.tags : contact.tags
-    };
-  }
-  const email =
-    parsed.email.trim() ||
-    (contact.phone.startsWith("email:") ? contact.phone.slice("email:".length) : "");
-  const { error } = await supabase
-    .from("contacts")
-    .update({
-      customer_e164: phone,
-      ...(email ? { email } : {}),
-      updated_at: new Date().toISOString()
-    })
-    .eq("id", contact.contactId);
-  if (error) {
+  const { data, error } = await supabase.rpc("promote_email_contact_to_phone", {
+    p_business_id: businessId,
+    p_email_key: contact.phone,
+    p_phone: phone
+  });
+  if (error || !data) {
     console.error("follow-up phone promote", error);
     return contact;
   }
-  return { ...contact, phone };
+  const row = (Array.isArray(data) ? data[0] : data) as {
+    id?: string;
+    display_name?: string | null;
+    customer_e164?: string | null;
+    tags?: unknown;
+  } | null;
+  if (!row?.id) {
+    console.error("follow-up phone promote", "no contact");
+    return contact;
+  }
+  const tags = Array.isArray(row.tags)
+    ? row.tags.filter((tag): tag is string => typeof tag === "string")
+    : contact.tags;
+  return {
+    contactId: row.id,
+    name: (row.display_name ?? "").trim() || contact.name,
+    phone: (row.customer_e164 ?? "").trim() || phone,
+    tags: tags.length > 0 ? tags : contact.tags
+  };
 }
 
 type FollowUpTagArgs = {
