@@ -278,6 +278,7 @@ describe("deleteEndUserData, central-only tenants", () => {
       "ai_flow_notify_cooldowns",
       "kg_retrieval_events",
       "sms_inbound_jobs",
+      "booking_slot_choice",
       "missed_call_autotexts",
       "meta_capi_events",
       "voice_handoff_sessions",
@@ -994,6 +995,7 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     const db = makeCentralDb({
       "sms_inbound_jobs#1": { data: [{ id: "j1" }], error: null },
       "sms_inbound_jobs#2": { data: [{ id: "j2" }], error: null },
+      booking_slot_choice: { data: [{ contact_key: E164 }], error: null },
       missed_call_autotexts: { data: [{ id: "a1" }], error: null },
       meta_capi_events: { data: [{ id: "c1" }], error: null },
       "voice_handoff_sessions#1": { data: [{ call_control_id: "v1" }], error: null },
@@ -1004,6 +1006,7 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
     const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
     expect(byTable.sms_inbound_jobs.central).toBe(2);
+    expect(byTable.booking_slot_choice.central).toBe(1);
     expect(byTable.missed_call_autotexts.central).toBe(1);
     expect(byTable.meta_capi_events.central).toBe(1);
     expect(byTable.voice_handoff_sessions.central).toBe(2);
@@ -1030,10 +1033,42 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     expect(byTable.booking_waitlist.central).toBe(1);
     expect(byTable.setmore_busy_blocks.central).toBe(0);
     expect(byTable.sms_inbound_jobs).toBeUndefined();
+    expect(byTable.booking_slot_choice).toBeUndefined();
     expect(byTable.missed_call_autotexts).toBeUndefined();
     expect(byTable.meta_capi_events).toBeUndefined();
     expect(byTable.voice_handoff_sessions).toBeUndefined();
     expect(byTable.messenger_conversations).toBeUndefined();
+  });
+
+  it("deletes the SMS offer log by the texter's number", async () => {
+    const db = makeCentralDb({
+      booking_slot_choice: { data: [{ contact_key: E164 }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "booking_slot_choice");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as {
+      eq: ReturnType<typeof vi.fn>;
+      in: ReturnType<typeof vi.fn>;
+    };
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(chain.eq).toHaveBeenCalledWith("channel", "sms");
+    expect(chain.in).toHaveBeenCalledWith("contact_key", [E164]);
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.booking_slot_choice).toEqual({
+      table: "booking_slot_choice",
+      central: 1,
+      box: null
+    });
+  });
+
+  it("fails loudly when the SMS offer log delete errors", async () => {
+    const db = makeCentralDb({
+      booking_slot_choice: { data: null, error: { message: "log down" } }
+    });
+    await expect(deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })).rejects.toThrow(
+      /booking_slot_choice: log down/
+    );
   });
 
   it("deletes Setmore busy rows by raw phone digits and by email", async () => {
