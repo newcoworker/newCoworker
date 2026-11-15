@@ -228,4 +228,135 @@ describe("promote_email_contact_to_phone", () => {
     );
     expect(still.data).toMatchObject({ customer_e164: "email:short@example.com" });
   });
+
+  it("merges into the contact that already owns the phone and keeps both tags and STOP", async () => {
+    const businessId = await seedBusiness(db, "Phone primary collision");
+    const phone = "+15555550121";
+    const emailKey = "email:arcely@example.com";
+    await seedContact(db, businessId, emailKey, {
+      email: "arcely@example.com",
+      display_name: "Arcely",
+      alias_e164s: [phone],
+      tags: ["FromEmail"],
+      summary_md: "Email memory",
+      interaction_count: 2,
+      total_interaction_count: 4,
+      do_not_contact: true,
+      do_not_contact_reason: "texted STOP",
+      do_not_contact_quote: "STOP",
+      do_not_contact_source: "sms_stop"
+    });
+    await seedContact(db, businessId, phone, {
+      display_name: "Phone Person",
+      tags: ["FromPhone"],
+      summary_md: "Phone memory",
+      interaction_count: 3,
+      total_interaction_count: 5,
+      do_not_contact: false
+    });
+    const emailRow = await must(
+      "email id",
+      db.from("contacts").select("id").eq("business_id", businessId).eq("customer_e164", emailKey).single()
+    );
+    const phoneRow = await must(
+      "phone id",
+      db.from("contacts").select("id").eq("business_id", businessId).eq("customer_e164", phone).single()
+    );
+    const emailId = (emailRow.data as { id: string }).id;
+    const phoneId = (phoneRow.data as { id: string }).id;
+    await must(
+      "note",
+      db.from("contact_notes").insert({
+        business_id: businessId,
+        contact_id: emailId,
+        author_label: "Owner",
+        body: "Met at the desk"
+      })
+    );
+    await must(
+      "email thread",
+      db.from("sms_rowboat_threads").insert({
+        business_id: businessId,
+        customer_e164: emailKey,
+        rowboat_conversation_id: "conv-email"
+      })
+    );
+    await must(
+      "phone thread",
+      db.from("sms_rowboat_threads").insert({
+        business_id: businessId,
+        customer_e164: phone,
+        rowboat_conversation_id: "conv-phone"
+      })
+    );
+    await must(
+      "residency",
+      db.from("businesses").update({ data_residency_mode: "dual" }).eq("id", businessId)
+    );
+
+    const promoted = await must(
+      "promote",
+      db.rpc("promote_email_contact_to_phone", {
+        p_business_id: businessId,
+        p_email_key: emailKey,
+        p_phone: phone
+      })
+    );
+    const survivor = rowOf<{
+      id?: string;
+      customer_e164?: string;
+      tags?: string[];
+      interaction_count?: number;
+      total_interaction_count?: number;
+      summary_md?: string;
+      do_not_contact?: boolean;
+      do_not_contact_quote?: string;
+      email?: string;
+    }>(promoted.data);
+    expect(survivor.id).toBe(phoneId);
+    expect(survivor).toMatchObject({
+      customer_e164: phone,
+      email: "arcely@example.com",
+      interaction_count: 5,
+      total_interaction_count: 9,
+      do_not_contact: true,
+      do_not_contact_quote: "STOP"
+    });
+    expect(survivor.tags ?? []).toEqual(expect.arrayContaining(["FromPhone", "FromEmail"]));
+    expect(survivor.summary_md).toContain("Phone memory");
+    expect(survivor.summary_md).toContain("Email memory");
+
+    const count = await must(
+      "count",
+      db.from("contacts").select("id", { count: "exact", head: true }).eq("business_id", businessId)
+    );
+    expect(count.count).toBe(1);
+    const note = await must(
+      "read note",
+      db.from("contact_notes").select("contact_id, body").eq("business_id", businessId).single()
+    );
+    expect(note.data).toMatchObject({ contact_id: survivor.id, body: "Met at the desk" });
+    const threads = await must(
+      "threads",
+      db
+        .from("sms_rowboat_threads")
+        .select("customer_e164, rowboat_conversation_id")
+        .eq("business_id", businessId)
+    );
+    expect(threads.data).toEqual([{ customer_e164: phone, rowboat_conversation_id: "conv-phone" }]);
+    const journal = await must(
+      "journal",
+      db
+        .from("residency_write_journal")
+        .select("op, payload")
+        .eq("business_id", businessId)
+        .eq("table_name", "sms_rowboat_threads")
+        .order("seq")
+    );
+    expect(
+      ((journal.data ?? []) as { op: string; payload: { customer_e164?: string } }[]).map(
+        (entry) => `${entry.op}:${entry.payload.customer_e164}`
+      )
+    ).toEqual([`delete:${emailKey}`]);
+  });
 });
