@@ -15903,7 +15903,7 @@ async function pickNextAgent(
         teamTag,
         { vars: scope.vars, trigger: scope.trigger }
       );
-      rotationRoster = filterRosterByLeadTag(availableRoster, tag, roster);
+      rotationRoster = filterRosterByLeadTag(availableRoster, tag, clockedRoster);
       if (rotationRoster.length === 0) {
         await systemLog(supabase, {
           businessId: run.business_id,
