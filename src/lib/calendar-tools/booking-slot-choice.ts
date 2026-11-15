@@ -31,7 +31,7 @@ export type SlotReplayEvent =
       slots: OfferedSlot[];
     }
   | {
-      kind: "caller";
+      kind: "caller" | "assistant";
       order: number;
       at: string;
       text: string;
@@ -69,17 +69,20 @@ const ZONE_PATTERNS: Array<{ re: RegExp; tz: string }> = [
 ];
 
 const BARE_ACCEPT_RE =
-  /^(?:yes|yeah|yep|yup|sure|ok|okay|perfect|great|absolutely|definitely|that works|that one|sounds good|book it|please book it|lets book it|let's book it|go ahead|do it)(?:[.!])?$/i;
+  /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|perfect|great|absolutely|definitely|that works|that one|sounds good|book it|please book it|lets book it|let's book it|go ahead|do it)(?:[.!])?$/i;
 
 const BARE_ACCEPT_YES_RE =
   /^(?:yes|yeah|yep|yup|sure|ok|okay)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead))+[.!]?$/i;
 
 const ORDINAL_RULES: Array<{ re: RegExp; index: number | "last" }> = [
-  { re: /\b(?:first|1st)\b|\b(?:option|number|slot|choice)\s*#?\s*1\b/i, index: 0 },
-  { re: /\b(?:second|2nd)\b|\b(?:option|number|slot|choice)\s*#?\s*2\b/i, index: 1 },
-  { re: /\b(?:third|3rd)\b|\b(?:option|number|slot|choice)\s*#?\s*3\b/i, index: 2 },
+  { re: /\b(?:first|1st|primero|primera)\b|\b(?:option|number|slot|choice)\s*#?\s*1\b/i, index: 0 },
+  { re: /\b(?:second|2nd|segundo|segunda)\b|\b(?:option|number|slot|choice)\s*#?\s*2\b/i, index: 1 },
+  { re: /\b(?:third|3rd|tercero|tercera)\b|\b(?:option|number|slot|choice)\s*#?\s*3\b/i, index: 2 },
   { re: /\b(?:fourth|4th)\b|\b(?:option|number|slot|choice)\s*#?\s*4\b/i, index: 3 },
-  { re: /\blast(?:\s+one)?\b/i, index: "last" }
+  {
+    re: /\b(?:the\s+)?(?:last|últim[oa]|ultim[oa])(?:\s+one)?\b(?!\s+(?:week|time|night|month|year|call|minute|hour|day|place))/i,
+    index: "last"
+  }
 ];
 
 const NEGATIVE_BEFORE_RE =
@@ -88,7 +91,7 @@ const NEGATIVE_BEFORE_RE =
 const NEGATIVE_AFTER_RE =
   /\b(?:doesn'?t|does not|won'?t|will not|isn'?t|is not)\s+(?:work|open|good|available)\b/i;
 
-export function sameSlotInstant(a: string, b: string): boolean {
+function sameSlotInstant(a: string, b: string): boolean {
   const left = Date.parse(a);
   const right = Date.parse(b);
   return Number.isFinite(left) && left === right;
@@ -217,6 +220,109 @@ function escapeRe(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+type SpokenClock = { hour: number; minute: number; ambiguous: boolean; index: number; length: number };
+
+const WORD_HOUR: Array<[RegExp, number]> = [
+  [/\b(?:twelve|doce)\b/gi, 12],
+  [/\b(?:eleven|once)\b/gi, 11],
+  [/\b(?:ten|diez)\b/gi, 10],
+  [/\b(?:nine|nueve)\b/gi, 9],
+  [/\b(?:eight|ocho)\b/gi, 8],
+  [/\b(?:seven|siete)\b/gi, 7],
+  [/\b(?:six|seis)\b/gi, 6],
+  [/\b(?:five|cinco)\b/gi, 5],
+  [/\b(?:four|cuatro)\b/gi, 4],
+  [/\b(?:three|tres)\b/gi, 3],
+  [/\b(?:two|dos)\b/gi, 2],
+  [/\b(?:one|una|uno)\b/gi, 1]
+];
+
+function wordClockCue(text: string, start: number, end: number): boolean {
+  const before = text.slice(Math.max(0, start - 16), start);
+  const after = text.slice(end, end + 24);
+  return (
+    /\b(?:a las|las|at)\s*$/i.test(before) ||
+    /^\s*(?:works|work|o'clock|oclock|en punto|thirty|treinta|y media|y cuarto|fifteen|quince)\b/i.test(after)
+  );
+}
+
+function minuteAfterWord(text: string, end: number): number {
+  const after = text.slice(end, end + 24);
+  if (/^\s+(?:thirty|treinta|y media)\b/i.test(after)) return 30;
+  if (/^\s+(?:fifteen|quince|y cuarto)\b/i.test(after)) return 15;
+  const digits = /^\s+([0-5]\d)\b/.exec(after);
+  if (!digits) return 0;
+  return Number(digits[1]);
+}
+
+/** Spoken and bare clocks. "10:00" without am/pm is both 10:00 and 22:00. */
+function spokenClocks(text: string): SpokenClock[] {
+  const out: SpokenClock[] = [];
+  const taken: Array<[number, number]> = [];
+  const claim = (start: number, end: number) => {
+    if (taken.some(([a, b]) => start < b && end > a)) return false;
+    taken.push([start, end]);
+    return true;
+  };
+  for (const match of text.matchAll(/\b(\d{1,2}):([0-5]\d)\b/g)) {
+    const index = match.index as number;
+    if (text[index - 1] === "-") continue;
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (hour > 23) continue;
+    const ampm = new RegExp(`^\\s*(a\\.?m\\.?|p\\.?m\\.?)(?!\\w)`, "i").exec(text.slice(index + match[0].length));
+    const ambiguous = !ampm && hour >= 1 && hour <= 12;
+    const hour24 = ampm ? toHour(hour, ampm[1]) : hour;
+    if (hour24 === null) continue;
+    claim(index, index + match[0].length);
+    out.push({
+      hour: ambiguous ? hour : hour24,
+      minute,
+      ambiguous,
+      index,
+      length: match[0].length
+    });
+  }
+  for (const match of text.matchAll(/\b(\d{1,2})\s+works\b/gi)) {
+    const index = match.index as number;
+    const hour = Number(match[1]);
+    if (hour < 1 || hour > 12) continue;
+    if (!claim(index, index + match[0].length)) continue;
+    out.push({ hour, minute: 0, ambiguous: true, index, length: match[0].length });
+  }
+  for (const [re, hour] of WORD_HOUR) {
+    re.lastIndex = 0;
+    for (const match of text.matchAll(re)) {
+      const index = match.index as number;
+      const end = index + match[0].length;
+      if (!wordClockCue(text, index, end)) continue;
+      claim(index, end);
+      out.push({
+        hour,
+        minute: minuteAfterWord(text, end),
+        ambiguous: true,
+        index,
+        length: match[0].length
+      });
+    }
+  }
+  return out;
+}
+
+function toHour(hour: number, ampm: string): number | null {
+  const mark = ampm.toLowerCase().replace(/\./g, "");
+  if (hour < 1 || hour > 12) return null;
+  if (mark === "am") return hour === 12 ? 0 : hour;
+  return hour === 12 ? 12 : hour + 12;
+}
+
+function clockFits(clock: SpokenClock, wall: Wall): boolean {
+  if (wall.minute !== clock.minute) return false;
+  if (!clock.ambiguous) return wall.hour === clock.hour;
+  if (clock.hour === 12) return wall.hour === 0 || wall.hour === 12;
+  return wall.hour === clock.hour || wall.hour === clock.hour + 12;
+}
+
 function needleIndex(text: string, needle: string): number {
   const re = new RegExp(`(?<![\\d:])${escapeRe(needle)}(?![\\d:])`, "i");
   const match = re.exec(text);
@@ -243,8 +349,16 @@ function normalizeUtterance(text: string): string {
     .trim();
 }
 
+/**
+ * A question is not a choice. Transcription often drops the question mark,
+ * so a turn that opens with a question word ("is 10:00 available") is one
+ * too. "do it" stays an acceptance.
+ */
 function isQuestion(text: string): boolean {
-  return text.endsWith("?");
+  if (text.endsWith("?")) return true;
+  return /^(?:is|are|can|could|would|will|does|did|what|which|when|where|how|why|es|esta|está|hay|puede|pueden|cual|cuál|cuando|cuándo|como|cómo)\b|^(?:do)\s+(?!it\b)/i.test(
+    text
+  );
 }
 
 function bareAccept(text: string): boolean {
@@ -300,19 +414,24 @@ type TurnMatch =
   | { kind: "none"; negatedIds: string[] }
   | { kind: "ambiguous" };
 
-export function matchCallerTurn(
+function pushId(list: OfferedSlot[], slot: OfferedSlot): void {
+  list.push(slot);
+}
+
+function matchCallerTurn(
   offers: OfferedSlot[],
   text: string,
   timeZone: string,
-  now: Date
+  now: Date,
+  carriedDayText = ""
 ): TurnMatch {
   const normalized = normalizeUtterance(text);
-  if (!normalized || offers.length === 0) return { kind: "none", negatedIds: [] };
   if (isQuestion(normalized)) return { kind: "none", negatedIds: [] };
-  const zone = zoneFromText(normalized) ?? (isValidTimeZone(timeZone) ? timeZone : "UTC");
+  const zone = zoneFromText(normalized) ?? timeZone;
   const positives: OfferedSlot[] = [];
   const negatedIds: string[] = [];
   let sawClock = false;
+  const clocks = spokenClocks(normalized);
   for (const slot of offers) {
     const wall = wallClock(slot.startIso, zone);
     if (!wall) continue;
@@ -321,16 +440,33 @@ export function matchCallerTurn(
     for (const needle of needlesFor(wall)) {
       const index = needleIndex(normalized, needle);
       if (index < 0) continue;
+      // "12:00 a.m." is midnight. The bare "12:00" needle must not also
+      // count as noon when am or pm is written right after it.
+      if (!/(?:am|pm)/.test(needle) && /^\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)/i.test(normalized.slice(index + needle.length))) {
+        continue;
+      }
       sawClock = true;
       if (needleNegated(normalized, index, needle)) negative = true;
       else positive = true;
     }
-    if (positive && !negative) positives.push(slot);
+    for (const clock of clocks) {
+      if (!clockFits(clock, wall)) continue;
+      sawClock = true;
+      const word = normalized.slice(clock.index, clock.index + clock.length);
+      if (needleNegated(normalized, clock.index, word)) negative = true;
+      else positive = true;
+    }
+    if (positive && !negative) pushId(positives, slot);
     else if (negative && !positive) negatedIds.push(slot.id);
   }
+  const dayText = /\b(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(
+    normalized
+  )
+    ? normalized
+    : `${normalized} ${carriedDayText}`;
   let clockHits = positives;
   if (clockHits.length > 1) {
-    clockHits = narrowByDay(clockHits, normalized, zone, now);
+    clockHits = narrowByDay(clockHits, dayText, zone, now);
   }
   const ordinal = ordinalIndex(normalized, offers.length);
   if (ordinal === "ambiguous") return { kind: "ambiguous" };
@@ -357,16 +493,45 @@ function deny(message: string, offers: OfferedSlot[], confirmed: OfferedSlot | n
   return { allow: false, detail: "slot_not_confirmed", message, data: choiceData(offers, confirmed) };
 }
 
+function dayWord(text: string): string {
+  const match = text.match(
+    /\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i
+  );
+  return match ? match[1].toLowerCase() : "";
+}
+
+function readbackSlot(
+  assistant: string,
+  offers: OfferedSlot[],
+  timeZone: string,
+  now: Date
+): OfferedSlot | null {
+  if (!assistant.trim() || offers.length === 0) return null;
+  const match = matchCallerTurn(offers, assistant.replace(/\?+\s*$/, "."), timeZone, now);
+  return match.kind === "one" ? match.slot : null;
+}
+
 function applyTurn(
   offers: OfferedSlot[],
   confirmed: OfferedSlot | null,
   text: string,
   timeZone: string,
-  now: Date
+  now: Date,
+  carriedDay: string,
+  assistant: string
 ): OfferedSlot | null {
-  const match = matchCallerTurn(offers, text, timeZone, now);
+  const match = matchCallerTurn(offers, text, timeZone, now, carriedDay);
   if (match.kind === "one") return match.slot;
   if (match.kind === "ambiguous") return confirmed;
+  if (
+    match.kind === "none" &&
+    match.negatedIds.length === 0 &&
+    bareAccept(normalizeUtterance(text)) &&
+    offers.length > 1
+  ) {
+    const readback = readbackSlot(assistant, offers, timeZone, now);
+    if (readback) return readback;
+  }
   if (confirmed && match.negatedIds.includes(confirmed.id)) return null;
   return confirmed;
 }
@@ -387,9 +552,15 @@ export function decideBookedSlot(
   let offers: OfferedSlot[] = [];
   let timeZone = "UTC";
   let confirmed: OfferedSlot | null = null;
-  let unmatchedCaller: string | null = null;
+  let unmatchedCaller: { text: string; at: Date } | null = null;
+  let carriedDay = "";
+  let assistant = "";
 
   for (const event of ordered) {
+    if (event.kind === "assistant") {
+      if (event.text.trim()) assistant = event.text;
+      continue;
+    }
     if (event.kind === "offer") {
       if (event.slots.length === 0) continue;
       if (event.timezone && isValidTimeZone(event.timezone)) timeZone = event.timezone;
@@ -406,18 +577,30 @@ export function decideBookedSlot(
       }
       confirmed = nextConfirmed;
       if (unmatchedCaller) {
-        confirmed = applyTurn(offers, confirmed, unmatchedCaller, timeZone, now);
+        confirmed = applyTurn(
+          offers,
+          confirmed,
+          unmatchedCaller.text,
+          timeZone,
+          unmatchedCaller.at,
+          carriedDay,
+          assistant
+        );
         unmatchedCaller = null;
       }
       continue;
     }
     const text = event.text.trim();
     if (!text) continue;
+    const day = dayWord(text);
+    if (day) carriedDay = day;
+    const spokenAt = Date.parse(event.at);
+    const turnNow = Number.isFinite(spokenAt) ? new Date(spokenAt) : now;
     if (offers.length === 0) {
-      unmatchedCaller = text;
+      unmatchedCaller = { text, at: turnNow };
       continue;
     }
-    confirmed = applyTurn(offers, confirmed, text, timeZone, now);
+    confirmed = applyTurn(offers, confirmed, text, timeZone, turnNow, carriedDay, assistant);
     unmatchedCaller = null;
   }
 
@@ -425,6 +608,15 @@ export function decideBookedSlot(
 
   const byId = request.slotId ? offers.find((slot) => slot.id === request.slotId) : undefined;
   const byStart = offers.find((slot) => sameSlotInstant(slot.startIso, request.startIso));
+  if (request.slotId && !byStart) {
+    return deny(
+      "slotId was sent with a start that is not offered now, so nothing was booked. " +
+        "A slot id from an earlier search can point at a different time. " +
+        "Book a startIso from the slots just offered.",
+      offers,
+      confirmed
+    );
+  }
   if (request.slotId && byId && byStart && byId.id !== byStart.id) {
     return deny(
       "slotId and startIso point at two different offered times, so nothing was booked. " +
@@ -498,8 +690,8 @@ export function parseSlotChoice(
     const row = event as { kind?: unknown; order?: unknown; at?: unknown; timezone?: unknown; text?: unknown; slots?: unknown };
     if (typeof row.order !== "number" || !Number.isFinite(row.order)) continue;
     if (typeof row.at !== "string") continue;
-    if (row.kind === "caller" && typeof row.text === "string") {
-      parsed.push({ kind: "caller", order: row.order, at: row.at, text: row.text });
+    if ((row.kind === "caller" || row.kind === "assistant") && typeof row.text === "string") {
+      parsed.push({ kind: row.kind, order: row.order, at: row.at, text: row.text });
       continue;
     }
     if (row.kind !== "offer" || !Array.isArray(row.slots)) continue;
@@ -521,4 +713,54 @@ export function parseSlotChoice(
     });
   }
   return { absent: false, events: parsed };
+}
+
+function toolBaseName(name: string): string {
+  if (name.startsWith("webchat_")) return name.slice("webchat_".length);
+  if (name.startsWith("dashboard_")) return name.slice("dashboard_".length);
+  return name;
+}
+
+/**
+ * The new offer menu a tool result just produced, or null when this result
+ * is not a menu. A failed booking that returns alternatives replaces the menu.
+ */
+export function offeredMenuFromTool(
+  name: string,
+  result: unknown
+): Array<{ startIso: string; endIso: string }> | null {
+  if (!result || typeof result !== "object") return null;
+  const row = result as { ok?: boolean; detail?: string; data?: unknown };
+  const base = toolBaseName(name);
+  const found = base === "calendar_find_slots" && row.ok === true && row.detail !== "setmore_link_only";
+  const alternatives = row.ok !== true && row.detail === "slot_unavailable";
+  if (!found && !alternatives) return null;
+  if (!row.data || typeof row.data !== "object") return [];
+  const slots = (row.data as { slots?: unknown }).slots;
+  if (!Array.isArray(slots)) return [];
+  const out: Array<{ startIso: string; endIso: string }> = [];
+  for (const slot of slots) {
+    if (!slot || typeof slot !== "object") continue;
+    const item = slot as { startIso?: unknown; endIso?: unknown };
+    if (typeof item.startIso === "string" && typeof item.endIso === "string") {
+      out.push({ startIso: item.startIso, endIso: item.endIso });
+    }
+  }
+  return out;
+}
+
+export function offerEventFromMenu(
+  menu: Array<{ startIso: string; endIso: string }>,
+  prior: OfferedSlot[],
+  now: Date,
+  timezone?: string
+): SlotReplayEvent {
+  const slots = stampOfferedSlots(menu, prior);
+  return {
+    kind: "offer",
+    order: now.getTime(),
+    at: now.toISOString(),
+    ...(timezone ? { timezone } : {}),
+    slots
+  };
 }

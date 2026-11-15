@@ -15,6 +15,9 @@ vi.mock("@/lib/memory/kg-events", () => ({
 vi.mock("@/lib/marketing/ai-traffic", () => ({
   pruneAiTrafficEvents: vi.fn(async () => 0)
 }));
+vi.mock("@/lib/calendar-tools/booking-slot-sms", () => ({
+  pruneBookingSlotChoice: vi.fn(async () => 0)
+}));
 const sweepRows = vi.hoisted(() => ({ inserts: [] as unknown[] }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -75,6 +78,7 @@ import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
+import { pruneBookingSlotChoice } from "@/lib/calendar-tools/booking-slot-sms";
 import {
   pruneAiFlowScreenshots,
   releaseScreenshotSweepLease,
@@ -215,6 +219,28 @@ describe("api/internal/data-retention-sweep route", () => {
     ]);
 
     vi.mocked(pruneAiTrafficEvents).mockRejectedValueOnce("string failure");
+    const json2 = await (await POST(makeRequest())).json();
+    expect(json2.data.errors[0].message).toBe("string failure");
+  });
+
+  it("prunes booking slot logs on a fixed seven-day window and reports the count", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneBookingSlotChoice).mockResolvedValue(3);
+    const res = await POST(makeRequest());
+    const json = await res.json();
+    expect(json.data.bookingSlotChoicePruned).toBe(3);
+    expect(pruneBookingSlotChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("captures a booking slot prune failure without failing the sweep (non-Error too)", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneBookingSlotChoice).mockRejectedValueOnce(new Error("locked"));
+    const json = await (await POST(makeRequest())).json();
+    expect(json.data.bookingSlotChoicePruned).toBe(0);
+    expect(json.data.errors).toEqual([
+      { businessId: "platform:booking_slot_choice", message: "locked" }
+    ]);
+    vi.mocked(pruneBookingSlotChoice).mockRejectedValueOnce("string failure");
     const json2 = await (await POST(makeRequest())).json();
     expect(json2.data.errors[0].message).toBe("string failure");
   });

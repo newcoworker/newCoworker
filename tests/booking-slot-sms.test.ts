@@ -1,16 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  guardCustomerSmsBooking,
+  pruneBookingSlotChoice,
   rememberSmsOfferedSlots,
-  smsJobCustomerText,
+  smsSlotEventsForBooking,
   smsSlotStoreFromClient,
-  supabaseSmsSlotStore,
-  type CustomerText,
-  type ProcessingCustomer,
   type SmsSlotStore,
   type SmsToolResult
 } from "@/lib/calendar-tools/booking-slot-sms";
-import type { SlotReplayEvent } from "@/lib/calendar-tools/booking-slot-choice";
+
+type ProcessingCustomer = { customerE164: string; startedAt?: string | null };
+type CustomerText = { at: string; text: string };
+import { decideBookedSlot, type SlotReplayEvent } from "@/lib/calendar-tools/booking-slot-choice";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+15551230000";
@@ -31,7 +31,9 @@ function memoryStore(seed?: {
       return box;
     },
     async listProcessingCustomers() {
-      return seed?.customers === undefined ? [{ customerE164: PHONE }] : seed.customers;
+      return seed?.customers === undefined
+        ? [{ customerE164: PHONE, startedAt: NOW.toISOString() }]
+        : seed.customers;
     },
     async listRecentCustomerTexts() {
       return seed?.texts === undefined ? [] : seed.texts;
@@ -52,33 +54,53 @@ const found = (slots: Array<{ startIso: string; endIso: string }>): SmsToolResul
   data: { timezone: "UTC", slots }
 });
 
-describe("smsJobCustomerText", () => {
-  it("reads the burst, the payload, and an RCS suggestion, and skips a folded bubble", () => {
-    expect(smsJobCustomerText({ last_error: "coalesced_into:abc", burst_text: "ignored" })).toBeNull();
-    expect(smsJobCustomerText({ burst_text: "  10:00 works  " })).toBe("10:00 works");
-    expect(smsJobCustomerText({ payload: { data: { payload: { text: " hi " } } } })).toBe("hi");
-    expect(smsJobCustomerText({ payload: { data: { payload: { body: " body " } } } })).toBe("body");
-    expect(
-      smsJobCustomerText({
-        payload: { data: { payload: { body: { text: " nested " } } } }
-      })
-    ).toBe("nested");
-    expect(
-      smsJobCustomerText({
+function textClient(rows: unknown[]) {
+  const builder: Record<string, unknown> = {};
+  const chain = () => builder;
+  for (const name of ["select", "eq", "is", "in", "order", "limit"]) builder[name] = chain;
+  builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+    Promise.resolve({ data: rows, error: null }).then(resolve, reject);
+  return { from: () => builder };
+}
+
+async function guardCustomerSmsBooking(
+  store: SmsSlotStore,
+  args: { businessId: string; attendeePhone?: string | null; slotId?: string | null; startIso: string; now?: Date }
+) {
+  const events = await smsSlotEventsForBooking(store, args);
+  if (!events) return { enforce: false as const };
+  return {
+    enforce: true as const,
+    decision: decideBookedSlot(events, { slotId: args.slotId, startIso: args.startIso }, args.now)
+  };
+}
+
+describe("customer text through the store", () => {
+  it("reads the burst, the payload, and an RCS suggestion, and skips a folded bubble", async () => {
+    const rows = [
+      { created_at: "2026-11-15T11:00:00.000Z", last_error: "coalesced_into:abc", burst_text: "ignored" },
+      { created_at: "2026-11-15T11:01:00.000Z", burst_text: "  10:00 works  " },
+      { created_at: "2026-11-15T11:02:00.000Z", payload: { data: { payload: { text: " hi " } } } },
+      { created_at: "2026-11-15T11:03:00.000Z", payload: { data: { payload: { body: " body " } } } },
+      { created_at: "2026-11-15T11:04:00.000Z", payload: { data: { payload: { body: { text: " nested " } } } } },
+      {
+        created_at: "2026-11-15T11:05:00.000Z",
         payload: { data: { payload: { body: { suggestion_response: { text: " 1pm " } } } } }
-      })
-    ).toBe("1pm");
-    expect(smsJobCustomerText({ payload: { data: { payload: { body: { text: "   " } } } } })).toBeNull();
-    expect(smsJobCustomerText({})).toBeNull();
-    expect(smsJobCustomerText({ payload: { nope: true } })).toBeNull();
-    expect(smsJobCustomerText({ payload: { data: { payload: "x" } } })).toBeNull();
-    expect(smsJobCustomerText({ payload: null })).toBeNull();
-    expect(smsJobCustomerText({ payload: { data: { payload: { body: "   " } } } })).toBeNull();
-    expect(
-      smsJobCustomerText({
+      },
+      { created_at: "2026-11-15T11:06:00.000Z", payload: { data: { payload: { body: { text: "   " } } } } },
+      { created_at: "2026-11-15T11:07:00.000Z" },
+      { created_at: "2026-11-15T11:08:00.000Z", payload: { nope: true } },
+      { created_at: "2026-11-15T11:09:00.000Z", payload: { data: { payload: "x" } } },
+      { created_at: "2026-11-15T11:10:00.000Z", payload: null },
+      { created_at: "2026-11-15T11:11:00.000Z", payload: { data: { payload: { body: "   " } } } },
+      {
+        created_at: "2026-11-15T11:12:00.000Z",
         payload: { data: { payload: { body: { suggestion_response: { text: "  " } } } } }
-      })
-    ).toBeNull();
+      },
+      { burst_text: "no stamp" }
+    ];
+    const texts = await smsSlotStoreFromClient(textClient(rows) as never).listRecentCustomerTexts(BIZ, PHONE);
+    expect(texts?.map((row) => row.text)).toEqual(["1pm", "nested", "body", "hi", "10:00 works"]);
   });
 });
 
@@ -127,14 +149,21 @@ describe("guardCustomerSmsBooking", () => {
       (
         await guardCustomerSmsBooking(
           memoryStore({
-            customers: [{ customerE164: PHONE }, { customerE164: "+15559990000" }]
+            customers: [
+              { customerE164: PHONE, startedAt: new Date().toISOString() },
+              { customerE164: "+15559990000", startedAt: new Date().toISOString() }
+            ]
           }),
           { businessId: BIZ, startIso: TEN, attendeePhone: "123" }
         )
       ).enforce
     ).toBe(false);
     const matched = memoryStore({
-      customers: [{ customerE164: PHONE }, { customerE164: "+15559990000" }, { customerE164: "  " }],
+      customers: [
+        { customerE164: PHONE, startedAt: NOW.toISOString() },
+        { customerE164: "+15559990000", startedAt: NOW.toISOString() },
+        { customerE164: "  ", startedAt: NOW.toISOString() }
+      ],
       events: offers,
       texts: [{ at: "2026-11-15T11:05:00.000Z", text: "10:00 UTC works" }]
     });
@@ -153,11 +182,16 @@ describe("guardCustomerSmsBooking", () => {
       (await guardCustomerSmsBooking(memoryStore({ events: [] }), { businessId: BIZ, startIso: TEN })).enforce
     ).toBe(false);
     expect(
-      (await guardCustomerSmsBooking(memoryStore({ events: null }), { businessId: BIZ, startIso: TEN })).enforce
+      (await guardCustomerSmsBooking(memoryStore({ events: null }), { businessId: BIZ, startIso: TEN, now: NOW })).enforce
     ).toBe(false);
     expect(
-      (await guardCustomerSmsBooking(memoryStore({ texts: null, events: offers }), { businessId: BIZ, startIso: TEN }))
-        .enforce
+      (
+        await guardCustomerSmsBooking(memoryStore({ texts: null, events: offers }), {
+          businessId: BIZ,
+          startIso: TEN,
+          now: NOW
+        })
+      ).enforce
     ).toBe(false);
   });
 
@@ -236,12 +270,16 @@ describe("rememberSmsOfferedSlots", () => {
 
   it("still returns stamped slots when the log cannot be saved", async () => {
     const many = memoryStore({
-      customers: [{ customerE164: PHONE }, { customerE164: "+15559990000" }]
+      customers: [
+        { customerE164: PHONE, startedAt: NOW.toISOString() },
+        { customerE164: "+15559990000", startedAt: NOW.toISOString() }
+      ]
     });
     const stamped = await rememberSmsOfferedSlots(
       many,
       BIZ,
-      found([{ startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }])
+      found([{ startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]),
+      NOW
     );
     expect(stamped.data).toMatchObject({ slots: [{ id: "s1" }] });
     expect(many.saved).toEqual([]);
@@ -348,7 +386,8 @@ describe("supabaseSmsSlotStore", () => {
   it("reads processing customers and recent texts", async () => {
     const db = client({
       data: [
-        { customer_e164: PHONE },
+        { customer_e164: PHONE, processing_started_at: "2026-11-15T11:00:00.000Z" },
+        { customer_e164: "+15550001111", processing_started_at: 4 },
         { customer_e164: "  " },
         null,
         { created_at: "2026-11-15T11:00:00.000Z", burst_text: "10:00 works" },
@@ -357,25 +396,28 @@ describe("supabaseSmsSlotStore", () => {
       ],
       error: null
     });
-    const store = supabaseSmsSlotStore(db as never);
-    expect(await store.listProcessingCustomers(BIZ)).toEqual([{ customerE164: PHONE }]);
+    const store = smsSlotStoreFromClient(db as never);
+    expect(await store.listProcessingCustomers(BIZ)).toEqual([
+      { customerE164: PHONE, startedAt: "2026-11-15T11:00:00.000Z" },
+      { customerE164: "+15550001111", startedAt: null }
+    ]);
     expect(db.calls.some((call) => call.startsWith("is:"))).toBe(true);
     const texts = await store.listRecentCustomerTexts(BIZ, PHONE);
     expect(texts).toEqual([{ at: "2026-11-15T11:00:00.000Z", text: "10:00 works" }]);
   });
 
   it("returns null on a read error and an empty list when the payload is not an array", async () => {
-    const failed = supabaseSmsSlotStore(client({ data: null, error: { message: "nope" } }) as never);
+    const failed = smsSlotStoreFromClient(client({ data: null, error: { message: "nope" } }) as never);
     expect(await failed.listProcessingCustomers(BIZ)).toBeNull();
     expect(await failed.listRecentCustomerTexts(BIZ, PHONE)).toBeNull();
     expect(await failed.loadOfferEvents(BIZ, PHONE)).toBeNull();
     expect(await failed.saveOfferEvents(BIZ, PHONE, [])).toBe(false);
 
-    const empty = supabaseSmsSlotStore(client({ data: { events: "nope" }, error: null }) as never);
+    const empty = smsSlotStoreFromClient(client({ data: { events: "nope" }, error: null }) as never);
     expect(await empty.listProcessingCustomers(BIZ)).toEqual([]);
     expect(await empty.listRecentCustomerTexts(BIZ, PHONE)).toEqual([]);
     expect(await empty.loadOfferEvents(BIZ, PHONE)).toEqual([]);
-    const missing = supabaseSmsSlotStore(client({ data: null, error: null }) as never);
+    const missing = smsSlotStoreFromClient(client({ data: null, error: null }) as never);
     expect(await missing.loadOfferEvents(BIZ, PHONE)).toEqual([]);
   });
 
@@ -407,7 +449,7 @@ describe("supabaseSmsSlotStore", () => {
       },
       error: null
     });
-    const events = await supabaseSmsSlotStore(db as never).loadOfferEvents(BIZ, PHONE);
+    const events = await smsSlotStoreFromClient(db as never).loadOfferEvents(BIZ, PHONE);
     expect(events).toEqual([
       {
         kind: "offer",
@@ -432,11 +474,135 @@ describe("supabaseSmsSlotStore", () => {
   });
 });
 
+describe("fresh customers and retention", () => {
+  it("ignores a stale processing job when no phone was given", async () => {
+    const stale = new Date(NOW.getTime() - 6 * 60 * 1000).toISOString();
+    const offers: SlotReplayEvent[] = [
+      {
+        kind: "offer",
+        order: 1,
+        at: "t",
+        slots: [{ id: "s1", startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]
+      }
+    ];
+    const texts = [{ at: "2026-11-15T11:00:00.000Z", text: "10:00 UTC works" }];
+    const future = memoryStore({
+      customers: [{ customerE164: PHONE, startedAt: new Date(NOW.getTime() + 60_000).toISOString() }],
+      events: offers,
+      texts
+    });
+    expect(await smsSlotEventsForBooking(future, { businessId: BIZ, now: NOW })).toBeNull();
+    const mixed = memoryStore({
+      customers: [
+        { customerE164: PHONE, startedAt: stale },
+        { customerE164: "+15559990000", startedAt: NOW.toISOString() }
+      ],
+      events: offers,
+      texts
+    });
+    const events = await smsSlotEventsForBooking(mixed, { businessId: BIZ, now: NOW });
+    expect(events?.some((event) => event.kind === "caller")).toBe(true);
+    const store = memoryStore({
+      customers: [{ customerE164: PHONE, startedAt: stale }],
+      events: [
+        {
+          kind: "offer",
+          order: 1,
+          at: "t",
+          slots: [{ id: "s1", startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]
+        }
+      ],
+      texts: [{ at: "2026-11-15T11:00:00.000Z", text: "nope" }]
+    });
+    expect(await smsSlotEventsForBooking(store, { businessId: BIZ, now: NOW })).toBeNull();
+    const emptyMenu = memoryStore({
+      customers: [{ customerE164: PHONE, startedAt: NOW.toISOString() }],
+      events: [{ kind: "offer", order: 1, at: "t", slots: [] }],
+      texts: [{ at: "2026-11-15T11:00:00.000Z", text: "10:00 works" }]
+    });
+    expect(await smsSlotEventsForBooking(emptyMenu, { businessId: BIZ, now: NOW })).toBeNull();
+  });
+
+  it("treats a failed booking's alternatives as the new offer", async () => {
+    const store = memoryStore({ events: [] });
+    const result = await rememberSmsOfferedSlots(
+      store,
+      BIZ,
+      {
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: ONE, endIso: "2026-11-16T13:30:00.000Z" }] }
+      },
+      NOW
+    );
+    expect(result.detail).toBe("slot_unavailable");
+    expect(store.saved?.[0]).toMatchObject({ kind: "offer", slots: [{ id: "s1", startIso: ONE }] });
+  });
+
+  it("drops a log older than seven days and prunes the table", async () => {
+    const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000 - 1000).toISOString();
+    const builder: Record<string, unknown> = {};
+    const chain = () => builder;
+    for (const name of ["select", "eq", "is", "in", "order", "limit"]) builder[name] = chain;
+    builder.maybeSingle = () =>
+      Promise.resolve({
+        data: {
+          updated_at: old,
+          events: [{ kind: "offer", order: 1, at: "t", slots: [{ id: "s1", startIso: TEN, endIso: ONE }] }]
+        },
+        error: null
+      });
+    const store = smsSlotStoreFromClient({ from: () => builder } as never);
+    expect(await store.loadOfferEvents(BIZ, PHONE)).toEqual([]);
+
+    const deleted: string[] = [];
+    const pruneBuilder = {
+      delete: () => ({
+        lt: (column: string, value: string) => {
+          deleted.push(`${column}:${value}`);
+          return {
+            select: async () => ({ data: [{ business_id: BIZ }, { business_id: BIZ }], error: null })
+          };
+        }
+      })
+    };
+    const count = await pruneBookingSlotChoice({ from: () => pruneBuilder }, NOW);
+    expect(count).toBe(2);
+    expect(
+      await pruneBookingSlotChoice({
+        from: () => ({
+          delete: () => ({
+            lt: () => ({ select: async () => ({ data: { nope: true }, error: null }) })
+          })
+        })
+      })
+    ).toBe(0);
+    expect(deleted[0].startsWith("updated_at:")).toBe(true);
+    await expect(
+      pruneBookingSlotChoice(
+        {
+          from: () => ({
+            delete: () => ({
+              lt: () => ({ select: async () => ({ data: null, error: { message: "locked" } }) })
+            })
+          })
+        },
+        NOW
+      )
+    ).rejects.toThrow("pruneBookingSlotChoice: locked");
+  });
+});
+
 describe("logger path", () => {
   it("does not throw when remember logs a save failure", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const store = memoryStore({ save: false });
-    await rememberSmsOfferedSlots(store, BIZ, found([{ startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]));
+    await rememberSmsOfferedSlots(
+      store,
+      BIZ,
+      found([{ startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]),
+      NOW
+    );
     expect(true).toBe(true);
   });
 });

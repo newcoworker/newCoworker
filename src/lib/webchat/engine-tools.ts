@@ -24,6 +24,7 @@ import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import type { BookingSlotGuardInput } from "@/lib/calendar-tools/booking-slot-guard";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import { shareDocumentTool } from "@/lib/documents/tool-handlers";
 
@@ -227,7 +228,8 @@ const bookAppointmentArgsSchema = z.object({
   notes: z.string().max(2000).optional(),
   timezone: z.string().optional(),
   serviceId: z.string().max(120).optional(),
-  meetingTypeId: z.string().uuid().optional()
+  meetingTypeId: z.string().uuid().optional(),
+  slotId: z.string().max(40).optional()
 });
 const documentShareArgsSchema = z.object({
   document: z.string().min(1).max(300)
@@ -266,6 +268,8 @@ export type WebchatToolExecutorDeps = {
   searchEvents?: typeof searchCalendarEventsTool;
   bookAppointment?: typeof bookCalendarAppointment;
   shareDocument?: typeof shareDocumentTool;
+  /** Offered slots and what the visitor already said, from the chat log. */
+  slotGuard?: Omit<BookingSlotGuardInput, "startIso" | "endIso">;
 };
 
 /**
@@ -339,8 +343,10 @@ export async function executeWebchatEngineTool(
       // Customer-facing surface (webchat + Messenger engine): a confirmed
       // booking for an unowned contact pages the owner
       // (unassigned_booking_alerts, on by default).
-      const booked = await bookAppointment(businessId, parsed.data, null, {
-        alertSurface: "webchat"
+      const { slotId, ...bookArgs } = parsed.data;
+      const booked = await bookAppointment(businessId, bookArgs, null, {
+        alertSurface: "webchat",
+        ...(deps.slotGuard ? { slotGuard: { ...deps.slotGuard, slotId } } : {})
       });
       if (
         !booked.ok &&

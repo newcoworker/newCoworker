@@ -22,7 +22,6 @@ import {
   decideBookedSlot,
   stampOfferedSlots,
   type OfferedSlot,
-  type SlotBookDecision,
   type SlotReplayEvent
 } from "@/lib/calendar-tools/booking-slot-choice";
 
@@ -32,20 +31,30 @@ const MAX_TEXTS = 20;
 
 export type SmsToolResult = { ok: boolean; detail?: string; data?: unknown; message?: string };
 
-export type ProcessingCustomer = { customerE164: string };
+type ProcessingCustomer = { customerE164: string; startedAt?: string | null };
 
-export type CustomerText = { at: string; text: string };
+/** A processing job older than this is a leaked claim, not the turn in flight. */
+const BOOKING_SLOT_FRESH_MS = 5 * 60 * 1000;
+
+const BOOKING_SLOT_CHOICE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+type CustomerText = { at: string; text: string };
 
 export type SmsSlotStore = {
   listProcessingCustomers(businessId: string): Promise<ProcessingCustomer[] | null>;
   listRecentCustomerTexts(businessId: string, customerE164: string): Promise<CustomerText[] | null>;
-  loadOfferEvents(businessId: string, customerE164: string): Promise<SlotReplayEvent[] | null>;
-  saveOfferEvents(businessId: string, customerE164: string, events: SlotReplayEvent[]): Promise<boolean>;
+  loadOfferEvents(
+    businessId: string,
+    customerE164: string,
+    channel?: string
+  ): Promise<SlotReplayEvent[] | null>;
+  saveOfferEvents(
+    businessId: string,
+    customerE164: string,
+    events: SlotReplayEvent[],
+    channel?: string
+  ): Promise<boolean>;
 };
-
-export type SmsBookingGuard =
-  | { enforce: false }
-  | { enforce: true; decision: SlotBookDecision };
 
 type JobTextRow = {
   created_at?: string | null;
@@ -55,7 +64,7 @@ type JobTextRow = {
 };
 
 /** Text the worker would answer, skipping bursts already folded into an anchor. */
-export function smsJobCustomerText(row: JobTextRow): string | null {
+function smsJobCustomerText(row: JobTextRow): string | null {
   const error = row.last_error ?? "";
   if (error.startsWith("coalesced_into:")) return null;
   const burst = (row.burst_text ?? "").trim();
@@ -87,10 +96,30 @@ function phonesMatch(left: string, right: string): boolean {
   return a === b || a.endsWith(b) || b.endsWith(a);
 }
 
-function pickCustomer(customers: ProcessingCustomer[], attendeePhone?: string | null): string | null {
-  const unique = [...new Set(customers.map((row) => row.customerE164).filter((value) => value.trim()))];
-  if (unique.length === 1) return unique[0];
-  if (!attendeePhone || unique.length === 0) return null;
+function freshProcessingCustomers(
+  customers: ProcessingCustomer[],
+  now: Date
+): ProcessingCustomer[] {
+  return customers.filter((row) => {
+    const started = Date.parse(row.startedAt ?? "");
+    return Number.isFinite(started) && now.getTime() - started >= 0 && now.getTime() - started <= BOOKING_SLOT_FRESH_MS;
+  });
+}
+
+/**
+ * Which texter this tool call belongs to. `attendeePhone` null (find-slots
+ * does not carry a phone) uses the single fresh processing job. A stale
+ * job is ignored, so a leaked claim cannot attach the wrong offer log and
+ * refuse a booking that was actually confirmed.
+ */
+function pickCustomer(
+  customers: ProcessingCustomer[],
+  attendeePhone: string | null | undefined,
+  now: Date
+): string | null {
+  const fresh = freshProcessingCustomers(customers, now);
+  const unique = [...new Set(fresh.map((row) => row.customerE164).filter((value) => value.trim()))];
+  if (!attendeePhone) return unique.length === 1 ? unique[0] : null;
   const matched = unique.filter((phone) => phonesMatch(phone, attendeePhone));
   return matched.length === 1 ? matched[0] : null;
 }
@@ -130,7 +159,9 @@ function parseOfferEvents(raw: unknown): SlotReplayEvent[] {
 }
 
 function slotsFromResult(result: SmsToolResult): Array<{ startIso: string; endIso: string }> {
-  if (!result.ok || !result.data || typeof result.data !== "object") return [];
+  const alternatives = result.ok !== true && result.detail === "slot_unavailable";
+  if (!result.ok && !alternatives) return [];
+  if (!result.data || typeof result.data !== "object") return [];
   const slots = (result.data as { slots?: unknown }).slots;
   if (!Array.isArray(slots)) return [];
   const out: Array<{ startIso: string; endIso: string }> = [];
@@ -159,41 +190,34 @@ function callerEvents(texts: CustomerText[]): SlotReplayEvent[] {
   return events;
 }
 
-export async function guardCustomerSmsBooking(
+/** Offer log plus the texter's words, or null when there is nothing to check. */
+export async function smsSlotEventsForBooking(
   store: SmsSlotStore,
   args: {
     businessId: string;
     attendeePhone?: string | null;
-    slotId?: string | null;
-    startIso: string;
     now?: Date;
   }
-): Promise<SmsBookingGuard> {
+): Promise<SlotReplayEvent[] | null> {
+  const now = args.now ?? new Date();
   try {
     const customers = await store.listProcessingCustomers(args.businessId);
-    if (!customers) return { enforce: false };
-    const customer = pickCustomer(customers, args.attendeePhone);
-    if (!customer) return { enforce: false };
+    if (!customers) return null;
+    const customer = pickCustomer(customers, args.attendeePhone, now);
+    if (!customer) return null;
     const [offers, texts] = await Promise.all([
       store.loadOfferEvents(args.businessId, customer),
       store.listRecentCustomerTexts(args.businessId, customer)
     ]);
-    if (!offers || !texts) return { enforce: false };
-    if (!offers.some((event) => event.kind === "offer" && event.slots.length > 0)) {
-      return { enforce: false };
-    }
-    const decision = decideBookedSlot(
-      [...offers, ...callerEvents(texts)],
-      { slotId: args.slotId, startIso: args.startIso },
-      args.now
-    );
-    return { enforce: true, decision };
+    if (!offers || !texts) return null;
+    if (!offers.some((event) => event.kind === "offer" && event.slots.length > 0)) return null;
+    return [...offers, ...callerEvents(texts)];
   } catch (err) {
     logger.warn("booking-slot-sms: guard failed open", {
       businessId: args.businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { enforce: false };
+    return null;
   }
 }
 
@@ -207,7 +231,7 @@ export async function rememberSmsOfferedSlots<T extends SmsToolResult>(
   if (rawSlots.length === 0) return result;
   try {
     const customers = await store.listProcessingCustomers(businessId);
-    const customer = customers ? pickCustomer(customers, null) : null;
+    const customer = customers ? pickCustomer(customers, null, now) : null;
     const priorEvents = customer ? await store.loadOfferEvents(businessId, customer) : null;
     const priorSlots = (priorEvents ?? [])
       .filter((event): event is Extract<SlotReplayEvent, { kind: "offer" }> => event.kind === "offer")
@@ -255,12 +279,12 @@ type SlotDb = {
   from: (table: string) => QueryBuilder;
 };
 
-export function supabaseSmsSlotStore(client: SlotDb): SmsSlotStore {
+function supabaseSmsSlotStore(client: SlotDb): SmsSlotStore {
   return {
     async listProcessingCustomers(businessId) {
       const { data, error } = await client
         .from("sms_inbound_jobs")
-        .select("customer_e164, staff_kind")
+        .select("customer_e164, staff_kind, processing_started_at")
         .eq("business_id", businessId)
         .eq("status", "processing")
         .is("staff_kind", null)
@@ -271,7 +295,13 @@ export function supabaseSmsSlotStore(client: SlotDb): SmsSlotStore {
       for (const row of data) {
         if (!row || typeof row !== "object") continue;
         const phone = (row as { customer_e164?: unknown }).customer_e164;
-        if (typeof phone === "string" && phone.trim()) customers.push({ customerE164: phone });
+        const startedAt = (row as { processing_started_at?: unknown }).processing_started_at;
+        if (typeof phone === "string" && phone.trim()) {
+          customers.push({
+            customerE164: phone,
+            startedAt: typeof startedAt === "string" ? startedAt : null
+          });
+        }
       }
       return customers;
     },
@@ -298,23 +328,26 @@ export function supabaseSmsSlotStore(client: SlotDb): SmsSlotStore {
       }
       return texts.reverse();
     },
-    async loadOfferEvents(businessId, customerE164) {
+    async loadOfferEvents(businessId, customerE164, channel = CHANNEL) {
       const { data, error } = await client
         .from("booking_slot_choice")
-        .select("events")
+        .select("events, updated_at")
         .eq("business_id", businessId)
-        .eq("channel", CHANNEL)
+        .eq("channel", channel)
         .eq("contact_key", customerE164)
         .maybeSingle();
       if (error) return null;
       if (!data || typeof data !== "object") return [];
+      const updatedAt = (data as { updated_at?: unknown }).updated_at;
+      const updatedMs = typeof updatedAt === "string" ? Date.parse(updatedAt) : Number.NaN;
+      if (Number.isFinite(updatedMs) && Date.now() - updatedMs > BOOKING_SLOT_CHOICE_TTL_MS) return [];
       return parseOfferEvents((data as { events?: unknown }).events);
     },
-    async saveOfferEvents(businessId, customerE164, events) {
+    async saveOfferEvents(businessId, customerE164, events, channel = CHANNEL) {
       const { error } = await client.from("booking_slot_choice").upsert(
         {
           business_id: businessId,
-          channel: CHANNEL,
+          channel,
           contact_key: customerE164,
           events,
           updated_at: new Date().toISOString()
@@ -329,4 +362,29 @@ export function supabaseSmsSlotStore(client: SlotDb): SmsSlotStore {
 /** The route's client is the untyped service client. This cast is the boundary. */
 export function smsSlotStoreFromClient(client: SupabaseClient): SmsSlotStore {
   return supabaseSmsSlotStore(client as unknown as SlotDb);
+}
+
+type PruneClient = {
+  from: (table: string) => {
+    delete: () => {
+      lt: (
+        column: string,
+        value: string
+      ) => {
+        select: (columns: string) => Promise<{ data: unknown; error: { message: string } | null }>;
+      };
+    };
+  };
+};
+
+/** Drop offer logs that have not been touched in 7 days. The daily retention sweep calls this. */
+export async function pruneBookingSlotChoice(client: PruneClient, now = new Date()): Promise<number> {
+  const cutoff = new Date(now.getTime() - BOOKING_SLOT_CHOICE_TTL_MS).toISOString();
+  const { data, error } = await client
+    .from("booking_slot_choice")
+    .delete()
+    .lt("updated_at", cutoff)
+    .select("business_id");
+  if (error) throw new Error(`pruneBookingSlotChoice: ${error.message}`);
+  return Array.isArray(data) ? data.length : 0;
 }

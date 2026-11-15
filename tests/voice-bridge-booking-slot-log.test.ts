@@ -41,6 +41,49 @@ describe("createBookingSlotLog", () => {
     ]);
   });
 
+  it("keeps a caller turn ahead of an offer that is recorded later", () => {
+    const log = createBookingSlotLog(() => "t");
+    log.noteOffer({
+      ok: true,
+      data: {
+        slots: [
+          { id: "s1", startIso: "2026-11-16T10:00:00.000Z", endIso: "2026-11-16T10:30:00.000Z" },
+          { id: "s2", startIso: "2026-11-16T13:00:00.000Z", endIso: "2026-11-16T13:30:00.000Z" }
+        ]
+      }
+    });
+    log.noteCompleted(["the first one"]);
+    const rewritten = log.noteOffer({
+      ok: true,
+      data: {
+        slots: [
+          { id: "s1", startIso: "2026-11-16T15:00:00.000Z", endIso: "2026-11-16T15:30:00.000Z" },
+          { id: "s2", startIso: "2026-11-16T10:00:00.000Z", endIso: "2026-11-16T10:30:00.000Z" }
+        ]
+      }
+    }) as { data: { slots: Array<{ id: string; startIso: string }> } };
+    expect(rewritten.data.slots.map((slot) => slot.id)).toEqual(["s3", "s1"]);
+    expect(log.payload([], "").events.map((event) => event.kind)).toEqual(["offer", "caller", "offer"]);
+  });
+
+  it("records a failed booking's alternatives as the new menu", () => {
+    const log = createBookingSlotLog(() => "t");
+    log.noteAssistantChunk("So 10:00. ");
+    log.noteAssistantChunk("Does that work?");
+    log.flushAssistant();
+    const shown = log.noteOffer({
+      ok: false,
+      detail: "slot_unavailable",
+      data: {
+        slots: [{ startIso: "2026-11-16T13:00:00.000Z", endIso: "2026-11-16T13:30:00.000Z" }]
+      }
+    }) as { data: { slots: Array<{ id: string }> } };
+    expect(shown.data.slots[0].id).toBe("s1");
+    const events = log.payload([], "").events;
+    expect(events[0]).toMatchObject({ kind: "assistant", text: "So 10:00. Does that work?" });
+    expect(events[1]).toMatchObject({ kind: "offer" });
+  });
+
   it("drops the oldest events past the cap", () => {
     const log = createBookingSlotLog(() => "t");
     const turns = Array.from({ length: 45 }, (_, index) => `turn ${index}`);

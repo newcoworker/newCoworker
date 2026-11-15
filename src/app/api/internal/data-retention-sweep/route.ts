@@ -20,6 +20,7 @@ import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
+import { pruneBookingSlotChoice } from "@/lib/calendar-tools/booking-slot-sms";
 import { randomUUID } from "node:crypto";
 import {
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
@@ -125,6 +126,19 @@ async function runSweep(request: Request): Promise<Response> {
     const message = err instanceof Error ? err.message : String(err);
     errors.push({ businessId: "platform:ai_traffic_events", message });
     logger.error("data-retention-sweep: ai_traffic_events prune failed", { error: message });
+  }
+
+  // Offer logs are operational, not tenant content. Seven days is enough
+  // for a customer to finish booking. A failure logs and retries tomorrow.
+  let bookingSlotChoicePruned = 0;
+  try {
+    bookingSlotChoicePruned = await pruneBookingSlotChoice(
+      await createSupabaseServiceClient()
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    errors.push({ businessId: "platform:booking_slot_choice", message });
+    logger.error("data-retention-sweep: booking_slot_choice prune failed", { error: message });
   }
 
   // Fixed 90-day prune of browse captures in the private aiflow-screenshots
@@ -278,6 +292,7 @@ async function runSweep(request: Request): Promise<Response> {
     boxRows,
     kgEventsPruned,
     aiTrafficPruned,
+    bookingSlotChoicePruned,
     screenshotsDeleted: screenshots.deleted,
     screenshotsKept: screenshots.kept,
     screenshotsBusinesses: screenshots.businessesVisited,
@@ -295,6 +310,7 @@ async function runSweep(request: Request): Promise<Response> {
     boxRows,
     kgEventsPruned,
     aiTrafficPruned,
+    bookingSlotChoicePruned,
     screenshotsDeleted: screenshots.deleted,
     screenshotsKept: screenshots.kept,
     screenshotsBusinesses: screenshots.businessesVisited,

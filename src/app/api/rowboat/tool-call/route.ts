@@ -74,8 +74,8 @@ import {
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
 import {
-  guardCustomerSmsBooking,
   rememberSmsOfferedSlots,
+  smsSlotEventsForBooking,
   smsSlotStoreFromClient
 } from "@/lib/calendar-tools/booking-slot-sms";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
@@ -754,41 +754,24 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       // owner's own action.
       const bookSurface = toolSurface(name);
       const { slotId, ...bookArgs } = parsed.data;
-      let argsForBook = bookArgs;
+      let slotEvents = null;
       if (bookSurface === "sms") {
         const store = smsSlotStoreFromClient(await createSupabaseServiceClient());
-        const guarded = await guardCustomerSmsBooking(store, {
+        slotEvents = await smsSlotEventsForBooking(store, {
           businessId,
-          attendeePhone: bookArgs.attendeePhone,
-          slotId,
-          startIso: bookArgs.startIso
+          attendeePhone: bookArgs.attendeePhone
         });
-        if (guarded.enforce && !guarded.decision.allow) {
-          logger.info("sms book refused unconfirmed slot", {
-            businessId,
-            requestedStartIso: bookArgs.startIso,
-            confirmedStartIso: guarded.decision.data.confirmedStartIso
-          });
-          return {
-            ok: false,
-            detail: guarded.decision.detail,
-            message: guarded.decision.message,
-            data: guarded.decision.data
-          };
-        }
-        if (guarded.enforce && guarded.decision.allow && guarded.decision.reason === "confirmed") {
-          argsForBook = {
-            ...bookArgs,
-            startIso: guarded.decision.slot.startIso,
-            endIso: guarded.decision.slot.endIso
-          };
-        }
       }
       const booked = await bookCalendarAppointment(
         businessId,
-        argsForBook,
+        bookArgs,
         null,
-        bookSurface === "dashboard" ? {} : { alertSurface: bookSurface }
+        bookSurface === "dashboard"
+          ? {}
+          : {
+              alertSurface: bookSurface,
+              ...(slotEvents ? { slotGuard: { events: slotEvents, slotId } } : {})
+            }
       );
       if (
         !booked.ok &&

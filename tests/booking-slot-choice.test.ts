@@ -3,9 +3,8 @@ import {
   attachOfferedSlotIds,
   decideBookedSlot,
   decideVoiceBookingSlot,
-  matchCallerTurn,
+  offeredMenuFromTool,
   parseSlotChoice,
-  sameSlotInstant,
   stampOfferedSlots,
   type OfferedSlot,
   type SlotReplayEvent
@@ -31,6 +30,34 @@ function caller(text: string, order: number): SlotReplayEvent {
   return { kind: "caller", order, at: `t${order}`, text };
 }
 
+function assistant(text: string, order: number): SlotReplayEvent {
+  return { kind: "assistant", order, at: `t${order}`, text };
+}
+
+describe("offeredMenuFromTool", () => {
+  it("reads a find-slots menu, alternatives, and ignores anything else", () => {
+    expect(
+      offeredMenuFromTool("dashboard_calendar_find_slots", {
+        ok: true,
+        data: {
+          slots: [
+            { startIso: TEN.startIso, endIso: TEN.endIso },
+            null,
+            { startIso: 1 },
+            "nope"
+          ]
+        }
+      })
+    ).toEqual([{ startIso: TEN.startIso, endIso: TEN.endIso }]);
+    expect(offeredMenuFromTool("webchat_calendar_find_slots", { ok: true, data: null })).toEqual([]);
+    expect(offeredMenuFromTool("calendar_find_slots", { ok: true, data: { slots: "nope" } })).toEqual([]);
+    expect(offeredMenuFromTool("calendar_find_slots", { ok: true, detail: "setmore_link_only", data: { slots: [] } })).toBeNull();
+    expect(offeredMenuFromTool("calendar_book_appointment", { ok: false, detail: "slot_unavailable", data: { slots: [] } })).toEqual([]);
+    expect(offeredMenuFromTool("calendar_book_appointment", { ok: false, detail: "calendar_book_failed" })).toBeNull();
+    expect(offeredMenuFromTool("calendar_find_slots", null)).toBeNull();
+  });
+});
+
 describe("stampOfferedSlots", () => {
   it("reuses an id when the same instant is offered again", () => {
     const first = stampOfferedSlots([
@@ -51,11 +78,6 @@ describe("stampOfferedSlots", () => {
       [{ id: "custom", startIso: ONE.startIso, endIso: ONE.endIso }]
     );
     expect(custom[0].id).toBe("s1");
-  });
-
-  it("treats offset and Z forms as the same instant", () => {
-    expect(sameSlotInstant("2026-11-16T10:00:00.000Z", "2026-11-16T10:00:00Z")).toBe(true);
-    expect(sameSlotInstant("2026-11-16T10:00:00Z", "not-a-time")).toBe(false);
   });
 });
 
@@ -162,6 +184,24 @@ describe("decideBookedSlot", () => {
       NOW
     );
     expect(decision.allow).toBe(false);
+    const unmarked = decideBookedSlot(
+      [offer([TEN, ONE], 1), caller("is 10:00 available", 2)],
+      { startIso: TEN.startIso },
+      NOW
+    );
+    expect(unmarked.allow).toBe(false);
+    const spanish = decideBookedSlot(
+      [offer([TEN], 1), caller("esta libre a las diez", 2)],
+      { startIso: TEN.startIso },
+      NOW
+    );
+    expect(spanish.allow).toBe(false);
+    const accepted = decideBookedSlot(
+      [offer([TEN], 1), caller("do it", 2)],
+      { startIso: TEN.startIso },
+      NOW
+    );
+    expect(accepted).toMatchObject({ allow: true, slot: { id: "s1" } });
   });
 
   it("picks an ordinal, and refuses when the ordinal and the clock disagree", () => {
@@ -177,6 +217,18 @@ describe("decideBookedSlot", () => {
       NOW
     );
     expect(last).toMatchObject({ allow: true, slot: { id: "s3" } });
+    const lastWeek = decideBookedSlot(
+      [offer([TEN, ONE, THREE], 1), caller("I called last week", 2)],
+      { startIso: THREE.startIso },
+      NOW
+    );
+    expect(lastWeek.allow).toBe(false);
+    const lastTime = decideBookedSlot(
+      [offer([TEN, ONE], 1), caller("same as last time", 2)],
+      { startIso: ONE.startIso },
+      NOW
+    );
+    expect(lastTime.allow).toBe(false);
     const clash = decideBookedSlot(
       [offer([TEN, ONE], 1), caller("the second one, 10:00 UTC", 2)],
       { startIso: TEN.startIso },
@@ -253,8 +305,12 @@ describe("decideBookedSlot", () => {
       decideBookedSlot([...events, caller("10:00 mst works", 2)], { startIso: phoenix }, NOW)
     ).toMatchObject({ allow: true });
     expect(
-      matchCallerTurn([offered], "10:00 america/phoenix works", "UTC", NOW).kind
-    ).toBe("one");
+      decideBookedSlot(
+        [offer([offered], 1), caller("10:00 america/phoenix works", 2)],
+        { startIso: phoenix },
+        NOW
+      ).allow
+    ).toBe(true);
   });
 
   it("refuses a start that was never offered, and a slot id that disagrees with the start", () => {
@@ -307,6 +363,174 @@ describe("decideBookedSlot", () => {
     ).toMatchObject({ allow: true, slot: { id: "s0" } });
   });
 
+  it("ignores clocks that are not a real time and still reads the one that is", () => {
+    const nine = slot("s3", 9);
+    const ten = slot("s1", 10);
+    const quarter = {
+      id: "s4",
+      startIso: "2026-11-16T14:15:00.000Z",
+      endIso: "2026-11-16T14:45:00.000Z"
+    };
+    const fortyFive = {
+      id: "s5",
+      startIso: "2026-11-16T14:45:00.000Z",
+      endIso: "2026-11-16T15:15:00.000Z"
+    };
+    const half = {
+      id: "s6",
+      startIso: "2026-11-16T14:30:00.000Z",
+      endIso: "2026-11-16T15:00:00.000Z"
+    };
+    const said = (text: string, slots: OfferedSlot[], startIso: string) =>
+      decideBookedSlot([offer(slots, 1), caller(text, 2)], { startIso }, NOW);
+    expect(said("two fifteen works", [ten, quarter], quarter.startIso).allow).toBe(true);
+    expect(said("at two 45 works", [ten, fortyFive], fortyFive.startIso).allow).toBe(true);
+    expect(said("10:05 works", [ten, quarter], quarter.startIso).allow).toBe(false);
+    expect(said("ready -10:00 pm, but 9:00 am works", [nine, ten], nine.startIso).allow).toBe(true);
+    const noon = slot("s7", 12);
+    const midnight = slot("s8", 0);
+    expect(said("12 works", [noon, midnight], noon.startIso).allow).toBe(false);
+    expect(said("25:00 or 0 works, but 9:15 am works", [nine], nine.startIso).allow).toBe(false);
+    expect(said("   ", [ten], ten.startIso).allow).toBe(false);
+    expect(said("10:00?", [ten], ten.startIso).allow).toBe(false);
+    const yes = decideBookedSlot(
+      [offer([ten, nine], 1), assistant("   ", 2), assistant("which time.", 3), caller("yes", 4)],
+      { startIso: ten.startIso },
+      NOW
+    );
+    expect(yes.allow).toBe(false);
+    expect(said("two thirty works", [ten, half], half.startIso).allow).toBe(true);
+  });
+
+  it("reads noon and midnight from am and pm", () => {
+    const noon = slot("s1", 12);
+    const midnight = slot("s2", 0);
+    const saidNoon = decideBookedSlot(
+      [offer([noon, midnight], 1), caller("12:00 pm works", 2)],
+      { startIso: noon.startIso },
+      NOW
+    );
+    expect(saidNoon.allow && saidNoon.reason === "confirmed" && saidNoon.slot.id).toBe("s1");
+    const saidMidnight = decideBookedSlot(
+      [offer([noon, midnight], 1), caller("12:00 a.m. works", 2)],
+      { startIso: midnight.startIso },
+      NOW
+    );
+    expect(saidMidnight.allow && saidMidnight.reason === "confirmed" && saidMidnight.slot.id).toBe("s2");
+    const saidNine = decideBookedSlot(
+      [offer([slot("s3", 9)], 1), caller("9:00 am works", 2)],
+      { startIso: slot("s3", 9).startIso },
+      NOW
+    );
+    expect(saidNine.allow && saidNine.reason === "confirmed" && saidNine.slot.id).toBe("s3");
+    const saidThirteen = decideBookedSlot(
+      [offer([noon], 1), caller("13:00 pm works", 2)],
+      { startIso: noon.startIso },
+      NOW
+    );
+    expect(saidThirteen.allow).toBe(false);
+    expect(
+      decideBookedSlot([offer([ONE], 1), caller("1:00 pm works", 2)], { startIso: ONE.startIso }, NOW)
+    ).toMatchObject({ allow: true, slot: { id: "s2" } });
+  });
+
+  it("resolves tomorrow from when the person said it", () => {
+    const bookNow = new Date("2026-11-16T08:00:00.000Z");
+    const monday = slot("s1", 10, "2026-11-16");
+    const tuesday = slot("s2", 10, "2026-11-17");
+    const said = decideBookedSlot(
+      [
+        offer([monday, tuesday], 1),
+        { kind: "caller", order: 2, at: "2026-11-15T22:00:00.000Z", text: "10:00 tomorrow works" }
+      ],
+      { startIso: monday.startIso },
+      bookNow
+    );
+    expect(said).toMatchObject({ allow: true, slot: { id: "s1" } });
+    const saidBefore = decideBookedSlot(
+      [
+        { kind: "caller", order: 1, at: "2026-11-15T22:00:00.000Z", text: "10:00 tomorrow works" },
+        offer([monday, tuesday], 2)
+      ],
+      { startIso: monday.startIso },
+      bookNow
+    );
+    expect(saidBefore).toMatchObject({ allow: true, slot: { id: "s1" } });
+  });
+
+  it("treats a bare clock as the one offered side of the day", () => {
+    const morning = slot("s1", 10);
+    const evening = slot("s2", 22);
+    expect(
+      decideBookedSlot([offer([evening], 1), caller("10:00 works", 2)], { startIso: evening.startIso }, NOW)
+    ).toMatchObject({ allow: true, slot: { id: "s2" } });
+    expect(
+      decideBookedSlot(
+        [offer([morning, evening], 1), caller("10:00 works", 2)],
+        { startIso: morning.startIso },
+        NOW
+      ).allow
+    ).toBe(false);
+    expect(
+      decideBookedSlot([offer([morning], 1), caller("10 works", 2)], { startIso: morning.startIso }, NOW)
+    ).toMatchObject({ allow: true });
+  });
+
+  it("understands spoken clocks, Spanish, and a yes after one time is read back", () => {
+    const morning = slot("s1", 10);
+    const half = {
+      id: "s4",
+      startIso: "2026-11-16T02:30:00.000Z",
+      endIso: "2026-11-16T03:00:00.000Z"
+    };
+    expect(
+      decideBookedSlot([offer([morning], 1), caller("ten works", 2)], { startIso: morning.startIso }, NOW)
+    ).toMatchObject({ allow: true, slot: { id: "s1" } });
+    expect(
+      decideBookedSlot([offer([half], 1), caller("two thirty works", 2)], { startIso: half.startIso }, NOW)
+    ).toMatchObject({ allow: true });
+    expect(
+      decideBookedSlot([offer([morning], 1), caller("a las diez", 2)], { startIso: morning.startIso }, NOW)
+    ).toMatchObject({ allow: true });
+    expect(
+      decideBookedSlot(
+        [offer([morning, ONE, THREE], 1), caller("el primero", 2)],
+        { startIso: morning.startIso },
+        NOW
+      )
+    ).toMatchObject({ allow: true, slot: { id: "s1" } });
+    expect(
+      decideBookedSlot(
+        [
+          offer([morning, ONE, THREE], 1),
+          assistant("So 10:00 UTC tomorrow. Does that work?", 2),
+          caller("yes", 3)
+        ],
+        { startIso: morning.startIso },
+        NOW
+      )
+    ).toMatchObject({ allow: true, slot: { id: "s1" } });
+  });
+
+  it("keeps a day named on an earlier turn", () => {
+    const friday = slot("s1", 10, "2026-11-20");
+    const monday = slot("s2", 10, "2026-11-16");
+    expect(
+      decideBookedSlot(
+        [offer([friday, monday], 1), caller("Friday", 2), caller("10:00 works", 3)],
+        { startIso: friday.startIso },
+        NOW
+      )
+    ).toMatchObject({ allow: true, slot: { id: "s1" } });
+  });
+
+  it("refuses a slot id whose start is no longer offered", () => {
+    const events = [offer([ONE], 1), caller("1 pm works", 2)];
+    const decision = decideBookedSlot(events, { slotId: "s1", startIso: TEN.startIso }, NOW);
+    expect(decision.allow).toBe(false);
+    if (!decision.allow) expect(decision.message).toContain("not offered now");
+  });
+
   it("voice refuses a book when the call log has no offers, and accepts the confirmed one", () => {
     const decision = decideVoiceBookingSlot([], { startIso: TEN.startIso }, NOW);
     expect(decision.allow).toBe(false);
@@ -322,13 +546,16 @@ describe("decideBookedSlot", () => {
 
   it("skips a slot whose start is not a time", () => {
     const broken: OfferedSlot = { id: "s9", startIso: "nope", endIso: "also-nope" };
-    expect(matchCallerTurn([broken, TEN], "10:00 UTC works", "UTC", NOW)).toEqual({
-      kind: "one",
-      slot: TEN
-    });
-    expect(matchCallerTurn([], "10:00", "UTC", NOW)).toEqual({ kind: "none", negatedIds: [] });
-    expect(matchCallerTurn([TEN], "   ", "UTC", NOW)).toEqual({ kind: "none", negatedIds: [] });
-    expect(matchCallerTurn([TEN], "10:00 works", "Not/AZone", NOW).kind).toBe("one");
+    expect(
+      decideBookedSlot(
+        [offer([broken, TEN], 1), caller("10:00 UTC works", 2)],
+        { startIso: TEN.startIso },
+        NOW
+      )
+    ).toMatchObject({ allow: true, slot: { id: "s1" } });
+    expect(
+      decideBookedSlot([offer([TEN], 1, "Not/AZone"), caller("10:00 works", 2)], { startIso: TEN.startIso }, NOW)
+    ).toMatchObject({ allow: true });
   });
 });
 

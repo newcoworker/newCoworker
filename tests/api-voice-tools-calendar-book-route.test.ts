@@ -162,12 +162,19 @@ describe("POST /api/voice/tools/calendar/book, outcome guidance", () => {
       )
     );
     expect(refused.status).toBe(200);
-    const body = await refused.json();
-    expect(body.ok).toBe(false);
-    expect(body.detail).toBe("slot_not_confirmed");
-    expect(body.message).toContain("nothing was booked");
-    expect(body.data.confirmedSlotId).toBe("s2");
-    expect(bookCalendarAppointment).not.toHaveBeenCalled();
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ startIso: ARGS.startIso }),
+      "+16138540807",
+      expect.objectContaining({
+        alertSurface: "voice",
+        slotGuard: expect.objectContaining({
+          refuseWithoutOffers: true,
+          slotId: "s1",
+          events: offered.events
+        })
+      })
+    );
 
     vi.mocked(bookCalendarAppointment).mockResolvedValue({
       ok: true,
@@ -185,23 +192,34 @@ describe("POST /api/voice/tools/calendar/book, outcome guidance", () => {
       )
     );
     expect(accepted.status).toBe(200);
-    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+    expect(bookCalendarAppointment).toHaveBeenLastCalledWith(
       BIZ,
       expect.objectContaining({
-        startIso: "2026-07-15T18:00:00.000Z",
-        endIso: "2026-07-15T18:30:00.000Z"
+        startIso: "2026-07-15T18:00:00Z",
+        endIso: "2026-07-15T18:30:00Z"
       }),
       "+16138540807",
-      { alertSurface: "voice" }
+      expect.objectContaining({
+        alertSurface: "voice",
+        slotGuard: expect.objectContaining({ refuseWithoutOffers: true, slotId: "s2" })
+      })
     );
   });
 
-  it("refuses a present but unreadable booking log, and an empty one", async () => {
+  it("refuses a present but unreadable booking log, and forwards an empty one", async () => {
     const invalid = await POST(req(ARGS, { events: "nope" }));
     expect((await invalid.json()).detail).toBe("slot_not_confirmed");
-    const empty = await POST(req(ARGS, { events: [] }));
-    expect((await empty.json()).message).toContain("No slots have been offered");
     expect(bookCalendarAppointment).not.toHaveBeenCalled();
+    const empty = await POST(req(ARGS, { events: [] }));
+    expect(empty.status).toBe(200);
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      "+16138540807",
+      expect.objectContaining({
+        slotGuard: expect.objectContaining({ events: [], refuseWithoutOffers: true })
+      })
+    );
   });
 
   it("rejects invalid args and a bad envelope", async () => {

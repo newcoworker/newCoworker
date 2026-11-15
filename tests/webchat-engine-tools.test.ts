@@ -161,6 +161,17 @@ describe("executeWebchatEngineTool", () => {
       // Webchat/Messenger surface: unowned-contact bookings page the owner.
       alertSurface: "webchat"
     });
+    const withLog = deps();
+    await executeWebchatEngineTool(
+      BIZ,
+      "webchat_calendar_book_appointment",
+      { ...args, slotId: "s1" },
+      { ...withLog, slotGuard: { events: [] } }
+    );
+    expect(withLog.bookAppointment).toHaveBeenCalledWith(BIZ, expect.objectContaining(args), null, {
+      alertSurface: "webchat",
+      slotGuard: { events: [], slotId: "s1" }
+    });
   });
 
   it("rejects a bare no-offset datetime on booking", async () => {

@@ -659,7 +659,7 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
       Promise.resolve({
         data: columns.includes("customer_e164")
-          ? [{ customer_e164: "+15551230000" }]
+          ? [{ customer_e164: "+15551230000", processing_started_at: new Date().toISOString() }]
           : [{ created_at: "2026-11-15T11:00:00.000Z", burst_text: "8:00 pm UTC works" }],
         error: null
       }).then(resolve, reject);
@@ -674,12 +674,25 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     };
     const content = makeContent("calendar_book_appointment", args);
     vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    vi.mocked(bookCalendarAppointment).mockResolvedValue({ ok: true, data: { eventId: "ev" } });
     const res = await POST(makeRequest(content));
     const body = await res.json();
-    expect(body.ok).toBe(false);
-    expect(body.detail).toBe("slot_not_confirmed");
-    expect(body.data.confirmedSlotId).toBe("s2");
-    expect(bookCalendarAppointment).not.toHaveBeenCalled();
+    expect(body.ok).toBe(true);
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ startIso: "2026-06-12T17:00:00.000Z" }),
+      null,
+      expect.objectContaining({
+        alertSurface: "sms",
+        slotGuard: expect.objectContaining({
+          slotId: undefined,
+          events: expect.arrayContaining([
+            expect.objectContaining({ kind: "offer" }),
+            expect.objectContaining({ kind: "caller", text: "8:00 pm UTC works" })
+          ])
+        })
+      })
+    );
   });
 
   it("rejects invalid calendar_book_appointment args", async () => {

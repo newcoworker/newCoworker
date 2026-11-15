@@ -35,6 +35,10 @@ import {
   type RunMessengerGeminiTurnArgs
 } from "@/lib/messenger/engine";
 import {
+  loadChannelSlotEvents,
+  saveChannelSlotEvents
+} from "@/lib/calendar-tools/booking-slot-conversation";
+import {
   runMessengerStaffTurn,
   type MessengerStaffTurnArgs,
   type MessengerStaffTurnOutcome
@@ -173,7 +177,15 @@ export async function processMessengerJobs(
   const fetchTier = deps.fetchTier ?? fetchBusinessTier;
   const fetchProfileName = deps.fetchProfileName ?? getMessengerProfile;
   const updateContact = deps.updateContact ?? updateMessengerConversationContact;
-  const runTurn = deps.runTurn ?? runMessengerGeminiTurn;
+  const runTurn =
+    deps.runTurn ??
+    ((turnArgs: RunMessengerGeminiTurnArgs) =>
+      runMessengerGeminiTurn(turnArgs, {
+        loadSlotEvents: (businessId, conversationId) =>
+          loadChannelSlotEvents(businessId, "messenger", conversationId),
+        saveSlotEvents: (businessId, conversationId, events) =>
+          saveChannelSlotEvents(businessId, "messenger", conversationId, events)
+      }));
   const runStaffTurn = deps.runStaffTurn ?? runMessengerStaffTurn;
   const send = deps.send ?? sendDefault;
   const complete = deps.complete ?? completeMessengerJob;

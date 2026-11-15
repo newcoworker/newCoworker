@@ -61,8 +61,11 @@ import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import {
   executeWebchatEngineTool,
   WEBCHAT_TOOL_DECLARATIONS,
+  type WebchatToolExecutorDeps,
   type WebchatToolResult
 } from "@/lib/webchat/engine-tools";
+import { appendSpokenTurn, appendToolOffer } from "@/lib/calendar-tools/booking-slot-conversation";
+import type { SlotReplayEvent } from "@/lib/calendar-tools/booking-slot-choice";
 import type { PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
 
@@ -129,6 +132,8 @@ export type RunWebchatGeminiTurnArgs = {
    */
   inputMessages: WebchatJobInputMessage[];
   tier: PlanTier | null;
+  /** Widget session. Offered slots are stored against this so the next turn still has them. */
+  sessionId?: string | null;
 };
 
 export type WebchatGeminiTurnDeps = {
@@ -142,8 +147,15 @@ export type WebchatGeminiTurnDeps = {
   executeTool?: (
     businessId: string,
     name: string,
-    args: unknown
+    args: unknown,
+    deps?: Pick<WebchatToolExecutorDeps, "slotGuard">
   ) => Promise<WebchatToolResult>;
+  loadSlotEvents?: (businessId: string, sessionId: string) => Promise<SlotReplayEvent[]>;
+  saveSlotEvents?: (
+    businessId: string,
+    sessionId: string,
+    events: SlotReplayEvent[]
+  ) => Promise<boolean>;
   meter?: typeof meterGeminiSpendForBusiness;
   env?: Record<string, string | undefined>;
   now?: () => Date;
@@ -199,6 +211,8 @@ export async function runWebchatGeminiTurn(
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
   const getCustomerLanguages = deps.getCustomerLanguages ?? getBusinessCustomerLanguages;
+  const loadSlotEvents = deps.loadSlotEvents ?? (async () => [] as SlotReplayEvent[]);
+  const saveSlotEvents = deps.saveSlotEvents ?? (async () => false);
   /* c8 ignore stop */
 
   const apiKey = env.GOOGLE_API_KEY ?? env.GEMINI_API_KEY ?? "";
@@ -274,6 +288,31 @@ export async function runWebchatGeminiTurn(
     { role: "user", parts: [{ text: userTurn }] }
   ];
 
+  let slotEvents: SlotReplayEvent[] = [];
+  const persistSlots = async (events: SlotReplayEvent[]) => {
+    if (!args.sessionId) return;
+    try {
+      await saveSlotEvents(args.businessId, args.sessionId, events);
+    } catch (err) {
+      logger.warn("webchat gemini-engine: slot log save failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+  if (args.sessionId) {
+    try {
+      slotEvents = await loadSlotEvents(args.businessId, args.sessionId);
+    } catch (err) {
+      logger.warn("webchat gemini-engine: slot log load failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    slotEvents = appendSpokenTurn(slotEvents, "caller", userTurn, now());
+    await persistSlots(slotEvents);
+  }
+
   const abort = new AbortController();
   const deadline = setTimeout(() => abort.abort(), WEBCHAT_ENGINE_TURN_TIMEOUT_MS);
 
@@ -329,7 +368,12 @@ export async function runWebchatGeminiTurn(
         for (const call of step.functionCalls) {
           let result: WebchatToolResult;
           try {
-            result = await executeTool(args.businessId, call.name, call.args);
+            const booking = call.name.endsWith("calendar_book_appointment");
+            result = booking
+              ? await executeTool(args.businessId, call.name, call.args, {
+                  slotGuard: { events: slotEvents }
+                })
+              : await executeTool(args.businessId, call.name, call.args);
           } catch (err) {
             // One broken tool must not kill the turn, the model gets a
             // structured failure to explain, same as the webhook path.
@@ -340,6 +384,11 @@ export async function runWebchatGeminiTurn(
             });
             result = { ok: false, detail: "internal_error" };
           }
+          const nextSlots = appendToolOffer(slotEvents, call.name, result, now());
+          if (nextSlots !== slotEvents) {
+            slotEvents = nextSlots;
+            await persistSlots(slotEvents);
+          }
           results.push({ name: call.name, response: result });
         }
         contents.push(step.modelContent);
@@ -348,6 +397,8 @@ export async function runWebchatGeminiTurn(
       }
 
       if (step.text && step.text.trim().length > 0) {
+        slotEvents = appendSpokenTurn(slotEvents, "assistant", step.text.trim(), now());
+        await persistSlots(slotEvents);
         const guarded = await guardOutgoingTimeConfirmation({
           businessId: args.businessId,
           reply: step.text.trim(),

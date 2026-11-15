@@ -2143,6 +2143,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // reads those words. Ingesting afterwards would judge the language on a
         // transcript missing the sentence that prompted the transfer.
         callerSpeech.ingest(message);
+        // Stamp the finished turn now, before a tool in this same message
+        // can record a new offer. Waiting until the book call would put
+        // every earlier sentence after the latest menu, so "the first one"
+        // would confirm a slot from a later search.
+        bookingSlots.noteCompleted(callerSpeech.completedTurns());
+        const bookingFrame = extractTranscriptionFrame(message);
+        if (bookingFrame.assistantText) bookingSlots.noteAssistantChunk(bookingFrame.assistantText);
+        if (bookingFrame.turnComplete) bookingSlots.flushAssistant();
         handleModelToolCalls(message);
         const transcriptFrame = extractTranscriptionFrame(message);
         if (transcriptFrame.callerText) {
@@ -3080,9 +3088,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             args,
             slotChoice
           );
-          if (name === "calendar_find_slots") bookingSlots.noteOffer(result);
+          const shown =
+            name === "calendar_find_slots" || name === "calendar_book_appointment"
+              ? bookingSlots.noteOffer(result)
+              : result;
           recordVerifiedSlots(name, args, result, verifiedAvailability);
-          sendToolResponse(call.id, name, result);
+          sendToolResponse(call.id, name, shown);
         })();
         continue;
       }

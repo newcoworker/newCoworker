@@ -95,7 +95,7 @@ describe("liveTranscriptionConfig", () => {
   it("hears the caller for the booking guard without transcribing the assistant", () => {
     const config = liveTranscriptionConfig({ hearCaller: true, recordOrNumberGuard: false });
     expect(config).toHaveProperty("inputAudioTranscription");
-    expect(config).not.toHaveProperty("outputAudioTranscription");
+    expect(config).toHaveProperty("outputAudioTranscription");
   });
 
   it("turns on both sides when the call is recorded or the number guard is on", () => {

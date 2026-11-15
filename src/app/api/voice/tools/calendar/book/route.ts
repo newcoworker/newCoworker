@@ -7,8 +7,7 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
-import { decideVoiceBookingSlot, parseSlotChoice } from "@/lib/calendar-tools/booking-slot-choice";
-import { logger } from "@/lib/logger";
+import { parseSlotChoice } from "@/lib/calendar-tools/booking-slot-choice";
 
 /**
  * `calendar_book_appointment`, voice-bridge adapter. Creates an event on
@@ -67,7 +66,6 @@ export async function POST(request: Request) {
   }
 
   const { slotId, ...bookArgs } = parsed.data;
-  let argsForBook = bookArgs;
   const slotChoice = parseSlotChoice(envelope.slotChoice);
   if ("invalid" in slotChoice) {
     return voiceToolResponse({
@@ -78,40 +76,19 @@ export async function POST(request: Request) {
         "Ask the caller to confirm one offered time, then book that slot."
     });
   }
-  if (!slotChoice.absent) {
-    const decision = decideVoiceBookingSlot(slotChoice.events, {
-      slotId,
-      startIso: bookArgs.startIso
-    });
-    if (!decision.allow) {
-      logger.info("voice book refused unconfirmed slot", {
-        businessId: envelope.businessId,
-        requestedStartIso: bookArgs.startIso,
-        confirmedStartIso: decision.data.confirmedStartIso
-      });
-      return voiceToolResponse({
-        ok: false,
-        detail: decision.detail,
-        message: decision.message,
-        data: decision.data
-      });
-    }
-    if (decision.reason === "confirmed") {
-      argsForBook = {
-        ...bookArgs,
-        startIso: decision.slot.startIso,
-        endIso: decision.slot.endIso
-      };
-    }
-  }
 
   const result = await bookCalendarAppointment(
     envelope.businessId,
-    argsForBook,
+    bookArgs,
     envelope.callerE164,
     // Customer-facing surface: a confirmed booking for an unowned contact
     // pages the owner (unassigned_booking_alerts, on by default).
-    { alertSurface: "voice" }
+    {
+      alertSurface: "voice",
+      ...(slotChoice.absent
+        ? {}
+        : { slotGuard: { events: slotChoice.events, refuseWithoutOffers: true, slotId } })
+    }
   );
   // Model-facing guidance on failure (twin of the Rowboat webhook's
   // bookFailureGuidance): frame it as availability, re-check, and escalate
