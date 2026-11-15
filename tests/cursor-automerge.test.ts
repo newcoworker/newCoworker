@@ -45,6 +45,7 @@ interface PrView {
   state?: string;
   isDraft?: boolean;
   mergeStateStatus?: string;
+  mergeable?: boolean | null;
   isCrossRepository?: boolean;
 }
 
@@ -225,6 +226,7 @@ function openCursorPr(overrides: PrView = {}): PrView {
     state: "OPEN",
     isDraft: false,
     mergeStateStatus: "CLEAN",
+    mergeable: true,
     isCrossRepository: false,
     ...overrides
   };
@@ -484,6 +486,55 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/mergeStateStatus is BLOCKED/);
+    expect(res.merges).toBe("");
+  });
+
+  it("polls while mergeStateStatus is UNKNOWN, then squash-merges once it is CLEAN", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 50);
+    writeJson(sb, "pr-50-view-1.json", openCursorPr({ mergeStateStatus: "UNKNOWN", mergeable: null }));
+    writeJson(sb, "pr-50-view-2.json", openCursorPr());
+    const res = run(sb, { UNKNOWN_POLL_BUDGET_SECONDS: "10", UNKNOWN_POLL_SLEEPS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/merge state is not computed yet/);
+    expect(res.out).toMatch(/merge state computed: mergeStateStatus=CLEAN/);
+    expect(res.out).toMatch(/Squash-merging PR #50/);
+    expect(res.merges).toMatch(/pr merge 50 .*--squash.*--delete-branch/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
+    expect(Number(views)).toBeGreaterThanOrEqual(3);
+  });
+
+  it("skips when mergeStateStatus stays UNKNOWN past the poll budget", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 51, { mergeStateStatus: "UNKNOWN", mergeable: null });
+    const res = run(sb, { UNKNOWN_POLL_BUDGET_SECONDS: "3", UNKNOWN_POLL_SLEEPS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/merge state still uncomputed after 3s/);
+    expect(res.out).toMatch(/mergeStateStatus is UNKNOWN, not CLEAN/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toBe("");
+  });
+
+  it("polls when mergeable is null even though mergeStateStatus already reads CLEAN", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 52);
+    writeJson(sb, "pr-52-view-1.json", openCursorPr({ mergeable: null }));
+    writeJson(sb, "pr-52-view-2.json", openCursorPr());
+    const res = run(sb, { UNKNOWN_POLL_BUDGET_SECONDS: "10", UNKNOWN_POLL_SLEEPS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/merge state computed: mergeStateStatus=CLEAN mergeable=true/);
+    expect(res.out).toMatch(/Squash-merging PR #52/);
+    expect(res.merges).toMatch(/pr merge 52 /);
+  });
+
+  it("does not poll a known non-CLEAN state", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 53, { mergeStateStatus: "BLOCKED" });
+    const res = run(sb, { UNKNOWN_POLL_BUDGET_SECONDS: "75" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/mergeStateStatus is BLOCKED/);
+    expect(res.out).not.toMatch(/polling for up to/);
     expect(res.merges).toBe("");
   });
 
@@ -902,6 +953,26 @@ describe("cursor auto-merge wiring", () => {
     // The prefix list lives in the script. A second startsWith() here would
     // drift the next time a prefix is added.
     expect(src).not.toMatch(/startsWith\(github\.event\.workflow_run\.head_branch/);
+  });
+
+  it("re-evaluates on check suite completion and serializes runs", () => {
+    const src = readFileSync(WORKFLOW, "utf8");
+    expect(src).toContain("check_suite:");
+    expect(src).toContain("types: [completed]");
+    expect(src).toContain("github.event.check_suite.conclusion == 'success'");
+    expect(src).toContain("github.event.check_suite.head_sha");
+    expect(src).toContain("github.event.check_suite.head_branch");
+    expect(src).toContain("concurrency:");
+    expect(src).toContain("group: cursor-auto-merge");
+    expect(src).toContain("cancel-in-progress: false");
+  });
+
+  it("does not use a review-thread trigger: GitHub has none, the sweep is the backstop", () => {
+    const src = readFileSync(WORKFLOW, "utf8");
+    // The workflow comment names pull_request_review_thread to explain its
+    // absence, so assert on the trigger key, not the bare string.
+    expect(src).not.toMatch(/^\s+pull_request_review_thread:/m);
+    expect(src).toContain("hourly sweep");
   });
 
   it("keeps branch prefixes in one allowlist", () => {
