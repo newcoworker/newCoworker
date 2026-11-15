@@ -65,7 +65,9 @@ describe("upsertContactIdentity", () => {
       contactId: "row-1",
       before: { id: "row-1", tags: ["VIP"], lead_source: "Zillow" }
     });
-    expect(log[0].calls.find((c) => c.name === "select")?.args).toEqual(["id, tags, lead_source"]);
+    expect(log[0].calls.find((c) => c.name === "select")?.args).toEqual([
+      "id, customer_e164, tags, lead_source"
+    ]);
   });
 
   it("dedupes readColumns already in the base select", async () => {
@@ -75,9 +77,9 @@ describe("upsertContactIdentity", () => {
       email: null,
       patch: PATCH,
       insert: {},
-      readColumns: ["id", "tags"]
+      readColumns: ["id", "customer_e164", "tags"]
     });
-    expect(log[0].calls.find((c) => c.name === "select")?.args).toEqual(["id, tags"]);
+    expect(log[0].calls.find((c) => c.name === "select")?.args).toEqual(["id, customer_e164, tags"]);
   });
 
   it("insert path: returns the created id from the insert's select", async () => {
@@ -249,6 +251,234 @@ describe("upsertContactIdentity", () => {
     expect(result.via).toBe("insert");
     // No ilike email-match query ever ran.
     expect(log.every((t) => !t.calls.some((c) => c.name === "ilike"))).toBe(true);
+  });
+
+  it("keeps a short code as an alias of an email-keyed contact", async () => {
+    const survivor = { id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" };
+    const { db, rpcCalls } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { error: null },
+      { error: null },
+      { error: null }
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "73339",
+      email: "arcely@example.com",
+      patch: PATCH,
+      insert: {}
+    });
+    expect(result.via).toBe("fold_merge");
+    expect(rpcCalls).toEqual([
+      {
+        fn: "merge_customer_memories",
+        args: {
+          p_business_id: BIZ,
+          p_from_e164: "73339",
+          p_into_e164: "email:arcely@example.com"
+        }
+      }
+    ]);
+  });
+
+  it("promotes a phone onto an email-keyed match instead of aliasing it", async () => {
+    const survivor = {
+      id: "email-1",
+      customer_e164: "email:arcely@example.com",
+      type: "customer",
+      tags: ["Member"]
+    };
+    const promoted = {
+      id: "email-1",
+      customer_e164: "+17205550118",
+      tags: ["Member"],
+      email: "arcely@example.com"
+    };
+    const { db, rpcCalls, log } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { data: promoted, error: null },
+      { error: null }
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+17205550118",
+      email: "arcely@example.com",
+      patch: PATCH,
+      insert: {},
+      readColumns: ["tags"]
+    });
+    expect(result).toEqual({
+      kind: "updated",
+      via: "phone_promoted",
+      contactId: "email-1",
+      before: { ...survivor, ...promoted, id: "email-1" }
+    });
+    expect(rpcCalls).toEqual([
+      {
+        fn: "promote_email_contact_to_phone",
+        args: {
+          p_business_id: BIZ,
+          p_email_key: "email:arcely@example.com",
+          p_phone: "+17205550118"
+        }
+      }
+    ]);
+    expect(log.some((t) => t.calls.some((c) => c.name === "insert"))).toBe(false);
+    expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "email-1"]);
+  });
+
+  it("accepts a promote result returned as a one-element list, including a collision id", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      { data: [{ id: "phone-9", customer_e164: "+17205550118", tags: ["A", "B"] }], error: null },
+      { error: null }
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+17205550118",
+      email: "arcely@example.com",
+      patch: PATCH,
+      insert: {}
+    });
+    expect(result.via).toBe("phone_promoted");
+    expect(result.contactId).toBe("phone-9");
+    expect(result.before).toMatchObject({ id: "phone-9", tags: ["A", "B"] });
+  });
+
+  it("creates the phone when the email-keyed match disappears before promotion", async () => {
+    const { db, rpcCalls } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      { error: { message: "promote_email_contact_to_phone: email-keyed contact not found" } },
+      { data: [{ id: "new-phone" }], error: null }
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+17205550118",
+      email: "arcely@example.com",
+      patch: PATCH,
+      insert: { display_name: "Arcely" }
+    });
+    expect(result).toEqual({
+      kind: "created",
+      via: "insert",
+      contactId: "new-phone",
+      before: null
+    });
+    expect(rpcCalls).toHaveLength(1);
+  });
+
+  it("throws when promotion fails for a reason other than a missing contact", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      { error: { message: "promote_email_contact_to_phone: phone is not a usable E.164 number" } }
+    ]);
+    await expect(
+      upsertContactIdentity(db, BIZ, {
+        key: "+17205550118",
+        email: "arcely@example.com",
+        patch: PATCH,
+        insert: {}
+      })
+    ).rejects.toThrow("phone is not a usable E.164 number");
+  });
+
+  it("throws when promotion returns no contact row", async () => {
+    const missing = async (promoted: { data?: unknown; error?: unknown }) => {
+      const { db } = makeDb([
+        { data: null, error: null },
+        {
+          data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+          error: null
+        },
+        promoted
+      ]);
+      await expect(
+        upsertContactIdentity(db, BIZ, {
+          key: "+17205550118",
+          email: "arcely@example.com",
+          patch: PATCH,
+          insert: {}
+        })
+      ).rejects.toThrow("returned no contact");
+    };
+    await missing({ data: null, error: null });
+    await missing({ data: { email: "arcely@example.com" }, error: null });
+    await missing({ data: [], error: null });
+  });
+
+  it("throws when the post-promote patch fails", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      { data: { id: "email-1" }, error: null },
+      { error: { message: "patch down" } }
+    ]);
+    await expect(
+      upsertContactIdentity(db, BIZ, {
+        key: "+17205550118",
+        email: "arcely@example.com",
+        patch: PATCH,
+        insert: {}
+      })
+    ).rejects.toThrow("patch down");
+  });
+
+  it("rekeys an email-keyed contact found by its phone alias before patching", async () => {
+    const { db, rpcCalls, log } = makeDb([
+      {
+        data: { id: "email-1", customer_e164: "email:arcely@example.com", tags: ["Member"] },
+        error: null
+      },
+      { data: { id: "phone-9", customer_e164: "+17205550118", tags: ["Member", "VIP"] }, error: null },
+      { error: null }
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+17205550118",
+      email: "arcely@example.com",
+      patch: PATCH,
+      insert: {},
+      readColumns: ["tags"]
+    });
+    expect(result).toEqual({
+      kind: "updated",
+      via: "update",
+      contactId: "phone-9",
+      before: {
+        id: "phone-9",
+        customer_e164: "+17205550118",
+        tags: ["Member", "VIP"]
+      }
+    });
+    expect(rpcCalls[0]?.fn).toBe("promote_email_contact_to_phone");
+    expect(log[1].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "phone-9"]);
+  });
+
+  it("reports a vanished email-keyed alias as the re-import error", async () => {
+    const { db } = makeDb([
+      { data: { id: "email-1", customer_e164: "email:arcely@example.com" }, error: null },
+      { error: { message: "promote_email_contact_to_phone: email-keyed contact not found" } }
+    ]);
+    await expect(
+      upsertContactIdentity(db, BIZ, {
+        key: "+17205550118",
+        email: "arcely@example.com",
+        patch: PATCH,
+        insert: {}
+      })
+    ).rejects.toThrow("A concurrent change kept +17205550118 from being saved; re-import this row.");
   });
 
   it("surfaces the concurrent-vanish race as the re-import error", async () => {
