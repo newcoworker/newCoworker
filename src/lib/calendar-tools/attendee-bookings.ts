@@ -113,6 +113,8 @@ export type UpcomingAttendeeBooking = {
    * Only populated when the lookup fetched invitees (detail mode / the
    * existence phone path). */
   rescheduled: boolean;
+  /** Calendly invitee reschedule URL, when the invitee fetch returned one. */
+  rescheduleUrl?: string;
 };
 
 export type AttendeeBookingLookupResult =
@@ -223,6 +225,7 @@ type ListedCalendlyInvitee = {
   text_reminder_number?: string;
   rescheduled?: boolean;
   old_invitee?: string | null;
+  reschedule_url?: string;
 };
 
 /**
@@ -257,9 +260,10 @@ function upcomingWindow(nowMs: number): { minIso: string; maxIso: string } {
 
 function calendlyBooking(
   event: { uri: string; name?: string; start_time?: string },
-  rescheduled: boolean
+  rescheduled: boolean,
+  rescheduleUrl = ""
 ): UpcomingAttendeeBooking {
-  return {
+  const booking: UpcomingAttendeeBooking = {
     provider: "calendly",
     source: "external",
     eventId: calendlyEventUuid(event.uri),
@@ -267,6 +271,8 @@ function calendlyBooking(
     name: typeof event.name === "string" ? event.name : "Appointment",
     rescheduled
   };
+  if (rescheduleUrl) booking.rescheduleUrl = rescheduleUrl;
+  return booking;
 }
 
 /**
@@ -318,7 +324,11 @@ async function calendlyListUpcomingForAttendee(
         (invRes.data as { collection?: ListedCalendlyInvitee[] })?.collection ?? []
       ).filter((i): i is ListedCalendlyInvitee => i != null && typeof i === "object");
       const match = invitees.find((i) => calendlyInviteeMatchesAttendee(i, ids));
-      if (match) return calendlyBooking(event, Boolean(match.old_invitee));
+      if (match) {
+        const rescheduleUrl =
+          typeof match.reschedule_url === "string" ? match.reschedule_url.trim() : "";
+        return calendlyBooking(event, Boolean(match.old_invitee), rescheduleUrl);
+      }
     }
     return "no_match";
   };

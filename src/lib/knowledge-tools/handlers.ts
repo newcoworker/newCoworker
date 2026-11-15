@@ -247,7 +247,8 @@ export async function lookupBusinessKnowledge(
     config?.memory_archive_md ?? "",
     question,
     memoryBudget,
-    config?.identity_md ?? ""
+    config?.identity_md ?? "",
+    config?.soul_md ?? ""
   );
   const memoryRetrievalMs = Math.round(performance.now() - memoryStarted);
   if (memorySelection.context) {
