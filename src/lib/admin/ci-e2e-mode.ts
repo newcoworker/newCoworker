@@ -10,7 +10,9 @@
  *  - "nightly-only": the CI e2e job skips ALL paid model calls (the job
  *    still enforces the merge gate and reports SUCCESS, the merge policy
  *    treats a skipped check as blocking); live coverage comes exclusively
- *    from the nightly full run, which emails the admin on failure.
+ *    from the nightly full run, which emails the admin when the same test
+ *    fails both passes or a pass is an infra failure. A one-pass flake
+ *    does not.
  *
  * GitHub Actions reads the mode through GET /api/public/ci-e2e-mode (no
  *auth, the value is operational and non-sensitive) and FAILS OPEN to

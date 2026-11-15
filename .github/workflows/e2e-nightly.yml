@@ -11,7 +11,9 @@ name: E2E Nightly
 # night or a manual dispatch.
 #
 # Not part of any merge gate: a red nightly is an investigate-now signal
-# (model drift or a flaky contract), not a blocked PR.
+# (the same test failed both full-suite passes, or a pass hit a gate or
+# infra failure), not a blocked PR. A test that fails only one pass is a
+# flake: a warning annotation and a line in the job summary, not a red run.
 #
 # When the Admin → Gemini "CI live e2e" toggle is set to nightly-only,
 # this run (when it executes) is the ONLY live-AI coverage, so a failure
@@ -76,13 +78,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # One built-in re-run before the job goes red: a single live-model
-      # wobble (temperature-0 draws still vary run to run) must not page the
-      # admin at 2:30am. A REAL regression fails both passes: the email
-      # only fires when the failure reproduces back-to-back. Doubles the
-      # paid calls only on failing nights, which is exactly when the spend
-      # is worth it.
-      - name: Run full live e2e suite (one retry before alerting)
+      # Two full-suite passes, then a per-test verdict. The second pass runs
+      # only when the first fails, so a green night pays for one suite. A
+      # test is red only when it fails both passes. A test missing from a
+      # pass counts as a failure on that pass (a crash must not look like a
+      # flake). A pass that does not produce a vitest JSON report is infra
+      # and fails the job even when the other pass is fine. Uncorrelated
+      # one-pass failures are flakes: warning annotations and the job
+      # summary, not a red run, and not an email. Doubles the paid calls
+      # only on failing nights, which is exactly when the spend is worth it.
+      - name: Run full live e2e suite (per-test verdict across two passes)
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
         run: |
@@ -90,18 +95,63 @@ jobs:
             echo "::error::GOOGLE_API_KEY secret is not available to this run; the e2e suite cannot call Gemini."
             exit 1
           fi
-          if npm run test:e2e; then exit 0; fi
-          echo "::warning::First pass failed; re-running once to separate a model wobble from real drift."
-          npm run test:e2e
+          mkdir -p test-results
+          rm -f test-results/e2e-pass-1.json test-results/e2e-pass-2.json test-results/e2e-nightly-verdict.txt
+
+          note_infra() {
+            echo "::error title=Nightly e2e infra::$1"
+            {
+              echo "### Nightly e2e failure and flake summary"
+              echo ""
+              echo "Infra or gate failure. This job is red."
+              echo ""
+              echo "- $1"
+            } > test-results/e2e-nightly-verdict.txt
+            cat test-results/e2e-nightly-verdict.txt
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat test-results/e2e-nightly-verdict.txt >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          report_ok() {
+            jq -e '(.testResults | type == "array") and (.testResults | length > 0)' "$1" >/dev/null 2>&1
+          }
+
+          set +e
+          npm run test:e2e -- --reporter=default --reporter=json --outputFile.json=test-results/e2e-pass-1.json
+          pass1=$?
+          set -e
+          if [ "$pass1" -eq 0 ]; then
+            exit 0
+          fi
+          if ! report_ok test-results/e2e-pass-1.json; then
+            note_infra "Pass 1 failed without a usable vitest JSON report. That is a gate or infra failure, not a model wobble."
+            exit 1
+          fi
+
+          echo "::warning::First pass failed; re-running the full suite once to separate a model wobble from real drift."
+          set +e
+          npm run test:e2e -- --reporter=default --reporter=json --outputFile.json=test-results/e2e-pass-2.json
+          pass2=$?
+          set -e
+          echo "e2e-nightly: pass 1 exit ${pass1}, pass 2 exit ${pass2}"
+          if ! report_ok test-results/e2e-pass-2.json; then
+            note_infra "Pass 2 failed without a usable vitest JSON report. That is a gate or infra failure, not a model wobble. The per-test intersection was not computed."
+            exit 1
+          fi
+
+          npx tsx .github/scripts/e2e-nightly-verdict.ts test-results/e2e-pass-1.json test-results/e2e-pass-2.json "$pass1" "$pass2"
 
       - name: Report Gemini token usage
         if: always()
         run: bash .github/scripts/e2e-usage-summary.sh
 
-      # Failure-only admin notification: with the per-change suite toggled
-      # off, nobody is watching PR checks for AI regressions; this email is
-      # the alerting path. A missing secret degrades to a loud log line (the
-      # job is already red; never mask WHY it is red with a notify error).
+      # Failure-only admin notification. Flakes (a test that failed only one
+      # pass) leave the job green, so they do not send mail. They are still
+      # in the job summary and in the warning annotations. When the job is
+      # red, the mail includes that same failure and flake summary. A missing
+      # secret degrades to a loud log line (the job is already red; never
+      # mask WHY it is red with a notify error).
       - name: Email the admin on failure
         if: failure()
         env:
@@ -112,11 +162,17 @@ jobs:
             echo "::warning::RESEND_API_KEY secret is not set; cannot email the admin about this failure. Set it (gh secret set RESEND_API_KEY) or watch the Actions tab."
             exit 0
           fi
-          BODY=$(jq -n --arg url "$RUN_URL" '{
+          VERDICT_FILE=test-results/e2e-nightly-verdict.txt
+          if [ -s "$VERDICT_FILE" ]; then
+            VERDICT=$(cat "$VERDICT_FILE")
+          else
+            VERDICT="No failure/flake summary file was written. Read the job log."
+          fi
+          BODY=$(jq -n --arg url "$RUN_URL" --arg verdict "$VERDICT" '{
             from: "New Coworker <contact@newcoworker.com>",
             to: ["team@newcoworker.com"],
             subject: "Nightly live e2e FAILED: AI behavior may have drifted",
-            text: ("The nightly full live-AI e2e suite failed.\n\nRun: " + $url + "\n\nThis suite is the merge-gated live-model drift check (and, when the admin CI e2e toggle is nightly-only, the ONLY live coverage). Read the failed job log; the failing test names the contract that broke. If it is a one-off model wobble, re-run the workflow; if it repeats, treat it as a live regression.\n\n- CI (e2e-nightly.yml)")
+            text: ("The nightly full live-AI e2e suite failed.\n\nA test fails this job when it failed on both full-suite passes. A pass with no usable vitest JSON report is a gate or infra failure and also fails this job. Tests that failed on only one pass are flakes. They are listed in the summary below and do not fail the job by themselves.\n\nRun: " + $url + "\n\n" + $verdict + "\n\n- CI (e2e-nightly.yml)")
           }')
           curl -fsS https://api.resend.com/emails \
             -H "Authorization: Bearer $RESEND_API_KEY" \
