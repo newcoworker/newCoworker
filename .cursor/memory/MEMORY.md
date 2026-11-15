@@ -91,7 +91,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [A swallowed read error reads as "not yet"](feedback_a_swallowed_read_error_reads_as_not_yet.md) - a poll loop that ignores its query error can only ever report failure; make it fatal
 - [Sidecar containers cannot use loopback](project_sidecar_containers_cannot_use_loopback.md) - 127.0.0.1 is the container; Docker DNS on rowboat_default
 - [VPS sidecars had no no-undef check](project_vps_sidecars_had_no_undef_check.md) - node --check and 100% tests miss a deleted function
-- [Residency read rules](project_residency_read_rules.md) - 8 of 15 moved tables purge: route via residency/read; 72h floor
+- [Residency read rules](project_residency_read_rules.md) - 8 of 15 moved tables purge: route via residency/read; 72h floor; the data-api drops unknown write columns so a central column add does not wedge journal replay
 - [Ask AI companion architecture](project_ask_ai_companion_architecture.md) - MCP-to-Gemini bridge seams, partitions, gate groups
 - [route_to_team rotation vs broadcast](project_route_to_team_rotation_vs_broadcast.md) - rotation honors roster tags; lead_auto_assign hardens it
 - [Monthly signup + contract-upgrade sweep](project_monthly_signup_contract_upgrade_strategy.md) - term waits out refund window; the real price IS in the CATALOG, term inferred from the billing-date jump since #1669; compare dates as instants
