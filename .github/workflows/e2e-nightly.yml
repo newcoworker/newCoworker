@@ -10,8 +10,10 @@ name: E2E Nightly
 # calls. Live-model drift with zero code change waits until the next merge
 # night or a manual dispatch.
 #
-# Not part of any merge gate: a red nightly is an investigate-now signal
-# (model drift or a flaky contract), not a blocked PR.
+# Not part of any merge gate: a red nightly means the same test failed on
+# both passes (or a pass produced no report). A test that failed on only
+# one pass is a flake: it is named in the job summary, and in the failure
+# email when that email sends. It does not by itself make the run red.
 #
 # When the Admin → Gemini "CI live e2e" toggle is set to nightly-only,
 # this run (when it executes) is the ONLY live-AI coverage, so a failure
@@ -76,12 +78,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # One built-in re-run before the job goes red: a single live-model
-      # wobble (temperature-0 draws still vary run to run) must not page the
-      # admin at 2:30am. A REAL regression fails both passes: the email
-      # only fires when the failure reproduces back-to-back. Doubles the
-      # paid calls only on failing nights, which is exactly when the spend
-      # is worth it.
+      # One built-in re-run before the job goes red. The run is red only
+      # when the same test fails on both passes (vitest JSON, compared by
+      # e2e-nightly-verdict.ts). A test that fails on only one pass is a
+      # flake in the job summary, and in the failure email when that email
+      # sends. Doubles the paid calls only on failing nights.
+      #
+      # Pass 2 re-runs the whole suite. Re-running only the files that
+      # failed on pass 1 would miss a test that failed only on pass 2, and
+      # that name is what the flake report is for (run 43735803185: pass 2
+      # failed tests that passed on pass 1). The red/green bit would match
+      # either way, because a pass-1 success cannot be in the both-failed
+      # set. The full re-run is what keeps those names visible, and it is
+      # what a failing night already paid for.
+      #
+      # This step's exit code is the job conclusion. e2e-nightly-gate.sh
+      # retries the next night when that conclusion is not success. Exit 1
+      # only when a test failed on both passes, or a pass produced no JSON
+      # report. Flakes alone exit 0, so they do not force another paid night
+      # and they do not send the failure email.
       - name: Run full live e2e suite (one retry before alerting)
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -90,9 +105,31 @@ jobs:
             echo "::error::GOOGLE_API_KEY secret is not available to this run; the e2e suite cannot call Gemini."
             exit 1
           fi
-          if npm run test:e2e; then exit 0; fi
-          echo "::warning::First pass failed; re-running once to separate a model wobble from real drift."
-          npm run test:e2e
+          mkdir -p test-results
+          pass1_json=test-results/e2e-nightly-pass1.json
+          pass2_json=test-results/e2e-nightly-pass2.json
+          email=test-results/e2e-nightly-email.txt
+          rm -f "$pass1_json" "$pass2_json" "$email"
+          set +e
+          npm run test:e2e -- --reporter=default --reporter=json --outputFile.json="$pass1_json"
+          pass1=$?
+          set -e
+          if [ "$pass1" -eq 0 ]; then
+            npx tsx .github/scripts/e2e-nightly-verdict.ts \
+              --pass1 "$pass1_json" \
+              --summary "${GITHUB_STEP_SUMMARY:-}" \
+              --email "$email"
+            exit $?
+          fi
+          echo "::warning::First pass failed; re-running the full suite once. The run is red only if a test fails on both passes."
+          set +e
+          npm run test:e2e -- --reporter=default --reporter=json --outputFile.json="$pass2_json"
+          set -e
+          npx tsx .github/scripts/e2e-nightly-verdict.ts \
+            --pass1 "$pass1_json" \
+            --pass2 "$pass2_json" \
+            --summary "${GITHUB_STEP_SUMMARY:-}" \
+            --email "$email"
 
       - name: Report Gemini token usage
         if: always()
@@ -100,8 +137,12 @@ jobs:
 
       # Failure-only admin notification: with the per-change suite toggled
       # off, nobody is watching PR checks for AI regressions; this email is
-      # the alerting path. A missing secret degrades to a loud log line (the
-      # job is already red; never mask WHY it is red with a notify error).
+      # the alerting path. It runs only when the suite step exited non-zero
+      # (a test failed on both passes, or a pass produced no report). Flake
+      # names from test-results/e2e-nightly-email.txt are included when the
+      # verdict script wrote them. A missing secret degrades to a loud log
+      # line (the job is already red; never mask WHY it is red with a notify
+      # error).
       - name: Email the admin on failure
         if: failure()
         env:
@@ -112,11 +153,15 @@ jobs:
             echo "::warning::RESEND_API_KEY secret is not set; cannot email the admin about this failure. Set it (gh secret set RESEND_API_KEY) or watch the Actions tab."
             exit 0
           fi
-          BODY=$(jq -n --arg url "$RUN_URL" '{
+          DETAIL=""
+          if [ -f test-results/e2e-nightly-email.txt ]; then
+            DETAIL=$(cat test-results/e2e-nightly-email.txt)
+          fi
+          BODY=$(jq -n --arg url "$RUN_URL" --arg detail "$DETAIL" '{
             from: "New Coworker <contact@newcoworker.com>",
             to: ["team@newcoworker.com"],
             subject: "Nightly live e2e FAILED: AI behavior may have drifted",
-            text: ("The nightly full live-AI e2e suite failed.\n\nRun: " + $url + "\n\nThis suite is the merge-gated live-model drift check (and, when the admin CI e2e toggle is nightly-only, the ONLY live coverage). Read the failed job log; the failing test names the contract that broke. If it is a one-off model wobble, re-run the workflow; if it repeats, treat it as a live regression.\n\n- CI (e2e-nightly.yml)")
+            text: ("The nightly full live-AI e2e suite failed.\n\nRun: " + $url + "\n\n" + (if $detail == "" then "The verdict report was not written. Read the failed job log." else $detail end) + "\n\nThis suite is the live-model drift check (and, when the admin CI e2e toggle is nightly-only, the ONLY live coverage). The run is red only when the same test failed on both passes, or a pass produced no report. A test that failed on only one pass is a flake, and its name is in the report above when that report was written.\n\n- CI (e2e-nightly.yml)")
           }')
           curl -fsS https://api.resend.com/emails \
             -H "Authorization: Bearer $RESEND_API_KEY" \

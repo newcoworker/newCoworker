@@ -7,6 +7,9 @@
 #   2. Previous run's "E2E full suite (nightly)" job did not succeed
 #      (failure, timed_out, startup_failure, cancelled, etc.) → run
 #      (retry; do not strand a red nightly until the next merge).
+#      A flake-only night is success: the suite step exits 0 unless the
+#      same test failed on both passes, or a pass wrote no JSON report.
+#      This script still keys off that job conclusion and nothing else.
 #   3. Previous suite was skipped: only treat that as an intentional opt-out
 #      when the gate job ("Decide whether to run nightly e2e") succeeded.
 #      If the gate itself failed/cancelled, suite is also skipped; retry.
