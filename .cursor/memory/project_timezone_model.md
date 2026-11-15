@@ -13,7 +13,7 @@ metadata:
 
 `contacts` is residency-moved, so `vps/data-api/schema.sql` carries `timezone`, `timezone_source`, and `contacts_timezone_source_check`. A full client redeploy (not a voice-bridge-only redeploy) is what installs that schema on a box. `business_locations` and the teammate column stay central.
 
-Runtime order, once the resolver is wired:
+Runtime order, in `supabase/functions/_shared/timezone.ts` (`resolveTimezone`, with a byte-identical voice-bridge copy). Call sites still pass the zone stored on the step until the worker is wired:
 
 - Recipient (texts, calls, quiet hours): contact, then location, then business. The teammate zone is never consulted.
 - Staff (schedules, offer windows, staff alerts): team member, then location, then business.
