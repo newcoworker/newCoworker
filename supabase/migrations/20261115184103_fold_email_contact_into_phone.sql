@@ -1,19 +1,13 @@
 -- Fold an email-keyed contact into the contact that already owns the phone.
 --
--- promote_email_contact_to_phone already rekeys in place when the number is
--- free. The previous version raised when another contact owned that number
--- and wrote nothing. This replaces the function so a collision folds the
--- email-keyed row into the phone row: tags, memories, interaction counts,
--- do-not-contact, and the stricter SMS reply mode move with it. A customer
--- STOP is never downgraded. Notes and the other contact links are re-pointed
--- before the email-keyed row is deleted.
+-- The previous version raised on that collision and wrote nothing. This
+-- replaces the function so the phone row keeps tags, memories, interaction
+-- counts, do-not-contact, and STOP, then the email-keyed row is deleted
+-- after its links are re-pointed. A manual display_name wins over an auto
+-- one, and name_source matches the name that survives. The thread move
+-- stays a delete of the old key plus an insert of the new one.
 --
--- The thread move stays a delete of the old primary key plus an insert of
--- the new one. Updating sms_rowboat_threads.customer_e164 in place would
--- leave the email-keyed thread on a tenant box.
---
--- This migration does not update any contact by itself. Nothing calls the
--- function yet.
+-- This migration does not update any contact by itself.
 --
 -- grants: the replaced promote_email_contact_to_phone is granted to
 -- service_role below.
@@ -237,10 +231,18 @@ begin
   end;
 
   update public.contacts
-     set display_name = coalesce(nullif(btrim(coalesce(v_phone.display_name, '')), ''), v_email.display_name),
+     -- Manual wins, and name_source matches the name that survives. An auto
+     -- phone label must not be frozen just because the email name was manual.
+     set display_name = case
+           when v_phone.name_source = 'manual' and nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then v_phone.display_name
+           when v_email.name_source = 'manual' and nullif(btrim(coalesce(v_email.display_name, '')), '') is not null then v_email.display_name
+           else coalesce(nullif(btrim(coalesce(v_phone.display_name, '')), ''), v_email.display_name)
+         end,
          name_source = case
-           when v_phone.name_source = 'manual' or v_email.name_source = 'manual' then 'manual'
-           else 'auto'
+           when v_phone.name_source = 'manual' and nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then 'manual'
+           when v_email.name_source = 'manual' and nullif(btrim(coalesce(v_email.display_name, '')), '') is not null then 'manual'
+           when nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then v_phone.name_source
+           else v_email.name_source
          end,
          summary_md = v_summary,
          pinned_md = v_pinned,
