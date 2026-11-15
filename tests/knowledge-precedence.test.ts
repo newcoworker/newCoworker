@@ -577,6 +577,18 @@ describe("handling instructions win over escalation lines", () => {
     expect(inboundAsksToChangeBooking("I can't make it.")).toBe(true);
     expect(inboundAsksToChangeBooking("I can't make it work.")).toBe(false);
     expect(inboundAsksToChangeBooking("I can't make it happen.")).toBe(false);
+    expect(inboundAsksToChangeBooking("I can't make it tomorrow.")).toBe(true);
+    expect(inboundAsksToChangeBooking("I can't make it to the call.")).toBe(true);
+    expect(
+      directHandlingSituations("You handle scheduling. Do not cancel the booking.").has(
+        "cancellation"
+      )
+    ).toBe(false);
+    expect(
+      directHandlingSituations("You handle scheduling. Do not reschedule for them.").has(
+        "reschedule"
+      )
+    ).toBe(false);
     expect(directHandlingSituations("Reschedules are handled directly by James.").has("reschedule")).toBe(
       false
     );

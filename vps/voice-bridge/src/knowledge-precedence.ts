@@ -206,8 +206,18 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
       (/answer it yourself/.test(line) &&
         !/(?:\b(?:not|never)\b|n't|do not)\s+answer it yourself/.test(line));
     if (selfServe) {
-      if (/reschedul/.test(line)) out.add("reschedule");
-      if (/\bcancel/.test(line)) out.add("cancellation");
+      if (
+        /reschedul/.test(line) &&
+        !/(?:\b(?:not|never|don't|dont)\b|n't|do not)[^.\n]{0,40}reschedul/.test(line)
+      ) {
+        out.add("reschedule");
+      }
+      if (
+        /\bcancel/.test(line) &&
+        !/(?:\b(?:not|never|don't|dont)\b|n't|do not)[^.\n]{0,40}cancel/.test(line)
+      ) {
+        out.add("cancellation");
+      }
     }
     if (/do not escalate.{0,40}reschedul|never escalate.{0,40}reschedul|don't escalate.{0,40}reschedul/.test(line)) {
       out.add("reschedule");
@@ -510,7 +520,7 @@ const MOVE_BOOKING_RE = new RegExp(
   `\\bmove it\\b|\\bmove (?:my|the|our|this|a|an) (?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting)\\b`
 );
 const CANNOT_MAKE_RE = new RegExp(
-  `\\b(?:can(?:not|'t)|won'?t|not going to) make (?:it(?!\\s+[a-z])|(?:(?:the|my|our|this|a|an) )?(?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting))\\b`
+  `\\b(?:can(?:not|'t)|won'?t|not going to) make (?:it(?!\\s+(?:work|happen|up|out|through|right|count|official|big)\\b)|(?:(?:the|my|our|this|a|an) )?(?:(?:${BOOKING_ADJECTIVE}) )?(?:appointment|booking|call|meeting))\\b`
 );
 const CANCEL_BOOKING_RE = new RegExp(
   `\\bcancel\\w*\\s+(?:(?:my|the|our|this|a|an|tomorrow'?s)\\s+)?(?:(?:${BOOKING_ADJECTIVE})\\s+)?(?:appointment|booking|call|meeting)\\b`
