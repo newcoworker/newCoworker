@@ -24,6 +24,7 @@ import { normalizePersistedCrm } from "@/lib/onboarding/intakeOptions";
 import { attachProspectWhiteGloveOffersToBusiness } from "@/lib/db/white-glove-offers";
 import type { SignupAttribution } from "@/lib/marketing/signup-attribution";
 import { normalizeNeverShortenDomains } from "../../../supabase/functions/_shared/sms_short_links";
+import { isValidIanaTimezone as sharedIsValidIanaTimezone } from "../../../supabase/functions/_shared/timezone";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -222,15 +223,11 @@ export type BusinessRow = {
 /**
  * True when `tz` is an IANA timezone name the runtime can actually format
  * with, the only validation that matters, since `Intl.DateTimeFormat` is
- * exactly what consumes the value downstream.
+ * exactly what consumes the value downstream. The check itself lives in
+ * `_shared/timezone.ts` so the edge workers and the voice bridge use it too.
  */
 export function isValidIanaTimezone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
+  return sharedIsValidIanaTimezone(tz);
 }
 
 export async function createBusiness(

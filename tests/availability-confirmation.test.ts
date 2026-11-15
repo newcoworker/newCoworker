@@ -43,10 +43,12 @@ describe("availability confirmation guard", () => {
     await runAvailabilityProviderMatrix();
   });
 
-  it("keeps the voice-bridge copy byte-identical", () => {
+  it("keeps the voice-bridge copy identical aside from the timezone import", () => {
     const canonical = readFileSync("supabase/functions/_shared/availability_confirmation.ts", "utf8");
     const bridge = readFileSync("vps/voice-bridge/src/availability-confirmation.ts", "utf8");
-    expect(bridge).toBe(canonical);
+    // Deno imports the .ts file. The bridge compiles with NodeNext, which
+    // requires the .js specifier. Everything else stays the same text.
+    expect(bridge.replace('from "./timezone.js"', 'from "./timezone.ts"')).toBe(canonical);
   });
 
   it("pins the box worker sentence and predicate to the canonical guard", () => {
