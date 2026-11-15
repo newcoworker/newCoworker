@@ -14,7 +14,9 @@ import {
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
   parseRequestedInstants,
+  bookingSlotDecision,
   recordVerifiedSlots,
+  rememberOfferedSlots,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   UNVERIFIED_TIME_REPLY,
@@ -1407,5 +1409,76 @@ describe("availability guard scoping (audit stack A)", () => {
     }
     expect(UNVERIFIED_TIME_REPLY).toContain("booking page");
     expect(OWNER_TIME_HANDOFF_REPLY).toContain("booking page");
+  });
+});
+
+const TEN = "2026-11-16T10:00:00.000Z";
+const ONE = "2026-11-16T13:00:00.000Z";
+const THREE = "2026-11-16T15:00:00.000Z";
+const MENU = [TEN, ONE, THREE];
+
+describe("booking slot confirmation", () => {
+  const decide = (
+    requested: string,
+    offered: string[],
+    callerText: string,
+    businessTimezone: string | null = "UTC"
+  ) => bookingSlotDecision({ requestedStartIso: requested, offeredStarts: offered, callerText, businessTimezone });
+
+  it("refuses a different offered slot and accepts the confirmed one", () => {
+    const refused = decide(ONE, MENU, "10:00 UTC works, please book it.");
+    expect(refused?.detail).toBe("unconfirmed_slot");
+    expect(refused?.data.confirmedStartIso).toBe(TEN);
+    expect(refused?.message).toContain(TEN);
+    expect(refused?.message).not.toContain("\u2014");
+    expect(decide("2026-11-16T10:00:00Z", MENU, "10:00 UTC works\nyes, book it")).toBeNull();
+    expect(decide(TEN, MENU, "room 4, 25:00 and 2026-11-16T13:00:00.000Z, 10:00 UTC works")).toBeNull();
+  });
+
+  it("follows a re-offer: the latest clock wins and the old slot is refused", () => {
+    const reoffered = [ONE, THREE];
+    expect(decide(ONE, reoffered, "10:00 UTC works\n13:00 UTC works, please book it.")).toBeNull();
+    expect(decide(TEN, reoffered, "10:00 UTC works\n13:00 UTC works, please book it.")?.data.confirmedStartIso).toBe(ONE);
+    expect(decide(ONE, MENU, "10:00 or 13:00 UTC?")?.message).toContain("has not confirmed");
+    expect(decide(ONE, MENU, "10:00 or 13:00 UTC")?.data.confirmedStartIso).toBeNull();
+  });
+
+  it("books the only offered slot without a restated clock, and does not pick among several", () => {
+    expect(decide(TEN, [TEN], "yes, book it")).toBeNull();
+    expect(decide(ONE, [TEN], "yes, book it")?.message).toContain("only slot offered");
+    expect(decide(ONE, MENU, "yes")?.message).toContain("has not confirmed");
+    expect(decide(ONE, [], "")).toBeNull();
+    expect(decide("not-a-time", [], "10:00 UTC works")?.detail).toBe("unconfirmed_slot");
+    expect(decide(TEN, [TEN], "10:30 UTC works")?.data.confirmedStartIso).toBeNull();
+  });
+
+  it("matches clocks in the caller's zone, including ambiguous hours", () => {
+    const phoenix = "2026-11-16T17:00:00.000Z";
+    expect(decide(phoenix, [phoenix, "2026-11-16T20:00:00.000Z"], "10:00 works", "America/Phoenix")).toBeNull();
+    expect(decide("2026-11-16T20:00:00.000Z", [phoenix], "10:00 works", "Not/AZone")?.data.confirmedLabel).toBe("10:00");
+    expect(decide("2026-11-16T22:00:00.000Z", ["2026-11-16T22:00:00.000Z"], "10:00 UTC works")).toBeNull();
+    expect(decide("2026-11-16T22:00:00.000Z", [TEN, "2026-11-16T22:00:00.000Z"], "10:00 UTC works")?.data.confirmedStartIso).toBeNull();
+    expect(decide("2026-11-16T12:00:00.000Z", [], "12:00 UTC works")).toBeNull();
+    expect(decide("2026-11-16T00:00:00.000Z", [], "12:00 UTC works")).toBeNull();
+    expect(decide("2026-11-16T22:00:00.000Z", [], "10pm UTC works")).toBeNull();
+    expect(decide(TEN, [], "9:00 AM UTC please")?.message).toContain("9:00 AM UTC");
+    expect(decide(TEN, [], "12:00 AM UTC works")?.message).toContain("12:00 AM UTC");
+    expect(decide(TEN, [], "12pm UTC works")?.message).toContain("12:00 PM UTC");
+    expect(decide(TEN, [], "10:00 works", null)).toBeNull();
+    expect(decide(ONE, [], "10:00 UTC works", null)?.data.confirmedStartIso).toBeNull();
+  });
+
+  it("replaces the offered menu from the latest find, including prefixed tool names", () => {
+    const offered = ["stale"];
+    rememberOfferedSlots("calendar_find_slots", null, offered);
+    rememberOfferedSlots("calendar_find_slots", { ok: false, detail: "calendar_lookup_failed" }, offered);
+    rememberOfferedSlots("calendar_find_slots", { ok: true, detail: "setmore_link_only", data: { slots: [{ startIso: TEN }] } }, offered);
+    expect(offered).toEqual(["stale"]);
+    rememberOfferedSlots("webchat_calendar_find_slots", { ok: true, data: { slots: [{ startIso: TEN }, { startIso: TEN }, { startIso: ONE }] } }, offered);
+    expect(offered).toEqual([TEN, ONE]);
+    rememberOfferedSlots("dashboard_calendar_book_appointment", { ok: false, detail: "slot_unavailable", data: { slots: [{ startIso: THREE }] } }, offered);
+    expect(offered).toEqual([THREE]);
+    rememberOfferedSlots("calendar_find_slots", { ok: true, data: { slots: [] } }, offered);
+    expect(offered).toEqual([]);
   });
 });
