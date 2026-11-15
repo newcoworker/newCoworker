@@ -7,6 +7,8 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { decideVoiceBookingSlot, parseSlotChoice } from "@/lib/calendar-tools/booking-slot-choice";
+import { logger } from "@/lib/logger";
 
 /**
  * `calendar_book_appointment`, voice-bridge adapter. Creates an event on
@@ -33,7 +35,10 @@ const argsSchema = z.object({
   // Explicit escape hatch for the attendee duplicate guard: the caller has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
   allowAdditional: z.boolean().optional(),
-  meetingTypeId: z.string().uuid().optional()
+  meetingTypeId: z.string().uuid().optional(),
+  // Id stamped on a calendar_find_slots result. Optional: an exact start
+  // that matches the confirmed slot still books.
+  slotId: z.string().min(1).max(40).optional()
 });
 
 export async function POST(request: Request) {
@@ -61,9 +66,48 @@ export async function POST(request: Request) {
     return voiceToolValidationError(parsed.error.issues[0]?.message ?? "invalid args");
   }
 
+  const { slotId, ...bookArgs } = parsed.data;
+  let argsForBook = bookArgs;
+  const slotChoice = parseSlotChoice(envelope.slotChoice);
+  if ("invalid" in slotChoice) {
+    return voiceToolResponse({
+      ok: false,
+      detail: "slot_not_confirmed",
+      message:
+        "The booking check on this call could not be read, so nothing was booked. " +
+        "Ask the caller to confirm one offered time, then book that slot."
+    });
+  }
+  if (!slotChoice.absent) {
+    const decision = decideVoiceBookingSlot(slotChoice.events, {
+      slotId,
+      startIso: bookArgs.startIso
+    });
+    if (!decision.allow) {
+      logger.info("voice book refused unconfirmed slot", {
+        businessId: envelope.businessId,
+        requestedStartIso: bookArgs.startIso,
+        confirmedStartIso: decision.data.confirmedStartIso
+      });
+      return voiceToolResponse({
+        ok: false,
+        detail: decision.detail,
+        message: decision.message,
+        data: decision.data
+      });
+    }
+    if (decision.reason === "confirmed") {
+      argsForBook = {
+        ...bookArgs,
+        startIso: decision.slot.startIso,
+        endIso: decision.slot.endIso
+      };
+    }
+  }
+
   const result = await bookCalendarAppointment(
     envelope.businessId,
-    parsed.data,
+    argsForBook,
     envelope.callerE164,
     // Customer-facing surface: a confirmed booking for an unowned contact
     // pages the owner (unassigned_booking_alerts, on by default).

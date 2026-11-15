@@ -140,6 +140,7 @@ import { listMailCapableConnections } from "@/lib/voice-tools/connections";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { joinCalendarWaitlist } from "@/lib/calendar-tools/waitlist-join";
 import { insertCoworkerLog } from "@/lib/db/logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
@@ -621,6 +622,64 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
       // Texting surface: unowned-contact bookings page the owner.
       { alertSurface: "sms" }
     );
+  });
+
+  it("refuses an SMS booking of a slot the texter did not confirm", async () => {
+    const offered = {
+      events: [
+        {
+          kind: "offer",
+          order: 1,
+          at: "t",
+          timezone: "UTC",
+          slots: [
+            {
+              id: "s1",
+              startIso: "2026-06-12T17:00:00.000Z",
+              endIso: "2026-06-12T17:30:00.000Z"
+            },
+            {
+              id: "s2",
+              startIso: "2026-06-12T20:00:00.000Z",
+              endIso: "2026-06-12T20:30:00.000Z"
+            }
+          ]
+        }
+      ]
+    };
+    const builder: Record<string, unknown> = {};
+    let columns = "";
+    const chain = () => builder;
+    for (const name of ["eq", "is", "in", "order", "limit"]) builder[name] = chain;
+    builder.select = (cols: string) => {
+      columns = cols;
+      return builder;
+    };
+    builder.maybeSingle = () => Promise.resolve({ data: offered, error: null });
+    builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve({
+        data: columns.includes("customer_e164")
+          ? [{ customer_e164: "+15551230000" }]
+          : [{ created_at: "2026-11-15T11:00:00.000Z", burst_text: "8:00 pm UTC works" }],
+        error: null
+      }).then(resolve, reject);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce({
+      from: () => builder
+    } as never);
+    const args = {
+      startIso: "2026-06-12T17:00:00.000Z",
+      endIso: "2026-06-12T17:30:00.000Z",
+      summary: "Estimate",
+      attendeeName: "Joe Plumber"
+    };
+    const content = makeContent("calendar_book_appointment", args);
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.ok).toBe(false);
+    expect(body.detail).toBe("slot_not_confirmed");
+    expect(body.data.confirmedSlotId).toBe("s2");
+    expect(bookCalendarAppointment).not.toHaveBeenCalled();
   });
 
   it("rejects invalid calendar_book_appointment args", async () => {

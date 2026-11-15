@@ -73,6 +73,11 @@ import {
 } from "@/lib/documents/tool-handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import {
+  guardCustomerSmsBooking,
+  rememberSmsOfferedSlots,
+  smsSlotStoreFromClient
+} from "@/lib/calendar-tools/booking-slot-sms";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import {
   listAiFlowsTool,
@@ -250,7 +255,10 @@ const bookAppointmentArgsSchema = z.object({
   // Explicit escape hatch for the attendee duplicate guard: the customer has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
   allowAdditional: z.boolean().optional(),
-  meetingTypeId: z.string().uuid().optional()
+  meetingTypeId: z.string().uuid().optional(),
+  // Id stamped on a calendar_find_slots slot. Optional: an exact start that
+  // matches the confirmed slot still books.
+  slotId: z.string().min(1).max(40).optional()
 });
 const rescheduleAppointmentArgsSchema = z.object({
   newStartIso: z.string().datetime({ offset: true }),
@@ -716,7 +724,10 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       if (!parsed.success) {
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
-      return findCalendarSlots(businessId, parsed.data);
+      const found = await findCalendarSlots(businessId, parsed.data);
+      if (toolSurface(name) !== "sms") return found;
+      const store = smsSlotStoreFromClient(await createSupabaseServiceClient());
+      return rememberSmsOfferedSlots(store, businessId, found);
     }
     case "calendar_search_events": {
       const parsed = searchEventsArgsSchema.safeParse(args);
@@ -742,9 +753,40 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       // surfaces (texting/webchat twins), a dashboard_ booking is the
       // owner's own action.
       const bookSurface = toolSurface(name);
+      const { slotId, ...bookArgs } = parsed.data;
+      let argsForBook = bookArgs;
+      if (bookSurface === "sms") {
+        const store = smsSlotStoreFromClient(await createSupabaseServiceClient());
+        const guarded = await guardCustomerSmsBooking(store, {
+          businessId,
+          attendeePhone: bookArgs.attendeePhone,
+          slotId,
+          startIso: bookArgs.startIso
+        });
+        if (guarded.enforce && !guarded.decision.allow) {
+          logger.info("sms book refused unconfirmed slot", {
+            businessId,
+            requestedStartIso: bookArgs.startIso,
+            confirmedStartIso: guarded.decision.data.confirmedStartIso
+          });
+          return {
+            ok: false,
+            detail: guarded.decision.detail,
+            message: guarded.decision.message,
+            data: guarded.decision.data
+          };
+        }
+        if (guarded.enforce && guarded.decision.allow && guarded.decision.reason === "confirmed") {
+          argsForBook = {
+            ...bookArgs,
+            startIso: guarded.decision.slot.startIso,
+            endIso: guarded.decision.slot.endIso
+          };
+        }
+      }
       const booked = await bookCalendarAppointment(
         businessId,
-        parsed.data,
+        argsForBook,
         null,
         bookSurface === "dashboard" ? {} : { alertSurface: bookSurface }
       );

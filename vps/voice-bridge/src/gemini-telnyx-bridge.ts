@@ -62,7 +62,8 @@ import { readLiveUsage, type GeminiLiveUsage } from "./live-usage.js";
 import { buildVoiceToolDeclarations, withBlockingToolBehavior } from "./tool-declarations.js";
 import { resolveVoiceName } from "./voice-name.js";
 import { voicemailPlausiblyDelivered } from "./voicemail-timing.js";
-import { inputAudioTranscriptionConfig } from "./asr-language-hints.js";
+import { liveTranscriptionConfig } from "./asr-language-hints.js";
+import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
   IVR_REFALLBACK_MS,
@@ -782,7 +783,8 @@ async function callVoiceTool(
   cfg: VoiceToolsConfig,
   businessId: string,
   toolName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  slotChoice?: unknown
 ): Promise<ToolResult> {
   const path = voiceToolPath(toolName);
   if (!path) return { ok: false, detail: "unknown tool" };
@@ -804,7 +806,8 @@ async function callVoiceTool(
         businessId,
         callControlId: cfg.callControlId,
         callerE164: cfg.callerE164 ?? "",
-        args
+        args,
+        ...(slotChoice !== undefined ? { slotChoice } : {})
       })
     });
     const text = await response.text();
@@ -1156,6 +1159,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * decision is live and synchronous, and must not wait on a DB write.
    */
   const callerSpeech = createCallerSpeechLog();
+  const bookingSlots = createBookingSlotLog();
 
   // SPOKEN-NUMBER FIREWALL. Seeded here with everything known before the
   // session opens; every later injection toward the model (coordinator cues
@@ -1963,15 +1967,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // config on. Only the RECORDING stays gated on transcriptAdapter. Read the
   // adapter flag, not the recorder instance: a pre-opened session defers the
   // recorder (and its DB row) until the media socket attaches.
-  const transcriptionConfig = opts.transcriptAdapter || numberGuard
-    ? {
-        inputAudioTranscription: inputAudioTranscriptionConfig({
-          established: opts.languagePrefs?.established,
-          defaultLang: opts.languagePrefs?.defaultLang
-        }),
-        outputAudioTranscription: {}
-      }
-    : {};
+  const transcriptionConfig = liveTranscriptionConfig({
+    hearCaller: voiceToolsReady,
+    recordOrNumberGuard: Boolean(opts.transcriptAdapter || numberGuard),
+    prefs: {
+      established: opts.languagePrefs?.established,
+      defaultLang: opts.languagePrefs?.defaultLang
+    }
+  });
 
   // Voice: the tenant's own choice (read per call from
   // business_telnyx_settings.voice_name), else the box's VOICE_NAME env, else the
@@ -3065,13 +3068,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       const toolsReady = voiceToolsReady && opts.voiceTools;
       if (toolsReady && voiceToolPath(name)) {
         const args = (call.args ?? {}) as Record<string, unknown>;
+        const slotChoice =
+          name === "calendar_book_appointment"
+            ? bookingSlots.payload(callerSpeech.completedTurns(), callerSpeech.pendingTurn())
+            : undefined;
         void (async () => {
           const result = await callVoiceTool(
             opts.voiceTools!,
             opts.businessId,
             name,
-            args
+            args,
+            slotChoice
           );
+          if (name === "calendar_find_slots") bookingSlots.noteOffer(result);
           recordVerifiedSlots(name, args, result, verifiedAvailability);
           sendToolResponse(call.id, name, result);
         })();
