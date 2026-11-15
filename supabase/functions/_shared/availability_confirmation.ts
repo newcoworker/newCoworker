@@ -9,10 +9,13 @@
  * and sent two Calendly links without an availability read. 5pm Pacific that
  * day was not an open slot.
  *
- * Pure: Intl and Date only. The voice bridge keeps a byte-identical copy
+ * Pure: Intl and Date only. The voice bridge keeps a copy
  * (vps/voice-bridge/src/availability-confirmation.ts) because that package
- * cannot import this module.
+ * cannot import this module. The copies match except the timezone import
+ * specifier: Deno uses .ts, the bridge's NodeNext compiler uses .js.
  */
+
+import { isValidIanaTimezone } from "./timezone.ts";
 
 export const UNVERIFIED_TIME_REPLY =
   "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you.";
@@ -70,12 +73,7 @@ const DENIAL_RE =
 const HEDGE_RE = /\b(?:around|about|roughly|approximately|sometime)\b|\bish\b/i;
 
 export function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
+  return isValidIanaTimezone(tz);
 }
 
 function pad(n: number): string {
