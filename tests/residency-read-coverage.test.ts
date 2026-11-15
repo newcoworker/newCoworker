@@ -386,7 +386,9 @@ const RPC_SURFACES: Record<string, string> = {
   dashboard_contact_tags:
     "reads contacts, which is KEPT central, so the tag list is the fresh copy",
   find_contact_by_lower_email:
-    "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today"
+    "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today",
+  promote_email_contact_to_phone:
+    "rekeys an email-keyed contacts row onto a phone and repoints sms_rowboat_threads (both KEPT central) plus pending scheduled_sms. scheduled_sms terminal rows are what the purge deletes; a pending row is still central, and a vps tenant's box copy is not this function's job. contacts stays the fresh copy"
 };
 
 // ── migration scan for the RPC surface ──────────────────────────────────
