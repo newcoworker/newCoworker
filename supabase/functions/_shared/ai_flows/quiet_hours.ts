@@ -11,11 +11,17 @@
  *     window; the worker either emails instead (when the flow extracted a lead
  *     email) or defers the run until the resume time via earliest_claim_at.
  *
- * All wall-clock math uses Intl time-zone formatting (no date libraries), and
- * every helper FAILS OPEN on bad config (invalid tz / malformed HH:MM): a
- * corrupt stored definition must degrade to "no quiet hours" rather than crash
- * the worker or strand a lead.
+ * All wall-clock math uses Intl time-zone formatting (no date libraries).
+ * A malformed clock (HH:MM) fails open: there is no window to enforce.
+ * An unresolvable IANA zone fails closed on the contact gates
+ * (smsQuietDecision, timeWindowDecision): defer, do not send. A corrupt
+ * zone must not text or dial someone at an unknown local time. Offer
+ * deadlines still fail open, because a bad zone must not erase the claim
+ * timer on a staff offer.
  */
+
+/** How long a contact gate waits before it tries an unresolvable zone again. */
+export const UNRESOLVED_ZONE_DEFER_MS = 60 * 60 * 1000;
 
 export type OfferWindowConfig = {
   /** IANA zone the window is defined in, e.g. "America/Phoenix". */
@@ -141,14 +147,15 @@ export type SmsQuietDecision = { allowed: true } | { allowed: false; resumeAtMs:
 /**
  * May the lead be texted right now? Inside [noSendAfter, resumeAt) the answer
  * is no, with the next resume instant for an earliest_claim_at deferral.
- * Fails open (allowed) on bad config.
+ * A malformed clock fails open (no window). An unresolvable zone fails
+ * closed: defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send.
  */
 export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQuietDecision {
   const start = parseHHMM(cfg.noSendAfter);
   const end = parseHHMM(cfg.resumeAt);
   if (start === null || end === null) return { allowed: true };
   const clock = zonedClock(nowMs, cfg.timezone);
-  if (!clock) return { allowed: true };
+  if (!clock) return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
   if (!inDailyWindow(clock.minutesOfDay, start, end)) return { allowed: true };
   const resumeAtMs = nextTimeOfDayMs(nowMs, cfg.timezone, end);
   /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
@@ -191,10 +198,10 @@ export type TimeWindowDecision = { allowed: true } | { allowed: false; resumeAtM
  * the next instant the window opens (the next occurrence of `start` on an
  * allowed day, scanning up to a week ahead in 24h hops, exact for
  * fixed-offset zones and within an hour around a DST jump, fine for a
- * business-hours line). Fails OPEN on bad config (invalid tz / malformed
- * HH:MM / zero-length window / no allowed day), matching the other helpers in
- * this module: a corrupt window must degrade to "no window", never strand a
- * run.
+ * business-hours line). A malformed clock, a zero-length window, or an empty
+ * day list fails open (no window). An unresolvable zone fails closed:
+ * defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send or dial
+ * at an unknown local time.
  */
 export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): TimeWindowDecision {
   const start = parseHHMM(cfg.start);
@@ -202,7 +209,9 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
   if (start === null || end === null || start === end) return { allowed: true };
   const clock = zonedClock(nowMs, cfg.timezone);
   const weekday = zonedWeekday(nowMs, cfg.timezone);
-  if (!clock || weekday === null) return { allowed: true };
+  if (!clock || weekday === null) {
+    return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+  }
   const days =
     cfg.daysOfWeek && cfg.daysOfWeek.length > 0
       ? new Set(cfg.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
