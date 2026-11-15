@@ -85,6 +85,7 @@ describe("contactLanguageStateFromRow", () => {
       preferred: "es",
       source: "detected",
       primaryE164: "+15551112222",
+      timezone: null,
       exists: true
     });
   });
@@ -95,6 +96,7 @@ describe("contactLanguageStateFromRow", () => {
         preferred: null,
         source: null,
         primaryE164: null,
+        timezone: null,
         exists: false
       });
     }
@@ -105,6 +107,7 @@ describe("contactLanguageStateFromRow", () => {
       preferred: null,
       source: null,
       primaryE164: "+1555",
+      timezone: null,
       exists: true
     });
   });
@@ -113,9 +116,23 @@ describe("contactLanguageStateFromRow", () => {
     for (const row of [{ preferred_language: "es" }, { customer_e164: 42 }]) {
       expect(contactLanguageStateFromRow(row)).toMatchObject({
         primaryE164: null,
+        timezone: null,
         exists: true
       });
     }
+  });
+
+  it("carries the contact's stored timezone", () => {
+    expect(
+      contactLanguageStateFromRow({
+        customer_e164: "+15551112222",
+        preferred_language: "es",
+        timezone: "America/Chicago"
+      })
+    ).toMatchObject({ timezone: "America/Chicago", exists: true });
+    expect(contactLanguageStateFromRow({ customer_e164: "+1555" })).toMatchObject({
+      timezone: null
+    });
   });
 });
 
@@ -133,6 +150,7 @@ describe("readContactLanguageState", () => {
       preferred: null,
       source: null,
       primaryE164: null,
+      timezone: null,
       exists: false
     });
     errSpy.mockRestore();
@@ -162,6 +180,7 @@ describe("email-keyed contacts", () => {
       preferred: null,
       source: null,
       primaryE164: null,
+      timezone: null,
       exists: false
     });
     expect(calls.find((c) => c.op === "insert")?.payload).toEqual({
@@ -181,6 +200,7 @@ describe("persistDetectedContactLanguage", () => {
       preferred: "en",
       source: "owner_set",
       primaryE164: "+1555",
+      timezone: null,
       exists: true
     });
     expect(calls.filter((c) => c.op !== "select")).toEqual([]);
@@ -192,6 +212,7 @@ describe("persistDetectedContactLanguage", () => {
       preferred: null,
       source: null,
       primaryE164: "+1555primary",
+      timezone: null,
       exists: true
     });
     const update = calls.find((c) => c.op === "update");
@@ -204,6 +225,7 @@ describe("persistDetectedContactLanguage", () => {
       preferred: null,
       source: null,
       primaryE164: null,
+      timezone: null,
       exists: true
     });
     expect(calls.some((c) => c.op === "update")).toBe(true);
@@ -216,6 +238,7 @@ describe("persistDetectedContactLanguage", () => {
       preferred: null,
       source: null,
       primaryE164: null,
+      timezone: null,
       exists: false
     });
     expect(calls.find((c) => c.op === "insert")?.payload).toEqual({
@@ -232,6 +255,7 @@ describe("persistDetectedContactLanguage", () => {
       preferred: null,
       source: null,
       primaryE164: null,
+      timezone: null,
       exists: false
     });
     expect(calls.filter((c) => c.op === "insert")).toHaveLength(1);
@@ -250,6 +274,7 @@ describe("persistDetectedContactLanguage", () => {
         preferred: null,
         source: null,
         primaryE164: null,
+        timezone: null,
         exists: true
       })
     ).resolves.toBeUndefined();
@@ -264,7 +289,7 @@ describe("resolveThreadLanguage", () => {
   it("an owner override wins over any detection", () => {
     expect(
       resolveThreadLanguage(
-        { preferred: "en", source: "owner_set", primaryE164: null, exists: true },
+        { preferred: "en", source: "owner_set", primaryE164: null, timezone: null, exists: true },
         detectedEs
       )
     ).toBe("en");
@@ -273,7 +298,7 @@ describe("resolveThreadLanguage", () => {
   it("a confident detection wins (mid-thread switch)", () => {
     expect(
       resolveThreadLanguage(
-        { preferred: "en", source: "detected", primaryE164: null, exists: true },
+        { preferred: "en", source: "detected", primaryE164: null, timezone: null, exists: true },
         detectedEs
       )
     ).toBe("es");
@@ -282,7 +307,7 @@ describe("resolveThreadLanguage", () => {
   it("a weak signal keeps the stored language", () => {
     expect(
       resolveThreadLanguage(
-        { preferred: "es", source: "detected", primaryE164: null, exists: true },
+        { preferred: "es", source: "detected", primaryE164: null, timezone: null, exists: true },
         weak
       )
     ).toBe("es");
@@ -291,7 +316,7 @@ describe("resolveThreadLanguage", () => {
   it("falls back to the detected language when nothing is stored", () => {
     expect(
       resolveThreadLanguage(
-        { preferred: null, source: null, primaryE164: null, exists: false },
+        { preferred: null, source: null, primaryE164: null, timezone: null, exists: false },
         weak
       )
     ).toBe("en");
@@ -359,7 +384,7 @@ describe("detectAndPersistCustomerLanguage", () => {
       text: ES_TEXT,
       defaultLanguage: "en",
       supported: ["en", "es"],
-      state: { preferred: "en", source: "detected", primaryE164: "+1555", exists: true }
+      state: { preferred: "en", source: "detected", primaryE164: "+1555", timezone: null, exists: true }
     });
     expect(calls.filter((c) => c.op === "select")).toHaveLength(0);
   });

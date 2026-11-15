@@ -25,6 +25,7 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
+import { resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames } from "../leads/public_lead_source.ts";
 import { scrubUnsourcedIndustry } from "./industry_source.ts";
@@ -76,6 +77,42 @@ export function stepOverridesFlowTimeWindow(step: FlowStep): boolean {
   return step.type === "place_ai_call" && step.callWindow !== undefined;
 }
 
+/**
+ * Resolve a step zone against the run scope (contact/location/business for a
+ * recipient clock, team member/location/business for a staff clock). Returns
+ * "" when nothing resolves: on main the quiet/time-window helpers fail OPEN
+ * on an unreadable zone, so "" preserves that behavior exactly; #2261 flips
+ * those helpers to defer-1h, and this empty string becomes the defer trigger.
+ * A literal IANA zone on the step always wins; blank or "recipient" resolves.
+ */
+export function resolveRecipientZone(scope: StepScope, explicit?: string | null): string {
+  return (
+    resolveTimezone({
+      audience: "recipient",
+      explicit: explicit ?? null,
+      contactTimezone: scope.contactTimezone,
+      locationTimezone: scope.locationTimezone,
+      businessTimezone: scope.businessTimezone
+    }).zone ?? ""
+  );
+}
+
+export function resolveStaffZone(
+  scope: StepScope,
+  explicit?: string | null,
+  teamMemberTimezone?: string | null
+): string {
+  return (
+    resolveTimezone({
+      audience: "staff",
+      explicit: explicit ?? null,
+      teamMemberTimezone: teamMemberTimezone ?? null,
+      locationTimezone: scope.locationTimezone,
+      businessTimezone: scope.businessTimezone
+    }).zone ?? ""
+  );
+}
+
 export type StepScope = {
   vars?: Record<string, unknown>;
   trigger?: Record<string, unknown>;
@@ -89,6 +126,19 @@ export type StepScope = {
    * unit tests that do not care about the clock.
    */
   businessTimezone?: string;
+  /**
+   * IANA zone from the run contact's contacts row, when known. The worker
+   * loads it once per claim (trigger sender / lead phone / contact ref);
+   * absent means the contact has no stored zone and resolution falls through
+   * to the location, then the business.
+   */
+  contactTimezone?: string;
+  /**
+   * IANA zone from the current step's business_locations row (step.locationId),
+   * when the step names one. The worker loads it per step; absent means the
+   * step has no location and resolution falls through to the business.
+   */
+  locationTimezone?: string;
   /**
    * How BARE (unprefixed) phone digits in rendered recipients and memory
    * keys are read (see engine.PhoneCountry): the worker derives it once per
@@ -1245,7 +1295,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         // may select the email-instead branch; anything else means defer.
         const emailTo = typeof emailRaw === "string" ? emailRaw.trim() : "";
         quiet = {
-          timezone: q.timezone,
+          // A literal zone stays literal; blank or "recipient" resolves
+          // against the run contact / step location / business, so a flow
+          // authored before contact zones existed texts on the lead's clock.
+          timezone: resolveRecipientZone(scope, q.timezone),
           noSendAfter: q.noSendAfter,
           resumeAt: q.resumeAt,
           emailTo: emailTo.includes("@") ? emailTo : "",

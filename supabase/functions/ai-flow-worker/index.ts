@@ -170,6 +170,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
 } from "../_shared/ai_flows/steps.ts";
@@ -734,6 +735,26 @@ type Scope = {
    * business row has no zone. Never fall back to UTC for that check.
    */
   businessTimezone?: string;
+  /**
+   * IANA zone from the run contact's contacts row, loaded once per claim
+   * (trigger sender / lead phone / contact ref). The recipient clock: quiet
+   * hours, call windows, and flow windows resolve contact first, then the
+   * step location, then the business. Unset when the contact has no zone.
+   * Derived only; buildContext omits it.
+   */
+  contactTimezone?: string;
+  /**
+   * IANA zone from the CURRENT step's business_locations row (step.locationId),
+   * loaded per step in runStep and cached below. Cleared for steps without a
+   * location so one step's clock never leaks into the next. Derived only;
+   * buildContext omits it.
+   */
+  locationTimezone?: string;
+  /**
+   * Per-claim memo for business_locations timezone reads, keyed by location
+   * id. Never persisted (buildContext keeps vars/trigger only).
+   */
+  locationTimezoneCache?: Map<string, string | null>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1088,6 +1109,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       ? await readContactLanguageValue(supabase, run.business_id, languageE164)
       : "";
   }
+  // Recipient clock for the whole run: the contact's stored zone, read once
+  // per claim from the same contacts row the language comes from. Keys in
+  // order: the lead phone already in vars (a resumed run), the group-lead
+  // phone, then the trigger sender. A flow whose recipient is only named by a
+  // contact ref (no phone anywhere yet) falls back to that ref's row once the
+  // flattened steps are computed below. A read failure leaves the zone unset
+  // and the business zone decides; it never fails the claim.
+  {
+    const leadPhone = typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "";
+    const groupLead =
+      typeof scope.vars.group_lead_phone === "string" ? scope.vars.group_lead_phone : "";
+    const triggerFrom = typeof scope.trigger.from === "string" ? scope.trigger.from : "";
+    const contactKey = leadPhone.trim() || groupLead.trim() || triggerFrom.trim();
+    if (contactKey) {
+      const state = await readContactLanguageState(supabase, run.business_id, contactKey);
+      if (state.timezone) scope.contactTimezone = state.timezone;
+    }
+  }
   // Resolve (and self-heal) the business's dedicated AI mailbox up front so every
   // outbound email sends AS the coworker, never the platform identity, and so
   // flows can reference {{coworker.email}} in templates.
@@ -1128,6 +1167,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // _shared/ai_flows/branching.ts). For flows without branch steps this is
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
+
+  // Contact-ref fallback for the recipient clock: when no phone key named
+  // the contact above, the first send_sms step pointing at a saved contact
+  // still identifies them. Best-effort, like the phone-key read.
+  if (!scope.contactTimezone) {
+    const refStep = flat.find(
+      (e) => e.step.type === "send_sms" && e.step.toRef?.source === "contact"
+    );
+    const ref = refStep?.step.type === "send_sms" ? refStep.step.toRef : undefined;
+    if (ref) {
+      try {
+        const hit = await resolveContactRef(supabase, run.business_id, ref);
+        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+      } catch (e) {
+        console.error("executeRun contact-ref timezone", e);
+      }
+    }
+  }
 
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
@@ -1824,8 +1881,15 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             (s) =>
               s.type === "send_sms" &&
               s.quietHours != null &&
+              // Later steps may carry their own locationId, which this gate
+              // cannot know without a query per step, so only the run contact
+              // and the business resolve here; the step's own send still
+              // resolves its full clock when it runs.
               !smsQuietDecision(nowMs, {
-                timezone: s.quietHours.timezone,
+                timezone: resolveRecipientZone(
+                  { ...scope, locationTimezone: undefined },
+                  s.quietHours.timezone
+                ),
                 noSendAfter: s.quietHours.noSendAfter,
                 resumeAt: s.quietHours.resumeAt
               }).allowed
@@ -3775,6 +3839,10 @@ async function runStep(
   if (step.when && !jumpedToGoal && !evaluateStepCondition(step.when, scope)) {
     return { kind: "ok", skipped: true, result: { skipped: "when_unmet", when: step.when } };
   }
+  // The step's own location clock, loaded (and memoized per claim) before any
+  // window below reads it. Cleared for steps without a location so one step's
+  // clock never leaks into the next step's windows.
+  scope.locationTimezone = await stepLocationTimezone(supabase, run, scope, step);
   // Flow-level time window (definition.timeWindow): a communication step
   // outside the window defers the whole run to the next open slot, the same
   // earliest_claim_at mechanics as send_sms quiet hours, which still apply on
@@ -3791,14 +3859,18 @@ async function runStep(
     !stepOverridesFlowTimeWindow(step) &&
     COMM_STEP_TYPES.has(step.type)
   ) {
-    const decision = timeWindowDecision(Date.now(), scope.timeWindow);
+    // The window's own zone is a literal or the "recipient" sentinel: resolve
+    // it against the run contact / step location / business, so a flow
+    // authored in the business zone still defers on the lead's clock.
+    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
+    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
     if (!decision.allowed) {
       const nowMs = Date.now();
       const held = calendarReminderHoldDecision({
         nowMs,
         heldSendMs: decision.resumeAtMs,
         eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: scope.timeWindow.timezone
+        timeZone: windowZone
       });
       // A held 9 AM that is already at or after the event goes out now,
       // while the event is still ahead, instead of after it has started.
@@ -4016,8 +4088,43 @@ async function runStep(
  * the day check does not invent UTC.
  */
 function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
-  const zone = (explicit || scope.timeWindow?.timezone || scope.businessTimezone || "").trim();
+  const zone = resolveRecipientZone(scope, explicit ?? scope.timeWindow?.timezone ?? null);
   return zone || undefined;
+}
+
+/**
+ * The current step's business_locations zone, when the step names a location.
+ * One read per location id per claim (memoized on the scope); a missing row,
+ * a blank zone, or a read failure all answer undefined so resolution falls
+ * through to the business zone instead of failing the step.
+ */
+async function stepLocationTimezone(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  step: FlowStep
+): Promise<string | undefined> {
+  const locationId =
+    "locationId" in step && typeof step.locationId === "string" ? step.locationId.trim() : "";
+  if (!locationId) return undefined;
+  const cache = (scope.locationTimezoneCache ??= new Map<string, string | null>());
+  if (!cache.has(locationId)) {
+    try {
+      const { data, error } = await supabase
+        .from("business_locations")
+        .select("timezone")
+        .eq("business_id", run.business_id)
+        .eq("id", locationId)
+        .maybeSingle();
+      if (error) console.error("runStep location timezone", error);
+      const zone = (data as { timezone?: string | null } | null)?.timezone?.trim();
+      cache.set(locationId, zone || null);
+    } catch (e) {
+      console.error("runStep location timezone", e);
+      cache.set(locationId, null);
+    }
+  }
+  return cache.get(locationId) ?? undefined;
 }
 
 /**

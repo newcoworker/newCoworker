@@ -28,7 +28,12 @@ export type ContactRefSupabase = {
   from(table: string): { select(columns: string): ContactRefQuery };
 };
 
-export type ResolvedContact = { name: string; phone: string };
+export type ResolvedContact = {
+  name: string;
+  phone: string;
+  /** Stored IANA zone from the row, when set; absent means unknown. */
+  timezone?: string;
+};
 
 /**
  * Resolve a ContactRef to {name, phone} from its LIVE row. Employees come from
@@ -45,32 +50,42 @@ export async function resolveContactRef(
   if (ref.source === "employee") {
     const { data, error } = await db
       .from("ai_flow_team_members")
-      .select("name, phone_e164")
+      .select("name, phone_e164, timezone")
       .eq("business_id", businessId)
       .eq("id", ref.id)
       .eq("active", true)
       .maybeSingle();
     if (error) throw new Error(`contact ref: roster query failed: ${error.message}`);
-    const row = data as { name?: string; phone_e164?: string } | null;
+    const row = data as { name?: string; phone_e164?: string; timezone?: string | null } | null;
     const phone = row?.phone_e164?.trim();
     if (!row || !phone) return null;
-    return { name: (row.name ?? "").trim() || "teammate", phone };
+    const zone = row.timezone?.trim();
+    return {
+      name: (row.name ?? "").trim() || "teammate",
+      phone,
+      ...(zone ? { timezone: zone } : {})
+    };
   }
   const { data, error } = await db
     .from("contacts")
-    .select("display_name, customer_e164")
+    .select("display_name, customer_e164, timezone")
     .eq("business_id", businessId)
     .eq("id", ref.id)
     .maybeSingle();
   if (error) throw new Error(`contact ref: contact query failed: ${error.message}`);
-  const row = data as { display_name?: string; customer_e164?: string } | null;
+  const row = data as { display_name?: string; customer_e164?: string; timezone?: string | null } | null;
   const phone = row?.customer_e164?.trim();
   // A contact key is not necessarily dialable: it may be a lead-source short
   // code, or an `email:` key for someone we only know by address. Returning it
   // here would hand a send_sms / route_to_team step a "number" that is not one.
   // No usable phone is exactly the null this function already documents.
   if (!row || !phone || !isDialableContactKey(phone)) return null;
-  return { name: (row.display_name ?? "").trim() || "contact", phone };
+  const zone = row.timezone?.trim();
+  return {
+    name: (row.display_name ?? "").trim() || "contact",
+    phone,
+    ...(zone ? { timezone: zone } : {})
+  };
 }
 
 /** Stable memo/map key for a ref. */
