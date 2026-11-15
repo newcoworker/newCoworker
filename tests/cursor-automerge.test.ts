@@ -7,11 +7,13 @@ import { afterEach, describe, expect, it } from "vitest";
 /**
  * Integration tests for .github/scripts/cursor-automerge.sh, the Cloud Agent
  * sibling of dependabot-automerge.yml. Cloud Agent PRs are opened as the
- * human who started the run, on a cursor/ branch, so the Dependabot author
- * + label gate cannot see them. This script squash-merges only when the
- * repo merge policy is satisfied, including the two extras the GitHub
- * ruleset does not require: lupe SUCCESS (Bugbot SUCCESS is not a
- * substitute), and mergeStateStatus CLEAN on two consecutive reads.
+ * human who started the run, on a head branch in AUTOMERGE_BRANCH_PREFIXES
+ * (cursor/ and muse/), so the Dependabot author + label gate cannot see
+ * them. This script squash-merges only when the repo merge policy is
+ * satisfied, including the two extras the GitHub ruleset does not require:
+ * lupe SUCCESS (Bugbot SUCCESS is not a substitute), and mergeStateStatus
+ * CLEAN on two consecutive reads. A pull request whose base is not the
+ * default branch is skipped until it targets that branch.
  *
  * `gh` is stubbed so the real bash runs against scripted API responses.
  */
@@ -307,6 +309,27 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
+  it("sweeps ready cursor/ and muse/ PRs and leaves other branches", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 3, { headRefName: "cursor/ready-a777" });
+    seedGreenPr(sb, 4, { headRefName: "muse/ready-a777" });
+    writeJson(sb, "pr-list.json", [
+      { number: 1, headRefName: "dependabot/npm/left-pad-1.0.0", isDraft: false },
+      { number: 2, headRefName: "cursor/still-draft-a777", isDraft: true },
+      { number: 3, headRefName: "cursor/ready-a777", isDraft: false },
+      { number: 4, headRefName: "muse/ready-a777", isDraft: false },
+      { number: 5, headRefName: "museum/not-a-prefix", isDraft: false }
+    ]);
+    const res = run(sb, { EVENT_NAME: "schedule", HEAD_SHA: "", HEAD_BRANCH: "" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/Sweep: considering PR\(s\): 3 4/);
+    expect(res.merges).toMatch(/pr merge 3 /);
+    expect(res.merges).toMatch(/pr merge 4 /);
+    expect(res.merges).not.toMatch(/pr merge 1 /);
+    expect(res.merges).not.toMatch(/pr merge 2 /);
+    expect(res.merges).not.toMatch(/pr merge 5 /);
+  });
+
   it("skips a draft", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 10, { isDraft: true });
@@ -316,13 +339,134 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
-  it("skips a non-cursor/ branch", () => {
+  it("skips a branch that is not on the automerge prefix allowlist", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 11, { headRefName: "fix-something" });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/head is fix-something, not cursor\//);
+    expect(res.out).toMatch(/head is fix-something, not an automerge branch/);
+    expect(res.out).toMatch(/prefixes: cursor\/ muse\//);
     expect(res.merges).toBe("");
+  });
+
+  it("does not treat a longer name as a prefix match", () => {
+    for (const headRefName of ["cursoring/not-ours", "museum/not-ours", "cursor", "muse"]) {
+      const sb = makeSandbox();
+      seedGreenPr(sb, 11, { headRefName });
+      const res = run(sb, { HEAD_BRANCH: headRefName });
+      expect(res.status, headRefName).toBe(0);
+      expect(res.out, headRefName).toMatch(/not an automerge branch/);
+      expect(res.merges, headRefName).toBe("");
+    }
+  });
+
+  it("squash-merges a muse/ branch under the same gate as cursor/", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 42, { headRefName: "muse/isnt-booking-link-failure" });
+    const res = run(sb, { HEAD_BRANCH: "muse/isnt-booking-link-failure" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/Squash-merging PR #42/);
+    expect(res.out).toMatch(/lupe SUCCESS/);
+    expect(res.merges).toMatch(/pr merge 42 .*--squash.*--delete-branch/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    expect(res.workflows).toMatch(/--ref main/);
+  });
+
+  it("honors AUTOMERGE_BRANCH_PREFIXES as the only allowlist", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 43, { headRefName: "ship/ready" });
+    const added = run(sb, {
+      HEAD_BRANCH: "ship/ready",
+      AUTOMERGE_BRANCH_PREFIXES: "ship/"
+    });
+    expect(added.status).toBe(0);
+    expect(added.merges).toMatch(/pr merge 43 /);
+
+    const sb2 = makeSandbox();
+    seedGreenPr(sb2, 44, { headRefName: "cursor/cloud-agent-automerge-a777" });
+    const removed = run(sb2, { AUTOMERGE_BRANCH_PREFIXES: "muse/" });
+    expect(removed.status).toBe(0);
+    expect(removed.out).toMatch(/not an automerge branch/);
+    expect(removed.out).toMatch(/prefixes: muse\//);
+    expect(removed.merges).toBe("");
+  });
+
+  it("refuses an allowlist entry that does not end with a slash", () => {
+    const sb = makeSandbox();
+    const res = run(sb, { AUTOMERGE_BRANCH_PREFIXES: "cursor muse/" });
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/must end with \//);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses an empty allowlist", () => {
+    const sb = makeSandbox();
+    const res = run(sb, { AUTOMERGE_BRANCH_PREFIXES: "" });
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/empty/);
+    expect(res.merges).toBe("");
+  });
+
+  it("skips a pull request whose base is not the default branch", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 45, {
+      headRefName: "muse/child",
+      baseRefName: "muse/isnt-booking-link-failure"
+    });
+    const res = run(sb, { HEAD_BRANCH: "muse/child" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(
+      /PR #45 is based on muse\/isnt-booking-link-failure, not main/
+    );
+    expect(res.out).toMatch(/Skipping/);
+    expect(res.out).toMatch(/retarget/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toBe("");
+  });
+
+  it("skips a cursor/ pull request stacked on another branch the same way", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 46, {
+      headRefName: "cursor/booking-claim-apostrophe-negation-162a",
+      baseRefName: "muse/isnt-booking-link-failure"
+    });
+    const res = run(sb, {
+      HEAD_BRANCH: "cursor/booking-claim-apostrophe-negation-162a"
+    });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/based on muse\/isnt-booking-link-failure, not main/);
+    expect(res.out).toMatch(/Skipping/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toBe("");
+  });
+
+  it("uses DEFAULT_BRANCH when the repository default is not main", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 47, {
+      headRefName: "muse/ready",
+      baseRefName: "trunk"
+    });
+    const merged = run(sb, {
+      HEAD_BRANCH: "muse/ready",
+      DEFAULT_BRANCH: "trunk"
+    });
+    expect(merged.status).toBe(0);
+    expect(merged.merges).toMatch(/pr merge 47 /);
+    expect(merged.workflows).toMatch(/--ref main/);
+
+    const sb2 = makeSandbox();
+    seedGreenPr(sb2, 48, {
+      headRefName: "muse/ready",
+      baseRefName: "main"
+    });
+    const skipped = run(sb2, {
+      HEAD_BRANCH: "muse/ready",
+      DEFAULT_BRANCH: "trunk"
+    });
+    expect(skipped.status).toBe(0);
+    expect(skipped.out).toMatch(/based on main, not trunk/);
+    expect(skipped.out).toMatch(/Skipping/);
+    expect(skipped.merges).toBe("");
   });
 
   it("skips a fork PR", () => {
@@ -651,9 +795,14 @@ describe("cursor-automerge.sh", () => {
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
-  it("refuses an async merge when the pull request is not based on main", () => {
+  it("refuses an async merge when the base is no longer the default branch", () => {
     const sb = makeSandbox();
-    seedGreenPr(sb, 28, { baseRefName: "cursor/sms-quota-hard-stop" });
+    // The two gate reads still see main. The merge then reports a stack, and
+    // the async-merge guard re-reads a base that is no longer the default.
+    seedGreenPr(sb, 28);
+    writeJson(sb, "pr-28-view-1.json", openCursorPr());
+    writeJson(sb, "pr-28-view-2.json", openCursorPr());
+    writeJson(sb, "pr-28-view-3.json", openCursorPr({ baseRefName: "cursor/sms-quota-hard-stop" }));
     writeFileSync(
       join(sb.dir, "merge-error.txt"),
       "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
@@ -661,6 +810,7 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(1);
     expect(res.out).toMatch(/not main/);
+    expect(res.out).toMatch(/Refusing the async merge/);
     expect(res.merges).not.toMatch(/merge-async/);
     expect(res.workflows).toBe("");
   });
@@ -748,6 +898,26 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("github.event.check_run.name == 'Cursor Bugbot'");
     expect(src).toContain("github.event.check_run.name == 'lupe'");
     expect(src).toContain("lupe-bugbot-wake");
+    expect(src).toContain("DEFAULT_BRANCH:");
+    // The prefix list lives in the script. A second startsWith() here would
+    // drift the next time a prefix is added.
+    expect(src).not.toMatch(/startsWith\(github\.event\.workflow_run\.head_branch/);
+  });
+
+  it("keeps branch prefixes in one allowlist", () => {
+    const merger = readFileSync(SCRIPT, "utf8");
+    expect(merger).toContain(
+      'AUTOMERGE_BRANCH_PREFIXES="${AUTOMERGE_BRANCH_PREFIXES-cursor/ muse/}"'
+    );
+    expect(merger).toContain('DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"');
+    expect(merger).not.toMatch(/cursor\/\*\)/);
+    const flow = readFileSync(DEV_WORKFLOW, "utf8");
+    const policy = readFileSync(MERGE_POLICY, "utf8");
+    const readme = readFileSync(join(__dirname, "..", "README.md"), "utf8");
+    for (const src of [flow, policy, readme]) {
+      expect(src).toContain("AUTOMERGE_BRANCH_PREFIXES");
+      expect(src).toContain("muse/");
+    }
   });
 
   it("CI on main accepts workflow_dispatch so a GITHUB_TOKEN merge can still deploy", () => {
