@@ -531,6 +531,34 @@ describe("decideBookedSlot", () => {
     if (!decision.allow) expect(decision.message).toContain("not offered now");
   });
 
+  it("refuses a slot id that names a current slot when the start sent with it was never offered", () => {
+    const events = [offer([TEN, ONE], 1), caller("10:00 UTC works", 2)];
+    const decision = decideBookedSlot(events, { slotId: "s1", startIso: THREE.startIso }, NOW);
+    expect(decision.allow).toBe(false);
+    if (!decision.allow) expect(decision.message).toContain("not offered now");
+  });
+
+  it("refuses a stale slot id even when the start it is sent with is offered", () => {
+    const again = stampOfferedSlots(
+      [
+        { startIso: ONE.startIso, endIso: ONE.endIso },
+        { startIso: THREE.startIso, endIso: THREE.endIso }
+      ],
+      [TEN, ONE, THREE]
+    );
+    const events: SlotReplayEvent[] = [
+      offer([TEN, ONE, THREE], 1),
+      caller("1pm works", 2),
+      offer(again, 3)
+    ];
+    // s1 was 10:00 in the first offer. 10:00 dropped out, so s1 no longer
+    // names a current slot, even though the 1pm start sent with it is
+    // offered and was confirmed.
+    const decision = decideBookedSlot(events, { slotId: "s1", startIso: ONE.startIso }, NOW);
+    expect(decision.allow).toBe(false);
+    if (!decision.allow) expect(decision.message).toContain("not offered now");
+  });
+
   it("voice refuses a book when the call log has no offers, and accepts the confirmed one", () => {
     const decision = decideVoiceBookingSlot([], { startIso: TEN.startIso }, NOW);
     expect(decision.allow).toBe(false);

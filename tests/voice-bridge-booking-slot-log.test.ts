@@ -77,7 +77,7 @@ describe("createBookingSlotLog", () => {
       data: {
         slots: [{ startIso: "2026-11-16T13:00:00.000Z", endIso: "2026-11-16T13:30:00.000Z" }]
       }
-    }) as { data: { slots: Array<{ id: string }> } };
+    }) as unknown as { data: { slots: Array<{ id: string }> } };
     expect(shown.data.slots[0].id).toBe("s1");
     const events = log.payload([], "").events;
     expect(events[0]).toMatchObject({ kind: "assistant", text: "So 10:00. Does that work?" });

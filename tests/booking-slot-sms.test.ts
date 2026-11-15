@@ -523,6 +523,24 @@ describe("fresh customers and retention", () => {
     expect(await smsSlotEventsForBooking(emptyMenu, { businessId: BIZ, now: NOW })).toBeNull();
   });
 
+  it("ignores a processing job with no start time when no phone was given", async () => {
+    const offers: SlotReplayEvent[] = [
+      {
+        kind: "offer",
+        order: 1,
+        at: "t",
+        slots: [{ id: "s1", startIso: TEN, endIso: "2026-11-16T10:30:00.000Z" }]
+      }
+    ];
+    const texts = [{ at: "2026-11-15T11:00:00.000Z", text: "10:00 UTC works" }];
+    const missing = memoryStore({
+      customers: [{ customerE164: PHONE }, { customerE164: "+15559990000", startedAt: null }],
+      events: offers,
+      texts
+    });
+    expect(await smsSlotEventsForBooking(missing, { businessId: BIZ, now: NOW })).toBeNull();
+  });
+
   it("treats a failed booking's alternatives as the new offer", async () => {
     const store = memoryStore({ events: [] });
     const result = await rememberSmsOfferedSlots(

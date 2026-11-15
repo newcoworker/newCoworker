@@ -608,6 +608,18 @@ export function decideBookedSlot(
 
   const byId = request.slotId ? offers.find((slot) => slot.id === request.slotId) : undefined;
   const byStart = offers.find((slot) => sameSlotInstant(slot.startIso, request.startIso));
+  if (request.slotId && !byId) {
+    // The id names no slot in the current offer. Its start is no longer
+    // offered, or it was never offered: either way the call does not name
+    // a current slot by id, so the offered start alone must not carry it.
+    return deny(
+      `Slot ${request.slotId} is not offered now, so nothing was booked. ` +
+        "A slot id from an earlier search can point at a different time. " +
+        "Book only a slotId from the slots just offered, or that slot's exact startIso.",
+      offers,
+      confirmed
+    );
+  }
   if (request.slotId && !byStart) {
     return deny(
       "slotId was sent with a start that is not offered now, so nothing was booked. " +

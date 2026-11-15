@@ -126,9 +126,10 @@ export function createBookingSlotLog(now: () => string = () => new Date().toISOS
     /**
      * Record the menu and return the result the model should see, with slot
      * ids rewritten to the stable ones. A result that is not a menu comes
-     * back unchanged.
+     * back unchanged. The return type follows the input: the rewritten copy
+     * has the same shape as the result it was given.
      */
-    noteOffer(result: unknown): unknown {
+    noteOffer<T>(result: T): T {
       const prior = [...events].reverse().find((event) => event.kind === "offer");
       const slots = slotsFromFind(result, prior && prior.kind === "offer" ? prior.slots : []);
       if (!slots) return result;
@@ -158,7 +159,7 @@ export function createBookingSlotLog(now: () => string = () => new Date().toISOS
             return { ...slot, id: stamped.id };
           })
         }
-      };
+      } as T;
     },
     /** Events so far, plus the in-progress utterance if it is not stored yet. */
     payload(completed: string[], pending: string): { events: SlotLogEvent[] } {
