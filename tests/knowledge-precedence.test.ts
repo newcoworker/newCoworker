@@ -586,6 +586,38 @@ describe("handling instructions win over escalation lines", () => {
     expect(directHandlingSituations("Reschedules are handled directly by you.").has("reschedule")).toBe(
       true
     );
+    expect(
+      directHandlingSituations("Don't answer it yourself on a reschedule.").has("reschedule")
+    ).toBe(false);
+    expect(
+      directHandlingSituations("Do not answer it yourself if they need to cancel.").has(
+        "cancellation"
+      )
+    ).toBe(false);
+    expect(
+      reconcileEscalationLine(
+        "- Escalate reschedules to James. Also confirm the address.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("- Also confirm the address.");
+    expect(
+      reconcileEscalationLine(
+        "Escalate reschedules to James. Also confirm the address.",
+        directHandlingSituations("Reschedules are handled directly.")
+      )
+    ).toBe("Also confirm the address.");
+    const speakToOwner = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule, and I want to speak to the owner.",
+      rescheduleUrl: "https://calendly.com/reschedulings/owner"
+    });
+    expect(speakToOwner).toMatch(/handoff flag is true/);
+    const legalThreat = directHandlingTurnLine({
+      identityMd: KYP_HANDLING,
+      inboundText: "I need to reschedule or I will sue.",
+      rescheduleUrl: "https://calendly.com/reschedulings/sue"
+    });
+    expect(legalThreat).toMatch(/handoff flag is true/);
     expect(inboundAsksToChangeBooking("I won't make the meeting.")).toBe(true);
     expect(inboundAsksToChangeBooking("What is your cancellation policy?")).toBe(false);
     expect(inboundAsksToChangeBooking("Please cancel the service.")).toBe(false);

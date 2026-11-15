@@ -199,7 +199,13 @@ export function directHandlingSituations(authority: string): ReadonlySet<DirectS
       out.add("reschedule");
       out.add("cancellation");
     }
-    if (/you handle scheduling|answer it yourself/.test(line)) {
+    // "Don't answer it yourself" is a refusal, not a claim.
+    const selfServe =
+      (/you handle scheduling/.test(line) &&
+        !/(?:\b(?:not|never)\b|n't|do not)\s+you handle scheduling/.test(line)) ||
+      (/answer it yourself/.test(line) &&
+        !/(?:\b(?:not|never)\b|n't|do not)\s+answer it yourself/.test(line));
+    if (selfServe) {
       if (/reschedul/.test(line)) out.add("reschedule");
       if (/\bcancel/.test(line)) out.add("cancellation");
     }
@@ -307,16 +313,24 @@ function scrubUnrecognizedEscalation(line: string, direct: ReadonlySet<DirectSit
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([,.])/g, "$1")
     .trim();
-  // "Escalate to James Smith" is only a target. A clause after the target stays:
-  // "Escalate to James if the client threatens to sue."
-  if (isOnlyHandoffTarget(next)) return "";
+  // "Escalate to James Smith" is only a target. A later sentence on the same
+  // bullet stays: "Escalate to James. Also confirm the address."
+  const bulletMatch = next.match(/^\s*[-*•]\s*/);
+  const bullet = bulletMatch === null ? "" : bulletMatch[0];
+  const core = next.slice(bullet.length).trim();
+  const sentences = core.split(/(?<=\.)\s+/).filter((part) => part.length > 0);
+  const first = sentences[0] as string;
+  if (first !== undefined && isOnlyHandoffTarget(first)) {
+    const rest = sentences.slice(1).join(" ").trim();
+    return rest.length > 0 ? `${bullet}${rest}` : "";
+  }
   return next;
 }
 
-/** True when the sentence is only "escalate/hand off to <who>", with no later clause. */
+/** True when this one sentence is only "escalate/hand off to <who>". */
 function isOnlyHandoffTarget(line: string): boolean {
-  const core = line.replace(/^\s*[-*•]\s*/, "").replace(/\.\s*$/, "").trim();
-  const match = core.match(/^(?:escalat\w*|hand off|handoff)\s+to\s+(.+)$/i);
+  const sentence = line.replace(/\.\s*$/, "").trim();
+  const match = sentence.match(/^(?:escalat\w*|hand off|handoff)\s+to\s+(.+)$/i);
   if (!match) return false;
   return !/\b(?:if|when|about|for|unless|because|while|who|that)\b/i.test(match[1]);
 }
@@ -481,7 +495,10 @@ export function directHandlingTurnLine(args: {
 
 /** True when the same text also needs an owner, even if a booking change is handled. */
 function inboundAlsoNeedsEscalation(text: string): boolean {
-  return OWNER_TOPIC_RE.test(text.toLowerCase());
+  const lower = text.toLowerCase();
+  if (OWNER_TOPIC_RE.test(lower)) return true;
+  // A request to reach a person, or a legal threat, is not fully handled.
+  return /\b(?:speak|talk) to\b|\bsue\b|\blawsuit\b|\blawyer\b|\blegal action\b/.test(lower);
 }
 
 // "reschedule" and "rescheduling" are requests. "rescheduled" is past tense.
