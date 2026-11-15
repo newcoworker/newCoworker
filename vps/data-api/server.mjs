@@ -37,6 +37,7 @@ import {
   quoteIdent,
   SUPPORTED_FILTER_OPS
 } from "./filters.mjs";
+import { resolveWriteColumns } from "./forward-columns.mjs";
 
 const PORT = Number(process.env.DATA_API_PORT ?? 8091);
 const TOKENS = (process.env.DATA_API_TOKENS ?? "")
@@ -243,23 +244,43 @@ app.post("/v1/insert", async (req, res) => {
         throw { code: "invalid_request", message: "every row must have the same columns" };
       }
     }
+    const conflict = Array.isArray(onConflict) ? onConflict : [];
+    const plan = await resolveWriteColumns(columns, conflict, (refresh) =>
+      knownColumnNames(table, refresh)
+    );
+    if (plan.blocked.length > 0) {
+      throw {
+        code: "invalid_request",
+        message: `onConflict column is not on this box: ${plan.blocked.join(", ")}`
+      };
+    }
+    if (plan.kept.length === 0) {
+      throw { code: "invalid_request", message: "row has no column this box stores" };
+    }
+    if (plan.dropped.length > 0) {
+      console.warn("data-api dropping columns the box schema does not have", {
+        table,
+        columns: plan.dropped
+      });
+    }
+    const writeColumns = plan.kept;
     const values = [];
     const tuples = [];
     for (const row of rows) {
       const placeholders = [];
-      for (const c of columns) {
+      for (const c of writeColumns) {
         values.push(await normalizeValue(table, c, row[c]));
         placeholders.push(`$${values.length}`);
       }
       tuples.push(`(${placeholders.join(", ")})`);
     }
-    let sql = `INSERT INTO ${table} (${columns.map(quoteIdent).join(", ")}) VALUES ${tuples.join(", ")}`;
+    let sql = `INSERT INTO ${table} (${writeColumns.map(quoteIdent).join(", ")}) VALUES ${tuples.join(", ")}`;
     if (onConflict !== undefined) {
       if (!Array.isArray(onConflict) || onConflict.length === 0) {
         throw { code: "invalid_request", message: "onConflict must be a non-empty array" };
       }
       assertColumns(onConflict, "onConflict column");
-      const updates = columns
+      const updates = writeColumns
         .filter((c) => !onConflict.includes(c))
         .map((c) => `${quoteIdent(c)} = excluded.${quoteIdent(c)}`);
       sql +=
@@ -291,9 +312,21 @@ app.post("/v1/update", async (req, res) => {
       // Hard rule from the contract: no accidental full-table updates.
       throw { code: "invalid_request", message: "update requires at least one filter" };
     }
+    const plan = await resolveWriteColumns(columns, [], (refresh) => knownColumnNames(table, refresh));
+    if (plan.dropped.length > 0) {
+      console.warn("data-api dropping columns the box schema does not have", {
+        table,
+        columns: plan.dropped
+      });
+    }
+    if (plan.kept.length === 0) {
+      res.json({ ok: true, rows: [] });
+      return;
+    }
+    const writeColumns = plan.kept;
     const values = [];
     const assignments = [];
-    for (const c of columns) {
+    for (const c of writeColumns) {
       values.push(await normalizeValue(table, c, set[c]));
       assignments.push(`${quoteIdent(c)} = $${values.length}`);
     }
@@ -349,6 +382,14 @@ async function loadColumnTypes() {
     });
   }
   columnTypeMap = map;
+}
+
+async function knownColumnNames(table, refresh) {
+  if (refresh || !columnTypeMap || !columnTypeMap.has(table)) {
+    await loadColumnTypes();
+  }
+  const cols = columnTypeMap.get(table);
+  return cols ? new Set(cols.keys()) : new Set();
 }
 
 async function columnKind(table, column) {

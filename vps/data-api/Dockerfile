@@ -13,7 +13,7 @@ RUN npm ci --omit=dev --no-audit --no-fund
 # fine, the image simply lacks it, and the container dies with
 # ERR_MODULE_NOT_FOUND. That took a tenant's render sidecar offline on
 # 2026-08-17; tests/vps-dockerfile-copies-imports.test.ts now guards both.
-COPY server.mjs filters.mjs ./
+COPY server.mjs filters.mjs forward-columns.mjs ./
 
 # Unprivileged user; the container talks only to the compose-network
 # Postgres and answers loopback HTTP from cloudflared.
