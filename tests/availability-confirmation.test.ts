@@ -1294,6 +1294,102 @@ describe("availability guard scoping (audit stack A)", () => {
     ).toBe(false);
   });
 
+  it("does not read apostrophe-less or curly negations as a booking claim", () => {
+    // The claim lookbehind used to require a straight, curly (U+2019), or
+    // modifier apostrophe, so "isnt" / "arent" and other apostrophe
+    // shapes still counted as "I already got ... booking".
+    const curly = "\u2019";
+    const leftCurly = "\u2018";
+    const modifier = "\u02BC";
+    const linkReply =
+      "Try this direct link instead: https://calendly.com/james/my-free-scale-plan";
+    const negated = (phrase: string): string =>
+      `I already got the link, it ${phrase} booking`;
+    const plural = (phrase: string): string =>
+      `I already got the link, they ${phrase} booking`;
+
+    for (const phrase of [
+      "isn't",
+      "isnt",
+      `isn${curly}t`,
+      `isn${leftCurly}t`,
+      `isn${modifier}t`,
+      "aren't",
+      "arent",
+      `aren${curly}t`,
+      `aren${leftCurly}t`,
+      `aren${modifier}t`,
+    ]) {
+      const turn = phrase.startsWith("aren") ? plural(phrase) : negated(phrase);
+      expect(customerTurnClaimsExistingBooking(turn), turn).toBe(false);
+    }
+
+    // Same gap on the sibling negations that can sit immediately
+    // before "booking": apostrophe, no apostrophe, and a curly mark.
+    for (const phrase of [
+      "wasn't",
+      "wasnt",
+      `wasn${curly}t`,
+      "weren't",
+      "werent",
+      `weren${curly}t`,
+      "don't",
+      "dont",
+      "doesn't",
+      "doesnt",
+      "didn't",
+      "didnt",
+      "can't",
+      "cant",
+      "won't",
+      "wont",
+      "haven't",
+      "havent",
+      "hasn't",
+      "hasnt",
+      "was not",
+      "cannot",
+    ]) {
+      const turn =
+        phrase.startsWith("were") ? plural(phrase) : negated(phrase);
+      expect(customerTurnClaimsExistingBooking(turn), turn).toBe(false);
+    }
+
+    // A real booking object is still a claim, including when a later
+    // clause negates something else.
+    expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have an important booking")).toBe(true);
+    expect(
+      customerTurnClaimsExistingBooking("I already have a booking, it isnt a problem")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        linkReply,
+        "Perhaps 5pm PST?\nI already have a booking"
+      )
+    ).toBe(false);
+
+    for (const turn of [
+      "I already got the link, it isnt booking.",
+      "I already got the link, they arent booking.",
+      "I already got the link, it isn't booking.",
+      "I already got the link, they aren't booking.",
+      `I already got the link, it isn${curly}t booking.`,
+      `I already got the link, they aren${curly}t booking.`,
+      `I already got the link, it isn${leftCurly}t booking.`,
+      "I already got the link, it wasnt booking.",
+      "I already got the link, it cant booking.",
+      "I already got the link, it wont booking.",
+    ]) {
+      expect(
+        replyNeedsAvailabilityCheck(linkReply, `Perhaps 5pm PST?\n${turn}`),
+        turn
+      ).toBe(true);
+    }
+  });
+
   it("still triggers when the reply itself names and affirms a clock", () => {
     expect(
       replyNeedsAvailabilityCheck(
@@ -1339,7 +1435,7 @@ describe("availability guard scoping (audit stack A)", () => {
     ).toBe(false);
     // A turn that already has the link, with no problem reported, is
     // not a follow-up (cursor/bugbot
-    // link-ack-retriggers-history-clock-guard) — but one that also says
+    // link-ack-retriggers-history-clock-guard), but one that also says
     // the link will not book still is (cursor/bugbot
     // claim-regex-skips-real-follow-ups).
     expect(customerTurnAlreadyHasLink("I already got the link")).toBe(true);

@@ -359,8 +359,54 @@ export function currentCustomerTurn(customerText: string): string {
 
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
-const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|(?<!isn't )(?<!isn\u2019t )(?<!isn\u02BCt )(?<!aren't )(?<!aren\u2019t )(?<!aren\u02BCt )(?<!is not )(?<!are not )(?<!not )booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+
+/**
+ * isn't / aren't and the sibling negations, written with a straight
+ * apostrophe, a curly or modifier apostrophe, or no apostrophe at all.
+ * "isnt", "isn’t", "isn‘t", and "isn't" all become "isn't" before the
+ * claim lookbehinds and the link-failure pattern run, so neither pattern
+ * lists every mark. Marks: straight, curly (U+2019 and U+2018),
+ * reversed-9 (U+201B), modifier (U+02BC and U+02BB), acute, prime, and
+ * fullwidth. won't is "wo" and can't is "ca". Longer stems are listed
+ * before shorter ones ("does" before "do", "have" before "has").
+ */
+const BOOKING_NEGATION_CONTRACTION_RE =
+  /\b(were|was|does|did|have|has|are|is|do|ca|wo)n['\u2018\u2019\u201B\u02BB\u02BC\u00B4\u2032\uFF07]?t\b/gi;
+
+function normalizeBookingNegationSpellings(text: string): string {
+  return text.replace(BOOKING_NEGATION_CONTRACTION_RE, "$1n't");
+}
+
+/** Prefixes that negate the word "booking" once spellings are folded.
+ * "not " also covers the uncontracted forms ("is not", "are not",
+ * "was not", "cannot"), because each of those ends in "not ". */
+const BOOKING_CLAIM_NEGATION_LOOKBEHIND = [
+  "isn't",
+  "aren't",
+  "wasn't",
+  "weren't",
+  "don't",
+  "doesn't",
+  "didn't",
+  "can't",
+  "won't",
+  "haven't",
+  "hasn't",
+  "not",
+]
+  .map((prefix) => `(?<!${prefix} )`)
+  .join("");
+
+const EXISTING_BOOKING_CLAIM_RE = new RegExp(
+  "\\bi already (booked|scheduled)\\b" +
+    "|\\bi already (made|have|got)\\b[^.?!]{0,40}\\b(?:appointment|" +
+    BOOKING_CLAIM_NEGATION_LOOKBEHIND +
+    "booking|reservation|slot|session|meeting|visit|spot)\\b" +
+    "|\\bi already (made|have|got)\\s+(?:a|an|the|my|this|that)\\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\\s+)?call\\b" +
+    "|\\balready (made|booked|have) (an? )?appointment\\b" +
+    "|\\bi (already )?have an appointment\\b",
+  "i"
+);
 const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
@@ -378,13 +424,17 @@ export function customerTurnRequestsCalendarEmail(text: string): boolean {
  * team call me") is not a booking (cursor/bugbot
  * call-claim-pattern-still-misfires). A negated "booking" verb is not
  * the object either: "I already got the link, it isn't booking" reports
- * a link failure, it does not claim a booking, so the "booking"
- * alternative carries negative lookbehinds for isn't / aren't / is not /
- * are not / not (product-owner isnt-booking-gap: without them the claim
- * regex swallowed the failure phrase and the reply-level guard check
- * never fired). */
+ * a link failure, it does not claim a booking. The "booking" alternative
+ * carries negative lookbehinds for isn't / aren't and the sibling
+ * negations (wasn't, weren't, don't, doesn't, didn't, can't, won't,
+ * haven't, hasn't, not). Spellings are folded first, so a missing
+ * apostrophe ("isnt", "arent") and a curly or modifier apostrophe
+ * hit the same lookbehind (cursor/bugbot
+ * lookbehinds-omit-apostrophe-less-isnt). Without the lookbehinds the
+ * claim regex swallowed the failure phrase and the reply-level guard
+ * check never fired (product-owner isnt-booking-gap). */
 export function customerTurnClaimsExistingBooking(text: string): boolean {
-  return EXISTING_BOOKING_CLAIM_RE.test(text);
+  return EXISTING_BOOKING_CLAIM_RE.test(normalizeBookingNegationSpellings(text));
 }
 
 /** True when this turn is a soft "I will book later" acknowledgement. */
@@ -404,15 +454,15 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * an explicit phrase in which the negation immediately governs a
  * link/book verb ("will not book", "cannot open", "hasn't loaded") or
  * a standalone failure word ("failed", "broken"): a bare contraction
- * is not a problem ("can't wait" — cursor/bugbot
+ * is not a problem ("can't wait", cursor/bugbot
  * link-failure-regex-matches-casual-contractions), and neither is a
  * negation up to 30 characters away from a verb ("can't wait to book",
- * "can't do Tuesday but I can book Thursday" — cursor/bugbot
+ * "can't do Tuesday but I can book Thursday", cursor/bugbot
  * link-failure-regex-over-matches-acknowledgements), so there is no
  * distance window at all. Contractions accept the iOS curly apostrophe
  * too (cursor/bugbot link-failure-regex-misses-ios-apostrophes), and
  * the list covers the uncontracted and past-tense forms ("cannot",
- * "did not load", "hasn't/haven't loaded", "never loaded" —
+ * "did not load", "hasn't/haven't loaded", "never loaded",
  * cursor/bugbot link-failure-regex-misses-real-failures). "doesn't
  * book" and "isn't loading/opening/loaded" are failures too
  * (cursor/bugbot link-failure-regex-skips-real-reports): those
@@ -425,13 +475,17 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * "are not" forms are failures too (product-owner isnt-booking-gap):
  * "booking" joins the isn't/not verb lists and "aren't" joins the
  * contraction branches, since "they aren't booking" is the same
- * failure report with a plural subject.
+ * failure report with a plural subject. The sibling negations of
+ * "booking" (wasn't, weren't, don't, doesn't, didn't, can't, won't,
+ * haven't, hasn't, cannot) count after the same spelling fold, so
+ * "it wasnt booking" is a failure report and not a link ack.
  */
 const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
 const LINK_FAILURE_RE =
-  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\baren['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\bnot (?:booking|working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
+  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\baren['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\b(?:was|were|do|does|did|ca|wo|have|has)n't booking\b|\bcannot booking\b|\bnot (?:booking|working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
 export function customerTurnAlreadyHasLink(text: string): boolean {
-  return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
+  const normalized = normalizeBookingNegationSpellings(text);
+  return ALREADY_HAS_LINK_RE.test(normalized) && !LINK_FAILURE_RE.test(normalized);
 }
 
 /**
