@@ -99,6 +99,12 @@ describe("promote_email_contact_to_phone", () => {
         rowboat_conversation_id: "conv-email"
       })
     );
+    // Journal only the promote. The seed insert above stays off the journal
+    // because the business is still in supabase mode.
+    await must(
+      "residency",
+      db.from("businesses").update({ data_residency_mode: "dual" }).eq("id", businessId)
+    );
 
     const promoted = await must(
       "promote",
@@ -148,6 +154,30 @@ describe("promote_email_contact_to_phone", () => {
         .single()
     );
     expect(thread.data).toMatchObject({ customer_e164: phone });
+    const oldThread = await must(
+      "old thread",
+      db
+        .from("sms_rowboat_threads")
+        .select("customer_e164")
+        .eq("business_id", businessId)
+        .eq("customer_e164", emailKey)
+        .maybeSingle()
+    );
+    expect(oldThread.data).toBeNull();
+    const journal = await must(
+      "journal",
+      db
+        .from("residency_write_journal")
+        .select("op, payload")
+        .eq("business_id", businessId)
+        .eq("table_name", "sms_rowboat_threads")
+        .order("seq")
+    );
+    expect(
+      ((journal.data ?? []) as { op: string; payload: { customer_e164?: string } }[]).map(
+        (entry) => `${entry.op}:${entry.payload.customer_e164}`
+      )
+    ).toEqual([`delete:${emailKey}`, `upsert:${phone}`]);
     const byAlias = await must(
       "alias",
       db

@@ -40,6 +40,7 @@ declare
   v_source text[];
   v_aliases text[];
   v_alias text;
+  v_thread public.sms_rowboat_threads;
 begin
   if p_phone is null or p_phone !~ '^\+[1-9][0-9]{6,15}$' then
     raise exception 'promote_email_contact_to_phone: phone is not a usable E.164 number';
@@ -108,17 +109,30 @@ begin
   -- Conversation rows and a pending text stored under the email key follow
   -- the phone. A thread that already exists for the phone wins; the email-key
   -- thread is dropped rather than violating the primary key.
-  delete from public.sms_rowboat_threads as email_thread
-    using public.sms_rowboat_threads as phone_thread
-   where email_thread.business_id = p_business_id
-     and email_thread.customer_e164 = v_old_key
-     and phone_thread.business_id = p_business_id
-     and phone_thread.customer_e164 = p_phone;
-  update public.sms_rowboat_threads
-     set customer_e164 = p_phone,
-         updated_at = now()
+  --
+  -- customer_e164 is part of the primary key. The residency journal records
+  -- an UPDATE as an upsert of NEW only, so changing the key in place would
+  -- leave the email-keyed row on a tenant box and also insert the phone
+  -- copy. Delete the old key, then insert the new one, so the journal
+  -- records a delete and an upsert.
+  select * into v_thread
+    from public.sms_rowboat_threads
    where business_id = p_business_id
      and customer_e164 = v_old_key;
+  if found then
+    delete from public.sms_rowboat_threads
+     where business_id = p_business_id
+       and customer_e164 = v_old_key;
+    if not exists (
+      select 1 from public.sms_rowboat_threads
+       where business_id = p_business_id
+         and customer_e164 = p_phone
+    ) then
+      v_thread.customer_e164 := p_phone;
+      v_thread.updated_at := now();
+      insert into public.sms_rowboat_threads select (v_thread).*;
+    end if;
+  end if;
 
   update public.sms_inbound_jobs
      set customer_e164 = p_phone
