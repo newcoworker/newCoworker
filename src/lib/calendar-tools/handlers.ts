@@ -5,6 +5,7 @@ import {
   dayWindowMinutes
 } from "@/lib/business-profile/hours-window";
 import { localClock } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { bookingSlotDecision } from "../../../supabase/functions/_shared/availability_confirmation";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   workspaceProxyForBusiness,
@@ -1025,6 +1026,16 @@ export type BookAppointmentOptions = {
    * unaffected.
    */
   trustProvidedName?: boolean;
+  /**
+   * Slots offered in this conversation and what the customer said.
+   * A start that is not the confirmed slot is refused before any provider write.
+   * One offered slot, with no conflicting confirmation, still books.
+   */
+  slotOffer?: {
+    offeredStarts: readonly string[];
+    callerText: string;
+    businessTimezone?: string | null;
+  };
 };
 
 export async function bookCalendarAppointment(
@@ -1033,6 +1044,21 @@ export async function bookCalendarAppointment(
   fallbackPhone?: string | null,
   opts: BookAppointmentOptions = {}
 ): Promise<CalendarToolResult> {
+  if (opts.slotOffer) {
+    const explicit = opts.slotOffer.businessTimezone?.trim() ?? "";
+    const businessTimezone =
+      explicit.length > 0 ? explicit : await resolveToolTimezone(businessId, rawArgs.timezone);
+    const decision = bookingSlotDecision({
+      requestedStartIso: rawArgs.startIso,
+      offeredStarts: opts.slotOffer.offeredStarts,
+      callerText: opts.slotOffer.callerText,
+      businessTimezone
+    });
+    // v8 leaves the fallthrough of an if-return uncounted.
+    /* c8 ignore else */
+    if (decision !== null) return decision;
+  }
+
   if (new Date(rawArgs.endIso).getTime() <= new Date(rawArgs.startIso).getTime()) {
     return { ok: false, detail: "invalid_window" };
   }

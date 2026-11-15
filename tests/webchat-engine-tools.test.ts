@@ -163,6 +163,25 @@ describe("executeWebchatEngineTool", () => {
     });
   });
 
+  it("forwards the offered-slot guard into the shared book handler", async () => {
+    const d = deps();
+    const slotOffer = {
+      offeredStarts: ["2026-11-16T10:00:00.000Z"],
+      callerText: "10:00 UTC works"
+    };
+    const args = {
+      startIso: "2026-11-16T10:00:00.000Z",
+      endIso: "2026-11-16T10:30:00.000Z",
+      summary: "Consult",
+      attendeeName: "Ann"
+    };
+    await executeWebchatEngineTool(BIZ, "webchat_calendar_book_appointment", args, { ...d, slotOffer });
+    expect(d.bookAppointment).toHaveBeenCalledWith(BIZ, expect.objectContaining(args), null, {
+      alertSurface: "webchat",
+      slotOffer
+    });
+  });
+
   it("rejects a bare no-offset datetime on booking", async () => {
     const d = deps();
     const res = await executeWebchatEngineTool(
