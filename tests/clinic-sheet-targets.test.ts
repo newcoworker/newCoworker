@@ -115,6 +115,23 @@ describe("loadClinicSheetTargets", () => {
     });
   });
 
+  it("keeps a missing location row as a fall-through, not an error", async () => {
+    const nullLocation = await loadClinicSheetTargets(
+      makeDb([targetRow({ business_locations: null })]) as never
+    );
+    expect(nullLocation).toEqual({
+      ok: true,
+      targets: [expect.objectContaining({ timezone: null })]
+    });
+    const absentLocation = await loadClinicSheetTargets(
+      makeDb([targetRow({ business_locations: undefined })]) as never
+    );
+    expect(absentLocation).toEqual({
+      ok: true,
+      targets: [expect.objectContaining({ timezone: null })]
+    });
+  });
+
   it("accepts a numeric string gid, the shape PostgREST can return for a bigint", async () => {
     const result = await loadClinicSheetTargets(
       makeDb([targetRow({ sheet_gid: "660314714" })]) as never
@@ -141,6 +158,16 @@ describe("loadClinicSheetTargets", () => {
       error: "client down"
     });
 
+    const throwingString = {
+      from() {
+        throw "client down as a string";
+      }
+    };
+    expect(await loadClinicSheetTargets(throwingString as never)).toEqual({
+      ok: false,
+      error: "client down as a string"
+    });
+
     const malformed = await loadClinicSheetTargets(
       makeDb([targetRow({ location_id: "  " })]) as never
     );
@@ -161,5 +188,33 @@ describe("loadClinicSheetTargets", () => {
 
     const noRows = await loadClinicSheetTargets(makeDb(null) as never);
     expect(noRows.ok).toBe(false);
+  });
+
+  it("rejects every other malformed row shape", async () => {
+    // One bad row fails the whole load: a half-loaded target list would
+    // silently drop a clinic. Each variant below hits a distinct guard
+    // in parseTargetRow, and the 100% coverage threshold pins them all.
+    const badRows: Array<Record<string, unknown> | unknown[]> = [
+      targetRow({ spreadsheet_id: 42 }),
+      targetRow({ spreadsheet_id: "  " }),
+      targetRow({ clinic_name: "" }),
+      targetRow({ location_id: 7 }),
+      targetRow({ sheet_gid: "not-a-number" }),
+      targetRow({ sheet_gid: null }),
+      targetRow({ require_10_day: "yes" }),
+      targetRow({ require_10_day: undefined }),
+      targetRow({ business_locations: [] }),
+      targetRow({ business_locations: "America/New_York" }),
+      targetRow({ business_locations: { timezone: "" } }),
+      targetRow({ business_locations: { timezone: "  " } }),
+      ["not", "a", "row"],
+      "not-a-row"
+    ];
+    for (const bad of badRows) {
+      const result = await loadClinicSheetTargets(makeDb([bad]) as never);
+      expect(result.ok, JSON.stringify(bad)).toBe(false);
+    }
+    const nonObject = await loadClinicSheetTargets(makeDb([null]) as never);
+    expect(nonObject.ok).toBe(false);
   });
 });

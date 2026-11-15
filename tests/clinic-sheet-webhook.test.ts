@@ -559,6 +559,21 @@ describe("ingestClinicSheetPush", () => {
     expect(data.clinic_timezone).toBe("America/New_York");
   });
 
+  it("loads targets through the default database client", async () => {
+    const state = store();
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(makeDb(state) as never);
+    const result = await ingestClinicSheetPush(
+      { presentedSecret: SECRET, body: njBody() },
+      {}
+    );
+    expect(result).toEqual({ ok: true, data: { enqueued: true } });
+    expect(createSupabaseServiceClient).toHaveBeenCalledOnce();
+    const data = vi.mocked(processWebhookFlowEvent).mock.calls[0][1]
+      .data as Record<string, unknown>;
+    expect(data.clinic_location_id).toBe("loc-nj");
+    expect(data.clinic_timezone).toBe("America/New_York");
+  });
+
   it("returns 500 when the targets table cannot be read", async () => {
     const state = store({ targetsError: { message: "targets down" } });
     const result = await ingestClinicSheetPush(
