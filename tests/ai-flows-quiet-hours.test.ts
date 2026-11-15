@@ -126,13 +126,14 @@ describe("smsQuietDecision", () => {
   it("allows exactly at the resume boundary", () => {
     expect(smsQuietDecision(phx(8, 30), cfg)).toEqual({ allowed: true });
   });
-  it("fails open on bad config", () => {
+  it("fails open on a malformed clock and closed on an unresolvable zone", () => {
     expect(smsQuietDecision(phx(23, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, resumeAt: "early" })).toEqual({ allowed: true });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "Not/AZone" })).toEqual({
-      allowed: true
+      allowed: false,
+      resumeAtMs: phx(23, 0) + 60 * 60 * 1000
     });
   });
 });
