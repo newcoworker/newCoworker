@@ -244,7 +244,8 @@ describe("promote_email_contact_to_phone", () => {
       do_not_contact: true,
       do_not_contact_reason: "texted STOP",
       do_not_contact_quote: "STOP",
-      do_not_contact_source: "sms_stop"
+      do_not_contact_source: "sms_stop",
+      name_source: "manual"
     });
     await seedContact(db, businessId, phone, {
       display_name: "Phone Person",
@@ -305,6 +306,8 @@ describe("promote_email_contact_to_phone", () => {
     const survivor = rowOf<{
       id?: string;
       customer_e164?: string;
+      display_name?: string;
+      name_source?: string;
       tags?: string[];
       interaction_count?: number;
       total_interaction_count?: number;
@@ -316,6 +319,8 @@ describe("promote_email_contact_to_phone", () => {
     expect(survivor.id).toBe(phoneId);
     expect(survivor).toMatchObject({
       customer_e164: phone,
+      display_name: "Arcely",
+      name_source: "manual",
       email: "arcely@example.com",
       interaction_count: 5,
       total_interaction_count: 9,
