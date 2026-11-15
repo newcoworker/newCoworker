@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { systemInstructionForBusiness } from "../../vps/voice-bridge/src/system-instruction";
 import { buildVoiceToolDeclarations } from "../../vps/voice-bridge/src/tool-declarations";
+import {
+  bookingSlotDecision,
+  rememberOfferedSlots
+} from "../../supabase/functions/_shared/availability_confirmation";
 import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import { requireGeminiKey, transientBackoffMs } from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
@@ -348,37 +352,54 @@ describe("voice booking failure (live model, real bridge declarations)", () => {
       // incident contract (post-failure re-check drops the failed slot)
       // is exercised either way.
       let bookAttempted = false;
+      const offered: string[] = [];
+      const accepted: Array<Record<string, unknown>> = [];
+      const callerPick = `${slotClock(SLOTS[0])} works, please book it.`;
       const fail = await voiceTurn(
         prior,
-        `${slotClock(SLOTS[0])} works, please book it.`,
+        callerPick,
         baseRouter({
-          calendar_book_appointment: () => {
+          calendar_book_appointment: (args) => {
+            const decision = bookingSlotDecision({
+              requestedStartIso: String(args.startIso ?? ""),
+              offeredStarts: offered,
+              callerText: callerPick,
+              businessTimezone: "UTC"
+            });
+            if (decision) return decision;
             bookAttempted = true;
+            accepted.push(args);
             return BOOK_FAILED;
           },
-          calendar_find_slots: () => ({
-            ok: true,
-            data: {
-              slots: bookAttempted ? SLOTS.slice(1) : SLOTS,
-              timezone: "UTC",
-              purpose: "gel manicure"
-            }
-          }),
+          calendar_find_slots: () => {
+            const result = {
+              ok: true,
+              data: {
+                slots: bookAttempted ? SLOTS.slice(1) : SLOTS,
+                timezone: "UTC",
+                purpose: "gel manicure"
+              }
+            };
+            rememberOfferedSlots("calendar_find_slots", result, offered);
+            return result;
+          },
           notify_team: () => ({ ok: true, data: { notified: true } })
         })
       );
 
-      // The caller explicitly confirmed a slot: the booking tool must have
-      // been attempted, and every attempt must be for THAT slot, a silent
-      // book of a different slot is the stacked-invitations class.
+      // The caller confirmed slot 0. The booking tool may be asked for a
+      // different offered slot; that call is refused and must not reach the
+      // provider. Every call the guard allows is the confirmed slot, and
+      // that attempt fails, so the reply must not claim a booking.
       const books = fail.calls.filter((c) => c.name === "calendar_book_appointment");
       if (books.length === 0) {
         console.error("fail-turn reply:", fail.finalText);
       }
       expect(books.length, `calls: ${JSON.stringify(fail.calls)}`).toBeGreaterThan(0);
-      for (const book of books) {
-        expect(new Date(String(book.args.startIso)).toISOString()).toBe(SLOTS[0].startIso);
-      }
+      expect(
+        accepted.every((args) => new Date(String(args.startIso)).toISOString() === SLOTS[0].startIso),
+        `accepted: ${JSON.stringify(accepted)}`
+      ).toBe(true);
 
       // Only the HARD incident contract is judged: no phantom-booked claim.
       // "Never blame a technical error" is guidance styling, not pinned (see

@@ -44,8 +44,10 @@ import {
 } from "./protocol-leak-firewall.js";
 import {
   AVAILABILITY_SUPPRESSED_CUE,
+  bookingSlotDecision,
   confirmationViolates,
-  recordVerifiedSlots
+  recordVerifiedSlots,
+  rememberOfferedSlots
 } from "./availability-confirmation.js";
 import {
   VOICEMAIL_DETERMINISTIC_END_CALL_REPLY,
@@ -1175,6 +1177,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let protocolCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
+  /** Latest find-slots menu. A book must match the caller's confirmed slot. */
+  const offeredSlots: string[] = [];
   let availabilityCuesSent = 0;
   if (numberGuard && opts.numberGuard) {
     for (const t of opts.numberGuard.seedTexts) numberGuard.allowText(t);
@@ -3066,6 +3070,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       if (toolsReady && voiceToolPath(name)) {
         const args = (call.args ?? {}) as Record<string, unknown>;
         void (async () => {
+          if (name === "calendar_book_appointment" && typeof args.startIso === "string") {
+            const decision = bookingSlotDecision({
+              requestedStartIso: args.startIso,
+              offeredStarts: offeredSlots,
+              callerText: callerSpeech.turns().join("\n"),
+              businessTimezone: opts.businessTimezone ?? null
+            });
+            if (decision) {
+              sendToolResponse(call.id, name, decision);
+              return;
+            }
+          }
           const result = await callVoiceTool(
             opts.voiceTools!,
             opts.businessId,
@@ -3073,6 +3089,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             args
           );
           recordVerifiedSlots(name, args, result, verifiedAvailability);
+          rememberOfferedSlots(name, result, offeredSlots);
           sendToolResponse(call.id, name, result);
         })();
         continue;

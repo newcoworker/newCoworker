@@ -32,3 +32,5 @@ Near-duplicate inbound texts from the same contact within 5 seconds (`9 ok` and 
 `vps/chat-worker/availability-guard.mjs` keeps `[Owner]:` lines marked `Owner:`, so a chat-worker fleet update is required for that path. The voice copy of the pure module changed, so the voice bridge needs a redeploy too. SMS and the Next guard deploy with the main CI job.
 
 Do not text or email Tiffany, James, or Elizabeth about this. No KYP oneshot.
+
+Nov 15 2026 nightly (`voice-tools.e2e.test.ts`, run 43735803185): the caller confirmed 10:00Z and the model booked offered slot 13:00Z. `bookingSlotDecision` refuses that write. The voice bridge keeps the latest `calendar_find_slots` menu (`rememberOfferedSlots`) and the caller's words, and returns `unconfirmed_slot` before the book HTTP call. One offered slot, with no conflicting confirmation, still books. The voice bridge copy of the pure module changed, so the voice bridge needs a redeploy. Do not redeploy without Brian's approval.

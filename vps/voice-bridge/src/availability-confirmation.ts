@@ -398,15 +398,15 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * an explicit phrase in which the negation immediately governs a
  * link/book verb ("will not book", "cannot open", "hasn't loaded") or
  * a standalone failure word ("failed", "broken"): a bare contraction
- * is not a problem ("can't wait" — cursor/bugbot
+ * is not a problem ("can't wait", cursor/bugbot
  * link-failure-regex-matches-casual-contractions), and neither is a
  * negation up to 30 characters away from a verb ("can't wait to book",
- * "can't do Tuesday but I can book Thursday" — cursor/bugbot
+ * "can't do Tuesday but I can book Thursday", cursor/bugbot
  * link-failure-regex-over-matches-acknowledgements), so there is no
  * distance window at all. Contractions accept the iOS curly apostrophe
  * too (cursor/bugbot link-failure-regex-misses-ios-apostrophes), and
  * the list covers the uncontracted and past-tense forms ("cannot",
- * "did not load", "hasn't/haven't loaded", "never loaded" —
+ * "did not load", "hasn't/haven't loaded", "never loaded",
  * cursor/bugbot link-failure-regex-misses-real-failures). "doesn't
  * book" and "isn't loading/opening/loaded" are failures too
  * (cursor/bugbot link-failure-regex-skips-real-reports): those
@@ -781,5 +781,168 @@ export function confirmationViolates(
   if (parsed.ambiguous || parsed.instants.length === 0) return true;
   return !parsed.instants.every((instant) =>
     verifiedStarts.some((start) => sameInstant(start, instant))
+  );
+}
+
+/** Latest find-slots menu. A re-offer replaces it. A Setmore link is not a menu. */
+export function rememberOfferedSlots(name: string, result: unknown, offered: string[]): void {
+  const row = asRow(result);
+  if (!row) return;
+  const base = name.startsWith("webchat_")
+    ? name.slice("webchat_".length)
+    : name.startsWith("dashboard_")
+      ? name.slice("dashboard_".length)
+      : name;
+  const found = base === "calendar_find_slots" && row.ok === true && row.detail !== "setmore_link_only";
+  const unavailable = row.ok !== true && row.detail === "slot_unavailable";
+  if (!found && !unavailable) return;
+  offered.length = 0;
+  for (const slot of slotsFromUnknown(row.data)) pushUnique(offered, slot.startIso);
+}
+
+const BOOKING_CLOCK_RE = /\b(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/gi;
+
+type BookingClock = { hour: number; minute: number; zone: string | null; ambiguousHour: boolean };
+
+export type BookingSlotRefusal = {
+  ok: false;
+  detail: "unconfirmed_slot";
+  message: string;
+  data: {
+    confirmedStartIso: string | null;
+    confirmedLabel: string | null;
+    offeredStarts: string[];
+    requestedStartIso: string;
+  };
+};
+
+function bookingClocks(text: string): BookingClock[] {
+  const hits = zoneHits(text);
+  const out: BookingClock[] = [];
+  BOOKING_CLOCK_RE.lastIndex = 0;
+  for (const match of text.matchAll(BOOKING_CLOCK_RE)) {
+    const index = match.index as number;
+    // "T13:00" and the ":00" seconds of an ISO are not spoken clocks.
+    if (looksLikeIsoFragment(text, index) || text[index - 1] === ":") continue;
+    const rawHour = Number(match[1]);
+    const minute = match[2] !== undefined ? Number(match[2]) : 0;
+    const ampm = match[3];
+    // A bare hour ("room 4") is not a time. "10:00" and "10am" are.
+    if (!ampm && match[2] === undefined) continue;
+    const hour24 = to24(rawHour, ampm);
+    if (hour24 === null) continue;
+    const ambiguousHour = !ampm && rawHour >= 1 && rawHour <= 12;
+    out.push({
+      hour: ambiguousHour ? rawHour : hour24,
+      minute,
+      zone: nearestZone(index, hits),
+      ambiguousHour
+    });
+  }
+  return out;
+}
+
+function bookingZone(clock: BookingClock, businessTimezone: string | null): string {
+  if (clock.zone) return clock.zone;
+  if (businessTimezone && isValidTimeZone(businessTimezone)) return businessTimezone;
+  return "UTC";
+}
+
+function wallHourMinute(iso: string, timeZone: string): { hour: number; minute: number } | null {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms) || !isValidTimeZone(timeZone)) return null;
+  const wall = wallClock(new Date(ms), timeZone);
+  return { hour: Number(wall.slice(11, 13)), minute: Number(wall.slice(14, 16)) };
+}
+
+function clockMatchesIso(clock: BookingClock, iso: string, businessTimezone: string | null): boolean {
+  const wall = wallHourMinute(iso, bookingZone(clock, businessTimezone));
+  if (!wall || wall.minute !== clock.minute) return false;
+  if (!clock.ambiguousHour) return wall.hour === clock.hour;
+  if (clock.hour === 12) return wall.hour === 0 || wall.hour === 12;
+  return wall.hour === clock.hour || wall.hour === clock.hour + 12;
+}
+
+function sameExactInstant(a: string, b: string): boolean {
+  const left = Date.parse(a);
+  const right = Date.parse(b);
+  return Number.isFinite(left) && left === right;
+}
+
+function clockLabel(clock: BookingClock): string {
+  const minute = String(clock.minute).padStart(2, "0");
+  const zone = clock.zone ? ` ${clock.zone}` : "";
+  if (clock.ambiguousHour) return `${clock.hour}:${minute}${zone}`;
+  const hour = clock.hour % 12 === 0 ? 12 : clock.hour % 12;
+  return `${hour}:${minute} ${clock.hour < 12 ? "AM" : "PM"}${zone}`;
+}
+
+/** The latest line that names exactly one clock. A question is not a pick. */
+function latestBookingClock(callerText: string): BookingClock | null {
+  const lines = callerText.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].endsWith("?")) return null;
+    const found = bookingClocks(lines[i]);
+    if (found.length === 1) return found[0];
+    if (found.length > 1) return null;
+  }
+  return null;
+}
+
+function slotRefusal(
+  requested: string,
+  offered: string[],
+  label: string | null,
+  confirmedStartIso: string | null,
+  message: string
+): BookingSlotRefusal {
+  return {
+    ok: false,
+    detail: "unconfirmed_slot",
+    message,
+    data: { confirmedStartIso, confirmedLabel: label, offeredStarts: offered, requestedStartIso: requested }
+  };
+}
+
+/** Null when the book may proceed. Otherwise a refusal naming the confirmed slot. */
+export function bookingSlotDecision(args: {
+  requestedStartIso: string;
+  offeredStarts: readonly string[];
+  callerText: string;
+  businessTimezone: string | null;
+}): BookingSlotRefusal | null {
+  const offered = [...args.offeredStarts];
+  const requested = args.requestedStartIso;
+  const clock = latestBookingClock(args.callerText);
+  if (clock) {
+    const label = clockLabel(clock);
+    const matched = offered.filter((start) => clockMatchesIso(clock, start, args.businessTimezone));
+    const named = (iso: string | null) => (iso ? `${iso} (${label})` : label);
+    const message = (iso: string | null) =>
+      `The caller confirmed ${named(iso)}. Book that slot only. Call calendar_book_appointment again for that time, not ${requested}. Do not book a different slot.`;
+    if (offered.length > 0) {
+      const confirmed = matched.length === 1 ? matched[0] : null;
+      if (confirmed && sameExactInstant(confirmed, requested)) return null;
+      return slotRefusal(requested, offered, label, confirmed, message(confirmed));
+    }
+    if (clockMatchesIso(clock, requested, args.businessTimezone)) return null;
+    return slotRefusal(requested, offered, label, null, message(null));
+  }
+  if (offered.length === 0 || (offered.length === 1 && sameExactInstant(offered[0], requested))) return null;
+  if (offered.length === 1) {
+    return slotRefusal(
+      requested,
+      offered,
+      null,
+      offered[0],
+      `The only slot offered on this call is ${offered[0]}. Book that slot, not ${requested}.`
+    );
+  }
+  return slotRefusal(
+    requested,
+    offered,
+    null,
+    null,
+    `The caller has not confirmed one slot. Offered starts are ${offered.join(", ")}. Book only the slot they confirmed. Do not pick a different one.`
   );
 }
