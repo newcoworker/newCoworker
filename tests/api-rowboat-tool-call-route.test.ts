@@ -656,10 +656,14 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
       return builder;
     };
     builder.maybeSingle = () => Promise.resolve({ data: offered, error: null });
+    // A second in the past, not now: the mock stamps this when the query
+    // resolves, after the route captured its own now, so plain new Date()
+    // can land a millisecond in the future and the freshness check rejects
+    // the job as not yet started.
     builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
       Promise.resolve({
         data: columns.includes("customer_e164")
-          ? [{ customer_e164: "+15551230000", processing_started_at: new Date().toISOString() }]
+          ? [{ customer_e164: "+15551230000", processing_started_at: new Date(Date.now() - 1000).toISOString() }]
           : [{ created_at: "2026-11-15T11:00:00.000Z", burst_text: "8:00 pm UTC works" }],
         error: null
       }).then(resolve, reject);
