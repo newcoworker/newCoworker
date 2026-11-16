@@ -965,10 +965,13 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("concurrency:");
     // One global group drops a queued run for PR A when PR B arrives:
     // GitHub keeps at most one pending run per group, so the group must
-    // be keyed per PR head branch, with sweeps falling back to a unique
-    // run id so they never cancel each other.
+    // be keyed per PR head SHA, with sweeps falling back to a unique
+    // run id so they never cancel each other. The head-SHA key also
+    // covers status events (Vercel): their github.event.sha is the PR
+    // head, so a status run serializes with the same PR's other runs
+    // instead of getting a run_id group of its own.
     expect(src).toContain(
-      "group: cursor-auto-merge-${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || github.event.check_suite.head_branch || github.run_id }}"
+      "group: cursor-auto-merge-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.sha || github.run_id }}"
     );
     expect(src).toContain("cancel-in-progress: false");
     // The old "none is cancelled" claim was wrong for a shared group.
