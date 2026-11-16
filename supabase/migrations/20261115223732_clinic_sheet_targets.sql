@@ -51,10 +51,22 @@ comment on column public.clinic_sheet_targets.require_10_day is
   'When true, only send a row whose program column is exactly "10-Day".';
 
 insert into public.business_locations (business_id, name, timezone)
-values
-  ('d2d421a8-47ef-4a1d-b8af-7e86a02a95f1', 'New Jersey Weight Loss Company', 'America/New_York'),
-  ('d2d421a8-47ef-4a1d-b8af-7e86a02a95f1', 'Eros Vitality', 'America/New_York'),
-  ('d2d421a8-47ef-4a1d-b8af-7e86a02a95f1', 'Dane Functional Health', 'America/Los_Angeles')
+select 'd2d421a8-47ef-4a1d-b8af-7e86a02a95f1', seed.name, seed.timezone
+from (
+  values
+    ('New Jersey Weight Loss Company', 'America/New_York'),
+    ('Eros Vitality', 'America/New_York'),
+    ('Dane Functional Health', 'America/Los_Angeles')
+) as seed (name, timezone)
+-- The business row exists in production, but a fresh local stack seeds
+-- only Mock Realty, so without this guard the insert would fail the
+-- foreign key and break `supabase start`. The targets insert below is
+-- safe the same way: it joins the locations seeded here, so it writes
+-- nothing when they are absent.
+where exists (
+  select 1 from public.businesses
+  where id = 'd2d421a8-47ef-4a1d-b8af-7e86a02a95f1'
+)
 on conflict (business_id, lower(name)) do nothing;
 
 insert into public.clinic_sheet_targets

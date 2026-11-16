@@ -90,4 +90,15 @@ describe("clinic sheet targets schema", () => {
     expect(sql.toLowerCase()).not.toContain("4ad64fd1");
     expect(sql).not.toMatch(/alter table public\.business_locations\s+add column/i);
   });
+
+  it("seeds nothing on a fresh local stack without the BA Fitness business row", () => {
+    // supabase/seed.sql creates only Mock Realty, so an unguarded seed
+    // insert would fail the business_id foreign key and break
+    // `supabase start` (Worker Integration job). The locations seed
+    // runs only when the business row exists; the targets seed joins
+    // those locations, so it writes nothing when they are absent.
+    expect(sql).toMatch(
+      /where exists \(\s*select 1 from public\.businesses\s+where id = 'd2d421a8-47ef-4a1d-b8af-7e86a02a95f1'\s*\)/i
+    );
+  });
 });
