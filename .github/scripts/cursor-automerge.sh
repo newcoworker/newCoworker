@@ -17,6 +17,14 @@
 #   - mergeStateStatus must be CLEAN on two consecutive reads. Required
 #     checks are created in waves; a one-shot "every existing check is
 #     success" reading is the false-green trap from PR #1181.
+#   - GitHub computes that state lazily. Right after a push or a base
+#     move, mergeStateStatus is UNKNOWN and mergeable is null (gh reports
+#     the null as UNKNOWN). That is not a refusal. Poll until it is
+#     computed or UNKNOWN_POLL_BUDGET_SECONDS elapses (default 75), then
+#     apply every gate below unchanged. A known non-CLEAN state
+#     (BLOCKED, DIRTY, UNSTABLE, BEHIND) is not polled. Seen 2026-11-15
+#     on #2245 and #2247: the run skipped a green PR and the next look
+#     was the hourly sweep.
 #
 # Drafts are skipped: that is the hold. Convert back to draft to stop a merge.
 # Fork PRs are skipped: workflow_run / check_run run with a write token.
@@ -26,12 +34,18 @@
 # Expected env: GH_TOKEN, REPO, EVENT_NAME, HEAD_SHA, HEAD_BRANCH.
 # POLL_SECONDS defaults to 30 (the documented two-poll gap); tests set 0.
 # MERGE_RETRY_SLEEP defaults to attempt*5; tests set 0.
+# UNKNOWN_POLL_BUDGET_SECONDS defaults to 75; tests set 0 so a computed
+# state still takes a single read. UNKNOWN_POLL_SLEEPS is the backoff
+# schedule in seconds (default "2 4 8 16 32"); the last value repeats
+# until the budget is spent.
 # AUTOMERGE_BRANCH_PREFIXES is the only prefix allowlist. An unset value
 # defaults to "cursor/ muse/". An explicit empty value matches nothing.
 # Each entry must end with / so muse/ does not match museum/.
 set -euo pipefail
 
 POLL_SECONDS="${POLL_SECONDS:-30}"
+UNKNOWN_POLL_BUDGET_SECONDS="${UNKNOWN_POLL_BUDGET_SECONDS:-75}"
+UNKNOWN_POLL_SLEEPS="${UNKNOWN_POLL_SLEEPS:-2 4 8 16 32}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
@@ -247,33 +261,49 @@ dispatch_main_ci() {
   gh workflow run CI --repo "$REPO" --ref main
 }
 
-# Print why this PR is not mergeable, or nothing if the gate is clear.
-# Reads live API state; the caller re-invokes after POLL_SECONDS.
-# Sets AI_REVIEWER to "lupe" when the reviewer half of the gate passes.
-# The caller prints that into the merge line. Bugbot SUCCESS never sets it.
-gate_reasons() {
+# Load the pull request fields gate_reasons decides on. Assignments update
+# the caller's locals (bash dynamic scope). Do not declare those names
+# local here.
+refresh_pr_view() {
   local pr="$1"
-  AI_REVIEWER=""
-  local pr_json cur_sha state is_draft head_ref base_ref merge_state
-  local checks filtered incomplete not_success bugbot lupe lupe_ok
-  local status_json status_total status_state unresolved
-
   pr_json=$(gh pr view "$pr" --repo "$REPO" \
-    --json headRefOid,headRefName,baseRefName,state,isDraft,mergeStateStatus,isCrossRepository)
-  cur_sha=$(echo "$pr_json"     | jq -r '.headRefOid')
-  state=$(echo "$pr_json"       | jq -r '.state')
-  is_draft=$(echo "$pr_json"    | jq -r '.isDraft')
-  head_ref=$(echo "$pr_json"    | jq -r '.headRefName')
-  base_ref=$(echo "$pr_json"    | jq -r '.baseRefName // empty')
-  merge_state=$(echo "$pr_json" | jq -r '.mergeStateStatus')
-  is_cross=$(echo "$pr_json"    | jq -r '.isCrossRepository')
+    --json headRefOid,headRefName,baseRefName,state,isDraft,mergeStateStatus,mergeable,isCrossRepository)
+  cur_sha=$(echo "$pr_json" | jq -r '.headRefOid')
+  state=$(echo "$pr_json" | jq -r '.state')
+  is_draft=$(echo "$pr_json" | jq -r '.isDraft')
+  head_ref=$(echo "$pr_json" | jq -r '.headRefName')
+  base_ref=$(echo "$pr_json" | jq -r '.baseRefName // empty')
+  merge_state=$(echo "$pr_json" | jq -r 'if .mergeStateStatus == null then "null" else (.mergeStateStatus | tostring) end')
+  # Absent means this response did not carry mergeable, so it cannot be
+  # the "still computing" signal. JSON null is the REST shape of "not yet";
+  # gh's GraphQL field uses UNKNOWN for the same pause.
+  mergeable=$(echo "$pr_json" | jq -r 'if has("mergeable") then (if .mergeable == null then "null" else (.mergeable | tostring) end) else "ABSENT" end')
+  is_cross=$(echo "$pr_json" | jq -r '.isCrossRepository')
+}
 
-  [ "$state" = "OPEN" ]     || { echo "PR #$pr is $state"; return 0; }
-  [ "$is_draft" = "false" ] || { echo "PR #$pr is a draft"; return 0; }
-  [ "$is_cross" = "false" ] || { echo "PR #$pr is from a fork (isCrossRepository=$is_cross)"; return 0; }
+# True when GitHub has not finished computing mergeability. A known
+# non-CLEAN status is not this case.
+merge_state_uncomputed() {
+  case "$merge_state" in
+    UNKNOWN|null|"") return 0 ;;
+  esac
+  case "$mergeable" in
+    UNKNOWN|null|"") return 0 ;;
+  esac
+  return 1
+}
+
+# Echo a skip reason and return 1 when a gate that does not depend on
+# mergeability fails. Return 0 when those gates pass. Stdout is the skip
+# reason the caller captures, so this must stay quiet on success.
+pr_identity_block() {
+  local pr="$1"
+  [ "$state" = "OPEN" ] || { echo "PR #$pr is $state"; return 1; }
+  [ "$is_draft" = "false" ] || { echo "PR #$pr is a draft"; return 1; }
+  [ "$is_cross" = "false" ] || { echo "PR #$pr is from a fork (isCrossRepository=$is_cross)"; return 1; }
   if ! head_matches_automerge_prefix "$head_ref"; then
     echo "PR #$pr head is $head_ref, not an automerge branch (prefixes: ${AUTOMERGE_BRANCH_PREFIXES})"
-    return 0
+    return 1
   fi
   # Stacked PRs target another pull request, not the default branch. Merging
   # one from here would land work that has not passed this gate on its own,
@@ -282,14 +312,91 @@ gate_reasons() {
   # sweep evaluates it normally.
   if [ "$base_ref" != "$DEFAULT_BRANCH" ]; then
     echo "PR #$pr is based on ${base_ref:-<unknown>}, not ${DEFAULT_BRANCH}. Skipping: a pull request whose base is not the default branch is not auto-merged. It qualifies again after that base merges and GitHub retargets this PR onto ${DEFAULT_BRANCH} (or the branch is rebased there)."
-    return 0
+    return 1
   fi
-
   if [ -n "${HEAD_SHA:-}" ] && [ "$EVENT_NAME" != "schedule" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
     if [ "$cur_sha" != "$HEAD_SHA" ]; then
       echo "Stale run: PR #$pr head moved ($HEAD_SHA -> $cur_sha)"
-      return 0
+      return 1
     fi
+  fi
+  return 0
+}
+
+# Poll while mergeability is uncomputed. Progress goes to stderr: stdout
+# of gate_reasons is the skip reason, and any stdout would skip a PR whose
+# gates then passed. A zero budget takes the single read already done.
+wait_for_merge_state() {
+  local pr="$1"
+  local budget="${UNKNOWN_POLL_BUDGET_SECONDS}"
+  local elapsed delay last idx advance
+  local -a sleeps
+  if [ "$budget" -le 0 ] || ! merge_state_uncomputed; then
+    return 0
+  fi
+  elapsed=0
+  last=2
+  idx=0
+  read -r -a sleeps <<< "${UNKNOWN_POLL_SLEEPS}"
+  echo "PR #$pr merge state is not computed yet (mergeStateStatus=${merge_state:-<empty>}, mergeable=${mergeable:-<empty>}); polling for up to ${budget}s." >&2
+  while merge_state_uncomputed && [ "$elapsed" -lt "$budget" ]; do
+    if [ "$idx" -lt "${#sleeps[@]}" ]; then
+      delay="${sleeps[$idx]}"
+      idx=$((idx + 1))
+    else
+      delay="$last"
+    fi
+    case "$delay" in
+      ''|*[!0-9]*) delay="$last" ;;
+    esac
+    last="$delay"
+    advance="$delay"
+    if [ $((elapsed + advance)) -gt "$budget" ]; then
+      delay=$((budget - elapsed))
+      advance="$delay"
+    fi
+    # A 0-second test sleep must still spend budget, or the loop never ends.
+    if [ "$advance" -lt 1 ]; then
+      advance=1
+    fi
+    if [ "$delay" -lt 0 ]; then
+      delay=0
+    fi
+    echo "PR #$pr merge state still uncomputed (mergeStateStatus=${merge_state:-<empty>}, mergeable=${mergeable:-<empty>}); waiting ${delay}s." >&2
+    if [ "$delay" -gt 0 ]; then
+      sleep "$delay"
+    fi
+    elapsed=$((elapsed + advance))
+    refresh_pr_view "$pr"
+  done
+  if merge_state_uncomputed; then
+    echo "PR #$pr merge state still uncomputed after ${elapsed}s (mergeStateStatus=${merge_state:-<empty>}, mergeable=${mergeable:-<empty>})." >&2
+  else
+    echo "PR #$pr merge state computed: mergeStateStatus=${merge_state:-<empty>} mergeable=${mergeable:-<empty>}." >&2
+  fi
+}
+
+# Print why this PR is not mergeable, or nothing if the gate is clear.
+# Reads live API state; the caller re-invokes after POLL_SECONDS.
+# Sets AI_REVIEWER to "lupe" when the reviewer half of the gate passes.
+# The caller prints that into the merge line. Bugbot SUCCESS never sets it.
+gate_reasons() {
+  local pr="$1"
+  AI_REVIEWER=""
+  local pr_json cur_sha state is_draft head_ref base_ref merge_state mergeable
+  local checks filtered incomplete not_success bugbot lupe lupe_ok
+  local status_json status_total status_state unresolved
+
+  refresh_pr_view "$pr"
+  # Identity first, so a draft, a fork, or a stacked PR does not spend the
+  # merge-state budget. After a poll, read them again: the head can move
+  # while GitHub is still computing mergeability.
+  if ! pr_identity_block "$pr"; then
+    return 0
+  fi
+  wait_for_merge_state "$pr"
+  if ! pr_identity_block "$pr"; then
+    return 0
   fi
 
   if [ "$merge_state" != "CLEAN" ]; then
