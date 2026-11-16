@@ -20,4 +20,11 @@ Runtime order, in `supabase/functions/_shared/timezone.ts` (`resolveTimezone`, w
 
 A step zone may be omitted or the sentinel `recipient` (resolve at run time). An explicit IANA name still wins. An unresolvable zone fails closed: defer, do not send. Area-code inference is the lowest-confidence source and is not built yet. When it is, a send that used it may go out only in the overlap of the inferred window and the location window.
 
-The clinic sheet targets move to a table that points at `business_locations` in a later change. Do not add Weight Loss Champion in the timezone work. Do not rewrite the live BA Fitness clinic flow to consume the new payload fields.
+The clinic sheet targets live in `clinic_sheet_targets`, one row per tab,
+pointing at `business_locations`, so each sheet carries its clinic's wall
+clock (Dane America/Los_Angeles, the other two America/New_York). The
+poller and the push webhook read that table and hand the flow
+`clinic_location_id` and `clinic_timezone` with each new patient. The live
+BA Fitness flow still keys its s_clinic branch off `clinic_name`; wiring it
+to the location row is a follow-up. Do not add Weight Loss Champion in the
+timezone work.

@@ -58,13 +58,14 @@ Two paths, and they must stay apart.
    with header `X-Clinic-Sheet-Secret`. The server compares that header to
    env `CLINIC_SHEET_WEBHOOK_SECRET` in constant time and refuses every
    request when the env var is unset. The spreadsheet id and tab gid must
-   match `src/lib/clinic-sheets/config.ts`. Parsing, the Dane `10-Day`
-   rule, the one-time phone ledger, and the baseline (no calls until the
-   first poll has marked the tab ready) are the same as the poll. The
-   minute poll stays up as the backup. Install: paste the script into
-   each spreadsheet, add script property `CLINIC_SHEET_WEBHOOK_SECRET`
-   with the same value as the server env, then run `setupTrigger` once.
-   The steps are at the top of the script.
+   match a row in the `clinic_sheet_targets` table, which points at the
+   `business_locations` row whose timezone is that clinic's wall clock.
+   Parsing, the Dane `10-Day` rule, the one-time phone ledger, and the
+   baseline (no calls until the first poll has marked the tab ready) are
+   the same as the poll. The minute poll stays up as the backup. Install:
+   paste the script into each spreadsheet, add script property
+   `CLINIC_SHEET_WEBHOOK_SECRET` with the same value as the server env,
+   then run `setupTrigger` once. The steps are at the top of the script.
 
 ## Flows
 
