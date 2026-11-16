@@ -755,14 +755,15 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       const bookSurface = toolSurface(name);
       const { slotId, ...bookArgs } = parsed.data;
       let slotEvents = null;
+      let smsStore: ReturnType<typeof smsSlotStoreFromClient> | null = null;
       if (bookSurface === "sms") {
-        const store = smsSlotStoreFromClient(await createSupabaseServiceClient());
-        slotEvents = await smsSlotEventsForBooking(store, {
+        smsStore = smsSlotStoreFromClient(await createSupabaseServiceClient());
+        slotEvents = await smsSlotEventsForBooking(smsStore, {
           businessId,
           attendeePhone: bookArgs.attendeePhone
         });
       }
-      const booked = await bookCalendarAppointment(
+      let booked = await bookCalendarAppointment(
         businessId,
         bookArgs,
         null,
@@ -773,6 +774,10 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
               ...(slotEvents ? { slotGuard: { events: slotEvents, slotId } } : {})
             }
       );
+      // A failed book that returns other open times is a new offer. Without
+      // this, the texter can pick one of those times and the guard still
+      // only knows the earlier menu.
+      if (smsStore) booked = await rememberSmsOfferedSlots(smsStore, businessId, booked);
       if (
         !booked.ok &&
         (booked.detail === "calendar_book_failed" || booked.detail === "calendar_not_connected")

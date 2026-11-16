@@ -729,6 +729,49 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     expect(json.message).toContain("notify_team");
   });
 
+  it("stores the alternatives from a failed SMS book as the new offer", async () => {
+    const alternative = "2026-06-12T20:00:00.000Z";
+    vi.mocked(bookCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "slot_unavailable",
+      data: {
+        slots: [{ startIso: alternative, endIso: "2026-06-12T20:30:00.000Z" }]
+      }
+    });
+    const saved: unknown[] = [];
+    const builder: Record<string, unknown> = {};
+    const chain = () => builder;
+    for (const name of ["select", "eq", "is", "in", "order", "limit"]) builder[name] = chain;
+    builder.maybeSingle = () =>
+      Promise.resolve({ data: { events: [], updated_at: new Date().toISOString() }, error: null });
+    builder.upsert = (row: unknown) => {
+      saved.push(row);
+      return Promise.resolve({ error: null });
+    };
+    builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve({
+        data: [{ customer_e164: "+15551230000", processing_started_at: new Date().toISOString() }],
+        error: null
+      }).then(resolve, reject);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce({ from: () => builder } as never);
+    const args = {
+      startIso: "2026-06-12T17:00:00.000Z",
+      endIso: "2026-06-12T17:30:00.000Z",
+      summary: "Estimate",
+      attendeeName: "Joe Plumber"
+    };
+    const content = makeContent("calendar_book_appointment", args);
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.detail).toBe("slot_unavailable");
+    expect(saved).toHaveLength(1);
+    const row = saved[0] as { channel: string; events: Array<{ kind: string; slots: Array<{ startIso: string }> }> };
+    expect(row.channel).toBe("sms");
+    expect(row.events[0].kind).toBe("offer");
+    expect(row.events[0].slots[0].startIso).toBe(alternative);
+  });
+
   it("guides collection + escalation when no calendar is connected (webchat twin)", async () => {
     vi.mocked(bookCalendarAppointment).mockResolvedValue({
       ok: false,
