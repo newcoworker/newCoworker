@@ -7,6 +7,7 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { parseSlotChoice } from "@/lib/calendar-tools/booking-slot-choice";
 
 /**
  * `calendar_book_appointment`, voice-bridge adapter. Creates an event on
@@ -33,7 +34,10 @@ const argsSchema = z.object({
   // Explicit escape hatch for the attendee duplicate guard: the caller has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
   allowAdditional: z.boolean().optional(),
-  meetingTypeId: z.string().uuid().optional()
+  meetingTypeId: z.string().uuid().optional(),
+  // Id stamped on a calendar_find_slots result. Optional: an exact start
+  // that matches the confirmed slot still books.
+  slotId: z.string().min(1).max(40).optional()
 });
 
 export async function POST(request: Request) {
@@ -61,13 +65,30 @@ export async function POST(request: Request) {
     return voiceToolValidationError(parsed.error.issues[0]?.message ?? "invalid args");
   }
 
+  const { slotId, ...bookArgs } = parsed.data;
+  const slotChoice = parseSlotChoice(envelope.slotChoice);
+  if ("invalid" in slotChoice) {
+    return voiceToolResponse({
+      ok: false,
+      detail: "slot_not_confirmed",
+      message:
+        "The booking check on this call could not be read, so nothing was booked. " +
+        "Ask the caller to confirm one offered time, then book that slot."
+    });
+  }
+
   const result = await bookCalendarAppointment(
     envelope.businessId,
-    parsed.data,
+    bookArgs,
     envelope.callerE164,
     // Customer-facing surface: a confirmed booking for an unowned contact
     // pages the owner (unassigned_booking_alerts, on by default).
-    { alertSurface: "voice" }
+    {
+      alertSurface: "voice",
+      ...(slotChoice.absent
+        ? {}
+        : { slotGuard: { events: slotChoice.events, refuseWithoutOffers: true, slotId } })
+    }
   );
   // Model-facing guidance on failure (twin of the Rowboat webhook's
   // bookFailureGuidance): frame it as availability, re-check, and escalate

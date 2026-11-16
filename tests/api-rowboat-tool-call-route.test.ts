@@ -140,6 +140,7 @@ import { listMailCapableConnections } from "@/lib/voice-tools/connections";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { joinCalendarWaitlist } from "@/lib/calendar-tools/waitlist-join";
 import { insertCoworkerLog } from "@/lib/db/logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
@@ -623,6 +624,81 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     );
   });
 
+  it("refuses an SMS booking of a slot the texter did not confirm", async () => {
+    const offered = {
+      events: [
+        {
+          kind: "offer",
+          order: 1,
+          at: "t",
+          timezone: "UTC",
+          slots: [
+            {
+              id: "s1",
+              startIso: "2026-06-12T17:00:00.000Z",
+              endIso: "2026-06-12T17:30:00.000Z"
+            },
+            {
+              id: "s2",
+              startIso: "2026-06-12T20:00:00.000Z",
+              endIso: "2026-06-12T20:30:00.000Z"
+            }
+          ]
+        }
+      ]
+    };
+    const builder: Record<string, unknown> = {};
+    let columns = "";
+    const chain = () => builder;
+    for (const name of ["eq", "is", "in", "order", "limit"]) builder[name] = chain;
+    builder.select = (cols: string) => {
+      columns = cols;
+      return builder;
+    };
+    builder.maybeSingle = () => Promise.resolve({ data: offered, error: null });
+    // A second in the past, not now: the mock stamps this when the query
+    // resolves, after the route captured its own now, so plain new Date()
+    // can land a millisecond in the future and the freshness check rejects
+    // the job as not yet started.
+    builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve({
+        data: columns.includes("customer_e164")
+          ? [{ customer_e164: "+15551230000", processing_started_at: new Date(Date.now() - 1000).toISOString() }]
+          : [{ created_at: "2026-11-15T11:00:00.000Z", burst_text: "8:00 pm UTC works" }],
+        error: null
+      }).then(resolve, reject);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce({
+      from: () => builder
+    } as never);
+    const args = {
+      startIso: "2026-06-12T17:00:00.000Z",
+      endIso: "2026-06-12T17:30:00.000Z",
+      summary: "Estimate",
+      attendeeName: "Joe Plumber"
+    };
+    const content = makeContent("calendar_book_appointment", args);
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    vi.mocked(bookCalendarAppointment).mockResolvedValue({ ok: true, data: { eventId: "ev" } });
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ startIso: "2026-06-12T17:00:00.000Z" }),
+      null,
+      expect.objectContaining({
+        alertSurface: "sms",
+        slotGuard: expect.objectContaining({
+          slotId: undefined,
+          events: expect.arrayContaining([
+            expect.objectContaining({ kind: "offer" }),
+            expect.objectContaining({ kind: "caller", text: "8:00 pm UTC works" })
+          ])
+        })
+      })
+    );
+  });
+
   it("rejects invalid calendar_book_appointment args", async () => {
     const content = makeContent("calendar_book_appointment", { summary: "Estimate" });
     vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
@@ -651,6 +727,49 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     // Availability framing + the SMS surface's escalation path.
     expect(json.message).toContain("no longer available");
     expect(json.message).toContain("notify_team");
+  });
+
+  it("stores the alternatives from a failed SMS book as the new offer", async () => {
+    const alternative = "2026-06-12T20:00:00.000Z";
+    vi.mocked(bookCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "slot_unavailable",
+      data: {
+        slots: [{ startIso: alternative, endIso: "2026-06-12T20:30:00.000Z" }]
+      }
+    });
+    const saved: unknown[] = [];
+    const builder: Record<string, unknown> = {};
+    const chain = () => builder;
+    for (const name of ["select", "eq", "is", "in", "order", "limit"]) builder[name] = chain;
+    builder.maybeSingle = () =>
+      Promise.resolve({ data: { events: [], updated_at: new Date().toISOString() }, error: null });
+    builder.upsert = (row: unknown) => {
+      saved.push(row);
+      return Promise.resolve({ error: null });
+    };
+    builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve({
+        data: [{ customer_e164: "+15551230000", processing_started_at: new Date().toISOString() }],
+        error: null
+      }).then(resolve, reject);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce({ from: () => builder } as never);
+    const args = {
+      startIso: "2026-06-12T17:00:00.000Z",
+      endIso: "2026-06-12T17:30:00.000Z",
+      summary: "Estimate",
+      attendeeName: "Joe Plumber"
+    };
+    const content = makeContent("calendar_book_appointment", args);
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.detail).toBe("slot_unavailable");
+    expect(saved).toHaveLength(1);
+    const row = saved[0] as { channel: string; events: Array<{ kind: string; slots: Array<{ startIso: string }> }> };
+    expect(row.channel).toBe("sms");
+    expect(row.events[0].kind).toBe("offer");
+    expect(row.events[0].slots[0].startIso).toBe(alternative);
   });
 
   it("guides collection + escalation when no calendar is connected (webchat twin)", async () => {

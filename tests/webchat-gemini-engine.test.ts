@@ -478,6 +478,77 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.meter).not.toHaveBeenCalled();
   });
 
+  it("keeps offered slots on the session and sends that log with the booking", async () => {
+    const prior = [
+      {
+        kind: "offer" as const,
+        order: 1,
+        at: "2026-07-14T15:00:00.000Z",
+        slots: [
+          {
+            id: "s9",
+            startIso: "2026-07-15T17:00:00.000Z",
+            endIso: "2026-07-15T17:30:00.000Z"
+          }
+        ]
+      }
+    ];
+    const saved: unknown[] = [];
+    const deps = makeDeps({
+      loadSlotEvents: vi.fn(async () => prior),
+      saveSlotEvents: vi.fn(async (_businessId, _sessionId, events) => {
+        saved.push(events);
+        return true;
+      }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(
+          toolStep("webchat_calendar_book_appointment", {
+            startIso: "2026-07-15T18:00:00.000Z"
+          })
+        )
+        .mockResolvedValueOnce(textStep("You are booked."))
+        ,
+      executeTool: vi.fn(async (_businessId, name: string) =>
+        name.endsWith("calendar_find_slots")
+          ? {
+              ok: true,
+              data: {
+                slots: [
+                  { startIso: "2026-07-15T18:00:00.000Z", endIso: "2026-07-15T18:30:00.000Z" }
+                ]
+              }
+            }
+          : { ok: true, data: { eventId: "e" } }
+      )
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res.reply).toBe("You are booked.");
+    const book = vi.mocked(deps.executeTool).mock.calls.find((call) =>
+      String(call[1]).endsWith("calendar_book_appointment")
+    );
+    const guard = book?.[3] as { slotGuard: { events: Array<{ kind: string; text?: string; slots?: Array<{ id: string }> }> } };
+    expect(guard.slotGuard.events.some((event) => event.kind === "caller")).toBe(true);
+    expect(guard.slotGuard.events.some((event) => event.kind === "offer" && event.slots?.[0]?.id === "s10")).toBe(true);
+    const last = saved[saved.length - 1] as Array<{ kind: string; text?: string }>;
+    expect(last.some((event) => event.kind === "assistant" && event.text === "You are booked.")).toBe(true);
+
+    const flaky = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw "missing"; }),
+      saveSlotEvents: vi.fn(async () => { throw new Error("full"); }),
+      chatStep: vi.fn(async () => textStep("Still here."))
+    });
+    const res2 = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, flaky);
+    expect(res2.reply).toBe("Still here.");
+    const other = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw new Error("missing"); }),
+      saveSlotEvents: vi.fn(async () => { throw "full"; }),
+      chatStep: vi.fn(async () => textStep("Still here."))
+    });
+    expect((await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-2" }, other)).reply).toBe("Still here.");
+  });
+
   it("exports the worker-parity visitor copy", () => {
     expect(WEBCHAT_ENGINE_OVER_CAP_REFUSAL).toContain("temporarily unavailable");
   });

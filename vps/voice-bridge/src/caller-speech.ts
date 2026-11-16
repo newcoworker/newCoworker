@@ -26,6 +26,8 @@ export type CallerSpeechLog = {
   ingest: (message: LiveTranscriptMessage | null | undefined) => void;
   /** Completed turns, oldest first, plus the in-flight one when non-empty. */
   turns: () => string[];
+  completedTurns: () => string[];
+  pendingTurn: () => string;
 };
 
 export function createCallerSpeechLog(
@@ -54,6 +56,14 @@ export function createCallerSpeechLog(
       // carrying the language.
       const pending = buffer.trim();
       return pending ? [...completed, pending] : [...completed];
+    },
+    /** Finished caller turns only. The booking log records these as they land. */
+    completedTurns() {
+      return [...completed];
+    },
+    /** The utterance still being transcribed, or "" once the turn closes. */
+    pendingTurn() {
+      return buffer.trim();
     }
   };
 }

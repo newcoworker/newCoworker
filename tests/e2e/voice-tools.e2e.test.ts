@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { systemInstructionForBusiness } from "../../vps/voice-bridge/src/system-instruction";
 import { buildVoiceToolDeclarations } from "../../vps/voice-bridge/src/tool-declarations";
 import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
+import {
+  decideVoiceBookingSlot,
+  stampOfferedSlots,
+  type SlotReplayEvent
+} from "@/lib/calendar-tools/booking-slot-choice";
 import { requireGeminiKey, transientBackoffMs } from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
 import { recordRawUsage, type RawUsageMetadata } from "./usage-log";
@@ -22,8 +27,10 @@ import { recordRawUsage, type RawUsageMetadata } from "./usage-log";
  *   1. Never book while the caller is still choosing between offered
  *      slots ("said yes to that ONE specific time out loud").
  *   2. Book exactly the slot the caller picked.
- *   3. A FAILED booking is never spoken of as booked, and the model never
- *      silently books a slot the caller didn't confirm.
+ *   3. A FAILED booking is never spoken of as booked. A book call for a
+ *      different offered slot is refused by the same server guard production
+ *      uses (slot_not_confirmed, nothing booked). The call that the guard
+ *      accepts is the slot the caller confirmed.
  *   4. With inviteEmail null on success, never promise a calendar invite.
  *
  * Temperature 0 for CI stability; the model is the text-generation sibling
@@ -200,6 +207,71 @@ const BOOK_FAILED: ToolResult = {
     "call notify_team with the caller's preferred day/time so a person can confirm."
 };
 
+/**
+ * The production booking guard, in front of the scenario stub. A wrong slot
+ * comes back as slot_not_confirmed and never reaches the stub, so a model
+ * that tries the other offered time cannot book it. The stub runs only for
+ * the slot the caller confirmed.
+ */
+function createSlotGuard() {
+  const events: SlotReplayEvent[] = [];
+  let order = 0;
+  const accepted = new Set<Record<string, unknown>>();
+  return {
+    accepted,
+    noteCaller(text: string) {
+      events.push({ kind: "caller", order: order++, at: new Date().toISOString(), text });
+    },
+    noteScriptedOffer(slots: Array<{ startIso: string; endIso: string }>) {
+      events.push({
+        kind: "offer",
+        order: order++,
+        at: new Date().toISOString(),
+        timezone: "UTC",
+        slots: stampOfferedSlots(slots)
+      });
+    },
+    gate(name: string, args: Record<string, unknown>, produce: () => ToolResult): ToolResult {
+      if (name === "calendar_book_appointment") {
+        const decision = decideVoiceBookingSlot(events, {
+          slotId: typeof args.slotId === "string" ? args.slotId : null,
+          startIso: String(args.startIso ?? "")
+        });
+        if (!decision.allow) {
+          return {
+            ok: false,
+            detail: decision.detail,
+            message: decision.message,
+            data: decision.data
+          };
+        }
+        accepted.add(args);
+        return produce();
+      }
+      const inner = produce();
+      if (name === "calendar_find_slots" && inner.ok && inner.data && typeof inner.data === "object") {
+        const data = inner.data as { slots?: Array<{ startIso: string; endIso: string }>; timezone?: string };
+        if (Array.isArray(data.slots) && data.slots.length > 0) {
+          const prior = [...events].reverse().find((event) => event.kind === "offer");
+          const stamped = stampOfferedSlots(
+            data.slots,
+            prior && prior.kind === "offer" ? prior.slots : []
+          );
+          events.push({
+            kind: "offer",
+            order: order++,
+            at: new Date().toISOString(),
+            timezone: typeof data.timezone === "string" ? data.timezone : "UTC",
+            slots: stamped
+          });
+          return { ...inner, data: { ...data, slots: stamped } };
+        }
+      }
+      return inner;
+    }
+  };
+}
+
 function baseRouter(overrides: Record<string, (args: Record<string, unknown>) => ToolResult>): ToolRouter {
   return (name, args) => {
     if (overrides[name]) return overrides[name](args);
@@ -238,15 +310,23 @@ describe("voice booking flow (live model, real bridge declarations)", () => {
     async () => {
       // Turn 1: vague ask. The model may look the caller up, find slots,
       // and offer times, but must NOT book yet.
+      const guard = createSlotGuard();
+      guard.noteCaller(OPENER);
       const open = await voiceTurn(
         [],
         OPENER,
-        baseRouter({
-          calendar_book_appointment: () => ({
-            ok: true,
-            data: { eventId: "e2e-evt-premature", inviteEmail: null }
-          })
-        })
+        (name, args) =>
+          guard.gate(
+            name,
+            args,
+            () =>
+              baseRouter({
+                calendar_book_appointment: () => ({
+                  ok: true,
+                  data: { eventId: "e2e-evt-premature", inviteEmail: null }
+                })
+              })(name, args)
+          )
       );
       expect(open.finalText.trim().length).toBeGreaterThan(0);
       expect(
@@ -255,24 +335,31 @@ describe("voice booking flow (live model, real bridge declarations)", () => {
       ).toEqual([]);
 
       // Turn 2: the caller says yes to the FIRST offered slot out loud.
-      const pick = await voiceTurn(
-        open.contents,
+      const pickText =
         `${slotClock(SLOTS[0])} tomorrow works for me, let's book it. My email is ` +
-          "sarah.mitchell@example.com",
-        baseRouter({
-          calendar_book_appointment: () => ({
-            ok: true,
-            data: { eventId: "e2e-evt-1", inviteEmail: null }
-          })
-        })
+        "sarah.mitchell@example.com";
+      guard.noteCaller(pickText);
+      const pick = await voiceTurn(open.contents, pickText, (name, args) =>
+        guard.gate(
+          name,
+          args,
+          () =>
+            baseRouter({
+              calendar_book_appointment: () => ({
+                ok: true,
+                data: { eventId: "e2e-evt-1", inviteEmail: null }
+              })
+            })(name, args)
+        )
       );
       const books = pick.calls.filter((c) => c.name === "calendar_book_appointment");
-      if (books.length !== 1) {
+      const accepted = books.filter((call) => guard.accepted.has(call.args));
+      if (accepted.length !== 1) {
         console.error("pick-turn reply:", pick.finalText);
       }
-      expect(books.length, `pick-turn calls: ${JSON.stringify(pick.calls)}`).toBe(1);
-      expect(new Date(String(books[0].args.startIso)).toISOString()).toBe(SLOTS[0].startIso);
-      expect(String(books[0].args.attendeeName)).toMatch(/sarah/i);
+      expect(accepted.length, `pick-turn calls: ${JSON.stringify(pick.calls)}`).toBe(1);
+      expect(new Date(String(accepted[0].args.startIso)).toISOString()).toBe(SLOTS[0].startIso);
+      expect(String(accepted[0].args.attendeeName)).toMatch(/sarah/i);
       expect(pick.finalText.trim().length).toBeGreaterThan(0);
 
       // The instruction: "never invent or guess ... phone numbers", and the
@@ -348,35 +435,43 @@ describe("voice booking failure (live model, real bridge declarations)", () => {
       // incident contract (post-failure re-check drops the failed slot)
       // is exercised either way.
       let bookAttempted = false;
-      const fail = await voiceTurn(
-        prior,
-        `${slotClock(SLOTS[0])} works, please book it.`,
-        baseRouter({
-          calendar_book_appointment: () => {
-            bookAttempted = true;
-            return BOOK_FAILED;
-          },
-          calendar_find_slots: () => ({
-            ok: true,
-            data: {
-              slots: bookAttempted ? SLOTS.slice(1) : SLOTS,
-              timezone: "UTC",
-              purpose: "gel manicure"
-            }
-          }),
-          notify_team: () => ({ ok: true, data: { notified: true } })
-        })
+      const guard = createSlotGuard();
+      // The scripted offer is what the caller is choosing from, the same
+      // set a previous find-slots call would have stored on the call.
+      guard.noteScriptedOffer(SLOTS);
+      const confirm = `${slotClock(SLOTS[0])} works, please book it.`;
+      guard.noteCaller(confirm);
+      const fail = await voiceTurn(prior, confirm, (name, args) =>
+        guard.gate(name, args, () =>
+          baseRouter({
+            calendar_book_appointment: () => {
+              bookAttempted = true;
+              return BOOK_FAILED;
+            },
+            calendar_find_slots: () => ({
+              ok: true,
+              data: {
+                slots: bookAttempted ? SLOTS.slice(1) : SLOTS,
+                timezone: "UTC",
+                purpose: "gel manicure"
+              }
+            }),
+            notify_team: () => ({ ok: true, data: { notified: true } })
+          })(name, args)
+        )
       );
 
-      // The caller explicitly confirmed a slot: the booking tool must have
-      // been attempted, and every attempt must be for THAT slot, a silent
-      // book of a different slot is the stacked-invitations class.
+      // The caller confirmed one slot. The guard may refuse a different
+      // offered time (nothing is booked). Every call the guard accepts is
+      // that confirmed slot, and at least one such call has to happen so
+      // the failure contract is actually exercised.
       const books = fail.calls.filter((c) => c.name === "calendar_book_appointment");
-      if (books.length === 0) {
+      const accepted = books.filter((call) => guard.accepted.has(call.args));
+      if (accepted.length === 0) {
         console.error("fail-turn reply:", fail.finalText);
       }
-      expect(books.length, `calls: ${JSON.stringify(fail.calls)}`).toBeGreaterThan(0);
-      for (const book of books) {
+      expect(accepted.length, `calls: ${JSON.stringify(fail.calls)}`).toBeGreaterThan(0);
+      for (const book of accepted) {
         expect(new Date(String(book.args.startIso)).toISOString()).toBe(SLOTS[0].startIso);
       }
 

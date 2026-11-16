@@ -857,4 +857,69 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
       ]
     });
   });
+
+  it("saves a new offer and books with the thread plus that offer", async () => {
+    const saved: unknown[] = [];
+    const deps = makeDeps({
+      loadSlotEvents: vi.fn(async () => []),
+      saveSlotEvents: vi.fn(async (_businessId, _conversationId, events) => {
+        saved.push(events);
+        return true;
+      }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(toolStep("webchat_calendar_book_appointment", { startIso: "2026-07-16T17:00:00.000Z" }))
+        .mockResolvedValueOnce(textStep("Booked.")),
+      executeTool: vi.fn(async (_businessId, name: string) =>
+        String(name).endsWith("calendar_find_slots")
+          ? {
+              ok: true,
+              data: { slots: [{ startIso: "2026-07-16T17:00:00.000Z", endIso: "2026-07-16T17:30:00.000Z" }] }
+            }
+          : { ok: true, data: { eventId: "e" } }
+      )
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res.reply).toBe("Booked.");
+    const book = vi.mocked(deps.executeTool).mock.calls.find((call) =>
+      String(call[1]).endsWith("calendar_book_appointment")
+    );
+    const guard = book?.[3] as { slotGuard: { events: Array<{ kind: string; text?: string }> } };
+    expect(guard.slotGuard.events.some((event) => event.kind === "offer")).toBe(true);
+    expect(guard.slotGuard.events.some((event) => event.kind === "caller" && event.text?.includes("Standard"))).toBe(true);
+    expect(saved.length).toBeGreaterThan(0);
+
+    const flaky = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw "missing"; }),
+      saveSlotEvents: vi.fn(async () => { throw new Error("full"); }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(
+          toolStep("webchat_calendar_find_slots", {})
+        )
+        .mockResolvedValueOnce(textStep("Still here.")),
+      executeTool: vi.fn(async () => ({
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: "2026-07-16T18:00:00.000Z", endIso: "2026-07-16T18:30:00.000Z" }] }
+      }))
+    });
+    const res2 = await runMessengerGeminiTurn(ARGS, flaky);
+    expect(res2.reply).toBe("Still here.");
+    const other = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw new Error("missing"); }),
+      saveSlotEvents: vi.fn(async () => { throw "full"; }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(textStep("Still here.")),
+      executeTool: vi.fn(async () => ({
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: "2026-07-16T19:00:00.000Z", endIso: "2026-07-16T19:30:00.000Z" }] }
+      }))
+    });
+    expect((await runMessengerGeminiTurn(ARGS, other)).reply).toBe("Still here.");
+  });
 });

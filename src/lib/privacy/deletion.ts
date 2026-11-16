@@ -865,6 +865,26 @@ export async function deleteEndUserData(
     results.push({ table: "sms_inbound_jobs", central, box: null });
   }
 
+  // ── booking_slot_choice (SMS offer log keyed by the texter's number) ────
+  // The offer log is operational state with a 7-day sweep prune, but a
+  // privacy request must not wait for the sweep: the SMS rows are keyed by
+  // the texter's E.164, so they erase with the rest of the person's SMS
+  // history. Webchat and Messenger rows are keyed by session and
+  // conversation ids, not by a person identifier, so a phone or email
+  // request cannot reach them; they expire with the 7-day sweep. Central
+  // only: the table is not a residency-moved customer record.
+  if (linkedNumbers.size > 0) {
+    const { data, error } = await db
+      .from("booking_slot_choice")
+      .delete()
+      .eq("business_id", businessId)
+      .eq("channel", "sms")
+      .in("contact_key", [...linkedNumbers])
+      .select("contact_key");
+    if (error) throw new EndUserDeletionError(`booking_slot_choice: ${error.message}`);
+    results.push({ table: "booking_slot_choice", central: count(data), box: null });
+  }
+
   // ── missed_call_autotexts (auto-text ledger keyed by caller) ────────────
   if (linkedNumbers.size > 0) {
     const { data, error } = await db

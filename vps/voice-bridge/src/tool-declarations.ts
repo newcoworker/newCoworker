@@ -103,7 +103,7 @@ export function buildVoiceToolDeclarations(opts?: {
     {
       name: "calendar_find_slots",
       description:
-        "Find open appointment slots on the business calendar for a given window. Use when the caller wants to schedule something. Returns up to ~6 candidate slots in ISO-8601. If the result has detail setmore_link_only, text bookingLink with send_follow_up_sms and do not offer times as if they were held. A connected Setmore account returns real slots; a saved booking page does not.",
+        "Find open appointment slots on the business calendar for a given window. Use when the caller wants to schedule something. Returns up to ~6 candidate slots in ISO-8601, each with an id. Book only the id the caller confirms. If the result has detail setmore_link_only, text bookingLink with send_follow_up_sms and do not offer times as if they were held. A connected Setmore account returns real slots; a saved booking page does not.",
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -160,11 +160,16 @@ export function buildVoiceToolDeclarations(opts?: {
     {
       name: "calendar_book_appointment",
       description:
-        "Book an appointment on the business calendar. Only call AFTER `calendar_find_slots` confirmed a slot AND the caller has said yes to that ONE specific time out loud, never book while they are still choosing between options, and never book more than one slot per caller. On success, confirm the day and time by reading the result's `startLocal` back to the caller, never work out the day yourself. Mention a calendar invite ONLY if the result's `inviteEmail` is set; when it is null the caller gets NO invite, do not promise one (offer a text confirmation via `send_follow_up_sms` instead). If the result has detail `attendee_already_booked`, this caller ALREADY has an upcoming appointment, tell them its `existingStartLocal` time and follow the result's message (keep it, move it with `calendar_reschedule_appointment`, or cancel it); only retry with `allowAdditional` true after they explicitly confirm they want a separate additional appointment. If the result has detail `booking_link_created` with a `bookingLink` (Calendly, or a saved Setmore booking page), the appointment is NOT booked yet, text the link to the caller with `send_follow_up_sms` and tell them to complete the booking there; never describe it as confirmed. A `setmore_link_only` result from `calendar_find_slots` means the same: text the link, do not offer times as if they were held. When the result has provider setmore and an eventId, the appointment IS booked in Setmore. A saved booking page with no eventId is still only a link.",
+        "Book an appointment on the business calendar. Only call AFTER `calendar_find_slots` confirmed a slot AND the caller has said yes to that ONE specific time out loud, never book while they are still choosing between options, and never book more than one slot per caller. Pass slotId from that find-slots result when you have it. The server books only the offered slot the caller confirmed: any other start is refused with slot_not_confirmed and nothing is booked, so book the confirmed slot or ask them to confirm again. On success, confirm the day and time by reading the result's `startLocal` back to the caller, never work out the day yourself. Mention a calendar invite ONLY if the result's `inviteEmail` is set; when it is null the caller gets NO invite, do not promise one (offer a text confirmation via `send_follow_up_sms` instead). If the result has detail `attendee_already_booked`, this caller ALREADY has an upcoming appointment, tell them its `existingStartLocal` time and follow the result's message (keep it, move it with `calendar_reschedule_appointment`, or cancel it); only retry with `allowAdditional` true after they explicitly confirm they want a separate additional appointment. If the result has detail `booking_link_created` with a `bookingLink` (Calendly, or a saved Setmore booking page), the appointment is NOT booked yet, text the link to the caller with `send_follow_up_sms` and tell them to complete the booking there; never describe it as confirmed. A `setmore_link_only` result from `calendar_find_slots` means the same: text the link, do not offer times as if they were held. When the result has provider setmore and an eventId, the appointment IS booked in Setmore. A saved booking page with no eventId is still only a link.",
       parameters: {
         type: Type.OBJECT,
         properties: {
-          startIso: { type: Type.STRING, description: "Slot start in ISO-8601 with timezone." },
+          slotId: {
+            type: Type.STRING,
+            description:
+              "Id of the calendar_find_slots slot the caller confirmed. Use it together with that slot's startIso."
+          },
+          startIso: { type: Type.STRING, description: "Slot start in ISO-8601 with timezone. Must be the confirmed slot." },
           endIso: { type: Type.STRING, description: "Slot end in ISO-8601 with timezone." },
           attendeeName: { type: Type.STRING, description: "Caller's name." },
           attendeeEmail: { type: Type.STRING, description: "Caller's email if known." },

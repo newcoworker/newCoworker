@@ -35,6 +35,10 @@ import {
 } from "@/lib/webchat/db";
 import { resolveWidgetContext, verifyWebchatSession } from "@/lib/webchat/service";
 import { runWebchatGeminiTurn } from "@/lib/webchat/gemini-engine";
+import {
+  loadChannelSlotEvents,
+  saveChannelSlotEvents
+} from "@/lib/calendar-tools/booking-slot-conversation";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type { PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
@@ -82,11 +86,20 @@ async function runPlatformEngineTurn(
   try {
     const inputMessages =
       claimed.stateless_input_messages ?? claimed.input_messages ?? [];
-    const result = await runWebchatGeminiTurn({
-      businessId: business.id,
-      inputMessages,
-      tier: (business.tier as PlanTier | null) ?? null
-    });
+    const result = await runWebchatGeminiTurn(
+      {
+        businessId: business.id,
+        inputMessages,
+        tier: (business.tier as PlanTier | null) ?? null,
+        sessionId: claimed.session_id
+      },
+      {
+        loadSlotEvents: (businessId, sessionId) =>
+          loadChannelSlotEvents(businessId, "webchat", sessionId),
+        saveSlotEvents: (businessId, sessionId, events) =>
+          saveChannelSlotEvents(businessId, "webchat", sessionId, events)
+      }
+    );
     toolRounds = result.toolRounds;
     refusedOverCap = result.refusedOverCap;
     await completeWebchatJobFromPlatform(claimed, result.reply, {
