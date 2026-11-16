@@ -9,10 +9,12 @@
  *
  *   * an existing contact (primary key OR merged-away alias) -> update it,
  *   * a new number whose EMAIL matches exactly ONE existing customer
- *     profile -> the same person's second number: patch the survivor, then
- *     fold the number in through merge_customer_memories so it lands in
- *     alias_e164s (with the race-free bare-insert-first ordering the CSV
- *     importer established; see the fold comment below),
+ *     profile -> the same person's second number. A phone-keyed profile
+ *     keeps its key and records the new number in alias_e164s (the
+ *     race-free bare-insert-first ordering the CSV importer established).
+ *     An email-keyed profile is rekeyed so the phone becomes
+ *     customer_e164 and the address stays in email. If another contact
+ *     already owns that phone, the email-keyed row is merged into it.
  *   * otherwise -> create it, retrying as an update when a concurrent
  *     auto-create wins the insert race.
  *
@@ -30,6 +32,7 @@ import { PG_UNIQUE_VIOLATION } from "@/lib/customer-memory/db";
 import { escapeLikeLiteral } from "@/lib/privacy/deletion";
 import {
   contactAliasOrFilter,
+  isDialableContactKey,
   isEmailContactKey
 } from "../../../supabase/functions/_shared/contact_key";
 
@@ -74,11 +77,19 @@ export type ContactIdentityUpsertResult = {
   kind: "created" | "updated";
   /**
    * Which path produced it: a plain keyed update, an email fold (patching
-   * the survivor and merging the number in), a fold whose merge target
-   * vanished mid-flight (promoted to a standalone create), an insert race
-   * settled as an update, or a plain insert.
+   * the survivor and merging the number in), a phone promoted onto an
+   * email-keyed contact, a fold whose merge target vanished mid-flight
+   * (promoted to a standalone create), an insert race settled as an
+   * update, or a plain insert.
    */
-  via: "update" | "fold_patch" | "fold_merge" | "fold_promoted" | "raced_update" | "insert";
+  via:
+    | "update"
+    | "fold_patch"
+    | "fold_merge"
+    | "phone_promoted"
+    | "fold_promoted"
+    | "raced_update"
+    | "insert";
   /** The row the person landed on, when the path reveals it. */
   contactId: string | null;
   /**
@@ -97,6 +108,39 @@ function selectColumns(base: readonly string[], extra: readonly string[] | undef
   return cols.join(", ");
 }
 
+/** One contacts row from an RPC that returns the composite or a one-element set. */
+function rpcContactRow(data: unknown): Record<string, unknown> | null {
+  const value = Array.isArray(data) ? data[0] : data;
+  if (!value || typeof value !== "object") return null;
+  return value as Record<string, unknown>;
+}
+
+/**
+ * Move an email-keyed contact onto a usable phone. Null when that email key
+ * is already gone (the caller creates or reports the race). Any other
+ * database error is thrown with the server message.
+ */
+async function promoteEmailKeyedContact(
+  db: SupabaseClient,
+  businessId: string,
+  emailKey: string,
+  phone: string
+): Promise<{ id: string; row: Record<string, unknown> } | null> {
+  const { data, error } = await db.rpc("promote_email_contact_to_phone", {
+    p_business_id: businessId,
+    p_email_key: emailKey,
+    p_phone: phone
+  });
+  if (error) {
+    if (error.message.includes("not found")) return null;
+    throw new Error(error.message);
+  }
+  const row = rpcContactRow(data);
+  const id = typeof row?.id === "string" ? row.id : "";
+  if (!row || !id) throw new Error("promote_email_contact_to_phone returned no contact");
+  return { id, row };
+}
+
 /**
  * Resolve one imported row to a contact and apply it. Throws on database
  * errors (message preserved for the caller's per-row error report).
@@ -113,7 +157,7 @@ export async function upsertContactIdentity(
   const applyUpdate = async (): Promise<{ id: string; row: Record<string, unknown> } | null> => {
     const lookup = db
       .from("contacts")
-      .select(selectColumns(["id"], readColumns))
+      .select(selectColumns(["id", "customer_e164"], readColumns))
       .eq("business_id", businessId);
     const aliasFilter = contactAliasOrFilter(key);
     const { data: existing, error: selErr } = await (aliasFilter
@@ -125,10 +169,23 @@ export async function upsertContactIdentity(
     // The select string is assembled at runtime, so supabase-js cannot parse
     // a row type out of it; the row is a plain column bag.
     const row = existing as unknown as Record<string, unknown>;
-    const id = row.id as string;
+    let id = row.id as string;
+    let snapshot = row;
+    // A phone that only lives as an alias of an email-keyed contact is the
+    // same bug as the fold below: promote before the patch so the write
+    // lands on the phone-keyed survivor.
+    const matchedKey = typeof row.customer_e164 === "string" ? row.customer_e164 : "";
+    if (isDialableContactKey(key) && isEmailContactKey(matchedKey)) {
+      const promoted = await promoteEmailKeyedContact(db, businessId, matchedKey, key);
+      if (!promoted) {
+        throw new Error(`A concurrent change kept ${key} from being saved; re-import this row.`);
+      }
+      id = promoted.id;
+      snapshot = { ...row, ...promoted.row, id };
+    }
     const { error: updErr } = await db.from("contacts").update(patch).eq("id", id);
     if (updErr) throw new Error(updErr.message);
-    return { id, row };
+    return { id, row: snapshot };
   };
 
   const insertRow = () =>
@@ -157,7 +214,12 @@ export async function upsertContactIdentity(
   const tryEmailFold = async (): Promise<
     | { state: "no_match" }
     | { state: "raced" }
-    | { state: "folded"; via: "fold_patch" | "fold_merge"; id: string; row: Record<string, unknown> }
+    | {
+        state: "folded";
+        via: "fold_patch" | "fold_merge" | "phone_promoted";
+        id: string;
+        row: Record<string, unknown>;
+      }
     | { state: "created_unfolded"; id: string | null }
   > => {
     if (!email) return { state: "no_match" };
@@ -187,6 +249,27 @@ export async function upsertContactIdentity(
         .eq("id", targetId);
       if (patchOnlyErr) throw new Error(patchOnlyErr.message);
       return { state: "folded", via: "fold_patch", id: targetId, row: target };
+    }
+
+    // The match is email-keyed and this row brought a real phone. The phone
+    // becomes the primary key (or is merged into the contact that already
+    // has it). The address stays in email. Do not park the phone in
+    // alias_e164s under the email key.
+    const targetKey = target.customer_e164 as string | null | undefined;
+    if (isEmailContactKey(targetKey) && isDialableContactKey(key)) {
+      const promoted = await promoteEmailKeyedContact(db, businessId, targetKey as string, key);
+      if (!promoted) return { state: "no_match" };
+      const { error: patchErr } = await db
+        .from("contacts")
+        .update(patch)
+        .eq("id", promoted.id);
+      if (patchErr) throw new Error(patchErr.message);
+      return {
+        state: "folded",
+        via: "phone_promoted",
+        id: promoted.id,
+        row: { ...target, ...promoted.row, id: promoted.id }
+      };
     }
 
     const { error: insErr } = await db.from("contacts").insert({

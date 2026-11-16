@@ -5,6 +5,7 @@ import {
   dayWindowMinutes
 } from "@/lib/business-profile/hours-window";
 import { localClock } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { isValidIanaTimezone as isValidTimeZone } from "../../../supabase/functions/_shared/timezone";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   workspaceProxyForBusiness,
@@ -177,16 +178,6 @@ export type BookAppointmentArgs = {
 };
 
 type Slot = { startIso: string; endIso: string };
-
-/** True when Intl accepts the string as an IANA timezone. */
-function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Timezone the event/slot payloads should use: the model's explicit choice
