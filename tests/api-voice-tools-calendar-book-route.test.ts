@@ -36,11 +36,16 @@ const ARGS = {
   attendeeName: "Aurangzeb Khan"
 };
 
-function req(args: unknown = ARGS) {
+function req(args: unknown = ARGS, slotChoice?: unknown) {
   return new Request("http://localhost/api/voice/tools/calendar/book", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer gw" },
-    body: JSON.stringify({ businessId: BIZ, callerE164: "+16138540807", args })
+    body: JSON.stringify({
+      businessId: BIZ,
+      callerE164: "+16138540807",
+      args,
+      ...(slotChoice !== undefined ? { slotChoice } : {})
+    })
   });
 }
 
@@ -125,6 +130,96 @@ describe("POST /api/voice/tools/calendar/book, outcome guidance", () => {
     const res = await POST(req());
     expect(await res.json()).toEqual({ ok: false, detail: "tool_disabled" });
     expect(bookCalendarAppointment).not.toHaveBeenCalled();
+  });
+
+  it("refuses a slot the caller did not confirm and books the one they did", async () => {
+    const offered = {
+      events: [
+        {
+          kind: "offer",
+          order: 1,
+          at: "t1",
+          timezone: "UTC",
+          slots: [
+            { id: "s1", startIso: ARGS.startIso, endIso: ARGS.endIso },
+            {
+              id: "s2",
+              startIso: "2026-07-15T18:00:00.000Z",
+              endIso: "2026-07-15T18:30:00.000Z"
+            }
+          ]
+        },
+        { kind: "caller", order: 2, at: "t2", text: "6:00 pm UTC works, please book it." }
+      ]
+    };
+    const refused = await POST(
+      req(
+        {
+          ...ARGS,
+          slotId: "s1"
+        },
+        offered
+      )
+    );
+    expect(refused.status).toBe(200);
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ startIso: ARGS.startIso }),
+      "+16138540807",
+      expect.objectContaining({
+        alertSurface: "voice",
+        slotGuard: expect.objectContaining({
+          refuseWithoutOffers: true,
+          slotId: "s1",
+          events: offered.events
+        })
+      })
+    );
+
+    vi.mocked(bookCalendarAppointment).mockResolvedValue({
+      ok: true,
+      data: { eventId: "ev-confirmed", inviteEmail: null }
+    });
+    const accepted = await POST(
+      req(
+        {
+          ...ARGS,
+          startIso: "2026-07-15T18:00:00Z",
+          endIso: "2026-07-15T18:30:00Z",
+          slotId: "s2"
+        },
+        offered
+      )
+    );
+    expect(accepted.status).toBe(200);
+    expect(bookCalendarAppointment).toHaveBeenLastCalledWith(
+      BIZ,
+      expect.objectContaining({
+        startIso: "2026-07-15T18:00:00Z",
+        endIso: "2026-07-15T18:30:00Z"
+      }),
+      "+16138540807",
+      expect.objectContaining({
+        alertSurface: "voice",
+        slotGuard: expect.objectContaining({ refuseWithoutOffers: true, slotId: "s2" })
+      })
+    );
+  });
+
+  it("refuses a present but unreadable booking log, and forwards an empty one", async () => {
+    const invalid = await POST(req(ARGS, { events: "nope" }));
+    expect((await invalid.json()).detail).toBe("slot_not_confirmed");
+    expect(bookCalendarAppointment).not.toHaveBeenCalled();
+    const empty = await POST(req(ARGS, { events: [] }));
+    expect(empty.status).toBe(200);
+    expect(bookCalendarAppointment).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      "+16138540807",
+      expect.objectContaining({
+        slotGuard: expect.objectContaining({ events: [], refuseWithoutOffers: true })
+      })
+    );
   });
 
   it("rejects invalid args and a bad envelope", async () => {

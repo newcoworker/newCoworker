@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   asrLanguageHintCodes,
-  inputAudioTranscriptionConfig
+  inputAudioTranscriptionConfig,
+  liveTranscriptionConfig
 } from "../vps/voice-bridge/src/asr-language-hints";
 
 /**
@@ -83,5 +84,27 @@ describe("inputAudioTranscriptionConfig", () => {
 
   it("is never the empty object that caused the bug", () => {
     expect(Object.keys(inputAudioTranscriptionConfig())).not.toHaveLength(0);
+  });
+});
+
+describe("liveTranscriptionConfig", () => {
+  it("stays off when nothing on the call needs a transcript", () => {
+    expect(liveTranscriptionConfig({ hearCaller: false, recordOrNumberGuard: false })).toEqual({});
+  });
+
+  it("hears the caller for the booking guard without transcribing the assistant", () => {
+    const config = liveTranscriptionConfig({ hearCaller: true, recordOrNumberGuard: false });
+    expect(config).toHaveProperty("inputAudioTranscription");
+    expect(config).toHaveProperty("outputAudioTranscription");
+  });
+
+  it("turns on both sides when the call is recorded or the number guard is on", () => {
+    const config = liveTranscriptionConfig({
+      hearCaller: false,
+      recordOrNumberGuard: true,
+      prefs: { defaultLang: "es" }
+    });
+    expect(config).toHaveProperty("inputAudioTranscription");
+    expect(config).toHaveProperty("outputAudioTranscription");
   });
 });

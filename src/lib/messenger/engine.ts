@@ -50,8 +50,11 @@ import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import {
   executeWebchatEngineTool,
   WEBCHAT_TOOL_DECLARATIONS,
+  type WebchatToolExecutorDeps,
   type WebchatToolResult
 } from "@/lib/webchat/engine-tools";
+import { appendToolOffer, eventsWithHistory } from "@/lib/calendar-tools/booking-slot-conversation";
+import type { SlotReplayEvent } from "@/lib/calendar-tools/booking-slot-choice";
 import { captureMessengerLead } from "@/lib/messenger/lead-capture";
 import {
   contactBookingContextForPhone,
@@ -278,8 +281,15 @@ export type MessengerGeminiTurnDeps = {
   executeTool?: (
     businessId: string,
     name: string,
-    args: unknown
+    args: unknown,
+    deps?: Pick<WebchatToolExecutorDeps, "slotGuard">
   ) => Promise<WebchatToolResult>;
+  loadSlotEvents?: (businessId: string, conversationId: string) => Promise<SlotReplayEvent[]>;
+  saveSlotEvents?: (
+    businessId: string,
+    conversationId: string,
+    events: SlotReplayEvent[]
+  ) => Promise<boolean>;
   meter?: typeof meterGeminiSpendForBusiness;
   env?: Record<string, string | undefined>;
   now?: () => Date;
@@ -338,15 +348,23 @@ export async function runMessengerGeminiTurn(
   const chatStep = deps.chatStep ?? geminiChatStep;
   const executeTool =
     deps.executeTool ??
-    ((businessId: string, name: string, toolArgs: unknown) =>
+    ((
+      businessId: string,
+      name: string,
+      toolArgs: unknown,
+      toolDeps?: Pick<WebchatToolExecutorDeps, "slotGuard">
+    ) =>
       executeWebchatEngineTool(businessId, name, toolArgs, {
         // Rollup attribution follows the conversation's platform:
         // whatsapp leads tag contacts 'whatsapp', Messenger/IG 'messenger'.
         captureLead: (bid, captureArgs) =>
           captureMessengerLead(bid, captureArgs, {
             channel: args.conversation.platform === "whatsapp" ? "whatsapp" : "messenger"
-          })
+          }),
+        ...toolDeps
       }));
+  const loadSlotEvents = deps.loadSlotEvents ?? (async () => [] as SlotReplayEvent[]);
+  const saveSlotEvents = deps.saveSlotEvents ?? (async () => false);
   const meter = deps.meter ?? meterGeminiSpendForBusiness;
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
@@ -560,7 +578,27 @@ export async function runMessengerGeminiTurn(
     systemInstruction.length +
     args.history.reduce((sum, m) => sum + m.content.length, 0);
 
+  let slotEvents: SlotReplayEvent[] = [];
+  const persistSlots = async (events: SlotReplayEvent[]) => {
+    try {
+      await saveSlotEvents(args.businessId, args.conversation.id, events);
+    } catch (err) {
+      logger.warn("messenger engine: slot log save failed", {
+        conversationId: args.conversation.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+
   try {
+    try {
+      slotEvents = await loadSlotEvents(args.businessId, args.conversation.id);
+    } catch (err) {
+      logger.warn("messenger engine: slot log load failed", {
+        conversationId: args.conversation.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
     for (let round = 0; round <= MESSENGER_ENGINE_MAX_TOOL_ROUNDS; round++) {
       const isFinalRound = round === MESSENGER_ENGINE_MAX_TOOL_ROUNDS;
       const step = await chatStep({
@@ -598,10 +636,16 @@ export async function runMessengerGeminiTurn(
         for (const call of step.functionCalls) {
           let result: WebchatToolResult;
           try {
-            result =
-              call.name === "schedule_text"
-                ? await runScheduleText(call.args)
-                : await executeTool(args.businessId, call.name, call.args);
+            const booking = call.name.endsWith("calendar_book_appointment");
+            if (call.name === "schedule_text") {
+              result = await runScheduleText(call.args);
+            } else if (booking) {
+              result = await executeTool(args.businessId, call.name, call.args, {
+                slotGuard: { events: eventsWithHistory(slotEvents, args.history) }
+              });
+            } else {
+              result = await executeTool(args.businessId, call.name, call.args);
+            }
           } catch (err) {
             // One broken tool must not kill the turn, the model gets a
             // structured failure to explain.
@@ -611,6 +655,11 @@ export async function runMessengerGeminiTurn(
               error: err instanceof Error ? err.message : String(err)
             });
             result = { ok: false, detail: "internal_error" };
+          }
+          const nextSlots = appendToolOffer(slotEvents, call.name, result, now());
+          if (nextSlots !== slotEvents) {
+            slotEvents = nextSlots;
+            await persistSlots(slotEvents);
           }
           results.push({ name: call.name, response: result });
         }

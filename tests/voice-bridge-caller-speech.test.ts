@@ -48,6 +48,8 @@ describe("createCallerSpeechLog", () => {
     const log = createCallerSpeechLog();
     log.ingest(callerFrame("quiero vender mi casa"));
     expect(log.turns()).toEqual(["quiero vender mi casa"]);
+    expect(log.completedTurns()).toEqual([]);
+    expect(log.pendingTurn()).toBe("quiero vender mi casa");
   });
 
   it("survives null, undefined, and junk frames", () => {

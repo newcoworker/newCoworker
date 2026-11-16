@@ -4,6 +4,7 @@
  * Rowboat tool webhook.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getAdminPlatformSetting } from "@/lib/admin/platform-settings";
 
 vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.fn() }));
 vi.mock("@/lib/workspace/proxy", () => ({
@@ -77,6 +78,9 @@ vi.mock("@/lib/calendar-tools/unassigned-booking-alert", () => ({
 vi.mock("@/lib/booking-page/ai-door-assignment", () => ({ applyAiBookingAssignment: vi.fn() }));
 vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
   resolveWaitlistAfterBooking: vi.fn()
+}));
+vi.mock("@/lib/admin/platform-settings", () => ({
+  getAdminPlatformSetting: vi.fn(async () => null)
 }));
 vi.mock("@/lib/customer-memory/db", () => ({ getCustomerMemory: vi.fn() }));
 vi.mock("@/lib/ai-flows/goal-hooks", () => ({ fireGoalEvent: vi.fn() }));
@@ -2093,6 +2097,83 @@ describe("bookCalendarAppointment", () => {
     summary: "Estimate",
     attendeeName: "Joe Plumber"
   };
+
+  it("refuses an unconfirmed slot only when this tenant enforces the guard", async () => {
+    const events = [
+      {
+        kind: "offer" as const,
+        order: 1,
+        at: "2026-11-15T11:00:00.000Z",
+        timezone: "UTC",
+        slots: [
+          { id: "s1", startIso: "2026-11-16T10:00:00.000Z", endIso: "2026-11-16T10:30:00.000Z" },
+          { id: "s2", startIso: "2026-11-16T13:00:00.000Z", endIso: "2026-11-16T13:30:00.000Z" }
+        ]
+      },
+      { kind: "caller" as const, order: 2, at: "2026-11-15T11:05:00.000Z", text: "10:00 UTC works" }
+    ];
+    vi.mocked(getAdminPlatformSetting).mockResolvedValueOnce({
+      mode: "enforce",
+      all_businesses: true
+    });
+    const refused = await bookCalendarAppointment(
+      BIZ,
+      { ...ARGS, startIso: "2026-11-16T13:00:00.000Z", endIso: "2026-11-16T13:30:00.000Z" },
+      null,
+      { slotGuard: { events, now: new Date("2026-11-15T12:00:00.000Z") } }
+    );
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.detail).toBe("slot_not_confirmed");
+    expect(vi.mocked(resolveCalendarConnection)).not.toHaveBeenCalled();
+
+    vi.mocked(getAdminPlatformSetting).mockResolvedValueOnce({ mode: "log" });
+    const logged = await bookCalendarAppointment(
+      BIZ,
+      { ...ARGS, endIso: ARGS.startIso },
+      null,
+      { slotGuard: { events, now: new Date("2026-11-15T12:00:00.000Z") } }
+    );
+    expect(logged).toEqual({ ok: false, detail: "invalid_window" });
+
+    vi.mocked(getAdminPlatformSetting).mockRejectedValueOnce(new Error("settings down"));
+    const failedOpen = await bookCalendarAppointment(
+      BIZ,
+      { ...ARGS, endIso: ARGS.startIso },
+      null,
+      { slotGuard: { events, now: new Date("2026-11-15T12:00:00.000Z") } }
+    );
+    expect(failedOpen).toEqual({ ok: false, detail: "invalid_window" });
+
+    vi.mocked(getAdminPlatformSetting).mockRejectedValueOnce("settings down");
+    const failedOpenText = await bookCalendarAppointment(
+      BIZ,
+      { ...ARGS, endIso: ARGS.startIso },
+      null,
+      { slotGuard: { events, now: new Date("2026-11-15T12:00:00.000Z") } }
+    );
+    expect(failedOpenText).toEqual({ ok: false, detail: "invalid_window" });
+
+    const confirmed = await bookCalendarAppointment(
+      BIZ,
+      ARGS,
+      null,
+      {
+        slotGuard: {
+          events: [
+            {
+              kind: "offer",
+              order: 1,
+              at: "2026-11-15T11:00:00.000Z",
+              slots: [{ id: "s1", startIso: ARGS.startIso, endIso: ARGS.startIso }]
+            },
+            { kind: "caller", order: 2, at: "2026-11-15T11:05:00.000Z", text: "5:00 pm UTC works" }
+          ],
+          now: new Date("2026-11-15T12:00:00.000Z")
+        }
+      }
+    );
+    expect(confirmed).toEqual({ ok: false, detail: "invalid_window" });
+  });
 
   it("rejects an inverted window", async () => {
     const result = await bookCalendarAppointment(BIZ, {

@@ -7,6 +7,7 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { findCalendarSlots } from "@/lib/calendar-tools/handlers";
+import { attachOfferedSlotIds } from "@/lib/calendar-tools/booking-slot-choice";
 
 /**
  * `calendar_find_slots`, voice-bridge adapter. Gemini Live sends
@@ -55,6 +56,6 @@ export async function POST(request: Request) {
     return voiceToolValidationError(parsed.error.issues[0]?.message ?? "invalid args");
   }
 
-  const result = await findCalendarSlots(envelope.businessId, parsed.data);
+  const result = attachOfferedSlotIds(await findCalendarSlots(envelope.businessId, parsed.data));
   return voiceToolResponse(result, result.detail === "calendar_lookup_failed" ? 500 : 200);
 }
