@@ -323,6 +323,66 @@ describe("importContactsCsv", () => {
     expect(fireContactEvent).not.toHaveBeenCalled();
   });
 
+  it("promotes a phone onto an email-keyed contact instead of storing it as an alias", async () => {
+    const { db, rpcCalls, log } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      {
+        data: {
+          id: "email-1",
+          customer_e164: "+17205550118",
+          email: "arcely@example.com",
+          tags: []
+        },
+        error: null
+      },
+      { error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+17205550118,Arcely,arcely@example.com",
+      db
+    );
+    expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0, errors: [] });
+    expect(rpcCalls).toEqual([
+      {
+        fn: "promote_email_contact_to_phone",
+        args: {
+          p_business_id: BIZ,
+          p_email_key: "email:arcely@example.com",
+          p_phone: "+17205550118"
+        }
+      }
+    ]);
+    expect(log.some((table) => table.calls.some((call) => call.name === "insert"))).toBe(false);
+    const patch = log[log.length - 1].calls.find((call) => call.name === "update");
+    expect(patch?.args[0]).toMatchObject({
+      display_name: "Arcely",
+      email: "arcely@example.com"
+    });
+  });
+
+  it("rekeys an email-keyed contact when a later row addresses it by phone", async () => {
+    const { db, rpcCalls } = makeDb([
+      {
+        data: { id: "email-1", customer_e164: "email:arcely@example.com" },
+        error: null
+      },
+      { data: { id: "email-1", customer_e164: "+17205550118" }, error: null },
+      { error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+17205550118,Arcely,arcely@example.com",
+      db
+    );
+    expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0, errors: [] });
+    expect(rpcCalls[0]?.fn).toBe("promote_email_contact_to_phone");
+  });
+
   it("treats a null fold-scan page as no match and creates normally", async () => {
     const { db } = makeDb([
       { data: null, error: null },
