@@ -134,10 +134,15 @@ function parseOfferEvents(raw: unknown): SlotReplayEvent[] {
       order?: unknown;
       at?: unknown;
       timezone?: unknown;
+      text?: unknown;
       slots?: unknown;
     };
-    if (row.kind !== "offer") continue;
-    if (typeof row.order !== "number" || typeof row.at !== "string" || !Array.isArray(row.slots)) continue;
+    if (typeof row.order !== "number" || typeof row.at !== "string") continue;
+    if ((row.kind === "caller" || row.kind === "assistant") && typeof row.text === "string" && row.text.trim()) {
+      events.push({ kind: row.kind, order: row.order, at: row.at, text: row.text });
+      continue;
+    }
+    if (row.kind !== "offer" || !Array.isArray(row.slots)) continue;
     const slots: OfferedSlot[] = [];
     for (const slot of row.slots) {
       if (!slot || typeof slot !== "object") continue;

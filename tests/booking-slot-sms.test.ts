@@ -427,6 +427,8 @@ describe("supabaseSmsSlotStore", () => {
         events: [
           null,
           { kind: "caller", order: 1, at: "t", text: "hi" },
+          { kind: "assistant", order: 4, at: "t4", text: "So 10:00. Does that work?" },
+          { kind: "assistant", order: 5, at: "t5", text: "   " },
           { kind: "offer", order: "x", at: "t", slots: [] },
           {
             kind: "offer",
@@ -451,6 +453,8 @@ describe("supabaseSmsSlotStore", () => {
     });
     const events = await smsSlotStoreFromClient(db as never).loadOfferEvents(BIZ, PHONE);
     expect(events).toEqual([
+      { kind: "caller", order: 1, at: "t", text: "hi" },
+      { kind: "assistant", order: 4, at: "t4", text: "So 10:00. Does that work?" },
       {
         kind: "offer",
         order: 2,
