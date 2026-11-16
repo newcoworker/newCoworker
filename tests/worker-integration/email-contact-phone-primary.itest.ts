@@ -1,6 +1,7 @@
 import { Client } from "pg";
 import { describe, expect, it } from "vitest";
 
+import { upsertContactIdentity } from "@/lib/contacts/identity";
 import { seedBusiness, seedContact, serviceDb } from "./harness";
 
 function dbUrl(): string {
@@ -25,29 +26,106 @@ function rowOf<T>(data: unknown): T {
 }
 
 /**
- * promote_email_contact_to_phone against the local schema. A mocked builder
- * would accept a rekey the CHECK constraint rejects. docs/AUDIT-2026-08.md,
- * Lesson 1.
+ * Phone promotion against the local schema. A mocked builder would accept a
+ * rekey of a column the CHECK constraint rejects, and would not prove that
+ * STOP, tags, and alias lookup survive. docs/AUDIT-2026-08.md, Lesson 1.
  */
-describe("promote_email_contact_to_phone", () => {
+describe("email contact phone primary", () => {
   const db = serviceDb();
 
-  it("takes the advisory lock before any row lock", async () => {
+  it("locks the phone before the email row on the inbound path", async () => {
     const client = new Client({ connectionString: dbUrl() });
     await client.connect();
     try {
-      const { rows } = await client.query<{ def: string }>(
-        `select pg_get_functiondef(p.oid) as def
+      const { rows } = await client.query<{ name: string; def: string }>(
+        `select p.proname as name, pg_get_functiondef(p.oid) as def
            from pg_proc p
            join pg_namespace n on n.oid = p.pronamespace
-          where n.nspname = 'public' and p.proname = 'promote_email_contact_to_phone'`
+          where n.nspname = 'public' and p.proname = any($1::text[])`,
+        [["record_customer_interaction", "promote_email_contact_to_phone"]]
       );
-      const def = rows[0]?.def ?? "";
-      expect(def).toContain("pg_advisory_xact_lock");
-      expect(def.indexOf("pg_advisory_xact_lock")).toBeLessThan(def.indexOf("for update"));
+      const defOf = (name: string) => rows.find((row) => row.name === name)?.def ?? "";
+      const recordDef = defOf("record_customer_interaction");
+      const promoteDef = defOf("promote_email_contact_to_phone");
+      expect(recordDef).toContain("pg_advisory_xact_lock");
+      expect(recordDef.indexOf("pg_advisory_xact_lock")).toBeLessThan(recordDef.indexOf("alias_e164s @>"));
+      expect(promoteDef).toContain("pg_advisory_xact_lock");
+      expect(promoteDef.indexOf("pg_advisory_xact_lock")).toBeLessThan(promoteDef.indexOf("for update"));
     } finally {
       await client.end();
     }
+  });
+
+  it("imports an email-only contact, then promotes a later phone, and leaves a phoneless contact", async () => {
+    const businessId = await seedBusiness(db, "Phone primary import");
+    const created = await upsertContactIdentity(db, businessId, {
+      key: "email:arcely@example.com",
+      email: "arcely@example.com",
+      patch: { updated_at: new Date().toISOString(), display_name: "Arcely" },
+      insert: { display_name: "Arcely", email: "arcely@example.com", name_source: "manual" }
+    });
+    expect(created).toMatchObject({ kind: "created", via: "insert" });
+
+    await seedContact(db, businessId, "email:only@example.com", {
+      email: "only@example.com",
+      display_name: "Email Only"
+    });
+
+    const promoted = await upsertContactIdentity(db, businessId, {
+      key: "+15555550118",
+      email: "arcely@example.com",
+      patch: { updated_at: new Date().toISOString(), display_name: "Arcely M" },
+      insert: { display_name: "Arcely M", email: "arcely@example.com" }
+    });
+    expect(promoted.via).toBe("phone_promoted");
+    expect(promoted.contactId).toBe(created.contactId);
+
+    const row = await must(
+      "row",
+      db
+        .from("contacts")
+        .select("id, customer_e164, email, display_name, alias_e164s")
+        .eq("id", created.contactId ?? "")
+        .single()
+    );
+    const contact = row.data as {
+      customer_e164?: string;
+      email?: string;
+      display_name?: string;
+      alias_e164s?: string[];
+    };
+    expect(contact).toMatchObject({
+      customer_e164: "+15555550118",
+      email: "arcely@example.com",
+      display_name: "Arcely M"
+    });
+    expect(contact.alias_e164s ?? []).not.toContain("email:arcely@example.com");
+    expect(contact.alias_e164s ?? []).not.toContain("+15555550118");
+
+    const untouched = await must(
+      "untouched",
+      db
+        .from("contacts")
+        .select("customer_e164, email")
+        .eq("business_id", businessId)
+        .eq("customer_e164", "email:only@example.com")
+        .single()
+    );
+    expect(untouched.data).toMatchObject({
+      customer_e164: "email:only@example.com",
+      email: "only@example.com"
+    });
+
+    const byAlias = await must(
+      "alias",
+      db
+        .from("contacts")
+        .select("id")
+        .eq("business_id", businessId)
+        .or("customer_e164.eq.+15555550118,alias_e164s.cs.{+15555550118}")
+        .maybeSingle()
+    );
+    expect((byAlias.data as { id?: string } | null)?.id).toBe(created.contactId);
   });
 
   it("rekeys in place and keeps STOP, a second alias, a pending text, and the thread", async () => {
@@ -363,5 +441,72 @@ describe("promote_email_contact_to_phone", () => {
         (entry) => `${entry.op}:${entry.payload.customer_e164}`
       )
     ).toEqual([`delete:${emailKey}`]);
+  });
+
+  it("promotes when the next inbound text arrives on the alias, and ignores a short code", async () => {
+    const businessId = await seedBusiness(db, "Phone primary inbound");
+    const phone = "+15555550122";
+    await seedContact(db, businessId, "email:inbound@example.com", {
+      email: "inbound@example.com",
+      alias_e164s: [phone],
+      do_not_contact: true,
+      do_not_contact_quote: "STOP",
+      do_not_contact_source: "sms_stop",
+      total_interaction_count: 1,
+      interaction_count: 1
+    });
+    await seedContact(db, businessId, "email:short@example.com", {
+      email: "short@example.com",
+      alias_e164s: ["73339"]
+    });
+
+    const hit = await must(
+      "inbound",
+      db.rpc("record_customer_interaction", {
+        p_business_id: businessId,
+        p_customer_e164: phone,
+        p_channel: "sms",
+        p_display_name: null
+      })
+    );
+    const row = rowOf<{
+      customer_e164?: string;
+      do_not_contact?: boolean;
+      total_interaction_count?: number;
+      email?: string;
+    }>(hit.data);
+    expect(row.customer_e164).toBe(phone);
+    expect(row.email).toBe("inbound@example.com");
+    expect(row.do_not_contact).toBe(true);
+    expect(row.total_interaction_count).toBe(2);
+
+    const shortHit = await must(
+      "short",
+      db.rpc("record_customer_interaction", {
+        p_business_id: businessId,
+        p_customer_e164: "73339",
+        p_channel: "sms",
+        p_display_name: null
+      })
+    );
+    const shortRow = rowOf<{ customer_e164?: string }>(shortHit.data);
+    expect(shortRow.customer_e164).toBe("email:short@example.com");
+
+    const { error: badErr } = await db.rpc("promote_email_contact_to_phone", {
+      p_business_id: businessId,
+      p_email_key: "email:short@example.com",
+      p_phone: "73339"
+    });
+    expect(badErr?.message ?? "").toMatch(/not a usable E\.164/);
+    const still = await must(
+      "still",
+      db
+        .from("contacts")
+        .select("customer_e164")
+        .eq("business_id", businessId)
+        .eq("customer_e164", "email:short@example.com")
+        .single()
+    );
+    expect(still.data).toMatchObject({ customer_e164: "email:short@example.com" });
   });
 });
