@@ -387,7 +387,8 @@ export const IVR_GATED_SCREENING_SCOPE_LINE =
 export function intakeSystemInstruction(
   businessName: string,
   persona: string | undefined,
-  businessTimezone: string | null | undefined,
+  /** Resolved clock for this call's datetime line, see system-instruction.ts. */
+  callTimezone: string | null | undefined,
   captureFields: string[],
   hasEndCall = false,
   transfer?: { agentName?: string },
@@ -682,7 +683,7 @@ export function intakeSystemInstruction(
     NO_INVENTED_CONTACT_LINE,
     NO_INVENTED_FIGURE_LINE
   );
-  lines.push(currentDateTimeLine(new Date(), businessTimezone));
+  lines.push(currentDateTimeLine(new Date(), callTimezone));
   if (salesModeNote?.trim()) lines.push(salesModeNote.trim());
   return lines.join(" ");
 }
