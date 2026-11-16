@@ -776,8 +776,11 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       );
       // A failed book that returns other open times is a new offer. Without
       // this, the texter can pick one of those times and the guard still
-      // only knows the earlier menu.
-      if (smsStore) booked = await rememberSmsOfferedSlots(smsStore, businessId, booked);
+      // only knows the earlier menu. Pass the attendee phone so the offer
+      // lands on this texter's log even while another conversation is
+      // processing at the same time.
+      if (smsStore)
+        booked = await rememberSmsOfferedSlots(smsStore, businessId, booked, new Date(), bookArgs.attendeePhone);
       if (
         !booked.ok &&
         (booked.detail === "calendar_book_failed" || booked.detail === "calendar_not_connected")

@@ -561,6 +561,63 @@ describe("fresh customers and retention", () => {
     expect(store.saved?.[0]).toMatchObject({ kind: "offer", slots: [{ id: "s1", startIso: ONE }] });
   });
 
+  it("saves a failed book's alternatives to the attendee's log when two conversations are processing", async () => {
+    const OTHER = "+15559990000";
+    const logs = new Map<string, SlotReplayEvent[]>([
+      [PHONE, []],
+      [OTHER, []]
+    ]);
+    const savedFor: string[] = [];
+    const store: SmsSlotStore = {
+      async listProcessingCustomers() {
+        return [
+          { customerE164: PHONE, startedAt: NOW.toISOString() },
+          { customerE164: OTHER, startedAt: NOW.toISOString() }
+        ];
+      },
+      async listRecentCustomerTexts() {
+        return [{ at: "2026-11-15T11:05:00.000Z", text: "1pm works, please book it." }];
+      },
+      async loadOfferEvents(_businessId, phone) {
+        return logs.get(phone) ?? [];
+      },
+      async saveOfferEvents(_businessId, phone, events) {
+        savedFor.push(phone);
+        logs.set(phone, [...events]);
+        return true;
+      }
+    };
+    const failedBook = {
+      ok: false,
+      detail: "slot_unavailable",
+      data: { timezone: "UTC", slots: [{ startIso: ONE, endIso: "2026-11-16T13:30:00.000Z" }] }
+    };
+    // Without the attendee phone, two fresh jobs mean no single texter and
+    // the alternatives are stamped but never saved. (A failed book's
+    // returned slots carry no ids; only the saved log is stamped.)
+    const unsaved = await rememberSmsOfferedSlots(store, BIZ, failedBook, NOW);
+    expect(unsaved.detail).toBe("slot_unavailable");
+    expect(unsaved.data).toMatchObject({ slots: [{ startIso: ONE }] });
+    expect(savedFor).toEqual([]);
+
+    const result = await rememberSmsOfferedSlots(store, BIZ, failedBook, NOW, PHONE);
+    expect(result.detail).toBe("slot_unavailable");
+    expect(result.data).toMatchObject({ slots: [{ startIso: ONE }] });
+    expect(savedFor).toEqual([PHONE]);
+    expect(logs.get(PHONE)).toMatchObject([{ kind: "offer", slots: [{ id: "s1", startIso: ONE }] }]);
+    expect(logs.get(OTHER)).toEqual([]);
+
+    // The guard now knows the new offer for this texter, so booking the
+    // 1pm alternative they were just offered is allowed.
+    const decision = await guardCustomerSmsBooking(store, {
+      businessId: BIZ,
+      attendeePhone: PHONE,
+      startIso: ONE,
+      now: NOW
+    });
+    expect(decision).toMatchObject({ enforce: true, decision: { allow: true, slot: { id: "s1" } } });
+  });
+
   it("drops a log older than seven days and prunes the table", async () => {
     const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000 - 1000).toISOString();
     const builder: Record<string, unknown> = {};

@@ -226,17 +226,25 @@ export async function smsSlotEventsForBooking(
   }
 }
 
+/**
+ * Remember the slots a find-slots or failed-book result just offered, so a
+ * later book replays them. `attendeePhone` (the failed-book path, where the
+ * book args carry the texter's phone) picks the texter when more than one
+ * conversation is processing at once; without it, two fresh jobs mean no
+ * single texter and the offer is stamped but not saved.
+ */
 export async function rememberSmsOfferedSlots<T extends SmsToolResult>(
   store: SmsSlotStore,
   businessId: string,
   result: T,
-  now: Date = new Date()
+  now: Date = new Date(),
+  attendeePhone?: string | null
 ): Promise<T> {
   const rawSlots = slotsFromResult(result);
   if (rawSlots.length === 0) return result;
   try {
     const customers = await store.listProcessingCustomers(businessId);
-    const customer = customers ? pickCustomer(customers, null, now) : null;
+    const customer = customers ? pickCustomer(customers, attendeePhone ?? null, now) : null;
     const priorEvents = customer ? await store.loadOfferEvents(businessId, customer) : null;
     const priorSlots = (priorEvents ?? [])
       .filter((event): event is Extract<SlotReplayEvent, { kind: "offer" }> => event.kind === "offer")
