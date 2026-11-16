@@ -189,6 +189,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
@@ -14297,10 +14298,13 @@ async function routeToTeamStep(
     else delete routing.first_to_claim;
     // After-hours offer window: the offer SMS still goes out now, but inside
     // the quiet window the claim deadline extends to quietEnd + grace so the
-    // countdown effectively starts in the morning. The resolved deadline is
-    // exposed to the template as {{offer.deadline}} in the owner's zone.
+    // countdown effectively starts in the morning. The window resolves on the
+    // offered teammate's own clock (their zone, then the step location, then
+    // the business); the resolved deadline is exposed to the template as
+    // {{offer.deadline}} in that zone.
     const nowMs = Date.now();
-    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
+    const offerWindow = resolveOfferWindow(scope, action.offerWindow, agent.timezone);
+    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
     // Absolute deadline, so a later ladder touch cannot refresh late-claim
     // eligibility by bumping updated_at. respond_by_at is the park column
     // the sweep reads; this stamp is the clock the matcher reads.
@@ -14312,7 +14316,7 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14701,8 +14705,11 @@ async function remindOrOwnerFallback(
   const nowMs = Date.now();
   // Reuse the offer-window helper so a round that would land inside quiet
   // hours is pushed to the morning instead of firing overnight. Each re-park
-  // lands OUTSIDE the window, so the ladder always advances.
-  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, action.offerWindow);
+  // lands OUTSIDE the window, so the ladder always advances. A ladder round
+  // has no single offeree, so the window resolves on the location, then the
+  // business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, offerWindow);
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
@@ -14994,8 +15001,11 @@ async function routeBroadcastStep(
   }
 
   const nowMs = Date.now();
-  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
-  const deadlineText = formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC");
+  // One shared deadline for every recipient, so the window resolves on the
+  // location, then the business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
+  const deadlineText = formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC");
   // One signed MMS URL shared by every recipient (same run, same screenshot).
   const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
 
@@ -15081,6 +15091,7 @@ type RosterSelectionRow = {
   id: string;
   name: string;
   phone_e164: string;
+  timezone?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
   timezone?: string | null;
@@ -15945,7 +15956,13 @@ async function pickNextAgent(
       }
     }
     const pick = pickRosterAgent(
-      rotationRoster.map((r) => ({ name: r.name, phone: r.phone_e164 })),
+      rotationRoster.map((r) => ({
+        name: r.name,
+        phone: r.phone_e164,
+        ...(typeof r.timezone === "string" && r.timezone.trim()
+          ? { timezone: r.timezone.trim() }
+          : {})
+      })),
       tried,
       leadPhoneE164(scope)
     );

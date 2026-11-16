@@ -113,6 +113,21 @@ export function resolveStaffZone(
   );
 }
 
+/**
+ * Resolve a route_to_team offer window against the staff clock, with the
+ * offered teammate's own zone first when the caller knows it (single-offer
+ * path). A shared deadline (broadcast / ladder rounds) passes no member, so
+ * the location, then the business, decides. Undefined in, undefined out.
+ */
+export function resolveOfferWindow(
+  scope: StepScope,
+  window: RouteOfferWindow | undefined,
+  teamMemberTimezone?: string | null
+): RouteOfferWindow | undefined {
+  if (!window) return undefined;
+  return { ...window, timezone: resolveStaffZone(scope, window.timezone, teamMemberTimezone) };
+}
+
 export type StepScope = {
   vars?: Record<string, unknown>;
   trigger?: Record<string, unknown>;
@@ -2219,7 +2234,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? { minutes: Math.min(Math.max(1, Math.round(step.minutes)), MAX_WAIT_MINUTES) }
             : {}),
           ...(step.untilTime ? { untilTime: step.untilTime } : {}),
-          ...(step.timezone ? { timezone: step.timezone } : {}),
+          // A literal zone stays literal; blank or "recipient" resolves
+          // against the run contact / step location / business.
+          ...(step.timezone ? { timezone: resolveRecipientZone(scope, step.timezone) } : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
         }
@@ -2350,7 +2367,17 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),
-        ...(step.callWindow ? { callWindow: step.callWindow } : {}),
+        // The worker enforces this window against the recipient clock; the
+        // planner resolves it here (same scope, same claim) so the resolved
+        // zone is what the worker sees. A literal zone stays literal.
+        ...(step.callWindow
+          ? {
+              callWindow: {
+                ...step.callWindow,
+                timezone: resolveRecipientZone(scope, step.callWindow.timezone)
+              }
+            }
+          : {}),
         ...(typeof step.waitMinutes === "number" ? { waitMinutes: step.waitMinutes } : {}),
         saveAs,
         marker

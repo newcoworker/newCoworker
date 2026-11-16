@@ -5,6 +5,7 @@ import {
   computeMath,
   emailExtractTransportOutcome,
   planStep,
+  resolveOfferWindow,
   resolveRecipientZone,
   resolveStaffZone,
   type StepScope
@@ -3808,5 +3809,117 @@ describe("resolveStaffZone", () => {
 
   it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
     expect(resolveStaffZone({ vars: {} }, "recipient")).toBe("");
+  });
+});
+
+describe("planStep: place_ai_call callWindow resolves the recipient zone", () => {
+  const base = {
+    id: "call",
+    type: "place_ai_call",
+    toVar: "lead_phone",
+    personaTemplate: "Hi",
+    callWindow: { timezone: "recipient", start: "09:00", end: "17:00" }
+  } as FlowStep;
+  const windowZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "place_ai_call" ? r.action.callWindow?.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(r)).toBe("America/Chicago");
+  });
+
+  it("falls through to the location, then the business zone", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(r)).toBe("America/Los_Angeles");
+    const biz = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(biz)).toBe("America/New_York");
+  });
+
+  it("lets an explicit IANA zone win over the contact zone", () => {
+    const explicit = {
+      ...base,
+      callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
+    } as FlowStep;
+    const r = planStep(explicit, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago"
+    });
+    expect(windowZone(r)).toBe("America/Denver");
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    const r = planStep(base, { vars: { lead_phone: "+16025550100" } });
+    expect(windowZone(r)).toBe("");
+  });
+});
+
+describe("planStep: sleep untilTime resolves the recipient zone", () => {
+  const base = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep;
+  const sleepZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "sleep" ? r.action.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(sleepZone(r)).toBe("America/Chicago");
+  });
+
+  it("keeps a literal zone unchanged when the scope carries no zones", () => {
+    const literal = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "America/Phoenix" } as FlowStep;
+    const r = planStep(literal, { vars: {} });
+    expect(sleepZone(r)).toBe("America/Phoenix");
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    const r = planStep(base, { vars: {} });
+    expect(sleepZone(r)).toBe("");
+  });
+});
+
+describe("resolveOfferWindow", () => {
+  const window = { timezone: "recipient", quietStart: "21:00", quietEnd: "08:30" };
+
+  it("prefers the team member, then the location, then the business", () => {
+    const scope = { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" };
+    expect(resolveOfferWindow(scope, window, "America/Phoenix")?.timezone).toBe("America/Phoenix");
+    expect(resolveOfferWindow(scope, window)?.timezone).toBe("America/Los_Angeles");
+    expect(
+      resolveOfferWindow({ vars: {}, businessTimezone: "America/New_York" }, window)?.timezone
+    ).toBe("America/New_York");
+  });
+
+  it("lets an explicit IANA zone win over the team member zone", () => {
+    const explicit = { timezone: "America/Denver", quietStart: "21:00", quietEnd: "08:30" };
+    expect(
+      resolveOfferWindow(
+        { vars: {}, businessTimezone: "America/New_York" },
+        explicit,
+        "America/Phoenix"
+      )?.timezone
+    ).toBe("America/Denver");
+  });
+
+  it("passes an absent window through as undefined", () => {
+    expect(resolveOfferWindow({ vars: {} }, undefined)).toBeUndefined();
+  });
+
+  it("resolves to empty when nothing resolves (offer deadlines stay fail-open per #2261)", () => {
+    expect(resolveOfferWindow({ vars: {} }, window)?.timezone).toBe("");
   });
 });
