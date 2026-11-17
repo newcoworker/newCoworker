@@ -254,13 +254,15 @@ describe("clinicWelcomeEmailAlreadySent, central tenant", () => {
     expectRunsQuery(tableQueries(db, "ai_flow_runs")[0], PHONE);
   });
 
-  it("falls back to central when the mode lookup fails", async () => {
+  it("throws when the mode lookup fails instead of falling back to central", async () => {
     const db = new FakeDb({
       businesses: [failed("db down")],
       email_log: [row("email-1")]
     });
-    expect(await clinicWelcomeEmailAlreadySent(db, identity())).toBe(true);
-    expect(tableQueries(db, "email_log")).toHaveLength(1);
+    await expect(clinicWelcomeEmailAlreadySent(db, identity())).rejects.toThrow(
+      "clinic welcome email lookup failed (businesses)"
+    );
+    expect(tableQueries(db, "email_log")).toHaveLength(0);
   });
 
   it("returns false on an address miss when there is no phone", async () => {

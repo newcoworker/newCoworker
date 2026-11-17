@@ -19,12 +19,15 @@
  * email_log is a residency-purged table, so the lookup goes box-ward for a
  * vps tenant (edgeReadMovedRowsOrNull) and central otherwise; a central
  * read would silently miss a vps tenant's prior welcomes. A lookup failure
- * throws so the run retries instead of risking a second welcome. A
+ * throws so the run retries instead of risking a second welcome. The
+ * residency mode itself is resolved strictly (edgeResidencyModeStrict):
+ * a failed mode lookup throws rather than defaulting to central, which
+ * would route the check to the wrong store. A
  * deferred welcome is recoverable; a duplicate is not.
  */
 import {
-  edgeIsVpsReadMode,
-  edgeReadMovedRowsOrNull
+  edgeReadMovedRowsOrNull,
+  edgeResidencyModeStrict
 } from "../residency.ts";
 import { isEmptyExtracted } from "./referral_identity.ts";
 
@@ -122,7 +125,18 @@ export async function clinicWelcomeEmailAlreadySent(
   const phone = identity.phone.trim();
   const email = identity.email.trim();
   if (!phone && !email) return false;
-  const vps = await edgeIsVpsReadMode(supabase, identity.businessId);
+  // Strict mode resolution: the mode lookup must throw on failure, never
+  // fall back to central. A fallback would route a vps tenant's email_log
+  // read to central, where residency purging leaves no rows, so the guard
+  // would report "not sent" and a duplicate welcome would go out. The
+  // throw makes the run retry instead (see module doc).
+  let vps: boolean;
+  try {
+    vps = (await edgeResidencyModeStrict(supabase, identity.businessId)) === "vps";
+  } catch {
+    console.error("clinic welcome email: residency mode lookup failed");
+    throw lookupFailed("businesses");
+  }
 
   if (email) {
     const sent = await priorWelcomeEmail(
