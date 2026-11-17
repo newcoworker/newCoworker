@@ -11,6 +11,7 @@ import {
   buildBafitnessClinicSheetDefinition
 } from "../scripts/oneshot/bafitness-clinic-sheet-definition";
 import {
+  applyBlockedByDiff,
   diffAiFlowDefinitions,
   formatAiFlowDefinitionDiff
 } from "../scripts/oneshot/_ai-flow-definition-diff";
@@ -32,11 +33,13 @@ describe("BA Fitness clinic sheet call", () => {
     expect(JSON.stringify(def)).toContain("{{vars.clinic_name}}");
   });
 
-  it("calls Dane on Pacific time and everyone else on Eastern, and does not create a contact", () => {
+  it("calls Dane on Pacific time and the unnamed clinics on Eastern, and does not create a contact", () => {
     const branch = def.steps[2];
     expect(branch.type).toBe("branch");
     if (branch.type !== "branch") return;
-    const daneCall = branch.branches[0].steps.find((step) => step.type === "place_ai_call");
+    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
+    expect(daneArm).toBeDefined();
+    const daneCall = daneArm?.steps.find((step) => step.type === "place_ai_call");
     const easternCall = branch.else.find((step) => step.type === "place_ai_call");
     expect(daneCall).toMatchObject({
       type: "place_ai_call",
@@ -71,6 +74,45 @@ describe("BA Fitness clinic sheet call", () => {
         : (branch.branches.find((arm) => arm.id === armId)?.steps ?? []);
     return { armId, steps };
   }
+
+  it("routes Weight Loss Champion to Denver first, with the same steps as Dane", () => {
+    const branch = def.steps[2];
+    expect(branch.type).toBe("branch");
+    if (branch.type !== "branch") return;
+    expect(branch.branches[0]?.id).toBe("arm_wlc");
+    expect(branch.branches[0]).toMatchObject({
+      label: "Weight Loss Champion (Mountain)",
+      condition: { var: "clinic_name", contains: "champion", caseInsensitive: true }
+    });
+    const extract = def.steps[0];
+    expect(extract.type).toBe("extract_text");
+    if (extract.type !== "extract_text") return;
+    const clinicField = extract.fields.find((field) => field.name === "clinic_name");
+    expect(clinicField?.description).toContain("Weight Loss Champion");
+    for (const clinic of [
+      "Weight Loss Champion",
+      "weight loss champion",
+      "WEIGHT LOSS CHAMPION",
+      "Weight Loss Champion (Mountain)"
+    ] as const) {
+      const { armId, steps } = taken(clinic);
+      expect(armId, `clinic ${clinic}`).toBe("arm_wlc");
+      const call = steps.find((step) => step.type === "place_ai_call");
+      expect(call, `clinic ${clinic}`).toMatchObject({
+        type: "place_ai_call",
+        callWindow: { timezone: "America/Denver", start: "09:00", end: "18:00", outside: "defer" }
+      });
+      expect(steps[0]).toMatchObject({
+        type: "send_sms",
+        quietHours: { timezone: "America/Denver", noSendAfter: "21:00", resumeAt: "09:00" }
+      });
+    }
+    const wlc = taken("Weight Loss Champion");
+    const dane = taken("Dane Functional Health");
+    expect(dane.armId).toBe("arm_dane");
+    expect(wlc.steps.map((step) => step.type)).toEqual(dane.steps.map((step) => step.type));
+    expect(wlc.steps.length).toBe(dane.steps.length);
+  });
 
   it("notifies and does not dial when the clinic name is blank or none", () => {
     // extract_text writes "" when the field is absent. equals "none" does not
@@ -175,29 +217,86 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedStepIds: [],
       addedStepIds: [],
       removedArmIds: [],
-      addedArmIds: []
+      addedArmIds: [],
+      changedStepIds: [],
+      changedArmIds: []
     });
     expect(formatAiFlowDefinitionDiff(diff)).toBe(
-      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 arm(s) added, 0 arm(s) removed"
+      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed"
     );
+    expect(applyBlockedByDiff(diff)).toBe(false);
   });
 
-  it("flags a live-only branch arm as removed, like the HQ-added Weight Loss Champion arm", () => {
+  it("flags a live-only branch arm as removed", () => {
     const live = clone();
     clinicBranch(live).branches.push({
-      id: "arm_wlc",
-      label: "Weight Loss Champion (Mountain)",
-      condition: { var: "clinic_name", contains: "champion", caseInsensitive: true },
+      id: "arm_live_only",
+      label: "Live only",
+      condition: { var: "clinic_name", contains: "live-only", caseInsensitive: true },
       steps: []
     });
     const diff = diffAiFlowDefinitions(live, def);
-    expect(diff.removedArmIds).toEqual(["arm_wlc"]);
+    expect(diff.removedArmIds).toEqual(["arm_live_only"]);
     expect(diff.removedStepIds).toEqual([]);
     expect(diff.addedStepIds).toEqual([]);
     expect(diff.addedArmIds).toEqual([]);
+    expect(diff.changedStepIds).toEqual([]);
+    expect(diff.changedArmIds).toEqual([]);
     const formatted = formatAiFlowDefinitionDiff(diff);
     expect(formatted).toContain("1 arm(s) removed");
-    expect(formatted).toContain("arm_wlc");
+    expect(formatted).toContain("arm_live_only");
+    expect(applyBlockedByDiff(diff)).toBe(true);
+  });
+
+  it("shows no removals when the live definition matches the builder", () => {
+    // The live row after the HQ-added Weight Loss Champion arm is folded
+    // into the builder: live-shaped means built from the same builder.
+    const liveShaped = clone();
+    const diff = diffAiFlowDefinitions(liveShaped, def);
+    expect(diff.removedStepIds).toEqual([]);
+    expect(diff.removedArmIds).toEqual([]);
+    expect(diff.changedStepIds).toEqual([]);
+    expect(diff.changedArmIds).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(false);
+  });
+
+  it("blocks apply on a dropped live step and on a changed step body, but not on additions", () => {
+    const droppedStep = clone();
+    const branch = clinicBranch(droppedStep);
+    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
+    if (!daneArm) throw new Error("expected an arm_dane arm");
+    const nestedId = daneArm.steps[0]?.id;
+    if (!nestedId) throw new Error("expected a nested step in the Dane arm");
+    daneArm.steps = daneArm.steps.slice(1);
+    const droppedDiff = diffAiFlowDefinitions(def, droppedStep);
+    expect(droppedDiff.removedStepIds).toEqual([nestedId]);
+    expect(applyBlockedByDiff(droppedDiff)).toBe(true);
+
+    const changedBody = clone();
+    const email = changedBody.steps[1];
+    if (email.type !== "branch") throw new Error("expected s_email to be a branch step");
+    const welcome = email.else[0];
+    if (welcome?.type !== "send_email") throw new Error("expected s_welcome to be a send_email step");
+    welcome.subject = "Changed subject";
+    const changedDiff = diffAiFlowDefinitions(def, changedBody);
+    expect(changedDiff.changedStepIds).toEqual(["s_welcome"]);
+    expect(changedDiff.removedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(changedDiff)).toBe(true);
+
+    const changedArm = clone();
+    const arm = clinicBranch(changedArm).branches.find((candidate) => candidate.id === "arm_dane");
+    if (!arm) throw new Error("expected an arm_dane arm");
+    arm.label = "Dane, relabelled live";
+    const armDiff = diffAiFlowDefinitions(def, changedArm);
+    expect(armDiff.changedArmIds).toEqual(["arm_dane"]);
+    expect(armDiff.changedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(armDiff)).toBe(true);
+
+    const addedOnly = clone();
+    addedOnly.steps.push({ id: "s_extra", type: "notify_owner", message: "extra" } as never);
+    const addedDiff = diffAiFlowDefinitions(def, addedOnly);
+    expect(addedDiff.addedStepIds).toEqual(["s_extra"]);
+    expect(applyBlockedByDiff(addedDiff)).toBe(false);
   });
 
   it("flags steps added by the new definition and steps nested inside arms", () => {
@@ -207,10 +306,12 @@ describe("clinic sheet converge targets the flow by id", () => {
 
     const pruned = clone();
     const branch = clinicBranch(pruned);
-    const firstNested = branch.branches[0].steps[0];
+    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
+    if (!daneArm) throw new Error("expected an arm_dane arm");
+    const firstNested = daneArm.steps[0];
     if (!firstNested) throw new Error("expected a nested step in the Dane arm");
     const nestedId = firstNested.id;
-    branch.branches[0].steps = branch.branches[0].steps.slice(1);
+    daneArm.steps = daneArm.steps.slice(1);
     expect(diffAiFlowDefinitions(def, pruned).removedStepIds).toEqual([nestedId]);
   });
 
@@ -219,13 +320,17 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedStepIds: [],
       addedStepIds: [],
       removedArmIds: [],
-      addedArmIds: []
+      addedArmIds: [],
+      changedStepIds: [],
+      changedArmIds: []
     });
     expect(diffAiFlowDefinitions({ steps: "not-an-array" }, { steps: [] })).toEqual({
       removedStepIds: [],
       addedStepIds: [],
       removedArmIds: [],
-      addedArmIds: []
+      addedArmIds: [],
+      changedStepIds: [],
+      changedArmIds: []
     });
   });
 });

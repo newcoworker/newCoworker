@@ -20,10 +20,12 @@
  *     The script never inserts a flow: if the id is not found for the
  *     business it fails instead of creating a second enabled flow on the
  *     same trigger. The dry run prints a definition diff plus the
- *     current definition as the rollback copy. Read the diff before
- *     applying: the live row carries hand edits the builder does not
- *     reproduce (the Weight Loss Champion arm was added directly in HQ
- *     on 2026-11-16), and an update wipes them.
+ *     current definition as the rollback copy. --apply refuses to write
+ *     when the diff removes any live step or branch arm, or changes the
+ *     body of any existing step or arm (deep bodies, not ids only): fold
+ *     the live-only edit into the builder first. There is no force flag.
+ *     The builder now reproduces the Weight Loss Champion arm added
+ *     directly in HQ on 2026-11-16, so a converge no longer drops it.
  *   - Relabel bare `phone` memory facts whose number is the coworker DID
  *     or the forwarded business line, so personal / business / coworker
  *     stop collapsing into one predicate.
@@ -39,6 +41,7 @@ import {
   buildBafitnessClinicSheetDefinition
 } from "./bafitness-clinic-sheet-definition.ts";
 import {
+  applyBlockedByDiff,
   diffAiFlowDefinitions,
   formatAiFlowDefinitionDiff
 } from "./_ai-flow-definition-diff.ts";
@@ -181,10 +184,22 @@ if (definitionDiff.removedStepIds.length > 0 || definitionDiff.removedArmIds.len
     "[oneshot] WARNING: the new definition drops steps or branch arms that exist live. Read the CURRENT definition below before applying: a live-only arm (for example a hand edit in HQ) is wiped by an update."
   );
 }
+if (definitionDiff.changedStepIds.length > 0 || definitionDiff.changedArmIds.length > 0) {
+  console.log(
+    "[oneshot] WARNING: the new definition changes the body of live steps or branch arms. Read the CURRENT definition below before applying: an update rewrites that live wording, hours, or copy."
+  );
+}
 console.log("[oneshot] CURRENT clinic definition (rollback copy):");
 console.log(JSON.stringify(clinic.definition));
 console.log("[oneshot] NEW clinic definition:");
 console.log(JSON.stringify(next));
+
+if (APPLY && applyBlockedByDiff(definitionDiff)) {
+  console.error(
+    "[oneshot] refusing to apply: the new definition removes or changes live steps or arms. Fold the live-only edits into the builder first; there is no force flag."
+  );
+  process.exit(1);
+}
 
 if (!APPLY) {
   console.log("[oneshot] dry-run only. Re-run with --apply to write.");

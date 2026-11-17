@@ -182,10 +182,11 @@ the row, so a later connect would start the switch back on.
   and never inserts a flow: a lookup by the old name
   ("Clinic sheet patient call") misses and the old script inserted a second
   enabled flow. The dry run prints a definition diff plus the current
-  definition as the rollback copy. Note the live row was edited directly in
-  HQ on 2026-11-16 to add the Weight Loss Champion arm, which the builder
-  does not reproduce, so a converge shows that arm as removed: read the
-  diff before applying.
+  definition as the rollback copy. The builder reproduces the Weight Loss
+  Champion arm added directly in HQ on 2026-11-16 (folded in per the NCPO
+  review of #2270), and --apply refuses to write when the
+  diff removes any live step or arm or changes the body of one: fold the
+  live-only edit into the builder first, there is no force flag.
 - `bafitness-fb-lead-calls.ts` installs the Facebook Patient + Clinic Quinn
   call (immediate text, 7 minute reply wait that stops the call on a clear
   decline, then follow-up until booked, declined, or the last note) and

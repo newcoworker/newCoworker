@@ -15,7 +15,8 @@
  * The flow does not create a contact.
  *
  * Dane Functional Health is Pacific. Eros Vitality and New Jersey Weight
- * Loss Company are Eastern. A blank clinic name, or the sentinel "none",
+ * Loss Company are Eastern. Weight Loss Champion is Mountain (Denver).
+ * A blank clinic name, or the sentinel "none",
  * notifies the owner and does not dial. The 10-Day column filter is the
  * reader's job, and only on Dane's sheet. This flow does not create a contact: the account's
  * other automation emails every new contact a fitness-goal welcome, which
@@ -404,7 +405,7 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
           {
             name: "clinic_name",
             description:
-              "The clinic name: Dane Functional Health, Eros Vitality, or New Jersey Weight Loss Company"
+              "The clinic name: Dane Functional Health, Eros Vitality, New Jersey Weight Loss Company, or Weight Loss Champion"
           }
         ]
       },
@@ -436,6 +437,16 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
         type: "branch",
         question: "Which clinic timezone applies?",
         branches: [
+          {
+            id: "arm_wlc",
+            label: "Weight Loss Champion (Mountain)",
+            // First: "champion" must win before the Eastern else below.
+            // Added directly in HQ on 2026-11-16, folded into the builder
+            // so a converge no longer drops it. Same steps as Dane, on
+            // Denver time.
+            condition: { var: "clinic_name", contains: "champion", caseInsensitive: true },
+            steps: callThenText("s_call_mountain", "America/Denver", "s_text_mountain", ownerAlertE164)
+          },
           {
             id: "arm_dane",
             label: "Dane Functional Health (Pacific)",
