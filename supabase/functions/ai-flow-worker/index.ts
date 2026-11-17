@@ -52,6 +52,11 @@ import {
   clinicSheetMarkTarget,
   postClinicSheetMark
 } from "../_shared/ai_flows/clinic_sheet_mark.ts";
+import {
+  clinicNameUnresolved,
+  clinicWelcomeEmailAlreadySent,
+  isClinicSheetRun
+} from "../_shared/ai_flows/clinic_welcome_email.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
   contactAliasOrFilter,
@@ -9289,6 +9294,32 @@ async function sendEmailStep(
   if (!LEAD_EMAIL_RE.test(action.to)) {
     appendActionTaken(scope, `skipped email to "${action.to}" (no valid address)`);
     return { kind: "ok", skipped: true, result: { skipped: "invalid_recipient", to: action.to } };
+  }
+  // Clinic welcome email guard: the clinic-sheet flow sends its welcome
+  // letter before the branch that notices a blank clinic name, so a row
+  // that arrived without a clinic name still got the letter with the name
+  // blank. Never send it unresolved, and never send it twice to the same
+  // patient, so a re-run of an early patient does not double-welcome.
+  // Test runs never reach this step (they are simulated earlier); the
+  // testMode check is defense in depth.
+  if (!scope.testMode && isClinicSheetRun(scope.trigger)) {
+    if (clinicNameUnresolved(scope.vars.clinic_name)) {
+      appendActionTaken(scope, "skipped the clinic welcome email (clinic name missing)");
+      return { kind: "ok", skipped: true, result: { skipped: "clinic_name_missing" } };
+    }
+    const alreadySent = await clinicWelcomeEmailAlreadySent(supabase, {
+      businessId: run.business_id,
+      flowId: run.flow_id,
+      phone: typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "",
+      email: action.to
+    });
+    if (alreadySent) {
+      appendActionTaken(
+        scope,
+        `skipped the clinic welcome email to ${action.to} (already sent)`
+      );
+      return { kind: "ok", skipped: true, result: { skipped: "clinic_welcome_already_sent" } };
+    }
   }
   const stale = skipStaleCalendarReminder(
     scope,
