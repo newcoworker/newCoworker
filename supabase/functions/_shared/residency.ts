@@ -215,6 +215,33 @@ export async function edgeIsVpsReadMode(
 }
 
 /**
+ * Strict residency mode: same businesses lookup as edgeResidencyMode, but
+ * a lookup error or a thrown exception throws instead of defaulting to
+ * "supabase". For dedupe guards over residency-purged tables (email_log),
+ * a fail-open default reads the wrong store and reports "not sent" for a
+ * vps tenant, so a duplicate goes out. Callers that need fail-closed
+ * semantics use this and turn the throw into a retry; the inbound paths
+ * keep edgeResidencyMode and its fail-toward-central default.
+ */
+export async function edgeResidencyModeStrict(
+  supabase: ResidencySupabase,
+  businessId: string
+): Promise<EdgeResidencyMode> {
+  const { data, error } = await supabase
+    .from("businesses")
+    .select("data_residency_mode")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (error) {
+    throw new Error(
+      `strict residency mode lookup failed for ${businessId}: ${error.message}`
+    );
+  }
+  const raw = (data as { data_residency_mode?: string } | null)?.data_residency_mode;
+  return raw === "vps" || raw === "dual" ? raw : "supabase";
+}
+
+/**
  * The tenant's CONFIRMED-deployed gateway token.
  *
  * No shared-env fallback, unlike the Rowboat resolver next door. The box's
