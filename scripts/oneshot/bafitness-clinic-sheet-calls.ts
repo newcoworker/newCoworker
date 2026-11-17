@@ -240,20 +240,18 @@ const { data: updated, error: updateErr } = await db
   .from("ai_flows")
   .update({
     definition: next,
-    enabled: true,
-    enabled_changed_at: now,
     updated_at: now,
     edit_source: "oneshot",
     edit_actor: "bafitness-clinic-sheet-calls.ts"
   })
   .eq("id", clinic.id)
   .eq("business_id", BUSINESS_ID)
-  .select("id, enabled");
+  .select("id");
 if (updateErr) {
   console.error(`[oneshot] clinic update failed: ${updateErr.message}`);
   process.exit(1);
 }
-if (!updated || updated.length !== 1 || updated[0].enabled !== true) {
+if (!updated || updated.length !== 1) {
   console.error("[oneshot] clinic update matched no row");
   process.exit(1);
 }
