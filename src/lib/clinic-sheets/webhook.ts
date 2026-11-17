@@ -4,6 +4,8 @@
  * The Apps Script on Brett's spreadsheets posts the row here. This path
  * does not call the Google Sheets API. The minute poll stays as the backup
  * for an edit this push misses, and for the first baseline of a tab.
+ * A spreadsheet id and tab gid outside clinic_sheet_targets is rejected
+ * with a 404 and logged, and nothing is enqueued.
  */
 import { z } from "zod";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
@@ -38,7 +40,6 @@ type ClinicSheetPushResult =
         | {
             skipped: true;
             reason:
-              | "wrong_tab"
               | "columns_unmatched"
               | "not_a_patient"
               | "baseline_pending"
@@ -183,21 +184,25 @@ export async function ingestClinicSheetPush(
       candidate.sheetGid === parsed.data.sheetGid
   );
   if (!target) {
-    if (knownFile) {
-      return { ok: true, data: { skipped: true, reason: "wrong_tab" } };
-    }
     await note(
       log,
       "warn",
       "clinic_sheet_webhook_unknown_sheet",
-      "Clinic sheet webhook rejected an unknown spreadsheet",
+      knownFile
+        ? "Clinic sheet webhook rejected an unknown tab on a known spreadsheet"
+        : "Clinic sheet webhook rejected an unknown spreadsheet",
       {
         spreadsheet_id: parsed.data.spreadsheetId,
         sheet_gid: parsed.data.sheetGid,
         sheet_row: parsed.data.sheetRow
-      }
+      },
+      db
     );
-    return { ok: false, code: "NOT_FOUND", message: "Unknown spreadsheet" };
+    return {
+      ok: false,
+      code: "NOT_FOUND",
+      message: knownFile ? "Unknown spreadsheet tab" : "Unknown spreadsheet"
+    };
   }
 
   const title = (parsed.data.sheetTitle ?? "").trim();
