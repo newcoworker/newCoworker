@@ -36,6 +36,16 @@ const TARGET: ClinicSheetTarget = {
   timezone: "America/New_York"
 };
 
+/** Brand-new Weight Loss Champion target, seeded by the WLC migration. */
+const WLC_TARGET: ClinicSheetTarget = {
+  spreadsheetId: "1OFB7SzjHBk7mxbLjsvGg151kQWiDG5JRfJwLv5VU2AE",
+  sheetGid: 38901107,
+  clinicName: "Weight Loss Champion",
+  require10Day: false,
+  locationId: "loc-wlc",
+  timezone: "America/Denver"
+};
+
 const GRID = [
   ["First Name", "Last Name", "Phone"],
   ["Ada", "Lovelace", "4805550100"]
@@ -543,6 +553,72 @@ describe("pollClinicSheets", () => {
     });
     expect(result.baselined).toBe(1);
     expect(result.enqueued).toBe(0);
+  });
+
+  it("baselines a brand-new Weight Loss Champion tab and calls nobody", async () => {
+    // The first poll of a new target marks every patient already on the
+    // tab as seen, so connecting the sheet never calls the backlog: only
+    // rows added after that first poll reach the flow.
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "New Patients", values: GRID }
+    });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [WLC_TARGET],
+      db: makeDb(state()) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.baselined).toBe(1);
+    expect(result.enqueued).toBe(0);
+    expect(processWebhookFlowEvent).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_baselined",
+        payload: expect.objectContaining({
+          spreadsheet_id: "1OFB7SzjHBk7mxbLjsvGg151kQWiDG5JRfJwLv5VU2AE",
+          sheet_gid: 38901107,
+          clinic_name: "Weight Loss Champion",
+          patients: 1
+        })
+      })
+    );
+  });
+
+  it("hands a Weight Loss Champion row added after the baseline to the flow on the Denver clock", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "New Patients", values: GRID }
+    });
+    const dbState = state({ baseline: true, ready: true });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [WLC_TARGET],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.enqueued).toBe(1);
+    expect(processWebhookFlowEvent).toHaveBeenCalledWith(
+      "d2d421a8-47ef-4a1d-b8af-7e86a02a95f1",
+      expect.objectContaining({
+        source: "clinic_google_sheet",
+        eventId: "clinic-sheet:1OFB7SzjHBk7mxbLjsvGg151kQWiDG5JRfJwLv5VU2AE:+14805550100",
+        data: expect.objectContaining({
+          clinic_name: "Weight Loss Champion",
+          clinic_location_id: "loc-wlc",
+          clinic_timezone: "America/Denver",
+          sheet_spreadsheet_id: "1OFB7SzjHBk7mxbLjsvGg151kQWiDG5JRfJwLv5VU2AE",
+          sheet_gid: 38901107,
+          sheet_tab: "New Patients"
+        })
+      }),
+      expect.anything(),
+      { origin: "internal" }
+    );
   });
 
   it("hands a phone that appears after the baseline to the clinic flow once", async () => {

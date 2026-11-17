@@ -22,7 +22,7 @@ Two paths, and they must stay apart.
    partnership forms ("GLP1 Clinics - Qualified v4") and a patient form
    ("KYP - GLP1 Patients - Manual"). A Zapier post does not create a contact
    by itself. It only starts an enabled webhook flow.
-2. **Clinic Google Sheets.** A reader on our side polls three tabs with the
+2. **Clinic Google Sheets.** A reader on our side polls four tabs with the
    `clinic-sheets` service account. It does not use Zapier or the API key.
    When the welcome email sends, the call finishes, or the patient is texted,
    that same robot writes SENT or X in Sent Welcome Email, Called, or Texted
@@ -34,7 +34,15 @@ Two paths, and they must stay apart.
    source `clinic_google_sheet`. The row needs a first name, a last name,
    and a phone number. The clinic name is added from which sheet it came
    from. Dane Functional Health sends the row only when column G is exactly
-   `10-Day`. The same phone on the same sheet is sent once. Renaming a tab
+   `10-Day`. Weight Loss Champion is the fourth sheet, seeded in
+   `20261117002950_clinic_sheet_weight_loss_champion.sql`: the "New
+   Patients" tab of spreadsheet `1OFB7SzjHBk7mxbLjsvGg151kQWiDG5JRfJwLv5VU2AE`
+   (gid `38901107`), no 10-Day rule, on a `business_locations` row with
+   timezone America/Denver. The first poll of that tab marks every patient
+   already on it as seen and does not call, so only rows added after the
+   seed reach the flow. The push path needs the Apps Script installed in
+   the new spreadsheet too; until then the minute poll is the backup for
+   Weight Loss Champion. The same phone on the same sheet is sent once. Renaming a tab
    does not break the read (the tab is the gid). A new spreadsheet, or a
    renamed name or phone column, does. The read asks for a bounded `A1:Z`
    window, not an open-ended `A:Z`. A remembered tab title is read directly.
@@ -51,7 +59,7 @@ Two paths, and they must stay apart.
    first failed minute in a 15 minute window is a warning. A repeat is an
    error. A poll that read at least one sheet writes an info heartbeat
    (`clinic_sheet_poll_ok`) with row counts, so a quiet stretch is visible
-   without a system error. New rows are also pushed. Each of the three
+   without a system error. New rows are also pushed. Each of the four
    spreadsheets runs `scripts/clinic-sheets/clinic-sheet-webhook.gs`
    (Extensions > Apps Script, one bound project per file). An installable
    onEdit trigger POSTs the edited row to `POST /api/webhooks/clinic-sheet-row`
@@ -76,7 +84,7 @@ Read live: `tsx debug/flow-poll.ts d2d421a8-47ef-4a1d-b8af-7e86a02a95f1`.
 | Lead follow-up (white-glove build) | **off** | Stock webhook SMS ("book a visit"). Created disabled with the account. The owner asked the dashboard chat to delete it on 2026-09-23, then deleted it himself from the AiFlows trash icon at 14:24 UTC. It was restored and enabled the same day before we knew the delete was his. `bafitness-clinic-sheet-calls.ts` turns it back off. Do not enable it: the copy is the stock template, and its customer upsert would also fire the welcome email |
 | GLP-1 Google Sheet Automation | **off** | Not a sheet watcher. Trigger is `contact_created`. It emails `{{vars.lead_email}}` a welcome from Coach Brett Douglas. `{{vars.lead_name.first}}` is a real first-name suffix, so that greeting is fine. It would fire for every new contact, which is why the clinic call flow does not create one. Leave it off |
 | FB Patient + Clinic Quinn call | **on** | Webhook, source `facebook_lead_ads` only. A `check_calendar` step looks 14 days ahead and skips the pitch when the person is already scheduled. Immediate text, then a 7 minute wait for a reply. A clear decline or stop during that wait closes the run and Quinn does not call. If they phone in during that wait, the engine's existing 2 hour pause holds the outbound call. This flow does not add a second wait. Otherwise she calls 09:00-18:00 America/New_York Mon-Fri (`outside: defer`). Texts after 21:00 wait until 09:00. Blank or `none` clinic_type is the patient script (better results from a GLP-1 program). Any other clinic_type is the clinic-owner partnership script. After the call, texts continue for about five days until they book, reply stop / clearly decline, or the last note goes out. An `appointment_booked` goal stops the rest. No email in this flow. No `upsert_customer`. Does not match `clinic_google_sheet` |
-| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends Brett's 10-Day Jumpstart letter from `coachbrett@bafitness.net` (Outlook connection `4c8f27c4-fadf-4d6c-b380-090324a1edb4`). Texts Brett's alert cell that a patient was added, waits 7 minutes, then calls. Dane is Pacific. Other named clinics are Eastern. A blank clinic name or `none` notifies the owner and does not text him or dial. After a missed, unanswered, or failed call, Quinn texts the patient once from the business DID. A booking or a reply stops the rest. After the call, the same follow-up rule as Facebook: continue until booked, a clear decline, or the last note. Does not create a contact. |
+| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends Brett's 10-Day Jumpstart letter from `coachbrett@bafitness.net` (Outlook connection `4c8f27c4-fadf-4d6c-b380-090324a1edb4`). Texts Brett's alert cell that a patient was added, waits 7 minutes, then calls. Dane is Pacific. Other named clinics are Eastern. Weight Loss Champion is seeded with a Denver location row, and the poll hands the flow `clinic_timezone` America/Denver with each row, but the flow still keys its clock off clinic name, so wiring the flow to the location row is a follow-up. A blank clinic name or `none` notifies the owner and does not text him or dial. After a missed, unanswered, or failed call, Quinn texts the patient once from the business DID. A booking or a reply stops the rest. After the call, the same follow-up rule as Facebook: continue until booked, a clear decline, or the last note. Does not create a contact. |
 | BA Fitness Morning Connect | **on** | Calendar `event_start`, 24 hours ahead, then sleeps until 09:00 America/New_York. Fires when the event title contains `Connect` (any casing). The client's first name is the first real word in that title. Email goes out only when the guest has no phone, from Outlook `coachbrett@bafitness.net` (`4c8f27c4-fadf-4d6c-b380-090324a1edb4`). A phone gets a text instead. Both are written as Brett Douglas with BA Fitness. A reply is forwarded by text to the owner's cell. |
 | T3Body Morning Connect | **on** | Same shape as BA Fitness Morning Connect, on the T3 Body Google calendar. Email sends as `brett@t3body.com` (connection `e8c68aa9-ed39-4ca1-a2b1-94c391058af9`) and is signed Brett Douglas with T3 Body. Replies still go to the owner's cell. |
 | Adapted automation (Jersey promo) | **on** | Webhook. Before any booking pitch, `check_calendar` looks 14 days ahead on the calendars the business can read (including `brett.douglas.fitness@gmail.com`) by email, phone, or name. A match skips the outreach. |
