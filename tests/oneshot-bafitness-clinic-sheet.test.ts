@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { BRANCH_ELSE_ARM, chooseBranchArm } from "../supabase/functions/_shared/ai_flows/branching";
@@ -258,6 +261,83 @@ describe("clinic sheet converge targets the flow by id", () => {
     expect(diff.changedStepIds).toEqual([]);
     expect(diff.changedArmIds).toEqual([]);
     expect(applyBlockedByDiff(diff)).toBe(false);
+  });
+
+  it("pins the live 2026-11-17 snapshot: same structure, known copy drift, converge refuses", () => {
+    // Live dump of flow 4ad64fd1, read from prod read-only by the Grok Bot
+    // and relayed as 24 numbered base64 mailbox chunks; reassembled on this
+    // side and verified by sha256 before check-in (59047 bytes, canonical
+    // sorted minified JSON). The fixture is the reference: if prod is edited
+    // again, this test fails until the fixture is re-dumped and re-verified.
+    const raw = readFileSync(
+      join(__dirname, "fixtures", "bafitness-clinic-sheet-live-4ad64fd1-2026-11-17.json"),
+      "utf8"
+    );
+    expect(createHash("sha256").update(raw).digest("hex")).toBe(
+      "fa8f033150775e4d3f4e7ba2690ddbfc2a3777c26568d33487a17c4d82a8f19f"
+    );
+    const live = JSON.parse(raw) as typeof def;
+    expect(() => parseAiFlowDefinition(live)).not.toThrow();
+    expect(live.version).toBe(1);
+
+    // The builder takes the owner alert number as a parameter; read live's
+    // out of the fixture so the comparison is apples-to-apples instead of
+    // flagging the placeholder the other tests use.
+    const liveSteps = live.steps as unknown as Array<{
+      type: string;
+      branches?: Array<{ steps: Array<{ to?: string }> }>;
+    }>;
+    const liveOwner = liveSteps[2]?.branches?.[0]?.steps[0]?.to;
+    expect(liveOwner).toMatch(/^\+[1-9]\d{7,14}$/);
+    const builtForLive = buildBafitnessClinicSheetDefinition({ ownerAlertE164: liveOwner });
+
+    // Trigger and version match; the builder does not emit the HQ options
+    // block, which the step/arm diff below does not cover.
+    expect(live.trigger).toEqual(builtForLive.trigger);
+
+    const diff = diffAiFlowDefinitions(live, builtForLive);
+    // Structure matches exactly: every live step and arm is in the builder
+    // (including the HQ-added arm_wlc, first in s_clinic) and vice versa.
+    expect(diff.removedStepIds).toEqual([]);
+    expect(diff.addedStepIds).toEqual([]);
+    expect(diff.removedArmIds).toEqual([]);
+    expect(diff.addedArmIds).toEqual([]);
+    expect(diff.changedArmIds).toEqual([]);
+    // But the builder does NOT reproduce live byte-for-byte: live carries
+    // hand-edited copy the builder never had (welcome email subject/body,
+    // call persona/voicemail/context templates, SMS bodies — "Brett Douglas
+    // with BA Fitness" wording, no GLP-1 references). Pin exactly which
+    // steps differ so any new drift, in either direction, fails loudly.
+    // Applying the builder over live would rewrite that patient-facing copy,
+    // so converge --apply must refuse: there is no force flag.
+    expect(diff.changedStepIds).toEqual([
+      "s_call_eastern",
+      "s_call_mountain",
+      "s_call_pacific",
+      "s_text_eastern_answered",
+      "s_text_eastern_failed",
+      "s_text_eastern_last",
+      "s_text_eastern_no_answer",
+      "s_text_eastern_not_placed",
+      "s_text_eastern_nudge",
+      "s_text_eastern_transferred",
+      "s_text_mountain_answered",
+      "s_text_mountain_failed",
+      "s_text_mountain_last",
+      "s_text_mountain_no_answer",
+      "s_text_mountain_not_placed",
+      "s_text_mountain_nudge",
+      "s_text_mountain_transferred",
+      "s_text_pacific_answered",
+      "s_text_pacific_failed",
+      "s_text_pacific_last",
+      "s_text_pacific_no_answer",
+      "s_text_pacific_not_placed",
+      "s_text_pacific_nudge",
+      "s_text_pacific_transferred",
+      "s_welcome"
+    ]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
   });
 
   it("blocks apply on a dropped live step and on a changed step body, but not on additions", () => {
