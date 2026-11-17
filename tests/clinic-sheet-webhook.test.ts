@@ -247,15 +247,24 @@ describe("ingestClinicSheetPush", () => {
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
   });
 
-  it("skips another tab on a known spreadsheet", async () => {
+  it("rejects another tab on a known spreadsheet and logs both ids", async () => {
     const log = vi.fn().mockResolvedValue(undefined);
     const result = await push(
       njBody({ spreadsheetId: dane.spreadsheetId, sheetGid: nj.sheetGid }),
       SECRET,
       { log }
     );
-    expect(result).toEqual({ ok: true, data: { skipped: true, reason: "wrong_tab" } });
-    expect(log).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: false, code: "NOT_FOUND", message: "Unknown spreadsheet tab" });
+    expect(log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "warn",
+        event: "clinic_sheet_webhook_unknown_sheet",
+        payload: expect.objectContaining({
+          spreadsheet_id: dane.spreadsheetId,
+          sheet_gid: nj.sheetGid
+        })
+      })
+    );
     expect(processWebhookFlowEvent).not.toHaveBeenCalled();
   });
 
