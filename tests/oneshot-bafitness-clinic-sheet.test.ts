@@ -289,6 +289,7 @@ describe("clinic sheet converge targets the flow by id", () => {
     }>;
     const liveOwner = liveSteps[2]?.branches?.[0]?.steps[0]?.to;
     expect(liveOwner).toMatch(/^\+[1-9]\d{7,14}$/);
+    if (typeof liveOwner !== "string") throw new Error("expected live fixture to carry an owner alert number");
     const builtForLive = buildBafitnessClinicSheetDefinition({ ownerAlertE164: liveOwner });
 
     // Trigger and version match; the builder does not emit the HQ options
