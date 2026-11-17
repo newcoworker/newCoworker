@@ -14,7 +14,12 @@
  *      on a prior run of the same flow for the same phone. The flow's only
  *      send_email step is the welcome email, so scoping the email_log
  *      lookup to this flow id is what makes a row "a clinic welcome
- *      email", on either transport (both log through logFlowEmail).
+ *      email", on either transport (both log through logFlowEmail). The
+ *      address match is case-insensitive (an address is one identity
+ *      however it was typed), and the phone is normalized to E.164 with
+ *      the shared lead-phone helper before the prior-run scan, so a
+ *      re-run carrying the same number formatted differently still finds
+ *      the earlier run.
  *
  * email_log is a residency-purged table, so the lookup goes box-ward for a
  * vps tenant (edgeReadMovedRowsOrNull) and central otherwise; a central
@@ -29,6 +34,8 @@ import {
   edgeReadMovedRowsOrNull,
   edgeResidencyModeStrict
 } from "../residency.ts";
+import { emailIlikePattern } from "../contact_key.ts";
+import { coerceDialableE164 } from "./engine.ts";
 import { isEmptyExtracted } from "./referral_identity.ts";
 
 // Minimal structural client (matches the _shared convention).
@@ -64,7 +71,10 @@ function lookupFailed(table: string): Error {
 /**
  * One email_log existence check, routed box-ward for a vps tenant and
  * central otherwise. A box read that fails answers null, which throws here
- * so the run retries rather than sending on an unknown history.
+ * so the run retries rather than sending on an unknown history. The
+ * address match is case-insensitive: emailIlikePattern escapes the LIKE
+ * wildcards (% and _) so the pattern matches the address literally,
+ * modulo case.
  */
 async function priorWelcomeEmail(
   supabase: AnyClient,
@@ -82,7 +92,7 @@ async function priorWelcomeEmail(
         { column: "direction", op: "eq", value: "outbound" },
         { column: "flow_id", op: "eq", value: flowId },
         "toEmail" in match
-          ? { column: "to_email", op: "eq", value: match.toEmail }
+          ? { column: "to_email", op: "ilike", value: emailIlikePattern(match.toEmail) }
           : { column: "run_id", op: "in", value: match.runIds }
       ],
       limit: 1
@@ -100,7 +110,7 @@ async function priorWelcomeEmail(
     .eq("direction", "outbound")
     .eq("flow_id", flowId);
   if ("toEmail" in match) {
-    query.eq("to_email", match.toEmail);
+    query.ilike("to_email", emailIlikePattern(match.toEmail));
   } else {
     query.in("run_id", match.runIds);
   }
@@ -114,16 +124,23 @@ async function priorWelcomeEmail(
 
 /**
  * True when this business already sent the clinic welcome email to this
- * patient: same flow, outbound, same email address, or sent on a prior run
- * of the same flow for the same phone. An exact address match is enough:
- * a re-run reads the same sheet row, so the address is the same string.
+ * patient: same flow, outbound, same email address (matched
+ * case-insensitively), or sent on a prior run of the same flow for the
+ * same phone. An exact address match is enough: a re-run reads the same
+ * sheet row, so the address is the same string. The phone is normalized
+ * to E.164 with the shared lead-phone helper before the prior-run scan,
+ * so a re-run carrying the same number formatted differently ("(480)
+ * 555-0100" vs "+14805550100") still finds the earlier run. A value the
+ * helper cannot normalize falls back to the raw string, so the match
+ * degrades to the old exact behavior instead of matching nothing.
  */
 export async function clinicWelcomeEmailAlreadySent(
   supabase: AnyClient,
   identity: ClinicWelcomeEmailIdentity
 ): Promise<boolean> {
-  const phone = identity.phone.trim();
+  const rawPhone = identity.phone.trim();
   const email = identity.email.trim();
+  const phone = rawPhone ? (coerceDialableE164(rawPhone) ?? rawPhone) : "";
   if (!phone && !email) return false;
   // Strict mode resolution: the mode lookup must throw on failure, never
   // fall back to central. A fallback would route a vps tenant's email_log

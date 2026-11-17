@@ -32,6 +32,10 @@ class FakeQuery {
     this.ops.push({ method: "eq", args: [column, value] });
     return this;
   }
+  ilike(column: string, value: unknown) {
+    this.ops.push({ method: "ilike", args: [column, value] });
+    return this;
+  }
   filter(column: string, operator: string, value: unknown) {
     this.ops.push({ method: "filter", args: [column, operator, value] });
     return this;
@@ -142,13 +146,13 @@ function tableQueries(db: FakeDb, table: string) {
 
 function expectEmailQuery(
   query: { table: string; ops: Op[] },
-  email: string,
+  emailPattern: string,
   runIds?: string[]
 ) {
   expect(query.table).toBe("email_log");
   const match =
     runIds === undefined
-      ? { method: "eq", args: ["to_email", email] }
+      ? { method: "ilike", args: ["to_email", emailPattern] }
       : { method: "in", args: ["run_id", runIds] };
   expect(query.ops).toEqual([
     { method: "select", args: ["id"] },
@@ -183,7 +187,7 @@ function expectBoxEmailRequest(
       { column: "direction", op: "eq", value: "outbound" },
       { column: "flow_id", op: "eq", value: FLOW },
       "to_email" in match
-        ? { column: "to_email", op: "eq", value: match.to_email }
+        ? { column: "to_email", op: "ilike", value: match.to_email }
         : { column: "run_id", op: "in", value: match.run_id }
     ],
     limit: 1
@@ -240,6 +244,39 @@ describe("clinicWelcomeEmailAlreadySent, central tenant", () => {
     expect(await clinicWelcomeEmailAlreadySent(db, identity())).toBe(true);
     expect(tableQueries(db, "email_log")).toHaveLength(1);
     expectEmailQuery(tableQueries(db, "email_log")[0], EMAIL);
+  });
+
+  it("matches a prior welcome email when the address casing differs", async () => {
+    const db = centralDb({ email_log: [row("email-1")] });
+    expect(
+      await clinicWelcomeEmailAlreadySent(db, identity({ email: "ADA@Example.com" }))
+    ).toBe(true);
+    expect(tableQueries(db, "email_log")).toHaveLength(1);
+    expectEmailQuery(tableQueries(db, "email_log")[0], "ADA@Example.com");
+  });
+
+  it("escapes LIKE wildcards in the address so an underscore cannot match a different address", async () => {
+    const db = centralDb({ email_log: [empty()], ai_flow_runs: [empty()] });
+    expect(
+      await clinicWelcomeEmailAlreadySent(db, identity({ email: "first_last@example.com" }))
+    ).toBe(false);
+    expectEmailQuery(tableQueries(db, "email_log")[0], "first\\_last@example.com");
+  });
+
+  it("normalizes a formatted phone to E.164 before the prior-run scan", async () => {
+    const db = centralDb({ email_log: [empty()], ai_flow_runs: [empty()] });
+    expect(
+      await clinicWelcomeEmailAlreadySent(db, identity({ phone: "(480) 555-0100" }))
+    ).toBe(false);
+    expectRunsQuery(tableQueries(db, "ai_flow_runs")[0], PHONE);
+  });
+
+  it("falls back to the raw phone when it cannot normalize to E.164", async () => {
+    const db = centralDb({ email_log: [empty()], ai_flow_runs: [empty()] });
+    expect(
+      await clinicWelcomeEmailAlreadySent(db, identity({ phone: "not-a-phone" }))
+    ).toBe(false);
+    expectRunsQuery(tableQueries(db, "ai_flow_runs")[0], "not-a-phone");
   });
 
   it("trims the address and phone before matching", async () => {
@@ -374,6 +411,17 @@ describe("clinicWelcomeEmailAlreadySent, vps tenant", () => {
     expect(await clinicWelcomeEmailAlreadySent(db, identity())).toBe(true);
     expect(seen).toHaveLength(1);
     expectBoxEmailRequest(seen[0], { to_email: EMAIL });
+    expect(tableQueries(db, "email_log")).toHaveLength(0);
+  });
+
+  it("matches a prior welcome email by address on the box when the casing differs", async () => {
+    const seen = boxFetch([[{ id: "email-1" }]]);
+    const db = vpsDb();
+    expect(
+      await clinicWelcomeEmailAlreadySent(db, identity({ email: "ADA@Example.com" }))
+    ).toBe(true);
+    expect(seen).toHaveLength(1);
+    expectBoxEmailRequest(seen[0], { to_email: "ADA@Example.com" });
     expect(tableQueries(db, "email_log")).toHaveLength(0);
   });
 
