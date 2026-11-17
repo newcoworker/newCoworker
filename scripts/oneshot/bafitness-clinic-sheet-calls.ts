@@ -6,15 +6,24 @@
  *     stock "book a visit" SMS, which the owner had asked to remove, and the
  *     next Facebook lead would have been texted that line. Enabled is set
  *     false. The definition is left as it is.
- *   - Install (or converge) "Clinic sheet patient call": webhook source
- *     clinic_google_sheet. Welcome email when the row has an address, 7
- *     minute wait, then an AI call inside 09:00-18:00 clinic time. One text
- *     if the call does not connect, and one text if they spoke but did not
- *     book. A Cal.com booking jumps the run to the appointment_booked goal
- *     and skips whatever is left. Dane is Pacific. Every other named
- *     clinic is Eastern. A blank clinic name, or the sentinel "none",
- *     notifies the owner and does not dial. The flow is enabled. It does
- *     not create a contact.
+ *   - Converge the clinic sheet flow onto the live row by id
+ *     (4ad64fd1, "Partnered Clinic New Patient Outreach (Quinn Call +
+ *     Text Automations)"): webhook source clinic_google_sheet. Welcome
+ *     email when the row has an address, 7 minute wait, then an AI call
+ *     inside 09:00-18:00 clinic time. One text if the call does not
+ *     connect, and one text if they spoke but did not book. A Cal.com
+ *     booking jumps the run to the appointment_booked goal and skips
+ *     whatever is left. Dane is Pacific. Every other named clinic is
+ *     Eastern. A blank clinic name, or the sentinel "none", notifies the
+ *     owner and does not dial. The flow is enabled. It does not create
+ *     a contact.
+ *     The script never inserts a flow: if the id is not found for the
+ *     business it fails instead of creating a second enabled flow on the
+ *     same trigger. The dry run prints a definition diff plus the
+ *     current definition as the rollback copy. Read the diff before
+ *     applying: the live row carries hand edits the builder does not
+ *     reproduce (the Weight Loss Champion arm was added directly in HQ
+ *     on 2026-11-16), and an update wipes them.
  *   - Relabel bare `phone` memory facts whose number is the coworker DID
  *     or the forwarded business line, so personal / business / coworker
  *     stop collapsing into one predicate.
@@ -25,10 +34,14 @@
  */
 import { loadEnv } from "../../debug/_shared.ts";
 import {
-  BAFITNESS_CLINIC_FLOW_NAME,
+  BAFITNESS_CLINIC_FLOW_ID,
   BAFITNESS_STOCK_FOLLOWUP_NAME,
   buildBafitnessClinicSheetDefinition
 } from "./bafitness-clinic-sheet-definition.ts";
+import {
+  diffAiFlowDefinitions,
+  formatAiFlowDefinitionDiff
+} from "./_ai-flow-definition-diff.ts";
 
 loadEnv();
 
@@ -94,12 +107,18 @@ if (stockErr) {
 const { data: clinic, error: clinicErr } = await db
   .from("ai_flows")
   .select("id, name, enabled, definition")
+  .eq("id", BAFITNESS_CLINIC_FLOW_ID)
   .eq("business_id", BUSINESS_ID)
-  .eq("name", BAFITNESS_CLINIC_FLOW_NAME)
   .is("deleted_at", null)
   .maybeSingle();
 if (clinicErr) {
   console.error(`[oneshot] clinic flow fetch failed: ${clinicErr.message}`);
+  process.exit(1);
+}
+if (!clinic) {
+  console.error(
+    `[oneshot] clinic flow ${BAFITNESS_CLINIC_FLOW_ID} not found for business ${BUSINESS_ID} (deleted or never created). This script never inserts a flow: check the id and the business, do not re-create it by name.`
+  );
   process.exit(1);
 }
 
@@ -148,17 +167,22 @@ for (const fact of phoneFacts ?? []) {
   else if (forward10 && key === forward10) relabel.push({ id: fact.id, predicate: "business_phone" });
 }
 
+const definitionDiff = diffAiFlowDefinitions(clinic.definition, next);
 console.log(
   `[oneshot] stock follow-up ${stock ? `${stock.id} enabled=${stock.enabled}` : "not found"}`
 );
 console.log(
-  `[oneshot] clinic call ${clinic ? `${clinic.id} enabled=${clinic.enabled} (will converge)` : "will insert, enabled"}`
+  `[oneshot] clinic call ${clinic.id} "${clinic.name}" enabled=${clinic.enabled} (will converge)`
 );
 console.log(`[oneshot] phone facts to relabel: ${relabel.length}`);
-if (clinic) {
-  console.log("[oneshot] CURRENT clinic definition (rollback copy):");
-  console.log(JSON.stringify(clinic.definition));
+console.log(formatAiFlowDefinitionDiff(definitionDiff));
+if (definitionDiff.removedStepIds.length > 0 || definitionDiff.removedArmIds.length > 0) {
+  console.log(
+    "[oneshot] WARNING: the new definition drops steps or branch arms that exist live. Read the CURRENT definition below before applying: a live-only arm (for example a hand edit in HQ) is wiped by an update."
+  );
 }
+console.log("[oneshot] CURRENT clinic definition (rollback copy):");
+console.log(JSON.stringify(clinic.definition));
 console.log("[oneshot] NEW clinic definition:");
 console.log(JSON.stringify(next));
 
@@ -196,50 +220,29 @@ if (stock?.enabled) {
   console.log("[oneshot] stock follow-up already off or absent");
 }
 
-let clinicId = clinic?.id as string | undefined;
-if (clinic) {
-  const { data: updated, error: updateErr } = await db
-    .from("ai_flows")
-    .update({
-      definition: next,
-      enabled: true,
-      enabled_changed_at: now,
-      updated_at: now,
-      edit_source: "oneshot",
-      edit_actor: "bafitness-clinic-sheet-calls.ts"
-    })
-    .eq("id", clinic.id)
-    .eq("business_id", BUSINESS_ID)
-    .select("id, enabled");
-  if (updateErr) {
-    console.error(`[oneshot] clinic update failed: ${updateErr.message}`);
-    process.exit(1);
-  }
-  if (!updated || updated.length !== 1 || updated[0].enabled !== true) {
-    console.error("[oneshot] clinic update matched no row");
-    process.exit(1);
-  }
-} else {
-  const { data: inserted, error: insertErr } = await db
-    .from("ai_flows")
-    .insert({
-      business_id: BUSINESS_ID,
-      name: BAFITNESS_CLINIC_FLOW_NAME,
-      enabled: true,
-      definition: next,
-      enabled_changed_at: now,
-      updated_at: now,
-      edit_source: "oneshot",
-      edit_actor: "bafitness-clinic-sheet-calls.ts"
-    })
-    .select("id, enabled");
-  if (insertErr || !inserted || inserted.length !== 1 || inserted[0].enabled !== true) {
-    console.error(`[oneshot] clinic insert failed: ${insertErr?.message ?? "no row"}`);
-    process.exit(1);
-  }
-  clinicId = inserted[0].id;
-  console.log(`[oneshot] inserted ${clinicId}`);
+const clinicId = clinic.id;
+const { data: updated, error: updateErr } = await db
+  .from("ai_flows")
+  .update({
+    definition: next,
+    enabled: true,
+    enabled_changed_at: now,
+    updated_at: now,
+    edit_source: "oneshot",
+    edit_actor: "bafitness-clinic-sheet-calls.ts"
+  })
+  .eq("id", clinic.id)
+  .eq("business_id", BUSINESS_ID)
+  .select("id, enabled");
+if (updateErr) {
+  console.error(`[oneshot] clinic update failed: ${updateErr.message}`);
+  process.exit(1);
 }
+if (!updated || updated.length !== 1 || updated[0].enabled !== true) {
+  console.error("[oneshot] clinic update matched no row");
+  process.exit(1);
+}
+console.log(`[oneshot] updated ${clinic.id}`);
 
 for (const fact of relabel) {
   const { data: changed, error: relabelErr } = await db
@@ -261,7 +264,8 @@ await recordOneshotApplied(db, {
   details: {
     stockFlowId: stock?.id ?? null,
     stockDisabled: Boolean(stock?.enabled),
-    clinicFlowId: clinicId ?? null,
+    clinicFlowId: clinicId,
+    clinicFlowName: clinic.name,
     phoneFactsRelabeled: relabel.length
   }
 });

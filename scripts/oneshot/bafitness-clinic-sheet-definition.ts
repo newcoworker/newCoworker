@@ -23,7 +23,16 @@
  */
 import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
 
-export const BAFITNESS_CLINIC_FLOW_NAME = "Clinic sheet patient call";
+/**
+ * Id of the live clinic sheet flow (BA Fitness). The id is the only
+ * authority for targeting the flow: the live row was renamed in HQ to
+ * "Partnered Clinic New Patient Outreach (Quinn Call + Text Automations)"
+ * and no row by the old name ("Clinic sheet patient call") exists, so a
+ * name lookup misses and the old converge inserted a second enabled flow.
+ * The old name constant was deleted with the lookup; the name lives on
+ * only in prose, here and in the dossier.
+ */
+export const BAFITNESS_CLINIC_FLOW_ID = "4ad64fd1-b99b-4e57-bea9-1e1e6f6d41c4";
 export const BAFITNESS_STOCK_FOLLOWUP_NAME = "Lead follow-up (white-glove build)";
 export const BAFITNESS_CLINIC_SOURCE = "clinic_google_sheet";
 export const BAFITNESS_BOOKING_URL =

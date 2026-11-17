@@ -5,10 +5,15 @@ import { evaluateStepCondition } from "../supabase/functions/_shared/ai_flows/en
 import {
   BAFITNESS_BOOKING_URL,
   BAFITNESS_CALL_DELAY_MINUTES,
+  BAFITNESS_CLINIC_FLOW_ID,
   BAFITNESS_CLINIC_SOURCE,
   BAFITNESS_WELCOME_FROM_CONNECTION_ID,
   buildBafitnessClinicSheetDefinition
 } from "../scripts/oneshot/bafitness-clinic-sheet-definition";
+import {
+  diffAiFlowDefinitions,
+  formatAiFlowDefinitionDiff
+} from "../scripts/oneshot/_ai-flow-definition-diff";
 
 describe("BA Fitness clinic sheet call", () => {
   const OWNER = "+15555550100";
@@ -140,5 +145,87 @@ describe("evaluateStepCondition blank", () => {
     expect(
       evaluateStepCondition({ var: "clinic_name", blank: true }, { vars: { clinic_name: "Eros Vitality" } })
     ).toBe(false);
+  });
+});
+
+describe("clinic sheet converge targets the flow by id", () => {
+  const OWNER = "+15555550100";
+  const def = buildBafitnessClinicSheetDefinition({ ownerAlertE164: OWNER });
+
+  it("pins the live flow id", () => {
+    expect(BAFITNESS_CLINIC_FLOW_ID).toBe("4ad64fd1-b99b-4e57-bea9-1e1e6f6d41c4");
+    expect(BAFITNESS_CLINIC_FLOW_ID).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
+  });
+
+  function clone() {
+    return JSON.parse(JSON.stringify(def)) as typeof def;
+  }
+
+  function clinicBranch(definition: typeof def) {
+    const branch = definition.steps[2];
+    if (branch.type !== "branch") throw new Error("expected s_clinic to be a branch step");
+    return branch;
+  }
+
+  it("reports no diff for identical definitions", () => {
+    const diff = diffAiFlowDefinitions(def, clone());
+    expect(diff).toEqual({
+      removedStepIds: [],
+      addedStepIds: [],
+      removedArmIds: [],
+      addedArmIds: []
+    });
+    expect(formatAiFlowDefinitionDiff(diff)).toBe(
+      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 arm(s) added, 0 arm(s) removed"
+    );
+  });
+
+  it("flags a live-only branch arm as removed, like the HQ-added Weight Loss Champion arm", () => {
+    const live = clone();
+    clinicBranch(live).branches.push({
+      id: "arm_wlc",
+      label: "Weight Loss Champion (Mountain)",
+      condition: { var: "clinic_name", contains: "champion", caseInsensitive: true },
+      steps: []
+    });
+    const diff = diffAiFlowDefinitions(live, def);
+    expect(diff.removedArmIds).toEqual(["arm_wlc"]);
+    expect(diff.removedStepIds).toEqual([]);
+    expect(diff.addedStepIds).toEqual([]);
+    expect(diff.addedArmIds).toEqual([]);
+    const formatted = formatAiFlowDefinitionDiff(diff);
+    expect(formatted).toContain("1 arm(s) removed");
+    expect(formatted).toContain("arm_wlc");
+  });
+
+  it("flags steps added by the new definition and steps nested inside arms", () => {
+    const withExtra = clone();
+    withExtra.steps.push({ id: "s_extra", type: "notify_owner", message: "extra" } as never);
+    expect(diffAiFlowDefinitions(def, withExtra).addedStepIds).toEqual(["s_extra"]);
+
+    const pruned = clone();
+    const branch = clinicBranch(pruned);
+    const firstNested = branch.branches[0].steps[0];
+    if (!firstNested) throw new Error("expected a nested step in the Dane arm");
+    const nestedId = firstNested.id;
+    branch.branches[0].steps = branch.branches[0].steps.slice(1);
+    expect(diffAiFlowDefinitions(def, pruned).removedStepIds).toEqual([nestedId]);
+  });
+
+  it("treats unparseable definitions as empty instead of throwing", () => {
+    expect(diffAiFlowDefinitions(null, undefined)).toEqual({
+      removedStepIds: [],
+      addedStepIds: [],
+      removedArmIds: [],
+      addedArmIds: []
+    });
+    expect(diffAiFlowDefinitions({ steps: "not-an-array" }, { steps: [] })).toEqual({
+      removedStepIds: [],
+      addedStepIds: [],
+      removedArmIds: [],
+      addedArmIds: []
+    });
   });
 });
