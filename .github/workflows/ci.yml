@@ -492,18 +492,47 @@ jobs:
             TARGET_FLAG=""
             echo "target=preview" >> "$GITHUB_OUTPUT"
           fi
-          URL=$(npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" | tail -1)
+          # Capture stdout and stderr separately. Piping straight to tail
+          # masks the CLI exit code, and a blocked deployment (Vercel
+          # "commit author doesn't have access") prints an error and no URL
+          # while the step still reports success, so validate the URL.
+          npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" > /tmp/vercel-deploy-stdout.txt 2> /tmp/vercel-deploy-stderr.txt
+          URL=$(tail -1 /tmp/vercel-deploy-stdout.txt)
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Deployed: $URL"
-          echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
-          echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+          case "$URL" in
+            https://*)
+              echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
+              echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              {
+                echo "### Vercel deployment failed"
+                echo "The deploy produced no URL. CLI stdout:"
+                echo '```'
+                cat /tmp/vercel-deploy-stdout.txt
+                echo '```'
+                echo "CLI stderr:"
+                echo '```'
+                cat /tmp/vercel-deploy-stderr.txt
+                echo '```'
+                echo "Known cause: Vercel blocking the build with \"the commit author doesn't have access to this team\". See https://vercel.com/docs/deployments/troubleshoot-project-collaboration#team-configuration."
+              } >> "$GITHUB_STEP_SUMMARY"
+              if [ "${{ env.MAIN_DEPLOY }}" = "true" ]; then
+                echo "::error::Vercel production deploy produced no URL; see the step summary for the CLI output."
+                exit 1
+              fi
+              echo "::warning::Vercel preview deploy produced no URL; skipping the preview comment."
+              ;;
+          esac
 
       # The git integration's bot comment is gone with auto-deploys; keep the
       # preview URL discoverable with one sticky (edited-in-place) PR comment.
       - name: Comment preview URL on the PR
         if: >-
           github.event_name == 'pull_request' &&
-          github.event.pull_request.user.login != 'dependabot[bot]'
+          github.event.pull_request.user.login != 'dependabot[bot]' &&
+          steps.deploy.outputs.url != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
