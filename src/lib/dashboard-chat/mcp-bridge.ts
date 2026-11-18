@@ -402,6 +402,16 @@ function toGeminiDeclaration(def: McpToolDef): GeminiFunctionDeclaration {
   const required = ((sanitized.required as string[]) ?? []).filter(
     (key) => key !== "business_id" && key in properties
   );
+  // A tool whose only parameter was the pinned business_id takes no
+  // arguments: omit `parameters` entirely. An empty
+  // `parameters: { type: "object", properties: {} }` makes Gemini 400 the
+  // follow-up turn (see GeminiFunctionDeclaration in gemini-chat.ts).
+  if (Object.keys(properties).length === 0) {
+    return {
+      name: def.name,
+      description: BRIDGE_DESCRIPTION_OVERRIDES[def.name] ?? def.description
+    };
+  }
   return {
     name: def.name,
     description: BRIDGE_DESCRIPTION_OVERRIDES[def.name] ?? def.description,

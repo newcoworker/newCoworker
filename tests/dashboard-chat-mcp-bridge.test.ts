@@ -222,10 +222,13 @@ describe("declarations", () => {
       }
     };
     for (const decl of mcpBridgeDeclarations(allGates(true), "owner")) {
+      expect(decl.description.length).toBeGreaterThan(40);
+      // Zero-arg tools omit `parameters` entirely: an empty `properties: {}`
+      // makes Gemini 400 the follow-up turn (see GeminiFunctionDeclaration).
+      if (decl.parameters === undefined) continue;
       expect(decl.parameters.type).toBe("object");
       expect(Object.keys(decl.parameters.properties)).not.toContain("business_id");
       expect(decl.parameters.required ?? []).not.toContain("business_id");
-      expect(decl.description.length).toBeGreaterThan(40);
       for (const [pk, pv] of Object.entries(decl.parameters.properties)) {
         walk(pv, `${decl.name}.${pk}`);
       }
@@ -255,14 +258,14 @@ describe("declarations", () => {
       "owner",
       { tools: [def] }
     );
-    const props = decl.parameters.properties as Record<string, Record<string, unknown>>;
+    const props = decl.parameters!.properties as Record<string, Record<string, unknown>>;
     expect(props.day.nullable).toBe(true);
     expect(props.day.type).toBe("object");
     expect(props.day.description).toBe("null closes the day");
     expect(props.mode.enum).toEqual(["fast"]);
     expect(props.tags.items).toMatchObject({ enum: ["a", "b"] });
     expect(props.choice.anyOf).toEqual([{ type: "string" }, { type: "number" }]);
-    expect(decl.parameters.required).toEqual(["day", "mode"]);
+    expect(decl.parameters!.required).toEqual(["day", "mode"]);
   });
 
   it("drops a required business_id from the declaration like an optional one", () => {
@@ -280,8 +283,28 @@ describe("declarations", () => {
       "owner",
       { tools: [def] }
     );
-    expect(Object.keys(decl.parameters.properties)).toEqual(["topic"]);
-    expect(decl.parameters.required).toEqual(["topic"]);
+    expect(Object.keys(decl.parameters!.properties)).toEqual(["topic"]);
+    expect(decl.parameters!.required).toEqual(["topic"]);
+  });
+
+  it("omits parameters entirely when business_id was the only parameter", () => {
+    const def = defineMcpTool({
+      name: "get_business",
+      title: "Fake taking no arguments",
+      description:
+        "Covers the zero-arg case: an empty properties object makes Gemini 400 the follow-up turn, so the declaration must carry no parameters at all.",
+      annotations: TOOL_BEHAVIOR.readLocal,
+      outputSchema: z.object({ ok: z.boolean() }),
+      schema: { business_id: z.string().uuid() },
+      handler: async () => ({ ok: true })
+    });
+    const [decl] = mcpBridgeDeclarations(
+      { ...allGates(false), read_business_data: true },
+      "owner",
+      { tools: [def] }
+    );
+    expect(decl.parameters).toBeUndefined();
+    expect("parameters" in decl).toBe(false);
   });
 
   it("the sanitizer guards non-object nodes and preserves multi-arm unions", () => {
@@ -584,7 +607,7 @@ describe("executeMcpBridgeTool", () => {
       "Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
     );
     expect(decl?.description).not.toContain("Call claim_lead");
-    expect(decl?.parameters.properties).not.toHaveProperty("owner_employee_id");
+    expect(decl?.parameters!.properties).not.toHaveProperty("owner_employee_id");
   });
 
   it("fails closed for names outside the bridged set", async () => {

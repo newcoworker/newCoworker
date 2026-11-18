@@ -926,7 +926,7 @@ describe("calendar_search_events", () => {
     expect(customer?.description).toMatch(/Pass their email, phone, or name/);
     expect(customer?.description).toMatch(/at least 3 letters/);
     expect(customer?.description).not.toMatch(/attendee names and emails/);
-    const props = customer?.parameters.properties as {
+    const props = customer?.parameters!.properties as {
       name?: { description?: string };
       phone?: { description?: string };
     };
@@ -1213,6 +1213,15 @@ describe("list_aiflows / run_aiflow", () => {
       definition: { trigger: { channel: "calendar" } }
     }
   ] as never[];
+
+  it("declares list_aiflows with no parameters at all", () => {
+    // Zero-arg tools must omit `parameters`: an empty `properties: {}`
+    // makes Gemini 400 the follow-up turn (see GeminiFunctionDeclaration).
+    const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "list_aiflows");
+    expect(decl).toBeDefined();
+    expect(decl?.parameters).toBeUndefined();
+    expect("parameters" in (decl ?? {})).toBe(false);
+  });
 
   it("lists flows with human trigger summaries and the offer-options note", async () => {
     const deps = happyDeps({ listFlows: vi.fn(async () => FLOWS) as never });
@@ -1711,6 +1720,15 @@ vi.mock("@/lib/custom-tables/tool-handlers", async (importOriginal) => {
 });
 
 describe("custom table tools (inline dispatch)", () => {
+  it("declares custom_table_list with no parameters at all", () => {
+    // Zero-arg tools must omit `parameters`: an empty `properties: {}`
+    // makes Gemini 400 the follow-up turn (see GeminiFunctionDeclaration).
+    const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "custom_table_list");
+    expect(decl).toBeDefined();
+    expect(decl?.parameters).toBeUndefined();
+    expect("parameters" in (decl ?? {})).toBe(false);
+  });
+
   const CASES = [
     ["custom_table_list", {}, "customTableListTool"],
     ["custom_table_find_rows", { table: "Properties" }, "customTableFindRowsTool"],
