@@ -153,6 +153,40 @@ export async function waitForExpectedText(page, text, timeoutMs = EXPECT_TEXT_TI
     return false;
   }
 }
+
+/**
+ * How long a forEachLink sweep waits for the first list row to attach before
+ * it snapshots the list.
+ *
+ * Why this exists: on 2026-11-18 Amy Laidlaw's "Clever Update Leads" flow
+ * opened the portal through Chris's interstitial magic link, landed on the
+ * right list page (the run's finalUrl proved it), and still posted 0 of 25:
+ * settlePage passes once the loading shell has >40 chars of text, and
+ * performForEach then snapshots `querySelectorAll` synchronously, before
+ * React hydrates the InfiniteList. The same run a week earlier via the direct
+ * portal URL posted 25 of 25. A click's appear wait (CLICK_TEXT_APPEAR_MS)
+ * already covers this class of bug for actions; the list snapshot had no
+ * equivalent. Same 15s budget, same best-effort shape: a list that genuinely
+ * has no rows still reports 0 items instead of hanging.
+ */
+export const FOREACH_LINK_APPEAR_MS = Number(
+  process.env.AIFLOW_FOREACH_LINK_APPEAR_MS ?? 15_000
+);
+
+/**
+ * Wait for the first element matching a forEachLink selector to attach to the
+ * DOM. Returns true when at least one row appeared, false on timeout; never
+ * throws. "Attached", not "visible": the snapshot only reads hrefs out of the
+ * DOM, and a row below the fold is attached long before it is visible.
+ */
+export async function waitForForEachLinks(page, selector, timeoutMs = FOREACH_LINK_APPEAR_MS) {
+  try {
+    await page.locator(selector).first().waitFor({ state: "attached", timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
 export const ACTION_KINDS = new Set([
   "click_text",
   "click_selector",

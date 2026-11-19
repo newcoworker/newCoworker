@@ -18,6 +18,8 @@ import {
   CLOSE_ICON_RE,
   MAX_FOREACH_ITEMS,
   capForEachList,
+  waitForForEachLinks,
+  FOREACH_LINK_APPEAR_MS,
   optionalTargetPresent,
   CLICK_TEXT_APPEAR_MS,
   isHomeLightContactBrowse,
@@ -779,6 +781,77 @@ describe("capForEachList", () => {
 
   it("handles an empty list without inventing a note", () => {
     expect(capForEachList([])).toEqual({ kept: [], remaining: 0, capNote: null });
+  });
+});
+
+/**
+ * forEachLink appear wait (2026-11-18): Amy Laidlaw's "Clever Update Leads"
+ * flow opened the portal through an interstitial magic link, landed on the
+ * right list page, and still posted 0 of 25. settlePage passes once the
+ * loading shell has text, and the sweep's snapshot is a single synchronous
+ * querySelectorAll, so it ran before React hydrated the InfiniteList. The
+ * same run a week earlier via the direct portal URL posted 25 of 25. The
+ * sweep must wait for the first row to attach before it snapshots, the same
+ * 15s appear budget a click already gets, best effort so a genuinely empty
+ * list still reports 0 items instead of hanging.
+ */
+describe("waitForForEachLinks", () => {
+  const SEL = 'section[data-sentry-component="InfiniteList"] a.clickable-card';
+
+  function forEachStubPage(opts: { attached: boolean; timeoutMs?: number }) {
+    const calls: { selector?: string; state?: string; timeout?: number }[] = [];
+    const locator = {
+      first: () => locator,
+      waitFor: async (w: { state: string; timeout: number }) => {
+        calls.push({ selector: undefined, state: w.state, timeout: w.timeout });
+        if (!opts.attached) throw new Error("waiting for locator to be attached");
+      }
+    };
+    const page = {
+      locator: (selector: string) => {
+        calls.push({ selector });
+        return locator;
+      }
+    };
+    return { page, calls };
+  }
+
+  it("waits for the first row to attach and reports it appeared", async () => {
+    const { page, calls } = forEachStubPage({ attached: true });
+    expect(await waitForForEachLinks(page as never, SEL, 5000)).toBe(true);
+    expect(calls.map((c) => c.selector).filter(Boolean)).toEqual([SEL]);
+    const waited = calls.find((c) => c.state);
+    expect(waited?.state).toBe("attached");
+    expect(waited?.timeout).toBe(5000);
+  });
+
+  it("reports false, never throws, when the row never attaches", async () => {
+    const { page } = forEachStubPage({ attached: false });
+    expect(await waitForForEachLinks(page as never, SEL, 10)).toBe(false);
+  });
+
+  it("defaults to the same 15s appear budget a click gets", () => {
+    expect(FOREACH_LINK_APPEAR_MS).toBe(CLICK_TEXT_APPEAR_MS);
+    expect(FOREACH_LINK_APPEAR_MS).toBeGreaterThanOrEqual(15_000);
+  });
+
+  it("the sweep waits before it snapshots the list", () => {
+    // server.mjs calls app.listen at import time and exports nothing, so the
+    // wiring is pinned by source, like the dry-run structural test below:
+    // performForEach must wait for the rows BEFORE the querySelectorAll that
+    // collects them, never after.
+    const server = readFileSync(
+      new URL("../vps/aiflow-render/server.mjs", import.meta.url),
+      "utf8"
+    );
+    const start = server.indexOf("async function performForEach(");
+    expect(start).toBeGreaterThan(-1);
+    const body = server.slice(start, server.indexOf("\nasync function", start + 10));
+    const waitAt = body.indexOf("waitForForEachLinks(page, forEachLink)");
+    const snapshotAt = body.indexOf("page.evaluate(");
+    expect(waitAt).toBeGreaterThan(-1);
+    expect(snapshotAt).toBeGreaterThan(-1);
+    expect(waitAt).toBeLessThan(snapshotAt);
   });
 });
 

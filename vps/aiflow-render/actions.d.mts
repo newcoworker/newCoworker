@@ -51,6 +51,7 @@ export function capForEachList(hrefs: string[]): {
   capNote: string | null;
 };
 export const CLICK_TEXT_APPEAR_MS: number;
+export const FOREACH_LINK_APPEAR_MS: number;
 export const CHECK_TOTAL_APPEAR_MS: number;
 export const CLICK_TEXT_APPEAR_POLL_MS: number;
 export const EXPECT_TEXT_TIMEOUT_MS: number;
@@ -209,6 +210,11 @@ export function runAction(
 export function waitForExpectedText(
   page: RenderPage,
   text: unknown,
+  timeoutMs?: number
+): Promise<boolean>;
+export function waitForForEachLinks(
+  page: RenderPage,
+  selector: string,
   timeoutMs?: number
 ): Promise<boolean>;
 

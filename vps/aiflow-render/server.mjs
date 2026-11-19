@@ -103,6 +103,7 @@ import {
   performActions,
   referralIdFromRequest,
   waitForExpectedText,
+  waitForForEachLinks,
   checkActions,
   dismissBlockingOverlays,
   dismissReferralExchangeAnnouncements
@@ -746,6 +747,12 @@ async function capturePageSource(page) {
  * a weekly bulk update shouldn't stop because one lead's page changed.
  */
 async function performForEach(page, forEachLink, actions, matchNames) {
+  // The snapshot below is a single synchronous querySelectorAll: on a
+  // hydrating SPA it runs before the rows exist and reports 0 items on a page
+  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). Wait for the
+  // first row to attach first; best effort, so a genuinely empty list still
+  // snapshots to 0 exactly as before.
+  await waitForForEachLinks(page, forEachLink);
   let hrefs = [];
   try {
     hrefs = await page.evaluate(
