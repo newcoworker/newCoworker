@@ -302,16 +302,12 @@ async function evaluateAiFlows(
       atMs: Number.isFinite(atMs) ? atMs : current.nowMs
     });
   }
-  // Fold the current inbound into the loaded rows. The webhook persists
-  // the job BEFORE evaluation so a sibling "text then link" webhook 35ms
-  // later can see it. When the just-persisted row already carries the
-  // current text, buildCorrelationMessages stamps that row at the
-  // evaluation instant instead of appending a second copy: its created_at
-  // trails nowMs by the persist-then-eval gap, and a 0-minute correlation
-  // window would otherwise drop it and evaluate an empty window (Clever
-  // Cue Text, 122 missed LIVE TRANSFER texts). The stamp never
-  // double-counts: the text appears once, last, exactly as an append
-  // would place it.
+  // Fold the current inbound into the loaded rows. The webhook persists the job BEFORE evaluation so a sibling
+  // "text then link" webhook 35ms later can see it. When the just-persisted row already carries the current
+  // text, buildCorrelationMessages stamps that row at the evaluation instant instead of appending a second
+  // copy: its created_at trails nowMs by the persist-then-eval gap, and a 0-minute correlation window would
+  // otherwise drop it and evaluate an empty window (Clever Cue Text, 122 missed LIVE TRANSFER texts). The
+  // stamp never double-counts: the text appears once, last, exactly as an append would place it.
   const correlated = buildCorrelationMessages({
     messages,
     current: { text: current.text, from: current.from },

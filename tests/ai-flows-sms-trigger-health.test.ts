@@ -41,6 +41,7 @@ function healthDb(opts: {
 }) {
   const from = vi.fn((table: string) => {
     const eqs: [string, unknown][] = [];
+    const ins: [string, unknown][] = [];
     const builder: Record<string, unknown> = {};
     builder.select = vi.fn(() => builder);
     builder.eq = vi.fn((col: string, v: unknown) => {
@@ -48,7 +49,10 @@ function healthDb(opts: {
       return builder;
     });
     builder.is = vi.fn(() => builder);
-    builder.in = vi.fn(() => builder);
+    builder.in = vi.fn((col: string, v: unknown) => {
+      ins.push([col, v]);
+      return builder;
+    });
     builder.gte = vi.fn(() => builder);
     builder.order = vi.fn(() => builder);
     builder.limit = vi.fn(() => builder);
@@ -59,8 +63,23 @@ function healthDb(opts: {
       let result: Result = { data: [], error: null };
       if (table === "ai_flows") result = opts.flows;
       else if (table === "sms_inbound_jobs") result = byBiz(opts.jobsByBusiness);
-      else if (table === "ai_flow_runs") result = byBiz(opts.runsByBusiness);
-      else if (table === "system_logs") result = byBiz(opts.stateByBusiness);
+      else if (table === "ai_flow_runs") {
+        // The runs query filters by flow_id, not business_id. Resolve the
+        // business through the flows rows so a per-business stub still
+        // answers for the right tenant.
+        const flowIds = ins.find(([c]) => c === "flow_id")?.[1];
+        const ids = Array.isArray(flowIds) ? flowIds : [];
+        const flowRows = (
+          Array.isArray(opts.flows.data) ? opts.flows.data : []
+        ) as Array<{ id?: unknown; business_id?: unknown }>;
+        const runBiz = ids
+          .map((id) => flowRows.find((f) => f.id === id)?.business_id)
+          .find((b): b is string => typeof b === "string");
+        result = (runBiz ? opts.runsByBusiness?.[runBiz] : undefined) ?? {
+          data: [],
+          error: null
+        };
+      } else if (table === "system_logs") result = byBiz(opts.stateByBusiness);
       return Promise.resolve(result).then(onF, onR);
     };
     return builder;
