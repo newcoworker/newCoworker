@@ -102,6 +102,61 @@ installed. Drop the pin, the folder, and both `install-links` lines when
   (a leftover row fails the watch as stale, same ratchet as the audit
   allowlist). Dependabot does not bump `overrides`, so this waitlist is
   the signal.
+
+## TypeScript 7 side-by-side aliases (not overrides)
+
+PR #2285 (Nov 20, 2026) adopts TypeScript 7 through the side-by-side setup
+the TypeScript team documents in the TS 7 announcement ("Running
+Side-by-Side with TypeScript 6.0"):
+
+- `typescript: npm:@typescript/typescript6@^6.0.2` is the TS 6 API. Every
+  tool that imports the `typescript` package gets TS 6: typescript-eslint
+  8.61.1 hard-errors on TS 7 ("typescript-eslint does not support TS 7.0",
+  tracking typescript-eslint#10940 for TS 7.1 support), and
+  `tests/helpers/residency-read-scan.ts` uses the compiler API
+  (`createSourceFile`, `isFunctionDeclaration`, and friends), which TS 7
+  does not ship at all. A scoped `overrides` entry keyed on
+  `typescript-eslint` was tried first and does not work: npm dedupes the
+  peer dependency onto the hoisted copy and marks it invalid instead of
+  installing the nested TS 6 copy, so lint still throws. Do not re-add it.
+- `@typescript/native: npm:typescript@^7.0.2` is the native TS 7 compiler.
+  It provides the `tsc` binary, so `npx tsc --noEmit` and the CI typecheck
+  job run TS 7, while `tsc6` stays available from the compat package.
+
+Dependabot cannot see the aliases (dependabot-core#15847), so it never
+opens update PRs for either entry and never flags the switch back. The
+flip-back is watched instead: `.github/unpatched-release-watch.json` has
+a row for `@typescript/native` with `registryPackage: typescript` and
+`minRelease: 7.1.0`. The Monday watch workflow fires when npm has 7.1.0
+while the lockfile is still on 7.0.2. Delete the row in the same PR that
+flips the alias back. `scripts/unpatched-release-watch.mjs` documents the
+`registryPackage` field.
+
+Two things the first version of this PR carried did not survive the
+rebase onto main. Regenerating the lockfile from main's lock kept
+typescript-eslint at 8.61.1 instead of the 8.73.0 bump the first
+regeneration picked up: 8.73.0 adds an experimental TS 7.1 backend that
+this setup does not need, and the bump was an artifact of re-resolving
+the tree, not a requirement. The same regeneration dropped the
+`eslint-config-next/node_modules/@typescript/native` 7.1.0-dev nightly
+entry that 8.73.0's typescript-estree declares as an optional peer.
+typescript-estree 8.61.1 does not declare that peer, the nightly was
+never installed by `npm ci`, and
+`tests/typescript-side-by-side.test.ts` fails the PR if either the bump
+or the nightly comes back.
+
+One install quirk: `npm ci` links `node_modules/.bin/tsc` from
+`@typescript/native` (TS 7), but a plain `npm install` has been observed
+linking it from `@typescript/old` (TS 6) instead, because both packages
+provide a `tsc` binary. Prefer `npm ci`, and if `tsc --version` ever
+reports 6.0.3, reinstall with `npm ci` before trusting a typecheck.
+
+**Temporary.** When typescript-eslint supports TS 7.1 and the scan helper
+moves to the new TS 7 API, flip `typescript` back to real TypeScript,
+drop `@typescript/native`, and delete this section in the same PR.
+`tests/typescript-side-by-side.test.ts` pins both halves of the setup and
+fails the PR if either drifts.
+
 ## Sub-tree overrides
 
 The sub-trees carry their own `overrides` in their own `package.json` files.
