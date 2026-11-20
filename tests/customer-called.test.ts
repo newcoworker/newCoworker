@@ -458,6 +458,138 @@ describe("pauseLeadAutomationOnCall", () => {
     err.mockRestore();
   });
 
+  it("lead-pursuit scope: null flow data and a malformed definition fail open toward pausing (D1)", async () => {
+    const queuedRow = {
+      id: "q1",
+      flow_id: "f1",
+      context: { vars: { lead_phone: CALLER } },
+      earliest_claim_at: null,
+      revision: 2
+    };
+    // The ai_flows read returns null data with no error: the loop runs
+    // over an empty list and the run is paused anyway.
+    const nullData = makeDb([
+      { data: [queuedRow], error: null },
+      { data: null, error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await pauseLeadAutomationOnCall(nullData.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 1,
+      tagged: true
+    });
+
+    // The flow row exists but its definition has no steps array: it
+    // cannot be scoped, so the run is paused rather than skipped.
+    const malformed = makeDb([
+      { data: [queuedRow], error: null },
+      { data: [{ id: "f1", definition: { version: 1 } }], error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await pauseLeadAutomationOnCall(malformed.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 1,
+      tagged: true
+    });
+  });
+
+  it("revision race: a re-read error gives up without a second update (D2)", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db, calls } = makeDb([
+      {
+        data: [
+          {
+            id: "q1",
+            flow_id: "f1",
+            context: { vars: { lead_phone: CALLER } },
+            earliest_claim_at: null,
+            revision: 5
+          }
+        ],
+        error: null
+      },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }]
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null }, // first defer update loses the revision race
+      { data: null, error: { message: "re-read down" } }, // re-read fails
+      { data: [], error: null } // no parked waits
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    expect(calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs")).toHaveLength(1);
+    err.mockRestore();
+  });
+
+  it("revision race: a null fresh context re-applies with empty vars (D2)", async () => {
+    // The worker's newer context can be null (the run was re-queued
+    // without one): the stamp still lands, on empty vars, and the
+    // second update does not resurrect the stale context.
+    const { db, calls } = makeDb([
+      {
+        data: [
+          {
+            id: "q1",
+            flow_id: "f1",
+            context: { vars: { lead_phone: CALLER, stale_var: "old" } },
+            earliest_claim_at: null,
+            revision: 5
+          }
+        ],
+        error: null
+      },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }]
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null }, // first defer update loses the revision race
+      {
+        data: { id: "q1", context: null, earliest_claim_at: null, revision: 6, status: "queued" },
+        error: null
+      },
+      { data: [{ id: "q1" }], error: null }, // re-applied update lands
+      { data: [], error: null }, // no parked waits
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
+    const runUpdates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(runUpdates).toHaveLength(2);
+    const secondCtx = (runUpdates[1].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(secondCtx.vars).toEqual({
+      [CUSTOMER_CALLED_AT_VAR]: new Date(NOW).toISOString(),
+      [CUSTOMER_CALLED_FROM_VAR]: CALLER
+    });
+  });
+
   it("skips the defer update entirely when every queued run already sleeps past the window", async () => {
     const { db, calls } = makeDb([
       {
@@ -960,6 +1092,28 @@ describe("flowIsLeadPursuit", () => {
               { id: "arm", condition: { var: "intent_1", equals: "declined" }, steps: [] }
             ],
             else: [{ id: "c", type: "place_ai_call", phoneVar: "lead_phone" }]
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("skips a malformed arm in the branches array instead of throwing", () => {
+    expect(
+      flowIsLeadPursuit(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              null,
+              {
+                id: "arm",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone" }]
+              }
+            ],
+            else: []
           }
         ])
       )
