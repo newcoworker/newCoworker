@@ -40,6 +40,28 @@ function rootAndWorkerNpmBlock(yml: string): string {
   return match![0];
 }
 
+function postalMimeGroupBody(yml: string): string {
+  // The postal-mime group's own block only: cut at the next group key
+  // (6-space `name:`). The old slice ran through minor-and-patch, so it
+  // also covered the vitest group, and a `group-by` moved onto vitest kept
+  // this guard green (Bugbot #2282). Group keys sit at 6 spaces; the
+  // settings inside a group (group-by, patterns, update-types) at 8.
+  const block = rootAndWorkerNpmBlock(yml);
+  const groups = /groups:\n([\s\S]*?)(?:\n    ignore:|\n    [a-z]|\n  - |\n$)/.exec(block);
+  expect(groups, "the shared npm entry must declare groups").not.toBeNull();
+  const body = groups![1];
+  const keys = [...body.matchAll(/^      ([a-z][a-z0-9-]*):/gm)];
+  const postal = keys.find((key) => key[1] === "postal-mime");
+  expect(postal, "groups must include a postal-mime: group").toBeDefined();
+  const start = postal!.index!;
+  const next = keys.find((key) => key.index! > start);
+  // Drop the trailing comment run that introduces the next group, so the
+  // slice is the postal-mime group's own settings only.
+  return body
+    .slice(start, next?.index)
+    .replace(/(?:^|\n)(?:[ \t]*#[^\n]*\n?)+$/, "");
+}
+
 describe("postal-mime stays on one version and one Dependabot PR", () => {
   const rootLock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as Lock;
   const workerLock = JSON.parse(
@@ -77,7 +99,7 @@ describe("postal-mime stays on one version and one Dependabot PR", () => {
       postalIdx,
       "the postal-mime group must sit above minor-and-patch so it wins the first-match assignment"
     ).toBeLessThan(catchAllIdx);
-    const postalGroup = body.slice(postalIdx, catchAllIdx);
+    const postalGroup = postalMimeGroupBody(yml);
     expect(postalGroup).toContain("group-by: dependency-name");
     expect(postalGroup).toContain('"postal-mime"');
     expect(
@@ -87,5 +109,19 @@ describe("postal-mime stays on one version and one Dependabot PR", () => {
     const catchAll = body.slice(catchAllIdx);
     expect(catchAll).toContain("exclude-patterns:");
     expect(catchAll).toContain('"postal-mime"');
+  });
+
+  it("does not let a setting on another group satisfy the postal-mime guard", () => {
+    // Move group-by off postal-mime and onto the vitest group: the guard
+    // must go red, because the postal-mime block itself no longer has it.
+    // The pre-fix slice covered vitest too, so this tampered config passed.
+    const tampered = yml
+      .replace("      postal-mime:\n        group-by: dependency-name\n", "      postal-mime:\n")
+      .replace(
+        "      vitest:\n        patterns:\n",
+        "      vitest:\n        group-by: dependency-name\n        patterns:\n"
+      );
+    expect(tampered, "the tampered fixture must actually move group-by").not.toBe(yml);
+    expect(postalMimeGroupBody(tampered)).not.toContain("group-by: dependency-name");
   });
 });
