@@ -773,6 +773,7 @@ describe("continueAfterCadenceSend", () => {
     connected: false,
     humanReplied: false,
     optedOut: false,
+    pausedUntilMs: 0,
     leadName: "Ada"
   };
 
