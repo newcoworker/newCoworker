@@ -4,6 +4,7 @@ import {
   applyStandardLeadHeader,
   canonicalLeadType,
   hasLeadContext,
+  isPlaceholderAddress,
   readCanonicalLeadType,
   readLeadAddress,
   restoreShownOwnerAddress,
@@ -115,6 +116,15 @@ describe("applyStandardLeadHeader", () => {
 });
 
 describe("placeholder addresses and garbled sources", () => {
+  it("names the placeholder addresses the composer drops", () => {
+    expect(isPlaceholderAddress("the area")).toBe(true);
+    expect(isPlaceholderAddress("in the area")).toBe(true);
+    expect(isPlaceholderAddress("none")).toBe(true);
+    expect(isPlaceholderAddress("")).toBe(true);
+    expect(isPlaceholderAddress("72 Farnsworth Drive, Mesa AZ 85209")).toBe(false);
+    expect(isPlaceholderAddress("Mesa, AZ 85209")).toBe(false);
+  });
+
   it("treats 'the area' as no address at all", () => {
     // The model writes "the area" into a captured address when it has no
     // street. The summary must leave the line out, never print it.

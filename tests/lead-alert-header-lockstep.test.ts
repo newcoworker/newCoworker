@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { applyStandardLeadHeader as shared } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
-import { applyStandardLeadHeader as bridge } from "../vps/voice-bridge/src/lead-alert-header";
+import {
+  applyStandardLeadHeader as shared,
+  isPlaceholderAddress as sharedIsPlaceholder
+} from "../supabase/functions/_shared/ai_flows/lead_alert_header";
+import {
+  applyStandardLeadHeader as bridge,
+  isPlaceholderAddress as bridgeIsPlaceholder
+} from "../vps/voice-bridge/src/lead-alert-header";
 
 const FIXTURES: {
   body: string;
@@ -69,6 +75,12 @@ describe("voice-bridge lead alert header lockstep", () => {
       expect(fn("New lead", { lead_phone: "+14805550123" }, { omitUnknownLeadType: true })).toBe(
         "Lead type: Unknown\nNew lead"
       );
+    }
+  });
+
+  it("agrees on which addresses are placeholders in both copies", () => {
+    for (const value of ["the area", "in the area", "none", "", "72 Farnsworth Drive"]) {
+      expect(bridgeIsPlaceholder(value)).toBe(sharedIsPlaceholder(value));
     }
   });
 });
