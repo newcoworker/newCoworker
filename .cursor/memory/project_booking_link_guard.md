@@ -58,3 +58,16 @@ booking-context path and needs the same treatment plus a redeploy.
 Acuity's server-side listing narrows by email when known, the same
 different-email blindness as Calendly detail mode had, and needs the
 same unscoped retry.
+
+Rework, NCPO review Nov 20 2026: the first version broke Calendly
+reschedules and replaced the whole reply with the acknowledgement. The
+guard now skips when the current turn asks to reschedule, cancel, or
+change (inboundAsksToChangeBooking plus a "change my appointment"
+pattern), asks for an additional booking ("another", "second", "for my
+wife/husband/kid"), or the reply's only link is a per-booking
+reschedule or cancel link (Calendly /reschedulings/ or /cancellations/,
+Cal.com /booking/, Acuity schedule.php with action=appt). When it
+fires it strips only the booking-nudge sentences and keeps the rest,
+falling back to the acknowledgement only when nothing is left. The
+"I already booked" claim branch runs the link check too, on the
+bookings it already fetched, so a link no longer slips out there.
