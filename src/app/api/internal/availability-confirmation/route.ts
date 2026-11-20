@@ -27,6 +27,10 @@ const bodySchema = z.object({
   // blank means no booking lookup, the previous behavior.
   customerPhone: z.string().trim().max(64).nullish(),
   customerEmail: z.string().trim().max(254).nullish(),
+  // The current turn on its own, when the caller builds customerText
+  // from history: the paste detector runs on this, never on an earlier
+  // turn's pasted schedule.
+  currentTurnText: z.string().max(16_000).nullish(),
   // Who the reply goes to. The box chat worker passes "owner" for
   // dashboard owner-chat jobs: owner chat never fires the "lead accepted
   // a time" alert, and a pasted staff schedule never runs the check.
@@ -46,6 +50,7 @@ export async function POST(request: Request): Promise<Response> {
       timezone: body.timezone ?? undefined,
       ...(body.customerPhone ? { customerPhone: body.customerPhone } : {}),
       ...(body.customerEmail ? { customerEmail: body.customerEmail } : {}),
+      ...(body.currentTurnText ? { currentTurnText: body.currentTurnText } : {}),
       ...(body.audience ? { audience: body.audience } : {})
     });
     return successResponse(result);

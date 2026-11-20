@@ -62,17 +62,40 @@ const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)
 /** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
 const SHIFT_RANGE_RE =
   /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b\d{1,2}(?::[0-5]\d)?\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i;
+/** Global twin of SHIFT_RANGE_RE, for counting ranges in a turn. */
+const SHIFT_RANGE_RE_G = new RegExp(SHIFT_RANGE_RE.source, "gi");
+/** A weekday label ("Mon", "Tuesday"): a schedule listing names days. */
+const DAY_LABEL_RE =
+  /\b(?:Mon|Monday|Tue|Tues|Tuesday|Wed|Wednesday|Thu|Thur|Thurs|Thursday|Fri|Friday|Sat|Saturday|Sun|Sunday)\b/i;
 
 /**
  * True when an owner turn pastes staff schedules instead of naming one
- * slot: a shift range, or two or more distinct clocks. A paste names
- * many times, never the one specific time the check is for (JBB
+ * slot: two or more shift ranges, one range plus other clock times, a
+ * range in a multi-line message or next to a day label, or two or more
+ * distinct clocks with no range at all. A single window on one line
+ * ("2-3pm works for Dave") is one specific time, not a paste, so it
+ * still runs through the check. A bare day label or a multi-line
+ * message naming one specific time ("Monday 5pm works for Dave") is
+ * likewise still checked: the day and line signals only gate the
+ * single-range case, they never skip a check on their own (JBB
  * Healthcare, Nov 2026). A bare "9-5" with no meridiem is not counted:
  * it also reads as a date range, and the multi-clock rule covers the
  * usual pasted form.
  */
 function ownerTurnPastesSchedule(text: string): boolean {
-  if (SHIFT_RANGE_RE.test(text)) return true;
+  const ranges = [...text.matchAll(SHIFT_RANGE_RE_G)];
+  if (ranges.length >= 2) return true;
+  if (ranges.length === 1) {
+    const [range] = ranges;
+    const rangeText = range[0];
+    const rangeIndex = range.index ?? 0;
+    const withoutRange =
+      text.slice(0, rangeIndex) + " " + text.slice(rangeIndex + rangeText.length);
+    if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
+    if (DAY_LABEL_RE.test(text)) return true;
+    if (text.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
+    return false;
+  }
   const clocks = new Set(
     (text.match(CLOCK_WITH_MERIDIAN_RE) ?? []).map((clock) =>
       clock.toLowerCase().replace(/\s+/g, "")
@@ -342,6 +365,15 @@ export async function guardOutgoingTimeConfirmation(
     customerPhone?: string | null;
     customerEmail?: string | null;
     /**
+     * The current turn on its own, when the caller knows it. The box
+     * chat worker builds customerText from the whole history, so it
+     * passes the owner's current turn separately: the paste detector
+     * runs on this, never on an earlier turn's pasted schedule. When
+     * absent, the whole customerText is the turn, which is what the
+     * inline owner chat already passes.
+     */
+    currentTurnText?: string | null;
+    /**
      * Who the reply goes to. "owner" is dashboard owner chat: the reply
      * is owner-facing, so a rewrite never fires the "lead accepted a
      * time" alert, and a pasted staff schedule never runs the check.
@@ -419,11 +451,14 @@ export async function guardOutgoingTimeConfirmation(
   }
   // Owner chat is not a lead turn: a pasted staff schedule names many
   // times, never one specific slot, so the check never runs on it (JBB
-  // Healthcare, Nov 2026). The paste spans lines, so it is read off the
-  // whole message, not just the current turn. A genuine single-clock
-  // operational ask ("Tell Dave that 5pm works for him") still runs
-  // through the check.
-  if (args.audience === "owner" && ownerTurnPastesSchedule(args.customerText)) {
+  // Healthcare, Nov 2026). The detector reads the current owner turn
+  // only: the worker builds customerText from the whole history, so a
+  // paste from an earlier turn must not suppress the check on this
+  // turn ("tell Dave 5pm works"). A genuine single-clock operational
+  // ask ("Tell Dave that 5pm works for him") still runs through the
+  // check.
+  const pasteSource = args.currentTurnText ?? args.customerText;
+  if (args.audience === "owner" && ownerTurnPastesSchedule(pasteSource)) {
     const result = { reply: args.reply, rewritten: false, reason: "owner_schedule_paste" };
     logDecision(result, bookingLookup);
     return result;

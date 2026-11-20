@@ -168,4 +168,122 @@ describe("availability guard default dependencies", () => {
     expect(findSlots).not.toHaveBeenCalled();
     expect(notifyTeam).not.toHaveBeenCalled();
   });
+
+  it("checks the current owner turn even when history pasted a schedule", async () => {
+    // Bugbot thread PRRT_kwDOOKLE_c66JK0k: the worker builds
+    // customerText from the whole history, so a paste from an earlier
+    // turn suppressed the check on this turn. The detector now runs on
+    // the current turn the worker passes separately.
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const history =
+      "Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: `${history}\nTell Dave that 5pm works for him`,
+        currentTurnText: "Tell Dave that 5pm works for him",
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(findSlots).toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("owner_schedule_paste");
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
+  it("still skips the check when the current owner turn itself pastes schedules", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const paste =
+      "Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "Yes, that time works for the team.",
+        customerText: `Tell Dave that 5pm works for him\n${paste}`,
+        currentTurnText: paste,
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("owner_schedule_paste");
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
+  it("still checks a single window in an owner turn", async () => {
+    // Bugbot thread PRRT_kwDOOKLE_c66JK0w: "2-3pm works for Dave" is
+    // one specific time, not a schedule paste.
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: "2-3pm works for Dave",
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(findSlots).toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("owner_schedule_paste");
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
+  it("still checks a day label naming one specific time", async () => {
+    // "Monday 5pm works for Dave" names one slot: the day label only
+    // gates the single-range case, it never skips a check on its own.
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: "Monday 5pm works for Dave",
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(findSlots).toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("owner_schedule_paste");
+  });
+
+  it.each([
+    ["two ranges", "2-3pm and 4-5pm work for Dave"],
+    ["a range plus another clock", "Ana 2-3pm, Ben 5pm"],
+    ["a range next to a day label", "Mon: 2-3pm works for Dave"],
+    ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?"]
+  ])("still skips the check for %s", async (_label, customerText) => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText,
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("owner_schedule_paste");
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
 });

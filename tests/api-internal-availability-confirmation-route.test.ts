@@ -91,6 +91,32 @@ describe("api/internal/availability-confirmation route", () => {
     });
   });
 
+  it("forwards the current turn for the paste detector", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "You're booked for 5pm PST.",
+      rewritten: false,
+      reason: "verified_open"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: "Here are the staff schedules:\nMon: Ana 9am-5pm\nTell Dave that 5pm works for him",
+        currentTurnText: "Tell Dave that 5pm works for him",
+        audience: "owner"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "That time works for Dave, you are booked for 5pm PST.",
+      customerText: "Here are the staff schedules:\nMon: Ana 9am-5pm\nTell Dave that 5pm works for him",
+      timezone: undefined,
+      currentTurnText: "Tell Dave that 5pm works for him",
+      audience: "owner"
+    });
+  });
+
   it("omits blank lead identities instead of passing empty keys", async () => {
     vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
       reply: "You're booked for 5pm PST.",

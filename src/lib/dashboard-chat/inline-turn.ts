@@ -1440,6 +1440,7 @@ export async function runInlineChatTurn(
           businessId: args.businessId,
           reply: fallback,
           customerText: args.userMessage,
+          currentTurnText: args.userMessage,
           audience: "owner"
         })
       ).reply;

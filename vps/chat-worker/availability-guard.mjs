@@ -3,7 +3,11 @@
  *
  * The worker cannot import the TypeScript module, so this is a superset:
  * when it returns true the worker asks /api/internal/availability-confirmation
- * and, if that call fails, replaces the reply with UNVERIFIED_TIME_REPLY.
+ * and, if that call fails, replaces the reply with UNVERIFIED_TIME_REPLY,
+ * except when the current owner turn pastes a staff schedule: that reply
+ * passes through untouched, because the canonical guard would pass it
+ * too and denying it during an outage is the JBB Healthcare false
+ * denial all over again.
  * tests/availability-confirmation.test.ts pins the sentence
  * and requires every confirming fixture to trip this predicate.
  */
@@ -22,6 +26,51 @@ const CLOCK_RE =
 
 /** A time the sentence itself identifies: "the/that/this/your time". */
 const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
+
+/** A clock with a meridiem marker ("9am", "10:30 PM"). */
+const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/gi;
+/** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
+const SHIFT_RANGE_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b\d{1,2}(?::[0-5]\d)?\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i;
+/** A weekday label ("Mon", "Tuesday"): a schedule listing names days. */
+const DAY_LABEL_RE =
+  /\b(?:Mon|Monday|Tue|Tues|Tuesday|Wed|Wednesday|Thu|Thur|Thurs|Thursday|Fri|Friday|Sat|Saturday|Sun|Sunday)\b/i;
+
+/**
+ * Mirror of the canonical guard's ownerTurnPastesSchedule: true when an
+ * owner turn pastes staff schedules instead of naming one slot. Two or
+ * more shift ranges, one range plus other clock times, a range in a
+ * multi-line message or next to a day label, or two or more distinct
+ * clocks with no range at all. A single window on one line ("2-3pm
+ * works for Dave") is one specific time, not a paste. The worker uses
+ * this only when the platform cannot answer, so a pasted schedule is
+ * never denied as an unverified time during an outage; when the
+ * platform answers, the canonical guard decides.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function ownerTurnPastesSchedule(text) {
+  const source = String(text ?? "");
+  const ranges = [...source.matchAll(new RegExp(SHIFT_RANGE_RE.source, "gi"))];
+  if (ranges.length >= 2) return true;
+  if (ranges.length === 1) {
+    const [range] = ranges;
+    const rangeText = range[0];
+    const rangeIndex = range.index ?? 0;
+    const withoutRange =
+      source.slice(0, rangeIndex) + " " + source.slice(rangeIndex + rangeText.length);
+    if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
+    if (DAY_LABEL_RE.test(source)) return true;
+    if (source.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
+    return false;
+  }
+  const clocks = new Set(
+    (source.match(CLOCK_WITH_MERIDIAN_RE) ?? []).map((clock) =>
+      clock.toLowerCase().replace(/\s+/g, "")
+    )
+  );
+  return clocks.size > 1;
+}
 
 /** Mirrors the canonical guard's reschedule-intent pattern. */
 const RESCHEDULE_RE =

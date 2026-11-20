@@ -24,6 +24,7 @@ import {
 import {
   customerContextFromMessages,
   mightConfirmTime,
+  ownerTurnPastesSchedule,
   UNVERIFIED_TIME_REPLY as workerReply
 } from "../vps/chat-worker/availability-guard.mjs";
 import {
@@ -1707,5 +1708,34 @@ describe("calendar-check regression: calendar requests, reschedule intents, owne
     expect(reschedule.rewritten).toBe(false);
     expect(findSlots).not.toHaveBeenCalled();
     expect(notifyTeam).not.toHaveBeenCalled();
+  });
+});
+
+describe("box worker owner paste detector (outage fallback)", () => {
+  // Mirror of the canonical guard's ownerTurnPastesSchedule: the worker
+  // applies it only when the platform cannot answer, so a pasted
+  // schedule is never denied as an unverified time during an outage.
+  // A single window is one specific time, not a paste.
+  it.each([
+    ["a single window", "2-3pm works for Dave", false],
+    ["a single clock", "Tell Dave that 5pm works for him", false],
+    ["a day label naming one time", "Monday 5pm works for Dave", false],
+    ["no clocks at all", "Tell Dave that works for him", false],
+    ["two ranges", "2-3pm and 4-5pm work for Dave", true],
+    ["a range plus another clock", "Ana 2-3pm, Ben 5pm", true],
+    ["a range next to a day label", "Mon: 2-3pm works for Dave", true],
+    ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?", true],
+    [
+      "a multi-line paste",
+      "Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?",
+      true
+    ],
+    [
+      "a multi-line list",
+      "Staff this week:\nMon: Ana 9am, Ben 10am\nTue: Ana 9am, Ben 10am\nAre we covered?",
+      true
+    ]
+  ])("%s", (_label, text, expected) => {
+    expect(ownerTurnPastesSchedule(text)).toBe(expected);
   });
 });
