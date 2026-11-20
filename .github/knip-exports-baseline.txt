@@ -746,8 +746,8 @@ src/lib/dashboard-chat/memory-capture.ts :: extractExistingBullets
 src/lib/dashboard-chat/memory-capture.ts :: fitBulletsToPayload
 src/lib/dashboard-chat/memory-capture.ts :: normalizeBullets
 src/lib/dashboard-chat/memory-capture.ts :: parseMemoryExtraction
+src/lib/dashboard-chat/routing.ts :: AI_BUDGET_EXHAUSTED_MESSAGE
 src/lib/dashboard-chat/routing.ts :: ATTACHMENT_NOT_CONFIGURED_MESSAGE
-src/lib/dashboard-chat/routing.ts :: ATTACHMENT_OVER_BUDGET_MESSAGE
 src/lib/dashboard-chat/summarizer.ts :: SUMMARY_INTERVAL
 src/lib/dashboard-chat/summarizer.ts :: SUMMARY_MAX_CHARS
 src/lib/dashboard-chat/summarizer.ts :: SUMMARY_TAIL_KEEP
