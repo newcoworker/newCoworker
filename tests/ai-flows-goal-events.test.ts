@@ -272,6 +272,32 @@ describe("applyGoalEvent", () => {
     expect(upserts[0].args[1]).toEqual({ onConflict: "run_id,step_index" });
   });
 
+  it("a pause-on-response flow still ends on signup: the tag jump is not blocked by the pause", async () => {
+    const steps = [sms("s0"), sms("s1"), goal("g1", [{ kind: "tag_added", tag: "Signed up" }])];
+    const { db } = makeDb([
+      { data: [runRow({ current_step: 1 })], error: null },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps,
+              options: { pauseOnResponse: { days: 5 } }
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }, // jump update landed
+      { data: null, error: null } // skip upsert for s1
+    ]);
+    expect(
+      await applyGoalEvent(db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
+    ).toEqual({ jumpedRuns: 1 });
+  });
+
   it("awaiting_reply runs get waiting_reply.result and the wait marker stamped", async () => {
     const steps = [sms("s0"), goal("g1", [{ kind: "appointment_booked" }])];
     const { db, calls } = makeDb([

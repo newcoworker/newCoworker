@@ -103,6 +103,12 @@ describe("FLOW_COMPILE_SYSTEM_PROMPT", () => {
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("allowReentry");
   });
 
+  it("documents pause on response as the resume-after-reply option", () => {
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("pauseOnResponse");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("then resume at the next pending step");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("pauses the cadence for 5 days");
+  });
+
   it("teaches a trunk goal that stops follow-ups when the lead signs up or books", () => {
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"label":"Signed up or booked"');
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('{"kind":"tag_added","tag":"Signed up"}');

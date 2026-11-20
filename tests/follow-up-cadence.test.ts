@@ -22,10 +22,14 @@ import {
   decideFollowUp,
   defaultFirstWeekCadence,
   emptyCadenceState,
+  pauseOnResponseDays,
   readCadenceState,
+  readResponsePauseMs,
+  responsePauseUntilMs,
   usableEmail,
   usablePhone,
   writeCadenceState,
+  writeResponsePauseMs,
   type CadenceFacts,
   type CadenceRuntimeState,
   type LeadFollowUpCadence
@@ -52,6 +56,7 @@ function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
     connected: false,
     humanReplied: false,
     optedOut: false,
+    pausedUntilMs: 0,
     leadName: "Sam",
     ...over
   };
@@ -537,6 +542,104 @@ describe("decideFollowUp", () => {
       facts: facts({ hasPhone: false })
     });
     expect(done).toMatchObject({ action: "done", reason: "complete" });
+  });
+});
+
+describe("pause on response", () => {
+  const cadence = hqDecayCadence();
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // One touch already sent, the next (an email) is pending.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+
+  it("defers while the pause runs, without advancing or resending", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: anchor + 24 * 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: pausedUntil
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+    expect(decision.state.smsCount).toBe(1);
+  });
+
+  it("a live pause beats the reply check: the reply defers, it does not end the series", () => {
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: anchor + 24 * 60 * 60_000,
+        humanReplied: true,
+        pausedUntilMs: anchor + 5 * 24 * 60 * 60_000
+      })
+    });
+    expect(decision).toMatchObject({ action: "defer", reason: "paused" });
+  });
+
+  it("pushes a pause that ends in quiet hours to the morning resume", () => {
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: Date.parse("2026-06-16T04:00:00.000Z"),
+        pausedUntilMs: Date.parse("2026-06-16T05:00:00.000Z")
+      })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: Date.parse("2026-06-16T15:00:00.000Z")
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+  });
+
+  it("resumes at the next pending step once the pause ends, with the same idempotency key", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: pausedUntil + 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain(SIGNUP);
+    expect(resumed.state.index).toBe(2);
+    // The resumed touch keeps the key it would have had with no pause, so
+    // a retry after the resume cannot send it twice.
+    expect(cadenceIdempotencySuffix(sentOne(), resumed)).toBe("t1");
+  });
+
+  it("an expired pause with no reply since is the same as no pause", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: pausedUntil + 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(decision.action).toBe("send_email");
+  });
+
+  it("round-trips the pause var and validates the days", () => {
+    const vars: Record<string, unknown> = {};
+    expect(readResponsePauseMs(vars)).toBe(0);
+    writeResponsePauseMs(vars, anchor + 5 * 24 * 60 * 60_000);
+    expect(readResponsePauseMs(vars)).toBe(anchor + 5 * 24 * 60 * 60_000);
+    expect(responsePauseUntilMs(anchor, 5)).toBe(anchor + 5 * 24 * 60 * 60_000);
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 5 } })).toBe(5);
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 0 } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 31 } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: "5" } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: "5" })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: null })).toBeNull();
+    expect(pauseOnResponseDays({ stopOnResponse: true })).toBeNull();
+    expect(pauseOnResponseDays(undefined)).toBeNull();
   });
 });
 
