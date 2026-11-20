@@ -16,18 +16,43 @@ multi-ecosystem-groups:
       interval: weekly
 
 updates:
-  # Root Next.js app
+  # Root Next.js app + the Cloudflare email worker, in ONE npm entry so a
+  # dependency both trees share can be grouped across directories (see the
+  # postal-mime group below). Dependabot forbids the same directory in two
+  # entries, so the two trees cannot stay separate entries and still share
+  # a group. Without group-by, the groups below still open one PR per
+  # directory, exactly as the two separate entries did; only postal-mime
+  # is folded across both trees.
   - package-ecosystem: npm
-    directory: "/"
+    directories:
+      - "/"
+      - "/cloudflare/email-worker"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    # 5 per tree, as the two separate entries had before the merge.
+    open-pull-requests-limit: 10
     groups:
+      # postal-mime is imported by the root admin deploy code
+      # (src/lib/admin/email-worker-deploy.ts) AND by the worker itself
+      # (cloudflare/email-worker/src/index.ts); the two lockfiles must
+      # ship the same version (tests/postal-mime-lockstep.test.ts). The
+      # root minor-and-patch group and the email-worker group used to bump
+      # it alone (#2128/#2126, then #2279 root-only vs #2276 worker-only),
+      # and each half-bumped PR failed the pin test until the other side
+      # landed, deadlocking automerge. group-by: dependency-name folds one
+      # postal-mime bump across both directories into a single PR. Keep it
+      # first so it wins the first-match assignment, and keep postal-mime
+      # out of minor-and-patch below. No update-types: a major must move
+      # both trees together too.
+      postal-mime:
+        group-by: dependency-name
+        patterns:
+          - "postal-mime"
       # vitest, @vitest/coverage-v8, and @vitest/ui peer an exact vitest
       # version of each other. Separate major PRs (#1819, #1820, #1821)
       # each failed `npm ci` with ERESOLVE because Dependabot shipped one
       # package on 5 and left the other two on 4. This group has no
-      # update-types, so majors ride it too. Keep it first in `groups`
+      # update-types, so majors ride it too. Keep it above minor-and-patch
       # so a package matching two groups is assigned here, and exclude
       # these names from the catch-all below so a specificity quirk
       # cannot steal the minor/patch half. Do NOT fold them back into
@@ -42,6 +67,7 @@ updates:
         exclude-patterns:
           - "vitest"
           - "@vitest/*"
+          - "postal-mime"
     ignore:
       # @napi-rs/wasm-runtime 1.2.0 peers @emnapi/core@^2.0.0-alpha.3 while
       # root optionalDependencies still pin @emnapi/core to the 1.x line, so
@@ -49,14 +75,6 @@ updates:
       # PR #1007). Unignore once the @emnapi 2.x line is stable and can be
       # adopted together.
       - dependency-name: "@napi-rs/wasm-runtime"
-
-  - package-ecosystem: npm
-    directory: "/cloudflare/email-worker"
-    schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: "/vps/llm-router"
