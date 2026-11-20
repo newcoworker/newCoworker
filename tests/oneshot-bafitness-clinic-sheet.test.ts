@@ -225,10 +225,13 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedArmIds: [],
       addedArmIds: [],
       changedStepIds: [],
-      changedArmIds: []
+      changedArmIds: [],
+      reorderedStepIds: [],
+      reorderedArmIds: [],
+      changedTopLevelFields: []
     });
     expect(formatAiFlowDefinitionDiff(diff)).toBe(
-      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed"
+      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 step(s) reordered, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed, 0 arm(s) reordered, 0 top-level field(s) changed"
     );
     expect(applyBlockedByDiff(diff)).toBe(false);
   });
@@ -319,12 +322,15 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedArmIds: [],
       addedArmIds: [],
       changedStepIds: [],
-      changedArmIds: []
+      changedArmIds: [],
+      reorderedStepIds: [],
+      reorderedArmIds: [],
+      changedTopLevelFields: []
     });
     expect(diffIsEmpty(diff)).toBe(true);
     expect(applyBlockedByDiff(diff)).toBe(false);
     expect(formatAiFlowDefinitionDiff(diff)).toBe(
-      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed"
+      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 step(s) reordered, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed, 0 arm(s) reordered, 0 top-level field(s) changed"
     );
   });
 
@@ -410,6 +416,113 @@ describe("clinic sheet converge targets the flow by id", () => {
     expect(diffAiFlowDefinitions(def, pruned).removedStepIds).toEqual([nestedId]);
   });
 
+  it("flags reordered branch arms and blocks apply", () => {
+    // Arm order decides which arm wins: arm_wlc must stay before arm_dane
+    // (first match is taken), so a swap is a change even though the arm set
+    // is the same. A reordered list reports every id in it.
+    const reordered = clone();
+    clinicBranch(reordered).branches.reverse();
+    const diff = diffAiFlowDefinitions(def, reordered);
+    expect(diff.reorderedArmIds).toEqual(["arm_dane", "arm_missing", "arm_none", "arm_wlc"]);
+    expect(diff.removedArmIds).toEqual([]);
+    expect(diff.addedArmIds).toEqual([]);
+    expect(diff.changedArmIds).toEqual([]);
+    expect(diff.reorderedStepIds).toEqual([]);
+    expect(diff.changedTopLevelFields).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+    expect(formatAiFlowDefinitionDiff(diff)).toContain("4 arm(s) reordered");
+    expect(formatAiFlowDefinitionDiff(diff)).toContain(
+      "branch arms reordered by the new definition: arm_dane, arm_missing, arm_none, arm_wlc"
+    );
+  });
+
+  it("flags reordered steps inside an arm and blocks apply", () => {
+    const reordered = clone();
+    const branch = clinicBranch(reordered);
+    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
+    if (!daneArm) throw new Error("expected an arm_dane arm");
+    const daneStepIds = daneArm.steps.map((step) => step.id);
+    const [first, second, ...rest] = daneArm.steps;
+    if (!first || !second) throw new Error("expected at least two steps in the Dane arm");
+    daneArm.steps = [second, first, ...rest];
+    const diff = diffAiFlowDefinitions(def, reordered);
+    expect(diff.reorderedStepIds).toEqual([...daneStepIds].sort());
+    expect(diff.removedStepIds).toEqual([]);
+    expect(diff.addedStepIds).toEqual([]);
+    expect(diff.changedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+  });
+
+  it("flags a step moved to a different arm and blocks apply", () => {
+    const moved = clone();
+    const branch = clinicBranch(moved);
+    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
+    const wlcArm = branch.branches.find((arm) => arm.id === "arm_wlc");
+    if (!daneArm || !wlcArm) throw new Error("expected arm_dane and arm_wlc arms");
+    const step = daneArm.steps[0];
+    if (!step) throw new Error("expected a step in the Dane arm");
+    daneArm.steps = daneArm.steps.slice(1);
+    wlcArm.steps = [...wlcArm.steps, step];
+    const diff = diffAiFlowDefinitions(def, moved);
+    expect(diff.reorderedStepIds).toEqual([step.id]);
+    expect(diff.removedStepIds).toEqual([]);
+    expect(diff.addedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+  });
+
+  it("does not treat a step added to a list as a reorder", () => {
+    const withExtra = clone();
+    withExtra.steps.push({ id: "s_extra", type: "notify_owner", message: "extra" } as never);
+    const diff = diffAiFlowDefinitions(def, withExtra);
+    expect(diff.addedStepIds).toEqual(["s_extra"]);
+    expect(diff.reorderedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(false);
+  });
+
+  it("flags a changed trigger and blocks apply", () => {
+    const retargeted = clone();
+    retargeted.trigger = {
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "other_source", caseInsensitive: true }
+      ]
+    };
+    const diff = diffAiFlowDefinitions(def, retargeted);
+    expect(diff.changedTopLevelFields).toEqual(["trigger"]);
+    expect(diff.reorderedStepIds).toEqual([]);
+    expect(diff.reorderedArmIds).toEqual([]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+    expect(formatAiFlowDefinitionDiff(diff)).toContain(
+      "top-level fields changed by the new definition: trigger"
+    );
+  });
+
+  it("flags changed options and blocks apply", () => {
+    const reoptioned = clone();
+    if (!reoptioned.options) throw new Error("expected options");
+    reoptioned.options.allowReentry = false;
+    const diff = diffAiFlowDefinitions(def, reoptioned);
+    expect(diff.changedTopLevelFields).toEqual(["options"]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+  });
+
+  it("flags a changed version and blocks apply", () => {
+    // version is z.literal(1) in the schema, so the mutation goes through
+    // an untyped clone: a live row carrying version 2 is a real shape the
+    // diff must catch, even though the builder can never emit it.
+    const bumped = JSON.parse(JSON.stringify(def)) as Record<string, unknown>;
+    bumped.version = 2;
+    const diff = diffAiFlowDefinitions(def, bumped);
+    expect(diff.changedTopLevelFields).toEqual(["version"]);
+    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diffIsEmpty(diff)).toBe(false);
+  });
+
   it("treats unparseable definitions as empty instead of throwing", () => {
     expect(diffAiFlowDefinitions(null, undefined)).toEqual({
       removedStepIds: [],
@@ -417,7 +530,10 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedArmIds: [],
       addedArmIds: [],
       changedStepIds: [],
-      changedArmIds: []
+      changedArmIds: [],
+      reorderedStepIds: [],
+      reorderedArmIds: [],
+      changedTopLevelFields: []
     });
     expect(diffAiFlowDefinitions({ steps: "not-an-array" }, { steps: [] })).toEqual({
       removedStepIds: [],
@@ -425,7 +541,10 @@ describe("clinic sheet converge targets the flow by id", () => {
       removedArmIds: [],
       addedArmIds: [],
       changedStepIds: [],
-      changedArmIds: []
+      changedArmIds: [],
+      reorderedStepIds: [],
+      reorderedArmIds: [],
+      changedTopLevelFields: []
     });
   });
 });

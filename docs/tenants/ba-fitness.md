@@ -185,7 +185,8 @@ the row, so a later connect would start the switch back on.
   definition as the rollback copy. The builder reproduces the Weight Loss
   Champion arm added directly in HQ on 2026-11-16 (folded in per the NCPO
   review of #2270), and --apply refuses to write when the
-  diff removes any live step or arm or changes the body of one: fold the
+  diff removes any live step or arm, changes the body of one, reorders
+  steps or arms, or changes the trigger, options, or version: fold the
   live-only edit into the builder first, there is no force flag.
 - `bafitness-fb-lead-calls.ts` installs the Facebook Patient + Clinic Quinn
   call (immediate text, 7 minute reply wait that stops the call on a clear

@@ -21,16 +21,20 @@
  *     business it fails instead of creating a second enabled flow on the
  *     same trigger. The dry run prints a definition diff plus the
  *     current definition as the rollback copy. --apply refuses to write
- *     when the diff removes any live step or branch arm, or changes the
- *     body of any existing step or arm (deep bodies, not ids only): fold
- *     the live-only edit into the builder first. There is no force flag.
+ *     when the diff removes any live step or branch arm, changes the
+ *     body of any existing step or arm (deep bodies, not ids only),
+ *     reorders steps or arms, or changes the trigger, options, or
+ *     version: fold the live-only edit into the builder first. There is
+ *     no force flag.
  *     The builder now reproduces the Weight Loss Champion arm added
  *     directly in HQ on 2026-11-16, so a converge no longer drops it.
  *     It also reproduces the live hand-edited copy verbatim (welcome
  *     email, call persona/voicemail/context, SMS bodies, flow options),
  *     so the builder output deep-equals the 2026-11-17 live snapshot
- *     and --apply against live is a no-op: an empty diff skips the
- *     definition write instead of rewriting an identical definition.
+ *     and --apply against live writes no new definition: an empty diff
+ *     skips the definition write instead of rewriting an identical
+ *     definition. The run itself is not a no-op: it still disables the
+ *     stock follow-up, relabels phone facts, and records that it ran.
  *   - Relabel bare `phone` memory facts whose number is the coworker DID
  *     or the forwarded business line, so personal / business / coworker
  *     stop collapsing into one predicate.
@@ -195,6 +199,16 @@ if (definitionDiff.changedStepIds.length > 0 || definitionDiff.changedArmIds.len
     "[oneshot] WARNING: the new definition changes the body of live steps or branch arms. Read the CURRENT definition below before applying: an update rewrites that live wording, hours, or copy."
   );
 }
+if (definitionDiff.reorderedStepIds.length > 0 || definitionDiff.reorderedArmIds.length > 0) {
+  console.log(
+    "[oneshot] WARNING: the new definition reorders live steps or branch arms. Read the CURRENT definition below before applying: arm order decides which arm wins, and step order is execution order."
+  );
+}
+if (definitionDiff.changedTopLevelFields.length > 0) {
+  console.log(
+    "[oneshot] WARNING: the new definition changes live top-level fields. Read the CURRENT definition below before applying: an update reverts that live trigger, options, or version."
+  );
+}
 console.log("[oneshot] CURRENT clinic definition (rollback copy):");
 console.log(JSON.stringify(clinic.definition));
 console.log("[oneshot] NEW clinic definition:");
@@ -202,7 +216,7 @@ console.log(JSON.stringify(next));
 
 if (APPLY && applyBlockedByDiff(definitionDiff)) {
   console.error(
-    "[oneshot] refusing to apply: the new definition removes or changes live steps or arms. Fold the live-only edits into the builder first; there is no force flag."
+    "[oneshot] refusing to apply: the new definition removes, changes, or reorders live steps or arms, or changes the trigger, options, or version. Fold the live-only edits into the builder first; there is no force flag."
   );
   process.exit(1);
 }
