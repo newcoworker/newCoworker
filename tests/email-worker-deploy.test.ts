@@ -63,11 +63,14 @@ describe("email worker bundle", () => {
     // The root admin code parses with the postal-mime its lock ships and the
     // worker parses with the one its lock ships, so the two locked versions
     // must agree. Comparing the two lockfiles, not the root manifest against
-    // the worker lock: the root manifest pins postal-mime exactly ("4.2.0")
-    // while the worker manifest carries a caret range, so a worker-only
-    // Dependabot bump (4.2.0 -> 4.2.1 in #2276) desynced the pair and the
-    // old manifest-vs-lock comparison went red for a version neither side
-    // had chosen. .github/dependabot.yml groups postal-mime across both
+    // the worker lock: the root manifest used to pin postal-mime exactly
+    // ("4.2.0") while the worker manifest carried a caret range, so a
+    // worker-only Dependabot bump (4.2.0 -> 4.2.1 in #2276) desynced the
+    // pair and the old manifest-vs-lock comparison went red for a version
+    // neither side had chosen. The root manifest now carries the same caret
+    // range ("^4.2.1") as the worker manifest, but the lockfile comparison
+    // stays the guard: a range alone never proves what each tree resolved.
+    // .github/dependabot.yml groups postal-mime across both
     // directories so one bump moves both locks together; this test is the
     // guard that they stayed in step.
     const rootLock = JSON.parse(readFileSyncPkg("package-lock.json")) as {
