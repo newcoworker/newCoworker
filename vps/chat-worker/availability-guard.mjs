@@ -56,7 +56,7 @@ export function ownerTurnPastesSchedule(text) {
   if (ranges.length === 1) {
     const [range] = ranges;
     const rangeText = range[0];
-    const rangeIndex = range.index ?? 0;
+    const rangeIndex = range.index;
     const withoutRange =
       source.slice(0, rangeIndex) + " " + source.slice(rangeIndex + rangeText.length);
     if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;

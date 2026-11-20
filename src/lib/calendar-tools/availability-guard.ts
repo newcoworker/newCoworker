@@ -88,6 +88,7 @@ function ownerTurnPastesSchedule(text: string): boolean {
   if (ranges.length === 1) {
     const [range] = ranges;
     const rangeText = range[0];
+    /* c8 ignore next -- matchAll always sets index on a match, so the fallback never runs */
     const rangeIndex = range.index ?? 0;
     const withoutRange =
       text.slice(0, rangeIndex) + " " + text.slice(rangeIndex + rangeText.length);
