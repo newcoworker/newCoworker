@@ -22,6 +22,7 @@ import {
   EMAIL_LOG_MAX_LIMIT,
   getEmailBody,
   getEmailLogRow,
+  listPriorEmailLogForThreadAndSender,
   threadsAnsweredByFlow,
   listEmailLogPage,
   listEmailLogForAddress,
@@ -940,3 +941,106 @@ describe("softDeleteEmailLogEntry", () => {
   });
 });
 
+
+describe("listPriorEmailLogForThreadAndSender", () => {
+  /**
+   * select → eq(biz) → in → order → limit, one chain serving both queries.
+   * The two queries run in Promise.all, so limit() is invoked thread-first,
+   * sender-second, and each call consumes the next queued result.
+   */
+  function historyChain(results: Array<{ data: unknown; error: { message: string } | null }>) {
+    let i = 0;
+    const limit = vi.fn(() => Promise.resolve(results[Math.min(i, results.length - 1)]));
+    limit.mockImplementation(() => Promise.resolve(results[Math.min(i++, results.length - 1)]));
+    const order = vi.fn(() => ({ limit }));
+    const inFn = vi.fn(() => ({ order }));
+    const eq = vi.fn(() => ({ in: inFn }));
+    const select = vi.fn(() => ({ eq }));
+    return { select, eq, inFn, order, limit };
+  }
+
+  const threadRow = (id: string, created_at: string) => ({
+    id,
+    thread_id: "t1",
+    direction: "inbound",
+    from_email: "luis@agency.example.com",
+    subject: "Re: [Contact form] Quick idea",
+    body_preview: "Following up.",
+    provider_message_id: `m-${id}`,
+    created_at
+  });
+
+  it("merges both axes, dedupes by id, newest first", async () => {
+    const c = historyChain([
+      { data: [threadRow("r1", "2026-11-19T10:00:00Z"), threadRow("r2", "2026-11-18T10:00:00Z")], error: null },
+      {
+        data: [
+          threadRow("r2", "2026-11-18T10:00:00Z"),
+          { ...threadRow("r3", "2026-11-19T12:00:00Z"), thread_id: "t-other" }
+        ],
+        error: null
+      }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      ["t1", "t1", " "],
+      ["luis@agency.example.com"],
+      makeDb(c) as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
+    expect(c.eq).toHaveBeenCalledWith("business_id", "biz");
+    expect(c.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
+    expect(c.inFn).toHaveBeenCalledWith("from_email", ["luis@agency.example.com"]);
+  });
+
+  it("queries only the axis that has values", async () => {
+    const c = historyChain([{ data: [], error: null }]);
+    await listPriorEmailLogForThreadAndSender("biz", [], ["a@x.com"], makeDb(c) as never);
+    expect(c.select).toHaveBeenCalledTimes(1);
+    expect(c.inFn).toHaveBeenCalledWith("from_email", ["a@x.com"]);
+
+    const c2 = historyChain([{ data: [], error: null }]);
+    await listPriorEmailLogForThreadAndSender("biz", ["t1"], [], makeDb(c2) as never);
+    expect(c2.select).toHaveBeenCalledTimes(1);
+    expect(c2.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
+  });
+
+  it("does not query at all when both inputs are empty", async () => {
+    const c = historyChain([{ data: [], error: null }]);
+    expect(await listPriorEmailLogForThreadAndSender("biz", [" ", ""], [], makeDb(c) as never)).toEqual(
+      []
+    );
+    expect(c.select).not.toHaveBeenCalled();
+  });
+
+  it("degrades to no rows on a read error, never a thrown poll", async () => {
+    const c = historyChain([
+      { data: null, error: { message: "boom" } },
+      { data: [], error: null }
+    ]);
+    expect(
+      await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)
+    ).toEqual([]);
+  });
+
+  it("degrades to no rows when the client throws", async () => {
+    const db = {
+      from: () => {
+        throw "connection reset";
+      }
+    };
+    expect(
+      await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], db as never)
+    ).toEqual([]);
+  });
+
+  it("treats a null payload as no rows", async () => {
+    const c = historyChain([
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)
+    ).toEqual([]);
+  });
+});

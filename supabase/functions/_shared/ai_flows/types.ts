@@ -1298,7 +1298,7 @@ export type FlowStep =
       textVar?: string;
       /** Optional context for the model, e.g. "The lead was asked why they are shopping." */
       question?: string;
-      /** 2–8 categories; `value` is the token branches match on. */
+      /** 2-12 categories; `value` is the token branches match on. */
       categories: { value: string; description?: string }[];
       saveAs: string;
       when?: StepCondition;

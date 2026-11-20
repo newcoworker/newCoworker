@@ -11,13 +11,19 @@ vi.mock("@/lib/voice-tools/connections", () => ({
 }));
 vi.mock("@/lib/ai-flows/db", () => ({ enqueueAiFlowRun: vi.fn() }));
 vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn(), recordFailure: vi.fn() }));
-vi.mock("@/lib/db/email-log", () => ({ recordInboundTriggerEmail: vi.fn() }));
+vi.mock("@/lib/db/email-log", () => ({
+  recordInboundTriggerEmail: vi.fn(),
+  listPriorEmailLogForThreadAndSender: vi.fn()
+}));
+vi.mock("@/lib/db/contact-emails", () => ({ findContactsByEmails: vi.fn() }));
 
 import {
   EMAIL_POLL_MAX_LIST_PAGES,
+  fetchEmailThreadHistory,
   gmailBodyText,
   gmailHeader,
   isOwnOutboundSender,
+  priorLogRowsAsThreadContext,
   threadsWeHaveRepliedOn,
   parseFromAddress,
   pollEmailTriggers
@@ -31,7 +37,8 @@ import {
   DirectTransportError,
   DirectTransportUnreachable
 } from "@/lib/workspace/direct-transport";
-import { recordInboundTriggerEmail } from "@/lib/db/email-log";
+import { recordInboundTriggerEmail, listPriorEmailLogForThreadAndSender } from "@/lib/db/email-log";
+import { findContactsByEmails } from "@/lib/db/contact-emails";
 import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -236,6 +243,8 @@ describe("pollEmailTriggers", () => {
     vi.clearAllMocks();
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(googleConn as never);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([]);
+    vi.mocked(findContactsByEmails).mockResolvedValue(new Map());
   });
 
   it("throws on a flows query error", async () => {
@@ -1825,3 +1834,399 @@ describe("threadsWeHaveRepliedOn: a conversation we are in is never routine", ()
     expect([...(await threadsWeHaveRepliedOn("biz", ["t9"], c.db as never))]).toEqual(["t9"]);
   });
 });
+
+describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", () => {
+  /**
+   * Live, Nov 20 2026. Luis Casas's thread ("Re: [Contact form] Quick
+   * idea") ran 29 times and classified sales_lead 13 times, because Brian's
+   * Gmail replies left no platform row and threadsWeHaveRepliedOn could only
+   * see platform sends. The provider thread is the only place that reply
+   * exists, so the poller reads it back.
+   */
+  const LINK = { connectionId: "conn-1", providerConfigKey: "google-mail" };
+  const ACCOUNT = "newcoworkerteam@gmail.com";
+  const DOMAIN = "newcoworker.com";
+
+  /** A Gmail thread message the way threads.get returns it. */
+  const gmailMsg = (
+    id: string,
+    from: string,
+    body: string,
+    extra: { labelIds?: string[]; internalDate?: string } = {}
+  ) => ({
+    id,
+    labelIds: extra.labelIds ?? ["INBOX"],
+    internalDate: extra.internalDate ?? "1760000000000",
+    payload: {
+      headers: [{ name: "From", value: from }],
+      mimeType: "text/plain",
+      body: { data: b64url(body) }
+    }
+  });
+
+  it("finds our Gmail reply by its SENT label, and keeps the prior turns", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        messages: [
+          gmailMsg("m0", "luis@agency.example.com", "Sending the playbook we discussed."),
+          gmailMsg("m-sent", "Brian <team@newcoworker.com>", "Thanks Luis, reviewing it now.", {
+            labelIds: ["SENT"]
+          }),
+          gmailMsg("m1", "luis@agency.example.com", "Quick follow-up on the playbook.")
+        ]
+      }
+    } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "t-luis",
+      new Set(["m1"]),
+      ACCOUNT,
+      DOMAIN,
+      true
+    );
+    expect(out.hasOurSentReply).toBe(true);
+    expect(out.prior.map((p) => p.snippet)).toEqual([
+      "Sending the playbook we discussed.",
+      "Thanks Luis, reviewing it now."
+    ]);
+    expect(out.prior[1]?.ours).toBe(true);
+    expect(out.prior[0]?.ours).toBeUndefined();
+    // The current message is the payload, never its own context.
+    expect(out.prior.some((p) => p.snippet.includes("Quick follow-up"))).toBe(false);
+    expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2]).toMatchObject({
+      endpoint: expect.stringContaining("/gmail/v1/users/me/threads/t-luis")
+    });
+  });
+
+  it("finds our Gmail reply by address when the SENT label is missing", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        messages: [
+          gmailMsg("m-sent", "newcoworkerteam@gmail.com", "On it.", { labelIds: ["INBOX"] }),
+          gmailMsg("m1", "luis@agency.example.com", "Follow-up.")
+        ]
+      }
+    } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "t-luis",
+      new Set(["m1"]),
+      ACCOUNT,
+      DOMAIN,
+      true
+    );
+    expect(out.hasOurSentReply).toBe(true);
+  });
+
+  it("says no reply when nobody on the thread is us", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        messages: [
+          gmailMsg("m0", "luis@agency.example.com", "First idea."),
+          gmailMsg("m1", "luis@agency.example.com", "Second idea.")
+        ]
+      }
+    } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "t-luis",
+      new Set(["m1"]),
+      ACCOUNT,
+      DOMAIN,
+      true
+    );
+    expect(out.hasOurSentReply).toBe(false);
+    expect(out.prior).toHaveLength(1);
+  });
+
+  it("keeps only the newest prior turns", async () => {
+    const messages = Array.from({ length: 6 }, (_, i) =>
+      gmailMsg(`m${i}`, "luis@agency.example.com", `turn ${i}`)
+    );
+    messages.push(gmailMsg("m-current", "luis@agency.example.com", "newest"));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { messages } } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "t-luis",
+      new Set(["m-current"]),
+      ACCOUNT,
+      DOMAIN,
+      true
+    );
+    expect(out.prior.map((p) => p.snippet)).toEqual(["turn 2", "turn 3", "turn 4", "turn 5"]);
+  });
+
+  it("degrades to empty on a provider failure, never a thrown poll", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce(null as never);
+    expect(
+      await fetchEmailThreadHistory("biz", LINK, "t-luis", new Set(["m1"]), ACCOUNT, DOMAIN, true)
+    ).toEqual({ prior: [], hasOurSentReply: false });
+
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce(new Error("5xx"));
+    expect(
+      await fetchEmailThreadHistory("biz", LINK, "t-luis", new Set(["m1"]), ACCOUNT, DOMAIN, true)
+    ).toEqual({ prior: [], hasOurSentReply: false });
+  });
+
+  it("does not query at all without a thread id", async () => {
+    expect(
+      await fetchEmailThreadHistory("biz", LINK, "   ", new Set(["m1"]), ACCOUNT, DOMAIN, true)
+    ).toEqual({ prior: [], hasOurSentReply: false });
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+  });
+
+  it("reads an Outlook conversation the same way, oldest first", async () => {
+    // /me/messages spans Sent too, so a conversationId filter sees our
+    // replies; newest-first from the provider, reversed for the context.
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        value: [
+          {
+            id: "g-current",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "luis@agency.example.com" } },
+            body: { contentType: "text", content: "Follow-up." },
+            receivedDateTime: "2026-11-20T10:00:00Z"
+          },
+          {
+            id: "g-sent",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "newcoworkerteam@gmail.com" } },
+            body: { contentType: "html", content: "<p>Reviewing it.</p>" },
+            receivedDateTime: "2026-11-19T10:00:00Z"
+          },
+          {
+            id: "g0",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "luis@agency.example.com" } },
+            body: { contentType: "text", content: "Sending the playbook." },
+            receivedDateTime: "2026-11-18T10:00:00Z"
+          }
+        ]
+      }
+    } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "c-luis",
+      new Set(["g-current"]),
+      ACCOUNT,
+      DOMAIN,
+      false
+    );
+    expect(out.hasOurSentReply).toBe(true);
+    expect(out.prior.map((p) => p.snippet)).toEqual(["Sending the playbook.", "Reviewing it."]);
+    expect(out.prior[1]?.ours).toBe(true);
+    expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2]).toMatchObject({
+      endpoint: expect.stringContaining("conversationId")
+    });
+  });
+});
+
+describe("priorLogRowsAsThreadContext", () => {
+  const row = (over: Record<string, unknown>) => ({
+    id: "r1",
+    thread_id: "t1",
+    direction: "inbound",
+    from_email: "luis@agency.example.com",
+    subject: "Re: idea",
+    body_preview: "Sending the playbook.",
+    provider_message_id: "m0",
+    created_at: "2026-11-18T10:00:00Z",
+    ...over
+  });
+
+  it("uses same-thread rows only, oldest first, excluding the current message", () => {
+    const rows = [
+      row({ id: "r-new", provider_message_id: "m1", created_at: "2026-11-20T10:00:00Z" }),
+      row({ id: "r-cur", provider_message_id: "m-current", created_at: "2026-11-20T11:00:00Z" }),
+      row({ id: "r-other", thread_id: "t2", provider_message_id: "m9" }),
+      row({ id: "r-old", provider_message_id: "m-old", created_at: "2026-11-17T10:00:00Z" })
+    ];
+    const out = priorLogRowsAsThreadContext(rows, "t1", "m-current");
+    // Newest-first in, oldest-first out, current and other-thread rows gone.
+    expect(out.map((p) => p.snippet)).toEqual([
+      "Re: idea Sending the playbook.",
+      "Re: idea Sending the playbook."
+    ]);
+    expect(out[0]?.date).toBe("2026-11-17T10:00:00Z");
+  });
+
+  it("marks outbound rows as ours and drops empty snippets", () => {
+    const rows = [
+      row({ id: "r-out", direction: "outbound", body_preview: "Thanks, reviewing.", subject: "" }),
+      row({ id: "r-blank", body_preview: "   ", subject: "" })
+    ];
+    const out = priorLogRowsAsThreadContext(rows, "t1", "m-current");
+    expect(out).toHaveLength(1);
+    expect(out[0]?.ours).toBe(true);
+  });
+
+  it("returns empty without a thread id", () => {
+    expect(priorLogRowsAsThreadContext([row({})], undefined, "m-current")).toEqual([]);
+  });
+});
+
+describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(googleConn as never);
+    vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([]);
+    vi.mocked(findContactsByEmails).mockResolvedValue(new Map());
+  });
+
+  /**
+   * The Luis regression, end to end through the poller: a follow-up on a
+   * thread Brian already answered from Gmail must carry thread_has_our_reply
+   * "yes" and the prior turns, so the classifier sees an existing
+   * relationship instead of a brand new sales lead.
+   */
+  const gmailMessage = (threadId: string, from: string, subject: string, body: string) => ({
+    data: {
+      internalDate: "1760000000000",
+      threadId,
+      payload: {
+        headers: [
+          { name: "From", value: from },
+          { name: "Subject", value: subject },
+          { name: "Message-Id", value: "<m1@x>" }
+        ],
+        mimeType: "text/plain",
+        body: { data: b64url(body) }
+      }
+    }
+  });
+
+  const gmailThread = (messages: unknown[]) => ({ data: { messages } });
+
+  const threadMsg = (id: string, from: string, body: string, labelIds = ["INBOX"]) => ({
+    id,
+    labelIds,
+    internalDate: "1760000000000",
+    payload: {
+      headers: [{ name: "From", value: from }],
+      mimeType: "text/plain",
+      body: { data: b64url(body) }
+    }
+  });
+
+  it("marks a mailbox-sent reply as we-replied and attaches the thread context", async () => {
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        id: "e1",
+        thread_id: "t-luis",
+        direction: "inbound",
+        from_email: "luis@agency.example.com",
+        subject: "Re: [Contact form] Quick idea",
+        body_preview: "Sending the playbook.",
+        provider_message_id: "m0",
+        created_at: "2026-11-18T10:00:00Z"
+      },
+      {
+        id: "e2",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "luis@agency.example.com",
+        subject: "Earlier idea",
+        body_preview: "First note.",
+        provider_message_id: "m-early",
+        created_at: "2026-11-17T10:00:00Z"
+      }
+    ] as never);
+    vi.mocked(findContactsByEmails).mockResolvedValue(
+      new Map([
+        [
+          "luis@agency.example.com",
+          { customerE164: "+14800000000", displayName: "Luis Casas" }
+        ]
+      ])
+    );
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage(
+          "t-luis",
+          "luis@agency.example.com",
+          "Re: [Contact form] Quick idea",
+          "Quick follow-up on the playbook I sent."
+        ) as never
+      )
+      .mockResolvedValueOnce(
+        gmailThread([
+          threadMsg("m0", "luis@agency.example.com", "Sending the playbook we discussed."),
+          threadMsg("m-sent", "Brian <team@newcoworker.com>", "Thanks Luis, reviewing it now.", [
+            "SENT"
+          ]),
+          threadMsg("m1", "luis@agency.example.com", "Quick follow-up on the playbook I sent.")
+        ]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(trigger.thread_has_our_reply).toBe("yes");
+    expect(String(trigger.windowText)).toContain("[thread] we have already replied on this conversation");
+    expect(String(trigger.windowText)).toContain("[thread history]");
+    expect(String(trigger.windowText)).toContain("Sending the playbook we discussed.");
+    expect(String(trigger.windowText)).toContain("[relationship]");
+    expect(String(trigger.windowText)).toContain("Luis Casas (luis@agency.example.com)");
+    expect(String(trigger.windowText)).toContain("2 prior emails");
+    expect(trigger.thread_context).toContain("[thread history]");
+    // The newest message is still the payload, after the context.
+    expect(String(trigger.windowText).indexOf("Quick follow-up")).toBeGreaterThan(
+      String(trigger.windowText).indexOf("[thread history]")
+    );
+  });
+
+  it("falls back to email_log rows when the provider thread cannot be read", async () => {
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        id: "e1",
+        thread_id: "t-luis",
+        direction: "outbound",
+        from_email: "newcoworkerteam@gmail.com",
+        subject: "Re: idea",
+        body_preview: "Thanks, reviewing.",
+        provider_message_id: "m-sent",
+        created_at: "2026-11-19T10:00:00Z"
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage(
+          "t-luis",
+          "luis@agency.example.com",
+          "Re: [Contact form] Quick idea",
+          "Quick follow-up."
+        ) as never
+      )
+      .mockResolvedValueOnce(null as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    // No provider signal, so no reply marker: the log row is context, not a
+    // mailbox-sent proof.
+    expect(trigger.thread_has_our_reply).toBe("no");
+    expect(String(trigger.windowText)).toContain("[thread history]");
+    expect(String(trigger.windowText)).toContain("Thanks, reviewing.");
+  });
+
+  it("still enqueues when the contact lookup fails", async () => {
+    vi.mocked(findContactsByEmails).mockRejectedValueOnce(new Error("contacts down"));
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage("t-1", "a@b.c", "Hello", "Hello there.") as never
+      )
+      .mockResolvedValueOnce(gmailThread([]) as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger.thread_has_our_reply).toBe("no");
+  });
+});
+

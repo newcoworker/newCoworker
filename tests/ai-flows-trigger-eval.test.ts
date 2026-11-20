@@ -2,12 +2,17 @@ import { describe, expect, it } from "vitest";
 import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 import {
   EMAIL_WINDOW_TEXT_MAX,
+  EMAIL_RELATIONSHIP_MARKER,
+  EMAIL_THREAD_CONTEXT_MAX,
+  EMAIL_THREAD_HISTORY_MARKER,
+  buildEmailThreadContext,
   calendarEventText,
   calendarTriggerScope,
   emailTriggerScope,
   evaluateTriggerConditions,
   firstUrlInText,
   flattenWebhookPayload,
+  formatRelationshipHint,
   htmlToText,
   looksLikeStrippedTemplate,
   manualTriggerScope,
@@ -738,5 +743,188 @@ describe("calendarTriggerScope", () => {
       calendar: "primary"
     });
     expect(scope.windowText.length).toBe(EMAIL_WINDOW_TEXT_MAX);
+  });
+});
+
+describe("buildEmailThreadContext", () => {
+  const prior = (from: string, snippet: string, extra: Record<string, unknown> = {}) => ({
+    from,
+    snippet,
+    ...extra
+  });
+
+  it("returns empty when there is nothing to say", () => {
+    expect(buildEmailThreadContext([])).toBe("");
+    expect(buildEmailThreadContext([], "  ")).toBe("");
+    expect(buildEmailThreadContext([prior("a@b.c", "   ")])).toBe("");
+  });
+
+  it("renders the relationship line and the history under their markers", () => {
+    const block = buildEmailThreadContext(
+      [
+        prior("luis@agency.example.com", "Sending the playbook we discussed.", {
+          date: "2026-11-18T10:00:00Z"
+        }),
+        prior("team@newcoworker.com", "Thanks, got it, will review.", {
+          date: "2026-11-19T09:00:00Z",
+          ours: true
+        })
+      ],
+      "Luis Casas (luis@agency.example.com) is an existing contact."
+    );
+    const lines = block.split("\n");
+    expect(lines[0]).toBe(
+      `${EMAIL_RELATIONSHIP_MARKER} Luis Casas (luis@agency.example.com) is an existing contact.`
+    );
+    expect(lines[1]).toBe(EMAIL_THREAD_HISTORY_MARKER);
+    expect(lines[2]).toBe("2026-11-18 luis@agency.example.com: Sending the playbook we discussed.");
+    // Our own sent mail reads as "us", so the model sees the turn-taking.
+    expect(lines[3]).toBe("2026-11-19 us: Thanks, got it, will review.");
+  });
+
+  it("keeps only the newest prior messages", () => {
+    const many = Array.from({ length: 6 }, (_, i) =>
+      prior(`s${i}@x.com`, `message ${i}`)
+    );
+    const block = buildEmailThreadContext(many);
+    expect(block).toContain("message 2");
+    expect(block).toContain("message 5");
+    expect(block).not.toContain("message 0");
+    expect(block).not.toContain("message 1");
+  });
+
+  it("drops the oldest history lines first when over budget, never the relationship line", () => {
+    const rel = "A known sender is an existing contact.";
+    const many = Array.from({ length: 4 }, (_, i) =>
+      prior(`s${i}@x.com`, "x".repeat(400))
+    );
+    const block = buildEmailThreadContext(many, rel);
+    expect(block.length).toBeLessThanOrEqual(EMAIL_THREAD_CONTEXT_MAX);
+    expect(block).toContain(`${EMAIL_RELATIONSHIP_MARKER} ${rel}`);
+    // At least the newest line survives: the hint is useless if the latest
+    // turn is the one that got cut.
+    expect(block).toContain("s3@x.com:");
+  });
+
+  it("collapses whitespace and caps one snippet", () => {
+    const block = buildEmailThreadContext([
+      prior("a@b.c", "hello\n\n   world  ".concat(" y".repeat(300)))
+    ]);
+    expect(block).toContain("hello world");
+    expect(block.length).toBeLessThanOrEqual(EMAIL_THREAD_CONTEXT_MAX);
+    expect(block).not.toContain("\n\n");
+  });
+});
+
+describe("formatRelationshipHint", () => {
+  it("says nothing for a stranger with no history", () => {
+    expect(
+      formatRelationshipHint({ senderEmail: "new@x.com", priorCount: 0 })
+    ).toBe("");
+    expect(formatRelationshipHint({ senderEmail: "  ", priorCount: 3 })).toBe("");
+  });
+
+  it("names an existing contact, with the prior count when there is one", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: "Luis Casas",
+        priorCount: 12,
+        lastDate: "2026-11-19T15:02:00Z"
+      })
+    ).toBe(
+      "Luis Casas (luis@agency.example.com) is an existing contact with 12 prior emails, most recent 2026-11-19. Treat this as a message from someone we already work with, not a first contact."
+    );
+  });
+
+  it("names an existing contact with no mail on file", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: "Luis Casas",
+        priorCount: 0
+      })
+    ).toContain("is an existing contact.");
+  });
+
+  it("counts prior correspondence when there is no contacts row", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        priorCount: 1,
+        lastDate: "2026-11-19T15:02:00Z"
+      })
+    ).toBe(
+      "We have exchanged 1 prior email with luis@agency.example.com, most recent 2026-11-19. This is a follow-up, not a first contact."
+    );
+  });
+});
+
+describe("emailTriggerScope: prior thread context", () => {
+  const base = {
+    id: "m-ctx",
+    fromEmail: "luis@agency.example.com",
+    subject: "Re: [Contact form] Quick idea",
+    bodyText: "Following up on the playbook I sent.",
+    threadId: "t-luis"
+  };
+
+  it("prepends the context so the newest message stays last", () => {
+    const context = buildEmailThreadContext(
+      [{ from: "luis@agency.example.com", snippet: "Sending the playbook." }],
+      "Luis Casas is an existing contact."
+    );
+    const scope = emailTriggerScope({ ...base, threadContext: context });
+    expect(scope.windowText.startsWith(context)).toBe(true);
+    expect(scope.windowText).toContain("Re: [Contact form] Quick idea");
+    expect(scope.windowText).toContain("Following up on the playbook I sent.");
+    // The newest message is AFTER the context, so the classify tail clip
+    // keeps it.
+    expect(scope.windowText.indexOf("Following up")).toBeGreaterThan(
+      scope.windowText.indexOf(context)
+    );
+    expect(scope.thread_context).toBe(context);
+  });
+
+  it("keeps the whole scope within the window max, paying for context out of the body", () => {
+    const scope = emailTriggerScope({
+      ...base,
+      bodyText: "y".repeat(EMAIL_WINDOW_TEXT_MAX),
+      threadContext: buildEmailThreadContext([
+        { from: "luis@agency.example.com", snippet: "Sending the playbook." }
+      ])
+    });
+    expect(scope.windowText.length).toBe(EMAIL_WINDOW_TEXT_MAX);
+    // The subject still leads the body block, and the context is intact.
+    expect(scope.windowText).toContain("[thread history]");
+    expect(scope.windowText).toContain("Re: [Contact form] Quick idea");
+  });
+
+  it("keeps the markers last, after the context and the body", () => {
+    const scope = emailTriggerScope({
+      ...base,
+      threadContext: buildEmailThreadContext([
+        { from: "luis@agency.example.com", snippet: "Sending the playbook." }
+      ]),
+      weRepliedOnThread: true
+    });
+    expect(scope.thread_has_our_reply).toBe("yes");
+    expect(String(scope.windowText).trimEnd().endsWith(EMAIL_THREAD_REPLY_MARKER)).toBe(true);
+  });
+
+  it("reads the url from the newest message, not from the context", () => {
+    const scope = emailTriggerScope({
+      ...base,
+      bodyText: "No link here.",
+      threadContext: buildEmailThreadContext([
+        { from: "luis@agency.example.com", snippet: "See https://old.example.com/playbook" }
+      ])
+    });
+    expect(scope.url).toBeNull();
+  });
+
+  it("omits thread_context when there is no context", () => {
+    const scope = emailTriggerScope({ ...base });
+    expect("thread_context" in scope).toBe(false);
   });
 });

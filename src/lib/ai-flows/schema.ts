@@ -281,6 +281,9 @@ export const TRIGGER_SCOPE_KEYS = [
   "cc",
   // "yes"/"no": have we already sent on this conversation.
   "thread_has_our_reply",
+  // Compact prior-thread context (relationship line plus recent messages on
+  // the same thread), emitted by emailTriggerScope when the poller found any.
+  "thread_context",
   // The prospect an introducer put on To/Cc, split so a send step can use
   // them: `to` takes one address, `cc` takes the rest.
   "others_to",
@@ -2116,7 +2119,7 @@ const nonBranchStepMembers = [
         })
       )
       .min(2)
-      .max(8),
+      .max(12),
     saveAs: varName,
     when: whenSchema.optional()
   }),

@@ -177,6 +177,13 @@ export type InboundEmailMessage = {
    * correspondence, which is never routine.
    */
   weRepliedOnThread?: boolean;
+  /**
+   * Compact prior-thread context, prebuilt by the poller from the provider
+   * thread and prior email_log rows (see buildEmailThreadContext). Prepended
+   * to windowText, oldest first, so the newest message stays at the END,
+   * inside buildClassifyPrompt's 4000-char tail clip.
+   */
+  threadContext?: string;
   /** RFC In-Reply-To header, when the mailbox poller read one. */
   inReplyTo?: string;
   /** RFC References header, when the mailbox poller read one. */
@@ -193,6 +200,104 @@ export type InboundEmailMessage = {
 /** Max chars of subject+body kept in the run context / matched against. */
 export const EMAIL_WINDOW_TEXT_MAX = 6000;
 
+/** One prior message on the same provider thread, for the classify context. */
+export type EmailThreadPriorMessage = {
+  /** Display sender: bare address; rendered as "us" when ours is true. */
+  from: string;
+  /** ISO timestamp of the prior message, when known. */
+  date?: string;
+  /** First ~200 chars of the prior message body, whitespace collapsed. */
+  snippet: string;
+  /** True when this prior message was sent by us. */
+  ours?: boolean;
+};
+
+/** Marker heading the relationship line in the thread context block. */
+export const EMAIL_RELATIONSHIP_MARKER = "[relationship]";
+
+/** Marker heading the prior-message lines in the thread context block. */
+export const EMAIL_THREAD_HISTORY_MARKER = "[thread history]";
+
+/** Max chars of prior-thread context carried into the trigger scope. */
+export const EMAIL_THREAD_CONTEXT_MAX = 1200;
+
+/** Max prior messages kept in the context block; the newest ones win. */
+export const EMAIL_THREAD_PRIOR_MAX = 4;
+
+/** Max chars kept of one prior message body in the context block. */
+export const EMAIL_THREAD_SNIPPET_MAX = 200;
+
+/**
+ * Format compact prior-thread context for the trigger scope: an optional
+ * relationship line, then the newest prior messages, oldest first.
+ *
+ * The block is a HINT, never the payload: when it would exceed
+ * EMAIL_THREAD_CONTEXT_MAX the oldest history lines drop first, the
+ * relationship line is never dropped for a history line, and the result is
+ * hard-capped so a caller can budget the body slice against it.
+ */
+export function buildEmailThreadContext(
+  prior: EmailThreadPriorMessage[],
+  relationship?: string
+): string {
+  const rel = (relationship ?? "").trim();
+  const historyLines = prior
+    .map((p) => {
+      const snippet = p.snippet.replace(/\s+/g, " ").trim().slice(0, EMAIL_THREAD_SNIPPET_MAX);
+      if (!snippet) return "";
+      const who = p.ours ? "us" : p.from.trim() || "(unknown)";
+      const date = (p.date ?? "").slice(0, 10);
+      return `${date ? `${date} ` : ""}${who}: ${snippet}`;
+    })
+    .filter((line) => line.length > 0)
+    .slice(-EMAIL_THREAD_PRIOR_MAX);
+  if (!rel && historyLines.length === 0) return "";
+  const head = rel ? [`${EMAIL_RELATIONSHIP_MARKER} ${rel}`] : [];
+  const assemble = (history: string[]) =>
+    [...head, ...(history.length > 0 ? [EMAIL_THREAD_HISTORY_MARKER, ...history] : [])].join(
+      "\n"
+    );
+  let block = assemble(historyLines);
+  while (block.length > EMAIL_THREAD_CONTEXT_MAX && historyLines.length > 0) {
+    historyLines.shift();
+    block = assemble(historyLines);
+  }
+  return block.slice(0, EMAIL_THREAD_CONTEXT_MAX);
+}
+
+/**
+ * Format the one-line relationship hint for the context block.
+ *
+ * A sender we already know is a follow-up, not a first contact, and the
+ * classifier cannot tell that from one message alone. The hint says which
+ * kind of knowing it is: a contacts row, prior correspondence, or both.
+ * Empty when the sender is unknown and has never written before.
+ */
+export function formatRelationshipHint(args: {
+  senderEmail: string;
+  contactName?: string | null;
+  priorCount: number;
+  lastDate?: string | null;
+}): string {
+  const email = args.senderEmail.trim();
+  if (!email) return "";
+  const name = (args.contactName ?? "").trim();
+  const last = (args.lastDate ?? "").slice(0, 10);
+  const lastPart = last ? `, most recent ${last}` : "";
+  if (name) {
+    const countPart =
+      args.priorCount > 0
+        ? ` with ${args.priorCount} prior email${args.priorCount === 1 ? "" : "s"}${lastPart}`
+        : "";
+    return `${name} (${email}) is an existing contact${countPart}. Treat this as a message from someone we already work with, not a first contact.`;
+  }
+  if (args.priorCount <= 0) return "";
+  return (
+    `We have exchanged ${args.priorCount} prior email${args.priorCount === 1 ? "" : "s"} ` +
+    `with ${email}${lastPart}. This is a follow-up, not a first contact.`
+  );
+}
+
 /** Trigger scope for an inbound email that matched a flow's conditions. */
 export function emailTriggerScope(
   msg: InboundEmailMessage,
@@ -202,13 +307,22 @@ export function emailTriggerScope(
     selfEmail?: string;
   }
 ): TriggerScope {
-  const bodyWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, EMAIL_WINDOW_TEXT_MAX);
+  const contextBlock = (msg.threadContext ?? "").trim().slice(0, EMAIL_THREAD_CONTEXT_MAX);
+  // The context sits FIRST, oldest first, and the body slice shrinks to pay
+  // for it, so the newest message stays at the END of windowText, inside
+  // buildClassifyPrompt's 4000-char tail clip. A context block appended after
+  // the body would push the newest message out of the classify budget on a
+  // long thread, which is the message being classified.
+  const bodyBudget = Math.max(
+    0,
+    EMAIL_WINDOW_TEXT_MAX - (contextBlock ? contextBlock.length + 2 : 0)
+  );
+  const bodyWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, bodyBudget);
+  let windowText = contextBlock ? `${contextBlock}\n\n${bodyWindow}` : bodyWindow;
   // AFTER the body slice, so a long message cannot truncate the marker away.
   // The outreach marker goes last for the same reason, and so a test that
   // only sets weRepliedOnThread still sees the thread marker at the end.
-  let windowText = msg.weRepliedOnThread
-    ? `${bodyWindow}\n\n${EMAIL_THREAD_REPLY_MARKER}`
-    : bodyWindow;
+  if (msg.weRepliedOnThread) windowText = `${windowText}\n\n${EMAIL_THREAD_REPLY_MARKER}`;
   if (msg.outreachReply) windowText = `${windowText}\n\n${OUTREACH_REPLY_MARKER}`;
   const threadHasOurReply = Boolean(msg.weRepliedOnThread || msg.outreachReply);
   const connectionId = opts?.connectionId?.trim();
@@ -227,7 +341,9 @@ export function emailTriggerScope(
     // and `cc` takes the rest (normalizeRecipients splits the comma string).
     others_to: others[0] ?? "",
     others_cc: others.slice(1).join(", "),
-    url: firstUrlInText(windowText),
+    // The URL in the NEWEST message only: a link in the prior-thread context
+    // must not satisfy a has_url condition the new mail does not.
+    url: firstUrlInText(bodyWindow),
     from: msg.fromEmail,
     subject: msg.subject.slice(0, 300),
     message_id: msg.id,
@@ -246,7 +362,10 @@ export function emailTriggerScope(
     ...(msg.toRecipients ? { to: msg.toRecipients } : {}),
     ...(msg.ccRecipients ? { cc: msg.ccRecipients } : {}),
     ...(connectionId ? { connection_id: connectionId } : {}),
-    ...(msg.receivedAt ? { received_at: msg.receivedAt } : {})
+    ...(msg.receivedAt ? { received_at: msg.receivedAt } : {}),
+    // The context block on its own key, so a step can template it without
+    // re-reading windowText. Omitted when empty, like thread_id.
+    ...(contextBlock ? { thread_context: contextBlock } : {})
   };
 }
 

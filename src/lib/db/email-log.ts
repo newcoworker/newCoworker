@@ -960,6 +960,88 @@ export async function linkTenantMailboxInboundRun(
   }
 }
 
+export type PriorEmailLogRow = {
+  id: string;
+  thread_id: string | null;
+  direction: string | null;
+  from_email: string | null;
+  subject: string | null;
+  body_preview: string | null;
+  provider_message_id: string | null;
+  created_at: string | null;
+};
+
+/**
+ * Prior email_log rows for the threads and senders in hand, newest first.
+ *
+ * The email poller's classify context: recent messages on the same provider
+ * thread (both directions, so our own platform sends count) plus prior
+ * correspondence from the same sender on other threads (the relationship
+ * evidence). Two plain `.in()` queries rather than one `.or()` string: the
+ * thread and sender axes are independent sets, and an interpolated OR
+ * predicate is one unescaped parenthesis away from a broken query.
+ *
+ * Best-effort by design, like threadsWeHaveRepliedOn: a read failure returns
+ * no rows, which degrades the triage to the context-free behaviour it had
+ * before, never a thrown poll. Bounded to recent rows (50 per axis, newest
+ * first), so a long thread cannot grow the run context.
+ */
+export async function listPriorEmailLogForThreadAndSender(
+  businessId: string,
+  threadIds: string[],
+  senderEmails: string[],
+  client?: SupabaseClient
+): Promise<PriorEmailLogRow[]> {
+  const threads = [...new Set(threadIds.map((t) => t.trim()).filter(Boolean))];
+  const senders = [...new Set(senderEmails.map((s) => s.trim()).filter(Boolean))];
+  if (threads.length === 0 && senders.length === 0) return [];
+  const columns =
+    "id, thread_id, direction, from_email, subject, body_preview, provider_message_id, created_at";
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const [byThread, bySender] = await Promise.all([
+      threads.length > 0
+        ? db
+            .from("email_log")
+            .select(columns)
+            .eq("business_id", businessId)
+            .in("thread_id", threads)
+            .order("created_at", { ascending: false })
+            .limit(50)
+        : Promise.resolve({ data: [], error: null }),
+      senders.length > 0
+        ? db
+            .from("email_log")
+            .select(columns)
+            .eq("business_id", businessId)
+            .in("from_email", senders)
+            .order("created_at", { ascending: false })
+            .limit(50)
+        : Promise.resolve({ data: [], error: null })
+    ]);
+    if (byThread.error) throw new Error(byThread.error.message);
+    if (bySender.error) throw new Error(bySender.error.message);
+    const seen = new Set<string>();
+    const rows: PriorEmailLogRow[] = [];
+    for (const row of [
+      ...((byThread.data ?? []) as PriorEmailLogRow[]),
+      ...((bySender.data ?? []) as PriorEmailLogRow[])
+    ]) {
+      if (!row.id || seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+    rows.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+    return rows.slice(0, 50);
+  } catch (e) {
+    console.error(
+      "listPriorEmailLogForThreadAndSender",
+      e instanceof Error ? e.message : String(e)
+    );
+    return [];
+  }
+}
+
 export type RecordOutboundAssistantEmailInput = {
   businessId: string;
   toEmail: string;
