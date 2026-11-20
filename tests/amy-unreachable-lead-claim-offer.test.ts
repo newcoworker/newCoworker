@@ -101,7 +101,11 @@ describe("the claim offer", () => {
     // teammate. The tag filter is what makes this conversion lossless.
     const offer = claimOffer(PLANS[0]);
     expect(offer.broadcastAll).toBe(true);
-    expect(offer.teamTagTemplate).toBe("seller");
+    // The lead-type template, not the literal "seller": amy-clever-lead-type.ts
+    // moved the live Clever offer to {{vars.lead_type}} so a buyer lead also
+    // reaches Jason Lane, whose only tag is buyer. The builder used to carry
+    // the literal, so a re-run reverted the live tag and cut him off.
+    expect(offer.teamTagTemplate).toBe("{{vars.lead_type}}");
     expect(offer.type).toBe("route_to_team");
   });
 
@@ -302,6 +306,63 @@ describe("patchFlow", () => {
       patchFlow(def, PLANS[i]);
       expect(() => parseAiFlowDefinition(def), PLANS[i].flow).not.toThrow();
     }
+  });
+});
+
+/**
+ * The live Clever offer carries teamTagTemplate {{vars.lead_type}}
+ * (amy-clever-lead-type.ts), so a buyer lead reaches Jason Lane, whose only
+ * tag is buyer. patchFlow replaces the whole offer step on re-run, so a
+ * builder carrying the literal "seller" reverted the live tag. These pin the
+ * builder to the live value, and pin the dry-run diff that makes any future
+ * drift visible before --apply writes it.
+ */
+describe("Clever team tag survives a re-run", () => {
+  const cleverOffer = (def: Definition) =>
+    guardArm(def, "clever")[0] as Record<string, unknown>;
+
+  it("a re-run never changes Clever's teamTag", () => {
+    const def = withGuard(0);
+    patchFlow(def, PLANS[0]);
+    // The live value, as amy-clever-lead-type.ts set it.
+    cleverOffer(def).teamTagTemplate = "{{vars.lead_type}}";
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(false);
+    expect(res.diff).toEqual([]);
+    expect(cleverOffer(def).teamTagTemplate).toBe("{{vars.lead_type}}");
+  });
+
+  it("converging a stale offer keeps the live tag while refreshing the copy", () => {
+    const def = withGuard(0);
+    patchFlow(def, PLANS[0]);
+    cleverOffer(def).teamTagTemplate = "{{vars.lead_type}}";
+    cleverOffer(def).offerTemplate = "stale wording";
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(true);
+    expect(cleverOffer(def).teamTagTemplate).toBe("{{vars.lead_type}}");
+    expect(cleverOffer(def).offerTemplate).toBe(offerTemplate(PLANS[0]));
+  });
+
+  it("a dry run shows a stale tag change field by field", () => {
+    const def = withGuard(0);
+    patchFlow(def, PLANS[0]);
+    // The old literal, the way the pre-fix builder wrote it.
+    cleverOffer(def).teamTagTemplate = "seller";
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(true);
+    expect(res.diff ?? []).toContain('teamTagTemplate: "seller" -> "{{vars.lead_type}}"');
+    expect(cleverOffer(def).teamTagTemplate).toBe("{{vars.lead_type}}");
+  });
+
+  it("a fresh conversion reports the step swap field by field", () => {
+    const def = withGuard(0);
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(true);
+    expect(res.diff ?? []).toContain(
+      'id: "clever_no_phone_team" -> "clever_no_phone_offer"'
+    );
+    // The tag does not move on conversion: the alert already carried it.
+    expect(res.diff ?? []).not.toContain(expect.stringContaining("teamTagTemplate"));
   });
 });
 

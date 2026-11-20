@@ -31,7 +31,11 @@ const DECLARED: Record<string, string[]> = {
     "lead_email",
     "lead_address",
     "price",
-    "lead_url"
+    "lead_url",
+    // lead_type is declared by read_type at the FRONT of the live flow
+    // (amy-clever-lead-type.ts), before the guard, so the team tag template
+    // may read it. It defaults to seller when the referral text stays silent.
+    "lead_type"
   ],
   "ReferralExchange Lead": [
     "lead_name",
@@ -95,14 +99,18 @@ describe("the no-phone guard", () => {
   it("alerts the TEAM, not just the owner", () => {
     const alert = (noPhoneGuard(PLANS[0]) as unknown as Guard).else[0];
     expect(alert.unownedFallback).toBe("team");
-    expect(alert.teamTagTemplate).toBe("seller");
+    // The lead-type template, not the literal: amy-clever-lead-type.ts moved
+    // the live offer to {{vars.lead_type}} so a buyer lead also reaches
+    // Jason Lane, whose only tag is buyer.
+    expect(alert.teamTagTemplate).toBe("{{vars.lead_type}}");
   });
 
   it("narrows to the lead type wherever the flow knows it", () => {
-    // Clever's accept flow is the Clever Offers seller path end to end and has
-    // no lead-type var, so it carries the literal instead of a template.
+    // Clever declares lead_type up front (read_type, amy-clever-lead-type.ts),
+    // defaulting to seller, so it templates like the rest instead of
+    // carrying the literal.
     const byFlow = Object.fromEntries(PLANS.map((p) => [p.flow, p.teamTag]));
-    expect(byFlow["Clever Lead - Accept"]).toBe("seller");
+    expect(byFlow["Clever Lead - Accept"]).toBe("{{vars.lead_type}}");
     // NOT route_lead_type: that var answers "none" exactly when this guard
     // fires (no phone option), so it would match nobody every time.
     expect(byFlow["ReferralExchange Lead"]).toBe("{{vars.lead_type}}");
@@ -207,5 +215,51 @@ describe("patchFlow", () => {
 
   it("every flow in PLANS has its vocabulary transcribed here", () => {
     expect(Object.keys(DECLARED).sort()).toEqual(PLANS.map((p) => p.flow).sort());
+  });
+});
+
+/**
+ * The live Clever offer carries teamTagTemplate {{vars.lead_type}}
+ * (amy-clever-lead-type.ts), so a buyer lead reaches Jason Lane, whose only
+ * tag is buyer. The builders used to carry the literal "seller" for Clever,
+ * so a full re-run of either script would have reverted the live tag and cut
+ * him off. These pin the builders to the live value, and pin the dry-run
+ * diff that makes any future drift visible before --apply writes it.
+ */
+describe("Clever team tag survives a re-run", () => {
+  const cleverAlert = (def: Definition) =>
+    (
+      def.steps!.find(
+        (s) => (s as { id: string }).id === "clever_no_phone_guard"
+      ) as unknown as Guard
+    ).else[0];
+
+  it("a re-run never changes Clever's teamTag", () => {
+    const def = baseDef("read_details", DECLARED["Clever Lead - Accept"]);
+    patchFlow(def, PLANS[0]);
+    // The live value, as amy-clever-lead-type.ts set it.
+    cleverAlert(def).teamTagTemplate = "{{vars.lead_type}}";
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(false);
+    expect(res.diff).toEqual([]);
+    expect(cleverAlert(def).teamTagTemplate).toBe("{{vars.lead_type}}");
+  });
+
+  it("a dry run shows a stale tag change field by field", () => {
+    const def = baseDef("read_details", DECLARED["Clever Lead - Accept"]);
+    // Install with the old literal, the way the pre-fix builder wrote it.
+    patchFlow(def, { ...PLANS[0], teamTag: "seller" });
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(true);
+    expect(res.diff).toContain('teamTagTemplate: "seller" -> "{{vars.lead_type}}"');
+    expect(cleverAlert(def).teamTagTemplate).toBe("{{vars.lead_type}}");
+  });
+
+  it("a fresh install reports the new step field by field", () => {
+    const def = baseDef("read_details", DECLARED["Clever Lead - Accept"]);
+    const res = patchFlow(def, PLANS[0]);
+    expect(res.changed).toBe(true);
+    expect(res.diff).toContain('teamTagTemplate: (none) -> "{{vars.lead_type}}"');
+    expect(res.diff).toContain('type: (none) -> "notify_lead_owner"');
   });
 });

@@ -1565,9 +1565,10 @@ alert" in `actions_taken`). The builders were also synced to the live copy
 (Lead type / Address lines and the compact reply line in the offer template,
 the bangs prefix on the owner fallback) so converging is lossless; verified
 against the live definitions, the other two flows match exactly. Re-run with
-`--only "ReferralExchange Lead"`: a full re-run would also revert the Clever
-offer's `teamTagTemplate` to "seller", which `amy-clever-lead-type.ts`
-deliberately moved to `{{vars.lead_type}}`.
+`--only "ReferralExchange Lead"` (dry run first, then `--apply`): the change
+is scoped to ReferralExchange, and the builders now carry Clever's live
+`{{vars.lead_type}}` tag, so a full re-run no longer reverts it to "seller"
+(the Nov 20 2026 rework of PR #2295 fixed that drift in the builders).
 
 Other networks: `seed-referralexchange-aiflow.ts`,
 `amy-referralexchange-weekly-reminder.ts` +

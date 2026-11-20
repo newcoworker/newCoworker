@@ -55,7 +55,7 @@ import { pathToFileURL } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { findStepDeep, type Definition } from "./amy-under-500k-ai-owned";
-import { PLANS } from "./amy-unreachable-lead-team-alert";
+import { PLANS, diffStepFields } from "./amy-unreachable-lead-team-alert";
 import { recordOneshotApplied } from "./_ledger";
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
@@ -273,7 +273,7 @@ export function sameShape(a: unknown, b: unknown): boolean {
   return false;
 }
 
-export type PatchResult = { changed: boolean; notes: string[] };
+export type PatchResult = { changed: boolean; notes: string[]; diff: string[] };
 
 export function patchFlow(def: Definition, plan: Plan): PatchResult {
   const notes: string[] = [];
@@ -296,17 +296,24 @@ export function patchFlow(def: Definition, plan: Plan): PatchResult {
     }
     const want = claimOffer(plan);
     if (!sameShape(arm[offerAt], want)) {
+      // The whole step is replaced, so the diff is what proves a re-run did
+      // not silently revert a live edit (Clever's teamTagTemplate was
+      // {{vars.lead_type}} on live while the builder still said "seller").
+      const diff = diffStepFields(arm[offerAt], want);
       arm[offerAt] = want;
       notes.push(`${plan.prefix}_no_phone_offer: offer refreshed`);
+      return { changed: true, notes, diff };
     }
-    return { changed: notes.length > 0, notes };
+    return { changed: false, notes, diff: [] };
   }
-  arm[at] = claimOffer(plan);
+  const offer = claimOffer(plan);
+  const diff = diffStepFields(arm[at], offer);
+  arm[at] = offer;
   guard.else = arm;
   notes.push(
     `${plan.prefix}_no_phone_team -> ${plan.prefix}_no_phone_offer: alert becomes a claim offer to the ${plan.teamTag} team`
   );
-  return { changed: true, notes };
+  return { changed: true, notes, diff };
 }
 
 function requireEnv(name: string, fallback?: string): string {
@@ -423,6 +430,10 @@ async function main(): Promise<void> {
     }
     console.log(`${plan.flow}:`);
     for (const n of res.notes) console.log(`  ${n}`);
+    if (res.diff.length > 0) {
+      console.log("  diff:");
+      for (const d of res.diff) console.log(`    ${d}`);
+    }
     previous.push({ flow_id: row.id, flow: plan.flow, definition: row.definition });
     patched.push({ id: row.id, flow: plan.flow, def, notes: res.notes });
   }
