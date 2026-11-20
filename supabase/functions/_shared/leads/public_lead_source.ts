@@ -136,7 +136,7 @@ export const KNOWN_LEAD_SOURCES: readonly {
 }[] = [
   { display: "RealEstateAgents.com", keys: ["realestateagentscom", "realestateagents"] },
   { display: "ReferralExchange", keys: ["referralexchange"] },
-  { display: "Realtor.com", keys: ["realtorcom", "realtor"] },
+  { display: "Realtor.com", keys: ["realtorcom"] },
   { display: "Clever", keys: ["clever"] },
   { display: "HomeLight", keys: ["homelight"] },
   { display: "Zillow", keys: ["zillow"] }

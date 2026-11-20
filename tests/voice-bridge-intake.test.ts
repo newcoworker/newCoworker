@@ -692,6 +692,33 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("Address: the area");
   });
 
+  it("replaces a coarse run address with the full briefing street", () => {
+    // The run vars only knew city and ZIP, so the header stamped a coarse
+    // Address line; the briefing carries the street the call never
+    // captured, and it replaces the coarse line instead of being blocked
+    // by it.
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Jim Deluca" },
+      flowContextNote:
+        "Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018, seller via RealEstateAgents.com.",
+      runVars: { lead_type: "seller", city: "Phoenix", state: "AZ", zip: "85018" }
+    });
+    expect(text).toContain("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(text).not.toContain("Address: Phoenix, AZ 85018");
+  });
+
+  it("keeps a real run street over the briefing street", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Jim Deluca" },
+      flowContextNote: "Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018.",
+      runVars: { lead_type: "seller", lead_address: "99 N Other St, Phoenix, AZ 85018" }
+    });
+    expect(text).toContain("Address: 99 N Other St, Phoenix, AZ 85018");
+    expect(text).not.toContain("Address: 4821 E Calle Ventura");
+  });
+
   it("does not invent an address from a briefing with no street in it", () => {
     const text = composeIntakeLeadSms({
       ...base,
@@ -709,10 +736,19 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("72 Farnsworth Drive, Mesa AZ 85209")).toBe(
       "72 Farnsworth Drive, Mesa AZ 85209"
     );
+    expect(streetAddressInText("123 Main St., Phoenix, AZ 85004")).toBe(
+      "123 Main St., Phoenix, AZ 85004"
+    );
     expect(streetAddressInText("Price $1,200,000, Phoenix, AZ 85018.")).toBe("");
     expect(streetAddressInText("Call back at 602-695-1142, Phoenix, AZ 85018.")).toBe("");
     expect(streetAddressInText("Seller in Phoenix, AZ.")).toBe("");
     expect(streetAddressInText("")).toBe("");
+    // A phone number or listing stats before the city are not a street:
+    // the street name must close with a street-type word.
+    expect(streetAddressInText("Call 602 555 1234, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("2 bed 1 bath, 1,400 sq ft, Phoenix, AZ 85004.")).toBe("");
   });
 
   it("canonicalizes a garbled lead source on the Lead source line and in the briefing", () => {

@@ -4,7 +4,11 @@
  * without pulling the @google/genai-coupled bridge module.
  */
 import { currentDateTimeLine } from "./datetime-line.js";
-import { applyStandardLeadHeader, isPlaceholderAddress } from "./lead-alert-header.js";
+import {
+  applyStandardLeadHeader,
+  isCoarsePostalAddress,
+  isPlaceholderAddress
+} from "./lead-alert-header.js";
 import { guardOwnerFacingAlertText } from "./owner-alert-text.js";
 import {
   END_CALL_STAY_SILENT,
@@ -600,11 +604,21 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
 /**
  * A street address inside referral or briefing text: a house number, a
  * street name, then city, state, and ZIP. The full tail is required so a
- * price, a phone number, or a bare city can never read as a street.
+ * price, a phone number, or a bare city can never read as a street. The
+ * street name must close with a street-type word (St, Ave, Rd, ...), so a
+ * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
+ * "1,800 sqft") can never match. Spanish street names open with the type
+ * word instead ("4821 E Calle Ventura"), so those count too.
  * Returns the matched address, or "" when the text carries none.
  */
-const BRIEFING_STREET_RE =
-  /\b\d{1,6}\s+(?:[NSEW]\s+)?[A-Za-z0-9][A-Za-z0-9 .'-]*?,\s*[A-Za-z][A-Za-z .'-]*,?\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/;
+const STREET_SUFFIX_WORD =
+  "St|Street|Ave|Avenue|Blvd|Boulevard|Cir|Circle|Ct|Court|Dr|Drive|Hwy|Highway|Ln|Lane|Pl|Place|Pkwy|Parkway|Rd|Road|Sq|Square|Ter|Terrace|Trl|Trail|Way|Aly|Alley|Plz|Plaza";
+const STREET_TYPE_PREFIX_WORD = "Calle|Avenida|Camino|Via";
+
+const BRIEFING_STREET_RE = new RegExp(
+  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?(?:[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?|(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?)\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
+  "i"
+);
 
 export function streetAddressInText(text: string): string {
   const match = text.match(BRIEFING_STREET_RE);
@@ -616,6 +630,22 @@ function insertAddressLine(body: string, street: string): string {
   const lines = body.split("\n");
   const typeIdx = lines.findIndex((line) => /^lead type\s*:/i.test(line.trim()));
   lines.splice(typeIdx >= 0 ? typeIdx + 1 : 1, 0, `Address: ${street}`);
+  return lines.join("\n");
+}
+
+/**
+ * Fill or repair the Address line with a full street from the briefing.
+ * No Address line: insert one after the Lead type line. A coarse one
+ * (city and ZIP only, from the run vars): replace it with the street. A
+ * real street stays: the capture and the run vars outrank the briefing.
+ */
+function replaceCoarseAddressLine(body: string, street: string): string {
+  const lines = body.split("\n");
+  const addressIdx = lines.findIndex((line) => /^address\s*:/i.test(line.trim()));
+  if (addressIdx < 0) return insertAddressLine(body, street);
+  const current = lines[addressIdx].replace(/^address\s*:/i, "").trim();
+  if (!isCoarsePostalAddress(current)) return body;
+  lines[addressIdx] = `Address: ${street}`;
   return lines.join("\n");
 }
 
@@ -775,11 +805,13 @@ export function composeIntakeLeadSms(input: {
   // (the flow briefed the call with it). When neither the capture nor the
   // run vars supplied a real address, use the one from the briefing, which
   // is outbound-only for the same reason the briefing line is. The capture
-  // and the run vars both outrank it: this only fills a missing line.
+  // and the run vars both outrank it: this only fills a missing line, or
+  // replaces a coarse one (city and ZIP) that the header stamped from the
+  // run vars.
   let withBriefingAddress = headed;
-  if (outbound && !/^address\s*:/im.test(withBriefingAddress)) {
+  if (outbound) {
     const street = streetAddressInText(input.flowContextNote ?? "");
-    if (street) withBriefingAddress = insertAddressLine(withBriefingAddress, street);
+    if (street) withBriefingAddress = replaceCoarseAddressLine(withBriefingAddress, street);
   }
   // A captured field or briefing can still hold a flow reason code. Replace
   // it before the length cap so a sliced token cannot leak through.

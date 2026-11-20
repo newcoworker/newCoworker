@@ -172,6 +172,8 @@ describe("canonicalLeadSourceName", () => {
     expect(canonicalLeadSourceName("ReferralExchange")).toBe("ReferralExchange");
     expect(canonicalLeadSourceName("Realtor.com")).toBe("Realtor.com");
     expect(canonicalLeadSourceName("realtor com")).toBe("Realtor.com");
+    // A bare "Realtor" is a generic word, not the site: it passes through.
+    expect(canonicalLeadSourceName("Realtor")).toBe("Realtor");
     expect(canonicalLeadSourceName("Clever")).toBe("Clever");
     expect(canonicalLeadSourceName("HomeLight")).toBe("HomeLight");
     expect(canonicalLeadSourceName("Zillow")).toBe("Zillow");
