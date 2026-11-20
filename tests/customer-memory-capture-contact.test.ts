@@ -58,7 +58,7 @@ function fakeDb(
 beforeEach(() => {
   vi.clearAllMocks();
   mockRollup.mockResolvedValue({} as never);
-  mockLink.mockResolvedValue(undefined);
+  mockLink.mockResolvedValue({ linked: true, invalidEmail: false });
   mockFire.mockResolvedValue(undefined);
 });
 
@@ -74,7 +74,7 @@ describe("ensureCapturedContact", () => {
       channel: "voice"
     });
 
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     // Alias-aware existence pre-check.
     expect(eq).toHaveBeenCalledWith("business_id", BIZ);
     expect(or).toHaveBeenCalledWith(
@@ -108,6 +108,29 @@ describe("ensureCapturedContact", () => {
     );
   });
 
+  it("flags an invalid email and keeps it out of the contact_created event", async () => {
+    // Carol Libby, Nov 17 2026: the model heard "carollibby49@ioud" (no dot
+    // in the domain). The link refuses it, the flag rides back so the
+    // caller can ask the person to repeat the address, and the event never
+    // carries the dead address to a flow.
+    const { client } = fakeDb({ data: null, error: null });
+    mockClientFactory.mockResolvedValue(client);
+    mockLink.mockResolvedValue({ linked: false, invalidEmail: true });
+
+    const out = await ensureCapturedContact(BIZ, {
+      e164: PHONE,
+      name: "Carol Libby",
+      email: "carollibby49@ioud",
+      channel: "webchat"
+    });
+
+    expect(out).toEqual({ created: true, emailInvalid: true });
+    expect(mockFire).toHaveBeenCalledTimes(1);
+    const [, event] = mockFire.mock.calls[0];
+    expect(event.contact).not.toHaveProperty("email");
+    expect(event.contact).toMatchObject({ e164: PHONE, name: "Carol Libby" });
+  });
+
   it("fires a bare event (no name/email keys) with the channel's source tag", async () => {
     const { client } = fakeDb({ data: null, error: null });
     mockClientFactory.mockResolvedValue(client);
@@ -118,7 +141,7 @@ describe("ensureCapturedContact", () => {
       channel: "webchat"
     });
 
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(mockRollup).toHaveBeenCalledWith(
       BIZ,
       PHONE,
@@ -149,7 +172,7 @@ describe("ensureCapturedContact", () => {
         channel: "voice"
       });
 
-      expect(out, placeholder).toEqual({ created: true });
+      expect(out, placeholder).toEqual({ created: true, emailInvalid: false });
       expect(mockRollup, placeholder).toHaveBeenCalledWith(
         BIZ,
         PHONE,
@@ -187,7 +210,7 @@ describe("ensureCapturedContact", () => {
     mockClientFactory.mockResolvedValue(client);
 
     const out = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: source tag failed",
       expect.objectContaining({ error: "tag denied" })
@@ -205,7 +228,7 @@ describe("ensureCapturedContact", () => {
       sourceTag: "Booking Page"
     });
 
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(updateCalls).toEqual([expect.objectContaining({ tags: ["Booking Page"] })]);
     const [, event] = mockFire.mock.calls[0];
     expect(event.contact).toEqual({ e164: PHONE, tags: ["Booking Page"] });
@@ -216,7 +239,7 @@ describe("ensureCapturedContact", () => {
     mockClientFactory.mockResolvedValue(client);
 
     const out = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "dashboard" });
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(update).not.toHaveBeenCalled();
     const [, event] = mockFire.mock.calls[0];
     expect(event.contact).toEqual({ e164: PHONE });
@@ -232,7 +255,7 @@ describe("ensureCapturedContact", () => {
       channel: "messenger"
     });
 
-    expect(out).toEqual({ created: false });
+    expect(out).toEqual({ created: false, emailInvalid: false });
     expect(mockRollup).toHaveBeenCalledTimes(1);
     expect(mockLink).toHaveBeenCalledTimes(1);
     expect(mockFire).not.toHaveBeenCalled();
@@ -244,7 +267,7 @@ describe("ensureCapturedContact", () => {
 
     const out = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
 
-    expect(out).toEqual({ created: false });
+    expect(out).toEqual({ created: false, emailInvalid: false });
     expect(mockRollup).toHaveBeenCalledTimes(1);
     expect(mockFire).not.toHaveBeenCalled();
   });
@@ -254,7 +277,7 @@ describe("ensureCapturedContact", () => {
     mockClientFactory.mockResolvedValue(client);
 
     const out = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
-    expect(out).toEqual({ created: false });
+    expect(out).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: existence pre-check failed",
       expect.objectContaining({ error: "db down" })
@@ -270,7 +293,7 @@ describe("ensureCapturedContact", () => {
       from: vi.fn().mockReturnValue({ select })
     } as never);
     const outStr = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
-    expect(outStr).toEqual({ created: false });
+    expect(outStr).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: existence pre-check failed",
       expect.objectContaining({ error: "precheck boom" })
@@ -288,7 +311,7 @@ describe("ensureCapturedContact", () => {
       channel: "webchat"
     });
 
-    expect(out).toEqual({ created: false });
+    expect(out).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: rollup failed",
       expect.objectContaining({ channel: "webchat", error: "rollup boom" })
@@ -299,7 +322,7 @@ describe("ensureCapturedContact", () => {
     // Non-Error rejection shape.
     mockRollup.mockRejectedValueOnce("rollup str boom");
     const outStr = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "webchat" });
-    expect(outStr).toEqual({ created: false });
+    expect(outStr).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: rollup failed",
       expect.objectContaining({ error: "rollup str boom" })
@@ -316,7 +339,7 @@ describe("ensureCapturedContact", () => {
       email: "ada@example.com",
       channel: "voice"
     });
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: linkCustomerEmail failed",
       expect.objectContaining({ error: "link boom" })
@@ -329,7 +352,7 @@ describe("ensureCapturedContact", () => {
       email: "ada@example.com",
       channel: "voice"
     });
-    expect(outStr).toEqual({ created: true });
+    expect(outStr).toEqual({ created: true, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: linkCustomerEmail failed",
       expect.objectContaining({ error: "link str boom" })
@@ -339,7 +362,7 @@ describe("ensureCapturedContact", () => {
   it("returns created:false when the service client is unavailable (Error and non-Error)", async () => {
     mockClientFactory.mockRejectedValueOnce(new Error("no env"));
     const out = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
-    expect(out).toEqual({ created: false });
+    expect(out).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: service client unavailable",
       expect.objectContaining({ error: "no env" })
@@ -349,7 +372,7 @@ describe("ensureCapturedContact", () => {
 
     mockClientFactory.mockRejectedValueOnce("client boom");
     const outStr = await ensureCapturedContact(BIZ, { e164: PHONE, channel: "voice" });
-    expect(outStr).toEqual({ created: false });
+    expect(outStr).toEqual({ created: false, emailInvalid: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "capture-contact: service client unavailable",
       expect.objectContaining({ error: "client boom" })
@@ -365,7 +388,7 @@ describe("ensureCapturedContact", () => {
       client
     );
 
-    expect(out).toEqual({ created: true });
+    expect(out).toEqual({ created: true, emailInvalid: false });
     expect(mockClientFactory).not.toHaveBeenCalled();
     expect(mockRollup).toHaveBeenCalledWith(BIZ, PHONE, "sms", { displayName: null }, client);
   });

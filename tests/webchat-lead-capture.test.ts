@@ -6,7 +6,10 @@ vi.mock("@/lib/webchat/db", () => ({
   updateWebchatSessionContact: vi.fn()
 }));
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
-  ensureCapturedContact: vi.fn()
+  ensureCapturedContact: vi.fn(),
+  CAPTURE_INVALID_EMAIL_MESSAGE:
+    "The email address could not be saved because it does not look like a valid email address. " +
+    "Ask the person to repeat it slowly; do not guess a correction or save a different address."
 }));
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
@@ -48,7 +51,7 @@ const sessionRow = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockLog.mockResolvedValue({} as never);
-  mockEnsure.mockResolvedValue({ created: true });
+  mockEnsure.mockResolvedValue({ created: true, emailInvalid: false });
 });
 
 describe("captureWebchatLead", () => {
@@ -237,6 +240,23 @@ describe("captureWebchatLead", () => {
       email: "ada@example.com",
       channel: "webchat"
     });
+  });
+
+  it("flags an invalid email instead of saving it, and tells the model to ask again", async () => {
+    // Carol Libby's "carollibby49@ioud": the link refuses it, so the tool
+    // result carries the flag and the guidance instead of a quiet success.
+    mockEnsure.mockResolvedValueOnce({ created: true, emailInvalid: true });
+    const out = await captureWebchatLead(BIZ, {
+      name: "Carol Libby",
+      phone: "(555) 123-4567",
+      email: "carollibby49@ioud"
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      data: { emailInvalid: true }
+    });
+    expect((out as { message?: string }).message).toContain("repeat it");
+    expect((out as { message?: string }).message).toContain("do not guess");
   });
 
   it("skips contact promotion without a coercible phone (failure modes live in ensureCapturedContact)", async () => {

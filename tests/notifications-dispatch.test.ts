@@ -2835,6 +2835,48 @@ describe("notifications/dispatch", () => {
       expect(alertInsert).not.toHaveBeenCalled();
     });
 
+    it("never invites a claim on an opt-out alert, even broadcast to the team", async () => {
+      // Fred Wentink, Nov 18 2026: the opt-out alert about an unowned
+      // contact broadcast to the whole team ending "Reply 1 to claim". A
+      // teammate replying "1" would have claimed a contact who just asked
+      // not to be contacted. The broadcast still goes out, it just carries
+      // no claim invite and records no claimable-alert row.
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Fred Wentink asked not to be contacted",
+        kind: "do_not_contact",
+        contactE164: LEAD_PHONE,
+        smsBody: "Fred Wentink asked not to be contacted"
+      });
+      expect(vi.mocked(sendTelnyxSms).mock.calls.map((c) => c[1])).toEqual([
+        DAVE_PHONE,
+        GABBY_PHONE
+      ]);
+      for (const call of vi.mocked(sendTelnyxSms).mock.calls) {
+        expect(call[2]).not.toContain("Reply 1 to claim");
+      }
+      expect(alertInsert).not.toHaveBeenCalled();
+    });
+
+    it("never invites a claim on a bounced-email alert, even broadcast to the team", async () => {
+      // Same hole as the opt-out alert: a bounced email about an unowned
+      // contact broadcasts to the team, and a "1" on it would claim that
+      // contact. Only the team-notify kinds are claimable.
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Email to Richard bounced",
+        kind: "contact_email_bounce",
+        contactE164: LEAD_PHONE,
+        smsBody: "Email to Richard bounced"
+      });
+      for (const call of vi.mocked(sendTelnyxSms).mock.calls) {
+        expect(call[2]).not.toContain("Reply 1 to claim");
+      }
+      expect(alertInsert).not.toHaveBeenCalled();
+    });
+
     it("still delivers the broadcast when the claim record cannot be written", async () => {
       // The texts already went out; losing claim-by-reply is strictly better
       // than failing the alert.

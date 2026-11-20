@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import type { OfferRouting } from "../supabase/functions/_shared/ai_flows/routing";
 import {
   DEFAULT_REMINDER_INTERVAL_MINUTES,
   DEFAULT_REMINDER_ROUNDS,
   FINAL_REMINDER_BANNER,
+  freshOfferEvent,
+  mergeFreshOfferRouting,
   nextReminderRound,
   reminderClaimHint,
   reminderText,
@@ -155,5 +158,100 @@ describe("no em dashes in any reminder copy", () => {
     for (const round of [1, 2, 3]) {
       expect(reminderText({ ...BASE, round })).not.toMatch(/—/);
     }
+  });
+});
+
+describe("freshOfferEvent: a claim landing mid-reminder", () => {
+  it("sees a fresh claim event the snapshot lacks", () => {
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"], offer_deadline_ms: 1000 },
+        {
+          offered_all: ["+14807202013"],
+          offer_deadline_ms: 1000,
+          last_event: "claim",
+          reply_from: "+14807202013",
+          offered: "+14807202013",
+          claimed_by: "+14807202013"
+        }
+      )
+    ).toBe("claim");
+  });
+
+  it("sees a fresh unclaim event the snapshot lacks", () => {
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"] },
+        { offered_all: ["+14807202013"], last_event: "unclaim", reply_from: "+14807202013" }
+      )
+    ).toBe("unclaim");
+  });
+
+  it("sees a claim from a fresh claimed_by even when the event was already consumed", () => {
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"] },
+        { offered_all: ["+14807202013"], claimed_by: "+14807202013", claimed_at_ms: 1793894524817 }
+      )
+    ).toBe("claim");
+  });
+
+  it("sees nothing when the fresh row matches the snapshot", () => {
+    const snapshot = { offered_all: ["+14807202013"], offer_deadline_ms: 1000 };
+    expect(freshOfferEvent(snapshot, { ...snapshot })).toBeNull();
+  });
+
+  it("sees nothing when the fresh read failed", () => {
+    expect(freshOfferEvent({ offered_all: ["+14807202013"] }, null)).toBeNull();
+  });
+
+  it("ignores a reject or timeout event: those are the ladder's own business", () => {
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"] },
+        { offered_all: ["+14807202013"], last_event: "timeout" }
+      )
+    ).toBeNull();
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"] },
+        { offered_all: ["+14807202013"], last_event: "reject", reply_from: "+16025245719" }
+      )
+    ).toBeNull();
+  });
+
+  it("ignores a claimed_by the snapshot already had (a finalized claim, not a new one)", () => {
+    expect(
+      freshOfferEvent(
+        { offered_all: ["+14807202013"], claimed_by: "+14807202013" },
+        { offered_all: ["+14807202013"], claimed_by: "+14807202013" }
+      )
+    ).toBeNull();
+  });
+});
+
+describe("mergeFreshOfferRouting", () => {
+  it("takes the fresh event fields and keeps snapshot-only bookkeeping", () => {
+    const snapshot: OfferRouting = {
+      offered_all: ["+14807202013", "+16025245719"],
+      offer_deadline_ms: 1000,
+      tried: ["+16025245719"],
+      reminder_rounds: 1
+    };
+    mergeFreshOfferRouting(snapshot, {
+      offered_all: ["+14807202013", "+16025245719"],
+      offer_deadline_ms: 1000,
+      last_event: "claim",
+      reply_from: "+14807202013",
+      offered: "+14807202013",
+      claimed_by: "+14807202013",
+      claimed_at_ms: 1793894524817
+    });
+    expect(snapshot.last_event).toBe("claim");
+    expect(snapshot.claimed_by).toBe("+14807202013");
+    expect(snapshot.claimed_at_ms).toBe(1793894524817);
+    // Snapshot-only fields survive: the next tick finalizes from the merge.
+    expect(snapshot.tried).toEqual(["+16025245719"]);
+    expect(snapshot.reminder_rounds).toBe(1);
   });
 });

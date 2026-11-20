@@ -1548,6 +1548,27 @@ the lead's phone, so a claim here sets `claimed_agent` but stamps no
 the owner-addressed `notify_no_phone` steps on ReferralExchange and New Lead
 Intake are still left alone.
 
+ReferralExchange high-dollar keep-for-owner (Nov 20 2026, apply after merge):
+the same script now also carries the trunk's keep-for-owner rule on the
+ReferralExchange no-phone offer only, so a $1M+ lead with no phone parks on
+Amy first (three ack nudges) instead of going straight to the team. Ron Port
+($5.5M, Nov 17 2026) sat unclaimed through two reminder rounds and the owner
+fallback because the offer had no such rule while `route_buyer` /
+`route_seller` / `route_both` all do. The condition reads `price_band`
+equals `over_1m`, NOT the trunk's `price_under_1m`: the math step that sets
+the latter runs after the guard, so at offer time it is unset and equals
+"no" would never match; the band is extracted by browse, right before the
+guard, and Ron Port carried both. The template is the trunk's HIGH DOLLAR
+text verbatim. If Amy does not ack, the run continues and the `re_tu_high`
+takeover arm can fire (it gates on "owner did not acknowledge the high-value
+alert" in `actions_taken`). The builders were also synced to the live copy
+(Lead type / Address lines and the compact reply line in the offer template,
+the bangs prefix on the owner fallback) so converging is lossless; verified
+against the live definitions, the other two flows match exactly. Re-run with
+`--only "ReferralExchange Lead"`: a full re-run would also revert the Clever
+offer's `teamTagTemplate` to "seller", which `amy-clever-lead-type.ts`
+deliberately moved to `{{vars.lead_type}}`.
+
 Other networks: `seed-referralexchange-aiflow.ts`,
 `amy-referralexchange-weekly-reminder.ts` +
 `amy-referralexchange-weekly-reminder-definition.ts` (Aug 18 2026: the RE

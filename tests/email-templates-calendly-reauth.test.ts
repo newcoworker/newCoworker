@@ -31,6 +31,8 @@ describe("buildCalendlyReauthEmail", () => {
     expect(copy.ctaPath).toBe(`/dashboard/integrations/calendly?reconnect=${CONN}`);
     expect(copy.summaryLine).toContain("James Lee");
     expect(copy.smsBody).toContain("James Lee");
+    expect(copy.smsBody).toMatch(/^New Coworker Alert: /);
+    expect(copy.smsBody).not.toContain("[REDACTED]");
     expect(copy.body.split("\n\n").length).toBeGreaterThanOrEqual(3);
   });
 

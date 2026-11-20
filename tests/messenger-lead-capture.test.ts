@@ -26,7 +26,10 @@ vi.mock("@/lib/messenger/db", () => ({
 const ensureCapturedContactMock = vi.fn();
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
   ensureCapturedContact: (businessId: string, input: unknown) =>
-    ensureCapturedContactMock(businessId, input)
+    ensureCapturedContactMock(businessId, input),
+  CAPTURE_INVALID_EMAIL_MESSAGE:
+    "The email address could not be saved because it does not look like a valid email address. " +
+    "Ask the person to repeat it slowly; do not guess a correction or save a different address."
 }));
 
 vi.mock("@/lib/telnyx/assign-did", () => ({
@@ -45,7 +48,7 @@ beforeEach(() => {
   insertCoworkerLogMock.mockReset().mockResolvedValue(undefined);
   getConversationMock.mockReset();
   updateContactMock.mockReset().mockResolvedValue(undefined);
-  ensureCapturedContactMock.mockReset().mockResolvedValue({ created: true });
+  ensureCapturedContactMock.mockReset().mockResolvedValue({ created: true, emailInvalid: false });
 });
 
 describe("captureMessengerLead", () => {
@@ -82,6 +85,21 @@ describe("captureMessengerLead", () => {
       email: "jane@x.com",
       channel: "messenger"
     });
+  });
+
+  it("flags an invalid email instead of saving it, and tells the model to ask again", async () => {
+    ensureCapturedContactMock.mockResolvedValueOnce({ created: true, emailInvalid: true });
+    const res = await captureMessengerLead(BIZ, {
+      name: "Carol Libby",
+      phone: "555-123-4567",
+      email: "carollibby49@ioud"
+    });
+    expect(res).toMatchObject({
+      ok: true,
+      data: { emailInvalid: true }
+    });
+    expect((res as { message?: string }).message).toContain("repeat it");
+    expect((res as { message?: string }).message).toContain("do not guess");
   });
 
   it("drops a cross-tenant conversation ref but still logs the lead", async () => {

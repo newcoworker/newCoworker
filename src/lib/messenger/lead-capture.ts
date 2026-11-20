@@ -22,7 +22,10 @@ import {
   getMessengerConversationById,
   updateMessengerConversationContact
 } from "@/lib/messenger/db";
-import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import {
+  CAPTURE_INVALID_EMAIL_MESSAGE,
+  ensureCapturedContact
+} from "@/lib/customer-memory/capture-contact";
 import { ingestCapturedLead } from "@/lib/memory/graph-deterministic";
 import { coerceOwnerPhoneToE164 } from "@/lib/telnyx/assign-did";
 import { logger } from "@/lib/logger";
@@ -38,7 +41,7 @@ export type CaptureMessengerLeadArgs = {
 };
 
 export type CaptureMessengerLeadResult =
-  | { ok: true; data: { logId: string } }
+  | { ok: true; data: { logId: string; emailInvalid?: boolean }; message?: string }
   | { ok: false; detail: string };
 
 /**
@@ -119,13 +122,15 @@ export async function captureMessengerLead(
   // follow-ups work outside the 24h window, and a brand-new lead fires the
   // `contact_created` AiFlow trigger. Best-effort, like webchat.
   const e164 = coerceOwnerPhoneToE164(phone);
+  let emailInvalid = false;
   if (e164) {
-    await ensureCapturedContact(businessId, {
+    const captured = await ensureCapturedContact(businessId, {
       e164,
       name,
       email,
       channel
     });
+    emailInvalid = captured.emailInvalid;
   }
 
   // Knowledge graph: the model already distilled the DM conversation into
@@ -139,5 +144,9 @@ export async function captureMessengerLead(
     notes
   });
 
-  return { ok: true, data: { logId } };
+  return {
+    ok: true,
+    data: { logId, ...(emailInvalid ? { emailInvalid: true } : {}) },
+    ...(emailInvalid ? { message: CAPTURE_INVALID_EMAIL_MESSAGE } : {})
+  };
 }

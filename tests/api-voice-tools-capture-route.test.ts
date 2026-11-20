@@ -25,7 +25,10 @@ vi.mock("@/lib/db/contact-language", () => ({
   persistDetectedContactLanguage: vi.fn()
 }));
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
-  ensureCapturedContact: vi.fn()
+  ensureCapturedContact: vi.fn(),
+  CAPTURE_INVALID_EMAIL_MESSAGE:
+    "The email address could not be saved because it does not look like a valid email address. " +
+    "Ask the person to repeat it slowly; do not guess a correction or save a different address."
 }));
 
 import { POST } from "@/app/api/voice/tools/capture/route";
@@ -57,7 +60,8 @@ describe("api/voice/tools/capture route", () => {
     process.env = { ...original, ROWBOAT_GATEWAY_TOKEN: "gw" };
     vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(true);
     vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
-    vi.mocked(ensureCapturedContact).mockResolvedValue({ created: true });
+    vi.mocked(ensureCapturedContact).mockResolvedValue({ created: true, emailInvalid: false });
+    vi.mocked(linkCustomerEmail).mockResolvedValue({ linked: true, invalidEmail: false });
   });
   afterEach(() => {
     process.env = original;
@@ -240,6 +244,29 @@ describe("api/voice/tools/capture route", () => {
     });
     // Same number: ensureCapturedContact already linked the email.
     expect(linkCustomerEmail).not.toHaveBeenCalled();
+  });
+
+  it("flags an invalid email in the tool result so the model asks the caller to repeat it", async () => {
+    // The arg-level zod check already rejects a dotless domain, so the flag
+    // reaches the route through the capture result (a shape the arg check
+    // accepts but the contact-key gate refuses). The capture still succeeds:
+    // the call log is written, only the email is unsaved.
+    vi.mocked(ensureCapturedContact).mockResolvedValueOnce({
+      created: true,
+      emailInvalid: true
+    });
+    const r = await POST(
+      req({
+        businessId: BIZ,
+        callerE164: "+16025550100",
+        args: { name: "Carol", email: "carol@example.com" }
+      })
+    );
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    expect(body).toMatchObject({ ok: true, data: { emailInvalid: true } });
+    expect(body.message).toContain("repeat it");
+    expect(body.message).toContain("do not guess");
   });
 
   it("skips contact promotion when there is no usable number", async () => {

@@ -42,6 +42,7 @@ import {
   contactKeyEmail,
   emailContactKey
 } from "../../../supabase/functions/_shared/contact_key";
+import { logger } from "@/lib/logger";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -313,14 +314,40 @@ export async function findCustomerByEmail(
  * profile when none exists yet, counters/last_channel stay at their defaults
  * (the inbound recorder owns those), so this can't fake an interaction.
  */
+/**
+ * What linking an email did. `invalidEmail` is the flag the capture tools
+ * surface to the model: the address failed the shape check (the same gate
+ * the AiFlow filing path uses, a dot in the domain and no filter
+ * metacharacters), so nothing was saved and nobody should guess a
+ * correction. The coworker asks the person to repeat the address instead.
+ * The raw address is never logged: the warn carries the business id only.
+ */
+export type LinkCustomerEmailResult = {
+  /** True when this call wrote the address (update or insert). */
+  linked: boolean;
+  /** True when the supplied address was refused as invalid. */
+  invalidEmail: boolean;
+};
+
 export async function linkCustomerEmail(
   businessId: string,
   customerE164: string,
   email: string,
   client?: SupabaseClient
-): Promise<void> {
+): Promise<LinkCustomerEmailResult> {
   const normalized = email.trim();
-  if (!normalized) return;
+  if (!normalized) return { linked: false, invalidEmail: false };
+  // A model-heard address like "carollibby49@ioud" (no dot in the domain)
+  // is not an address at all: refuse it here, the single choke point for
+  // every capture surface, instead of saving it onto the contact. The
+  // worker's filing path already gates on the same shape, so a refused
+  // address never becomes a contact email anywhere.
+  if (emailContactKey(normalized) === null) {
+    logger.warn("customer-memory: refusing to link an invalid email", {
+      businessId
+    });
+    return { linked: false, invalidEmail: true };
+  }
   const db = client ?? (await createSupabaseServiceClient());
   // 1) Resolve the contact ALIAS-AWARE: after a profile merge the caller's
   //    number lives in `alias_e164s` on the surviving row, not as
@@ -336,13 +363,13 @@ export async function linkCustomerEmail(
   if (selErr) throw new Error(`linkCustomerEmail: ${selErr.message}`);
   if (existing) {
     // Never clobber an address the OWNER (or an earlier capture) already set.
-    if (existing.email) return;
+    if (existing.email) return { linked: false, invalidEmail: false };
     const { error: updErr } = await db
       .from("contacts")
       .update({ email: normalized, updated_at: new Date().toISOString() })
       .eq("id", existing.id);
     if (updErr) throw new Error(`linkCustomerEmail: ${updErr.message}`);
-    return;
+    return { linked: true, invalidEmail: false };
   }
   // 2) No profile exists yet for this number. Insert a minimal one.
   const { error: insErr } = await db.from("contacts").insert({
@@ -350,7 +377,7 @@ export async function linkCustomerEmail(
     customer_e164: customerE164,
     email: normalized
   });
-  if (!insErr) return;
+  if (!insErr) return { linked: true, invalidEmail: false };
   if (insErr.code !== PG_UNIQUE_VIOLATION) {
     throw new Error(`linkCustomerEmail: ${insErr.message}`);
   }
@@ -367,6 +394,7 @@ export async function linkCustomerEmail(
     : raceUpdate.eq("customer_e164", customerE164)
   ).is("email", null);
   if (raceErr) throw new Error(`linkCustomerEmail: ${raceErr.message}`);
+  return { linked: true, invalidEmail: false };
 }
 
 export type ListCustomerMemoriesOptions = {

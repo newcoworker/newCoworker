@@ -3,7 +3,9 @@ import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { PLANS, patchFlow as installGuard } from "../scripts/oneshot/amy-unreachable-lead-team-alert";
 import {
   claimOffer,
+  claimedTemplate,
   offerTemplate,
+  ownerFallbackTemplate,
   patchFlow,
   sameShape
 } from "../scripts/oneshot/amy-unreachable-lead-claim-offer";
@@ -20,7 +22,10 @@ import type { Definition } from "../scripts/oneshot/amy-under-500k-ai-owned";
 const DECLARED: Record<string, string[]> = {
   // price_gate is declared here because the offer's own `when` reads it; the
   // validator rejects a condition on a var no earlier step produces, which is
-  // what proves the live flows really do extract it.
+  // what proves the live flows really do extract it. lead_type is declared
+  // for the same reason (the message templates carry a Lead type line), and
+  // ReferralExchange additionally declares the browse vars its owner-direct
+  // template reads (lead_address, contact_note, web_source, price_band).
   "Clever Lead - Accept": [
     "lead_name",
     "lead_phone",
@@ -28,9 +33,21 @@ const DECLARED: Record<string, string[]> = {
     "lead_address",
     "price",
     "lead_url",
-    "price_gate"
+    "price_gate",
+    "lead_type"
   ],
-  "ReferralExchange Lead": ["lead_name", "lead_phone", "lead_email", "location", "price", "lead_type"],
+  "ReferralExchange Lead": [
+    "lead_name",
+    "lead_phone",
+    "lead_email",
+    "location",
+    "price",
+    "lead_type",
+    "lead_address",
+    "contact_note",
+    "web_source",
+    "price_band"
+  ],
   "Realtor.com Lead": [
     "lead_name",
     "lead_phone",
@@ -110,6 +127,114 @@ describe("the claim offer", () => {
   it("keeps every plan's lead-type tag exactly as the alert had it", () => {
     for (const plan of PLANS) {
       expect((claimOffer(plan) as { teamTagTemplate: string }).teamTagTemplate).toBe(plan.teamTag);
+    }
+  });
+});
+
+/**
+ * ReferralExchange $1M+ no-phone leads must reach Amy first, the way the
+ * trunk does. Ron Port ($5.5M, Nov 17 2026, no phone) went straight to the
+ * team, sat through two reminder rounds and the owner fallback, and stayed
+ * unclaimed, because re_no_phone_offer carries no keep-for-owner rule while
+ * route_buyer/route_seller/route_both all do.
+ */
+describe("ReferralExchange high-dollar keep-for-owner", () => {
+  it("parks a $1M+ no-phone lead on Amy first, like the trunk does", () => {
+    const offer = claimOffer(PLANS[1]);
+    expect(offer.ownerDirectWhen).toEqual({ var: "price_band", equals: "over_1m" });
+    expect(offer.ownerDirectNudges).toBe(true);
+    expect(offer.ownerDirectTemplate).toContain(
+      "HIGH DOLLAR LEAD ($1M+) KEPT FOR YOU, NOT OFFERED TO THE TEAM."
+    );
+  });
+
+  it("gates on the browse-time price band, not the math-step var", () => {
+    // re_price_lt_1m runs AFTER the no-phone guard, so price_under_1m is
+    // unset when this offer first runs and equals "no" would never match
+    // (an absent var resolves to "", see evaluateStepCondition). price_band
+    // is extracted by browse, right before the guard. Ron Port carried
+    // price_band "over_1m" and price_under_1m "no": the two agree, only the
+    // band is set in time.
+    const offer = claimOffer(PLANS[1]);
+    expect((offer.ownerDirectWhen as { var: string }).var).toBe("price_band");
+  });
+
+  it("stays scoped to ReferralExchange", () => {
+    // The brief names ReferralExchange only. The other three flows' trunks
+    // carry the same rule and their no-phone offers lack it too; extending
+    // this is a follow-up, not part of this change.
+    for (const plan of PLANS) {
+      if (plan.flow === "ReferralExchange Lead") continue;
+      const offer = claimOffer(plan);
+      expect(offer, plan.flow).not.toHaveProperty("ownerDirectWhen");
+      expect(offer, plan.flow).not.toHaveProperty("ownerDirectTemplate");
+      expect(offer, plan.flow).not.toHaveProperty("ownerDirectNudges");
+    }
+  });
+
+  it("reuses the trunk rule text verbatim", () => {
+    // Amy hears the same alert whether or not the lead has a phone.
+    const template = claimOffer(PLANS[1]).ownerDirectTemplate as string;
+    expect(template).toContain("Lead type: {{vars.lead_type}}");
+    expect(template).toContain("Address: {{vars.lead_address}}");
+    expect(template).toContain("{{vars.lead_name}} ({{vars.lead_phone}}, email: {{vars.lead_email}})");
+    expect(template).toContain("Contact: {{vars.contact_note}}.");
+    expect(template).toContain("Lead source: {{vars.web_source}}");
+  });
+});
+
+/**
+ * The builders drifted from the live copy: the live offer templates carry a
+ * Lead type line (and, for ReferralExchange, an Address line) and the compact
+ * reply line from amy-shorten-offer-templates.ts, and the live owner fallback
+ * carries the bangs prefix. patchFlow replaces the whole offer step on
+ * re-run, so a stale builder would revert those live edits. These pin the
+ * builders to the live copy so converging the ReferralExchange offer is
+ * lossless. Note the asymmetry is real: the claimed and owner-fallback
+ * templates and the reminder details carry NO Lead type line on the live
+ * flows, only the offer template does.
+ */
+describe("live copy sync", () => {
+  it("carries the lead-type line in the offer template only", () => {
+    for (const plan of PLANS) {
+      expect(offerTemplate(plan), plan.flow).toContain("Lead type: {{vars.lead_type}}");
+      expect(claimedTemplate(plan), plan.flow).not.toContain("Lead type: {{vars.lead_type}}");
+      expect(ownerFallbackTemplate(plan), plan.flow).not.toContain("Lead type: {{vars.lead_type}}");
+    }
+  });
+
+  it("carries the address line in the ReferralExchange offer template", () => {
+    // Only ReferralExchange lacked it in its plan details; the other flows
+    // already had it there.
+    expect(offerTemplate(PLANS[1])).toContain("Address: {{vars.lead_address}}");
+    expect(claimedTemplate(PLANS[1])).not.toContain("Address: {{vars.lead_address}}");
+  });
+
+  it("uses the compact reply line", () => {
+    for (const plan of PLANS) {
+      expect(offerTemplate(plan), plan.flow).toContain(
+        '1 to claim, or add a note if useful: "1, <ETA to call>", "1, <Name of lead (if multiple)>" or "2, out of town".'
+      );
+      expect(offerTemplate(plan), plan.flow).not.toContain('Passing? Reply "2, <reason>"');
+    }
+  });
+
+  it("keeps the owner-fallback bangs prefix", () => {
+    // Escapes, not a literal: the bangs are U+203C + U+FE0F, and a pasted
+    // emoji can silently lose its variation selector.
+    const bangs = "\u203c\ufe0f".repeat(5);
+    for (const plan of PLANS) {
+      expect(ownerFallbackTemplate(plan), plan.flow).toContain(`${bangs}\nNOBODY claimed`);
+    }
+  });
+
+  it("leaves the reminder details as the plan details, with no lead-type line", () => {
+    // The address script patched the message templates only; the reminder
+    // ladder repeats plan.details verbatim.
+    for (const plan of PLANS) {
+      const offer = claimOffer(plan);
+      const details = (offer.unclaimedReminders as { detailsTemplate: string }).detailsTemplate;
+      expect(details, plan.flow).not.toContain("lead_type");
     }
   });
 });

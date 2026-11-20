@@ -440,7 +440,11 @@ import type {
   FlowTimeWindow,
   SmsTrigger
 } from "../_shared/ai_flows/types.ts";
-import { multiOfferHeadsUpLine, type OfferRouting } from "../_shared/ai_flows/routing.ts";
+import {
+  multiOfferHeadsUpLine,
+  routingOfContext,
+  type OfferRouting
+} from "../_shared/ai_flows/routing.ts";
 import {
   lateClaimOwnerNotice,
   stampOfferEnded,
@@ -454,6 +458,8 @@ import {
   leadShortLabel
 } from "../_shared/ai_flows/offer_identity.ts";
 import {
+  freshOfferEvent,
+  mergeFreshOfferRouting,
   nextReminderRound,
   reminderClaimHint,
   reminderText
@@ -13685,6 +13691,55 @@ async function ownerDisplayName(supabase: Supabase, businessId: string): Promise
  * `recipients` is who actually saw the lead, and parking with `offered_all`
  * set is what keeps their replies matching while the ladder runs.
  */
+/**
+ * Re-read this run's routing fresh from the row, for the reminder ladder's
+ * claim race (see freshOfferEvent in offer_reminders.ts). Returns the parsed
+ * fresh routing, or null when the row cannot be read: the caller degrades
+ * to the leased snapshot, today's behavior, never worse.
+ */
+async function freshRunRouting(
+  supabase: Supabase,
+  run: RunRow
+): Promise<OfferRouting | null> {
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("context")
+      .eq("id", run.id)
+      .maybeSingle();
+    if (error) {
+      console.error("remindOrOwnerFallback: fresh routing read failed", error);
+      return null;
+    }
+    const row = data as { context?: unknown } | null;
+    return routingOfContext((row?.context as Record<string, unknown> | null) ?? null);
+  } catch (err) {
+    console.error("remindOrOwnerFallback: fresh routing read threw", err);
+    return null;
+  }
+}
+
+/**
+ * A claim/unclaim landed while the reminder was being composed: fold the
+ * fresh routing over the snapshot and defer so executeRun persists it with
+ * status queued. The next tick's routeToTeamStep claim/unclaim block
+ * finalizes it. No reminder goes out, and the park write that would have
+ * clobbered the webhook's stamp never happens. resumeAtMs is now: the run
+ * is ready to finalize, not waiting on a clock.
+ */
+function claimMidReminderDefer(scope: Scope, event: "claim" | "unclaim"): StepOutcome {
+  appendActionTaken(
+    scope,
+    `a ${event} landed while the reminder was being composed; reminder skipped, deferring to finalize it`
+  );
+  return {
+    kind: "defer",
+    resumeAtMs: Date.now(),
+    reason: `a ${event} landed mid-reminder; deferring to finalize it`,
+    event: "ai_flow_run_deferred_claim_mid_reminder"
+  };
+}
+
 async function remindOrOwnerFallback(
   supabase: Supabase,
   run: RunRow,
@@ -13694,6 +13749,18 @@ async function remindOrOwnerFallback(
   tried: string[],
   recipients: string[]
 ): Promise<StepOutcome> {
+  // Claim race, first check: a teammate's "1" (or "86") may have landed
+  // after this execution leased its snapshot. A stale reminder would tell
+  // them the lead is "still unclaimed" in the same minute they took it,
+  // and the park write below would overwrite the webhook's claim stamp.
+  // Re-read the row; on a fresh event, fold it in and defer instead. This
+  // guards the owner-fallback path below too, not just the reminder.
+  const freshAtEntry = await freshRunRouting(supabase, run);
+  const eventAtEntry = freshOfferEvent(routing, freshAtEntry);
+  if (eventAtEntry && freshAtEntry) {
+    mergeFreshOfferRouting(routing, freshAtEntry);
+    return claimMidReminderDefer(scope, eventAtEntry);
+  }
   const config = action.unclaimedReminders;
   // Silence only. A teammate who replied "2" has answered, so drop them here
   // rather than at the call sites: the rotation path hands us `offered_log`,
@@ -13761,6 +13828,18 @@ async function remindOrOwnerFallback(
       // dedupe every reminder away as a repeat of the original send.
       idempotencyKey: `aiflow-offer-reminder-${round}:${run.id}:${phone}`
     });
+  }
+
+  // Claim race, second check: the compose above awaits the owner name, the
+  // roster names, and a live-offer count per recipient, so a claim can land
+  // while the texts are being built. Re-read before the park: a claim here
+  // still costs nothing (the texts were never sent), a claim after the park
+  // would have to fight the overwrite.
+  const freshBeforePark = await freshRunRouting(supabase, run);
+  const eventBeforePark = freshOfferEvent(routing, freshBeforePark);
+  if (eventBeforePark && freshBeforePark) {
+    mergeFreshOfferRouting(routing, freshBeforePark);
+    return claimMidReminderDefer(scope, eventBeforePark);
   }
 
   routing.reminder_rounds = round;
