@@ -26,6 +26,11 @@
  *     the live-only edit into the builder first. There is no force flag.
  *     The builder now reproduces the Weight Loss Champion arm added
  *     directly in HQ on 2026-11-16, so a converge no longer drops it.
+ *     It also reproduces the live hand-edited copy verbatim (welcome
+ *     email, call persona/voicemail/context, SMS bodies, flow options),
+ *     so the builder output deep-equals the 2026-11-17 live snapshot
+ *     and --apply against live is a no-op: an empty diff skips the
+ *     definition write instead of rewriting an identical definition.
  *   - Relabel bare `phone` memory facts whose number is the coworker DID
  *     or the forwarded business line, so personal / business / coworker
  *     stop collapsing into one predicate.
@@ -43,6 +48,7 @@ import {
 import {
   applyBlockedByDiff,
   diffAiFlowDefinitions,
+  diffIsEmpty,
   formatAiFlowDefinitionDiff
 } from "./_ai-flow-definition-diff.ts";
 
@@ -236,26 +242,32 @@ if (stock?.enabled) {
 }
 
 const clinicId = clinic.id;
-const { data: updated, error: updateErr } = await db
-  .from("ai_flows")
-  .update({
-    definition: next,
-    updated_at: now,
-    edit_source: "oneshot",
-    edit_actor: "bafitness-clinic-sheet-calls.ts"
-  })
-  .eq("id", clinic.id)
-  .eq("business_id", BUSINESS_ID)
-  .select("id");
-if (updateErr) {
-  console.error(`[oneshot] clinic update failed: ${updateErr.message}`);
-  process.exit(1);
+if (diffIsEmpty(definitionDiff)) {
+  // Builder and live already agree on every step and arm: rewriting the
+  // identical definition would only touch updated_at, so skip the write.
+  console.log("[oneshot] clinic definition already matches the builder; no definition write.");
+} else {
+  const { data: updated, error: updateErr } = await db
+    .from("ai_flows")
+    .update({
+      definition: next,
+      updated_at: now,
+      edit_source: "oneshot",
+      edit_actor: "bafitness-clinic-sheet-calls.ts"
+    })
+    .eq("id", clinic.id)
+    .eq("business_id", BUSINESS_ID)
+    .select("id");
+  if (updateErr) {
+    console.error(`[oneshot] clinic update failed: ${updateErr.message}`);
+    process.exit(1);
+  }
+  if (!updated || updated.length !== 1) {
+    console.error("[oneshot] clinic update matched no row");
+    process.exit(1);
+  }
+  console.log(`[oneshot] updated ${clinic.id}`);
 }
-if (!updated || updated.length !== 1) {
-  console.error("[oneshot] clinic update matched no row");
-  process.exit(1);
-}
-console.log(`[oneshot] updated ${clinic.id}`);
 
 for (const fact of relabel) {
   const { data: changed, error: relabelErr } = await db

@@ -171,6 +171,25 @@ export function applyBlockedByDiff(diff: AiFlowDefinitionDiff): boolean {
   );
 }
 
+/**
+ * True when the two definitions agree on every step and arm id and body:
+ * applying `next` over `current` would change nothing. The converge
+ * script treats this as already-converged and skips the definition write
+ * entirely, instead of rewriting an identical definition and touching
+ * updated_at. (Additions count as a change here: a new step is a write,
+ * even though it never blocks an apply.)
+ */
+export function diffIsEmpty(diff: AiFlowDefinitionDiff): boolean {
+  return (
+    diff.removedStepIds.length === 0 &&
+    diff.addedStepIds.length === 0 &&
+    diff.removedArmIds.length === 0 &&
+    diff.addedArmIds.length === 0 &&
+    diff.changedStepIds.length === 0 &&
+    diff.changedArmIds.length === 0
+  );
+}
+
 export function formatAiFlowDefinitionDiff(diff: AiFlowDefinitionDiff): string {
   const lines = [
     `[oneshot] definition diff: ${diff.addedStepIds.length} step(s) added, ${diff.removedStepIds.length} step(s) removed, ${diff.changedStepIds.length} step(s) changed, ${diff.addedArmIds.length} arm(s) added, ${diff.removedArmIds.length} arm(s) removed, ${diff.changedArmIds.length} arm(s) changed`

@@ -16,6 +16,7 @@ import {
 import {
   applyBlockedByDiff,
   diffAiFlowDefinitions,
+  diffIsEmpty,
   formatAiFlowDefinitionDiff
 } from "../scripts/oneshot/_ai-flow-definition-diff";
 
@@ -31,7 +32,9 @@ describe("BA Fitness clinic sheet call", () => {
     });
     expect(def.steps[2].type).toBe("branch");
     expect(BAFITNESS_CALL_DELAY_MINUTES).toBe(7);
-    expect(JSON.stringify(def)).toContain("10-Day Jumpstart");
+    expect(JSON.stringify(def)).toContain("complimentary 10-day coaching");
+    expect(JSON.stringify(def)).toContain("coachrx.net/glp1-coaching");
+    expect(JSON.stringify(def)).toContain("Brett Douglas with BA Fitness");
     expect(JSON.stringify(def)).toContain("{{vars.lead_name.first}}");
     expect(JSON.stringify(def)).toContain("{{vars.clinic_name}}");
   });
@@ -263,7 +266,8 @@ describe("clinic sheet converge targets the flow by id", () => {
     expect(applyBlockedByDiff(diff)).toBe(false);
   });
 
-  it("pins the live 2026-11-17 snapshot: same structure, known copy drift, converge refuses", () => {
+  /** Live 2026-11-17 snapshot plus a builder built for live's own owner alert number. */
+  function loadLiveFixture() {
     // Live dump of flow 4ad64fd1, read from prod read-only by the Grok Bot
     // and relayed as 24 numbered base64 mailbox chunks; reassembled on this
     // side and verified by sha256 before check-in (59047 bytes, canonical
@@ -291,93 +295,103 @@ describe("clinic sheet converge targets the flow by id", () => {
     expect(liveOwner).toMatch(/^\+[1-9]\d{7,14}$/);
     if (typeof liveOwner !== "string") throw new Error("expected live fixture to carry an owner alert number");
     const builtForLive = buildBafitnessClinicSheetDefinition({ ownerAlertE164: liveOwner });
+    return { live, liveOwner, builtForLive };
+  }
 
-    // Trigger and version match; the builder does not emit the HQ options
-    // block, which the step/arm diff below does not cover.
-    expect(live.trigger).toEqual(builtForLive.trigger);
+  it("deep-equals the live 2026-11-17 snapshot: builder reproduces live, converge is a no-op", () => {
+    const { live, builtForLive } = loadLiveFixture();
+    // The builder now folds in every hand-edited live body: welcome
+    // subject and body, call persona, voicemail and context, and all SMS
+    // bodies, including the Eastern arm's own variants and the Weight Loss
+    // Champion context line, plus the HQ flow options block. The fixture
+    // carries no timestamps or other volatile fields, so the comparison is
+    // exact: nothing is ignored. A re-provision from the builder no longer
+    // reverts Brett's edits.
+    expect(builtForLive).toEqual(live);
 
+    // With builder and live equal, the converge diff is empty, so --apply
+    // has nothing to refuse and nothing to write: the script skips the
+    // definition update entirely (see diffIsEmpty in the converge script).
     const diff = diffAiFlowDefinitions(live, builtForLive);
-    // Structure matches exactly: every live step and arm is in the builder
-    // (including the HQ-added arm_wlc, first in s_clinic) and vice versa.
-    expect(diff.removedStepIds).toEqual([]);
-    expect(diff.addedStepIds).toEqual([]);
-    expect(diff.removedArmIds).toEqual([]);
-    expect(diff.addedArmIds).toEqual([]);
-    expect(diff.changedArmIds).toEqual([]);
-    // But the builder does NOT reproduce live byte-for-byte: live carries
-    // hand-edited copy the builder never had (welcome email subject/body,
-    // call persona/voicemail/context templates, SMS bodies — "Brett Douglas
-    // with BA Fitness" wording, no GLP-1 references). Pin exactly which
-    // steps differ so any new drift, in either direction, fails loudly.
-    // Applying the builder over live would rewrite that patient-facing copy,
-    // so converge --apply must refuse: there is no force flag.
-    expect(diff.changedStepIds).toEqual([
-      "s_call_eastern",
-      "s_call_mountain",
-      "s_call_pacific",
-      "s_text_eastern_answered",
-      "s_text_eastern_failed",
-      "s_text_eastern_last",
-      "s_text_eastern_no_answer",
-      "s_text_eastern_not_placed",
-      "s_text_eastern_nudge",
-      "s_text_eastern_transferred",
-      "s_text_mountain_answered",
-      "s_text_mountain_failed",
-      "s_text_mountain_last",
-      "s_text_mountain_no_answer",
-      "s_text_mountain_not_placed",
-      "s_text_mountain_nudge",
-      "s_text_mountain_transferred",
-      "s_text_pacific_answered",
-      "s_text_pacific_failed",
-      "s_text_pacific_last",
-      "s_text_pacific_no_answer",
-      "s_text_pacific_not_placed",
-      "s_text_pacific_nudge",
-      "s_text_pacific_transferred",
-      "s_welcome"
-    ]);
-    expect(applyBlockedByDiff(diff)).toBe(true);
+    expect(diff).toEqual({
+      removedStepIds: [],
+      addedStepIds: [],
+      removedArmIds: [],
+      addedArmIds: [],
+      changedStepIds: [],
+      changedArmIds: []
+    });
+    expect(diffIsEmpty(diff)).toBe(true);
+    expect(applyBlockedByDiff(diff)).toBe(false);
+    expect(formatAiFlowDefinitionDiff(diff)).toBe(
+      "[oneshot] definition diff: 0 step(s) added, 0 step(s) removed, 0 step(s) changed, 0 arm(s) added, 0 arm(s) removed, 0 arm(s) changed"
+    );
   });
 
-  it("blocks apply on a dropped live step and on a changed step body, but not on additions", () => {
-    const droppedStep = clone();
-    const branch = clinicBranch(droppedStep);
-    const daneArm = branch.branches.find((arm) => arm.id === "arm_dane");
-    if (!daneArm) throw new Error("expected an arm_dane arm");
-    const nestedId = daneArm.steps[0]?.id;
-    if (!nestedId) throw new Error("expected a nested step in the Dane arm");
-    daneArm.steps = daneArm.steps.slice(1);
-    const droppedDiff = diffAiFlowDefinitions(def, droppedStep);
-    expect(droppedDiff.removedStepIds).toEqual([nestedId]);
-    expect(applyBlockedByDiff(droppedDiff)).toBe(true);
+  it("blocks apply on a mutated live fixture: live-only arm or step, or changed body", () => {
+    const { live, builtForLive } = loadLiveFixture();
 
-    const changedBody = clone();
+    // An arm the builder would drop: add a live-only arm to the fixture and
+    // diff it against the builder. Applying the builder would remove it.
+    const liveOnlyArm = JSON.parse(JSON.stringify(live)) as typeof def;
+    clinicBranch(liveOnlyArm).branches.push({
+      id: "arm_live_only",
+      label: "Live only",
+      condition: { var: "clinic_name", contains: "live-only", caseInsensitive: true },
+      steps: []
+    });
+    const armDiff = diffAiFlowDefinitions(liveOnlyArm, builtForLive);
+    expect(armDiff.removedArmIds).toEqual(["arm_live_only"]);
+    expect(armDiff.removedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(armDiff)).toBe(true);
+    expect(diffIsEmpty(armDiff)).toBe(false);
+
+    // A step the builder would drop: add a live-only step to the fixture's
+    // Dane arm. Applying the builder would remove it.
+    const liveOnlyStep = JSON.parse(JSON.stringify(live)) as typeof def;
+    const liveOnlyStepBranch = clinicBranch(liveOnlyStep);
+    const liveOnlyDane = liveOnlyStepBranch.branches.find((arm) => arm.id === "arm_dane");
+    if (!liveOnlyDane) throw new Error("expected an arm_dane arm");
+    liveOnlyDane.steps.push({
+      id: "s_live_only",
+      type: "notify_owner",
+      message: "live only"
+    } as never);
+    const stepDiff = diffAiFlowDefinitions(liveOnlyStep, builtForLive);
+    expect(stepDiff.removedStepIds).toEqual(["s_live_only"]);
+    expect(applyBlockedByDiff(stepDiff)).toBe(true);
+
+    // A live step body changed: rewrite the welcome subject in the fixture.
+    const changedBody = JSON.parse(JSON.stringify(live)) as typeof def;
     const email = changedBody.steps[1];
     if (email.type !== "branch") throw new Error("expected s_email to be a branch step");
     const welcome = email.else[0];
     if (welcome?.type !== "send_email") throw new Error("expected s_welcome to be a send_email step");
     welcome.subject = "Changed subject";
-    const changedDiff = diffAiFlowDefinitions(def, changedBody);
-    expect(changedDiff.changedStepIds).toEqual(["s_welcome"]);
-    expect(changedDiff.removedStepIds).toEqual([]);
-    expect(applyBlockedByDiff(changedDiff)).toBe(true);
+    const bodyDiff = diffAiFlowDefinitions(changedBody, builtForLive);
+    expect(bodyDiff.changedStepIds).toEqual(["s_welcome"]);
+    expect(bodyDiff.removedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(bodyDiff)).toBe(true);
 
-    const changedArm = clone();
+    // A live arm body changed: relabel the Dane arm in the fixture.
+    const changedArm = JSON.parse(JSON.stringify(live)) as typeof def;
     const arm = clinicBranch(changedArm).branches.find((candidate) => candidate.id === "arm_dane");
     if (!arm) throw new Error("expected an arm_dane arm");
     arm.label = "Dane, relabelled live";
-    const armDiff = diffAiFlowDefinitions(def, changedArm);
-    expect(armDiff.changedArmIds).toEqual(["arm_dane"]);
-    expect(armDiff.changedStepIds).toEqual([]);
-    expect(applyBlockedByDiff(armDiff)).toBe(true);
+    const armBodyDiff = diffAiFlowDefinitions(changedArm, builtForLive);
+    expect(armBodyDiff.changedArmIds).toEqual(["arm_dane"]);
+    expect(armBodyDiff.changedStepIds).toEqual([]);
+    expect(applyBlockedByDiff(armBodyDiff)).toBe(true);
 
-    const addedOnly = clone();
+    // Additions alone still do not block: a step only the new definition
+    // has is a write, not a wipe of live work. (The addition goes on the
+    // builder side: diff direction is live -> builder.)
+    const addedOnly = JSON.parse(JSON.stringify(builtForLive)) as typeof def;
     addedOnly.steps.push({ id: "s_extra", type: "notify_owner", message: "extra" } as never);
-    const addedDiff = diffAiFlowDefinitions(def, addedOnly);
+    const addedDiff = diffAiFlowDefinitions(live, addedOnly);
     expect(addedDiff.addedStepIds).toEqual(["s_extra"]);
     expect(applyBlockedByDiff(addedDiff)).toBe(false);
+    expect(diffIsEmpty(addedDiff)).toBe(false);
   });
 
   it("flags steps added by the new definition and steps nested inside arms", () => {

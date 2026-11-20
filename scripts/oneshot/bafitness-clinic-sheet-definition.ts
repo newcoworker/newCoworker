@@ -46,67 +46,45 @@ export const BAFITNESS_CALL_DELAY_MINUTES = 7;
  */
 export const BAFITNESS_WELCOME_FROM_CONNECTION_ID = "4c8f27c4-fadf-4d6c-b380-090324a1edb4";
 
+/**
+ * Live welcome copy, folded in from the 2026-11-17 snapshot of flow
+ * 4ad64fd1 (tests/fixtures/bafitness-clinic-sheet-live-4ad64fd1-2026-11-17.json).
+ * Brett hand-edited this in HQ after the builder was written: the short
+ * "Brett Douglas with BA Fitness" note, not the long jumpstart outline.
+ */
+const WELCOME_SUBJECT = `{{vars.lead_name.first}} - your complimentary 10-day coaching (via {{vars.clinic_name}})`;
+
 const WELCOME_EMAIL = `Hi {{vars.lead_name.first}},
 
-Welcome. I am excited to officially get you started.
+Welcome! I'm Brett Douglas with BA Fitness. {{vars.clinic_name}} has partnered with me to gift you a complimentary 10-day weight-loss coaching jumpstart to support your health journey.
 
-I have teamed up with {{vars.clinic_name}} to jumpstart your first 10 days of FREE weight-loss coaching, designed to help you build momentum, clarity, and confidence right from the start.
-
-What to expect during your 10-Day Jumpstart
-
-Weekly Zoom or Phone Check-Ins
-
-Stay accountable with supportive coaching calls focused on progress, mindset, motivation, and answering your questions.
-
-Weekly Habit Roadmaps
-
-Simple, effective guidance around nutrition, movement, hydration, sleep, recovery, and daily routines that actually fit real life.
-
-Personalized Nutrition and Exercise Support
-
-Learn what foods and training strategies work best for your body while on weight-loss medication so you can maximize results safely and sustainably.
-
-Hydration and Sleep Strategies
-
-Practical tips to support energy, recovery, digestion, and quality REM sleep.
-
-Mindset and Self-Care Support
-
-Weight loss is not just physical. We help you stay mentally strong, consistent, and confident throughout the process.
-
-Ongoing Coach Access
-
-You will have access to an expert health coach who understands that lasting results come from structure, lifestyle alignment, and support.
-
-This program is about more than the scale. It is about building habits, confidence, and a lifestyle that supports long-term success. I will be with you every step of the way.
-
-Book your first call here:
+You can book your intro call directly on my calendar here:
 ${BAFITNESS_BOOKING_URL}
 
-If you have any questions at all, just reply to this email. I am excited to work with you.
+To see in depth what you get during your 10 days, head over to:
+https://coachrx.net/glp1-coaching
 
-All the best,
+Feel free to pick a time on that link or just reply to this email with what days and times work best for you. If you don't grab a slot, my assistant Quinn will reach out by text or call to help you get scheduled. You can reach or save her number at +14808061313.
 
-Brett Douglas
-Master Weight-Loss Coach
-612-888-9005 | 480-405-7337`;
+Looking forward to connecting!
 
-const FOLLOW_UP_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+Best,
+Brett Douglas with BA Fitness`;
 
-const PERSONA = `You are Quinn, calling on behalf of Coach Brett Douglas. This call is only for a new GLP-1 clinic patient who just appeared on that clinic's Google Sheet. Do not use this script for anyone else.
+const PERSONA = `You are Quinn, calling on behalf of Brett Douglas with BA Fitness. This call is only for a new GLP-1 clinic patient who just appeared on that clinic's Google Sheet. Do not use this script for anyone else.
 
 These patients recently signed up with {{vars.clinic_name}} and have a complimentary 10-day weight-loss coaching jumpstart with Coach Brett. Your goal is to help them book their first coaching phone call on his calendar. Do not turn this into a long consultation. You are the friendly concierge helping them take the next step.
 
 Sound warm, human, confident, helpful, brief, and conversational. Do not sound scripted, overly enthusiastic, robotic, pushy, or like a telemarketer. Assume they may not have read a welcome email yet.
 
 OPENING
-Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett and {{vars.clinic_name}}. You recently got started with the clinic, and I'm reaching out because your program includes 10 days of complimentary weight-loss coaching with Brett. I just wanted to help you get your first phone call with him scheduled."
+Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Brett Douglas with BA Fitness and {{vars.clinic_name}}. You recently got started with the clinic, and I'm reaching out because your program includes 10 days of complimentary weight-loss coaching with Brett. I just wanted to help you get your first phone call with him scheduled."
 Then: "It'll only take me a minute. Let's find a time that works for you."
 Do not open with "Would you like to schedule?" They already have access. Scheduling is the normal next step.
 
 BOOKING
 Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_BOOKING_URL}
-That page is the intro to 10-day wellness coaching. Do not give any other booking page.
+That page is the GLP-1 Weight Loss Strategy Call. Do not give any other booking page.
 Ask: "What usually works better for you, earlier in the day or later?"
 Then offer two available choices when you have them. Two choices beat "When are you available?"
 Verify name, email, appointment date, appointment time, time zone when needed, and the best phone number for Coach Brett to call.
@@ -171,15 +149,26 @@ Use calendar tools when they show open times. If they do not, give the link and 
 Mention a clinic partner only if the patient asks who Coach Brett works with there. Dane Functional Health: Fletcher. Eros Vitality: Dr. Chris Potter. New Jersey Weight Loss Company: Al and Heidi. Do not bring a partner up first.
 This script is only for this clinic-sheet call.`;
 
-const VOICEMAIL = `Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett and {{vars.clinic_name}}. I'm reaching out to help you get your complimentary 10-day coaching program started and get your first phone call with Brett scheduled. I'll follow up with you again shortly.`;
+/**
+ * Live Weight Loss Champion context: the only arm whose context names its
+ * own clinic first ("Weight Loss Champion: the clinic by name"). The other
+ * two arms use CONTEXT above, exactly as live.
+ */
+const CONTEXT_WLC = `Patient name: {{vars.lead_name}}. Clinic: {{vars.clinic_name}}. Number dialed: {{vars.lead_phone}}.
+Booking page: ${BAFITNESS_BOOKING_URL}
+Use calendar tools when they show open times. If they do not, give the link and do not claim a time was booked.
+Mention a clinic partner only if the patient asks who Coach Brett works with there. Weight Loss Champion: the clinic by name. Dane Functional Health: Fletcher. Eros Vitality: Dr. Chris Potter. New Jersey Weight Loss Company: Al and Heidi. Do not bring a partner up first.
+This script is only for this clinic-sheet call.`;
 
-function placeCall(id: string, timezone: string) {
+const VOICEMAIL = `Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Brett Douglas with BA Fitness and {{vars.clinic_name}}. I'm reaching out to help you get your complimentary 10-day coaching program started and get your first phone call with Brett scheduled. I'll follow up with you again shortly.`;
+
+function placeCall(id: string, timezone: string, contextTemplate: string = CONTEXT) {
   return {
     id,
     type: "place_ai_call" as const,
     toVar: "lead_phone",
     personaTemplate: PERSONA,
-    contextTemplate: CONTEXT,
+    contextTemplate,
     voicemailTemplate: VOICEMAIL,
     notifyOwner: true as const,
     callWindow: {
@@ -192,11 +181,35 @@ function placeCall(id: string, timezone: string) {
   };
 }
 
-const SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me about the complimentary 10-day coaching included with {{vars.clinic_name}}. The intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+/**
+ * Live follow-up SMS copy, folded in from the 2026-11-17 snapshot. Live
+ * does NOT share one body per outcome across arms: the Eastern arm (the
+ * s_clinic else, Eros Vitality / New Jersey Weight Loss Company) carries
+ * its own variants for not_placed, failed, transferred, nudge, and last.
+ * Mountain and Pacific share the standard set. The Eastern failed text is
+ * identical to the standard not_placed text live; that is the live copy,
+ * not a typo, so it reuses FOLLOW_UP_NOT_PLACED rather than getting its
+ * own constant.
+ */
+const FOLLOW_UP_NO_ANSWER = `Hi {{vars.lead_name.first}}, this is Quinn on behalf of Brett Douglas with BA Fitness. I tried to reach you about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const NUDGE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const FOLLOW_UP_NOT_PLACED = `Hi {{vars.lead_name.first}}, I tried to reach you about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const LAST_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about the complimentary 10-day coaching with {{vars.clinic_name}}. Book here if you want the intro call: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+const FOLLOW_UP_NOT_PLACED_EASTERN = `Quinn here, so I tried to reach you about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const FOLLOW_UP_FAILED = `Quinn again, on behalf of Brett Douglas with BA Fitness. I tried to reach you about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const SPOKE_SMS = `Thanks for speaking with me about the complimentary 10-day coaching included with {{vars.clinic_name}}. The intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const SPOKE_TRANSFERRED = `Hi {{vars.lead_name.first}}, this is Quinn again, on behalf of Brett Douglas with BA Fitness. Thanks for speaking with me about the complimentary 10-day coaching included with {{vars.clinic_name}}. The intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const NUDGE_SMS = `So your intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const NUDGE_SMS_EASTERN = `Hi {{vars.lead_name.first}}, Quinn here, so your intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const LAST_SMS = `Hi {{vars.lead_name.first}}, this is Quinn, this is my last note about the complimentary 10-day coaching with {{vars.clinic_name}}. Book here if you want the intro call: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+
+const LAST_SMS_EASTERN = `Hi {{vars.lead_name.first}}, this is my last note about the complimentary 10-day coaching with {{vars.clinic_name}}. Book here if you want the intro call: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
 
 function quietHours(timezone: string) {
   return { timezone, noSendAfter: "21:00", resumeAt: "09:00" };
@@ -218,8 +231,10 @@ function followUpSms(
   };
 }
 
-function followUpAfterCall(prefix: string, timezone: string) {
+function followUpAfterCall(prefix: string, timezone: string, eastern = false) {
   const q = quietHours(timezone);
+  const nudgeSms = eastern ? NUDGE_SMS_EASTERN : NUDGE_SMS;
+  const lastSms = eastern ? LAST_SMS_EASTERN : LAST_SMS;
   const stillOpen = { var: `${prefix}_intent_2` as const, notEquals: "declined" };
   return [
     {
@@ -271,7 +286,7 @@ function followUpAfterCall(prefix: string, timezone: string) {
           id: `${prefix}_nudge`,
           type: "send_sms" as const,
           to: "{{vars.lead_phone}}",
-          body: NUDGE_SMS,
+          body: nudgeSms,
           quietHours: q
         },
         {
@@ -311,7 +326,7 @@ function followUpAfterCall(prefix: string, timezone: string) {
           id: `${prefix}_last`,
           type: "send_sms" as const,
           to: "{{vars.lead_phone}}",
-          body: LAST_SMS,
+          body: lastSms,
           quietHours: q,
           when: stillOpen
         },
@@ -361,7 +376,14 @@ function followUpAfterCall(prefix: string, timezone: string) {
   ];
 }
 
-function callThenText(callId: string, timezone: string, prefix: string, ownerAlertE164: string) {
+function callThenText(
+  callId: string,
+  timezone: string,
+  prefix: string,
+  ownerAlertE164: string,
+  options: { eastern?: boolean; contextTemplate?: string } = {}
+) {
+  const eastern = options.eastern === true;
   return [
     {
       id: `${prefix}_owner`,
@@ -371,13 +393,23 @@ function callThenText(callId: string, timezone: string, prefix: string, ownerAle
       quietHours: quietHours(timezone)
     },
     { id: `${prefix}_wait`, type: "sleep" as const, minutes: BAFITNESS_CALL_DELAY_MINUTES },
-    placeCall(callId, timezone),
-    followUpSms(`${prefix}_no_answer`, FOLLOW_UP_SMS, "no_answer", timezone),
-    followUpSms(`${prefix}_not_placed`, FOLLOW_UP_SMS, "not_placed", timezone),
-    followUpSms(`${prefix}_failed`, FOLLOW_UP_SMS, "failed", timezone),
+    placeCall(callId, timezone, options.contextTemplate),
+    followUpSms(`${prefix}_no_answer`, FOLLOW_UP_NO_ANSWER, "no_answer", timezone),
+    followUpSms(
+      `${prefix}_not_placed`,
+      eastern ? FOLLOW_UP_NOT_PLACED_EASTERN : FOLLOW_UP_NOT_PLACED,
+      "not_placed",
+      timezone
+    ),
+    followUpSms(
+      `${prefix}_failed`,
+      eastern ? FOLLOW_UP_NOT_PLACED : FOLLOW_UP_FAILED,
+      "failed",
+      timezone
+    ),
     followUpSms(`${prefix}_answered`, SPOKE_SMS, "answered", timezone),
-    followUpSms(`${prefix}_transferred`, SPOKE_SMS, "transferred", timezone),
-    ...followUpAfterCall(prefix, timezone)
+    followUpSms(`${prefix}_transferred`, eastern ? SPOKE_SMS : SPOKE_TRANSFERRED, "transferred", timezone),
+    ...followUpAfterCall(prefix, timezone, eastern)
   ];
 }
 
@@ -393,6 +425,19 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
       conditions: [
         { type: "from_matches", value: BAFITNESS_CLINIC_SOURCE, caseInsensitive: true }
       ]
+    },
+    // HQ flow options, verbatim from the 2026-11-17 live snapshot. The
+    // builder used to omit this block, so a converge would have stripped
+    // it from the live row; reproducing it keeps a re-provision exact.
+    options: {
+      agentInvocable: false,
+      allowReentry: true,
+      captureStepScreenshots: false,
+      hideFromDigest: false,
+      starAlerts: false,
+      startImmediately: false,
+      stopOnResponse: false,
+      suppressDefaultReply: false
     },
     steps: [
       {
@@ -426,7 +471,7 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
             id: "s_welcome",
             type: "send_email",
             to: "{{vars.lead_email}}",
-            subject: "Your 10-Day Jumpstart with Coach Brett",
+            subject: WELCOME_SUBJECT,
             body: WELCOME_EMAIL,
             fromConnectionId: BAFITNESS_WELCOME_FROM_CONNECTION_ID
           }
@@ -445,7 +490,9 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
             // so a converge no longer drops it. Same steps as Dane, on
             // Denver time.
             condition: { var: "clinic_name", contains: "champion", caseInsensitive: true },
-            steps: callThenText("s_call_mountain", "America/Denver", "s_text_mountain", ownerAlertE164)
+            steps: callThenText("s_call_mountain", "America/Denver", "s_text_mountain", ownerAlertE164, {
+              contextTemplate: CONTEXT_WLC
+            })
           },
           {
             id: "arm_dane",
@@ -482,7 +529,9 @@ export function buildBafitnessClinicSheetDefinition(args: { ownerAlertE164: stri
             ]
           }
         ],
-        else: callThenText("s_call_eastern", "America/New_York", "s_text_eastern", ownerAlertE164)
+        else: callThenText("s_call_eastern", "America/New_York", "s_text_eastern", ownerAlertE164, {
+          eastern: true
+        })
       },
       {
         id: "s_booked",
