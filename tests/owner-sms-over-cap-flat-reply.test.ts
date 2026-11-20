@@ -9,6 +9,12 @@
  * detached route stamped with the over-cap marker). BA Fitness, Nov 13-14
  * 2026: the owner got nonsense and raw Python/JSON back from that degrade.
  *
+ * Rework (NCPO review Nov 20, 2026): both flat-reply branches now cache
+ * rowboat_reply_cached before the send path runs, so a Telnyx-send retry
+ * re-delivers the cached flat line instead of re-running the turn and
+ * risking a double SMS; and a failed operator turn while over cap answers
+ * with the flat line instead of falling through to the Rowboat local model.
+ *
  * Source pins: the worker is a Deno edge function the Node unit suite
  * cannot import, so the tests read its source and pin the branches, same
  * shape as tests/owner-operator-fallback-lockstep.test.ts. The customer SMS
@@ -64,6 +70,68 @@ describe("owner SMS over the AI budget", () => {
 
   it("no longer claims over_cap falls through to the local model", () => {
     expect(WORKER).not.toContain("falls through to the local model");
+  });
+});
+
+describe("owner SMS over-cap flat reply is cached (NCPO rework item 1)", () => {
+  it("caches the flat reply on a re-claimed over-cap job", () => {
+    const branch = region(
+      WORKER,
+      'disposition === "over_cap"',
+      'disposition === "run"'
+    );
+    expect(branch).toContain("reply = OWNER_SMS_OVER_CAP_MESSAGE;");
+    expect(branch).toContain("await cacheOwnerOverCapReply();");
+  });
+
+  it("caches the flat reply on a synchronous over-cap operator fallback", () => {
+    const branch = region(
+      WORKER,
+      'operator.reason === "over_cap"',
+      "shouldQueueOwnerFallback(operator.reason)"
+    );
+    expect(branch).toContain("reply = OWNER_SMS_OVER_CAP_MESSAGE;");
+    expect(branch).toContain("await cacheOwnerOverCapReply();");
+  });
+
+  it("the over-cap cache writes rowboat_reply_cached with the flat message", () => {
+    const helper = region(
+      WORKER,
+      "const cacheOwnerOverCapReply =",
+      "owner_over_cap_reply_cache_failed"
+    );
+    expect(helper).toContain('.from("sms_inbound_jobs")');
+    expect(helper).toContain("rowboat_reply_cached: OWNER_SMS_OVER_CAP_MESSAGE");
+    expect(helper).toContain("customer_e164: fromE164");
+  });
+});
+
+describe("failed operator turn while over cap (NCPO rework item 2)", () => {
+  it("answers with the flat message when the cap is used up, before Rowboat runs", () => {
+    const fallthrough = region(
+      WORKER,
+      "shouldQueueOwnerFallback(operator.reason)",
+      "const existingConv"
+    );
+    expect(fallthrough).toContain("resolveSmsChatCap");
+    expect(fallthrough).toContain("ownerCap.overCap");
+    expect(fallthrough).toContain("reply = OWNER_SMS_OVER_CAP_MESSAGE;");
+    expect(fallthrough).toContain("await cacheOwnerOverCapReply();");
+  });
+
+  it("sets the flat reply before pickSmsTurn can pick the local model", () => {
+    const beforeRowboat = region(WORKER, "ownerCap.overCap", "pickSmsTurn({");
+    expect(beforeRowboat).toContain("reply = OWNER_SMS_OVER_CAP_MESSAGE;");
+    expect(beforeRowboat).toContain("await cacheOwnerOverCapReply();");
+  });
+
+  it("still queues the fallback ask for the next platform turn", () => {
+    const fallthrough = region(
+      WORKER,
+      "shouldQueueOwnerFallback(operator.reason)",
+      "const existingConv"
+    );
+    expect(fallthrough).toContain("queueOwnerFallbackAsk");
   });
 });
 

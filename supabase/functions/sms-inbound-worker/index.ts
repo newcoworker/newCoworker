@@ -2719,6 +2719,29 @@ serve(async (req: Request) => {
       // failure falls straight through to the Rowboat staff path, so a
       // platform hiccup never silences the owner.
       if (!reply && job.staff_kind === "owner") {
+        // Cache the flat over-budget reply BEFORE the send path can run,
+        // same contract as the Rowboat branch below: a Telnyx-send retry
+        // must re-deliver the CACHED reply, never re-run the turn. A
+        // failed write throws (the catch below retries or dead-letters):
+        // the flat reply is idempotent and no tools committed on any
+        // over-cap path, so the retry re-caches and sends exactly once.
+        // Sending without the cache would risk a double-SMS on retry.
+        const cacheOwnerOverCapReply = async (): Promise<void> => {
+          const { error: overCapCacheErr } = await supabase
+            .from("sms_inbound_jobs")
+            .update({
+              rowboat_reply_cached: OWNER_SMS_OVER_CAP_MESSAGE,
+              customer_e164: fromE164,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", job.id);
+          if (overCapCacheErr) {
+            console.error("owner over-cap reply cache", overCapCacheErr);
+            throw new Error(
+              `owner_over_cap_reply_cache_failed: ${overCapCacheErr.message}`
+            );
+          }
+        };
         const disposition = ownerOperatorRetryDisposition(job.last_error);
         if (disposition === "fallback") {
           // A later claim. The platform already gave up, or a detached turn
@@ -2738,9 +2761,12 @@ serve(async (req: Request) => {
           // local model below, which is what produced the nonsense
           // replies BA Fitness got Nov 13-14. No queue, no "passed on":
           // the flat line IS the reply. Keep the existing thread binding
-          // untouched, like the operator-reply path below.
+          // untouched, like the operator-reply path below. Cache it before
+          // the send path runs, so a Telnyx-send retry re-delivers the
+          // cached flat line instead of re-running the turn.
           reply = OWNER_SMS_OVER_CAP_MESSAGE;
           convId = thread?.rowboat_conversation_id?.trim() || undefined;
+          await cacheOwnerOverCapReply();
           await telemetryRecord(supabase, "sms_owner_over_cap_flat_reply", {
             job_id: job.id,
             business_id: job.business_id
@@ -2845,8 +2871,11 @@ serve(async (req: Request) => {
             // falling through to the Rowboat local model below. No queue,
             // no "passed on": the flat line IS the reply. Keep the existing
             // thread binding untouched, like the operator-reply path above.
+            // Cache it before the send path runs, so a Telnyx-send retry
+            // re-delivers the cached flat line instead of re-running the turn.
             reply = OWNER_SMS_OVER_CAP_MESSAGE;
             convId = thread?.rowboat_conversation_id?.trim() || undefined;
+            await cacheOwnerOverCapReply();
             await telemetryRecord(supabase, "sms_owner_over_cap_flat_reply", {
               job_id: job.id,
               business_id: job.business_id
@@ -2861,9 +2890,34 @@ serve(async (req: Request) => {
             });
           }
         }
-        // over_cap no longer falls through: both over-cap shapes above answer
-        // with the flat budget line. Only a genuine platform failure
-        // (http_error / bad_payload / request_failed) still falls through to
+        // The operator turn failed (http_error, bad_payload, or a
+        // request_failed the platform did not own) while the shared AI
+        // budget is used up. Do not fall through to the Rowboat block
+        // below, where pickSmsTurn would pick the local model: Brian's
+        // rule is the flat line for owner turns, never the local model.
+        // A queued fallback ask (if any) stays queued for the next
+        // platform turn; the flat line is the reply for this one. The
+        // cap is read again in the Rowboat block for turns that fall
+        // through under cap, one extra read per owner fall-through turn.
+        if (!reply) {
+          const ownerCap = await resolveSmsChatCap(supabase, job.business_id, {
+            capMicros: capMicrosForTier(businessTier, CHAT_SPEND_CAP_MICROS, CHAT_SPEND_CAP_MICROS_STARTER),
+            enabled: SMS_CHAT_SPEND_METERING_ENABLED
+          });
+          if (ownerCap.overCap) {
+            reply = OWNER_SMS_OVER_CAP_MESSAGE;
+            convId = thread?.rowboat_conversation_id?.trim() || undefined;
+            await cacheOwnerOverCapReply();
+            await telemetryRecord(supabase, "sms_owner_over_cap_flat_reply", {
+              job_id: job.id,
+              business_id: job.business_id
+            });
+          }
+        }
+        // Over-cap owner turns no longer reach the Rowboat block: the two
+        // over-cap shapes above answer with the flat budget line, and a
+        // failed operator turn does too when the cap is used up. Only a
+        // genuine platform failure while UNDER cap still falls through to
         // the Rowboat staff persona below, with the ask queued and the
         // "passed on" honesty preamble.
       }
