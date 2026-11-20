@@ -291,10 +291,14 @@ import {
   decideFollowUp,
   defaultFirstWeekCadence,
   parseLeadFollowUpCadence,
+  pauseOnResponseDays,
   readCadenceState,
+  readResponsePauseMs,
+  responsePauseUntilMs,
   usableEmail,
   usablePhone,
   writeCadenceState,
+  writeResponsePauseMs,
   type CadenceRuntimeState,
   type LeadFollowUpCadence
 } from "../_shared/follow_up_cadence.ts";
@@ -3127,8 +3131,29 @@ async function followUpCadenceStep(
     }
   }
   let humanReplied = false;
+  // The pause recorded by an earlier reply. Replies from before it ends
+  // are the ones that already caused a pause, so they must not count as
+  // the lead answering when the run resumes.
+  const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
   if (!optedOut && prior.anchorMs > 0) {
-    humanReplied = await followUpHumanReplied(supabase, run.business_id, dial, email, prior.anchorMs);
+    humanReplied = await followUpHumanReplied(
+      supabase,
+      run.business_id,
+      dial,
+      email,
+      Math.max(prior.anchorMs, recordedPauseUntilMs)
+    );
+  }
+  // A reply the inbound pause write missed (the run was executing when it
+  // arrived, so the parked-run lookup could not see it) still pauses
+  // instead of ending the series: stamp the pause here and the decision
+  // below defers on it. The inbound write is the timely path (it also
+  // pushes the claim out); this is the backstop, measured from this wake.
+  const pauseDays = pauseOnResponseDays(scope.definition?.options);
+  let pausedUntilMs = recordedPauseUntilMs;
+  if (humanReplied && pauseDays !== null) {
+    pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
+    writeResponsePauseMs(scope.vars, pausedUntilMs);
   }
   const facts = {
     nowMs,
@@ -3137,6 +3162,7 @@ async function followUpCadenceStep(
     connected: false,
     humanReplied,
     optedOut,
+    pausedUntilMs,
     leadName: cadenceGreetingName(
       action.name,
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""

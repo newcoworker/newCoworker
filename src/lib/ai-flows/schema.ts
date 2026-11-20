@@ -2358,6 +2358,17 @@ export const aiFlowDefinitionSchema = z.object({
       // pending runs of this flow (the run whose wait_for_reply consumed the
       // reply is exempt). Default off.
       stopOnResponse: z.boolean().optional(),
+      // GHL "pause on response": an inbound SMS or email from the lead
+      // pauses their pending runs of this flow for `days` days, then the
+      // sequence resumes at the next pending step (no resends, no restart).
+      // A reply during the pause extends it. Only signup/conversion (a goal
+      // jump), STOP/opt-out, or DNC ends the sequence. Never combine with
+      // stopOnResponse or with a goal step watching "replied". Default off.
+      pauseOnResponse: z
+        .object({
+          days: z.number().int().min(1).max(30)
+        })
+        .optional(),
       // GHL "allow re-entry": explicitly false blocks enrolling a contact
       // who already has a run of this flow. Default (undefined) = allowed.
       allowReentry: z.boolean().optional(),
@@ -2919,6 +2930,13 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     }
   }
 
+  // Pause and stop are two answers to the same reply; a flow must pick one.
+  if (def.options?.stopOnResponse === true && def.options?.pauseOnResponse !== undefined) {
+    issues.push(
+      "This flow both stops and pauses when the contact replies; pick one: stop on response, or pause on response."
+    );
+  }
+
   // Voice flows run on the real-time call path and have no vars/templates; they
   // get their own shape rules. We still enforce step-id uniqueness here so the
   // editor's per-step errors stay consistent across channels.
@@ -3397,6 +3415,13 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         if (ev.kind === "replied" && def.options?.stopOnResponse === true) {
           issues.push(
             `Step "${step.id}" watches for a reply, but this flow is set to stop when the contact replies; turn off "stop on response" or remove the replied goal.`
+          );
+        }
+        // Same contradiction for pauseOnResponse: the reply pauses the run,
+        // it cannot also jump it to the checkpoint.
+        if (ev.kind === "replied" && def.options?.pauseOnResponse !== undefined) {
+          issues.push(
+            `Step "${step.id}" watches for a reply, but this flow is set to pause when the contact replies; turn off "pause on response" or remove the replied goal.`
           );
         }
       }

@@ -128,7 +128,7 @@ import { resumeAwaitingReplyRun } from "../_shared/ai_flows/wait_reply_resume.ts
 import { resumeStaffParkedWait } from "../_shared/ai_flows/staff_wait_answer.ts";
 import { persistOwnerFallbackDigitAck } from "../_shared/ai_flows/owner_fallback_ack.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
-import { stopRunsOnResponse } from "../_shared/ai_flows/response_stop.ts";
+import { pauseRunsOnResponse, stopRunsOnResponse } from "../_shared/ai_flows/response_stop.ts";
 import {
   DUPLICATE_DELIVERY_WINDOW_MS,
   inboundAlreadyAnswered
@@ -5851,9 +5851,12 @@ serve(async (req: Request) => {
           // that stop when the contact replies, BEFORE the enqueue below,
           // so a run this very reply starts is never eaten by its own
           // trigger. (Safe Mode never runs the wait-resume, so there are no
-          // freshly-resumed runs to exempt.) Best-effort.
+          // freshly-resumed runs to exempt.) Pause on response parks the
+          // same sender's runs of pause flows instead of canceling them.
+          // Best-effort, both.
           if (from) {
             await stopRunsOnResponse(supabase, businessId, from);
+            await pauseRunsOnResponse(supabase, businessId, from);
           }
           // Persist FIRST so a sibling "text then link" webhook can correlate
           // against this job. status=done: the worker never claims it, so there
@@ -6313,9 +6316,12 @@ serve(async (req: Request) => {
     // branch logic instead of canceling it. Runs BEFORE the goal jump (the
     // schema forbids stopOnResponse + a replied goal on one flow, so the two
     // never compete) and before the enqueue below, so a run this very reply
-    // starts is never eaten by its own trigger. Best-effort.
+    // starts is never eaten by its own trigger. Pause on response parks the
+    // same sender's runs of pause flows for their pause days instead of
+    // canceling them, same exemptions. Best-effort, both.
     if (from) {
       await stopRunsOnResponse(supabase, businessId, from, resumedWaitRunIds);
+      await pauseRunsOnResponse(supabase, businessId, from, resumedWaitRunIds);
     }
 
     // Goal Events: any lead text may fast-forward their OTHER parked/queued

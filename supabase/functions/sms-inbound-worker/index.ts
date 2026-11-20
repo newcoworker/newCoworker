@@ -94,7 +94,8 @@ import {
   SMS_STAFF_NOTIFICATION_SETTINGS_LINE,
   SMS_TIME_HONESTY_LINE,
   SMS_TIMEZONE_LINE,
-  SMS_UNKNOWN_TIMEZONE_LINE
+  SMS_UNKNOWN_TIMEZONE_LINE,
+  signupNextStepLine
 } from "../_shared/sms_prompt_lines.ts";
 import {
   normalizeEmojiIntensity,
@@ -2335,7 +2336,7 @@ serve(async (req: Request) => {
 
     const { data: cfg } = await supabase
       .from("business_configs")
-      .select("rowboat_project_id, emoji_intensity")
+      .select("rowboat_project_id, emoji_intensity, lead_follow_up_cadence")
       .eq("business_id", job.business_id)
       .maybeSingle();
 
@@ -2547,6 +2548,18 @@ serve(async (req: Request) => {
       // the preamble stays byte-identical. Skipped on cached re-sends for
       // the same reason as the booking line.
       const salesMode = cachedResend ? null : await fetchSalesModePrompt(job.business_id);
+      // Signup next step: the link the business saved on its lead follow-up
+      // cadence, so a lead asking what the business does gets an answer
+      // that points at signup instead of nowhere. Null when none is saved,
+      // so the preamble stays byte-identical; skipped on cached re-sends.
+      const cadenceSignupUrl = (() => {
+        const raw = (cfg as { lead_follow_up_cadence?: unknown } | null)
+          ?.lead_follow_up_cadence;
+        if (!raw || typeof raw !== "object") return "";
+        const url = (raw as { signupUrl?: unknown }).signupUrl;
+        return typeof url === "string" ? url.trim() : "";
+      })();
+      const signupLine = cachedResend ? null : signupNextStepLine(cadenceSignupUrl);
       // Agent-invocable flows discovery ("Automations you may start"), the
       // visibility half of the start_aiflow_for_contact gate. Null (and a
       // byte-identical preamble) for every tenant with no flagged flows;
@@ -2625,7 +2638,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
+      customerPreamble = [dateAndPhoneLines, salesMode, signupLine, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // The whole customer preamble is what the model uses to write back to

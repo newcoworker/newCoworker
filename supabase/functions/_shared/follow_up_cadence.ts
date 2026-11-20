@@ -91,6 +91,12 @@ export type CadenceFacts = {
   humanReplied: boolean;
   optedOut: boolean;
   leadName: string;
+  /**
+   * UTC millis the response pause ends, 0 when no pause is active. While
+   * now is before it, the cadence defers instead of sending or ending on
+   * the reply that caused the pause.
+   */
+  pausedUntilMs: number;
 };
 
 export type CadenceDecision =
@@ -101,7 +107,7 @@ export type CadenceDecision =
     }
   | {
       action: "defer";
-      reason: "quiet" | "gap" | "next_touch";
+      reason: "quiet" | "gap" | "next_touch" | "paused";
       resumeAtMs: number;
       state: CadenceRuntimeState;
     }
@@ -117,6 +123,49 @@ export function emptyCadenceState(): CadenceRuntimeState {
     lastSmsMs: null,
     lastEmailMs: null
   };
+}
+
+/** One day in millis, the unit pauseOnResponse days are measured in. */
+export const RESPONSE_PAUSE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Run-level response pause, written by the inbound path when a lead replies
+ * on a pauseOnResponse flow and read by the cadence step. One var for the
+ * whole run (not per step): the reply pauses the sequence, whichever step
+ * the run is parked on. Value is the UTC millis the pause ends; 0 or absent
+ * means no pause. A later reply overwrites it with a later end, so a reply
+ * during the pause extends it. Kept after expiry as the high-water mark:
+ * replies before it are the ones that already caused a pause, so they must
+ * not end the series as a human reply when the run resumes.
+ */
+export const RESPONSE_PAUSE_VAR = "__fu_response_paused_until";
+
+/** UTC millis the run's response pause ends, 0 when no pause is recorded. */
+export function readResponsePauseMs(vars: Record<string, unknown>): number {
+  return readNonNeg(vars, RESPONSE_PAUSE_VAR);
+}
+
+/** Record the UTC millis a response pause ends. */
+export function writeResponsePauseMs(vars: Record<string, unknown>, untilMs: number): void {
+  vars[RESPONSE_PAUSE_VAR] = String(Math.max(0, Math.floor(untilMs)));
+}
+
+/** UTC millis a pause of `days` days starting at `nowMs` ends. */
+export function responsePauseUntilMs(nowMs: number, days: number): number {
+  return nowMs + days * RESPONSE_PAUSE_DAY_MS;
+}
+
+/**
+ * Validated pause days from a flow options object, or null when the option
+ * is unset or malformed. The schema caps days at 1..30 at save time; a row
+ * that predates the option (or was written by hand) must never pause.
+ */
+export function pauseOnResponseDays(options: unknown): number | null {
+  const raw = (options as { pauseOnResponse?: unknown } | null | undefined)?.pauseOnResponse;
+  if (!raw || typeof raw !== "object") return null;
+  const days = (raw as { days?: unknown }).days;
+  if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30) return null;
+  return days;
 }
 
 function stateKey(stepId: string, suffix: string): string {
@@ -537,7 +586,7 @@ function emailHold(state: CadenceRuntimeState, nowMs: number): { blocked: boolea
 }
 
 function defer(
-  reason: "quiet" | "gap" | "next_touch",
+  reason: "quiet" | "gap" | "next_touch" | "paused",
   resumeAtMs: number,
   state: CadenceRuntimeState
 ): CadenceDecision {
@@ -552,9 +601,16 @@ export function decideFollowUp(input: {
   const { cadence, facts } = input;
   const state: CadenceRuntimeState = { ...input.state };
   if (facts.connected) return { action: "done", reason: "connected", state };
-  if (facts.humanReplied) return { action: "done", reason: "human_replied", state };
   if (facts.optedOut) return { action: "done", reason: "opted_out", state };
   if (!facts.hasPhone && !facts.hasEmail) return { action: "done", reason: "no_channel", state };
+
+  // A live response pause beats the reply check below: the reply that
+  // caused this pause must defer the sequence, not end it. The pause end
+  // is pushed out of quiet hours, so the resume never lands overnight.
+  if (facts.nowMs < facts.pausedUntilMs) {
+    return defer("paused", pushOutOfQuiet(cadence, facts.pausedUntilMs), state);
+  }
+  if (facts.humanReplied) return { action: "done", reason: "human_replied", state };
 
   if (!state.anchorMs) state.anchorMs = facts.nowMs;
   const quiet = quietResumeAt(cadence, facts.nowMs);
@@ -670,7 +726,7 @@ export function continueAfterCadenceSend(input: {
   | { kind: "finish"; reason: string; state: CadenceRuntimeState }
   | {
       kind: "defer";
-      reason: "quiet" | "gap" | "next_touch" | "burst";
+      reason: "quiet" | "gap" | "next_touch" | "burst" | "paused";
       resumeAtMs: number;
       state: CadenceRuntimeState;
     } {
