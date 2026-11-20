@@ -40,6 +40,24 @@ function rootAndWorkerNpmBlock(yml: string): string {
   return match![0];
 }
 
+/**
+ * Drop trailing blank or comment-only lines from a YAML slice, one line
+ * at a time. A regex for this tripped CodeQL's inefficient-regex rule on
+ * #2282 (nested quantifiers over `#` runs backtrack exponentially), so
+ * the loop replaces it.
+ */
+function stripTrailingCommentLines(text: string): string {
+  const lines = text.split("\n");
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1];
+    if (last === undefined) break;
+    const trimmed = last.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) lines.pop();
+    else break;
+  }
+  return lines.join("\n");
+}
+
 function postalMimeGroupBody(yml: string): string {
   // The postal-mime group's own block only: cut at the next group key
   // (6-space `name:`). The old slice ran through minor-and-patch, so it
@@ -57,9 +75,7 @@ function postalMimeGroupBody(yml: string): string {
   const next = keys.find((key) => key.index! > start);
   // Drop the trailing comment run that introduces the next group, so the
   // slice is the postal-mime group's own settings only.
-  return body
-    .slice(start, next?.index)
-    .replace(/(?:^|\n)(?:[ \t]*#[^\n]*\n?)+$/, "");
+  return stripTrailingCommentLines(body.slice(start, next?.index));
 }
 
 describe("postal-mime stays on one version and one Dependabot PR", () => {
