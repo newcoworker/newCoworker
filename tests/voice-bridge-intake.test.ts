@@ -3,6 +3,7 @@ import {
   composeIntakeLeadSms,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
+  gatekeeperLine,
   HOME_VALUE_LINE,
   INBOUND_VOICEMAIL_RECOGNITION_LINE,
   inboundVoicemailMessageLine,
@@ -12,11 +13,15 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
+  roboticScreenerLine,
   STAR_ROW,
   streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE,
   voicemailMessageBeingLeft
 } from "../vps/voice-bridge/src/intake";
+import { looksMachineGenerated as bridgeLooksMachineGenerated } from "../vps/voice-bridge/src/machine-phrases";
+import { looksMachineGenerated as edgeLooksMachineGenerated } from "../supabase/functions/_shared/call_integrity.ts";
+import { shouldSpeakOnBridgeBeep } from "../vps/voice-bridge/src/voicemail-mode";
 import {
   END_CALL_STAY_SILENT,
   NO_INVENTED_CONTACT_LINE,
@@ -1443,6 +1448,152 @@ describe("intakeSystemInstruction: Apple call screening identification", () => {
 
   it("carries no em dash", () => {
     expect(iosScreeningLine("Amy Laidlaw")).not.toMatch(/—/);
+  });
+});
+
+/**
+ * Robotic screeners and human gatekeepers on calls WE place.
+ *
+ * BA Fitness, call 10f2aa1d (2026-11-17): the person who answered said
+ * "I'll see if this person is available." and the assistant closed the call
+ * with "Thanks. I'll try them again another time." instead of waiting. She
+ * was offering to get the lead, not refusing. A screener (Google Call
+ * Screen, AT&T Call Protect, Verizon Call Filter, T-Mobile Scam Shield) is
+ * a robot fronting a real person, and a gatekeeper is a live person fetching
+ * the lead: neither is a mailbox, so neither gets a hangup, a
+ * `voicemail_reached` report, or the someone-else close. The close belongs
+ * only after a clear "not available" or "will not come to the phone".
+ */
+describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () => {
+  const outboundInstruction = () =>
+    intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true, undefined, true, undefined, undefined, true);
+  const transferInstruction = () =>
+    intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true, {
+      agentName: "Dave"
+    });
+
+  it("Gail's exact line means wait, not the someone-else close", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("I'll see if this person is available.");
+    expect(line).toContain("Do NOT hang up");
+    expect(line).toContain("do NOT call `voicemail_reached`");
+    expect(line).toContain("wait quietly for them to come to the phone");
+    for (const instr of [outboundInstruction(), transferInstruction()]) {
+      expect(instr).toContain("I'll see if this person is available.");
+      expect(instr).toContain("wait quietly for them to come to the phone");
+    }
+  });
+
+  it("Google Call Screen gets the one-sentence identification and no voicemail report", () => {
+    const line = roboticScreenerLine("BA Fitness", true);
+    expect(line).toContain("Google Call Screen");
+    expect(line).toContain("say exactly ONE short sentence");
+    expect(line).toContain('"This is BA Fitness\'s office with a quick follow-up call."');
+    expect(line).toContain("never call `voicemail_reached` for it");
+    expect(line).toContain("never hang up on it");
+    for (const instr of [outboundInstruction(), transferInstruction()]) {
+      expect(instr).toContain("Google Call Screen");
+    }
+  });
+
+  it("without the voicemail tool the lines never name it", () => {
+    expect(roboticScreenerLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(roboticScreenerLine("BA Fitness")).toContain("never report it as a recording");
+    expect(gatekeeperLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(gatekeeperLine("BA Fitness")).toContain("do NOT report it as a recording");
+  });
+
+  it("carrier screeners get the same treatment", () => {
+    const line = roboticScreenerLine("BA Fitness");
+    for (const carrier of ["AT&T Call Protect", "Verizon Call Filter", "T-Mobile Scam Shield"]) {
+      expect(line).toContain(carrier);
+    }
+    expect(line).toContain("this call is being screened");
+    expect(line).toContain("stay quiet until a real person speaks");
+  });
+
+  it("please hold is a gatekeeper cue, and the gatekeeper discloses nothing medical", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain('"please hold"');
+    expect(line).toContain("one moment");
+    expect(line).toContain("stay on the line");
+    expect(line).toContain("who's calling?");
+    expect(line).toContain("ask for the lead by first name");
+    expect(line).toContain("Say nothing about a clinic, a medical visit");
+    expect(line).toContain("This platform rule overrides any conflicting line");
+    expect(roboticScreenerLine("BA Fitness")).toContain(
+      "This platform rule overrides any conflicting line"
+    );
+  });
+
+  it("a true mailbox still reports voicemail", () => {
+    const instr = outboundInstruction();
+    expect(instr).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    expect(instr).toContain("call the `voicemail_reached` tool");
+    const deterministic = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true,
+      false,
+      undefined,
+      true
+    );
+    expect(deterministic).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC);
+    expect(deterministic).toContain("CALL SCREENING IS NOT A MAILBOX");
+    expect(bridgeLooksMachineGenerated("Please leave a message after the tone")).toBe(true);
+    expect(edgeLooksMachineGenerated("Please leave a message after the tone")).toBe(true);
+    expect(bridgeLooksMachineGenerated("Your call is important to us, please hold")).toBe(true);
+  });
+
+  it("a clear not-here may use the someone-else close", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain("Only if the gatekeeper clearly says");
+    expect(line).toContain("not available");
+    expect(line).toContain("will not come to the phone");
+    expect(line).toContain('"Thanks. I\'ll try them again another time."');
+  });
+
+  it("an AMD machine verdict plus a gatekeeper transcript must not force a hangup", () => {
+    const gatekeeperSpeech = "Please hold. I'll see if this person is available.";
+    expect(bridgeLooksMachineGenerated(gatekeeperSpeech)).toBe(false);
+    expect(edgeLooksMachineGenerated(gatekeeperSpeech)).toBe(false);
+    expect(bridgeLooksMachineGenerated("Please hold")).toBe(false);
+    expect(edgeLooksMachineGenerated("Please hold")).toBe(false);
+    expect(
+      shouldSpeakOnBridgeBeep({
+        iosScreening: false,
+        alreadyClaimed: false,
+        voicemailReached: false,
+        heardMachinePhrase: bridgeLooksMachineGenerated(gatekeeperSpeech)
+      })
+    ).toBe("no_verdict");
+    expect(
+      shouldSpeakOnBridgeBeep({
+        iosScreening: false,
+        alreadyClaimed: false,
+        voicemailReached: false,
+        heardMachinePhrase: bridgeLooksMachineGenerated("Please leave a message after the tone")
+      })
+    ).toBe("speak");
+  });
+
+  it("the inbound live-transfer persona does not carry the outbound screener lines", () => {
+    const inbound = intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true);
+    expect(inbound).not.toContain("Google Call Screen");
+    expect(inbound).not.toContain("I'll see if this person is available.");
+  });
+
+  it("carries no em dash", () => {
+    expect(roboticScreenerLine("BA Fitness")).not.toMatch(/—/);
+    expect(gatekeeperLine("BA Fitness")).not.toMatch(/—/);
+    expect(outboundInstruction()).not.toMatch(/—/);
   });
 });
 

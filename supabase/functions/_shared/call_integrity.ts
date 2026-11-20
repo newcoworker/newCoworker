@@ -103,7 +103,16 @@ export type CallIntegrityFinding = {
  */
 const ROLE_TOKEN_LEAK = /(^|[\s.!?"'])(user|assistant|model)\s*[:\n]/i;
 
-/** Phrases only a recording says. Matched against the CALLER side. */
+/**
+ * Phrases only a recording says. Matched against the CALLER side.
+ *
+ * "please hold" is deliberately ABSENT: a live gatekeeper says it while
+ * fetching the person (BA Fitness, call 10f2aa1d, 2026-11-17: "I'll see if
+ * this person is available."), so the phrase alone must never stamp the leg
+ * as a machine. A carrier hold announcement is still caught by
+ * "your call is important". Lockstep with
+ * vps/voice-bridge/src/machine-phrases.ts.
+ */
 export const MACHINE_PHRASES = [
   "press one",
   "press 1",
@@ -117,7 +126,6 @@ export const MACHINE_PHRASES = [
   "re-record",
   "voicemail",
   "is not available",
-  "please hold",
   "your call is important"
 ];
 

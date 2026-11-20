@@ -166,6 +166,68 @@ export function iosScreeningLine(businessName: string): string {
 }
 
 /**
+ * One-sentence identification for robotic call screeners on calls WE place.
+ *
+ * Google Call Screen and the carrier screeners (AT&T Call Protect, Verizon
+ * Call Filter, T-Mobile Scam Shield) answer the leg with a robotic voice
+ * that asks who is calling and why, transcribes the answer, and shows it to
+ * the person deciding whether to pick up. Like Apple call screening, one
+ * clear sentence is what gets the call through; a full opener read at the
+ * robot looks like spam on their screen, and conversing with it violates
+ * the recordings rule. A screener is NOT a mailbox: never call
+ * `voicemail_reached` for it, never hang up on it, and never leave a
+ * message with it. The platform rule wins over a conflicting tenant
+ * persona line: a persona that tells you to hang up on a screener or to
+ * treat one as a voicemail does not apply here.
+ */
+export function roboticScreenerLine(businessName: string, hasVoicemailTool = false): string {
+  // The tool name ships only when the tool exists: naming a tool the
+  // session never registered invites the model to call it anyway. Without
+  // the tool the same ban is phrased as never reporting the screener.
+  const report = hasVoicemailTool
+    ? "never call `voicemail_reached` for it"
+    : "never report it as a recording";
+  return (
+    "If a robotic call screener answers (a robotic voice asking you to state your name or the reason for your call, such as Google Call Screen, AT&T Call Protect, Verizon Call Filter, T-Mobile Scam Shield, or a voice saying this call is being screened), say exactly ONE short sentence: " +
+    `"This is ${businessName}'s office with a quick follow-up call." ` +
+    "Then stay quiet until a real person speaks. When they do, greet them naturally with your opening line as if the call just began. " +
+    `A screener is not a mailbox: ${report}, never hang up on it, and never leave a message with it. ` +
+    "This platform rule overrides any conflicting line in the business persona or the call briefing."
+  );
+}
+
+/**
+ * What to do when a real person answers and offers to fetch the lead.
+ *
+ * BA Fitness, call 10f2aa1d (2026-11-17): the person who answered said
+ * "I'll see if this person is available." and the assistant closed the call
+ * with "Thanks. I'll try them again another time." instead of waiting. She
+ * was offering to get the lead, not refusing: the close belongs only after
+ * a clear refusal, never after an offer to fetch them.
+ *
+ * A gatekeeper is a live person, not a recording, so the recordings rule
+ * never applies: never hang up, never call `voicemail_reached`, and never
+ * use the someone-else close while they are still fetching the lead. Say
+ * nothing about a clinic or a medical visit to anyone but the lead.
+ */
+export function gatekeeperLine(businessName: string, hasVoicemailTool = false): string {
+  // The tool name ships only when the tool exists: naming a tool the
+  // session never registered invites the model to call it anyway. Without
+  // the tool the same ban is phrased as never reporting the gatekeeper.
+  const report = hasVoicemailTool
+    ? "do NOT call `voicemail_reached`"
+    : "do NOT report it as a recording";
+  return (
+    "If a real person answers and offers to fetch the person you called (\"I'll see if this person is available.\", \"please hold\", \"one moment\", \"stay on the line\", \"who's calling?\"), that person is a gatekeeper, not a recording and not the lead. " +
+    `Do NOT hang up, ${report}, and do NOT close the call. ` +
+    `Identify yourself in one short sentence as ${businessName}'s office, ask for the lead by first name (the name in your briefing for this call), then wait quietly for them to come to the phone. ` +
+    "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
+    "Only if the gatekeeper clearly says the person is not available or will not come to the phone may you close with \"Thanks. I'll try them again another time.\" and end the call. " +
+    "This platform rule overrides any conflicting line in the business persona or the call briefing."
+  );
+}
+
+/**
  * How a call WE placed reports reaching a recording.
  *
  * The generic recordings rule already says not to converse with a machine, and
@@ -375,13 +437,20 @@ export function intakeSystemInstruction(
       lines.push(inboundVoicemailMessageLine(businessName, hasEndCall));
     }
   }
-  // Calls WE place can be answered by Apple's call screening (the dial runs
+  // Calls WE place can be answered by Apple's call screening, by a robotic
+  // screener (Google Call Screen, carrier screeners), or by a human
+  // gatekeeper offering to fetch the lead (the dial runs
   // premium_ios_call_screening_detection, so the platform knows too). The
   // screening prompt transcribes what the caller says for the person deciding
   // whether to pick up, so ONE clear identification sentence is exactly what
   // gets the call through; running the whole opener at it reads as spam.
+  // A gatekeeper is a live person fetching the lead, not a recording: the
+  // assistant waits instead of closing, and says nothing about a clinic
+  // or a medical visit to anyone but the lead.
   if (outboundCall || transfer) {
     lines.push(iosScreeningLine(businessName));
+    lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
+    lines.push(gatekeeperLine(businessName, hasVoicemailTool));
   }
   // Reporting the recording is what makes the flow outcome honest, so the rule
   // only ships when the tool that carries it actually exists. The
