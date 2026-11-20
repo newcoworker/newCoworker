@@ -3,8 +3,10 @@ import {
   CUSTOMER_CALLED_DEFER_MINUTES,
   CUSTOMER_CALLED_SENTINEL,
   CUSTOMER_CALLED_TAG,
+  customerCalledBranchVars,
   pauseLeadAutomationOnCall
 } from "../supabase/functions/_shared/ai_flows/customer_called";
+import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 /**
  * "Customer Called" pause: a lead who phones in must stop receiving automated
@@ -280,5 +282,83 @@ describe("pauseLeadAutomationOnCall", () => {
     ]);
     expect((await pauseLeadAutomationOnCall(tagErr.db, BIZ, CALLER, NOW)).tagged).toBe(false);
     err.mockRestore();
+  });
+});
+
+/**
+ * The branch-diversion trigger: when a branch falls through to "else", the
+ * worker asks whether a var THIS branch reads holds the customer_called
+ * sentinel. Gail Schuler (Nov 17 2026) called in mid-run; her wait resolved
+ * with the sentinel, the classify pre-resolved the intent to it, and the
+ * r1 gate (declined-only arm) fell to else and sent the "still open" nudge.
+ * The sentinel must divert that gate, and only that gate.
+ */
+describe("customerCalledBranchVars", () => {
+  type BranchStep = Extract<FlowStep, { type: "branch" }>;
+  const gate = (arms: Array<{ var?: string } | null>): BranchStep =>
+    ({
+      id: "s_text_mountain_r1_gate",
+      type: "branch",
+      branches: arms.map((a, i) => ({
+        id: `arm_${i}`,
+        ...(a?.var ? { condition: { var: a.var, equals: "declined" } } : {})
+      }))
+    }) as BranchStep;
+
+  it("returns the condition var holding the sentinel (the Gail shape)", () => {
+    expect(
+      customerCalledBranchVars(gate([{ var: "s_text_mountain_intent_1" }]), {
+        s_text_mountain_reply_1: CUSTOMER_CALLED_SENTINEL,
+        s_text_mountain_intent_1: CUSTOMER_CALLED_SENTINEL
+      })
+    ).toEqual(["s_text_mountain_intent_1"]);
+  });
+
+  it("is empty when no condition var holds the sentinel", () => {
+    expect(
+      customerCalledBranchVars(gate([{ var: "s_text_mountain_intent_1" }]), {
+        s_text_mountain_intent_1: "declined"
+      })
+    ).toEqual([]);
+    expect(
+      customerCalledBranchVars(gate([{ var: "s_text_mountain_intent_1" }]), {})
+    ).toEqual([]);
+  });
+
+  it("ignores a sentinel parked in a var this branch never reads", () => {
+    // The sentinel lingers in the r1 reply/intent vars after the r1 gate.
+    // A later gate (r2, reading intent_2) must NOT divert on it.
+    expect(
+      customerCalledBranchVars(gate([{ var: "s_text_mountain_intent_2" }]), {
+        s_text_mountain_reply_1: CUSTOMER_CALLED_SENTINEL,
+        s_text_mountain_intent_1: CUSTOMER_CALLED_SENTINEL,
+        s_text_mountain_intent_2: "still_open"
+      })
+    ).toEqual([]);
+  });
+
+  it("dedupes a var read by two arms and tolerates malformed arms", () => {
+    expect(
+      customerCalledBranchVars(
+        gate([{ var: "intent_1" }, { var: "intent_1" }, null, {}]),
+        { intent_1: CUSTOMER_CALLED_SENTINEL }
+      )
+    ).toEqual(["intent_1"]);
+    expect(customerCalledBranchVars(gate([]), { intent_1: CUSTOMER_CALLED_SENTINEL })).toEqual(
+      []
+    );
+  });
+
+  it("ignores an empty condition var (a malformed stored arm)", () => {
+    expect(customerCalledBranchVars(gate([{ var: "" }]), { "": CUSTOMER_CALLED_SENTINEL })).toEqual(
+      []
+    );
+  });
+
+  it("tolerates a branch step with no branches array at all", () => {
+    const noBranches = { id: "g", type: "branch" } as unknown as BranchStep;
+    expect(customerCalledBranchVars(noBranches, { intent_1: CUSTOMER_CALLED_SENTINEL })).toEqual(
+      []
+    );
   });
 });

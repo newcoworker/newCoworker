@@ -283,7 +283,11 @@ import {
   isRecipientOptedOut,
   prepareSmsBody
 } from "../_shared/ai_flows/compliance.ts";
-import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
+import {
+  guardLeadOutboundSms,
+  isLeadSmsRecipient,
+  smsBodyIncompleteReason
+} from "../_shared/sms_outbound_guard.ts";
 import {
   cadenceGreetingName,
   cadenceIdempotencySuffix,
@@ -343,13 +347,20 @@ import {
   capacityRetryPlan
 } from "../_shared/ai_flows/capacity_retry.ts";
 import {
+  BRANCH_ELSE_ARM,
   RESUME_STEP_ID_VAR,
+  branchChoiceVar,
   flattenSteps,
   isOnActivePath,
   resolveResumeIndex,
   resumeMarkerFor,
   type FlatStepEntry
 } from "../_shared/ai_flows/branching.ts";
+import {
+  CUSTOMER_CALLED_OWNER_ALERTED_VAR,
+  CUSTOMER_CALLED_RUN_SKIP,
+  customerCalledBranchVars
+} from "../_shared/ai_flows/customer_called.ts";
 import {
   applyGoalEvent,
   GOAL_JUMP_SKIP,
@@ -2305,6 +2316,27 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       return;
     }
     await recordStep(supabase, run, index, step, outcome.skipped ? "skipped" : "done", outcome.result);
+    // Customer-called diversion: a branch that fell to "else" while a var
+    // it reads holds the customer_called sentinel ends the run here (owner
+    // alerted with the call summary, or parked until the summary lands).
+    // The branch step already recorded done above; the diversion either
+    // parks or completes the run, so nothing after the gate runs.
+    if (step.type === "branch" && !scope.testMode) {
+      if (
+        await maybeDivertCustomerCalledRun(
+          supabase,
+          run,
+          flat,
+          index,
+          step,
+          scope,
+          approval,
+          routing
+        )
+      ) {
+        return;
+      }
+    }
     // Untextable-lead honesty, the owner half. A lead text skipped as
     // unreachable (send_sms recorded it in scope.vars) must reach the owner
     // once per run: through the flow's own next owner alert when one is
@@ -3017,6 +3049,144 @@ type StepOutcome =
 /** The step types whose message the planner annotates with the untextable note. */
 function isOwnerAlertStep(step: FlowStep): boolean {
   return step.type === "notify_owner" || step.type === "notify_lead_owner";
+}
+
+/**
+ * Customer-called diversion: a lead who phoned in stops getting automated
+ * follow-ups, even when the flow never authored a customer_called arm.
+ *
+ * The sentinel IS recorded (pauseLeadAutomationOnCall resolves the parked
+ * wait with it, classify pre-resolves it), but the platform used to rely on
+ * every flow branching on it. Gail Schuler (Nov 17 2026) called in mid-run;
+ * her r1 gate only branches on intent == "declined", so the sentinel fell
+ * to else, the owner alert was skipped, and the "your intro call is still
+ * open" sales text went out two hours after her call.
+ *
+ * When a branch step chooses "else" and a var that branch reads holds the
+ * sentinel, the run stands down right here:
+ *
+ *   1. the owner is alerted once per run through the notify_owner ladder,
+ *      with a message carrying the `customer_called` token so
+ *      prepareOwnerAlertMessage substitutes the call summary (or the
+ *      caller's own words) and never the raw token;
+ *   2. the run completes: every remaining step is recorded skipped, so no
+ *      further lead-facing text can fire.
+ *
+ * When the summary is still being written, the alert defers instead
+ * (renderOwnerAlert's call_summary_pending wait): the run parks at this
+ * branch step, and a later tick retries the alert, then completes. The
+ * alert marker is only stamped after a sent alert, so a parked retry
+ * never loses the notification.
+ *
+ * A branch that DOES author a customer_called arm never reaches this: its
+ * arm matches first, so the choice is not "else". Test runs never divert.
+ * An alert delivery failure still completes the run: stopping the sales
+ * texts wins, and the owner already got the call-time alert from
+ * telnyx-voice-inbound when the lead phoned in.
+ */
+async function maybeDivertCustomerCalledRun(
+  supabase: Supabase,
+  run: RunRow,
+  flat: FlatStepEntry[],
+  index: number,
+  step: Extract<FlowStep, { type: "branch" }>,
+  scope: Scope,
+  approval: Record<string, unknown>,
+  routing: Record<string, unknown>
+): Promise<boolean> {
+  if (scope.vars[branchChoiceVar(step.id)] !== BRANCH_ELSE_ARM) return false;
+  const sentinelVars = customerCalledBranchVars(step, scope.vars);
+  if (sentinelVars.length === 0) return false;
+  if (scope.vars[CUSTOMER_CALLED_OWNER_ALERTED_VAR] !== "1") {
+    const name = leadLabelFromVars(scope.vars);
+    const phone = leadPhoneFromVars(scope.vars);
+    const who = name && phone ? `${name} (${phone})` : name || phone || "The lead";
+    const message =
+      `${who} called in: customer_called. ` +
+      "Automated follow-up texts are stopped for this run.";
+    let outcome: StepOutcome | null = null;
+    try {
+      outcome = await notifyOwnerStep(supabase, run, index, {
+        kind: "notify_owner",
+        message
+      });
+    } catch (e) {
+      console.error("customer_called diversion: owner alert failed, completing run anyway", e);
+    }
+    if (outcome?.kind === "defer") {
+      // The call summary is still being written. Park at this branch step
+      // (it re-records as pending over the done above) so a later tick
+      // retries the alert; the marker stays unset until an alert lands.
+      const resumeIso = new Date(outcome.resumeAtMs).toISOString();
+      await recordStep(supabase, run, index, step, "pending", {
+        deferred_until: resumeIso,
+        reason: outcome.reason
+      });
+      scope.vars[RESUME_STEP_ID_VAR] = resumeMarkerFor(flat, index);
+      await updateRun(supabase, run.id, {
+        status: "queued",
+        current_step: index,
+        context: buildContext(scope, approval, routing),
+        earliest_claim_at: resumeIso,
+        claimed_at: null,
+        attempt_count: Math.max(0, run.attempt_count - 1)
+      });
+      await telemetryRecord(supabase, outcome.event ?? "ai_flow_owner_alert_awaiting_call_summary", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: index,
+        resume_at: resumeIso
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "info",
+        event: outcome.event ?? "ai_flow_owner_alert_awaiting_call_summary",
+        message: `Run deferred until ${resumeIso} (${outcome.reason})`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, resume_at: resumeIso }
+      });
+      return true;
+    }
+    scope.vars[CUSTOMER_CALLED_OWNER_ALERTED_VAR] = "1";
+  }
+  // Only now is the owner alerted (a deferred alert parks above without
+  // reaching this note, so the run log never claims an alert that has not
+  // gone out yet).
+  appendActionTaken(
+    scope,
+    "stopped the follow-up texts, the lead called in (owner alerted with the call summary)"
+  );
+  // Record this and every remaining step as skipped so the run view shows
+  // exactly what the call saved the lead from, then complete the run.
+  for (let i = index + 1; i < flat.length; i += 1) {
+    await recordStep(supabase, run, i, flat[i].step, "skipped", {
+      skipped: CUSTOMER_CALLED_RUN_SKIP
+    });
+  }
+  scope.vars[RESUME_STEP_ID_VAR] = resumeMarkerFor(flat, flat.length);
+  await updateRun(supabase, run.id, {
+    status: "done",
+    current_step: flat.length,
+    context: buildContext(scope, approval, routing),
+    claimed_at: null
+  });
+  await telemetryRecord(supabase, "ai_flow_run_customer_called_diverted", {
+    run_id: run.id,
+    business_id: run.business_id,
+    flow_id: run.flow_id,
+    step_index: index,
+    sentinel_vars: sentinelVars
+  });
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "info",
+    event: "ai_flow_run_customer_called_diverted",
+    message:
+      "Run completed: the lead called in, so the remaining follow-up texts were stopped and the owner was alerted with the call summary",
+    payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, sentinel_vars: sentinelVars }
+  });
+  return true;
 }
 
 /**
@@ -8681,11 +8851,19 @@ async function sendSmsStep(
   // A history read that fails leaves the authored body unchanged.
   let outboundSource = bodyText;
   if (!internalAgentSend) {
+    // The footer goes on the customer's first SMS only. An owner alert sent
+    // as a plain send_sms (the clinic flow's "New clinic lead added" text
+    // to a hardcoded owner number) rides this lead-facing path for quiet
+    // hours, DNC, and filing, but its recipient is not the lead, so no
+    // STOP line. internalAgentSend is deliberately untouched: flipping it
+    // would also lift the overnight quiet-hours deferral the flow author
+    // configured on the alert step.
     const guarded = await guardLeadOutboundSms(supabase, {
       businessId: run.business_id,
       toE164,
       body: bodyText,
-      locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null
+      locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null,
+      skipFooter: !isLeadSmsRecipient(leadPhoneFromVars(scope.vars), toE164)
     });
     if (!guarded.ok) {
       console.warn("send_sms: text looks cut off and was not sent", guarded.reason);

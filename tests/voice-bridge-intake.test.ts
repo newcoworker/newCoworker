@@ -13,7 +13,8 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   STAR_ROW,
   streetAddressInText,
-  TRANSFER_PARTNER_MENU_LINE
+  TRANSFER_PARTNER_MENU_LINE,
+  voicemailMessageBeingLeft
 } from "../vps/voice-bridge/src/intake";
 import {
   END_CALL_STAY_SILENT,
@@ -22,6 +23,7 @@ import {
   RECORDED_SYSTEM_LINE
 } from "../vps/voice-bridge/src/call-integrity-lines";
 import { systemInstructionForBusiness } from "../vps/voice-bridge/src/system-instruction";
+import { smsSegmentCount } from "../vps/voice-bridge/src/sms-text-units";
 
 describe("intakeSystemInstruction", () => {
   it("leads with the configured persona and lists the capture fields", () => {
@@ -1071,7 +1073,8 @@ describe("extractIntakeAlertContext", () => {
       contextNote: "Their name: Isiah.",
       machineDetected: true,
       voicemailSpoken: true,
-      voicemailBeingLeft: false
+      voicemailBeingLeft: false,
+      voicemailCutShort: false
     });
   });
 
@@ -1107,8 +1110,30 @@ describe("extractIntakeAlertContext", () => {
       expect(ctx.machineDetected).toBe(false);
       expect(ctx.voicemailSpoken).toBe(false);
       expect(ctx.voicemailBeingLeft).toBe(false);
+      expect(ctx.voicemailCutShort).toBe(false);
       expect(ctx.contextNote).toBeUndefined();
     }
+  });
+
+  it("reads a cut-short stamp: the claim stays held, the verdict is recorded", () => {
+    // Brittnee Smith, Nov 17 2026: the model won the speak claim, the
+    // end_call plausibility gate refused to confirm, and no stamp recorded
+    // the refusal, so the alert said "being left" for a message that was
+    // never left. The raw claim state is unchanged (still held, not
+    // spoken); the cut-short flag is what the alert gates on.
+    const ctx = extractIntakeAlertContext({
+      machine_detected: true,
+      voicemail_claimed: true,
+      voicemail_cut_short: true
+    });
+    expect(ctx.voicemailSpoken).toBe(false);
+    expect(ctx.voicemailBeingLeft).toBe(true);
+    expect(ctx.voicemailCutShort).toBe(true);
+  });
+
+  it("cut-short stamp must be literal true, never merely truthy", () => {
+    const ctx = extractIntakeAlertContext({ voicemail_claimed: true, voicemail_cut_short: 1 });
+    expect(ctx.voicemailCutShort).toBe(false);
   });
 
   it("drops a blank note rather than emitting an empty briefing line", () => {
@@ -1763,5 +1788,120 @@ describe("voice personas never invent a money figure", () => {
     expect(intake).toContain(NO_INVENTED_FIGURE_LINE);
     const receptionist = systemInstructionForBusiness("Amy Laidlaw Real Estate", false, false);
     expect(receptionist).toContain(NO_INVENTED_FIGURE_LINE);
+  });
+});
+
+/**
+ * Telnyx hard-rejects any SMS over 10 segments (error 40302). Karen Vigil's
+ * and Billy Riddle's Nov 17 2026 owner summaries composed to ~1575 chars
+ * (11 GSM segments) and never arrived: the bridge capped the text at 3000
+ * chars and sent it raw, so Telnyx refused the whole message and the owner
+ * got nothing. The composer must fit the Telnyx-sendable limit, trimming
+ * the transcript tail while the header, outcome, lead, and briefing survive.
+ */
+describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
+  // Karen-shaped: a 3.5-minute call, voicemail left, long briefing and
+  // transcript. Reconstructed from the Nov 17 run: ~1575 chars, 11 GSM
+  // segments before this fix, which is exactly the shape Telnyx rejected.
+  const karenLike = {
+    businessName: "BA Fitness",
+    lead: {} as Record<string, string>,
+    transcript: [
+      "AI: Hi Karen, this is Quinn calling on behalf of Brett Douglas with BA Fitness.",
+      "Client: Hi, yes, this is Karen.",
+      "AI: Great, thanks for picking up. Weight Loss Champion partnered with us to gift you a complimentary 10-day weight-loss coaching jumpstart.",
+      "Client: That sounds interesting, I have been thinking about getting some help with my weight.",
+      "AI: Wonderful. The jumpstart includes daily coaching check-ins and a plan built around your schedule.",
+      "Client: I work weekdays, mornings are usually best for me.",
+      "AI: Noted. I will have Brett reach out to book your intro call at a morning time that works.",
+      "Client: I have tried a few diets before, but nothing really stuck for more than a couple of weeks.",
+      "AI: That is very common, and it is exactly why the coaching focuses on small daily habits instead of a strict diet.",
+      "Client: Do I need to buy any special food or supplements for the 10 days?",
+      "AI: No, there is nothing to buy. The jumpstart works with the food you already eat, and Brett will walk you through it on the intro call.",
+      "Client: Okay, that helps. Mornings before nine usually work best for me.",
+      "Client: Sounds good, thank you.",
+      "AI: You are welcome. I am leaving you our booking link by text as well, have a great day."
+    ].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+17193138743",
+    known: { name: "Karen Vigil" },
+    flowContextNote:
+      "Patient name: Karen Vigil. Clinic: Weight Loss Champion. Number dialed: +17193138743. Booking page: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching",
+    voicemail: { detected: true, messageLeft: true },
+    noAnswerSummaryNote: "and sent text"
+  };
+
+  it("fits a Karen-shaped summary in 10 segments", () => {
+    const text = composeIntakeLeadSms(karenLike);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+  });
+
+  it("keeps the header, outcome, lead, and briefing while trimming the transcript tail", () => {
+    const text = composeIntakeLeadSms(karenLike);
+    expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
+    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+    expect(text).toContain("Transcript:");
+    expect(text).toContain("Hi Karen, this is Quinn");
+    // The tail of the transcript is what gives way, not the briefing.
+    expect(text).not.toContain("have a great day.");
+  });
+
+  it("fits a UCS-2 transcript in 10 segments too", () => {
+    const text = composeIntakeLeadSms({
+      ...karenLike,
+      transcript: `AI: Hola Karen, ¿cómo estás? €50 de descuento — nos vemos mañana.\nClient: ¡Perfecto! Me encanta la idea, ¿a qué hora me llamas?\n${"AI: Seguimos con más detalles del plan de coaching y nutrición. ".repeat(12)}`
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
+  });
+
+  it("leaves a short summary untouched", () => {
+    const text = composeIntakeLeadSms({
+      ...karenLike,
+      transcript: "AI: Hi Karen, this is Quinn.",
+      flowContextNote: "Patient name: Karen Vigil."
+    });
+    expect(text).toContain("AI: Hi Karen, this is Quinn.");
+    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+  });
+});
+
+/**
+ * "Being left" renders only when a platform speak is genuinely still
+ * pending: the deterministic edge/sweep speak plays after the media stream
+ * (and the alert) is torn down. On the model path the end_call verdict is
+ * final by alert time, so a held claim without a delivered stamp is a cut
+ * read, and the honest line is "no message left".
+ */
+describe("voicemailMessageBeingLeft", () => {
+  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
+  const cutShort = { ...held, voicemailCutShort: true };
+  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false };
+  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false };
+
+  it("is true only for a held claim on the deterministic path", () => {
+    expect(voicemailMessageBeingLeft(held, true)).toBe(true);
+  });
+
+  it("is false when the end_call gate refused the read (Brittnee)", () => {
+    expect(voicemailMessageBeingLeft(cutShort, true)).toBe(false);
+    expect(voicemailMessageBeingLeft(cutShort, false)).toBe(false);
+  });
+
+  it("is false on the model path even with no cut-short stamp", () => {
+    // The verdict is final by alert time: a held claim here means the
+    // read was cut short or the session dropped mid-read.
+    expect(voicemailMessageBeingLeft(held, false)).toBe(false);
+  });
+
+  it("is false when the message was delivered or no claim was held", () => {
+    expect(voicemailMessageBeingLeft(spoken, true)).toBe(false);
+    expect(voicemailMessageBeingLeft(spoken, false)).toBe(false);
+    expect(voicemailMessageBeingLeft(noClaim, true)).toBe(false);
+    expect(voicemailMessageBeingLeft(noClaim, false)).toBe(false);
   });
 });

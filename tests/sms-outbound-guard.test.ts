@@ -5,6 +5,7 @@ import {
   applyLeadOptOutFooter,
   bodyHasOptOutInstruction,
   guardLeadOutboundSms,
+  isLeadSmsRecipient,
   isSmsControlToken,
   leadThreadHasOptOutFooter,
   smsBodyIncompleteReason,
@@ -444,5 +445,83 @@ describe("guardLeadOutboundSms", () => {
       vps_gateway_tokens: "throw"
     });
     expect(await leadThreadHasOptOutFooter(down, "biz-vps-down", "+15551212000")).toBeNull();
+  });
+});
+
+/**
+ * The opt-out footer belongs on the customer's first SMS only. Brittnee
+ * Smith's owner alert ("New clinic lead added: Brittnee Smith - Weight Loss
+ * Champion", Nov 17 2026) went to the owner's number +12187702372 down the
+ * lead-facing send_sms path and came back with "Reply STOP to opt out."
+ * because it was the first send in that thread. The recipient is not the
+ * run's lead, so no footer: the owner is not a consumer being marketed to.
+ */
+describe("isLeadSmsRecipient", () => {
+  it("matches the lead across formatting", () => {
+    expect(isLeadSmsRecipient("+15043387410", "+15043387410")).toBe(true);
+    expect(isLeadSmsRecipient("(503) 438-7410", "+15034387410")).toBe(true);
+    expect(isLeadSmsRecipient("5034387410", "+15034387410")).toBe(true);
+  });
+
+  it("is false for any other number, including the owner's alert number", () => {
+    expect(isLeadSmsRecipient("+15043387410", "+12187702372")).toBe(false);
+    expect(isLeadSmsRecipient("+15043387410", "+16128889005")).toBe(false);
+  });
+
+  it("fails closed toward the footer when the lead phone is unknown", () => {
+    // A lead text must never lose its opt-out line because the extraction
+    // had not run yet, or wrote a placeholder instead of a number.
+    for (const unknown of ["", "   ", "none", "not given", "unknown", "call the office", undefined, null, 5]) {
+      expect(isLeadSmsRecipient(unknown, "+15043387410")).toBe(true);
+    }
+  });
+
+  it("fails closed toward the footer when the recipient is unparseable", () => {
+    for (const bad of ["", "not a number"]) {
+      expect(isLeadSmsRecipient("+15043387410", bad)).toBe(true);
+    }
+  });
+
+  it("handles non-NANP numbers on both sides", () => {
+    expect(isLeadSmsRecipient("+525512345678", "+525512345678")).toBe(true);
+    expect(isLeadSmsRecipient("+525512345678", "+525512345679")).toBe(false);
+  });
+});
+
+describe("guardLeadOutboundSms with skipFooter", () => {
+  const biz = "biz-footer-skip";
+
+  it("sends a non-lead recipient's text as authored, without reading history", async () => {
+    const throwingDb = { from() { throw new Error("must not read history"); } };
+    const out = await guardLeadOutboundSms(throwingDb, {
+      businessId: biz,
+      toE164: "+12187702372",
+      body: "New clinic lead added: Brittnee Smith - Weight Loss Champion",
+      skipFooter: true
+    });
+    expect(out).toEqual({
+      ok: true,
+      text: "New clinic lead added: Brittnee Smith - Weight Loss Champion"
+    });
+  });
+
+  it("still refuses a cut-off body for a non-lead recipient", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+12187702372",
+      body: CAMALOTT_SENT,
+      skipFooter: true
+    });
+    expect(out).toEqual({ ok: false, reason: "dangling_word" });
+  });
+
+  it("keeps the footer for a lead recipient when skipFooter is false", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "See you tomorrow.",
+      skipFooter: false
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
   });
 });

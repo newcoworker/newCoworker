@@ -40,6 +40,7 @@ import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
   inboundVoicemailScript,
+  voicemailMessageBeingLeft,
   type IntakeAlertContext,
   type IntakeKnownLead
 } from "./intake.js";
@@ -816,7 +817,12 @@ async function meterGeminiLiveSpend(params: {
   }
 }
 
-/** Max characters of transcript to include in the intake SMS (Telnyx segments long bodies). */
+/**
+ * Max characters of transcript to include in the intake SMS. A first pass
+ * only: composeIntakeLeadSms also trims to Telnyx's 10-segment sendable
+ * limit, because the carrier rejects longer bodies outright (error 40302)
+ * instead of splitting them.
+ */
 const INTAKE_SMS_MAX_CHARS = 3000;
 
 /**
@@ -1210,6 +1216,13 @@ type BootedGemini = {
   callDirection: "inbound" | "outbound";
   tenantSettings: TenantTelnyxSettings;
   businessName: string;
+  /**
+   * Whether the deterministic voicemail mode is armed for this call (the
+   * edge/sweep speaks the script after the stream stops). The close
+   * handler needs it to decide whether "being left" is still honest at
+   * alert time; see voicemailMessageBeingLeft.
+   */
+  deterministicVoicemail: boolean;
 };
 
 type EarlyLiveSession = BootedGemini & {
@@ -1793,6 +1806,22 @@ async function bootGeminiCall(args: {
             if (rowErr) console.error("voice-bridge: transfer voicemail row write failed", rowErr);
           },
           /**
+           * The end_call plausibility gate refused to confirm the read: the
+           * script handover happened too close to hangup for the message to
+           * have played. Stamp the refusal so the close handler does not
+           * render the still-held claim as "being left" (Brittnee Smith,
+           * Nov 17 2026). Best-effort like confirmSpoken, and errs toward
+           * understating: a missing stamp only re-opens the old "being
+           * left" hedge, it never claims a message that was not left.
+           */
+          markCutShort: async () => {
+            const { error } = await supabase.rpc("voice_session_context_merge", {
+              p_call_control_id: callControlId,
+              p_patch: { voicemail_cut_short: true }
+            });
+            if (error) console.error("voice-bridge: voicemail_cut_short stamp failed", error);
+          },
+          /**
            * What the platform currently believes about this leg's machine
            * verdict, for the deterministic hold's poll. "speaking" beats
            * "live" on purpose: once someone holds the voicemail claim the
@@ -2128,7 +2157,8 @@ async function bootGeminiCall(args: {
     intakeNoAnswerSummaryNote,
     callDirection,
     tenantSettings,
-    businessName
+    businessName,
+    deterministicVoicemail
   });
 
   if (geminiLiveEnabled && apiKey) {
@@ -2926,6 +2956,7 @@ function main(): void {
       const intakeAlsoNotifyE164 = booted.intakeAlsoNotifyE164;
       const intakeStarFrame = booted.intakeStarFrame;
       const intakeNoAnswerSummaryNote = booted.intakeNoAnswerSummaryNote;
+      const deterministicVoicemail = booted.deterministicVoicemail;
       const callDirection = booted.callDirection;
       const onTelnyxGemini = booted.onTelnyxMessage;
       const geminiTeardown = booted.teardown;
@@ -3046,7 +3077,8 @@ function main(): void {
           let alertCtx: IntakeAlertContext = {
             machineDetected: false,
             voicemailSpoken: false,
-            voicemailBeingLeft: false
+            voicemailBeingLeft: false,
+            voicemailCutShort: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3149,7 +3181,14 @@ function main(): void {
                   voicemail: {
                     detected: alertCtx.machineDetected,
                     messageLeft: alertCtx.voicemailSpoken,
-                    messageBeingLeft: alertCtx.voicemailBeingLeft
+                    // "Being left" only when a platform speak is genuinely
+                    // still pending (deterministic path). A held claim the
+                    // end_call gate refused to confirm renders "no message
+                    // left" instead of the mid-call claim.
+                    messageBeingLeft: voicemailMessageBeingLeft(
+                      alertCtx,
+                      deterministicVoicemail
+                    )
                   },
                   // Prefer the live session (the originate write). The attach
                   // copy covers a re-read that failed before the note was seen.

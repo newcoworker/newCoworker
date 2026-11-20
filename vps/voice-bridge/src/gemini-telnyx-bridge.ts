@@ -293,6 +293,14 @@ export type VoicemailCapability = {
    */
   confirmSpoken?: () => Promise<void>;
   /**
+   * Record that the script read was cut short: the model was handed a
+   * script but the end_call plausibility gate refused to confirm delivery
+   * (the handover happened too close to hangup). Called in the refusal
+   * branch below so the owner summary renders "no message left" instead of
+   * the mid-call claim's "being left". Best-effort like confirmSpoken.
+   */
+  markCutShort?: () => Promise<void>;
+  /**
    * DETERMINISTIC MODE ONLY: what the platform currently believes about this
    * leg's machine verdict (see VoicemailResolutionState). Polled while the
    * mute-and-hold is pending, because the verdict can be WITHDRAWN: Apple
@@ -3036,6 +3044,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               playable_ms: playableMs,
               grace_ms: graceMs,
               script_chars: voicemailScriptChars
+            });
+            // Stamp the refusal on the session: without it the close
+            // handler reads the still-held claim as "being left" even
+            // though this verdict is final (Brittnee Smith, Nov 17 2026).
+            void opts.voicemail?.markCutShort?.().catch((err) => {
+              console.error("gemini-bridge: voicemail markCutShort threw", err);
             });
           }
         }

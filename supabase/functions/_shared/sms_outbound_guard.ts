@@ -22,6 +22,7 @@ import {
 } from "./ai_flows/compliance.ts";
 
 export { bodyHasOptOutInstruction };
+import { normalizeE164 } from "./normalize_e164.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -275,9 +276,31 @@ export async function leadThreadHasOptOutFooter(
 export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: string };
 
 /**
+ * Is this send going to the run's lead? The opt-out footer belongs on the
+ * customer's first SMS only, so a send to any other number (an owner alert
+ * down the send_sms path, a partner text) must not carry it. Both sides are
+ * normalized, because the lead var is often hand-typed ("(503) 438-7410")
+ * while the resolved recipient is E.164.
+ *
+ * Fails CLOSED toward the footer: an unknown, placeholder, or unparseable
+ * lead phone reads as "this could be the lead", so a lead text never loses
+ * its opt-out line because the extraction had not run yet.
+ */
+export function isLeadSmsRecipient(leadPhone: unknown, toE164: string): boolean {
+  if (typeof leadPhone !== "string") return true;
+  const lead = normalizeE164(leadPhone);
+  if (lead === null) return true;
+  const to = normalizeE164(toE164);
+  if (to === null) return true;
+  return lead === to;
+}
+
+/**
  * Refuse a cut-off body. Otherwise append or strip the footer from what the
  * thread has already been sent. A history read that fails leaves the body
- * unchanged.
+ * unchanged. `skipFooter` sends a non-lead recipient's text as authored:
+ * the cut-off refusal still applies, but no thread history is read and no
+ * footer is appended (an owner alert is not a consumer text).
  */
 export async function guardLeadOutboundSms(
   db: Db,
@@ -286,10 +309,12 @@ export async function guardLeadOutboundSms(
     toE164: string | string[];
     body: string;
     locale?: string | null;
+    skipFooter?: boolean;
   }
 ): Promise<GuardedLeadSms> {
   const reason = smsBodyIncompleteReason(args.body);
   if (reason) return { ok: false, reason };
+  if (args.skipFooter === true) return { ok: true, text: args.body.trim() };
   const recipients = (Array.isArray(args.toE164) ? args.toE164 : [args.toE164])
     .map((value) => value.trim())
     .filter((value) => value.length > 0);

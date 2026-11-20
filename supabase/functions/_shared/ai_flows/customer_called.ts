@@ -1,3 +1,5 @@
+import type { FlowStep } from "./types.ts";
+
 /**
  * "Customer Called" pause (Lead Management PRD Ch4 / Ch9 Scenario 3).
  *
@@ -24,6 +26,39 @@
 
 /** Sentinel written into a wait_for_reply saveAs var when the lead phoned in. */
 export const CUSTOMER_CALLED_SENTINEL = "customer_called";
+
+/**
+ * Engine var marking that this run already sent its customer-called owner
+ * alert. The alert goes out once per run: a second gate that also sees the
+ * sentinel still completes the run, but never pages the owner twice.
+ */
+export const CUSTOMER_CALLED_OWNER_ALERTED_VAR = "__customer_called_owner_alerted";
+
+/** Skip reason recorded on the steps a customer-called diversion stands down. */
+export const CUSTOMER_CALLED_RUN_SKIP = "customer_called";
+
+/**
+ * The branch-condition vars that currently hold the customer_called
+ * sentinel. Scoped to the vars THIS branch step actually reads, so a
+ * sentinel parked in an earlier gate's vars cannot divert a later,
+ * unrelated gate (the sentinel lingers: a wait's saveAs var and its
+ * classify output both keep it after the gate that read them).
+ *
+ * A flow that authors its own customer_called arm never reaches this
+ * question: chooseBranchArm matches that arm, so the worker only asks
+ * here when the branch fell through to "else".
+ */
+export function customerCalledBranchVars(
+  step: Extract<FlowStep, { type: "branch" }>,
+  vars: Record<string, unknown>
+): string[] {
+  const names = new Set<string>();
+  for (const arm of Array.isArray(step.branches) ? step.branches : []) {
+    const name = arm?.condition?.var;
+    if (typeof name === "string" && name) names.add(name);
+  }
+  return [...names].filter((name) => vars[name] === CUSTOMER_CALLED_SENTINEL);
+}
 
 /** Tag stamped on the contact so staff see the channel switch at a glance. */
 export const CUSTOMER_CALLED_TAG = "Customer Called";
