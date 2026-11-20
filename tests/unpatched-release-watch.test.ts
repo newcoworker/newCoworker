@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +6,7 @@ import {
   classifyWatch,
   compareVersions,
   describeWatch,
+  evaluateWatch,
   exitCodeFor,
   formatWatchReport,
   lockedVersionFor
@@ -136,6 +136,83 @@ describe("lockedVersionFor", () => {
   });
 });
 
+describe("alias watch rows (registryPackage)", () => {
+  const aliasEntry = {
+    package: "@typescript/native",
+    registryPackage: "typescript",
+    dir: ".",
+    minRelease: "7.1.0",
+    advisory: "PR #2285",
+    reason:
+      "TS 7.1 ships the API: flip the typescript alias back and drop @typescript/native (PR #2285)"
+  };
+
+  function tempRootWithNative(version: string) {
+    const root = mkdtempSync(join(tmpdir(), "unpatched-watch-alias-"));
+    writeFileSync(
+      join(root, "package-lock.json"),
+      JSON.stringify({
+        packages: { "node_modules/@typescript/native": { version } }
+      })
+    );
+    return root;
+  }
+
+  it("asks the registry for the real package, but reads the lock under the alias", () => {
+    const asked: string[] = [];
+    const rows = evaluateWatch(
+      [aliasEntry],
+      (name: string) => {
+        asked.push(name);
+        return "7.0.2";
+      },
+      tempRootWithNative("7.0.2")
+    );
+    expect(asked).toEqual(["typescript"]);
+    expect(rows[0].lockedVersion).toBe("7.0.2");
+    expect(rows[0].registryVersion).toBe("7.0.2");
+    expect(rows[0].status).toBe("waiting");
+  });
+
+  it("is waiting while the registry is still below 7.1.0", () => {
+    const rows = evaluateWatch(
+      [aliasEntry],
+      () => "7.0.2",
+      tempRootWithNative("7.0.2")
+    );
+    expect(rows[0].status).toBe("waiting");
+    expect(exitCodeFor(rows)).toBe(0);
+  });
+
+  it("is ready when npm has 7.1.0 and the lockfile does not", () => {
+    const rows = evaluateWatch(
+      [aliasEntry],
+      () => "7.1.0",
+      tempRootWithNative("7.0.2")
+    );
+    expect(rows[0].status).toBe("ready");
+    expect(exitCodeFor(rows)).toBe(2);
+  });
+
+  it("is stale when the lockfile already meets 7.1.0", () => {
+    const rows = evaluateWatch(
+      [aliasEntry],
+      () => "7.1.0",
+      tempRootWithNative("7.1.0")
+    );
+    expect(rows[0].status).toBe("stale");
+    expect(exitCodeFor(rows)).toBe(1);
+  });
+
+  it("names the alias row in the report", () => {
+    const report = formatWatchReport(
+      evaluateWatch([aliasEntry], () => "7.1.0", tempRootWithNative("7.0.2"))
+    );
+    expect(report).toContain("ready @typescript/native in . (PR #2285)");
+    expect(report).toContain("minRelease=7.1.0");
+  });
+});
+
 describe("wiring", () => {
   const root = join(__dirname, "..");
 
@@ -146,12 +223,38 @@ describe("wiring", () => {
     expect(Array.isArray(watch)).toBe(true);
   });
 
-  it("exits 0 on the live empty waitlist without touching npm view", () => {
-    const out = execFileSync("node", ["scripts/unpatched-release-watch.mjs"], {
-      encoding: "utf8",
-      cwd: root
-    });
-    expect(out).toContain("empty waitlist");
+  it("watches the TypeScript 7 flip-back under the alias row", () => {
+    const watch = JSON.parse(
+      readFileSync(join(root, ".github/unpatched-release-watch.json"), "utf8")
+    ) as {
+      package: string;
+      registryPackage?: string;
+      dir: string;
+      minRelease: string;
+    }[];
+    const row = watch.find((entry) => entry.package === "@typescript/native");
+    expect(row, "@typescript/native must be in the waitlist").toBeTruthy();
+    expect(row!.registryPackage).toBe("typescript");
+    expect(row!.dir).toBe(".");
+    expect(row!.minRelease).toBe("7.1.0");
+  });
+
+  it("evaluates the live alias row as waiting without touching npm view", () => {
+    const watch = JSON.parse(
+      readFileSync(join(root, ".github/unpatched-release-watch.json"), "utf8")
+    ) as {
+      package: string;
+      registryPackage?: string;
+      dir: string;
+      minRelease: string;
+      advisory: string;
+      reason: string;
+    }[];
+    const row = watch.find((entry) => entry.package === "@typescript/native");
+    const rows = evaluateWatch([row!], () => "7.0.2", root);
+    expect(rows[0].lockedVersion).toBe("7.0.2");
+    expect(rows[0].status).toBe("waiting");
+    expect(exitCodeFor(rows)).toBe(0);
   });
 
   it("wires the Monday workflow to the script and waitlist", () => {

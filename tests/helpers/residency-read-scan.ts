@@ -26,6 +26,17 @@
  * Syntactic parse only (ts.createSourceFile). No ts.createProgram: it needs
  * a tsconfig, the root tsconfig EXCLUDES supabase/functions, and it costs
  * tens of seconds. This runs over the whole tree in about a second.
+ *
+ * The parser is the `typescript` package, which this repo currently pins
+ * to the TypeScript 6 API through an npm alias
+ * (`typescript: npm:@typescript/typescript6`, with the native TS 7 compiler
+ * under `@typescript/native`). TypeScript 7 ships no compiler API: the
+ * real `typescript@7` package only re-exports the version string, so
+ * importing it here makes `ts.ScriptTarget` undefined at runtime and
+ * `ts.Node` unresolvable at typecheck time. typescript-eslint tracks TS 7
+ * support in typescript-eslint#10940 (TS 7.1). When it lands and this
+ * helper can move to the new TS 7 API, flip the alias back to real
+ * TypeScript and drop `@typescript/native` in the same PR.
  */
 
 import { readFileSync, readdirSync } from "node:fs";

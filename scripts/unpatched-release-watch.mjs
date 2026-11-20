@@ -16,6 +16,15 @@
  * When you add an override because no patched release exists, add a row
  * in the same PR. After you bump the override and lockfile, delete the row.
  *
+ * A row can name an optional `registryPackage` when the locked package is
+ * an npm alias: the lock key stays `node_modules/<package>`, but the
+ * registry lookup uses `registryPackage`. That is how the TypeScript 7
+ * side-by-side aliases are watched: `package` is `@typescript/native`
+ * (the locked name) while the registry lookup asks for `typescript`, the
+ * package Dependabot never bumps because the alias hides it. Without the
+ * alias indirection the row would watch a package name npm never
+ * publishes a new version under.
+ *
  * Usage:
  *   node scripts/unpatched-release-watch.mjs
  *   node scripts/unpatched-release-watch.mjs --json
@@ -36,6 +45,7 @@ const watchPath = join(repoRoot, ".github", "unpatched-release-watch.json");
  *   minRelease: string;
  *   advisory: string;
  *   reason: string;
+ *   registryPackage?: string;
  * }} WatchEntry
  */
 
@@ -142,7 +152,7 @@ export function evaluateWatch(entries, readRegistry = readRegistryVersion, root 
   return entries.map((entry) =>
     describeWatch(entry, {
       lockedVersion: lockedVersionFor(entry.dir, entry.package, root),
-      registryVersion: readRegistry(entry.package)
+      registryVersion: readRegistry(entry.registryPackage ?? entry.package)
     })
   );
 }
