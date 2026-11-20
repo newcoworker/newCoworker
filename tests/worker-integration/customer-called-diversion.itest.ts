@@ -32,14 +32,25 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * branch hook is not what diverts these shapes; it remains for a sentinel
  * that arrives without the stamp.
  *
- * All three scenarios fail on main (no hook, no gate, no stamp): the
+ * All five scenarios fail on main (no hook, no gate, no stamp): the
  * nudge / last-note / deferred-run text goes out to the lead. They pass
  * with the rework: the run completes, the owner gets exactly one summary
  * alert, and nothing is sent to the lead.
  *
+ * Round 2 (D1) adds (iv): the send goes to {{trigger.from}} before any
+ * step produces lead_phone, so the gate only knows the lead as the
+ * trigger sender and the __customer_called_from stamp. (v) pins D4: with
+ * no SMS config the owner alert reaches nobody, and the diversion must
+ * still write the ai_flow_customer_called_owner_alert_failed row.
+ *
  * The nudge/last-note steps carry NO quietHours on purpose: a send inside
  * the flow's overnight window would defer instead of sending, and the
  * "no text to the lead" assertion would pass vacuously on main too.
+ *
+ * The (iii)/(iv)/(v) flows are lead-pursuit (they wait for a reply), so
+ * the D1 stamp scope (lead-pursuit flows only, the NCPO round-2 default)
+ * stamps them. A send-only flow is out of scope and is pinned at the unit
+ * level in tests/customer-called.test.ts instead.
  */
 
 const LEAD = "+14165550123";
@@ -324,6 +335,17 @@ describe("customer-called diversion (real worker)", () => {
           type: "send_sms",
           to: "{{vars.lead_phone}}",
           body: "Hi, your intro call is still open. Reply to book it."
+        },
+        // Lead-pursuit scope (NCPO #2290 round 2, D1): the defer stamps
+        // only flows with a wait_for_reply or place_ai_call, so the
+        // trailing wait keeps this scenario in scope. The run never
+        // reaches it: the gate fires at the nudge.
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
         }
       ])
     );
@@ -353,6 +375,139 @@ describe("customer-called diversion (real worker)", () => {
 
     const steps = await getSteps(db, runId);
     // Flat order: extract(0), nudge(1).
+    const nudge = steps.find((s) => s.step_index === STEP_OFFSET);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("(iv) an SMS-triggered flow texting {{trigger.from}} diverts on the stamp, with no lead_phone var at send time (D1)", async () => {
+    const biz = await seedBusiness(db, "IT customer-called trigger-from");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // The send comes FIRST: at send time no step has produced lead_phone,
+    // so the gate only knows the lead as {{trigger.from}} and the
+    // __customer_called_from stamp. On the PR head the gate compares
+    // against lead_phone only, and this text goes out after the call.
+    // The trailing wait makes the flow lead-pursuit, so the D1 scope
+    // default stamps it.
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "nudge",
+          type: "send_sms",
+          to: "{{trigger.from}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        },
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" }
+          ]
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    // The call comes in before the run is ever claimed: the queued run
+    // defers two hours AND carries the stamp (and the caller number)
+    // into its wake.
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+    const deferred = await getRun(db, runId);
+    expect(deferred.status).toBe("queued");
+    expect(typeof deferred.context.vars?.__customer_called_at).toBe("string");
+    expect(deferred.context.vars?.__customer_called_from).toBe(LEAD);
+
+    // Wake it now: the gate stands in front of the nudge.
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+
+    const steps = await getSteps(db, runId);
+    // Flat order: nudge(0), extract(1), wait(2).
+    const nudge = steps.find((s) => s.step_index === 0);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("(v) a diversion whose owner alert reaches nobody still writes the failed-alert row (D4)", async () => {
+    const biz = await seedBusiness(db, "IT customer-called owner alert failed");
+    await seedContact(db, biz, LEAD);
+    // Deliberately NO SMS config: no forwarding number and no messaging
+    // profile, so notify_owner returns { notified: null } and the
+    // diversion must record the loss instead of counting the owner as
+    // alerted with no trace.
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "nudge",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    expect(run.context.vars?.__customer_called_owner_alerted).toBe("1");
+
+    // No text to the lead, and no owner text either: the alert had
+    // nowhere to go. The loss is recorded on the dashboard leg.
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
+
+    const { data: rows, error } = await db
+      .from("system_logs")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("event", "ai_flow_customer_called_owner_alert_failed");
+    if (error) throw new Error(`system_logs read: ${error.message}`);
+    expect((rows ?? []).length).toBe(1);
+
+    const steps = await getSteps(db, runId);
     const nudge = steps.find((s) => s.step_index === STEP_OFFSET);
     expect(nudge?.step_type).toBe("send_sms");
     expect(nudge?.status).toBe("skipped");

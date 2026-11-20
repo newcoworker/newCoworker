@@ -359,6 +359,7 @@ import {
 } from "../_shared/ai_flows/branching.ts";
 import {
   CUSTOMER_CALLED_AT_VAR,
+  CUSTOMER_CALLED_FROM_VAR,
   CUSTOMER_CALLED_OWNER_ALERTED_VAR,
   CUSTOMER_CALLED_RUN_SKIP,
   customerCalledBranchVars,
@@ -3110,10 +3111,18 @@ function isOwnerAlertStep(step: FlowStep): boolean {
  *     the planner skips that send anyway (no_recipient_phone), so there
  *     is nothing for the gate to stand down, and diverting on it would
  *     complete a run over a no-op.
+ *   - share_document: the same rule on its own `to` (a phone for via
+ *     "sms", an email for via "email"): the minted link reaches the lead
+ *     by SMS or email, so a stamped run must not share it with them.
  *
  * "Positively the lead" is the rule, mirroring the footer scope: when
  * the lead's number/email is unknown the gate cannot prove a send is
- * to them, and the planner's own skip is the backstop.
+ * to them, and the planner's own skip is the backstop. The lead's number
+ * is read from every place it can wear: the extracted lead_phone var,
+ * the __customer_called_from stamp (the caller who phoned in, the only
+ * lead identity an SMS-triggered flow texting {{trigger.from}} ever
+ * has), the trigger sender, and the number the run is waiting on.
+ * A send matching ANY of them is lead-facing.
  */
 async function isLeadFacingStep(
   supabase: Supabase,
@@ -3121,6 +3130,37 @@ async function isLeadFacingStep(
   step: FlowStep,
   scope: Scope
 ): Promise<boolean> {
+  const leadPhones = new Set<string>();
+  for (const raw of [
+    leadPhoneFromVars(scope.vars),
+    scope.vars[CUSTOMER_CALLED_FROM_VAR],
+    scope.trigger.from,
+    (run.context?.waiting_reply as { from?: unknown } | undefined)?.from
+  ]) {
+    if (typeof raw !== "string") continue;
+    const e164 = normalizeE164(raw);
+    if (e164 !== null) leadPhones.add(e164);
+  }
+  const isLeadPhone = (to: string): boolean => {
+    const toE164 = normalizeE164(to);
+    return toE164 !== null && leadPhones.has(toE164);
+  };
+  const isLeadEmail = (to: string): boolean => {
+    const lower = to.toLowerCase();
+    const vars = scope.vars ?? {};
+    for (const key of LEAD_EMAIL_KEYS) {
+      const value = vars[key];
+      if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
+    }
+    const trigger = scope.trigger;
+    if (trigger) {
+      for (const key of ["contact_email", "from"] as const) {
+        const value = trigger[key];
+        if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
+      }
+    }
+    return false;
+  };
   switch (step.type) {
     case "place_ai_call":
     case "wait_for_reply":
@@ -3141,28 +3181,17 @@ async function isLeadFacingStep(
         to = renderTemplate(step.to ?? "", scope).trim();
       }
       if (!to) return false;
-      const lead = leadPhoneFromVars(scope.vars);
-      if (!lead) return false;
-      const toE164 = normalizeE164(to);
-      const leadE164 = normalizeE164(lead);
-      return toE164 !== null && leadE164 !== null && toE164 === leadE164;
+      return isLeadPhone(to);
+    }
+    case "share_document": {
+      const to = renderTemplate(step.to ?? "", scope).trim();
+      if (!to) return false;
+      return step.via === "email" ? isLeadEmail(to) : isLeadPhone(to);
     }
     case "send_email": {
       const to = renderTemplate(step.to ?? "", scope).trim().toLowerCase();
       if (!to || !to.includes("@")) return false;
-      const vars = scope.vars ?? {};
-      for (const key of LEAD_EMAIL_KEYS) {
-        const value = vars[key];
-        if (typeof value === "string" && value.trim().toLowerCase() === to) return true;
-      }
-      const trigger = scope.trigger;
-      if (trigger) {
-        for (const key of ["contact_email", "from"] as const) {
-          const value = trigger[key];
-          if (typeof value === "string" && value.trim().toLowerCase() === to) return true;
-        }
-      }
-      return false;
+      return isLeadEmail(to);
     }
     default:
       return false;
@@ -3214,7 +3243,12 @@ async function isLeadFacingStep(
  * only logged: the notify ladder already tried SMS, the alpha sender,
  * and email, so a throw means even the email post failed, and the
  * content falls back to a system_logs row (the dashboard leg) with the
- * lead and the failure detail.
+ * lead and the failure detail. An ok outcome that notified nobody
+ * (no forwarding number and the email fallback post failed, or no
+ * messaging profile resolved) counts the same as a throw: without the
+ * row the diversion would stamp the run alerted with no record the
+ * owner was never reached. A cooldown skip is not a failure, an alert
+ * already went out inside the window.
  *
  * `recordCurrentAsSkipped` is true for the gate (the step never ran, so
  * it is recorded stood down like the rest) and false for the branch hook
@@ -3239,21 +3273,16 @@ async function divertCustomerCalledRun(
       `${who} called in: customer_called. ` +
       "Automated follow-up texts are stopped for this run.";
     let outcome: StepOutcome | null = null;
-    try {
-      outcome = await notifyOwnerStep(supabase, run, index, {
-        kind: "notify_owner",
-        message
-      });
-    } catch (e) {
-      const detail = e instanceof Error ? e.message : String(e);
+    // The dashboard-leg record of a lost owner alert, shared by the
+    // throw path and the silent-null path below: the notify_owner ladder
+    // already tried SMS, the alpha sender, and email, so by the time
+    // this runs the content has nowhere else to go.
+    const recordOwnerAlertFailed = async (detail: string): Promise<void> => {
       console.error("customer_called diversion: owner alert failed, completing run anyway", detail);
-      // The notify_owner ladder already tried SMS, the alpha sender, and
-      // email (sendOwnerNotifyFallback posts to the notifications
-      // function); a throw here means even that post failed. The content
-      // still has to reach the owner, so it falls back to a system_logs
-      // row: the dashboard leg, visible where the owner looks, instead of
-      // only the edge-function logs. The run still completes below:
-      // stopping the texts wins over retrying the alert.
+      // The content still has to reach the owner, so it falls back to a
+      // system_logs row: the dashboard leg, visible where the owner
+      // looks, instead of only the edge-function logs. The run still
+      // completes below: stopping the texts wins over retrying the alert.
       await systemLog(supabase, {
         businessId: run.business_id,
         source: "aiflow",
@@ -3269,6 +3298,31 @@ async function divertCustomerCalledRun(
         business_id: run.business_id,
         step_index: index
       });
+    };
+    try {
+      outcome = await notifyOwnerStep(supabase, run, index, {
+        kind: "notify_owner",
+        message
+      });
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      await recordOwnerAlertFailed(detail);
+    }
+    if (
+      outcome?.kind === "ok" &&
+      (outcome.result?.notified as unknown) == null &&
+      outcome.result?.skipped !== "cooldown"
+    ) {
+      // notify_owner returned ok but nobody was notified: no forwarding
+      // number and the email fallback post failed, or no messaging
+      // profile resolved. The diversion would otherwise stamp the run
+      // alerted and write no system_logs row, counting an owner who was
+      // never reached as alerted. Treat it like the throw path above.
+      // A cooldown skip is not a failure: an alert already went out
+      // inside the window, so the owner was reached.
+      await recordOwnerAlertFailed(
+        "notify_owner returned notified:null (no forwarding number and the email fallback post failed, or no messaging profile resolved)"
+      );
     }
     if (outcome?.kind === "defer") {
       // The call summary is still being written. Park at this step (it

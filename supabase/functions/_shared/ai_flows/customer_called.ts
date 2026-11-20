@@ -38,6 +38,15 @@ export const CUSTOMER_CALLED_SENTINEL = "customer_called";
  */
 export const CUSTOMER_CALLED_AT_VAR = "__customer_called_at";
 
+/**
+ * Run var stamped alongside __customer_called_at: the caller's E.164
+ * number. The lead's phone is not always in the run vars (an SMS-triggered
+ * flow can text {{trigger.from}} without ever extracting lead_phone), so
+ * the worker gate matches sends against this number too: a send to the
+ * caller is a send to the lead, even when no lead_phone var exists.
+ */
+export const CUSTOMER_CALLED_FROM_VAR = "__customer_called_from";
+
 /** True when the run carries the customer-called stamp (a non-empty string). */
 export function isCustomerCalledRun(vars: Record<string, unknown> | undefined): boolean {
   const stamped = vars?.[CUSTOMER_CALLED_AT_VAR];
@@ -125,6 +134,40 @@ export function flowHandlesCustomerCalled(def: AiFlowDefinition): boolean {
   return walk(def?.steps);
 }
 
+/**
+ * Is this a lead-pursuit flow: does any step (trunk, branch arm, else)
+ * chase the lead with a wait_for_reply or a place_ai_call? The walk is
+ * recursive because the pursuit step can sit inside a branch arm.
+ *
+ * This is the stamp-scope default (NCPO #2290 round 2): the
+ * customer-called stamp lands only on lead-pursuit flows. A flow that
+ * never pursues the lead has no lead texts to stop, so its queued runs
+ * are left alone entirely. The scope call itself (P1) is still pending
+ * with Brian, so this default is the build-toward, not the final word:
+ * if the call goes the other way, the filter in deferQueuedRuns is the
+ * one place to change. Awaiting-reply runs need no check: parking at a
+ * wait_for_reply makes a run lead-pursuit by construction.
+ */
+export function flowIsLeadPursuit(def: AiFlowDefinition): boolean {
+  const walk = (steps: unknown): boolean => {
+    if (!Array.isArray(steps)) return false;
+    for (const step of steps as Array<Record<string, unknown>>) {
+      if (!step || typeof step !== "object") continue;
+      if (step.type === "wait_for_reply" || step.type === "place_ai_call") return true;
+      if (step.type === "branch") {
+        const arms = Array.isArray(step.branches) ? step.branches : [];
+        for (const arm of arms as Array<Record<string, unknown>>) {
+          if (!arm || typeof arm !== "object") continue;
+          if (walk(arm.steps)) return true;
+        }
+        if (walk(step.else)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(def?.steps);
+}
+
 /** Tag stamped on the contact so staff see the channel switch at a glance. */
 export const CUSTOMER_CALLED_TAG = "Customer Called";
 
@@ -189,6 +232,8 @@ export async function pauseLeadAutomationOnCall(
  * Resolve every parked wait_for_reply run watching this caller with the
  * customer_called sentinel (revision-gated like the SMS-reply resume in
  * wait_reply_resume.ts; losing a race means that run already resolved).
+ * No lead-pursuit scope check here: a run parked at a wait_for_reply is
+ * lead-pursuit by construction, so every row this scan finds is in scope.
  */
 async function resumeWaitsWithSentinel(
   supabase: AnyClient,
@@ -238,6 +283,7 @@ async function resumeWaitsWithSentinel(
         ...prevVars,
         [saveAs]: CUSTOMER_CALLED_SENTINEL,
         [CUSTOMER_CALLED_AT_VAR]: new Date(nowMs).toISOString(),
+        [CUSTOMER_CALLED_FROM_VAR]: from,
         ...markerVars
       },
       waiting_reply: {
@@ -285,7 +331,7 @@ async function deferQueuedRuns(
   // business. Selecting first keeps the lead filter authoritative.
   const { data, error } = await supabase
     .from("ai_flow_runs")
-    .select("id, context, earliest_claim_at")
+    .select("id, flow_id, context, earliest_claim_at, revision")
     .eq("business_id", businessId)
     .eq("status", "queued")
     .or(`context->trigger->>from.eq.${caller},context->vars->>lead_phone.eq.${caller}`)
@@ -296,8 +342,10 @@ async function deferQueuedRuns(
   }
   const rows = (data ?? []) as Array<{
     id: string;
+    flow_id: string | null;
     context: Record<string, unknown> | null;
     earliest_claim_at: string | null;
+    revision: number;
   }>;
   // Only push runs that would wake SOONER than the pause window; a run
   // already sleeping past it keeps its later resume time.
@@ -305,36 +353,130 @@ async function deferQueuedRuns(
     (r) => r.earliest_claim_at === null || r.earliest_claim_at < resumeIso
   );
   if (due.length === 0) return 0;
+  // Lead-pursuit scope (see flowIsLeadPursuit): the definition lives in
+  // ai_flows, never in run.context, so it is read here, one query for
+  // the distinct flow ids. A run is paused only when its flow is known
+  // to pursue the lead; anything unknown fails OPEN toward pausing (a
+  // missing row, a malformed definition, or a lookup error stamps the
+  // run, the old behavior), because a missed stamp is a lead texted
+  // mid-call. A run with no flow_id on the row cannot be scoped, so it
+  // fails open the same way.
+  const flowIds = [
+    ...new Set(
+      due
+        .map((r) => r.flow_id)
+        .filter((f): f is string => typeof f === "string" && f.length > 0)
+    )
+  ];
+  const pursuitByFlow = new Map<string, boolean>();
+  if (flowIds.length > 0) {
+    const { data: flows, error: flowsErr } = await supabase
+      .from("ai_flows")
+      .select("id, definition")
+      .in("id", flowIds);
+    if (flowsErr) {
+      console.error(
+        "customer_called: lead-pursuit lookup failed, pausing all due runs",
+        flowsErr
+      );
+    } else {
+      for (const row of (flows ?? []) as Array<{ id: string; definition: unknown }>) {
+        const steps = (row.definition as { steps?: unknown } | null)?.steps;
+        if (Array.isArray(steps)) {
+          pursuitByFlow.set(row.id, flowIsLeadPursuit(row.definition as AiFlowDefinition));
+        }
+      }
+    }
+  }
+  const scoped = due.filter((r) => {
+    if (typeof r.flow_id !== "string" || !r.flow_id) return true;
+    return pursuitByFlow.get(r.flow_id) !== false;
+  });
+  if (scoped.length === 0) return 0;
   // Per-run update, not one bulk `.in("id", ...)`: the stamp is a run-level
   // var merged into that run's own context, and a bulk update cannot carry
   // a different context per row. The stamp is what stops the run sending
   // when it wakes hours later; the deferral alone only delays it.
+  //
+  // The update is revision-guarded (like the SMS-reply resume and the
+  // wait resume above): it writes the WHOLE context, so without the guard
+  // a worker that claimed, stepped and re-queued the run in between would
+  // have its newer context overwritten, including RESUME_STEP_ID_VAR, and
+  // a lead text could repeat. On a lost race the run is re-read once and
+  // the stamp re-applied against the fresh revision; a second loss means
+  // the run moved on, leave it alone.
   const calledAtIso = new Date(nowMs).toISOString();
+  const applyDefer = async (
+    id: string,
+    revision: number,
+    context: Record<string, unknown>
+  ): Promise<boolean> => {
+    const { data: updated, error: updErr } = await supabase
+      .from("ai_flow_runs")
+      .update({
+        earliest_claim_at: resumeIso,
+        context,
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", id)
+      .eq("status", "queued")
+      .eq("revision", revision)
+      .select("id");
+    if (updErr) {
+      console.error("customer_called: queued defer", updErr);
+      return false;
+    }
+    return (updated ?? []).length > 0;
+  };
   let deferred = 0;
-  for (const run of due) {
+  for (const run of scoped) {
     const prevVars =
       run.context?.vars && typeof run.context.vars === "object"
         ? (run.context.vars as Record<string, unknown>)
         : {};
     const nextContext = {
       ...(run.context ?? {}),
-      vars: { ...prevVars, [CUSTOMER_CALLED_AT_VAR]: calledAtIso }
+      vars: {
+        ...prevVars,
+        [CUSTOMER_CALLED_AT_VAR]: calledAtIso,
+        [CUSTOMER_CALLED_FROM_VAR]: caller
+      }
     };
-    const { data: updated, error: updErr } = await supabase
-      .from("ai_flow_runs")
-      .update({
-        earliest_claim_at: resumeIso,
-        context: nextContext,
-        updated_at: new Date().toISOString()
-      })
-      .eq("id", run.id)
-      .eq("status", "queued")
-      .select("id");
-    if (updErr) {
-      console.error("customer_called: queued defer", updErr);
+    if (await applyDefer(run.id, run.revision, nextContext)) {
+      deferred += 1;
       continue;
     }
-    if ((updated ?? []).length > 0) deferred += 1;
+    const { data: fresh, error: freshErr } = await supabase
+      .from("ai_flow_runs")
+      .select("id, context, earliest_claim_at, revision, status")
+      .eq("id", run.id)
+      .maybeSingle();
+    if (freshErr) {
+      console.error("customer_called: queued defer re-read", freshErr);
+      continue;
+    }
+    const freshRow = fresh as {
+      id: string;
+      context: Record<string, unknown> | null;
+      earliest_claim_at: string | null;
+      revision: number;
+      status: string;
+    } | null;
+    if (!freshRow || freshRow.status !== "queued") continue;
+    if (freshRow.earliest_claim_at !== null && freshRow.earliest_claim_at >= resumeIso) continue;
+    const freshVars =
+      freshRow.context?.vars && typeof freshRow.context.vars === "object"
+        ? (freshRow.context.vars as Record<string, unknown>)
+        : {};
+    const freshContext = {
+      ...(freshRow.context ?? {}),
+      vars: {
+        ...freshVars,
+        [CUSTOMER_CALLED_AT_VAR]: calledAtIso,
+        [CUSTOMER_CALLED_FROM_VAR]: caller
+      }
+    };
+    if (await applyDefer(freshRow.id, freshRow.revision, freshContext)) deferred += 1;
   }
   return deferred;
 }

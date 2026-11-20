@@ -32,7 +32,8 @@ describe("owner summary: exactly one per finished call", () => {
       "fallbackOwnerSummary",
       "ownerSummaryAlreadyHandled",
       "ownerSummaryIdempotencyKey",
-      "recordOwnerSummarySent"
+      "recordOwnerSummarySent",
+      "releaseOwnerSummary"
     ]) {
       expect(index).toContain(name);
     }
@@ -75,5 +76,20 @@ describe("owner summary: exactly one per finished call", () => {
     // fired inside the delivery path.
     const cappedBranch = fn.slice(fn.indexOf("if (res.capped) {"), fn.indexOf("} else if (!res.ok) {"));
     expect(cappedBranch).not.toContain("fallbackOwnerSummary");
+  });
+
+  it("releases the in-process claim when the fallback post itself fails (D5)", () => {
+    // The durable check treats that row as not handled, so a later close
+    // event may retry. The in-process claim must not block it in this
+    // process either, or the retry would stop at the duplicate-close
+    // skip. The release lives in the non-cap failure branch, next to the
+    // fallback call, and only on post_failed: a delivered fallback keeps
+    // the claim, so the retry cannot email the summary twice.
+    const fallbackAt = fn.indexOf('if (fallbackResult === "post_failed") {');
+    expect(fallbackAt).toBeGreaterThan(-1);
+    const releaseSlice = fn.slice(fallbackAt, fallbackAt + 600);
+    expect(releaseSlice).toContain("releaseOwnerSummary(summaryKey);");
+    const failedAt = fn.indexOf("} else if (!res.ok) {");
+    expect(fallbackAt).toBeGreaterThan(failedAt);
   });
 });

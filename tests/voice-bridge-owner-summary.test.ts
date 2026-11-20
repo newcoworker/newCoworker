@@ -21,7 +21,8 @@ import {
   fallbackOwnerSummary,
   ownerSummaryAlreadyHandled,
   ownerSummaryIdempotencyKey,
-  recordOwnerSummarySent
+  recordOwnerSummarySent,
+  releaseOwnerSummary
 } from "../vps/voice-bridge/src/owner-summary";
 
 type Row = Record<string, unknown>;
@@ -116,6 +117,21 @@ describe("claimOwnerSummary (in-process)", () => {
     expect(claimOwnerSummary(key)).toBe(true);
     expect(claimOwnerSummary(key)).toBe(false);
     // A different recipient is a different summary, not a duplicate.
+    expect(claimOwnerSummary(ownerSummaryIdempotencyKey(CALL, OTHER))).toBe(true);
+  });
+
+  it("release lets a later close event for the same call retry (D5)", () => {
+    // The durable check already treats a FAILED row whose fallback post
+    // itself failed as not handled, so the in-process claim must not
+    // block the retry either: the owner got nothing, and the retry would
+    // otherwise stop at the duplicate-close skip in this process.
+    const key = ownerSummaryIdempotencyKey(CALL, OWNER);
+    expect(claimOwnerSummary(key)).toBe(true);
+    expect(claimOwnerSummary(key)).toBe(false);
+    releaseOwnerSummary(key);
+    expect(claimOwnerSummary(key)).toBe(true);
+    // Releasing a key that was never claimed is a no-op, not an error.
+    releaseOwnerSummary(ownerSummaryIdempotencyKey(CALL, OTHER));
     expect(claimOwnerSummary(ownerSummaryIdempotencyKey(CALL, OTHER))).toBe(true);
   });
 });

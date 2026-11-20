@@ -22,6 +22,9 @@
  *      may retry. (Two processes racing the check before either writes is
  *      still possible in theory; the bridge runs one process per call, and
  *      the in-process claim covers the realistic duplicate-close shape.)
+ *      The in-process claim is released on that same outcome
+ *      (`releaseOwnerSummary`): the durable check allows the retry, so
+ *      the claim must not block it in this process either.
  *
  * On any NON-cap send failure the summary falls back to the notifications
  * function as an `owner_notify_fallback` record (`fallbackOwnerSummary`),
@@ -88,6 +91,17 @@ export function claimOwnerSummary(key: string): boolean {
 /** Test hook: reset the in-process claim set between cases. */
 export function __clearClaimedOwnerSummaryKeys(): void {
   claimedOwnerSummaryKeys.clear();
+}
+
+/**
+ * Release an in-process claim, so a later close event for the same call
+ * may retry the summary. Called only when the fallback post itself
+ * failed: the owner got nothing, and the durable check already treats
+ * that row as not handled, so holding the claim would contradict it
+ * and the retry would stop at the duplicate-close skip in this process.
+ */
+export function releaseOwnerSummary(key: string): void {
+  claimedOwnerSummaryKeys.delete(key);
 }
 
 type SystemLogRow = {

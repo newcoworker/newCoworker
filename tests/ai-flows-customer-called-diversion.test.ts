@@ -113,6 +113,26 @@ describe("customer-called diversion: run-level gate", () => {
     // lead: an owner alert down the send_sms path must pass through.
     expect(fn).toContain("leadPhoneFromVars(scope.vars)");
     expect(fn).toContain("normalizeE164(to)");
+    // D1: the lead's number is read from every place it can wear, not
+    // just the extracted lead_phone var. An SMS-triggered flow texting
+    // {{trigger.from}} has no lead_phone at send time, so the stamp, the
+    // trigger sender, and the number the run is waiting on all count.
+    expect(fn).toContain("CUSTOMER_CALLED_FROM_VAR");
+    expect(fn).toContain("scope.trigger.from");
+    expect(fn).toContain("waiting_reply");
+  });
+
+  it("share_document is lead-facing on its own recipient (D3)", () => {
+    const fnStart = worker.indexOf("async function isLeadFacingStep");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
+    const fn = worker.slice(fnStart, fnEnd);
+    expect(fn).toContain('case "share_document":');
+    // The minted link reaches the lead by SMS or email, so the same
+    // positively-the-lead rule applies on the step's own `to`, resolved
+    // by channel: a phone for via "sms" (the default), an email for via
+    // "email".
+    expect(fn).toContain('step.via === "email" ? isLeadEmail(to) : isLeadPhone(to)');
   });
 });
 
@@ -156,5 +176,17 @@ describe("customer-called diversion: shared core", () => {
     expect(core).toContain("ai_flow_customer_called_owner_alert_failed");
     expect(core).toContain('event: "ai_flow_customer_called_owner_alert_failed"');
     expect(core).toContain('status: "done"');
+  });
+
+  it("a notified:null owner alert is recorded like a throw, except a cooldown skip (D4)", () => {
+    // notify_owner returns ok with { notified: null } when there is no
+    // forwarding number and the email post failed, or when no messaging
+    // profile resolved. Without the row the diversion would stamp the
+    // run alerted and the owner would never know the alert never landed.
+    // A cooldown skip is not a failure: an alert already went out
+    // inside the window, so the owner was reached.
+    expect(core).toContain("recordOwnerAlertFailed");
+    expect(core).toContain('(outcome.result?.notified as unknown) == null');
+    expect(core).toContain('outcome.result?.skipped !== "cooldown"');
   });
 });

@@ -2,13 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CUSTOMER_CALLED_AT_VAR,
   CUSTOMER_CALLED_DEFER_MINUTES,
+  CUSTOMER_CALLED_FROM_VAR,
   CUSTOMER_CALLED_SENTINEL,
   CUSTOMER_CALLED_TAG,
   customerCalledBranchVars,
   flowHandlesCustomerCalled,
+  flowIsLeadPursuit,
   isCustomerCalledRun,
   pauseLeadAutomationOnCall
 } from "../supabase/functions/_shared/ai_flows/customer_called";
+import { RESUME_STEP_ID_VAR } from "../supabase/functions/_shared/ai_flows/branching";
 import type { AiFlowDefinition, FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 /**
@@ -103,6 +106,7 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(firstUpdate.status).toBe("queued");
     expect(ctx1.vars.reply_text).toBe(CUSTOMER_CALLED_SENTINEL);
     expect(ctx1.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    expect(ctx1.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
     expect(ctx1.vars.lead_phone).toBe(CALLER);
     expect(ctx1.waiting_reply.result).toBe(CUSTOMER_CALLED_SENTINEL);
 
@@ -114,6 +118,7 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(ctx2.vars.answer).toBe(CUSTOMER_CALLED_SENTINEL);
     expect(ctx2.vars.__waited_w1).toBe("1");
     expect(ctx2.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    expect(ctx2.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
   });
 
   it("defers only the caller's queued runs that would wake sooner, then tags the contact", async () => {
@@ -156,6 +161,7 @@ describe("pauseLeadAutomationOnCall", () => {
       expect(args.earliest_claim_at).toBe(resumeIso);
       const ctx = args.context as { vars: Record<string, unknown> };
       expect(ctx.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+      expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
     }
     // q1 keeps its existing vars under the stamp; q2 starts from empty.
     const q1Ctx = (deferUpdates[0].args[0] as Record<string, unknown>).context as {
@@ -224,6 +230,232 @@ describe("pauseLeadAutomationOnCall", () => {
     );
     expect(resumeUpdate).toBeDefined();
     expect("earliest_claim_at" in (resumeUpdate!.args[0] as Record<string, unknown>)).toBe(false);
+  });
+
+  it("revision race: a lost defer re-reads once and re-applies against the fresh context (D2)", async () => {
+    // The defer writes the WHOLE context, so without the revision guard a
+    // worker that claimed, stepped and re-queued the run in between would
+    // have its newer context overwritten, including RESUME_STEP_ID_VAR,
+    // and a lead text could repeat. The first update loses the race (0
+    // rows), the re-read returns the worker's newer context, and the
+    // second update carries THAT context forward at the fresh revision.
+    const { db, calls } = makeDb([
+      {
+        data: [
+          {
+            id: "q1",
+            flow_id: "f1",
+            context: {
+              vars: { lead_phone: CALLER, [RESUME_STEP_ID_VAR]: "s_nudge", step_marker: "old" }
+            },
+            earliest_claim_at: null,
+            revision: 5
+          }
+        ],
+        error: null
+      },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps: [
+                { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+              ]
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null }, // first defer update loses the revision race
+      {
+        data: {
+          id: "q1",
+          context: {
+            vars: {
+              lead_phone: CALLER,
+              [RESUME_STEP_ID_VAR]: "s_nudge",
+              step_marker: "new",
+              fresh_var: "kept"
+            }
+          },
+          earliest_claim_at: null,
+          revision: 6,
+          status: "queued"
+        },
+        error: null
+      },
+      { data: [{ id: "q1" }], error: null }, // re-applied update lands
+      { data: [], error: null }, // no parked waits
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
+
+    // Both attempts are revision-guarded, the second at the fresh revision.
+    const revisionEqs = calls.filter(
+      (c) => c.name === "eq" && c.args[0] === "revision" && c.table === "ai_flow_runs"
+    );
+    expect(revisionEqs.map((c) => c.args[1])).toEqual([5, 6]);
+    // The re-read happened (one maybeSingle on the run row).
+    expect(calls.filter((c) => c.name === "maybeSingle" && c.table === "ai_flow_runs")).toHaveLength(1);
+
+    const runUpdates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(runUpdates).toHaveLength(2);
+    // The second update carries the FRESH context, not the stale one: the
+    // worker's newer marker and vars survive, and the stamp lands on top.
+    const secondCtx = (runUpdates[1].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(secondCtx.vars.step_marker).toBe("new");
+    expect(secondCtx.vars.fresh_var).toBe("kept");
+    expect(secondCtx.vars[RESUME_STEP_ID_VAR]).toBe("s_nudge");
+    expect(secondCtx.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    expect(secondCtx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
+  });
+
+  it("revision race: gives up when the re-read shows the run moved on (D2)", async () => {
+    const pursuitFlow = (id: string) => ({
+      id,
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }]
+      }
+    });
+    // The run left queued between the scan and the update: no second
+    // update, no defer counted, no tag (nothing was paused).
+    const movedOn = makeDb([
+      {
+        data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
+        error: null
+      },
+      { data: [pursuitFlow("f1")], error: null },
+      { data: [], error: null }, // first defer update loses the race
+      {
+        data: { id: "q1", context: { vars: {} }, earliest_claim_at: null, revision: 6, status: "done" },
+        error: null
+      },
+      { data: [], error: null } // no parked waits
+    ]);
+    const res = await pauseLeadAutomationOnCall(movedOn.db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    expect(
+      movedOn.calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs")
+    ).toHaveLength(1);
+
+    // The run already sleeps past the window on re-read: same give-up.
+    const pastWindow = makeDb([
+      {
+        data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
+        error: null
+      },
+      { data: [pursuitFlow("f1")], error: null },
+      { data: [], error: null }, // first defer update loses the race
+      {
+        data: {
+          id: "q1",
+          context: { vars: {} },
+          earliest_claim_at: new Date(NOW + 10 * 60 * 60_000).toISOString(),
+          revision: 6,
+          status: "queued"
+        },
+        error: null
+      },
+      { data: [], error: null } // no parked waits
+    ]);
+    expect(await pauseLeadAutomationOnCall(pastWindow.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 0,
+      tagged: false
+    });
+    expect(
+      pastWindow.calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs")
+    ).toHaveLength(1);
+  });
+
+  it("lead-pursuit scope: a non-lead-pursuit queued run is left alone, a lead-pursuit one is stamped (D1)", async () => {
+    const sendOnlyFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
+      }
+    };
+    // The flow never chases the lead (no wait, no call): no defer, no
+    // stamp, no tag. The run keeps its resume time and its vars.
+    const { db, calls } = makeDb([
+      {
+        data: [{ id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }],
+        error: null
+      },
+      { data: [sendOnlyFlow], error: null },
+      { data: [], error: null } // no parked waits
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    expect(calls.some((c) => c.name === "update" && c.table === "ai_flow_runs")).toBe(false);
+    expect(calls.some((c) => c.table === "contacts")).toBe(false);
+  });
+
+  it("lead-pursuit scope: lookup failure and missing flow row fail open toward pausing (D1)", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const queuedRow = {
+      id: "q1",
+      flow_id: "f1",
+      context: { vars: { lead_phone: CALLER } },
+      earliest_claim_at: null,
+      revision: 2
+    };
+    // The ai_flows read itself errors: the run is paused anyway, the old
+    // behavior, because a missed stamp is a lead texted mid-call.
+    const lookupErr = makeDb([
+      { data: [queuedRow], error: null },
+      { data: null, error: { message: "flows down" } },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await pauseLeadAutomationOnCall(lookupErr.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 1,
+      tagged: true
+    });
+
+    // The flow row is gone (deleted after the run queued): same fail-open.
+    const missingRow = makeDb([
+      { data: [queuedRow], error: null },
+      { data: [], error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await pauseLeadAutomationOnCall(missingRow.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 1,
+      tagged: true
+    });
+
+    // A row with no flow_id cannot be scoped either: fail open.
+    const noFlowId = makeDb([
+      { data: [{ id: "q1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }], error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await pauseLeadAutomationOnCall(noFlowId.db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 0,
+      deferredRuns: 1,
+      tagged: true
+    });
+    err.mockRestore();
   });
 
   it("skips the defer update entirely when every queued run already sleeps past the window", async () => {
@@ -660,6 +892,103 @@ describe("flowHandlesCustomerCalled", () => {
       flowHandlesCustomerCalled(
         def([{ id: "g", type: "branch" }, null, { id: "s", type: "send_sms", body: "x" }])
       )
+    ).toBe(false);
+  });
+});
+
+/**
+ * The stamp-scope default (NCPO #2290 round 2, D1): the customer-called
+ * stamp lands only on lead-pursuit flows, flows with a wait_for_reply or
+ * a place_ai_call step anywhere in the tree. A send-only flow has no lead
+ * texts to stop, so its queued runs are left alone.
+ */
+describe("flowIsLeadPursuit", () => {
+  const def = (steps: unknown[]): AiFlowDefinition =>
+    ({
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps
+    }) as AiFlowDefinition;
+
+  it("is false for a send-only flow", () => {
+    expect(
+      flowIsLeadPursuit(
+        def([{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }])
+      )
+    ).toBe(false);
+  });
+
+  it("is true for a top-level wait_for_reply or place_ai_call", () => {
+    expect(
+      flowIsLeadPursuit(
+        def([{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }])
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadPursuit(
+        def([{ id: "c", type: "place_ai_call", phoneVar: "lead_phone" }])
+      )
+    ).toBe(true);
+  });
+
+  it("finds the pursuit step nested in a branch arm or an else path", () => {
+    expect(
+      flowIsLeadPursuit(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone" }]
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadPursuit(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              { id: "arm", condition: { var: "intent_1", equals: "declined" }, steps: [] }
+            ],
+            else: [{ id: "c", type: "place_ai_call", phoneVar: "lead_phone" }]
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("is false for a branch whose arms never pursue the lead, and tolerates malformed input", () => {
+    expect(
+      flowIsLeadPursuit(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: [{ id: "alert", type: "notify_owner", message: "Closed" }]
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(flowIsLeadPursuit(def([]))).toBe(false);
+    expect(flowIsLeadPursuit({} as AiFlowDefinition)).toBe(false);
+    expect(
+      flowIsLeadPursuit(def([{ id: "g", type: "branch" }, null, { id: "s", type: "send_sms", body: "x" }]))
     ).toBe(false);
   });
 });

@@ -36,7 +36,8 @@ import {
   fallbackOwnerSummary,
   ownerSummaryAlreadyHandled,
   ownerSummaryIdempotencyKey,
-  recordOwnerSummarySent
+  recordOwnerSummarySent,
+  releaseOwnerSummary
 } from "./owner-summary.js";
 import {
   parseReachLadderConfig,
@@ -1026,7 +1027,7 @@ async function sendIntakeLeadSms(params: {
     // push / dashboard, and the failure is written to system_logs. The
     // cap refusal above is not a failure for this purpose: the
     // once-per-window cap alert already fired inside the delivery path.
-    await fallbackOwnerSummary(supabase, {
+    const fallbackResult = await fallbackOwnerSummary(supabase, {
       businessId,
       callControlId,
       notifyE164,
@@ -1035,6 +1036,13 @@ async function sendIntakeLeadSms(params: {
       notifyUrl: CAP_ALERT_NOTIFY_URL,
       bearer: CAP_ALERT_BEARER
     });
+    if (fallbackResult === "post_failed") {
+      // The owner got nothing, and the durable check treats that row as
+      // not handled so a later close event may retry. Release the
+      // in-process claim too, or the retry would stop at the
+      // duplicate-close skip in this process.
+      releaseOwnerSummary(summaryKey);
+    }
   } else {
     console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
     await recordOwnerSummarySent(supabase, {
