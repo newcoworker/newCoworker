@@ -301,7 +301,7 @@ describe("clinic sheet converge targets the flow by id", () => {
     return { live, liveOwner, builtForLive };
   }
 
-  it("deep-equals the live 2026-11-17 snapshot: builder reproduces live, converge is a no-op", () => {
+  it("deep-equals the live 2026-11-17 snapshot: builder reproduces live, --apply writes no new definition", () => {
     const { live, builtForLive } = loadLiveFixture();
     // The builder now folds in every hand-edited live body: welcome
     // subject and body, call persona, voicemail and context, and all SMS
@@ -313,8 +313,11 @@ describe("clinic sheet converge targets the flow by id", () => {
     expect(builtForLive).toEqual(live);
 
     // With builder and live equal, the converge diff is empty, so --apply
-    // has nothing to refuse and nothing to write: the script skips the
-    // definition update entirely (see diffIsEmpty in the converge script).
+    // has nothing to refuse and no definition to write: the script skips
+    // the definition update entirely (see diffIsEmpty in the converge
+    // script). That no-op is the definition write only: the run still
+    // disables the stock follow-up, relabels phone facts, and records
+    // that it ran.
     const diff = diffAiFlowDefinitions(live, builtForLive);
     expect(diff).toEqual({
       removedStepIds: [],
