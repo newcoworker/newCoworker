@@ -177,6 +177,17 @@ the row, so a later connect would start the switch back on.
   again 2026-09-28 so a Cal.com booking stops outreach and a spoke-but-not-booked
   call still gets a text, then again 2026-09-30 so the booking link is the
   GLP-1 Weight Loss Strategy Call.
+  Since 2026-11-16 the converge targets the live flow by id (`4ad64fd1`,
+  "Partnered Clinic New Patient Outreach (Quinn Call + Text Automations)")
+  and never inserts a flow: a lookup by the old name
+  ("Clinic sheet patient call") misses and the old script inserted a second
+  enabled flow. The dry run prints a definition diff plus the current
+  definition as the rollback copy. The builder reproduces the Weight Loss
+  Champion arm added directly in HQ on 2026-11-16 (folded in per the NCPO
+  review of #2270), and --apply refuses to write when the
+  diff removes any live step or arm, changes the body of one, reorders
+  steps or arms, or changes the trigger, options, or version: fold the
+  live-only edit into the builder first, there is no force flag.
 - `bafitness-fb-lead-calls.ts` installs the Facebook Patient + Clinic Quinn
   call (immediate text, 7 minute reply wait that stops the call on a clear
   decline, then follow-up until booked, declined, or the last note) and
