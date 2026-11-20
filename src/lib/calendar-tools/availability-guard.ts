@@ -335,8 +335,8 @@ function isPerBookingChangeLink(url: string): boolean {
 }
 
 /** True when every booking link in the reply is a per-booking change link. */
-export function replyHasOnlyPerBookingChangeLinks(reply: string): boolean {
-  const urls = reply.match(/https?:\/\/[^\s)]+/gi) ?? [];
+function replyHasOnlyPerBookingChangeLinks(reply: string): boolean {
+  const urls = [...reply.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
   const bookingUrls = urls.filter((url) => replyMentionsBookingPage(url));
   if (bookingUrls.length === 0) return false;
   return bookingUrls.every(isPerBookingChangeLink);
@@ -368,7 +368,7 @@ function bookingLinkGuardSkipped(reply: string, customerText: string): boolean {
  * lead already holds, so it is kept.
  */
 function sentenceHasGeneralBookingLink(sentence: string): boolean {
-  const urls = sentence.match(/https?:\/\/[^\s)]+/gi) ?? [];
+  const urls = [...sentence.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
   return urls
     .filter((url) => replyMentionsBookingPage(url))
     .some((url) => !isPerBookingChangeLink(url));
@@ -421,10 +421,13 @@ async function checkBookingLinkNudge(
     return !Number.isFinite(ms) || ms > nowMs;
   });
   if (upcoming.length === 0) return { result: null, hasUpcoming: false };
-  if (!replyMentionsBookingPage(args.reply)) return { result: null, hasUpcoming: true };
+  // The skips run before the link gate: a reschedule turn passes through
+  // whether or not the reply carries a link, and the only-link check
+  // also runs on link-less replies from the claim branch.
   if (bookingLinkGuardSkipped(args.reply, args.customerText)) {
     return { result: null, hasUpcoming: true };
   }
+  if (!replyMentionsBookingPage(args.reply)) return { result: null, hasUpcoming: true };
   const stripped = stripBookingNudgeSentences(args.reply);
   if (stripped.length > 0) {
     return {

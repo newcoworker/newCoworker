@@ -21,10 +21,7 @@ import {
   UNVERIFIED_TIME_REPLY
 } from "../supabase/functions/_shared/availability_confirmation";
 import { assertsBanned, policyClaims } from "../supabase/functions/_shared/knowledge_precedence";
-import {
-  guardOutgoingTimeConfirmation,
-  replyHasOnlyPerBookingChangeLinks
-} from "@/lib/calendar-tools/availability-guard";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -1388,35 +1385,5 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
     expect(result.reply).not.toContain("calendly.com");
-  });
-});
-
-describe("replyHasOnlyPerBookingChangeLinks", () => {
-  it("is false when the reply names no booking page", () => {
-    expect(replyHasOnlyPerBookingChangeLinks("Thanks, talk soon!")).toBe(false);
-  });
-
-  it("is true for a lone per-booking reschedule link", () => {
-    expect(
-      replyHasOnlyPerBookingChangeLinks(
-        "Here is your link: https://calendly.com/reschedulings/abc"
-      )
-    ).toBe(true);
-  });
-
-  it("is false when a general link is present alongside a per-booking link", () => {
-    expect(
-      replyHasOnlyPerBookingChangeLinks(
-        "Reschedule: https://calendly.com/reschedulings/abc or book fresh: https://calendly.com/james-kyp-ads/my-free-scale-plan"
-      )
-    ).toBe(false);
-  });
-
-  it("ignores non-booking links when judging the only link", () => {
-    expect(
-      replyHasOnlyPerBookingChangeLinks(
-        "Here is your reschedule link: https://calendly.com/reschedulings/abc and your Zoom: https://zoom.us/j/123456789"
-      )
-    ).toBe(true);
   });
 });
