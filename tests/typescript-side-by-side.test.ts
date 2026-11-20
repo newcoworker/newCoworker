@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -26,7 +26,12 @@ import ts from "typescript";
  * When typescript-eslint supports TS 7.1 and the scan helper moves to the
  * new TS 7 API, flip `typescript` back to real TypeScript, drop
  * `@typescript/native`, and delete this file in the same PR. See
- * docs/DEPENDENCY-OVERRIDES.md for the full note.
+ * docs/DEPENDENCY-OVERRIDES.md for the full note. The flip-back is
+ * watched, not just documented: `.github/unpatched-release-watch.json`
+ * has a row for `@typescript/native` (registry lookup against
+ * `typescript`, minRelease 7.1.0) that the Monday watch workflow fires
+ * on, so Dependabot skipping the aliased entries cannot silently strand
+ * the setup. See scripts/unpatched-release-watch.mjs.
  */
 
 const ROOT = join(__dirname, "..");
@@ -87,5 +92,31 @@ describe("TypeScript 7 side-by-side setup", () => {
       tscPath,
       "node_modules/.bin/tsc must resolve into @typescript/native"
     ).toContain("@typescript/native");
+  });
+
+  it("keeps the typescript-estree nightly out of the lockfile", () => {
+    const lock = readJson<Lockfile>(join(ROOT, "package-lock.json"));
+    expect(
+      lock.packages?.[
+        "node_modules/eslint-config-next/node_modules/@typescript/native"
+      ],
+      "the 7.1.0-dev nightly must not come back: typescript-estree 8.61.1 " +
+        "does not declare the optional @typescript/native peer that pulled it in"
+    ).toBeUndefined();
+  });
+
+  it("does not install the typescript-estree nightly", () => {
+    expect(
+      existsSync(
+        join(
+          ROOT,
+          "node_modules",
+          "eslint-config-next",
+          "node_modules",
+          "@typescript"
+        )
+      ),
+      "npm ci must not install the nested @typescript nightly"
+    ).toBe(false);
   });
 });

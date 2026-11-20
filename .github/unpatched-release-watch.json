@@ -1,1 +1,1 @@
-[]
+[{"advisory":"PR #2285","dir":".","minRelease":"7.1.0","package":"@typescript/native","reason":"TS 7.1 ships the API: flip the typescript alias back and drop @typescript/native (PR #2285)","registryPackage":"typescript"}]
