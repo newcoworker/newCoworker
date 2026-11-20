@@ -174,6 +174,7 @@ import {
   coerceOwnerFallbackReply,
   interpretOwnerOperatorResponse,
   ownerOperatorRetryDisposition,
+  OWNER_SMS_OVER_CAP_MESSAGE,
   recordDeferredOwnerAsk,
   shouldQueueOwnerFallback,
   type OwnerOperatorPayload
@@ -2730,6 +2731,20 @@ serve(async (req: Request) => {
             ownerE164: fromE164,
             askText: userText
           });
+        } else if (disposition === "over_cap") {
+          // A later claim of a job the detached platform turn already
+          // refused on the shared AI budget. Answer with the flat
+          // over-budget line instead of falling through to the Rowboat
+          // local model below, which is what produced the nonsense
+          // replies BA Fitness got Nov 13-14. No queue, no "passed on":
+          // the flat line IS the reply. Keep the existing thread binding
+          // untouched, like the operator-reply path below.
+          reply = OWNER_SMS_OVER_CAP_MESSAGE;
+          convId = thread?.rowboat_conversation_id?.trim() || undefined;
+          await telemetryRecord(supabase, "sms_owner_over_cap_flat_reply", {
+            job_id: job.id,
+            business_id: job.business_id
+          });
         } else if (disposition === "run") {
           const operator = await callOwnerOperatorTurn({
             supabase,
@@ -2824,6 +2839,18 @@ serve(async (req: Request) => {
             });
             processed += 1;
             continue;
+          } else if (operator.reason === "over_cap") {
+            // The platform already decided this turn: the shared AI budget
+            // is used up. Answer with the flat over-budget line instead of
+            // falling through to the Rowboat local model below. No queue,
+            // no "passed on": the flat line IS the reply. Keep the existing
+            // thread binding untouched, like the operator-reply path above.
+            reply = OWNER_SMS_OVER_CAP_MESSAGE;
+            convId = thread?.rowboat_conversation_id?.trim() || undefined;
+            await telemetryRecord(supabase, "sms_owner_over_cap_flat_reply", {
+              job_id: job.id,
+              business_id: job.business_id
+            });
           } else if (shouldQueueOwnerFallback(operator.reason)) {
             ownerFallback = true;
             await queueOwnerFallbackAsk(supabase, {
@@ -2834,8 +2861,11 @@ serve(async (req: Request) => {
             });
           }
         }
-        // over_cap falls through to the local model with no queue and no
-        // honesty preamble: that degrade is the designed answer.
+        // over_cap no longer falls through: both over-cap shapes above answer
+        // with the flat budget line. Only a genuine platform failure
+        // (http_error / bad_payload / request_failed) still falls through to
+        // the Rowboat staff persona below, with the ask queued and the
+        // "passed on" honesty preamble.
       }
 
       if (!reply) {

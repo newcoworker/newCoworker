@@ -226,6 +226,7 @@ import {
   type InlineTurnResult
 } from "@/lib/dashboard-chat/inline-turn";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
+import { AI_BUDGET_EXHAUSTED_MESSAGE } from "@/lib/dashboard-chat/routing";
 import {
   listMailCapableConnections,
   resolveCalendarConnection,
@@ -1651,7 +1652,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
   });
 
-  it("routes to the worker WITHOUT an inline attempt when spend is over the cap", async () => {
+  it("refuses over cap WITHOUT an inline attempt or a worker job, storing the flat budget message", async () => {
     vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
       periodStart: "2026-07-01T00:00:00.000Z",
       spendMicros: 10_000_000,
@@ -1661,8 +1662,11 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     });
     const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
     const env = await readEnvelope(res);
-    expect(env.data).toMatchObject({ mode: "worker" });
+    expect(env.data).toMatchObject({ mode: "inline" });
     expect(runInlineChatTurn).not.toHaveBeenCalled();
+    expect(insertChatJob).not.toHaveBeenCalled();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
   });
 
   it("multipart attachment turn: runs inline with the file and marks the stored user message", async () => {
@@ -1713,7 +1717,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(runInlineChatTurn).not.toHaveBeenCalled();
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
-    expect(assistantAppend?.[2]).toContain("monthly AI budget is used up");
+    expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
   });
 
   it("attachment turn whose inline call fails: stores an honest failure reply instead of enqueueing", async () => {

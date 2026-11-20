@@ -1116,11 +1116,9 @@ export async function handleDashboardChatPost(
       apiKeyPresent,
       spend
     });
-    // Non-cap worker routing means the PRIMARY path is unavailable. The
-    // event itself is emitted after the fall-through job is queued below
-    // (fallbackReason), so an attachment turn that refuses instead, or an
-    // enqueue that throws, never logs a hand-off that did not happen.
-    // Over-cap worker routing is expected and stays silent.
+    // Worker routing here only ever means the PRIMARY path is unavailable
+    // (no API key): over-cap turns refuse at the route instead, so make a
+    // worker routing loud.
     if (route.kind === "worker" && !apiKeyPresent) {
       fallbackReason = "no_api_key";
     }
@@ -1130,8 +1128,9 @@ export async function handleDashboardChatPost(
     // they can retry without losing what they typed. Cheap insurance.
     const userMsg = await appendMessage(thread.id, "user", storedUserMessage);
 
-    // Refusals (attachment turns that can't run inline) are stored like any
-    // assistant reply so the thread stays coherent across devices.
+    // Refusals (over-budget turns, and attachment turns that can't run
+    // inline) are stored like any assistant reply so the thread stays
+    // coherent across devices.
     if (route.kind === "refuse") {
       return await finishInlineTurn({
         businessId: body.businessId,
@@ -1335,14 +1334,15 @@ export async function handleDashboardChatPost(
     // === Worker fallback: enqueue exactly as the pre-inline pipeline ===
     // Both convId and state are gated on hasContinuation rather than
     // blanket forwarded: if the stored convId is "" or whitespace,
-    // hasContinuation is already false. Forwarding "" anyway would have
-    // the worker call Rowboat with an invalid empty conversationId and
-    // fail permanently. (statelessInputMessages is always built now, the
-    // worker prefers it; only the convId/state forwarding is gated.)
-    // NOTE: the worker still decides its own Gemini-vs-local routing at
-    // claim time from live period spend (vps/chat-worker/worker.mjs), the
-    // route check above only decides inline vs worker, and over-cap turns
-    // always land here so the cap lives in exactly one enforcement point.
+    // hasContinuation is already false and statelessInputMessages is null
+    // (no fallback). Forwarding "" anyway would have the worker call
+    // Rowboat with an invalid empty conversationId and fail permanently.
+    // NOTE: the worker still re-checks the spend cap at claim time from
+    // live period spend (vps/chat-worker/worker.mjs) and refuses over-cap
+    // owner turns with the same flat message. That is the backstop for jobs
+    // queued before the fuse tripped (an inline failure demotes here after
+    // the route already passed it): the route refuses fresh over-cap turns,
+    // the worker refuses stale ones.
     const job = await insertChatJob({
       businessId: body.businessId,
       threadId: thread.id,

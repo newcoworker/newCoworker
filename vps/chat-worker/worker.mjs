@@ -153,25 +153,36 @@ const WEBCHAT_LOCAL_AGENT = (process.env.CHAT_WORKER_WEBCHAT_LOCAL_AGENT ?? "Web
 
 // --- Owner-chat spend cap ("runaway fuse") --------------------------------
 // The Gemini-backed OwnerCoworker agent bills per token. We meter estimated
-// per-turn cost into owner_chat_model_spend (period-keyed) and the enqueue
-// route flips jobs to the local Qwen agent once the period cap is hit. This
-// is the ROUTING half: it READS live period spend to decide Gemini vs local.
-// It no longer WRITES spend: exact billed tokens are now metered by the
-// llm-router sidecar (the only component that sees Gemini's real `usage`),
-// which POSTs them to /api/internal/meter-gemini-spend. Metering a chars/4
-// estimate here on top of that would double-count the same turn.
-// The local-agent name MUST match the agent deploy-client.sh seeds for the
-// Qwen fallback; turns on it are $0.
-const OWNER_CHAT_LOCAL_AGENT = (process.env.CHAT_WORKER_OWNER_LOCAL_AGENT ?? "OwnerCoworkerLocal").trim();
+// per-turn cost into owner_chat_model_spend (period-keyed). This is the
+// ROUTING half: it READS live period spend to decide whether the turn may
+// run on Gemini at all. It no longer WRITES spend: exact billed tokens are
+// now metered by the llm-router sidecar (the only component that sees
+// Gemini's real `usage`), which POSTs them to
+// /api/internal/meter-gemini-spend. Metering a chars/4 estimate here on top
+// of that would double-count the same turn.
+//
+// Over cap an owner turn is REFUSED with the flat budget message below,
+// never degraded to the tenant's local model: the local model answered
+// owners with nonsense (BA Fitness, Nov 13-14 2026). The platform route
+// refuses fresh over-cap turns the same way; this worker is the backstop
+// for jobs queued before the fuse tripped. Webchat keeps its own local
+// degrade (customer-facing, unchanged); only the owner path refuses.
+//
+// The flat message is Brian's exact words. Kept in lockstep with the same
+// string in src/lib/dashboard-chat/routing.ts (AI_BUDGET_EXHAUSTED_MESSAGE)
+// and supabase/functions/_shared/owner_sms_fallback.ts
+// (OWNER_SMS_OVER_CAP_MESSAGE): the three runtimes cannot import each
+// other, so the copies must match verbatim.
+const OWNER_CHAT_OVER_CAP_MESSAGE = "Usage reached, please buy more in billing.";
 const OWNER_CHAT_SPEND_CAP_MICROS = intEnv("OWNER_CHAT_SPEND_CAP_MICROS", 10_000_000); // $10 (standard/enterprise)
 // Starter tenants get a lower included AI budget ($5). The cap is derived from
 // the business tier (read from `businesses.tier`, cached) so it stays in lockstep
 // with the platform (src/lib/db/chat-usage.ts) and Edge (_shared/chat_spend_cap.ts)
 // mappings without depending on a per-tenant .env redeploy. Env-tunable base.
 const OWNER_CHAT_SPEND_CAP_MICROS_STARTER = intEnv("OWNER_CHAT_SPEND_CAP_MICROS_STARTER", 5_000_000); // $5
-// Gates the spend-cap ROUTING read (Gemini→local fallback once the period cap
-// is hit). The cap WRITE moved to the llm-router → app meter; this flag stays
-// the on/off switch for the routing behavior. Off ⇒ never downgrade to local.
+// Gates the spend-cap READ that refuses over-cap owner turns. The cap WRITE
+// moved to the llm-router → app meter; this flag stays the on/off switch for
+// the refusal behavior. Off ⇒ never refuse on spend (and never downgrade).
 const OWNER_CHAT_SPEND_METERING_ENABLED =
   (process.env.OWNER_CHAT_SPEND_METERING_ENABLED ?? "true").trim().toLowerCase() !== "false";
 const VERCEL_BASE_URL = (process.env.WORKER_VERCEL_BASE_URL || "").replace(/\/+$/, "");
@@ -635,7 +646,8 @@ async function resolveOwnerChatCap() {
 // real `usage`), which POSTs them to /api/internal/meter-gemini-spend →
 // owner_chat_model_spend. The fuse-tripped owner alert moved there too
 // (src/lib/billing/ai-spend-meter.ts via _shared/cap_alerts.ts). This worker
-// only READS that spend (resolveOwnerChatCap, above) to route Gemini→local.
+// only READS that spend (resolveOwnerChatCap, above) to refuse over-cap
+// owner turns with the flat budget message.
 
 // Fire-and-forget callback to Vercel after a job successfully
 // persists an assistant message. The endpoint runs shouldSummarize +
@@ -1037,24 +1049,20 @@ async function processJob(job) {
     //
     // Spend-cap routing is decided HERE, authoritatively, from LIVE period
     // spend at claim time (not at enqueue): a burst of jobs queued before the
-    // fuse tripped still downgrade once it has, and the cap lives in exactly
+    // fuse tripped still refuses once it has, and the cap lives in exactly
     // one place (this worker + the RPC). Fails open to the Gemini agent on a
     // read error (quality over fuse on a transient DB blip).
     const { overCap } = await resolveOwnerChatCap();
 
-    // No-local-model hosts (kvm1: deploy-client.sh writes
-    // CHAT_WORKER_OWNER_LOCAL_AGENT="") have nothing to downgrade to when
-    // the fuse trips. Silently staying on Gemini would defeat the fuse
-    // (unbounded spend), so REFUSE the turn with an honest reply. The reply
-    // is stored like any assistant message and the job completes normally;
-    // the owner can buy a Gemini credit pack (billing page) or wait for the
-    // period reset: both paths un-trip the fuse automatically.
-    if (overCap && !OWNER_CHAT_LOCAL_AGENT) {
+    // Over cap the turn is REFUSED with the flat budget message, never run
+    // on the local model (and never silently kept on Gemini, which would
+    // defeat the fuse with unbounded spend). The reply is stored like any
+    // assistant message and the job completes normally; the owner can buy a
+    // Gemini credit pack (billing page) or wait for the period reset: both
+    // paths un-trip the fuse automatically.
+    if (overCap) {
       log("warn", "owner_turn_refused_over_cap", { jobId: job.id });
-      const refusal =
-        "Your coworker's monthly AI budget is used up, so replies are paused. " +
-        "They resume automatically when your billing period resets, or add a " +
-        "Gemini credit pack from the Billing page to keep chatting now.";
+      const refusal = OWNER_CHAT_OVER_CAP_MESSAGE;
       const { data: refusalMsg, error: refusalInsertErr } = await sb
         .from("dashboard_chat_messages")
         .insert({ thread_id: job.thread_id, role: "assistant", content: refusal })
@@ -1085,8 +1093,9 @@ async function processJob(job) {
       return;
     }
 
-    const jobStartAgent =
-      overCap && OWNER_CHAT_LOCAL_AGENT ? OWNER_CHAT_LOCAL_AGENT : OWNER_START_AGENT;
+    // Over cap returns above, so every turn that reaches Rowboat here runs
+    // on the Gemini agent.
+    const jobStartAgent = OWNER_START_AGENT;
     // Every owner turn carries its dashboard_chat_jobs id so the rowboat
     // fork can sign it into the tool-call JWT: the webhook scopes the
     // flow-edit gate to this job when two owner chats overlap for one
@@ -1109,11 +1118,12 @@ async function processJob(job) {
     //   meant to eliminate.)
     //
     // So we never resume. Each owner turn is a fresh Rowboat call with an
-    // explicit startAgent (OwnerCoworker = Gemini under cap; OwnerCoworkerLocal
-    // over cap) and no conversationId/state. The enqueue route replays the
-    // rolling summary + recent tail in input_messages every turn, so dropping
-    // Rowboat's server-side state loses no conversational context. The fuller
-    // stateless tail (stateless_input_messages) is preferred when present.
+    // explicit startAgent (OwnerCoworker, the Gemini agent; over-cap turns
+    // refuse above and never reach Rowboat) and no conversationId/state. The
+    // enqueue route replays the rolling summary + recent tail in
+    // input_messages every turn, so dropping Rowboat's server-side state
+    // loses no conversational context. The fuller stateless tail
+    // (stateless_input_messages) is preferred when present.
     const turnMessages = fallbackMessages ?? primaryMessages;
     let result;
     try {
@@ -1136,7 +1146,8 @@ async function processJob(job) {
     }
     const { content, conversationId, state: nextState } = result;
     // We always ran the forced agent (no resume), so metering against
-    // jobStartAgent is exact: Gemini turns meter, local (capped) turns are $0.
+    // jobStartAgent is exact: every owner turn that reaches Rowboat here
+    // runs on the Gemini agent and meters.
     const usedAgent = jobStartAgent;
 
     // === Dashboard email tool ===
@@ -1692,7 +1703,6 @@ async function main() {
     webchatLocalAgent: WEBCHAT_LOCAL_AGENT,
     ownerSpendMetering: OWNER_CHAT_SPEND_METERING_ENABLED ? "on" : "off",
     ownerSpendCapUsd: (OWNER_CHAT_SPEND_CAP_MICROS / 1_000_000).toFixed(2),
-    ownerLocalAgent: OWNER_CHAT_LOCAL_AGENT,
     memoryCapture: MEMORY_CAPTURE_ENABLED && OWNER_APPEND_URL ? "on" : "off",
     memoryCaptureModel: MEMORY_CAPTURE_ENABLED ? MEMORY_CAPTURE_MODEL : undefined,
     memoryCaptureUpstream: MEMORY_CAPTURE_ENABLED
