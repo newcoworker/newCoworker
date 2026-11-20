@@ -1430,13 +1430,17 @@ export async function runInlineChatTurn(
   // look like a slot confirmation. The guard now gets only the owner's
   // message, and a reporting ask skips it outright (see
   // isOwnerAnalyticsAsk): a link-openers report is never a slot claim.
+  // The guard also runs as the owner audience: a pasted staff schedule
+  // never runs the check, and owner chat never fires the "lead accepted
+  // a time" alert (JBB Healthcare, Nov 2026).
   fallback = isOwnerAnalyticsAsk(args.userMessage)
     ? fallback
     : (
         await guardOutgoingTimeConfirmation({
           businessId: args.businessId,
           reply: fallback,
-          customerText: args.userMessage
+          customerText: args.userMessage,
+          audience: "owner"
         })
       ).reply;
   return { ok: true, content: fallback, drafts };

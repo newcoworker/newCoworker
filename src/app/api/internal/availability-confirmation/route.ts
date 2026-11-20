@@ -26,7 +26,11 @@ const bodySchema = z.object({
   // confirmed is not denied by a slot read that cannot see it. Absent or
   // blank means no booking lookup, the previous behavior.
   customerPhone: z.string().trim().max(64).nullish(),
-  customerEmail: z.string().trim().max(254).nullish()
+  customerEmail: z.string().trim().max(254).nullish(),
+  // Who the reply goes to. The box chat worker passes "owner" for
+  // dashboard owner-chat jobs: owner chat never fires the "lead accepted
+  // a time" alert, and a pasted staff schedule never runs the check.
+  audience: z.enum(["lead", "owner"]).nullish()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -41,7 +45,8 @@ export async function POST(request: Request): Promise<Response> {
       customerText: body.customerText,
       timezone: body.timezone ?? undefined,
       ...(body.customerPhone ? { customerPhone: body.customerPhone } : {}),
-      ...(body.customerEmail ? { customerEmail: body.customerEmail } : {})
+      ...(body.customerEmail ? { customerEmail: body.customerEmail } : {}),
+      ...(body.audience ? { audience: body.audience } : {})
     });
     return successResponse(result);
   } catch (err) {

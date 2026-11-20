@@ -57,6 +57,30 @@ type AvailabilityGuardDeps = {
 /** Alert reason when the lead's own booking lookup fails outright. */
 const BOOKING_LOOKUP_FAILED_REASON = "attendee_booking_lookup_failed";
 
+/** A clock with a meridiem marker ("9am", "10:30 PM"). */
+const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/gi;
+/** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
+const SHIFT_RANGE_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b\d{1,2}(?::[0-5]\d)?\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i;
+
+/**
+ * True when an owner turn pastes staff schedules instead of naming one
+ * slot: a shift range, or two or more distinct clocks. A paste names
+ * many times, never the one specific time the check is for (JBB
+ * Healthcare, Nov 2026). A bare "9-5" with no meridiem is not counted:
+ * it also reads as a date range, and the multi-clock rule covers the
+ * usual pasted form.
+ */
+function ownerTurnPastesSchedule(text: string): boolean {
+  if (SHIFT_RANGE_RE.test(text)) return true;
+  const clocks = new Set(
+    (text.match(CLOCK_WITH_MERIDIAN_RE) ?? []).map((clock) =>
+      clock.toLowerCase().replace(/\s+/g, "")
+    )
+  );
+  return clocks.size > 1;
+}
+
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
 const SPEAKER_LINE_RE = /^(?:\[(Visitor|Owner)\]:|Texter:)\s*(.*)$/;
@@ -317,6 +341,13 @@ export async function guardOutgoingTimeConfirmation(
     timezone?: string | null;
     customerPhone?: string | null;
     customerEmail?: string | null;
+    /**
+     * Who the reply goes to. "owner" is dashboard owner chat: the reply
+     * is owner-facing, so a rewrite never fires the "lead accepted a
+     * time" alert, and a pasted staff schedule never runs the check.
+     * Every other caller is lead-facing and defaults to "lead".
+     */
+    audience?: "lead" | "owner";
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
@@ -383,6 +414,17 @@ export async function guardOutgoingTimeConfirmation(
       }
     }
     const result = { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+    logDecision(result, bookingLookup);
+    return result;
+  }
+  // Owner chat is not a lead turn: a pasted staff schedule names many
+  // times, never one specific slot, so the check never runs on it (JBB
+  // Healthcare, Nov 2026). The paste spans lines, so it is read off the
+  // whole message, not just the current turn. A genuine single-clock
+  // operational ask ("Tell Dave that 5pm works for him") still runs
+  // through the check.
+  if (args.audience === "owner" && ownerTurnPastesSchedule(args.customerText)) {
+    const result = { reply: args.reply, rewritten: false, reason: "owner_schedule_paste" };
     logDecision(result, bookingLookup);
     return result;
   }
@@ -456,7 +498,12 @@ export async function guardOutgoingTimeConfirmation(
 }
 
 async function finish(
-  args: { businessId: string; reply: string; customerText: string },
+  args: {
+    businessId: string;
+    reply: string;
+    customerText: string;
+    audience?: "lead" | "owner";
+  },
   now: Date,
   businessTimezone: string | null,
   evidence: AvailabilityEvidence,
@@ -481,12 +528,15 @@ async function finish(
   // happened to name), and a booking lookup failure alerts even when the
   // slot check still passes, so a broken booking read never goes quiet.
   // When both happen, the rewrite reason wins and the failure is logged.
+  // Owner chat never alerts: the "lead accepted a time" alert is about a
+  // lead, and no lead accepted anything in an owner turn (JBB Healthcare,
+  // Nov 2026). The rewrite itself still happens there.
   const alertReason = result.rewritten
     ? result.reason
     : bookingLookupFailed
       ? BOOKING_LOOKUP_FAILED_REASON
       : null;
-  if (alertReason) {
+  if (alertReason && args.audience !== "owner") {
     const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
     try {
       await notify(args.businessId, alertReason);

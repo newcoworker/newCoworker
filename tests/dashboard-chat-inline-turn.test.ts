@@ -2735,3 +2735,27 @@ describe("owner analytics asks skip the customer availability guard (audit stack
     expect(res.content).toContain("booking page");
   });
 });
+
+describe("owner schedule pastes skip the customer availability guard", () => {
+  const REPORT =
+    "Here is who is on this week:\n" +
+    "Ana is on Mon 9am-5pm and Tue 9am-5pm, Ben is on Mon 10am-6pm.\n" +
+    "Book here: https://calendly.com/jbb/intro";
+
+  it("preserves a staff-schedule answer verbatim, with its times and link", async () => {
+    // JBB Healthcare, Nov 2026: pasting staff schedules ran the slot
+    // check on shift bounds and fired a false lead-accepted alert.
+    // A paste is not a lead naming a time.
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage:
+          "[Dashboard] Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?"
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+});

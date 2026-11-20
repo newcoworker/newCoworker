@@ -2,6 +2,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 
 - [Greeting first name](project_greeting_first_name.md) - never split a business-style contact name into a greeting; greetingFirstName, lockstep voice copy
 - [Availability confirmation guard](project_availability_confirmation_guard.md) - never say a time works without a real slot read; a Calendly link is not a hold; business hours are not evidence
+- [Calendar-check regression](project_calendar_check_regression.md) - the check runs only when a specific time is actually being confirmed; a link handover is not a confirmation, a reschedule abandons the earlier ask, owner chat never fires lead-accepted alerts
 - [Booking slot confirmation](project_booking_slot_confirmation.md) - book only the offered slot the person confirmed; default is log-only via booking_slot_guard; voice, SMS, webchat, and Messenger share decideBookedSlot; voice needs a bridge redeploy
 - [Full test coverage requirement](feedback_testing.md) - npx vitest run --coverage must pass at 100%
 - [TDD for PR work](feedback_tdd_for_pr_work.md) - write the failing test first; an export only a test imports is not a test

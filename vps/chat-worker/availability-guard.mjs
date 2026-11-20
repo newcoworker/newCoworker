@@ -20,6 +20,21 @@ const LINK_RE =
 const CLOCK_RE =
   /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b|\b(?:at|by)\s+\d{1,2}\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i;
 
+/** A time the sentence itself identifies: "the/that/this/your time". */
+const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
+
+/** Mirrors the canonical guard's reschedule-intent pattern. */
+const RESCHEDULE_RE =
+  /\breschedule\b|\bre-?book\b|\bmove\s+(?:my|the|our)\s+(?:appointment|booking|meeting|call|session|visit)\b|\bchange\s+(?:my|the)\s+(?:appointment|booking|meeting|time)\b/i;
+
+/** Affirmations that need a clock to name the slot. */
+const AFFIRM_CLOCKED_RE =
+  /\bthat works\b|\byou(?:'re| are) (?:all )?set\b|\bsee you (?:then|at)\b|\b(?:booked|confirmed|scheduled)\b|\blocked in\b|\byou(?:'re| are) booked\b/i;
+
+/** Affirmations that need a clock or a definite time subject. */
+const AFFIRM_TIME_RE =
+  /\bworks for\b|\b(?:is|it's|it is) (?:open|free|available)\b/i;
+
 /** @param {string} text */
 function sentences(text) {
   return text
@@ -54,14 +69,25 @@ export function mightConfirmTime(reply, customerText) {
     break;
   }
   if (!current) current = lines[lines.length - 1] ?? "";
-  const followsUp = /\blink\b|\bbook\b/i.test(current);
+  // A reschedule intent is not a follow-up: the lead is abandoning the
+  // earlier ask for a new time, so the old clock must not name the slot
+  // (Duane, "I will reschedule"). Mirrors the canonical guard.
+  const followsUp = /\blink\b|\bbook\b/i.test(current) && !RESCHEDULE_RE.test(current);
   const namedSource = followsUp ? String(customerText ?? "") : current;
-  const named =
-    CLOCK_RE.test(`${reply}\n${namedSource}`) || /\btime\b/i.test(`${reply}\n${namedSource}`);
+  const combined = `${reply}\n${namedSource}`;
+  const clockNamed = CLOCK_RE.test(combined);
+  // The bare word "time" is not a named clock: "pick a time that works
+  // for you" invites the lead to choose, it confirms no specific time.
+  // A definite time subject ("The time works for James") still counts.
+  const timeNamed = clockNamed || DEFINITE_TIME_RE.test(combined);
   return sentences(reply).some((sentence) => {
     if (sentence.endsWith("?")) return false;
-    if (LINK_RE.test(sentence) && named) return true;
-    return AFFIRM_RE.test(sentence) && named;
+    if (/\bif\b/i.test(sentence) && /\bworks\b/i.test(sentence)) return false;
+    if (/\bthat time works\b|\bthis time works\b/i.test(sentence)) return true;
+    if (LINK_RE.test(sentence) && clockNamed) return true;
+    if (AFFIRM_CLOCKED_RE.test(sentence) && clockNamed) return true;
+    if (AFFIRM_TIME_RE.test(sentence) && timeNamed) return true;
+    return false;
   });
 }
 

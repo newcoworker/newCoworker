@@ -637,8 +637,11 @@ async function resolveOwnerChatCap() {
 /**
  * Ask the platform whether a reply may say a specific time works. Replies
  * that do not agree to a time skip the network. A miss rewrites the reply.
+ * Dashboard owner-chat jobs pass audience "owner": owner chat never fires
+ * the "lead accepted a time" alert, and a pasted staff schedule never
+ * runs the check (JBB Healthcare, Nov 2026).
  */
-async function guardWorkerReply(reply, customerText) {
+async function guardWorkerReply(reply, customerText, audience) {
   if (!mightConfirmTime(reply, customerText)) return reply;
   if (!VERCEL_BASE_URL || !VERCEL_BEARER) {
     log("warn", "availability_guard_unconfigured", {});
@@ -656,7 +659,8 @@ async function guardWorkerReply(reply, customerText) {
       body: JSON.stringify({
         businessId: BUSINESS_ID,
         reply,
-        customerText: customerText || ""
+        customerText: customerText || "",
+        ...(audience ? { audience } : {})
       }),
       signal: ctl.signal
     });
@@ -1127,7 +1131,8 @@ async function processJob(job) {
     });
     const finalContent = await guardWorkerReply(
       emailOutcome.content,
-      customerContextFromMessages(job.input_messages)
+      customerContextFromMessages(job.input_messages),
+      "owner"
     );
 
     // Insert the assistant reply FIRST. Owner-rule persistence happens only

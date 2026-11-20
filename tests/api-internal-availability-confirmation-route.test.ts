@@ -137,4 +137,35 @@ describe("api/internal/availability-confirmation route", () => {
       timezone: "America/Los_Angeles"
     });
   });
+
+  it("forwards the owner audience so owner chat never alerts, and rejects an unknown audience", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "Yes, that time works for the team.",
+      rewritten: false,
+      reason: "not_a_confirmation"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "Yes, that time works for the team.",
+        customerText: "Mon: Ana 9am-5pm",
+        audience: "owner"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "Yes, that time works for the team.",
+      customerText: "Mon: Ana 9am-5pm",
+      timezone: undefined,
+      audience: "owner"
+    });
+    expect(guardOutgoingTimeConfirmation).not.toHaveBeenCalledWith(
+      expect.objectContaining({ audience: "boss" })
+    );
+    expect(
+      (await POST(req({ businessId: BIZ, reply: "hi", customerText: "hi", audience: "boss" })))
+        .status
+    ).toBe(400);
+  });
 });
