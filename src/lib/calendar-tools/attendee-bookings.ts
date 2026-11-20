@@ -38,7 +38,11 @@
  *  - `detail` (the booking-context's shape): ONE listing (email-narrowed
  *    when the email is known, no phone-listing fallback), invitees always
  *    fetched so the result carries the event name and reschedule lineage
- *    (`old_invitee`).
+ *    (`old_invitee`). When the email-narrowed listing finds no match and a
+ *    phone is known, a second un-narrowed listing runs and the same invitee
+ *    scan matches on the SMS-reminder number, so a booking made under a
+ *    different email still counts (Dougie Mckay, KYP: the run knew his phone
+ *    and his current email, the booking carried another address).
  *
  * Failure contract: transport refusals (a null transport response) surface
  * as `{ ok: false, reason: "refused" }`; a missing provider connection as
@@ -334,10 +338,9 @@ async function calendlyListUpcomingForAttendee(
   };
 
   if (mode === "detail") {
-    // ONE listing, email-narrowed when the contact's email is known (no
-    // phone-listing fallback: the booking-context's shape), invitees always
-    // fetched for the name/lineage. Events need a uri AND a start to be
-    // reportable.
+    // ONE listing, email-narrowed when the contact's email is known,
+    // invitees always fetched for the name/lineage. Events need a uri AND
+    // a start to be reportable.
     const params: Record<string, string> = {
       ...listParams,
       count: String(ATTENDEE_BOOKING_EVENT_SCAN)
@@ -358,7 +361,33 @@ async function calendlyListUpcomingForAttendee(
         e.start_time.length > 0
     );
     const match = await scanInvitees(listed);
-    return { ok: true, bookings: match === "no_match" ? [] : [match] };
+    if (match !== "no_match") return { ok: true, bookings: [match] };
+    // Phone fallback: the email-narrowed listing cannot see a booking made
+    // under a different email, so when it finds nothing and a phone is
+    // known, list un-narrowed and match invitees on the SMS-reminder
+    // number instead. Skipped when no email narrowed the first listing
+    // (that listing already was the phone scan) and when no phone is known.
+    // Same shape as the Cal.com adapter's unscoped retry and existence
+    // mode's phone path, sharing the caller's invitee-fetch budget.
+    if (ids.email && ids.phones.some((p) => digitsOf(p).length > 0)) {
+      const phoneRes = await request(businessId, conn, {
+        endpoint: "/scheduled_events",
+        method: "GET",
+        params: { ...listParams, count: String(ATTENDEE_BOOKING_EVENT_SCAN) }
+      });
+      if (!phoneRes) return { ok: false, reason: "refused" };
+      const phoneListed = ((phoneRes.data as { collection?: Array<Partial<ListedCalendlyEvent>> })
+        ?.collection ?? []).filter(
+        (e): e is ListedCalendlyEvent =>
+          typeof e?.uri === "string" &&
+          e.uri.length > 0 &&
+          typeof e.start_time === "string" &&
+          e.start_time.length > 0
+      );
+      const phoneMatch = await scanInvitees(phoneListed);
+      if (phoneMatch !== "no_match") return { ok: true, bookings: [phoneMatch] };
+    }
+    return { ok: true, bookings: [] };
   }
 
   // Existence mode (the precheck's shape).

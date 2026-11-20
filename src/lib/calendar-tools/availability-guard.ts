@@ -18,6 +18,7 @@ import {
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
+  replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   zonedWallToUtc,
   slotsFromUnknown,
@@ -232,6 +233,55 @@ function attendeeIdentifiers(args: {
 }
 
 /**
+ * The booked start rendered business-local with a named zone, so the model
+ * never silently mis-converts it. No zone on file degrades to honest UTC
+ * labeling; an unrecognized zone string falls back to the raw ISO rather
+ * than throwing.
+ */
+function formatBookingStart(startIso: string, timeZone: string | null): string {
+  const zone = (timeZone ?? "").trim() || "UTC";
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short"
+    }).format(new Date(startIso));
+  } catch {
+    return startIso;
+  }
+}
+
+/**
+ * The replacement for a booking-link nudge sent to a lead who already
+ * holds a future booking: acknowledge or confirm the booked time, and
+ * nothing else. No booking link, no nudge to grab a spot.
+ */
+function alreadyBookedLinkReply(
+  booking: UpcomingAttendeeBooking,
+  timeZone: string | null
+): string {
+  const name = (booking.name ?? "").trim();
+  const startMs = Date.parse(booking.startIso);
+  if (Number.isFinite(startMs)) {
+    const when = formatBookingStart(booking.startIso, timeZone);
+    const what = name ? `${name} on ${when}` : `on ${when}`;
+    return (
+      `Looks like you already have a booking: ${what}. ` +
+      "You're all set, let me know if you need to move it."
+    );
+  }
+  const what = name ? ` (${name})` : "";
+  return (
+    `Looks like you already have a booking${what}. ` +
+    "You're all set, let me know if you need to move it."
+  );
+}
+
+/**
  * True when every confirmed instant is the start of one of the lead's own
  * upcoming bookings. A booking with no start cannot prove a time, and a
  * partial match does not pass: confirming two times when only one is
@@ -372,6 +422,61 @@ export async function guardOutgoingTimeConfirmation(
             logDecision(result, bookingLookup);
             return result;
           }
+        } catch (err) {
+          bookingLookupFailed = true;
+          bookingLookup = "failed";
+          logger.warn("availability guard attendee booking lookup failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
+    // A reply that only nudges toward the booking page names no time, so
+    // the slot check below never runs, yet it is still a booking pitch: a
+    // lead who already holds a future booking must not get it (KYP / Duane
+    // Bull, Nov 15 2026: booked, then the SMS coworker sent "grab a quick
+    // spot on James's calendar"). The lookup matches on the texter's phone
+    // (E.164) as well as the email, so a booking under a different email
+    // still counts (Dougie Mckay). A failed lookup fails open to the reply,
+    // exactly like the preamble: an outage must not silence booking links
+    // for every other lead. A hit rewrites to an acknowledgement of the
+    // booked time with no link and no team alert: the guard worked, nobody
+    // needs to follow up.
+    if (replyMentionsBookingPage(args.reply)) {
+      const linkIdentifiers = attendeeIdentifiers(args);
+      if (linkIdentifiers) {
+        const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+        try {
+          const bookings = await lookup(args.businessId, linkIdentifiers);
+          const nowMs = (args.now ?? new Date()).getTime();
+          const upcoming = bookings.filter((booking) => {
+            const ms = Date.parse(booking.startIso);
+            return !Number.isFinite(ms) || ms > nowMs;
+          });
+          if (upcoming.length > 0) {
+            const timed = upcoming
+              .filter((booking) => Number.isFinite(Date.parse(booking.startIso)))
+              .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+            const first = timed[0] ?? upcoming[0]!;
+            let zone = args.timezone ?? null;
+            if (args.timezone === undefined) {
+              try {
+                const load = deps?.businessTimezone ?? getBusinessTimezone;
+                zone = await load(args.businessId);
+              } catch {
+                zone = null;
+              }
+            }
+            const result = {
+              reply: alreadyBookedLinkReply(first, zone),
+              rewritten: true,
+              reason: "already_booked_link_removed"
+            };
+            logDecision(result, "matched");
+            return result;
+          }
+          bookingLookup = "none";
         } catch (err) {
           bookingLookupFailed = true;
           bookingLookup = "failed";

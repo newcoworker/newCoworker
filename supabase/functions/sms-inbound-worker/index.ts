@@ -444,9 +444,15 @@ function unverifiedSmsReply(
 }
 
 /**
- * Recheck a reply that agrees to a specific time. Cached resends do not
- * call this: the text was guarded before it was cached. A platform miss
- * rewrites the reply rather than sending the confirmation.
+ * Recheck a reply that agrees to a specific time, or that nudges the lead
+ * toward the booking page. Cached resends do not call this: the text was
+ * guarded before it was cached. A platform miss rewrites a time
+ * confirmation rather than sending it; a booking-link nudge passes
+ * through unchanged when the guard cannot be reached, because the guard
+ * itself fails open on a lookup miss (a pure link names no time, so the
+ * unverified rewrite has nothing to rewrite it to). A booking-page reply
+ * with no lead phone to check against (owner turns) skips the route
+ * entirely: there is no identity to look up.
  */
 async function guardSmsReply(args: {
   businessId: string;
@@ -458,7 +464,11 @@ async function guardSmsReply(args: {
   // where the sender is the owner, not the lead.
   customerPhone?: string;
 }): Promise<string> {
-  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) return args.reply;
+  const mentionsBookingPage = replyMentionsBookingPage(args.reply);
+  const needsRoute =
+    replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    (mentionsBookingPage && Boolean(args.customerPhone?.trim()));
+  if (!needsRoute) return args.reply;
   const base = platformBaseUrl();
   const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
   if (!base || !secret) return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
