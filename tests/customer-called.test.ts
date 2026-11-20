@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CUSTOMER_CALLED_AT_VAR,
   CUSTOMER_CALLED_DEFER_MINUTES,
   CUSTOMER_CALLED_SENTINEL,
   CUSTOMER_CALLED_TAG,
   customerCalledBranchVars,
+  flowHandlesCustomerCalled,
+  isCustomerCalledRun,
   pauseLeadAutomationOnCall
 } from "../supabase/functions/_shared/ai_flows/customer_called";
-import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+import type { AiFlowDefinition, FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 /**
  * "Customer Called" pause: a lead who phones in must stop receiving automated
@@ -68,6 +71,7 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("resumes parked waits with the sentinel (default + custom saveAs, marker stamped)", async () => {
     const { db, calls } = makeDb([
+      { data: [], error: null }, // queued defer runs FIRST (see pauseLeadAutomationOnCall): none
       {
         data: [
           { id: "r1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 },
@@ -81,7 +85,6 @@ describe("pauseLeadAutomationOnCall", () => {
       },
       { data: [{ id: "r1" }], error: null }, // r1 resume landed
       { data: [], error: null }, // r2 lost the revision race
-      { data: [], error: null }, // queued defer: none
       // resumed > 0 → contact tag path
       { data: { id: "c1", tags: [] }, error: null },
       { data: null, error: null } // tag update
@@ -89,7 +92,8 @@ describe("pauseLeadAutomationOnCall", () => {
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 1, deferredRuns: 0, tagged: true });
 
-    // r1: default saveAs (reply_text), existing vars preserved.
+    // r1: default saveAs (reply_text), existing vars preserved, and the
+    // run-level stamp alongside the sentinel (the worker gate reads it).
     const firstUpdate = calls.filter((c) => c.name === "update")[0]
       .args[0] as Record<string, unknown>;
     const ctx1 = firstUpdate.context as {
@@ -98,34 +102,39 @@ describe("pauseLeadAutomationOnCall", () => {
     };
     expect(firstUpdate.status).toBe("queued");
     expect(ctx1.vars.reply_text).toBe(CUSTOMER_CALLED_SENTINEL);
+    expect(ctx1.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
     expect(ctx1.vars.lead_phone).toBe(CALLER);
     expect(ctx1.waiting_reply.result).toBe(CUSTOMER_CALLED_SENTINEL);
 
-    // r2: custom saveAs + per-step marker stamped alongside.
+    // r2: custom saveAs + per-step marker stamped alongside, plus the
+    // run-level stamp.
     const secondUpdate = calls.filter((c) => c.name === "update")[1]
       .args[0] as Record<string, unknown>;
     const ctx2 = secondUpdate.context as { vars: Record<string, unknown> };
     expect(ctx2.vars.answer).toBe(CUSTOMER_CALLED_SENTINEL);
     expect(ctx2.vars.__waited_w1).toBe("1");
+    expect(ctx2.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
   });
 
   it("defers only the caller's queued runs that would wake sooner, then tags the contact", async () => {
     const resumeIso = new Date(NOW + CUSTOMER_CALLED_DEFER_MINUTES * 60_000).toISOString();
     const { db, calls } = makeDb([
-      { data: [], error: null }, // no parked waits
       {
-        // Queued lookup: q1 (never deferred) and q2 (wakes sooner) get pushed;
-        // q3 already sleeps PAST the window and must keep its later time.
+        // Queued lookup runs FIRST: q1 (never deferred) and q2 (wakes sooner)
+        // get pushed; q3 already sleeps PAST the window and must keep its
+        // later time.
         data: [
-          { id: "q1", earliest_claim_at: null },
-          { id: "q2", earliest_claim_at: new Date(NOW + 10 * 60_000).toISOString() },
-          { id: "q3", earliest_claim_at: new Date(NOW + 10 * 60 * 60_000).toISOString() }
+          { id: "q1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null },
+          { id: "q2", context: { vars: {} }, earliest_claim_at: new Date(NOW + 10 * 60_000).toISOString() },
+          { id: "q3", context: null, earliest_claim_at: new Date(NOW + 10 * 60 * 60_000).toISOString() }
         ],
         error: null
       },
-      { data: [{ id: "q1" }, { id: "q2" }], error: null }, // defer update
+      { data: [{ id: "q1" }], error: null }, // q1 defer update landed
+      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
+      { data: [], error: null }, // no parked waits
       { data: { id: "c1", tags: ["New Lead"] }, error: null },
-      { data: null, error: null }
+      { data: null, error: null } // tag update
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 2, tagged: true });
@@ -137,10 +146,24 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(ors).toHaveLength(1);
     expect(String(ors[0].args[0])).toContain("context->trigger->>from");
     expect(String(ors[0].args[0])).toContain("lead_phone");
-    const inCall = calls.find((c) => c.name === "in");
-    expect(inCall!.args).toEqual(["id", ["q1", "q2"]]);
-    const deferUpdate = calls.find((c) => c.name === "update" && c.table === "ai_flow_runs");
-    expect((deferUpdate!.args[0] as Record<string, unknown>).earliest_claim_at).toBe(resumeIso);
+    // Per-run updates (not one bulk `.in("id", ...)`): each run's context
+    // carries its own vars, so the stamp cannot ride a bulk update.
+    expect(calls.some((c) => c.name === "in")).toBe(false);
+    const deferUpdates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(deferUpdates).toHaveLength(2);
+    for (const update of deferUpdates) {
+      const args = update.args[0] as Record<string, unknown>;
+      expect(args.earliest_claim_at).toBe(resumeIso);
+      const ctx = args.context as { vars: Record<string, unknown> };
+      expect(ctx.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    }
+    // q1 keeps its existing vars under the stamp; q2 starts from empty.
+    const q1Ctx = (deferUpdates[0].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(q1Ctx.vars.lead_phone).toBe(CALLER);
+    // q3 was never touched: no third update.
+    expect(calls.filter((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q3")).toHaveLength(0);
 
     const tagUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update")[0];
     expect((tagUpdate.args[0] as Record<string, unknown>).tags).toEqual([
@@ -149,23 +172,77 @@ describe("pauseLeadAutomationOnCall", () => {
     ]);
   });
 
+  it("defers before it resumes, so a just-woken wait is never re-deferred (CI: itest (i)/(ii) parked queued)", async () => {
+    // The resume flips a parked wait back to "queued", and the defer scan
+    // matches queued runs by lead phone. If the resume ran first, the defer
+    // would push the run it just woke out by CUSTOMER_CALLED_DEFER_MINUTES
+    // and the worker could not claim it until then, so the diversion and
+    // the owner alert would arrive two hours late. The defer must run
+    // first; the resumed run keeps a null earliest_claim_at and is
+    // claimable on the next tick.
+    const resumeIso = new Date(NOW + CUSTOMER_CALLED_DEFER_MINUTES * 60_000).toISOString();
+    const { db, calls } = makeDb([
+      {
+        data: [{ id: "q1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null }],
+        error: null
+      },
+      { data: [{ id: "q1" }], error: null }, // q1 defer update landed
+      {
+        data: [
+          { id: "r1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }, // r1 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 1, deferredRuns: 1, tagged: true });
+
+    // The defer's queued scan precedes the resume's awaiting_reply scan.
+    const queuedScan = calls.findIndex(
+      (c) => c.name === "eq" && c.args[0] === "status" && c.args[1] === "queued"
+    );
+    const waitScan = calls.findIndex(
+      (c) => c.name === "eq" && c.args[0] === "status" && c.args[1] === "awaiting_reply"
+    );
+    expect(queuedScan).toBeGreaterThanOrEqual(0);
+    expect(waitScan).toBeGreaterThanOrEqual(0);
+    expect(queuedScan).toBeLessThan(waitScan);
+
+    // The defer update pushes q1 out; the resume update carries no
+    // earliest_claim_at, so r1 is claimable immediately.
+    const runUpdates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(runUpdates).toHaveLength(2);
+    const deferUpdate = runUpdates.find(
+      (c) => (c.args[0] as Record<string, unknown>).earliest_claim_at === resumeIso
+    );
+    expect(deferUpdate).toBeDefined();
+    const resumeUpdate = runUpdates.find(
+      (c) => (c.args[0] as Record<string, unknown>).status === "queued"
+    );
+    expect(resumeUpdate).toBeDefined();
+    expect("earliest_claim_at" in (resumeUpdate!.args[0] as Record<string, unknown>)).toBe(false);
+  });
+
   it("skips the defer update entirely when every queued run already sleeps past the window", async () => {
     const { db, calls } = makeDb([
-      { data: [], error: null },
       {
-        data: [{ id: "q1", earliest_claim_at: new Date(NOW + 24 * 60 * 60_000).toISOString() }],
+        data: [{ id: "q1", context: { vars: {} }, earliest_claim_at: new Date(NOW + 24 * 60 * 60_000).toISOString() }],
         error: null
-      }
+      },
+      { data: [], error: null } // no parked waits
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
-    expect(calls.some((c) => c.name === "in")).toBe(false);
+    expect(calls.some((c) => c.name === "update" && c.table === "ai_flow_runs")).toBe(false);
   });
 
   it("treats null data pages as empty (lookup, resume, defer)", async () => {
     const nullLookup = makeDb([
-      { data: null, error: null }, // waits lookup returns null
-      { data: null, error: null } // defer returns null
+      { data: null, error: null }, // defer returns null
+      { data: null, error: null } // waits lookup returns null
     ]);
     expect(await pauseLeadAutomationOnCall(nullLookup.db, BIZ, CALLER, NOW)).toEqual({
       resumedWaits: 0,
@@ -174,9 +251,9 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const nullResume = makeDb([
+      { data: null, error: null }, // defer returns null
       { data: [{ id: "r1", context: null, revision: 1 }], error: null },
-      { data: null, error: null }, // resume update returns null data
-      { data: null, error: null }
+      { data: null, error: null } // resume update returns null data
     ]);
     expect(await pauseLeadAutomationOnCall(nullResume.db, BIZ, CALLER, NOW)).toEqual({
       resumedWaits: 0,
@@ -185,9 +262,9 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const nullDeferUpdate = makeDb([
-      { data: [], error: null },
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
-      { data: null, error: null } // defer update returns null data
+      { data: null, error: null }, // defer update returns null data
+      { data: [], error: null } // waits lookup: none
     ]);
     expect(await pauseLeadAutomationOnCall(nullDeferUpdate.db, BIZ, CALLER, NOW)).toEqual({
       resumedWaits: 0,
@@ -198,8 +275,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("skips tagging entirely when the call touched no active automation", async () => {
     const { db, calls } = makeDb([
-      { data: [], error: null },
-      { data: [], error: null }
+      { data: [], error: null }, // defer: none
+      { data: [], error: null } // waits: none
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
@@ -207,11 +284,12 @@ describe("pauseLeadAutomationOnCall", () => {
   });
 
   it("tag path: missing contact, already tagged (case-insensitive), and full tag list all no-op", async () => {
-    // Common prefix: no waits; one never-deferred queued run that updates.
+    // Common prefix: one never-deferred queued run that updates (defer runs
+    // first), no parked waits.
     const queuedPrefix: Scripted[] = [
-      { data: [], error: null },
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
-      { data: [{ id: "q1" }], error: null }
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null }
     ];
     const missing = makeDb([...queuedPrefix, { data: null, error: null }]); // no contact row
     expect((await pauseLeadAutomationOnCall(missing.db, BIZ, CALLER, NOW)).tagged).toBe(false);
@@ -240,8 +318,8 @@ describe("pauseLeadAutomationOnCall", () => {
   it("swallows per-query errors (lookup, resume, defer select/update, contact, tag write)", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const lookupErr = makeDb([
-      { data: null, error: { message: "waits down" } },
-      { data: null, error: { message: "defer lookup down" } }
+      { data: null, error: { message: "defer lookup down" } },
+      { data: null, error: { message: "waits down" } }
     ]);
     expect(await pauseLeadAutomationOnCall(lookupErr.db, BIZ, CALLER, NOW)).toEqual({
       resumedWaits: 0,
@@ -250,10 +328,10 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const resumeErr = makeDb([
-      { data: [{ id: "r1", context: null, revision: 1 }], error: null },
-      { data: null, error: { message: "resume down" } }, // r1 update fails
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: [{ id: "q1" }], error: null }, // defer update ok
+      { data: [{ id: "r1", context: null, revision: 1 }], error: null },
+      { data: null, error: { message: "resume down" } }, // r1 update fails
       { data: null, error: { message: "contact down" } } // contact lookup fails
     ]);
     expect(await pauseLeadAutomationOnCall(resumeErr.db, BIZ, CALLER, NOW)).toEqual({
@@ -263,9 +341,9 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const deferUpdateErr = makeDb([
-      { data: [], error: null },
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
-      { data: null, error: { message: "defer update down" } }
+      { data: null, error: { message: "defer update down" } },
+      { data: [], error: null } // waits lookup: none
     ]);
     expect(await pauseLeadAutomationOnCall(deferUpdateErr.db, BIZ, CALLER, NOW)).toEqual({
       resumedWaits: 0,
@@ -274,9 +352,9 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const tagErr = makeDb([
-      { data: [], error: null },
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: [{ id: "q1" }], error: null },
+      { data: [], error: null }, // waits lookup: none
       { data: { id: "c1", tags: [] }, error: null },
       { data: null, error: { message: "tag write down" } }
     ]);
@@ -360,5 +438,228 @@ describe("customerCalledBranchVars", () => {
     expect(customerCalledBranchVars(noBranches, { intent_1: CUSTOMER_CALLED_SENTINEL })).toEqual(
       []
     );
+  });
+});
+
+describe("isCustomerCalledRun", () => {
+  it("is true only for a non-empty __customer_called_at stamp", () => {
+    expect(isCustomerCalledRun({ [CUSTOMER_CALLED_AT_VAR]: "2026-11-17T18:52:00.000Z" })).toBe(
+      true
+    );
+    expect(isCustomerCalledRun({})).toBe(false);
+    expect(isCustomerCalledRun(undefined)).toBe(false);
+    expect(isCustomerCalledRun({ [CUSTOMER_CALLED_AT_VAR]: "" })).toBe(false);
+    expect(isCustomerCalledRun({ [CUSTOMER_CALLED_AT_VAR]: "   " })).toBe(false);
+    expect(isCustomerCalledRun({ [CUSTOMER_CALLED_AT_VAR]: 123 })).toBe(false);
+  });
+});
+
+/**
+ * The run-level gate's opt-out: a flow that authors its own
+ * customer_called handling owns the call, and the platform gate stays out.
+ * Only an explicit `equals: "customer_called"` condition counts; a
+ * notEquals arm MATCHES the sentinel (it is not "declined"), and a
+ * contains arm can match it incidentally, so neither is handling.
+ */
+describe("flowHandlesCustomerCalled", () => {
+  const def = (steps: unknown[]): AiFlowDefinition =>
+    ({
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps
+    }) as AiFlowDefinition;
+
+  it("is false for the Gail shape (declined-only gate, no customer_called arm)", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" },
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm_declined",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: [{ id: "closed", type: "notify_owner", message: "Closed" }]
+              }
+            ],
+            else: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
+          }
+        ])
+      )
+    ).toBe(false);
+  });
+
+  it("is true for a branch arm that explicitly equals customer_called", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm_called",
+                condition: { var: "intent_1", equals: "customer_called" },
+                steps: [{ id: "alert", type: "notify_owner", message: "They called" }]
+              },
+              {
+                id: "arm_declined",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: []
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("is true for a per-step when guard that explicitly equals customer_called", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "alert",
+            type: "notify_owner",
+            when: { var: "reply_1", equals: "customer_called" },
+            message: "They called"
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("is false for notEquals and contains arms (they match the sentinel, not handle it)", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "last",
+            type: "send_sms",
+            to: "{{vars.lead_phone}}",
+            body: "Last note",
+            when: { var: "intent_2", notEquals: "declined" }
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm_contains",
+                condition: { var: "intent_1", contains: "called" },
+                steps: []
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(false);
+  });
+
+  it("finds the arm nested in an else path, and is case-insensitive on the value", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "outer",
+            type: "branch",
+            branches: [
+              {
+                id: "arm_wlc",
+                condition: { var: "clinic_name", contains: "champion" },
+                steps: [
+                  {
+                    id: "inner",
+                    type: "branch",
+                    branches: [
+                      {
+                        id: "arm_called",
+                        condition: { var: "intent_1", equals: "Customer_Called" },
+                        steps: []
+                      }
+                    ],
+                    else: []
+                  }
+                ]
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("finds the handling in a branch's else steps", () => {
+    // The else path is its own walk: a flow whose else arm alerts on an
+    // explicit equals customer_called handles the call, so the run-level
+    // gate must stand down for it.
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              {
+                id: "arm_declined",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: []
+              }
+            ],
+            else: [
+              {
+                id: "alert",
+                type: "notify_owner",
+                when: { var: "reply_1", equals: "customer_called" },
+                message: "They called"
+              }
+            ]
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("skips a malformed arm in the branches array instead of throwing", () => {
+    expect(
+      flowHandlesCustomerCalled(
+        def([
+          {
+            id: "g",
+            type: "branch",
+            branches: [
+              null,
+              {
+                id: "arm_declined",
+                condition: { var: "intent_1", equals: "declined" },
+                steps: []
+              }
+            ],
+            else: []
+          }
+        ])
+      )
+    ).toBe(false);
+  });
+
+  it("tolerates malformed steps and an empty definition", () => {
+    expect(flowHandlesCustomerCalled(def([]))).toBe(false);
+    expect(flowHandlesCustomerCalled({} as AiFlowDefinition)).toBe(false);
+    expect(
+      flowHandlesCustomerCalled(
+        def([{ id: "g", type: "branch" }, null, { id: "s", type: "send_sms", body: "x" }])
+      )
+    ).toBe(false);
   });
 });

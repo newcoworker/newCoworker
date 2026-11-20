@@ -122,6 +122,7 @@ import {
   type UntextableSmsEmailOutcome
 } from "../_shared/ai_flows/untextable_sms.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
+import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { sendAdminAlertEmail } from "../_shared/admin_alert_email.ts";
 import { resolveRcsAgentId } from "../_shared/channel_settings.ts";
@@ -144,6 +145,7 @@ import {
   htmlToText,
   isE164,
   isExecutableDefinition,
+  LEAD_EMAIL_KEYS,
   localClock,
   seedCalendarGuestVars,
   normalizeMxToE164,
@@ -285,7 +287,6 @@ import {
 } from "../_shared/ai_flows/compliance.ts";
 import {
   guardLeadOutboundSms,
-  isLeadSmsRecipient,
   smsBodyIncompleteReason
 } from "../_shared/sms_outbound_guard.ts";
 import {
@@ -357,9 +358,12 @@ import {
   type FlatStepEntry
 } from "../_shared/ai_flows/branching.ts";
 import {
+  CUSTOMER_CALLED_AT_VAR,
   CUSTOMER_CALLED_OWNER_ALERTED_VAR,
   CUSTOMER_CALLED_RUN_SKIP,
-  customerCalledBranchVars
+  customerCalledBranchVars,
+  flowHandlesCustomerCalled,
+  isCustomerCalledRun
 } from "../_shared/ai_flows/customer_called.ts";
 import {
   applyGoalEvent,
@@ -391,6 +395,7 @@ import {
 } from "../_shared/ai_flows/drip_pacing.ts";
 import {
   businessSelfNumbers,
+  isBusinessOwnerPhone,
   staffNumberCheck
 } from "../_shared/ai_flows/staff_numbers.ts";
 import {
@@ -954,6 +959,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     return;
   }
   const def: AiFlowDefinition = definition;
+  // Whether ANY step in this flow authors its own customer_called
+  // handling (a branch arm or `when` that explicitly equals the sentinel).
+  // Computed once per claim: when true the platform gate below stays out
+  // entirely and the flow author's branch owns the call.
+  const flowHandlesCalled = flowHandlesCustomerCalled(def);
 
   const testMode = isTestModeTrigger(asRecord(run.context.trigger));
   const scope: Scope = {
@@ -1657,6 +1667,33 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         }
       }
     }
+    // Customer-called run-level gate: the lead phoned in (the
+    // __customer_called_at stamp), so no lead-facing step may run, even
+    // when the flow never authored a customer_called arm. The branch-else
+    // hook below catches gates that fall to else; this catches the rest:
+    // notEquals / contains arms that MATCH the sentinel, and sends guarded
+    // only by `when` (live flow 4ad64fd1's s_text_mountain_last guards on
+    // `intent_2 notEquals declined`). Flows that DO handle customer_called
+    // are excluded up front (flowHandlesCalled). Test runs never divert:
+    // their sends are simulated. The check is deliberately BEFORE runStep
+    // (and its `when` evaluation): a customer-called run ends here with
+    // the owner alert, it does not matter whether this particular send
+    // would have been skipped by its own guard.
+    if (
+      !scope.testMode &&
+      !flowHandlesCalled &&
+      isCustomerCalledRun(scope.vars) &&
+      (await isLeadFacingStep(supabase, run, step, scope))
+    ) {
+      if (
+        await divertCustomerCalledRun(supabase, run, flat, index, step, scope, approval, routing, {
+          recordCurrentAsSkipped: true,
+          sentinelVars: [CUSTOMER_CALLED_AT_VAR]
+        })
+      ) {
+        return;
+      }
+    }
     let outcome: StepOutcome;
     try {
       outcome = await runStep(supabase, run, step, index, scope, approval, routing);
@@ -2316,11 +2353,15 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       return;
     }
     await recordStep(supabase, run, index, step, outcome.skipped ? "skipped" : "done", outcome.result);
-    // Customer-called diversion: a branch that fell to "else" while a var
-    // it reads holds the customer_called sentinel ends the run here (owner
-    // alerted with the call summary, or parked until the summary lands).
-    // The branch step already recorded done above; the diversion either
-    // parks or completes the run, so nothing after the gate runs.
+    // Customer-called diversion, branch trigger: a branch that fell to
+    // "else" while a var it reads holds the customer_called sentinel ends
+    // the run here (owner alerted with the call summary, or parked until
+    // the summary lands). The branch step already recorded done above;
+    // the diversion either parks or completes the run, so nothing after
+    // the gate runs. The run-level gate before runStep is the second
+    // trigger (notEquals / contains / `when` shapes); both share
+    // divertCustomerCalledRun, and the once-per-run alert marker keeps
+    // them from paging the owner twice.
     if (step.type === "branch" && !scope.testMode) {
       if (
         await maybeDivertCustomerCalledRun(
@@ -3052,18 +3093,103 @@ function isOwnerAlertStep(step: FlowStep): boolean {
 }
 
 /**
- * Customer-called diversion: a lead who phoned in stops getting automated
- * follow-ups, even when the flow never authored a customer_called arm.
+ * Is this step about to contact the LEAD? The customer-called gate stands
+ * in front of these and only these:
+ *
+ *   - place_ai_call / warm_call: dial the lead.
+ *   - wait_for_reply: parks on the lead's reply (re-parking a
+ *     customer-called run would wait on someone who already called).
+ *   - follow_up_cadence: the series texts/emails the lead.
+ *   - reply_to_comment: a public reply on the lead's own comment thread.
+ *   - send_sms / send_whatsapp / send_email: only when the resolved
+ *     recipient IS the lead. A declared teammate recipient (named,
+ *     var-named, or saved employee ref) is internal; a group reply
+ *     includes the lead; a saved contact ref is resolved live and
+ *     compared; a plain `to` is rendered and compared to the lead's
+ *     phone/email. An empty or unresolvable recipient is NOT lead-facing:
+ *     the planner skips that send anyway (no_recipient_phone), so there
+ *     is nothing for the gate to stand down, and diverting on it would
+ *     complete a run over a no-op.
+ *
+ * "Positively the lead" is the rule, mirroring the footer scope: when
+ * the lead's number/email is unknown the gate cannot prove a send is
+ * to them, and the planner's own skip is the backstop.
+ */
+async function isLeadFacingStep(
+  supabase: Supabase,
+  run: RunRow,
+  step: FlowStep,
+  scope: Scope
+): Promise<boolean> {
+  switch (step.type) {
+    case "place_ai_call":
+    case "wait_for_reply":
+    case "warm_call":
+    case "follow_up_cadence":
+    case "reply_to_comment":
+      return true;
+    case "send_sms":
+    case "send_whatsapp": {
+      if (step.type === "send_sms" && step.replyToGroup) return true;
+      if (step.toAgentName || step.toAgentNameVar) return false;
+      if (step.toRef?.source === "employee") return false;
+      let to = "";
+      if (step.toRef) {
+        const resolved = await resolveContactRef(supabase, run.business_id, step.toRef);
+        to = resolved?.phone ?? "";
+      } else {
+        to = renderTemplate(step.to ?? "", scope).trim();
+      }
+      if (!to) return false;
+      const lead = leadPhoneFromVars(scope.vars);
+      if (!lead) return false;
+      const toE164 = normalizeE164(to);
+      const leadE164 = normalizeE164(lead);
+      return toE164 !== null && leadE164 !== null && toE164 === leadE164;
+    }
+    case "send_email": {
+      const to = renderTemplate(step.to ?? "", scope).trim().toLowerCase();
+      if (!to || !to.includes("@")) return false;
+      const vars = scope.vars ?? {};
+      for (const key of LEAD_EMAIL_KEYS) {
+        const value = vars[key];
+        if (typeof value === "string" && value.trim().toLowerCase() === to) return true;
+      }
+      const trigger = scope.trigger;
+      if (trigger) {
+        for (const key of ["contact_email", "from"] as const) {
+          const value = trigger[key];
+          if (typeof value === "string" && value.trim().toLowerCase() === to) return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Customer-called diversion (shared core): a lead who phoned in stops
+ * getting automated follow-ups, even when the flow never authored a
+ * customer_called arm.
  *
  * The sentinel IS recorded (pauseLeadAutomationOnCall resolves the parked
- * wait with it, classify pre-resolves it), but the platform used to rely on
- * every flow branching on it. Gail Schuler (Nov 17 2026) called in mid-run;
- * her r1 gate only branches on intent == "declined", so the sentinel fell
- * to else, the owner alert was skipped, and the "your intro call is still
- * open" sales text went out two hours after her call.
+ * wait with it, classify pre-resolves it), but the platform used to rely
+ * on every flow branching on it. Gail Schuler (Nov 17 2026) called in
+ * mid-run; her r1 gate only branches on intent == "declined", so the
+ * sentinel fell to else, the owner alert was skipped, and the "your intro
+ * call is still open" sales text went out two hours after her call.
  *
- * When a branch step chooses "else" and a var that branch reads holds the
- * sentinel, the run stands down right here:
+ * Two triggers share this core:
+ *
+ *   1. maybeDivertCustomerCalledRun: a branch step chose "else" while a
+ *      var it reads holds the sentinel.
+ *   2. the run-level gate in executeRun: a stamped __customer_called_at
+ *      var and a lead-facing step ahead (the notEquals / contains / `when`
+ *      shapes the branch hook cannot see).
+ *
+ * When either fires, the run stands down right here:
  *
  *   1. the owner is alerted once per run through the notify_owner ladder,
  *      with a message carrying the `customer_called` token so
@@ -3074,29 +3200,37 @@ function isOwnerAlertStep(step: FlowStep): boolean {
  *
  * When the summary is still being written, the alert defers instead
  * (renderOwnerAlert's call_summary_pending wait): the run parks at this
- * branch step, and a later tick retries the alert, then completes. The
- * alert marker is only stamped after a sent alert, so a parked retry
- * never loses the notification.
+ * step, and a later tick retries the alert, then completes. The alert
+ * marker is only stamped after a sent alert, so a parked retry never
+ * loses the notification.
  *
  * A branch that DOES author a customer_called arm never reaches this: its
- * arm matches first, so the choice is not "else". Test runs never divert.
- * An alert delivery failure still completes the run: stopping the sales
- * texts wins, and the owner already got the call-time alert from
- * telnyx-voice-inbound when the lead phoned in.
+ * arm matches first, so the choice is not "else" (trigger 1), and a flow
+ * with any explicit customer_called condition is excluded from the gate
+ * up front (trigger 2, flowHandlesCustomerCalled). Test runs never
+ * divert. An alert delivery failure still completes the run: stopping
+ * the sales texts wins, and the owner already got the call-time alert
+ * from telnyx-voice-inbound when the lead phoned in. The failure is not
+ * only logged: the notify ladder already tried SMS, the alpha sender,
+ * and email, so a throw means even the email post failed, and the
+ * content falls back to a system_logs row (the dashboard leg) with the
+ * lead and the failure detail.
+ *
+ * `recordCurrentAsSkipped` is true for the gate (the step never ran, so
+ * it is recorded stood down like the rest) and false for the branch hook
+ * (the branch step already recorded done above).
  */
-async function maybeDivertCustomerCalledRun(
+async function divertCustomerCalledRun(
   supabase: Supabase,
   run: RunRow,
   flat: FlatStepEntry[],
   index: number,
-  step: Extract<FlowStep, { type: "branch" }>,
+  step: FlowStep,
   scope: Scope,
   approval: Record<string, unknown>,
-  routing: Record<string, unknown>
+  routing: Record<string, unknown>,
+  opts: { recordCurrentAsSkipped: boolean; sentinelVars: string[] }
 ): Promise<boolean> {
-  if (scope.vars[branchChoiceVar(step.id)] !== BRANCH_ELSE_ARM) return false;
-  const sentinelVars = customerCalledBranchVars(step, scope.vars);
-  if (sentinelVars.length === 0) return false;
   if (scope.vars[CUSTOMER_CALLED_OWNER_ALERTED_VAR] !== "1") {
     const name = leadLabelFromVars(scope.vars);
     const phone = leadPhoneFromVars(scope.vars);
@@ -3111,11 +3245,35 @@ async function maybeDivertCustomerCalledRun(
         message
       });
     } catch (e) {
-      console.error("customer_called diversion: owner alert failed, completing run anyway", e);
+      const detail = e instanceof Error ? e.message : String(e);
+      console.error("customer_called diversion: owner alert failed, completing run anyway", detail);
+      // The notify_owner ladder already tried SMS, the alpha sender, and
+      // email (sendOwnerNotifyFallback posts to the notifications
+      // function); a throw here means even that post failed. The content
+      // still has to reach the owner, so it falls back to a system_logs
+      // row: the dashboard leg, visible where the owner looks, instead of
+      // only the edge-function logs. The run still completes below:
+      // stopping the texts wins over retrying the alert.
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_customer_called_owner_alert_failed",
+        message:
+          `Owner alert failed after ${who} called in, the follow-up texts were still stopped. ` +
+          `Alert failure: ${detail}`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, lead: who, detail }
+      });
+      await telemetryRecord(supabase, "ai_flow_customer_called_owner_alert_failed", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: index
+      });
     }
     if (outcome?.kind === "defer") {
-      // The call summary is still being written. Park at this branch step
-      // (it re-records as pending over the done above) so a later tick
+      // The call summary is still being written. Park at this step (it
+      // re-records as pending over the done above, or records pending
+      // fresh when the gate fired before the step ran) so a later tick
       // retries the alert; the marker stays unset until an alert lands.
       const resumeIso = new Date(outcome.resumeAtMs).toISOString();
       await recordStep(supabase, run, index, step, "pending", {
@@ -3158,7 +3316,10 @@ async function maybeDivertCustomerCalledRun(
   );
   // Record this and every remaining step as skipped so the run view shows
   // exactly what the call saved the lead from, then complete the run.
-  for (let i = index + 1; i < flat.length; i += 1) {
+  // The gate's current step never ran, so it is recorded skipped too;
+  // the branch hook's step already recorded done and stays that way.
+  const firstSkipped = opts.recordCurrentAsSkipped ? index : index + 1;
+  for (let i = firstSkipped; i < flat.length; i += 1) {
     await recordStep(supabase, run, i, flat[i].step, "skipped", {
       skipped: CUSTOMER_CALLED_RUN_SKIP
     });
@@ -3175,7 +3336,7 @@ async function maybeDivertCustomerCalledRun(
     business_id: run.business_id,
     flow_id: run.flow_id,
     step_index: index,
-    sentinel_vars: sentinelVars
+    sentinel_vars: opts.sentinelVars
   });
   await systemLog(supabase, {
     businessId: run.business_id,
@@ -3184,9 +3345,35 @@ async function maybeDivertCustomerCalledRun(
     event: "ai_flow_run_customer_called_diverted",
     message:
       "Run completed: the lead called in, so the remaining follow-up texts were stopped and the owner was alerted with the call summary",
-    payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, sentinel_vars: sentinelVars }
+    payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, sentinel_vars: opts.sentinelVars }
   });
   return true;
+}
+
+/**
+ * Branch-else trigger for the customer-called diversion (see
+ * divertCustomerCalledRun): a branch step chose "else" while a var it
+ * reads holds the customer_called sentinel. Kept alongside the run-level
+ * gate: it diverts at the gate itself, before the run walks on to the
+ * next lead-facing step, and it is the trigger the Gail shape exercises.
+ */
+async function maybeDivertCustomerCalledRun(
+  supabase: Supabase,
+  run: RunRow,
+  flat: FlatStepEntry[],
+  index: number,
+  step: Extract<FlowStep, { type: "branch" }>,
+  scope: Scope,
+  approval: Record<string, unknown>,
+  routing: Record<string, unknown>
+): Promise<boolean> {
+  if (scope.vars[branchChoiceVar(step.id)] !== BRANCH_ELSE_ARM) return false;
+  const sentinelVars = customerCalledBranchVars(step, scope.vars);
+  if (sentinelVars.length === 0) return false;
+  return divertCustomerCalledRun(supabase, run, flat, index, step, scope, approval, routing, {
+    recordCurrentAsSkipped: false,
+    sentinelVars
+  });
 }
 
 /**
@@ -8851,19 +9038,26 @@ async function sendSmsStep(
   // A history read that fails leaves the authored body unchanged.
   let outboundSource = bodyText;
   if (!internalAgentSend) {
-    // The footer goes on the customer's first SMS only. An owner alert sent
-    // as a plain send_sms (the clinic flow's "New clinic lead added" text
-    // to a hardcoded owner number) rides this lead-facing path for quiet
-    // hours, DNC, and filing, but its recipient is not the lead, so no
-    // STOP line. internalAgentSend is deliberately untouched: flipping it
-    // would also lift the overnight quiet-hours deferral the flow author
-    // configured on the alert step.
+    // Footer scope, INVERTED: the opt-out footer goes on every consumer
+    // text's first SMS, and is skipped ONLY for a recipient positively
+    // known to be internal: the step's explicit owner-facing flag, or a
+    // number in the owner's own tables (forward cell, notification phone,
+    // business phone). A non-lead consumer number (a partner text, a
+    // referral-service number) is not internal, so it keeps the footer;
+    // the old rule skipped the footer for any number that merely was not
+    // the lead. A lookup failure fails CLOSED toward the footer: "could
+    // not find out" is not positive knowledge. Roster/agent recipients
+    // never reach here (internalAgentSend skips the guard entirely).
+    // internalAgentSend is deliberately untouched: flipping it would also
+    // lift the overnight quiet-hours deferral the flow author configured
+    // on the alert step.
+    const ownerCheck = await isBusinessOwnerPhone(supabase, run.business_id, toE164);
     const guarded = await guardLeadOutboundSms(supabase, {
       businessId: run.business_id,
       toE164,
       body: bodyText,
       locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null,
-      skipFooter: !isLeadSmsRecipient(leadPhoneFromVars(scope.vars), toE164)
+      skipFooter: action.ownerFacing === true || ownerCheck.owner
     });
     if (!guarded.ok) {
       console.warn("send_sms: text looks cut off and was not sent", guarded.reason);

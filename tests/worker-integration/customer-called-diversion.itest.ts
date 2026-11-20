@@ -1,0 +1,361 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import { pauseLeadAutomationOnCall } from "../../supabase/functions/_shared/ai_flows/customer_called";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  ageRun,
+  createFlow,
+  enqueueRun,
+  getRun,
+  getSteps,
+  minutesAgo,
+  seedBusiness,
+  seedContact,
+  serviceDb,
+  tickWorker
+} from "./harness";
+import { startFakeApp, type FakeApp } from "./fake-app";
+
+/**
+ * Customer-called run-level diversion (real worker + real local Postgres).
+ *
+ * The NCPO's #2290 rework: a lead who phones in must stop getting automated
+ * texts even when the flow never authored a customer_called arm. The
+ * branch-else hook (#2290) catches a gate that falls to else; the run-level
+ * gate (stamped __customer_called_at + first lead-facing step) catches the
+ * shapes the hook cannot see: a notEquals / contains arm that MATCHES the
+ * sentinel, and a send guarded only by `when`.
+ *
+ * On a resumed wait the gate fires AT the wait itself: wait_for_reply is a
+ * lead-facing step (the NCPO spec lists it), so the run diverts before
+ * classify or the branch ever run, and the intent var stays unset. The
+ * branch hook is not what diverts these shapes; it remains for a sentinel
+ * that arrives without the stamp.
+ *
+ * All three scenarios fail on main (no hook, no gate, no stamp): the
+ * nudge / last-note / deferred-run text goes out to the lead. They pass
+ * with the rework: the run completes, the owner gets exactly one summary
+ * alert, and nothing is sent to the lead.
+ *
+ * The nudge/last-note steps carry NO quietHours on purpose: a send inside
+ * the flow's overnight window would defer instead of sending, and the
+ * "no text to the lead" assertion would pass vacuously on main too.
+ */
+
+const LEAD = "+14165550123";
+const OWNER = "+16125550199";
+
+function flow(steps: unknown[]): Record<string, unknown> {
+  const def = {
+    version: 1,
+    trigger: { channel: "sms", conditions: [] },
+    options: { suppressDefaultReply: false },
+    steps: [
+      {
+        id: "extract",
+        type: "extract_text",
+        // Both fields, as in the live 4ad64fd1 flow: the notify_owner
+        // messages below use {{vars.lead_name}}, and the definition
+        // validator rejects a var no earlier step produces.
+        fields: [
+          { name: "lead_phone", description: "The lead's phone number" },
+          { name: "lead_name", description: "The lead's name" }
+        ]
+      },
+      ...steps
+    ]
+  };
+  parseAiFlowDefinition(def);
+  return def;
+}
+
+/** Steps in `flow()` fixtures sit after the extract step at index 0. */
+const STEP_OFFSET = 1;
+
+const TRIGGER = {
+  channel: "sms",
+  from: LEAD,
+  windowText: `New integration lead. Phone: ${LEAD}. Please follow up.`
+};
+
+const CLASSIFY_CATEGORIES = [
+  {
+    value: "declined",
+    description: "They do not want the call, asked to stop, or said they are not interested."
+  },
+  {
+    value: "still_open",
+    description: "They did not refuse. This includes booking later, a question, or an unclear reply."
+  }
+];
+
+let db: SupabaseClient;
+let app: FakeApp;
+
+beforeAll(async () => {
+  db = serviceDb();
+  app = await startFakeApp();
+});
+
+afterAll(async () => {
+  await app.close();
+});
+
+/**
+ * Seed the SMS config the same way the other worker itests do
+ * (notify-owner-email-fallback.itest.ts): without a messaging profile,
+ * `messagingConfig` returns null and notify_owner returns early, so the
+ * diversion alert under test would never be reached.
+ */
+async function seedSmsConfig(biz: string) {
+  const { error } = await db.from("business_telnyx_settings").upsert({
+    business_id: biz,
+    telnyx_messaging_profile_id: "itest-profile",
+    telnyx_sms_from_e164: "+16025550100",
+    forward_to_e164: OWNER
+  });
+  if (error) throw new Error(`telnyx settings: ${error.message}`);
+}
+
+/** Telnyx sends recorded since `mark` (the fake app is shared per file). */
+function sendsSince(mark: number) {
+  return app.telnyxSends.slice(mark);
+}
+
+describe("customer-called diversion (real worker)", () => {
+  it("(i) Gail shape: a round 1 wait gets customer_called, the run diverts at the resumed wait, no nudge goes out", async () => {
+    const biz = await seedBusiness(db, "IT customer-called Gail");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "s_text_mountain_r1_wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "s_text_mountain_reply_1",
+          timeoutMinutes: 1440
+        },
+        {
+          id: "s_text_mountain_r1_classify",
+          type: "classify",
+          textVar: "s_text_mountain_reply_1",
+          saveAs: "s_text_mountain_intent_1",
+          when: { var: "s_text_mountain_reply_1", notEquals: "no_reply" },
+          question: "Did this person clearly decline, or ask us to stop contacting them?",
+          categories: CLASSIFY_CATEGORIES
+        },
+        {
+          id: "s_text_mountain_r1_gate",
+          type: "branch",
+          question: "Did they decline?",
+          branches: [
+            {
+              id: "s_text_mountain_r1_arm_declined",
+              label: "Declined",
+              condition: { var: "s_text_mountain_intent_1", equals: "declined" },
+              steps: [
+                {
+                  id: "s_text_mountain_r1_closed",
+                  type: "notify_owner",
+                  message: "Closed, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}."
+                }
+              ]
+            }
+          ],
+          else: [
+            {
+              id: "s_text_mountain_nudge",
+              type: "send_sms",
+              to: "{{vars.lead_phone}}",
+              body: "So your intro call is still open. You can book it here: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching"
+            }
+          ]
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    // First tick parks the run at the round 1 wait.
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("awaiting_reply");
+
+    // Gail phones in: the parked wait resolves with the sentinel and the
+    // run-level stamp lands alongside it.
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.resumedWaits).toBe(1);
+    const resumed = await getRun(db, runId);
+    expect(resumed.context.vars?.s_text_mountain_reply_1).toBe("customer_called");
+    expect(typeof resumed.context.vars?.__customer_called_at).toBe("string");
+    // The resumed run must be claimable on the next tick: the defer scan
+    // runs before the resume, so it never re-defers the run it just woke.
+    expect(resumed.earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    // The gate fires at the resumed wait itself: wait_for_reply IS a
+    // lead-facing step (the NCPO spec lists it), so the run diverts before
+    // classify ever runs and the intent var stays unset. What matters is
+    // the diversion, not the intent.
+    expect(run.context.vars?.s_text_mountain_intent_1).toBeUndefined();
+    expect(run.context.vars?.__customer_called_owner_alerted).toBe("1");
+
+    // No nudge to the lead, exactly one summary alert to the owner, and
+    // the raw sentinel token never reaches the owner.
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+    expect(ownerSends[0].body.text ?? "").toContain("called in");
+    expect(ownerSends[0].body.text ?? "").not.toContain("customer_called");
+
+    const steps = await getSteps(db, runId);
+    // The classify step never ran either: the divert records every
+    // remaining step from the resumed wait onward as stood down.
+    const classify = steps.find((s) => s.step_index === 1 + STEP_OFFSET);
+    expect(classify?.step_type).toBe("classify");
+    expect(classify?.status).toBe("skipped");
+    expect((classify?.result as { skipped?: string }).skipped).toBe("customer_called");
+    const nudge = steps.find((s) => s.step_index === 4 + STEP_OFFSET);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("(ii) 4ad64fd1 round 2 shape: the last-note SMS is not sent and the owner gets exactly one summary alert", async () => {
+    const biz = await seedBusiness(db, "IT customer-called round 2");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "s_text_mountain_r2_wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "s_text_mountain_reply_2",
+          timeoutMinutes: 2880
+        },
+        {
+          id: "s_text_mountain_r2_classify",
+          type: "classify",
+          textVar: "s_text_mountain_reply_2",
+          saveAs: "s_text_mountain_intent_2",
+          when: { var: "s_text_mountain_reply_2", notEquals: "no_reply" },
+          question: "Did this person clearly decline, or ask us to stop contacting them?",
+          categories: CLASSIFY_CATEGORIES
+        },
+        {
+          id: "s_text_mountain_r2_closed",
+          type: "notify_owner",
+          when: { var: "s_text_mountain_intent_2", equals: "declined" },
+          message: "Closed, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}."
+        },
+        // Live flow 4ad64fd1's s_text_mountain_last: guarded only by
+        // `when intent_2 notEquals declined`. The sentinel IS not
+        // declined, so the guard passes and, without the run-level gate,
+        // this text goes out after the call.
+        {
+          id: "s_text_mountain_last",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Last note: your intro call is still open, reply to book it.",
+          when: { var: "s_text_mountain_intent_2", notEquals: "declined" }
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("awaiting_reply");
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.resumedWaits).toBe(1);
+    // The resumed run must be claimable on the next tick (see (i)).
+    expect((await getRun(db, runId)).earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    // Same as (i): the gate fires at the resumed wait, classify never runs.
+    expect(run.context.vars?.s_text_mountain_intent_2).toBeUndefined();
+
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+    expect(ownerSends[0].body.text ?? "").not.toContain("customer_called");
+
+    const steps = await getSteps(db, runId);
+    // Flat order: extract(0), r2_wait(1), r2_classify(2), r2_closed(3), last(4).
+    const classify = steps.find((s) => s.step_index === 1 + STEP_OFFSET);
+    expect(classify?.step_type).toBe("classify");
+    expect(classify?.status).toBe("skipped");
+    expect((classify?.result as { skipped?: string }).skipped).toBe("customer_called");
+    const last = steps.find((s) => s.step_index === 3 + STEP_OFFSET);
+    expect(last?.step_type).toBe("send_sms");
+    expect(last?.status).toBe("skipped");
+    expect((last?.result as { skipped?: string }).skipped).toBe("customer_called");
+    // The declined-only owner step never fired either (its `when` was
+    // unmet); the diversion's single alert is the only owner text.
+    const closed = steps.find((s) => s.step_index === 2 + STEP_OFFSET);
+    expect(closed?.step_type).toBe("notify_owner");
+    expect(closed?.status).toBe("skipped");
+  });
+
+  it("(iii) a queued run deferred by a call sends nothing more when it wakes", async () => {
+    const biz = await seedBusiness(db, "IT customer-called deferred");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "nudge",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    // The call comes in before the run is ever claimed: the queued run
+    // defers two hours AND carries the stamp into its wake.
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+    const deferred = await getRun(db, runId);
+    expect(deferred.status).toBe("queued");
+    expect(new Date(deferred.earliest_claim_at!).getTime()).toBeGreaterThan(Date.now());
+    expect(typeof deferred.context.vars?.__customer_called_at).toBe("string");
+
+    // Wake it now: the gate stands in front of the nudge.
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+
+    const steps = await getSteps(db, runId);
+    // Flat order: extract(0), nudge(1).
+    const nudge = steps.find((s) => s.step_index === STEP_OFFSET);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+});

@@ -5,7 +5,6 @@ import {
   applyLeadOptOutFooter,
   bodyHasOptOutInstruction,
   guardLeadOutboundSms,
-  isLeadSmsRecipient,
   isSmsControlToken,
   leadThreadHasOptOutFooter,
   smsBodyIncompleteReason,
@@ -449,42 +448,41 @@ describe("guardLeadOutboundSms", () => {
 });
 
 /**
- * The opt-out footer belongs on the customer's first SMS only. Brittnee
- * Smith's owner alert ("New clinic lead added: Brittnee Smith - Weight Loss
- * Champion", Nov 17 2026) went to the owner's number +12187702372 down the
- * lead-facing send_sms path and came back with "Reply STOP to opt out."
- * because it was the first send in that thread. The recipient is not the
- * run's lead, so no footer: the owner is not a consumer being marketed to.
+ * Footer scope, INVERTED (NCPO #2290 rework): the opt-out footer is skipped
+ * ONLY for a recipient positively known to be internal (the step's
+ * owner-facing flag, the owner tables, or the roster). The old rule skipped
+ * it for any number that merely was not the lead, which let a non-lead
+ * consumer number (a partner text, a referral-service number) go out
+ * footerless. The guard itself only honors the caller's skipFooter decision;
+ * the "positively internal" decision lives in the worker's sendSmsStep, and
+ * is pinned by tests/ai-flows-owner-alert-footer.test.ts and the
+ * worker-integration footer-scope itest. What stays pinned here: the guard
+ * appends the footer to a first SMS whenever skipFooter is false, whoever
+ * the recipient is, and still refuses a cut-off body when it is true.
+ *
+ * Brittnee Smith's owner alert ("New clinic lead added: Brittnee Smith -
+ * Weight Loss Champion", Nov 17 2026) went to the owner's number
+ * +12187702372 down the lead-facing send_sms path and came back with
+ * "Reply STOP to opt out." because it was the first send in that thread.
+ * Under the inverted rule that alert skips the footer only because the
+ * owner number is positively known (owner tables / owner-facing flag),
+ * not because it is not the lead.
  */
-describe("isLeadSmsRecipient", () => {
-  it("matches the lead across formatting", () => {
-    expect(isLeadSmsRecipient("+15043387410", "+15043387410")).toBe(true);
-    expect(isLeadSmsRecipient("(503) 438-7410", "+15034387410")).toBe(true);
-    expect(isLeadSmsRecipient("5034387410", "+15034387410")).toBe(true);
-  });
-
-  it("is false for any other number, including the owner's alert number", () => {
-    expect(isLeadSmsRecipient("+15043387410", "+12187702372")).toBe(false);
-    expect(isLeadSmsRecipient("+15043387410", "+16128889005")).toBe(false);
-  });
-
-  it("fails closed toward the footer when the lead phone is unknown", () => {
-    // A lead text must never lose its opt-out line because the extraction
-    // had not run yet, or wrote a placeholder instead of a number.
-    for (const unknown of ["", "   ", "none", "not given", "unknown", "call the office", undefined, null, 5]) {
-      expect(isLeadSmsRecipient(unknown, "+15043387410")).toBe(true);
-    }
-  });
-
-  it("fails closed toward the footer when the recipient is unparseable", () => {
-    for (const bad of ["", "not a number"]) {
-      expect(isLeadSmsRecipient("+15043387410", bad)).toBe(true);
-    }
-  });
-
-  it("handles non-NANP numbers on both sides", () => {
-    expect(isLeadSmsRecipient("+525512345678", "+525512345678")).toBe(true);
-    expect(isLeadSmsRecipient("+525512345678", "+525512345679")).toBe(false);
+describe("footer scope (inverted rule)", () => {
+  it("keeps the footer for a non-lead consumer number when skipFooter is false", async () => {
+    // The old rule skipped the footer for any number that was not the lead;
+    // a partner text or referral-service number went out footerless. The
+    // guard appends the footer whenever the caller does not skip it,
+    // whoever the recipient is; only a positively-internal recipient
+    // (owner-facing flag, owner tables, roster) earns the skip, and that
+    // decision is the worker's, pinned in ai-flows-owner-alert-footer.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: "biz-footer-scope",
+      toE164: "+12187702372",
+      body: "See you tomorrow.",
+      skipFooter: false
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
   });
 });
 

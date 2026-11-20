@@ -32,6 +32,13 @@ import {
 } from "./telnyx-call-actions.js";
 import { speakVoicemailDeterministic as speakVoicemailOnBridge } from "./voicemail-speak.js";
 import {
+  claimOwnerSummary,
+  fallbackOwnerSummary,
+  ownerSummaryAlreadyHandled,
+  ownerSummaryIdempotencyKey,
+  recordOwnerSummarySent
+} from "./owner-summary.js";
+import {
   parseReachLadderConfig,
   runReachLadder,
   type ReachLadderConfig
@@ -934,6 +941,27 @@ async function sendIntakeLeadSms(params: {
     return;
   }
 
+  // Exactly one summary per (call, recipient): a second close event for
+  // this call re-runs the finalize block, and this is where it stops.
+  // Claim first (synchronous, closes the interleave race between two
+  // finalize blocks), then the durable system_logs check (covers a
+  // restart / second process that never saw the in-process claim).
+  const summaryKey = ownerSummaryIdempotencyKey(callControlId, notifyE164);
+  if (!claimOwnerSummary(summaryKey)) {
+    console.log("voice-bridge: intake SMS skipped (duplicate close)", {
+      callControlId,
+      to: notifyE164
+    });
+    return;
+  }
+  if (await ownerSummaryAlreadyHandled(supabase, businessId, summaryKey)) {
+    console.log("voice-bridge: intake SMS skipped (already sent)", {
+      callControlId,
+      to: notifyE164
+    });
+    return;
+  }
+
   let transcript = "";
   try {
     const { data: t } = await supabase
@@ -994,8 +1022,27 @@ async function sendIntakeLeadSms(params: {
     console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
   } else if (!res.ok) {
     console.error("voice-bridge: intake SMS failed", res.status, res.body);
+    // Non-cap failure: the summary still reaches the owner by email /
+    // push / dashboard, and the failure is written to system_logs. The
+    // cap refusal above is not a failure for this purpose: the
+    // once-per-window cap alert already fired inside the delivery path.
+    await fallbackOwnerSummary(supabase, {
+      businessId,
+      callControlId,
+      notifyE164,
+      text,
+      detail: `Telnyx ${res.status}: ${String(res.body ?? "").slice(0, 200)}`,
+      notifyUrl: CAP_ALERT_NOTIFY_URL,
+      bearer: CAP_ALERT_BEARER
+    });
   } else {
     console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
+    await recordOwnerSummarySent(supabase, {
+      businessId,
+      key: summaryKey,
+      callControlId,
+      notifyE164
+    });
   }
 }
 

@@ -11,6 +11,7 @@ import {
   iosScreeningLine,
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
+  resolveVoicemailOutcome,
   STAR_ROW,
   streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE,
@@ -1903,5 +1904,79 @@ describe("voicemailMessageBeingLeft", () => {
     expect(voicemailMessageBeingLeft(spoken, false)).toBe(false);
     expect(voicemailMessageBeingLeft(noClaim, true)).toBe(false);
     expect(voicemailMessageBeingLeft(noClaim, false)).toBe(false);
+  });
+});
+
+/**
+ * The outcome line is derived from the FINAL call stamps in one place
+ * (resolveVoicemailOutcome), never re-derived from a mid-call claim by
+ * the composer. The composer receives the already-resolved being-left
+ * value from the close handler, so the cut-short and model-path cases
+ * arrive here as messageBeingLeft: false and render "no message left".
+ */
+describe("resolveVoicemailOutcome", () => {
+  it("is not_voicemail when no machine was detected", () => {
+    expect(resolveVoicemailOutcome(undefined)).toBe("not_voicemail");
+    expect(resolveVoicemailOutcome({})).toBe("not_voicemail");
+    expect(resolveVoicemailOutcome({ detected: false, messageLeft: true })).toBe("not_voicemail");
+  });
+
+  it("delivered beats a lingering being-left flag", () => {
+    expect(
+      resolveVoicemailOutcome({ detected: true, messageLeft: true, messageBeingLeft: true })
+    ).toBe("voicemail_left");
+  });
+
+  it("is being_left only when a platform speak is genuinely still pending", () => {
+    expect(resolveVoicemailOutcome({ detected: true, messageBeingLeft: true })).toBe(
+      "voicemail_being_left"
+    );
+  });
+
+  it("is not_left for a cut-short read and for a bare detection", () => {
+    // Brittnee: the model held the claim, the end_call gate refused, and
+    // the close handler resolved being-left to false before composing.
+    expect(resolveVoicemailOutcome({ detected: true, messageBeingLeft: false })).toBe(
+      "voicemail_not_left"
+    );
+    expect(resolveVoicemailOutcome({ detected: true })).toBe("voicemail_not_left");
+  });
+});
+
+describe("composeIntakeLeadSms voicemail outcome line", () => {
+  const base = {
+    businessName: "BA Fitness",
+    lead: {} as Record<string, string>,
+    transferFromE164: "",
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+17193138743",
+    known: { name: "Brittnee Smith" }
+  };
+
+  it("renders 'no message left' for a cut-short read (Brittnee)", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, messageBeingLeft: false }
+    });
+    expect(text).toContain("Outcome: reached voicemail, no message left");
+    expect(text).not.toContain("is being left");
+  });
+
+  it("renders 'being left' only for a genuinely pending platform speak", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, messageBeingLeft: true }
+    });
+    expect(text).toContain("Outcome: reached voicemail, the scripted message is being left");
+  });
+
+  it("renders 'left the scripted message' when the delivered stamp landed", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true, messageBeingLeft: true }
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message");
   });
 });

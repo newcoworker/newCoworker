@@ -1,4 +1,4 @@
-import type { FlowStep } from "./types.ts";
+import type { AiFlowDefinition, FlowStep } from "./types.ts";
 
 /**
  * "Customer Called" pause (Lead Management PRD Ch4 / Ch9 Scenario 3).
@@ -26,6 +26,23 @@ import type { FlowStep } from "./types.ts";
 
 /** Sentinel written into a wait_for_reply saveAs var when the lead phoned in. */
 export const CUSTOMER_CALLED_SENTINEL = "customer_called";
+
+/**
+ * Run var stamped when a lead phones in (ISO timestamp of the call). The
+ * worker's run-level gate reads this, not the sentinel in a branch var:
+ * the sentinel only exists in whatever var the parked wait saved it to,
+ * and a branch that never reads that var (or reads it through notEquals /
+ * contains, or guards a send with `when`) would still text the lead. The
+ * stamp survives the deferral too, so a queued run woken hours later
+ * still stands down at its first lead-facing step.
+ */
+export const CUSTOMER_CALLED_AT_VAR = "__customer_called_at";
+
+/** True when the run carries the customer-called stamp (a non-empty string). */
+export function isCustomerCalledRun(vars: Record<string, unknown> | undefined): boolean {
+  const stamped = vars?.[CUSTOMER_CALLED_AT_VAR];
+  return typeof stamped === "string" && stamped.trim() !== "";
+}
 
 /**
  * Engine var marking that this run already sent its customer-called owner
@@ -58,6 +75,54 @@ export function customerCalledBranchVars(
     if (typeof name === "string" && name) names.add(name);
   }
   return [...names].filter((name) => vars[name] === CUSTOMER_CALLED_SENTINEL);
+}
+
+/**
+ * Does this flow author its own customer_called handling? True when ANY
+ * step's condition explicitly tests a var for equality with the sentinel:
+ * a branch arm (`{ var, equals: "customer_called" }`) or a per-step `when`
+ * guard. The walk is recursive (arms, else paths) because the handling
+ * arm can sit anywhere in the tree.
+ *
+ * Only `equals` counts. A `notEquals` arm MATCHES a customer_called value
+ * (it is not "declined"), and a `contains` arm can match it incidentally;
+ * neither is the flow handling the call, they are the shapes the run-level
+ * gate exists to catch (live flow 4ad64fd1's s_text_mountain_last guards
+ * on `intent_2 notEquals declined`). Matching is case-insensitive, the
+ * way evaluateStepCondition reads `equals`.
+ *
+ * When true, the platform gate stays out entirely: the flow author owns
+ * the call, and the worker must not second-guess their branch. When
+ * false, a stamped __customer_called_at diverts the run at its first
+ * lead-facing step.
+ */
+export function flowHandlesCustomerCalled(def: AiFlowDefinition): boolean {
+  const conditionHandles = (condition: unknown): boolean => {
+    if (!condition || typeof condition !== "object") return false;
+    const equals = (condition as { equals?: unknown }).equals;
+    return (
+      typeof equals === "string" &&
+      equals.trim().toLowerCase() === CUSTOMER_CALLED_SENTINEL
+    );
+  };
+  const walk = (steps: unknown): boolean => {
+    if (!Array.isArray(steps)) return false;
+    for (const step of steps as Array<Record<string, unknown>>) {
+      if (!step || typeof step !== "object") continue;
+      if (conditionHandles(step.when)) return true;
+      if (step.type === "branch") {
+        const arms = Array.isArray(step.branches) ? step.branches : [];
+        for (const arm of arms as Array<Record<string, unknown>>) {
+          if (!arm || typeof arm !== "object") continue;
+          if (conditionHandles(arm.condition)) return true;
+          if (walk(arm.steps)) return true;
+        }
+        if (walk(step.else)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(def?.steps);
 }
 
 /** Tag stamped on the contact so staff see the channel switch at a glance. */
@@ -97,8 +162,16 @@ export async function pauseLeadAutomationOnCall(
 ): Promise<CustomerCalledResult> {
   if (!callerE164) return NOOP;
   try {
-    const resumedWaits = await resumeWaitsWithSentinel(supabase, businessId, callerE164);
+    // Defer FIRST, resume second: the resume flips a parked wait back to
+    // "queued", and the defer scan matches queued runs by lead phone, so
+    // resuming first would re-defer the run it just woke
+    // (earliest_claim_at +120 min) and the worker could not claim it until
+    // then, delaying the diversion and the owner alert by two hours. The
+    // two scans partition cleanly this way: the defer sees only runs that
+    // were already queued when the call came in, the resume sees only the
+    // awaiting_reply waits. A run can never be both.
     const deferredRuns = await deferQueuedRuns(supabase, businessId, callerE164, nowMs);
+    const resumedWaits = await resumeWaitsWithSentinel(supabase, businessId, callerE164, nowMs);
     // Only tag when the call actually intersected live automation, a random
     // caller with no runs is not a "Customer Called" lead-state transition.
     let tagged = false;
@@ -120,7 +193,8 @@ export async function pauseLeadAutomationOnCall(
 async function resumeWaitsWithSentinel(
   supabase: AnyClient,
   businessId: string,
-  from: string
+  from: string,
+  nowMs: number
 ): Promise<number> {
   const { data, error } = await supabase
     .from("ai_flow_runs")
@@ -156,7 +230,16 @@ async function resumeWaitsWithSentinel(
         : {};
     const nextContext = {
       ...(run.context ?? {}),
-      vars: { ...prevVars, [saveAs]: CUSTOMER_CALLED_SENTINEL, ...markerVars },
+      // Run-level stamp alongside the sentinel: the worker gate reads this
+      // var, so the diversion no longer depends on a branch ever reading
+      // the wait's saveAs var. Stamped with the call time, not the resume
+      // time, so the owner alert can say when they called.
+      vars: {
+        ...prevVars,
+        [saveAs]: CUSTOMER_CALLED_SENTINEL,
+        [CUSTOMER_CALLED_AT_VAR]: new Date(nowMs).toISOString(),
+        ...markerVars
+      },
       waiting_reply: {
         ...(run.context?.waiting_reply as Record<string, unknown>),
         result: CUSTOMER_CALLED_SENTINEL
@@ -202,7 +285,7 @@ async function deferQueuedRuns(
   // business. Selecting first keeps the lead filter authoritative.
   const { data, error } = await supabase
     .from("ai_flow_runs")
-    .select("id, earliest_claim_at")
+    .select("id, context, earliest_claim_at")
     .eq("business_id", businessId)
     .eq("status", "queued")
     .or(`context->trigger->>from.eq.${caller},context->vars->>lead_phone.eq.${caller}`)
@@ -211,24 +294,49 @@ async function deferQueuedRuns(
     console.error("customer_called: queued lookup", error);
     return 0;
   }
-  const rows = (data ?? []) as Array<{ id: string; earliest_claim_at: string | null }>;
+  const rows = (data ?? []) as Array<{
+    id: string;
+    context: Record<string, unknown> | null;
+    earliest_claim_at: string | null;
+  }>;
   // Only push runs that would wake SOONER than the pause window; a run
   // already sleeping past it keeps its later resume time.
-  const ids = rows
-    .filter((r) => r.earliest_claim_at === null || r.earliest_claim_at < resumeIso)
-    .map((r) => r.id);
-  if (ids.length === 0) return 0;
-  const { data: updated, error: updErr } = await supabase
-    .from("ai_flow_runs")
-    .update({ earliest_claim_at: resumeIso, updated_at: new Date().toISOString() })
-    .in("id", ids)
-    .eq("status", "queued")
-    .select("id");
-  if (updErr) {
-    console.error("customer_called: queued defer", updErr);
-    return 0;
+  const due = rows.filter(
+    (r) => r.earliest_claim_at === null || r.earliest_claim_at < resumeIso
+  );
+  if (due.length === 0) return 0;
+  // Per-run update, not one bulk `.in("id", ...)`: the stamp is a run-level
+  // var merged into that run's own context, and a bulk update cannot carry
+  // a different context per row. The stamp is what stops the run sending
+  // when it wakes hours later; the deferral alone only delays it.
+  const calledAtIso = new Date(nowMs).toISOString();
+  let deferred = 0;
+  for (const run of due) {
+    const prevVars =
+      run.context?.vars && typeof run.context.vars === "object"
+        ? (run.context.vars as Record<string, unknown>)
+        : {};
+    const nextContext = {
+      ...(run.context ?? {}),
+      vars: { ...prevVars, [CUSTOMER_CALLED_AT_VAR]: calledAtIso }
+    };
+    const { data: updated, error: updErr } = await supabase
+      .from("ai_flow_runs")
+      .update({
+        earliest_claim_at: resumeIso,
+        context: nextContext,
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", run.id)
+      .eq("status", "queued")
+      .select("id");
+    if (updErr) {
+      console.error("customer_called: queued defer", updErr);
+      continue;
+    }
+    if ((updated ?? []).length > 0) deferred += 1;
   }
-  return (updated ?? []).length;
+  return deferred;
 }
 
 /** Append the "Customer Called" tag to the caller's contact (alias-aware). */

@@ -617,6 +617,35 @@ export function voicemailMessageBeingLeft(
   return ctx.voicemailBeingLeft && !ctx.voicemailCutShort && deterministicVoicemail;
 }
 
+export type VoicemailOutcome =
+  | "voicemail_left"
+  | "voicemail_being_left"
+  | "voicemail_not_left"
+  | "not_voicemail";
+
+/**
+ * Derive the owner summary's voicemail outcome line from the FINAL call
+ * stamps, in one place, so the composer never re-derives it from a
+ * mid-call claim. Precedence is finality order: a delivered stamp beats a
+ * lingering being-left flag (a delivered message is left even if the
+ * in-between flag was never cleared); being-left only when a platform
+ * speak is genuinely still pending (the value `voicemailMessageBeingLeft`
+ * already resolved at the close handler: deterministic speak after
+ * teardown, never the model path, never a cut-short read); everything
+ * else is not-left. Not-detected is its own outcome so a caller that
+ * forgot the detected guard renders nothing sensible by accident.
+ */
+export function resolveVoicemailOutcome(voicemail?: {
+  detected?: boolean;
+  messageLeft?: boolean;
+  messageBeingLeft?: boolean;
+}): VoicemailOutcome {
+  if (voicemail?.detected !== true) return "not_voicemail";
+  if (voicemail.messageLeft === true) return "voicemail_left";
+  if (voicemail.messageBeingLeft === true) return "voicemail_being_left";
+  return "voicemail_not_left";
+}
+
 /** Parse `IntakeAlertContext` out of a raw `voice_handoff_sessions.context`. */
 export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
   const c = (ctx && typeof ctx === "object" ? ctx : {}) as Record<string, unknown>;
@@ -806,13 +835,15 @@ export function composeIntakeLeadSms(input: {
     // has no outcome line, so the clause cannot attach and the summary stays
     // as it was. Inbound alerts ignore the clause: it is a place_ai_call
     // field, and a partner transfer is not that step.
-    const base = input.voicemail.messageLeft
-      ? "Outcome: reached voicemail, left the scripted message"
-      : input.voicemail.messageBeingLeft === true
-        ? // The platform speaks the script AFTER the media stream (and so
-          // this alert) is torn down; the call page shows the final result.
-          "Outcome: reached voicemail, the scripted message is being left"
-        : "Outcome: reached voicemail, no message left";
+    const outcome = resolveVoicemailOutcome(input.voicemail);
+    const base =
+      outcome === "voicemail_left"
+        ? "Outcome: reached voicemail, left the scripted message"
+        : outcome === "voicemail_being_left"
+          ? // The platform speaks the script AFTER the media stream (and so
+            // this alert) is torn down; the call page shows the final result.
+            "Outcome: reached voicemail, the scripted message is being left"
+          : "Outcome: reached voicemail, no message left";
     lines.push(outcomeWithNoAnswerNote(base, input.noAnswerSummaryNote, outbound));
   }
   // What the platform already knew, before anything the conversation added.

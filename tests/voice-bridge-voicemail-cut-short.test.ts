@@ -53,6 +53,22 @@ describe("voicemail cut-short: bridge stamps and alert rendering", () => {
     expect(implSlice).toContain("voicemail_cut_short: true");
   });
 
+  it("markCutShort is documented as a verdict record, not the line flip", () => {
+    // NCPO #2290 item 4: voicemailMessageBeingLeft already returns false
+    // on the model path (its deterministicVoicemail term is false there),
+    // so the stamp is not what flips the alert line. It is kept as the
+    // durable record of the gate's final refusal verdict, and the backstop
+    // term in the helper's conjunction. The old comment overstated it as
+    // the thing that stops the close handler reading "being left".
+    const docAt = bridge.indexOf("markCutShort?: () => Promise<void>;");
+    expect(docAt).toBeGreaterThan(-1);
+    const docSlice = bridge.slice(Math.max(0, docAt - 1400), docAt);
+    expect(docSlice).toContain("durable");
+    expect(docSlice).toContain("backstop");
+    expect(docSlice).toContain("already returns false");
+    expect(docSlice).not.toContain("so the owner summary renders \"no message left\"");
+  });
+
   it("the close handler gates 'being left' on the cut-short stamp and deterministic mode", () => {
     // "Being left" renders only when a platform speak is genuinely still
     // pending (deterministic path). A held claim without a delivered stamp
