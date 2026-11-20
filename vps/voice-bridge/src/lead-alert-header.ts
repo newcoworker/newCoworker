@@ -6,6 +6,8 @@
  * shared module. tests/lead-alert-header-lockstep.test.ts compares outputs.
  */
 
+import { canonicalLeadSourceName } from "./public-lead-source.js";
+
 const SENTINELS = new Set([
   "",
   "-",
@@ -16,7 +18,12 @@ const SENTINELS = new Set([
   "not given",
   "not_given",
   "null",
-  "unknown"
+  "unknown",
+  // The model's filler when it has no street: "the area" is never an
+  // address, a city, a type, or a source, so it counts as missing
+  // everywhere a sentinel does.
+  "the area",
+  "in the area"
 ]);
 
 const LEAD_TYPE_KEYS = [
@@ -65,6 +72,16 @@ const EXTRA_ORDER: ExtraAlertField[] = ["price", "phone", "email", "source"];
 
 function isSentinel(value: string): boolean {
   return SENTINELS.has(value.trim().toLowerCase());
+}
+
+/**
+ * A captured or extracted address that means "unknown": the model's filler
+ * when it has no street ("the area"), alongside the existing sentinels.
+ * The call summary composer uses this so the Address line is left out
+ * instead of printing the placeholder.
+ */
+export function isPlaceholderAddress(value: string): boolean {
+  return isSentinel(value);
 }
 
 function isEmptyExtracted(value: string): boolean {
@@ -166,6 +183,7 @@ function hasLeadContext(vars: Record<string, unknown>): boolean {
 
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
 const ADDRESS_LINE = /^address\s*:/i;
+const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 
 /**
@@ -214,6 +232,23 @@ export function applyStandardLeadHeader(
     }
   }
 
+  // A template that already prints a Source line keeps the line, but a
+  // garbled value on it is still repaired: the extractor files
+  // "RealRealEstateAgents com" into web_source, and the template renders
+  // it verbatim. Clean values rewrite to themselves, so this is a no-op
+  // for every source that is already right.
+  const sourceIdx = lines.findIndex((line) => SOURCE_LINE.test(line.trim()));
+  if (sourceIdx >= 0) {
+    const current = labelValue(lines[sourceIdx], SOURCE_LINE);
+    const canonical = canonicalLeadSourceName(current);
+    if (canonical !== current) {
+      lines[sourceIdx] = lines[sourceIdx].replace(
+        /^(\s*(?:source|lead source)\s*:\s*).*$/i,
+        (_match, prefix: string) => `${prefix}${canonical}`
+      );
+    }
+  }
+
   const kept: string[] = [];
   let seenType = false;
   let seenAddress = false;
@@ -252,7 +287,10 @@ export function applyStandardLeadHeader(
     if (kept.some((line) => spec.already.test(line.trim()))) continue;
     const value = readString(vars, spec.keys);
     if (!value) continue;
-    missing.push(`${spec.label}: ${value}`);
+    // A garbled source files as "RealRealEstateAgents com"; the extra line
+    // shows the canonical site instead. Other fields pass through as-is.
+    const display = field === "source" ? canonicalLeadSourceName(value) : value;
+    missing.push(`${spec.label}: ${display}`);
   }
 
   const insertAt = kept.length > 0 && STAR_LINE.test(kept[0].trim()) ? 1 : 0;

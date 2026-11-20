@@ -12,6 +12,7 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   STAR_ROW,
+  streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE
 } from "../vps/voice-bridge/src/intake";
 import {
@@ -40,6 +41,31 @@ describe("intakeSystemInstruction", () => {
     const instr = intakeSystemInstruction("Acme", undefined, null, []);
     expect(instr).toContain("Acme's office");
     expect(instr).toContain(DEFAULT_INTAKE_CAPTURE_FIELDS.join(", "));
+  });
+
+  it("tells the model to leave an unknown address out of capture_lead, never to fill it", () => {
+    // The owner summary printed "Address: the area" because the model
+    // filled the gap with a placeholder. The fix starts here: omit the
+    // field when the street is unknown.
+    const instr = intakeSystemInstruction("Acme", undefined, null, []);
+    expect(instr).toContain("the area");
+    expect(instr).toContain("leave it out of `capture_lead`");
+    expect(instr).not.toContain("Address: the area");
+  });
+
+  it("hands the model the canonical source name when the briefing garbles it", () => {
+    const instr = intakeSystemInstruction(
+      "Acme",
+      undefined,
+      null,
+      [],
+      false,
+      undefined,
+      false,
+      "They inquired through RealRealEstateAgents com about selling."
+    );
+    expect(instr).toContain("RealEstateAgents.com");
+    expect(instr).not.toContain("RealRealEstateAgents com");
   });
 
   it("transfer mode pivots to the good-time script and names the agent", () => {
@@ -511,6 +537,50 @@ describe("composeIntakeLeadSms", () => {
     expect(text.split("\n").some((line) => /^address\s*:/i.test(line))).toBe(false);
   });
 
+  it("leaves the Address line out when the capture only has 'the area'", () => {
+    // The model writes "the area" when it has no street. The summary must
+    // omit the line instead of printing "Address: the area".
+    const plain = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", address: "the area" },
+      transcript: "",
+      maxChars: 3000
+    });
+    expect(plain).not.toContain("Address:");
+    expect(plain).toContain("Name: Sam");
+    const headed = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", address: "the area" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: {}
+    });
+    expect(headed).not.toContain("Address:");
+  });
+
+  it("uses the run's street over a captured 'the area'", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { address: "the area" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "buyer", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    expect(text).not.toContain("the area");
+  });
+
+  it("does not print a run var address of 'the area'", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "the area" }
+    });
+    expect(text).not.toContain("Address:");
+  });
+
   it("keeps the lead header when the summary is truncated", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
@@ -606,6 +676,60 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
       "Their name: Isiah Perez. They inquired through listwithclever.com about selling in Phoenix.";
     const text = composeIntakeLeadSms({ ...base, flowContextNote: note });
     expect(text).toContain(`Call briefing: ${note}`);
+  });
+
+  it("uses the address from the referral briefing when the capture has none", () => {
+    // Jim Deluca: the model captured no street, but the ReferralExchange
+    // text the flow briefed the call with carries it. The summary prints
+    // that address rather than arriving with no address at all.
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Jim Deluca" },
+      flowContextNote:
+        "Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018, seller via RealEstateAgents.com."
+    });
+    expect(text).toContain("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(text).not.toContain("Address: the area");
+  });
+
+  it("does not invent an address from a briefing with no street in it", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Jim Deluca" },
+      flowContextNote:
+        "Jim Deluca inquired through RealEstateAgents.com and is a seller in Phoenix, AZ."
+    });
+    expect(text.split("\n").some((line) => /^address\s*:/i.test(line))).toBe(false);
+  });
+
+  it("finds a street in briefing text and nothing in prices, phones, or bare cities", () => {
+    expect(streetAddressInText("Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018.")).toBe(
+      "4821 E Calle Ventura, Phoenix, AZ 85018"
+    );
+    expect(streetAddressInText("72 Farnsworth Drive, Mesa AZ 85209")).toBe(
+      "72 Farnsworth Drive, Mesa AZ 85209"
+    );
+    expect(streetAddressInText("Price $1,200,000, Phoenix, AZ 85018.")).toBe("");
+    expect(streetAddressInText("Call back at 602-695-1142, Phoenix, AZ 85018.")).toBe("");
+    expect(streetAddressInText("Seller in Phoenix, AZ.")).toBe("");
+    expect(streetAddressInText("")).toBe("");
+  });
+
+  it("canonicalizes a garbled lead source on the Lead source line and in the briefing", () => {
+    // Kyla Bancroft (same for Rushab Shah and Omar Milflores): the source
+    // arrived as "RealRealEstateAgents com" and the summary must show the
+    // site instead, on both lines that name it.
+    const text = composeIntakeLeadSms({
+      ...base,
+      leadE164: "+16025550100",
+      known: { name: "Kyla Bancroft", leadSource: "RealRealEstateAgents com" },
+      flowContextNote: "Kyla Bancroft inquired through RealRealEstateAgents com about selling."
+    });
+    expect(text).toContain("Lead source: RealEstateAgents.com");
+    expect(text).toContain(
+      "Call briefing: Kyla Bancroft inquired through RealEstateAgents.com about selling."
+    );
+    expect(text).not.toContain("RealRealEstateAgents com");
   });
 
   it("states a voicemail outcome instead of implying a conversation", () => {

@@ -20,6 +20,18 @@ const FIXTURES: {
     vars: { property_address: "3075 East Agritopia Loop North, Gilbert AZ 85296" }
   },
   { body: "Address: none", vars: {} },
+  // A placeholder address is no address: dropped when the run has none,
+  // replaced when it has a street.
+  { body: "Address: the area\n\nHello", vars: {} },
+  {
+    body: "Address: the area",
+    vars: { lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+  },
+  { body: "New lead", vars: { lead_address: "the area" } },
+  // A garbled source is canonicalized on the Source extra and on a line
+  // the template already printed.
+  { body: "Hello", vars: { web_source: "RealRealEstateAgents com" }, extra: ["source"] },
+  { body: "Lead source: RealRealEstateAgents com\nHello", vars: {} },
   {
     body: "Address: Florence, AZ 85132\n\nHello",
     vars: { lead_address: "12357 N Hohokam Rd, Florence, AZ 85132" }

@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   applyLeadFacingSourceNames,
+  canonicalLeadSourceName,
+  canonicalizeLeadSourceMentions,
   leadSourceSpeechInstruction,
   midCallLeadBrief,
   publicLeadSourceName,
@@ -153,6 +155,61 @@ describe("midCallLeadBrief", () => {
     expect(cue).toContain("Source: RealEstateAgents.com.");
     expect(cue).toContain('Never say "ReferralExchange"');
     expect(cue).not.toContain("Source: Referral Exchange");
+  });
+});
+
+describe("canonicalLeadSourceName", () => {
+  it("repairs the extractor's doubled-name garble and leaves clean names alone", () => {
+    // Kyla Bancroft, Rushab Shah, Omar Milflores: the browse extractor read
+    // the RealEstateAgents.com logo alt text and filed the source as
+    // "RealRealEstateAgents com". The owner summary must show the site.
+    expect(canonicalLeadSourceName("RealRealEstateAgents com")).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("RealEstateAgents com")).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("RealEstateAgents.com")).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("realestateagents")).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("  RealRealEstateAgents com  ")).toBe("RealEstateAgents.com");
+    // Owner surfaces keep the internal vendor name when it is already clean.
+    expect(canonicalLeadSourceName("ReferralExchange")).toBe("ReferralExchange");
+    expect(canonicalLeadSourceName("Realtor.com")).toBe("Realtor.com");
+    expect(canonicalLeadSourceName("realtor com")).toBe("Realtor.com");
+    expect(canonicalLeadSourceName("Clever")).toBe("Clever");
+    expect(canonicalLeadSourceName("HomeLight")).toBe("HomeLight");
+    expect(canonicalLeadSourceName("Zillow")).toBe("Zillow");
+    // Unknown sources pass through untouched, never remapped to a guess.
+    expect(canonicalLeadSourceName("HomeLight Referral")).toBe("HomeLight Referral");
+    expect(canonicalLeadSourceName("Some New Portal")).toBe("Some New Portal");
+    expect(canonicalLeadSourceName("")).toBe("");
+    expect(canonicalLeadSourceName("   ")).toBe("");
+  });
+});
+
+describe("canonicalizeLeadSourceMentions", () => {
+  it("repairs a garbled source inside a briefing sentence and leaves other prose alone", () => {
+    expect(
+      canonicalizeLeadSourceMentions(
+        "They inquired through RealRealEstateAgents com about selling."
+      )
+    ).toBe("They inquired through RealEstateAgents.com about selling.");
+    expect(
+      canonicalizeLeadSourceMentions(
+        "They inquired through RealEstateAgents.com about selling."
+      )
+    ).toBe("They inquired through RealEstateAgents.com about selling.");
+    expect(canonicalizeLeadSourceMentions("They inquired through Realtor com about buying.")).toBe(
+      "They inquired through Realtor.com about buying."
+    );
+    // The internal vendor name stays on owner text, and a bare generic
+    // phrase is not a source mention: only a ".com" form is rewritten.
+    expect(canonicalizeLeadSourceMentions("Source: ReferralExchange.")).toBe(
+      "Source: ReferralExchange."
+    );
+    expect(
+      canonicalizeLeadSourceMentions("They inquired through listwithclever.com about selling.")
+    ).toBe("They inquired through listwithclever.com about selling.");
+    expect(canonicalizeLeadSourceMentions("We are real estate agents in the Phoenix area.")).toBe(
+      "We are real estate agents in the Phoenix area."
+    );
+    expect(canonicalizeLeadSourceMentions("")).toBe("");
   });
 });
 

@@ -118,6 +118,85 @@ export function publicLeadSourceName(
 }
 
 /**
+ * Known lead sources and the name the owner summary shows for each.
+ *
+ * The browse extractor reads the referral portal's "Web Source" row, which
+ * is often a site logo, and files a garble: "RealRealEstateAgents com" for
+ * RealEstateAgents.com (Kyla Bancroft, Rushab Shah, Omar Milflores). The
+ * summary normalizes the value against this list instead of printing the
+ * garble. An unknown source passes through trimmed, never remapped to a
+ * guess. The internal vendor name stays as-is on owner text: only the
+ * garbled spellings of the public site collapse to the site name.
+ */
+export const KNOWN_LEAD_SOURCES: readonly {
+  /** Name the owner summary shows. */
+  display: string;
+  /** Normalized spellings that mean this source (see canonicalSourceKey). */
+  keys: readonly string[];
+}[] = [
+  { display: "RealEstateAgents.com", keys: ["realestateagentscom", "realestateagents"] },
+  { display: "ReferralExchange", keys: ["referralexchange"] },
+  { display: "Realtor.com", keys: ["realtorcom", "realtor"] },
+  { display: "Clever", keys: ["clever"] },
+  { display: "HomeLight", keys: ["homelight"] },
+  { display: "Zillow", keys: ["zillow"] }
+];
+
+/**
+ * The match key for one source label: camelCase and separators split, then
+ * consecutive duplicate parts collapse, so "RealRealEstateAgents com"
+ * ("real", "real", "estate", "agents", "com") keys the same as
+ * "RealEstateAgents.com". Compare with matchKey, which keeps the doubling.
+ */
+function canonicalSourceKey(label: string): string {
+  const parts = sourceNameParts(label);
+  const deduped: string[] = [];
+  for (const part of parts) {
+    if (deduped[deduped.length - 1] !== part) deduped.push(part);
+  }
+  return deduped.join("");
+}
+
+/**
+ * The owner-summary name for one source label. A garbled spelling of a
+ * known source returns that source's display name; anything else comes back
+ * trimmed, so a tenant with no mapping is unchanged.
+ */
+export function canonicalLeadSourceName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const key = canonicalSourceKey(trimmed);
+  const found = KNOWN_LEAD_SOURCES.find((source) => source.keys.includes(key));
+  return found ? found.display : trimmed;
+}
+
+/**
+ * Repair garbled source mentions inside owner-facing prose (a call
+ * briefing, a captured note). Only the ".com" sources rewrite, and only
+ * when the trailing "com" is present, so a bare generic phrase ("we are
+ * real estate agents") and a bare vendor word ("a Realtor called") are
+ * untouched. The first part may repeat, which is the extractor's doubling
+ * ("RealRealEstateAgents com"). A second pass is a no-op: the display name
+ * matches its own pattern and rewrites to itself.
+ */
+function canonicalMentionRegExp(display: string): RegExp {
+  const parts = sourceNameParts(display);
+  const first = escapeRegExp(parts[0]);
+  const rest = parts.slice(1).map(escapeRegExp).join("[\\s._\\-]*");
+  return new RegExp(`\\b(?:${first}[\\s._\\-]*){1,2}${rest}\\b`, "gi");
+}
+
+export function canonicalizeLeadSourceMentions(text: string): string {
+  if (!text) return "";
+  let next = text;
+  for (const source of KNOWN_LEAD_SOURCES) {
+    if (!source.display.endsWith(".com")) continue;
+    next = next.replace(canonicalMentionRegExp(source.display), source.display);
+  }
+  return next;
+}
+
+/**
  * Replace every known internal source inside lead-facing prose. The public
  * name keeps its own spelling. A second pass is a no-op, which is what lets
  * the planner and the send path both apply this.

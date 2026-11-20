@@ -114,6 +114,51 @@ describe("applyStandardLeadHeader", () => {
   });
 });
 
+describe("placeholder addresses and garbled sources", () => {
+  it("treats 'the area' as no address at all", () => {
+    // The model writes "the area" into a captured address when it has no
+    // street. The summary must leave the line out, never print it.
+    expect(readLeadAddress({ lead_address: "the area" })).toBe("");
+    expect(
+      readLeadAddress({ lead_address: "the area", city: "Mesa", state: "AZ", zip: "85209" })
+    ).toBe(COARSE);
+    expect(hasLeadContext({ lead_address: "the area" })).toBe(false);
+    expect(applyStandardLeadHeader("Address: the area\n\nHello", {})).toBe(
+      "Lead type: Unknown\n\nHello"
+    );
+    expect(applyStandardLeadHeader("Address: the area\n\nHello", { lead_address: STREET })).toBe(
+      `Lead type: Unknown\nAddress: ${STREET}\n\nHello`
+    );
+    expect(applyStandardLeadHeader("New lead", { lead_address: "the area" })).toBe(
+      "Lead type: Unknown\nNew lead"
+    );
+  });
+
+  it("canonicalizes a garbled source on the Source extra and on an existing Source line", () => {
+    const added = applyStandardLeadHeader(
+      "Hello",
+      { web_source: "RealRealEstateAgents com" },
+      { extraFields: ["source"] }
+    );
+    expect(added).toContain("Source: RealEstateAgents.com");
+    expect(added).not.toContain("RealRealEstateAgents com");
+    const rewritten = applyStandardLeadHeader(
+      "Lead source: RealRealEstateAgents com\nHello",
+      { web_source: "Clever" },
+      { extraFields: ["source"] }
+    );
+    expect(rewritten).toContain("Lead source: RealEstateAgents.com");
+    expect(rewritten).not.toContain("RealRealEstateAgents com");
+    // Clean values are untouched, including the internal vendor name.
+    expect(
+      applyStandardLeadHeader("Lead source: ReferralExchange\nHello", { web_source: "Clever" })
+    ).toContain("Lead source: ReferralExchange");
+    expect(
+      applyStandardLeadHeader("Hello", { web_source: "HomeLight" }, { extraFields: ["source"] })
+    ).toContain("Source: HomeLight");
+  });
+});
+
 describe("hasLeadContext and omitUnknownLeadType", () => {
   it("treats empty and sentinel-only vars as no lead context", () => {
     expect(hasLeadContext({})).toBe(false);
