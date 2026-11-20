@@ -1294,6 +1294,13 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
   });
 
+  it("passes an Acuity per-booking link identified by its appointment id", async () => {
+    const reply =
+      "View or change your appointment here: https://app.acuityscheduling.com/schedule.php?owner=32639029&apptId=1414932698&ref=email";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
   it("still guards a general Acuity scheduling page link", async () => {
     const reply =
       "Grab a spot here: https://app.acuityscheduling.com/schedule.php?owner=32639029";

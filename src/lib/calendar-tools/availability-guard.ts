@@ -326,12 +326,15 @@ function isPerBookingChangeLink(url: string): boolean {
   const lower = url.toLowerCase();
   if (/calendly\.com\/(?:reschedulings|cancellations)\//.test(lower)) return true;
   if (/cal\.com\/booking\//.test(lower)) return true;
-  if (
-    /(?:acuityscheduling\.com|\.as\.me)\/schedule\.php\?[^ ]*(?:action=appt|apptId=)/.test(lower)
-  ) {
-    return true;
-  }
-  return false;
+  // Acuity: the appointment's own confirmation page, schedule.php with
+  // an appointment action. The host and path are checked first, then the
+  // query params on their own: no wildcard spans the query, so the
+  // match stays linear on uncontrolled input (CodeQL polynomial regex,
+  // Nov 20 2026).
+  if (!/(?:acuityscheduling\.com|\.as\.me)\/schedule\.php\?/.test(lower)) return false;
+  return (
+    /(?:^|[?&])action=appt(?:[&#]|$)/.test(lower) || /(?:^|[?&])apptId=/i.test(lower)
+  );
 }
 
 /** True when every booking link in the reply is a per-booking change link. */
