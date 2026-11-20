@@ -12,11 +12,15 @@ vi.mock("@/lib/logger", () => ({
 vi.mock("@/lib/ai-flows/queue-health", () => ({
   sweepQueueHealth: vi.fn()
 }));
+vi.mock("@/lib/ai-flows/sms-trigger-health", () => ({
+  sweepSmsTriggerHealth: vi.fn()
+}));
 
 import { POST } from "@/app/api/internal/aiflow-queue-health/route";
 import { assertCronAuth } from "@/lib/cron-auth";
 import { logger } from "@/lib/logger";
 import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+import { sweepSmsTriggerHealth } from "@/lib/ai-flows/sms-trigger-health";
 
 const request = () =>
   new Request("https://example.com/api/internal/aiflow-queue-health", { method: "POST" });
@@ -37,11 +41,24 @@ const EMPTY = {
   errors: [] as string[]
 };
 
+const EMPTY_SMS = {
+  flowsChecked: 0,
+  missed: 0,
+  pending: 0,
+  alerted: 0,
+  cleared: 0,
+  escalated: 0,
+  leaseSkipped: 0,
+  truncated: false,
+  errors: [] as string[]
+};
+
 describe("POST /api/internal/aiflow-queue-health", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(assertCronAuth).mockReturnValue(true);
     vi.mocked(sweepQueueHealth).mockResolvedValue(EMPTY);
+    vi.mocked(sweepSmsTriggerHealth).mockResolvedValue(EMPTY_SMS);
   });
 
   it("rejects a request without the cron bearer", async () => {
@@ -49,6 +66,7 @@ describe("POST /api/internal/aiflow-queue-health", () => {
     const res = await POST(request());
     expect(res.status).toBe(403);
     expect(sweepQueueHealth).not.toHaveBeenCalled();
+    expect(sweepSmsTriggerHealth).not.toHaveBeenCalled();
   });
 
   it("returns the sweep summary", async () => {
@@ -58,9 +76,23 @@ describe("POST /api/internal/aiflow-queue-health", () => {
     expect(res.status).toBe(200);
     expect(body.data.sweep).toBe("aiflow-queue-health");
     expect(body.data.queueAlerted).toBe(1);
+    expect(body.data.smsTriggerHealth).toEqual(EMPTY_SMS);
     expect(logger.info).toHaveBeenCalledWith(
       "aiflow-queue-health: summary",
-      expect.objectContaining({ queueAlerted: 1, stuck: 1 })
+      expect.objectContaining({ queueAlerted: 1, stuck: 1, smsMissed: 0 })
+    );
+  });
+
+  it("runs the sibling SMS-trigger sweep and merges its summary", async () => {
+    vi.mocked(sweepSmsTriggerHealth).mockResolvedValue({ ...EMPTY_SMS, missed: 1, pending: 1 });
+    const res = await POST(request());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(sweepSmsTriggerHealth).toHaveBeenCalledTimes(1);
+    expect(body.data.smsTriggerHealth.missed).toBe(1);
+    expect(logger.info).toHaveBeenCalledWith(
+      "aiflow-queue-health: summary",
+      expect.objectContaining({ smsMissed: 1, smsPending: 1 })
     );
   });
 

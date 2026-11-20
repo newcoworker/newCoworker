@@ -1,0 +1,744 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const defaultClientSpy = vi.fn();
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: (...a: unknown[]) => defaultClientSpy(...a)
+}));
+
+const recordSystemLog = vi.fn();
+vi.mock("@/lib/db/system-logs", () => ({
+  recordSystemLog: (...a: unknown[]) => recordSystemLog(...a)
+}));
+
+const dispatchUrgentNotification = vi.fn();
+vi.mock("@/lib/notifications/dispatch", () => ({
+  dispatchUrgentNotification: (...a: unknown[]) => dispatchUrgentNotification(...a)
+}));
+
+import { queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
+import {
+  SMS_TRIGGER_LOOKBACK_MS,
+  detectMissedSmsTriggers,
+  sweepSmsTriggerHealth,
+  type SmsJobInput
+} from "@/lib/ai-flows/sms-trigger-health";
+
+const NOW = new Date("2026-11-20T15:00:00.000Z");
+const NOW_MS = NOW.getTime();
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const BIZ_2 = "22222222-2222-4222-8222-222222222222";
+const SENDER = "+14165550001";
+
+type Result = { data: unknown; error: { message: string } | null };
+
+/** Table-aware db stub for the sweep's query shapes (plus the lock RPC). */
+function healthDb(opts: {
+  flows: Result;
+  jobsByBusiness?: Record<string, Result>;
+  runsByBusiness?: Record<string, Result>;
+  stateByBusiness?: Record<string, Result>;
+  lock?: boolean;
+}) {
+  const from = vi.fn((table: string) => {
+    const eqs: [string, unknown][] = [];
+    const builder: Record<string, unknown> = {};
+    builder.select = vi.fn(() => builder);
+    builder.eq = vi.fn((col: string, v: unknown) => {
+      eqs.push([col, v]);
+      return builder;
+    });
+    builder.is = vi.fn(() => builder);
+    builder.in = vi.fn(() => builder);
+    builder.gte = vi.fn(() => builder);
+    builder.order = vi.fn(() => builder);
+    builder.limit = vi.fn(() => builder);
+    builder.then = (onF: (v: Result) => unknown, onR?: (e: unknown) => unknown) => {
+      const biz = eqs.find(([c]) => c === "business_id")?.[1];
+      const byBiz = (m?: Record<string, Result>): Result =>
+        (typeof biz === "string" ? m?.[biz] : undefined) ?? { data: [], error: null };
+      let result: Result = { data: [], error: null };
+      if (table === "ai_flows") result = opts.flows;
+      else if (table === "sms_inbound_jobs") result = byBiz(opts.jobsByBusiness);
+      else if (table === "ai_flow_runs") result = byBiz(opts.runsByBusiness);
+      else if (table === "system_logs") result = byBiz(opts.stateByBusiness);
+      return Promise.resolve(result).then(onF, onR);
+    };
+    return builder;
+  });
+  const rpc = vi.fn(async (fn: string) => {
+    if (fn === "ai_flow_queue_health_try_lock") {
+      return { data: opts.lock ?? true, error: null };
+    }
+    if (fn === "ai_flow_queue_health_unlock") return { data: true, error: null };
+    return { data: null, error: null };
+  });
+  return { db: { from, rpc } as never };
+}
+
+/** One persisted Telnyx inbound envelope, as sms_inbound_jobs stores it. */
+function job(
+  id: string,
+  opts: { from?: string; text?: string; atMs?: number; createdAt?: string } = {}
+) {
+  const atMs = opts.atMs ?? NOW_MS - 60_000;
+  return {
+    id,
+    payload: {
+      data: {
+        id: `evt-${id}`,
+        payload: {
+          from: { phone_number: opts.from ?? SENDER },
+          to: [{ phone_number: "+18885550100" }],
+          text: opts.text ?? "hi there"
+        }
+      }
+    },
+    created_at: opts.createdAt ?? new Date(atMs).toISOString()
+  };
+}
+
+function cueFlow(id = "flow-1") {
+  return {
+    id,
+    business_id: BIZ,
+    definition: {
+      trigger: {
+        channel: "sms",
+        correlationWindowMinutes: 0,
+        conditions: [{ type: "contains", value: "LIVE TRANSFER" }]
+      }
+    }
+  };
+}
+
+function cueJob(id = "job-1", atMs = NOW_MS - 250) {
+  return job(id, { text: "LIVE TRANSFER: Jane Seller, 602-555-0100", atMs });
+}
+
+function stateRow(
+  event: string,
+  flowId: string,
+  createdAt: string,
+  extraPayload: Record<string, unknown> = {},
+  level?: string
+) {
+  return {
+    event,
+    level: level ?? null,
+    created_at: createdAt,
+    payload: { flow_id: flowId, ...extraPayload }
+  };
+}
+
+function smsJob(text: string, atMs: number, businessId = BIZ): SmsJobInput {
+  return { jobId: `job-${atMs}`, businessId, from: SENDER, text, atMs };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  defaultClientSpy.mockReset();
+  recordSystemLog.mockResolvedValue(undefined);
+  dispatchUrgentNotification.mockResolvedValue({ results: [] });
+});
+
+describe("detectMissedSmsTriggers", () => {
+  const flow = {
+    id: "flow-1",
+    businessId: BIZ,
+    definition: cueFlow().definition
+  };
+
+  it("flags a Cue-style 0-minute match with no run", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 250)],
+      runs: [],
+      nowMs: NOW_MS
+    });
+    expect(missed).toHaveLength(1);
+    expect(missed[0].flowId).toBe("flow-1");
+    expect(missed[0].matchCount).toBe(1);
+    expect(missed[0].firstMatchAtMs).toBe(NOW_MS - 250);
+    expect(missed[0].lastMatchAtMs).toBe(NOW_MS - 250);
+  });
+
+  it("does not flag when a run started in the lookback", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 250)],
+      runs: [{ flowId: "flow-1", createdAt: new Date(NOW_MS - 200).toISOString() }],
+      nowMs: NOW_MS
+    });
+    expect(missed).toEqual([]);
+  });
+
+  it("flags when the only run is older than the 24 hour lookback", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 250)],
+      runs: [
+        {
+          flowId: "flow-1",
+          createdAt: new Date(NOW_MS - SMS_TRIGGER_LOOKBACK_MS - 1000).toISOString()
+        }
+      ],
+      nowMs: NOW_MS
+    });
+    expect(missed).toHaveLength(1);
+  });
+
+  it("treats a run with an unparsable timestamp as a run (fail open)", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 250)],
+      runs: [{ flowId: "flow-1", createdAt: "not-a-time" }],
+      nowMs: NOW_MS
+    });
+    expect(missed).toEqual([]);
+  });
+
+  it("flags the earlier LIVE TRANSFER, not the keyword-less follow-up", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [
+        smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 30_000),
+        smsJob("ok thanks", NOW_MS - 250)
+      ],
+      runs: [],
+      nowMs: NOW_MS
+    });
+    expect(missed).toHaveLength(1);
+    expect(missed[0].matchCount).toBe(1);
+    expect(missed[0].firstMatchAtMs).toBe(NOW_MS - 30_000);
+  });
+
+  it("still correlates a 15-minute HomeLight text-then-link pair", () => {
+    const homeLight = {
+      id: "flow-hl",
+      businessId: BIZ,
+      definition: {
+        trigger: {
+          channel: "sms",
+          correlationWindowMinutes: 15,
+          conditions: [
+            { type: "contains", value: "New HomeLight" },
+            { type: "has_url" }
+          ]
+        }
+      }
+    };
+    const missed = detectMissedSmsTriggers({
+      flows: [homeLight],
+      jobs: [
+        smsJob("New HomeLight Warm Transfer: John Buyer", NOW_MS - 14 * 60_000),
+        smsJob("View details https://hmlt.co/abc123", NOW_MS - 250)
+      ],
+      runs: [],
+      nowMs: NOW_MS
+    });
+    expect(missed).toHaveLength(1);
+    expect(missed[0].matchCount).toBe(1);
+    expect(missed[0].firstMatchAtMs).toBe(NOW_MS - 250);
+  });
+
+  it("ignores flows with no SMS trigger and jobs from other businesses", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [
+        { id: "flow-web", businessId: BIZ, definition: { trigger: { channel: "webhook", conditions: [] } } },
+        flow
+      ],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller", NOW_MS - 250, BIZ_2)],
+      runs: [],
+      nowMs: NOW_MS
+    });
+    expect(missed).toEqual([]);
+  });
+
+  it("skips a trigger whose from_matches refs failed to resolve", () => {
+    const refFlow = {
+      id: "flow-ref",
+      businessId: BIZ,
+      definition: {
+        trigger: {
+          channel: "sms",
+          correlationWindowMinutes: 0,
+          conditions: [
+            {
+              type: "from_matches",
+              ref: { source: "contact", id: "c-1" }
+            }
+          ]
+        }
+      }
+    };
+    const jobs = [smsJob("hello", NOW_MS - 250)];
+    expect(
+      detectMissedSmsTriggers({
+        flows: [refFlow],
+        jobs,
+        runs: [],
+        nowMs: NOW_MS,
+        refValuesByFlow: new Map([["flow-ref", [null]]])
+      })
+    ).toEqual([]);
+    expect(
+      detectMissedSmsTriggers({
+        flows: [refFlow],
+        jobs,
+        runs: [],
+        nowMs: NOW_MS,
+        refValuesByFlow: new Map([["flow-ref", [new Map([["contact:c-1", [SENDER]]])]]])
+      })
+    ).toHaveLength(1);
+  });
+});
+
+describe("sweepSmsTriggerHealth", () => {
+  it("records pending on first observation and does not notify", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.flowsChecked).toBe(1);
+    expect(summary.missed).toBe(1);
+    expect(summary.pending).toBe(1);
+    expect(summary.alerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_sms_trigger_missed_pending" }),
+      db
+    );
+  });
+
+  it("pages on the second consecutive sweep (recent pending log)", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 4 * 60_000).toISOString()
+            )
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.missed).toBe(1);
+    expect(summary.alerted).toBe(1);
+    expect(summary.pending).toBe(0);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.kind).toBe("aiflow_sms_trigger_missed");
+    expect(call.businessId).toBe(BIZ);
+    expect(call.summary).toContain("1 incoming text matched an automation");
+    expect(call.payload).toMatchObject({ flow_id: "flow-1", match_count: 1, streak: 1 });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_sms_trigger_missed" }),
+      db
+    );
+  });
+
+  it("stays quiet when a matching run started", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: {
+        [BIZ]: {
+          data: [{ flow_id: "flow-1", created_at: new Date(NOW_MS - 200).toISOString() }],
+          error: null
+        }
+      },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("clears a previously pending flow once its run appears", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: {
+        [BIZ]: {
+          data: [{ flow_id: "flow-1", created_at: new Date(NOW_MS - 200).toISOString() }],
+          error: null
+        }
+      },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 4 * 60_000).toISOString()
+            )
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.cleared).toBe(1);
+    expect(summary.missed).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_sms_trigger_missed_clear" }),
+      db
+    );
+  });
+
+  it("escalates an open warning still missing after 2 hours", async () => {
+    const openedAt = new Date(NOW_MS - 3 * 60 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              streak: 3,
+              opened_at: openedAt
+            }, "warn")
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.escalated).toBe(1);
+    expect(summary.alerted).toBe(0);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.summary).toContain("still has not started");
+    expect(call.payload).toMatchObject({ escalated: true, severity: "error", streak: 3 });
+  });
+
+  it("escalates with streak 1 when the open log stored no streak", async () => {
+    const openedAt = new Date(NOW_MS - 3 * 60 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              opened_at: openedAt
+            }, "warn")
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.escalated).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.payload).toMatchObject({ streak: 1 });
+  });
+
+  it("stays quiet while an open warning is under 2 hours old", async () => {
+    const openedAt = new Date(NOW_MS - 30 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              streak: 1,
+              opened_at: openedAt
+            }, "warn")
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 1, escalated: 0, alerted: 0, pending: 0 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("re-records pending when the pending log is stale", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 2 * 60 * 60_000).toISOString()
+            )
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 1, pending: 1, alerted: 0 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("re-records pending when the pending log has no usable timestamp", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [stateRow("aiflow_sms_trigger_missed_pending", "flow-1", "not-a-time")],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 1, pending: 1, alerted: 0 });
+  });
+
+  it("pages with the streak continued from an older open log", async () => {
+    const openedAt = new Date(NOW_MS - 3 * 60 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 4 * 60_000).toISOString()
+            ),
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              streak: "2",
+              opened_at: openedAt
+            }, "warn"),
+            // Malformed rows never become flow state.
+            { event: "aiflow_sms_trigger_missed_pending", created_at: openedAt },
+            { event: 4, created_at: openedAt, payload: { flow_id: "flow-1" } }
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.alerted).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.payload).toMatchObject({ streak: 3 });
+  });
+
+  it("does not clear twice when the latest state is already a clear", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: {
+        [BIZ]: {
+          data: [{ flow_id: "flow-1", created_at: new Date(NOW_MS - 200).toISOString() }],
+          error: null
+        }
+      },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_clear",
+              "flow-1",
+              new Date(NOW_MS - 60_000).toISOString()
+            )
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 0, cleared: 0 });
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("skips a business whose run load fails, and one whose state read fails", async () => {
+    const badFlow = { ...cueFlow("flow-bad"), business_id: BIZ_2 };
+    const { db } = healthDb({
+      flows: { data: [cueFlow(), badFlow], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob()], error: null },
+        [BIZ_2]: { data: [cueJob("job-2")], error: null }
+      },
+      runsByBusiness: {
+        [BIZ]: { data: [], error: null },
+        [BIZ_2]: { data: null, error: { message: "runs down" } }
+      },
+      stateByBusiness: {
+        [BIZ]: { data: [], error: null },
+        [BIZ_2]: { data: [], error: null }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.flowsChecked).toBe(1);
+    expect(summary.pending).toBe(1);
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0]).toContain(BIZ_2);
+  });
+
+  it("skips a business whose run load hits the cap rather than paging on partial data", async () => {
+    const runs = Array.from({ length: 1000 }, (_, i) => ({
+      flow_id: "flow-1",
+      created_at: new Date(NOW_MS - i * 1000).toISOString()
+    }));
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: runs, error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 0, missed: 0 });
+    expect(summary.errors).toHaveLength(1);
+       expect(summary.errors[0]).toContain("truncated");
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("flags truncation when the job load hits the cap but still evaluates", async () => {
+    const jobs = Array.from({ length: 1000 }, (_, i) => cueJob(`job-${i}`, NOW_MS - i * 1000));
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: jobs, error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.truncated).toBe(true);
+    expect(summary.missed).toBe(1);
+  });
+
+  it("skips a business whose incident state read fails", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: null, error: { message: "logs down" } } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 1, pending: 0, alerted: 0 });
+    expect(summary.errors).toHaveLength(1);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("records an escalation notify failure without paging twice", async () => {
+    dispatchUrgentNotification.mockRejectedValueOnce(new Error("dispatch down"));
+    const openedAt = new Date(NOW_MS - 3 * 60 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              streak: 1,
+              opened_at: openedAt
+            }, "warn")
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ escalated: 0 });
+    expect(summary.errors).toHaveLength(1);
+  });
+
+  it("records a lock failure and a failed unlock", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const rpc = (db as unknown as { rpc: ReturnType<typeof vi.fn> }).rpc;
+    vi.mocked(rpc).mockImplementationOnce(async () => ({
+      data: null,
+      error: { message: "lock down" }
+    }));
+    const locked = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(locked.errors).toHaveLength(1);
+    expect(locked.errors[0]).toContain("sweep lock");
+
+    vi.mocked(rpc).mockImplementation(async (fn: string) => {
+      if (fn === "ai_flow_queue_health_try_lock") return { data: true, error: null };
+      if (fn === "ai_flow_queue_health_unlock") {
+        return { data: null, error: { message: "unlock down" } };
+      }
+      return { data: null, error: null };
+    });
+    const unlocked = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(unlocked.pending).toBe(1);
+    expect(unlocked.errors).toHaveLength(1);
+    expect(unlocked.errors[0]).toContain("sweep unlock");
+  });
+
+  it("records a client creation failure when no client is injected", async () => {
+    vi.mocked(defaultClientSpy).mockRejectedValueOnce(new Error("no service client"));
+    const summary = await sweepSmsTriggerHealth({ now: NOW });
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0]).toContain("sms trigger health client");
+  });
+
+  it("records a sweep failure when the flows query throws", async () => {
+    const throwing = {
+      from: vi.fn(() => {
+        throw new Error("from exploded");
+      }),
+      rpc: vi.fn(async (fn: string) => {
+        if (fn === "ai_flow_queue_health_try_lock") return { data: true, error: null };
+        if (fn === "ai_flow_queue_health_unlock") return { data: true, error: null };
+        return { data: null, error: null };
+      })
+    };
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: throwing as never });
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0]).toContain("sms trigger health sweep");
+  });
+
+  it("skips job rows with no usable sender or timestamp", async () => {
+    const noFrom = job("job-nofrom", { text: "LIVE TRANSFER: Jane Seller" });
+    delete (noFrom.payload.data.payload as Record<string, unknown>).from;
+    const badTime = job("job-badtime", { text: "LIVE TRANSFER: Jane Seller" });
+    badTime.created_at = "not-a-time";
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [noFrom, badTime], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0 });
+  });
+});
+
+describe("queueHealthEmail sms_trigger kind", () => {
+  it("renders the missed-texts copy in both locales", () => {
+    const en = queueHealthEmail("sms_trigger", "en", 2, "warn", false);
+    expect(en.subject).toBe("Warning: an automation missed incoming texts");
+    expect(en.body).toContain("2 incoming texts matched an automation");
+    expect(en.ctaPath).toBe("/dashboard/aiflows");
+    const es = queueHealthEmail("sms_trigger", "es", 1, "error", true);
+    expect(es.subject).toBe("Una automatización no atendió mensajes entrantes");
+    expect(es.body).toContain("1 mensajes entrantes coincidieron");
+    expect(es.body).toContain("ahora es un error del sistema");
+  });
+});
