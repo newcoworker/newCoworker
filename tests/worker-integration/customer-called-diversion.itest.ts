@@ -40,8 +40,9 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * Round 2 (D1) adds (iv): the send goes to {{trigger.from}} before any
  * step produces lead_phone, so the gate only knows the lead as the
  * trigger sender and the __customer_called_from stamp. (v) pins D4: with
- * no SMS config the owner alert reaches nobody, and the diversion must
- * still write the ai_flow_customer_called_owner_alert_failed row.
+ * a forwarding number but no messaging profile, the owner alert returns
+ * notified null, and the diversion must still write the
+ * ai_flow_customer_called_owner_alert_failed row.
  *
  * The nudge/last-note steps carry NO quietHours on purpose: a send inside
  * the flow's overnight window would defer instead of sending, and the
@@ -457,10 +458,18 @@ describe("customer-called diversion (real worker)", () => {
   it("(v) a diversion whose owner alert reaches nobody still writes the failed-alert row (D4)", async () => {
     const biz = await seedBusiness(db, "IT customer-called owner alert failed");
     await seedContact(db, biz, LEAD);
-    // Deliberately NO SMS config: no forwarding number and no messaging
-    // profile, so notify_owner returns { notified: null } and the
-    // diversion must record the loss instead of counting the owner as
-    // alerted with no trace.
+    // A forwarding number and deliberately NO messaging profile: the
+    // reachable owner number hits the `if (!cfg)` guard and notify_owner
+    // returns { notified: null }, the D4 shape. (No settings at all
+    // would NOT work: the no_phone branch routes to email through the
+    // served notifications function and returns notified "email", so the
+    // row is correctly never written. The no-messaging-config path is
+    // the one that returns null here, same shape as
+    // notify-owner-email-fallback.itest.ts's seedForwardOnly.)
+    const { error: seedErr } = await db
+      .from("business_telnyx_settings")
+      .upsert({ business_id: biz, forward_to_e164: OWNER });
+    if (seedErr) throw new Error(`telnyx settings: ${seedErr.message}`);
     const flowId = await createFlow(
       db,
       biz,
