@@ -115,19 +115,19 @@ describe("package.json overrides vs direct dependencies", () => {
     expect(missing, `root overrides missing from docs/DEPENDENCY-OVERRIDES.md: ${missing.join(", ")}`).toEqual([]);
   });
 
-  it("resolves js-yaml to the GHSA-2883-xcg3-v3hh patched floor", () => {
-    const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as {
-      packages?: Record<string, { version?: string }>;
-    };
-    const yaml = lock.packages?.["node_modules/js-yaml"];
-    expect(yaml, "js-yaml must be in the root lockfile").toBeTruthy();
-    const [maj, min, pat] = (yaml!.version ?? "0.0.0").split(".").map(Number);
-    const atLeast432 =
-      maj > 4 || (maj === 4 && (min > 3 || (min === 3 && pat >= 2)));
+  it("js-yaml is gone from the root tree now that ESLint 10 dropped @eslint/eslintrc", () => {
+    // GHSA-2883-xcg3-v3hh / CVE-2026-84375 (high): the vulnerable copy
+    // reached us only through eslint -> @eslint/eslintrc 3.3.6 -> js-yaml.
+    // ESLint 10 removed the eslintrc system entirely, so no tree requests
+    // js-yaml any more and the override in package.json is an inert safety
+    // pin. If a future dependency reintroduces js-yaml, the override pins it
+    // to the patched 4.3.2 floor and this test must go back to asserting
+    // that floor.
+    const versions = lockedVersions(join(ROOT, "package-lock.json"), "js-yaml");
     expect(
-      atLeast432,
-      `js-yaml@${yaml!.version} is below 4.3.2 (GHSA-2883-xcg3-v3hh / CVE-2026-84375)`
-    ).toBe(true);
+      versions,
+      `js-yaml@${versions.join(", ")} is back in the root lockfile; restore the 4.3.2 floor assertion`
+    ).toEqual([]);
   });
 
   it("keeps ip-address, brace-expansion, and undici on the Sep 2026 patched floors", () => {
