@@ -219,12 +219,14 @@ export const EMAIL_WINDOW_TEXT_MAX = 6000;
 
 /**
  * Max chars of an email trigger's whole windowText (context + newest
- * subject/body + reply markers). Must match buildClassifyPrompt's default
- * maxChars in supabase/functions/_shared/ai_flows/engine.ts: the classify
- * prompt keeps only the last 4000 chars, so a window budgeted to 6000
- * loses its prepended context and the newest subject under the tail clip.
+ * subject/body + reply markers). Kept module-private: no production caller
+ * imports it, and an export only tests call fails the dead-export ratchet.
+ * The value must match buildClassifyPrompt's default maxChars in
+ * supabase/functions/_shared/ai_flows/engine.ts: the classify prompt keeps
+ * only the last 4000 chars, so a window budgeted to 6000 loses its
+ * prepended context and the newest subject under the tail clip.
  */
-export const EMAIL_CLASSIFY_WINDOW_MAX = 4000;
+const EMAIL_CLASSIFY_WINDOW_MAX = 4000;
 
 /** One prior message on the same provider thread, for the classify context. */
 export type EmailThreadPriorMessage = {

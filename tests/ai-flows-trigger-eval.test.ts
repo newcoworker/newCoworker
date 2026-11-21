@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 import {
   EMAIL_WINDOW_TEXT_MAX,
-  EMAIL_CLASSIFY_WINDOW_MAX,
   EMAIL_RELATIONSHIP_MARKER,
   EMAIL_THREAD_CONTEXT_MAX,
   EMAIL_THREAD_HISTORY_MARKER,
@@ -463,7 +462,7 @@ describe("emailTriggerScope", () => {
     });
     // The whole window must fit buildClassifyPrompt's 4000-char tail clip,
     // so the clip is the window itself, not a 6000-char run context.
-    expect(scope.windowText.length).toBe(EMAIL_CLASSIFY_WINDOW_MAX);
+    expect(scope.windowText.length).toBe(4000);
     expect("received_at" in scope).toBe(false);
   });
 
@@ -1065,7 +1064,7 @@ describe("emailTriggerScope: prior thread context", () => {
         { from: "luis@agency.example.com", snippet: "Sending the playbook." }
       ])
     });
-    expect(scope.windowText.length).toBe(EMAIL_CLASSIFY_WINDOW_MAX);
+    expect(scope.windowText.length).toBe(4000);
     // The subject still leads the body block, and the context is intact.
     expect(scope.windowText).toContain("[thread history]");
     expect(scope.windowText).toContain("Re: [Contact form] Quick idea");
@@ -1089,7 +1088,9 @@ describe("emailTriggerScope: prior thread context", () => {
       weRepliedOnThread: true,
       outreachReply: true
     });
-    expect(scope.windowText.length).toBeLessThanOrEqual(EMAIL_CLASSIFY_WINDOW_MAX);
+    // 4000 is the classify clip (EMAIL_CLASSIFY_WINDOW_MAX in
+    // trigger-eval.ts, buildClassifyPrompt's default maxChars).
+    expect(scope.windowText.length).toBeLessThanOrEqual(4000);
     // Apply the same tail clip classify uses: the context, the newest
     // subject and the start of the body must survive it, markers last.
     const clipped = scope.windowText.slice(-4000);
