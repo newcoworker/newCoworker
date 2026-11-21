@@ -221,6 +221,32 @@ describe("processMessengerJobs", () => {
     expect(deps3.updateContact).not.toHaveBeenCalled();
   });
 
+  it("sends the handoff line in local mode when the engine refuses over cap without suppressing", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "Let me have someone get back to you.",
+        refusedOverCap: true,
+        suppressedOverCap: false,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 1, failed: 0 });
+    expect(deps.send).toHaveBeenCalledWith(
+      "messenger",
+      "p1",
+      "page-tok",
+      "psid-1",
+      "Let me have someone get back to you."
+    );
+    expect(deps.complete).toHaveBeenCalledWith(
+      "job-1",
+      "Let me have someone get back to you.",
+      9
+    );
+    expect(deps.fail).not.toHaveBeenCalled();
+  });
+
   it("sends nothing in pause mode when the engine suppresses the over-cap turn", async () => {
     const deps = makeDeps({
       runTurn: vi.fn(async () => ({

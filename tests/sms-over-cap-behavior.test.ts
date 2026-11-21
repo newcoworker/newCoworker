@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  LOCAL_HANDOFF_LINE as DENO_HANDOFF_LINE,
   LOCAL_TURN_HONEST_MESSAGE as DENO_HONEST_MESSAGE,
   classifyLocalTurn,
   localReplyPassesFilter,
   parseOverCapBehavior
 } from "../supabase/functions/_shared/local_gate";
-import { LOCAL_TURN_HONEST_MESSAGE } from "../src/lib/dashboard-chat/local-gate";
+import { LOCAL_HANDOFF_LINE, LOCAL_TURN_HONEST_MESSAGE } from "../src/lib/dashboard-chat/local-gate";
 
 // The Deno mirror (supabase/functions/_shared/local_gate.ts) is the copy the
 // SMS worker imports: same exports, same behavior as the Next.js original,
@@ -16,6 +17,11 @@ import { LOCAL_TURN_HONEST_MESSAGE } from "../src/lib/dashboard-chat/local-gate"
 describe("Deno local gate mirrors the Next.js original", () => {
   it("exports the identical honest message", () => {
     expect(DENO_HONEST_MESSAGE).toBe(LOCAL_TURN_HONEST_MESSAGE);
+  });
+
+  it("exports the identical handoff line", () => {
+    expect(DENO_HANDOFF_LINE).toBe(LOCAL_HANDOFF_LINE);
+    expect(DENO_HANDOFF_LINE).toBe("Let me have someone get back to you.");
   });
 
   it("the honest message carries no em dash or en dash", () => {
@@ -115,17 +121,27 @@ describe("sms-inbound-worker over-cap wiring", () => {
     expect(src).toContain('suppressReason = "suppressed_over_ai_budget_paused"');
   });
 
-  it("suppresses complex customer asks in local mode instead of running the local model", () => {
+  it("suppresses complex customer asks in local mode after the once-per-period handoff already went out", () => {
     expect(src).toContain('suppressReason = "suppressed_over_ai_budget_local_complex"');
+    expect(src).toContain("localHandoffAlreadySent(supabase, job.business_id, fromE164, cap.periodStart)");
+  });
+
+  it("sends the handoff line once per conversation per cap period for a complex customer ask", () => {
+    expect(src).toContain("skipRowboatReply = LOCAL_HANDOFF_LINE;");
+    expect(src).toContain("sms_chat_spend_over_cap_local_handoff");
+    expect(src).toContain("localHandoffAlreadySent");
+    expect(src).toContain('.eq("assistant_reply_text", LOCAL_HANDOFF_LINE)');
+    expect(src).toContain('.gte("created_at", periodStart)');
   });
 
   it("gives complex owner asks the flat line instead of a local turn", () => {
     expect(src).toContain('classifyLocalTurn(userText) === "complex"');
   });
 
-  it("filters local replies and suppresses filter failures without falling back to Gemini", () => {
+  it("filters local replies and swaps a rejected customer reply for the handoff line once per period, without falling back to Gemini", () => {
     expect(src).toContain('!localReplyPassesFilter(reply)');
     expect(src).toContain('p_last_error: "suppressed_over_ai_budget_local_filter"');
+    expect(src).toContain("reply = LOCAL_HANDOFF_LINE;");
   });
 
   it("fires the chat_spend alert at over-cap detection with the behavior attached", () => {
@@ -133,9 +149,10 @@ describe("sms-inbound-worker over-cap wiring", () => {
     expect(src).toContain('payload: { surface: "sms", over_cap_behavior:');
   });
 
-  it("never runs a model call for a flat-line owner turn", () => {
+  it("never runs a model call for a flat-line owner turn or a handoff turn", () => {
     expect(src).toContain("skipRowboatCall");
-    expect(src).toContain("reply: OWNER_SMS_OVER_CAP_MESSAGE,");
+    expect(src).toContain("let skipRowboatReply = OWNER_SMS_OVER_CAP_MESSAGE;");
+    expect(src).toContain("reply: skipRowboatReply,");
   });
 });
 

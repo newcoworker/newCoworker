@@ -12,9 +12,7 @@ import {
   MESSENGER_ENGINE_DEFAULT_MODEL,
   MESSENGER_ENGINE_HISTORY_LIMIT,
   MESSENGER_ENGINE_MAX_TOOL_ROUNDS,
-  MESSENGER_ENGINE_OVER_CAP_REFUSAL,
   MESSENGER_ENGINE_TURN_TIMEOUT_MS,
-  messengerOverCapRefusal,
   runMessengerGeminiTurn,
   type MessengerGeminiTurnDeps
 } from "@/lib/messenger/engine";
@@ -118,6 +116,7 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
     | "fetchContactLanguage"
     | "getOverCapBehavior"
     | "fireCapAlert"
+    | "hasSentLocalHandoff"
   >
 > {
   return {
@@ -140,6 +139,7 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
     })),
     getOverCapBehavior: vi.fn(async () => "local" as const),
     fireCapAlert: vi.fn(async () => undefined),
+    hasSentLocalHandoff: vi.fn(async () => false),
     ...overrides
   };
 }
@@ -270,7 +270,7 @@ describe("runMessengerGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
   });
 
-  it("refuses over-cap turns without calling Google or metering, and fires the cap alert", async () => {
+  it("sends the handoff line on the first over-cap local turn, without calling Google or metering, and fires the cap alert", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -279,7 +279,7 @@ describe("runMessengerGeminiTurn", () => {
     });
     const res = await runMessengerGeminiTurn(ARGS, deps);
     expect(res).toEqual({
-      reply: MESSENGER_ENGINE_OVER_CAP_REFUSAL,
+      reply: "Let me have someone get back to you.",
       refusedOverCap: true,
       suppressedOverCap: false,
       toolRounds: 0
@@ -287,6 +287,36 @@ describe("runMessengerGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
     expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.getSpendSnapshot).toHaveBeenCalledWith(BIZ, "standard");
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      conversationId: CONV_ID,
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("sends nothing on the second over-cap local turn in the same conversation and period, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      hasSentLocalHandoff: vi.fn(async () => true)
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      toolRounds: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.fireCapAlert).toHaveBeenCalledWith({
       businessId: BIZ,
       periodStart: SNAPSHOT_UNDER.periodStart,
@@ -333,13 +363,13 @@ describe("runMessengerGeminiTurn", () => {
     const res = await runMessengerGeminiTurn(ARGS, deps);
     expect(res.refusedOverCap).toBe(true);
     expect(res.suppressedOverCap).toBe(false);
-    expect(res.reply).toBe(MESSENGER_ENGINE_OVER_CAP_REFUSAL);
+    expect(res.reply).toBe("Let me have someone get back to you.");
     expect(deps.fireCapAlert).toHaveBeenCalledWith(
       expect.objectContaining({ overCapBehavior: "local" })
     );
   });
 
-  it("speaks the over-cap refusal in the thread's stored language", async () => {
+  it("speaks the over-cap handoff line in the thread's stored language", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -351,8 +381,7 @@ describe("runMessengerGeminiTurn", () => {
       deps
     );
     expect(res.refusedOverCap).toBe(true);
-    expect(res.reply).toBe(messengerOverCapRefusal("es"));
-    expect(res.reply).toContain("asistente de chat");
+    expect(res.reply).toBe("Voy a pedirle a alguien que te responda.");
   });
 
   it("grounds the system instruction with the vault instructions then the preamble", async () => {

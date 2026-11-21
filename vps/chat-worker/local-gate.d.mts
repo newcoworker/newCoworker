@@ -9,6 +9,8 @@ export function parseOverCapBehavior(value: unknown): OverCapBehavior;
 
 export const LOCAL_TURN_HONEST_MESSAGE: string;
 
+export const LOCAL_HANDOFF_LINE: string;
+
 export function classifyLocalTurn(message: string): "simple" | "complex";
 
 export function localReplyPassesFilter(reply: string): boolean;

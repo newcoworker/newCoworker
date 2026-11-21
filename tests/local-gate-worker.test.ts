@@ -13,12 +13,14 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  LOCAL_HANDOFF_LINE as canonicalHandoff,
   LOCAL_TURN_HONEST_MESSAGE as canonicalMessage,
   classifyLocalTurn as canonicalClassify,
   localReplyPassesFilter as canonicalFilter,
   parseOverCapBehavior as canonicalParse
 } from "@/lib/dashboard-chat/local-gate";
 import {
+  LOCAL_HANDOFF_LINE as workerHandoff,
   LOCAL_TURN_HONEST_MESSAGE as workerMessage,
   classifyLocalTurn as workerClassify,
   localReplyPassesFilter as workerFilter,
@@ -72,6 +74,11 @@ const BAD_REPLIES = [
 describe("local-gate.mjs mirrors local-gate.ts", () => {
   it("exports the same honest message verbatim", () => {
     expect(workerMessage).toBe(canonicalMessage);
+  });
+
+  it("exports the same handoff line verbatim", () => {
+    expect(workerHandoff).toBe(canonicalHandoff);
+    expect(workerHandoff).toBe("Let me have someone get back to you.");
   });
 
   it("parses over-cap behavior identically, including the fail-closed default", () => {

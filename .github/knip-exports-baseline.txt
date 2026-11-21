@@ -1264,12 +1264,10 @@ src/lib/messenger/engine.ts :: MESSENGER_BOOKING_CONTEXT_TIMEOUT_MS
 src/lib/messenger/engine.ts :: MESSENGER_ENGINE_DEFAULT_MODEL
 src/lib/messenger/engine.ts :: MESSENGER_ENGINE_HISTORY_LIMIT
 src/lib/messenger/engine.ts :: MESSENGER_ENGINE_MAX_TOOL_ROUNDS
-src/lib/messenger/engine.ts :: MESSENGER_ENGINE_OVER_CAP_REFUSAL
 src/lib/messenger/engine.ts :: MESSENGER_ENGINE_TURN_TIMEOUT_MS
 src/lib/messenger/engine.ts :: buildMessengerContents
 src/lib/messenger/engine.ts :: buildMessengerPreamble
 src/lib/messenger/engine.ts :: messengerEngineModel
-src/lib/messenger/engine.ts :: messengerOverCapRefusal
 src/lib/messenger/worker.ts :: MESSENGER_WORKER_BATCH_LIMIT
 src/lib/messenger/worker.ts :: MESSENGER_WORKER_ID
 src/lib/messenger/worker.ts :: ResolvedSendAccount

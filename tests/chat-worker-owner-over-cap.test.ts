@@ -167,10 +167,13 @@ describe("chat-worker webchat turns over the AI budget", () => {
     expect(WORKER).toContain("WEBCHAT_OVER_CAP_REFUSAL");
   });
 
-  it("local behavior gates complex webchat turns before any model call, sending nothing", () => {
+  it("local behavior gates complex webchat turns before any model call, sending the handoff line once per period", () => {
     expect(webchatLocalBlock).toContain("classifyLocalTurn(latestVisitorMessage)");
     expect(webchatLocalBlock).toContain('=== "complex"');
     expect(webchatLocalBlock).toContain("webchat_turn_local_complex");
+    expect(webchatLocalBlock).toContain("webchatHandoffAlreadySent(job.session_id, periodStart)");
+    expect(webchatLocalBlock).toContain("webchat_turn_local_handoff");
+    expect(webchatLocalBlock).toContain("finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined)");
     expect(webchatLocalBlock).toContain("completeWebchatJobSilently(job)");
     const gateBlock = webchatLocalBlock.slice(
       webchatLocalBlock.indexOf('if (classifyLocalTurn(latestVisitorMessage)'),
@@ -179,9 +182,11 @@ describe("chat-worker webchat turns over the AI budget", () => {
     expect(gateBlock).not.toContain("callRowboat");
   });
 
-  it("local behavior filters the local webchat reply and suppresses it on failure", () => {
+  it("local behavior filters the local webchat reply and swaps it for the handoff line once per period", () => {
     expect(webchatLocalBlock).toContain("localReplyPassesFilter(content)");
     expect(webchatLocalBlock).toContain("webchat_turn_local_filtered");
+    expect(webchatLocalBlock).toContain("webchat_turn_local_handoff");
+    expect(webchatLocalBlock).toContain("finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined)");
     expect(webchatLocalBlock).toContain("completeWebchatJobSilently(job)");
   });
 

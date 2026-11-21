@@ -101,6 +101,7 @@ import {
   UNVERIFIED_TIME_REPLY
 } from "./availability-guard.mjs";
 import {
+  LOCAL_HANDOFF_LINE,
   LOCAL_TURN_HONEST_MESSAGE,
   classifyLocalTurn,
   localReplyPassesFilter,
@@ -1651,6 +1652,34 @@ async function finishWebchatJob(job, content, conversationId, nextState) {
   return msg.id;
 }
 
+// True when this session already got the local-mode handoff line in this
+// cap period: the line goes out at most once per conversation per period.
+// Reads the delivered assistant rows (finishWebchatJob inserts one per
+// sent reply), so a job that ended silently never counts. Fail open: a
+// lookup blip sends the line again rather than leaving the visitor
+// silent; the worst case is a duplicate handoff, never a lost one.
+async function webchatHandoffAlreadySent(sessionId, periodStart) {
+  if (!periodStart) return false;
+  try {
+    const { data, error } = await sb
+      .from("webchat_messages")
+      .select("id")
+      .eq("session_id", sessionId)
+      .eq("role", "assistant")
+      .eq("content", LOCAL_HANDOFF_LINE)
+      .gte("created_at", periodStart)
+      .limit(1);
+    if (error) {
+      log("warn", "webchat_handoff_lookup_failed", { error: error.message });
+      return false;
+    }
+    return Array.isArray(data) && data.length > 0;
+  } catch (err) {
+    log("warn", "webchat_handoff_lookup_failed", { error: String(err?.message || err) });
+    return false;
+  }
+}
+
 // End a webchat turn with NO outbound message: the job flips to done
 // without an assistant row, so the visitor's poll sees a done job and no
 // new message. Used for pause-mode turns and for local turns the gate or
@@ -1754,12 +1783,19 @@ async function processWebchatJob(job) {
 
     // Local-model webchat turns get the same gate customer SMS applies:
     // a complex visitor ask never reaches the local model. Under cap the
-    // main model answers ungated, as before.
+    // main model answers ungated, as before. The visitor gets the handoff
+    // line once per conversation per cap period, then silence on later
+    // complex turns.
     if (overCap) {
       const latestVisitorMessage = extractLatestOwnerMessage(turnMessages);
       if (classifyLocalTurn(latestVisitorMessage) === "complex") {
-        log("warn", "webchat_turn_local_complex", { jobId: job.id });
-        await completeWebchatJobSilently(job);
+        if (await webchatHandoffAlreadySent(job.session_id, periodStart)) {
+          log("warn", "webchat_turn_local_complex", { jobId: job.id });
+          await completeWebchatJobSilently(job);
+        } else {
+          log("warn", "webchat_turn_local_handoff", { jobId: job.id, reason: "complex" });
+          await finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined);
+        }
         log("info", "webchat_process_done", {
           jobId: job.id,
           ms: Date.now() - t0,
@@ -1784,12 +1820,18 @@ async function processWebchatJob(job) {
     }
     const { content, conversationId, state: nextState } = result;
 
-    // A local reply the output filter rejects is suppressed, not sent:
-    // customers get silence, same as customer SMS. Under cap the main
+    // A local reply the output filter rejects is replaced with the
+    // handoff line once per conversation per cap period, then silence:
+    // the rejected reply must never reach the visitor. Under cap the main
     // model reply flows through the sentinel strip below, as before.
     if (overCap && !localReplyPassesFilter(content)) {
-      log("warn", "webchat_turn_local_filtered", { jobId: job.id });
-      await completeWebchatJobSilently(job);
+      if (await webchatHandoffAlreadySent(job.session_id, periodStart)) {
+        log("warn", "webchat_turn_local_filtered", { jobId: job.id });
+        await completeWebchatJobSilently(job);
+      } else {
+        log("warn", "webchat_turn_local_handoff", { jobId: job.id, reason: "filtered" });
+        await finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined);
+      }
       log("info", "webchat_process_done", { jobId: job.id, ms: Date.now() - t0, suppressed: true });
       return;
     }

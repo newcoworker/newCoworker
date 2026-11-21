@@ -51,6 +51,17 @@ export function parseOverCapBehavior(value: unknown): OverCapBehavior {
 export const LOCAL_TURN_HONEST_MESSAGE =
   "I'm on the free model while your AI budget is used up, so I can't help with that one. Buy more usage in billing to restore full replies.";
 
+/**
+ * Customer-facing line for a local-mode turn the local model must not
+ * answer (a complex ask, or a reply the output filter rejected). The
+ * honest message above names billing, which only the owner can act on,
+ * so customers get this handoff instead: it promises a human follow-up
+ * without naming the budget. Sent at most once per conversation per cap
+ * period (callers dedupe on the delivered copy), then silence; pause
+ * mode never sends it. Kept in lockstep with the Next.js and worker copies.
+ */
+export const LOCAL_HANDOFF_LINE = "Let me have someone get back to you.";
+
 /** The turn refers to the conversation itself; the stateless local model has no reliable memory of it. */
 const CONVERSATION_REFERENCE =
   /\b(what are you talking about|what did you (\w+\s+)?(say|mean)|what do you mean|you (said|just said)|earlier (you|in this)|this conversation|as I (said|mentioned)|like I said)\b/i;

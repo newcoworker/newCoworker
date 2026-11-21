@@ -162,6 +162,7 @@ import {
   type OverCapBehavior
 } from "../_shared/chat_spend_cap.ts";
 import {
+  LOCAL_HANDOFF_LINE,
   classifyLocalTurn,
   localReplyPassesFilter
 } from "../_shared/local_gate.ts";
@@ -969,6 +970,42 @@ async function clearJobReplyCache(
     .from("sms_inbound_jobs")
     .update({ rowboat_reply_cached: null, updated_at: new Date().toISOString() })
     .eq("id", jobId);
+}
+
+/**
+ * True when this customer already got the local-mode handoff line in this
+ * cap period: the line goes out at most once per conversation per period.
+ * Reads the durable `assistant_reply_text` the send tail stamps on
+ * delivery (finalizeDeliveredReply), so a cached-but-unsent line never
+ * counts. Fail open: a lookup blip sends the line again rather than
+ * leaving the customer silent; the worst case is a duplicate handoff,
+ * never a lost one.
+ */
+async function localHandoffAlreadySent(
+  supabase: SupabaseClient<any, any, any>,
+  businessId: string,
+  customerE164: string,
+  periodStart: string | null
+): Promise<boolean> {
+  if (!periodStart) return false;
+  try {
+    const { data, error } = await supabase
+      .from("sms_inbound_jobs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("customer_e164", customerE164)
+      .eq("assistant_reply_text", LOCAL_HANDOFF_LINE)
+      .gte("created_at", periodStart)
+      .limit(1);
+    if (error) {
+      console.error("local handoff lookup", error);
+      return false;
+    }
+    return Array.isArray(data) && data.length > 0;
+  } catch (e) {
+    console.error("local handoff lookup", e);
+    return false;
+  }
 }
 
 /**
@@ -3011,6 +3048,9 @@ serve(async (req: Request) => {
         // with a stub result carrying that reply, so the shared cache/send
         // tail still runs.
         let skipRowboatCall = false;
+        // The canned reply the stub carries: the owner flat line, or the
+        // customer handoff line for a complex ask in local mode.
+        let skipRowboatReply = OWNER_SMS_OVER_CAP_MESSAGE;
         // Set when the turn must end with no reply at all: same outcome as
         // the turnPlan.refuse branch below, with a reason naming the cause.
         let suppressReason: string | null = null;
@@ -3051,24 +3091,37 @@ serve(async (req: Request) => {
               business_id: job.business_id
             });
           } else if (!isStaff && classifyLocalTurn(userText) === "complex") {
-            // A complex customer ask never runs the local model: customers
-            // get silence (the honest message names billing, which only
-            // the owner can act on).
-            suppressReason = "suppressed_over_ai_budget_local_complex";
+            // A complex customer ask never runs the local model: the
+            // customer gets the handoff line once per conversation per cap
+            // period, then silence on later complex turns. The owner got
+            // the once-per-period alert from the detection point above.
+            if (
+              await localHandoffAlreadySent(supabase, job.business_id, fromE164, cap.periodStart)
+            ) {
+              suppressReason = "suppressed_over_ai_budget_local_complex";
+            } else {
+              reply = LOCAL_HANDOFF_LINE;
+              skipRowboatReply = LOCAL_HANDOFF_LINE;
+              skipRowboatCall = true;
+              await telemetryRecord(supabase, "sms_chat_spend_over_cap_local_handoff", {
+                job_id: job.id,
+                business_id: job.business_id
+              });
+            }
           }
         }
 
         if ((turnPlan.refuse || suppressReason) && !skipRowboatCall) {
           // Over cap with no local fallback, or a turn the over-cap
           // behavior suppresses outright (pause mode, or a complex ask in
-          // local mode): complete the job WITHOUT an AI reply. Silence
-          // toward the customer is deliberate, a canned non-AI text would
-          // still spend an SMS segment while promising a follow-up nobody
-          // is around to give. The owner got the once-per-period alert
-          // from the detection point above (the meter's fuse only trips
-          // on a metered Gemini write, which never happens once turns go
-          // local); log per-message so the volume of suppressed texts is
-          // visible in the tenant's logs.
+          // local mode after the once-per-period handoff already went
+          // out): complete the job WITHOUT an AI reply. Silence toward
+          // the customer is deliberate here, the handoff line already
+          // promised the follow-up once this period. The owner got the
+          // once-per-period alert from the detection point above (the
+          // meter's fuse only trips on a metered Gemini write, which
+          // never happens once turns go local); log per-message so the
+          // volume of suppressed texts is visible in the tenant's logs.
           const refuseReason = suppressReason ?? "suppressed_over_ai_budget_no_local";
           await supabase.rpc("complete_sms_inbound_job", {
             p_job_id: job.id,
@@ -3136,13 +3189,13 @@ serve(async (req: Request) => {
           customerPreamble += `\n\n${OWNER_SMS_FALLBACK_PREAMBLE}`;
         }
         // Flat-line turns (owner turn in pause mode, or a complex owner
-        // ask in local mode) never run a model call: the stub carries the
-        // flat line through the shared reply processing below (guard,
-        // cache, send) untouched, and the stateless branch keeps the
-        // stored Gemini-bound thread intact.
+        // ask in local mode) and the customer handoff turn never run a
+        // model call: the stub carries the canned reply through the shared
+        // reply processing below (guard, cache, send) untouched, and the
+        // stateless branch keeps the stored Gemini-bound thread intact.
         const parsed: StatelessFallbackResult = skipRowboatCall
           ? {
-              reply: OWNER_SMS_OVER_CAP_MESSAGE,
+              reply: skipRowboatReply,
               conversationId: existingConv ?? undefined,
               state: undefined,
               hasStateKey: false,
@@ -3243,10 +3296,11 @@ serve(async (req: Request) => {
         // Output filter for over-cap local turns (PR #2291 rework): the
         // local model has no tools, so a reply carrying tool-call syntax,
         // code blocks, JSON, a "[Customer]" echo, or a write claim is
-        // rejected BEFORE anything persists or sends it. Customers get
-        // nothing extra (the honest message names billing, which only the
-        // owner can act on), and the turn never falls back to Gemini,
-        // which would meter spend past the cap. Owners get the flat line.
+        // rejected BEFORE anything persists or sends it. A rejected
+        // customer reply is swapped for the handoff line once per
+        // conversation per cap period, then silence on later filtered
+        // turns; the turn never falls back to Gemini, which would meter
+        // spend past the cap. Owners get the flat line.
         if (cap.overCap && overCapBehavior === "local" && !localReplyPassesFilter(reply)) {
           if (isStaff) {
             reply = OWNER_SMS_OVER_CAP_MESSAGE;
@@ -3254,7 +3308,9 @@ serve(async (req: Request) => {
               job_id: job.id,
               business_id: job.business_id
             });
-          } else {
+          } else if (
+            await localHandoffAlreadySent(supabase, job.business_id, fromE164, cap.periodStart)
+          ) {
             await deleteShortLinks(supabase, shortenedLinks);
             shortenedLinks = [];
             await supabase.rpc("complete_sms_inbound_job", {
@@ -3279,6 +3335,21 @@ serve(async (req: Request) => {
             });
             processed += 1;
             continue;
+          } else {
+            // First filtered turn this period: the rejected reply is
+            // discarded (its short links die with it) and the handoff
+            // line takes its place down the normal send tail.
+            await deleteShortLinks(supabase, shortenedLinks);
+            shortenedLinks = [];
+            await telemetryRecord(supabase, "sms_chat_spend_over_cap_local_filtered", {
+              job_id: job.id,
+              business_id: job.business_id
+            });
+            await telemetryRecord(supabase, "sms_chat_spend_over_cap_local_handoff", {
+              job_id: job.id,
+              business_id: job.business_id
+            });
+            reply = LOCAL_HANDOFF_LINE;
           }
         }
         // Persist the decision record best-effort: a failure here (or a model
@@ -3319,13 +3390,15 @@ serve(async (req: Request) => {
               bearer: serviceKey
             });
           }
-        } else if (!isStaff) {
+        } else if (!isStaff && reply !== LOCAL_HANDOFF_LINE) {
           // The trailer instruction is in EVERY customer preamble, so its
           // absence means the model disregarded the system prompt this turn,
           // the loudest early signal of a context-blind reply (the
           // 2026-07-14 Truly incident turn had exactly this signature and
-          // it went unnoticed). Best-effort telemetry + warn log so a
-          // dashboard/alert can watch the rate; never touches the reply.
+          // it went unnoticed). The handoff line is canned, not model
+          // output, so it never carries a trailer and is exempt here.
+          // Best-effort telemetry + warn log so a dashboard/alert can
+          // watch the rate; never touches the reply.
           await telemetryRecord(supabase, "sms_reply_reasoning_missing", {
             job_id: job.id,
             business_id: job.business_id,

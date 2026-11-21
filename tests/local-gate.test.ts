@@ -12,6 +12,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  LOCAL_HANDOFF_LINE,
   LOCAL_TURN_HONEST_MESSAGE,
   classifyLocalTurn,
   localReplyPassesFilter,
@@ -179,5 +180,15 @@ describe("LOCAL_TURN_HONEST_MESSAGE", () => {
     expect(LOCAL_TURN_HONEST_MESSAGE).toContain("billing");
     expect(LOCAL_TURN_HONEST_MESSAGE).not.toContain("—");
     expect(LOCAL_TURN_HONEST_MESSAGE).not.toContain("–");
+  });
+});
+
+describe("LOCAL_HANDOFF_LINE", () => {
+  it("promises a human follow-up without naming the budget, with no em dash", () => {
+    expect(LOCAL_HANDOFF_LINE).toBe("Let me have someone get back to you.");
+    expect(LOCAL_HANDOFF_LINE).not.toContain("budget");
+    expect(LOCAL_HANDOFF_LINE).not.toContain("billing");
+    expect(LOCAL_HANDOFF_LINE).not.toContain("—");
+    expect(LOCAL_HANDOFF_LINE).not.toContain("–");
   });
 });

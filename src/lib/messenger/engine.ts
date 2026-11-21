@@ -81,13 +81,23 @@ import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 
-/** Same honest copy as the webchat engine's over-cap refusal. */
-export const MESSENGER_ENGINE_OVER_CAP_REFUSAL = edgeEn.MESSENGER_OVER_CAP;
-
-/** Over-cap refusal in the thread's language (stored preferred_language). */
-export function messengerOverCapRefusal(language?: "en" | "es" | null): string {
-  return language === "es" ? edgeEs.MESSENGER_OVER_CAP : edgeEn.MESSENGER_OVER_CAP;
+/**
+ * Local-mode handoff line in the thread's language: the short promise a
+ * human will follow up, sent at most once per conversation per cap period
+ * when the free local model cannot answer the turn (Messenger has no
+ * local model, so every over-cap local turn qualifies). Same sentence as
+ * LOCAL_HANDOFF_LINE in the local gate; the Spanish copy lives beside
+ * MESSENGER_OVER_CAP in the edge strings.
+ */
+function messengerLocalHandoff(language?: "en" | "es" | null): string {
+  return language === "es" ? edgeEs.MESSENGER_LOCAL_HANDOFF : edgeEn.MESSENGER_LOCAL_HANDOFF;
 }
+
+/** Both language copies of the handoff line, for the once-per-period dedupe lookup. */
+const MESSENGER_LOCAL_HANDOFF_LINES = [
+  edgeEn.MESSENGER_LOCAL_HANDOFF,
+  edgeEs.MESSENGER_LOCAL_HANDOFF
+] as const;
 
 /**
  * Default history: 2.5-flash-lite → 2.5-flash (2026-07-16) after the Truly
@@ -330,6 +340,18 @@ export type MessengerGeminiTurnDeps = {
     overCapBehavior: OverCapBehavior;
     spendMicros: number;
   }) => Promise<void>;
+  /**
+   * Injectable once-per-conversation-per-period handoff check (tests).
+   * Defaults to the real messenger_messages lookup: a handoff line
+   * already delivered to this conversation in this cap period. Never
+   * throws: a lookup blip sends the line again rather than silencing
+   * the lead.
+   */
+  hasSentLocalHandoff?: (check: {
+    businessId: string;
+    conversationId: string;
+    periodStart: string;
+  }) => Promise<boolean>;
 };
 
 export type MessengerGeminiTurnResult = {
@@ -436,6 +458,41 @@ export async function runMessengerGeminiTurn(
           businessId: alert.businessId,
           error: err instanceof Error ? err.message : String(err)
         });
+      }
+    });
+  // The handoff dedupe: a handoff line already delivered to this
+  // conversation in this cap period (either language copy). Fail open:
+  // a lookup blip sends the line again rather than silencing the lead.
+  const hasSentLocalHandoff =
+    deps.hasSentLocalHandoff ??
+    (async (check: { businessId: string; conversationId: string; periodStart: string }) => {
+      try {
+        const db = await createSupabaseServiceClient();
+        const { data, error } = await db
+          .from("messenger_messages")
+          .select("id")
+          .eq("business_id", check.businessId)
+          .eq("conversation_id", check.conversationId)
+          .eq("role", "assistant")
+          .in("content", [...MESSENGER_LOCAL_HANDOFF_LINES])
+          .gte("created_at", check.periodStart)
+          .limit(1);
+        if (error) {
+          logger.warn("messenger engine: handoff lookup failed; sending the line", {
+            businessId: check.businessId,
+            conversationId: check.conversationId,
+            error: error.message
+          });
+          return false;
+        }
+        return Array.isArray(data) && data.length > 0;
+      } catch (err) {
+        logger.warn("messenger engine: handoff lookup failed; sending the line", {
+          businessId: check.businessId,
+          conversationId: check.conversationId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return false;
       }
     });
   /* c8 ignore stop */
@@ -573,8 +630,35 @@ export async function runMessengerGeminiTurn(
         toolRounds: 0
       };
     }
+    // Local mode has no local model on this surface, so every over-cap
+    // turn is one the free model cannot answer: the first turn in a
+    // conversation per cap period gets the short handoff line, later
+    // turns get nothing (suppressed, same shape as pause, so the worker
+    // ends the job with no outbound message). The cap alert already
+    // fired above, in either mode.
+    if (
+      await hasSentLocalHandoff({
+        businessId: args.businessId,
+        conversationId: args.conversation.id,
+        periodStart: snapshot.periodStart
+      })
+    ) {
+      logger.warn(
+        "messenger engine: over-cap local turn suppressed; handoff already sent this period",
+        {
+          businessId: args.businessId,
+          conversationId: args.conversation.id
+        }
+      );
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0
+      };
+    }
     return {
-      reply: messengerOverCapRefusal(threadLanguage ?? detected.language),
+      reply: messengerLocalHandoff(threadLanguage ?? detected.language),
       refusedOverCap: true,
       suppressedOverCap: false,
       toolRounds: 0
