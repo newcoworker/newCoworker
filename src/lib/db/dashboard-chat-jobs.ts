@@ -267,8 +267,12 @@ export async function getInFlightChatJobForThread(
  * a read error) fails closed for a reason that has nothing to do with
  * the initiator's role, so the route answers those with honest
  * fail-closed copy instead of claiming a missing role.
+ *
+ * Kept module-private: the only production consumer (the route) reads
+ * the reason off the result object and compares literals, so exporting
+ * it would trip the dead-export ratchet (an export only tests call).
  */
-export type InFlightChatJobEditGateReason =
+type InFlightChatJobEditGateReason =
   | "allowed"
   | "role"
   | "no_job"
