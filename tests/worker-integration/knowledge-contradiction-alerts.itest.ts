@@ -117,11 +117,13 @@ type SeedOpts = {
   push?: boolean;
 };
 
-type SeededTenant = { biz: string; ownerEmail: string };
+type SeededTenant = { biz: string; ownerEmail: string; phoneNumberId: string | null };
 
 async function seedTenant(opts: SeedOpts): Promise<SeededTenant> {
   const biz = await seedBusiness(db, opts.name);
   const ownerEmail = `owner+${biz.slice(0, 8)}@example.com`;
+  // phone_number_id is globally unique, so each tenant gets its own.
+  const phoneNumberId = opts.whatsapp ? `itest-pn-${biz.slice(0, 8)}` : null;
   const { error: cfgErr } = await db.from("business_configs").insert({
     business_id: biz,
     identity_md: opts.identity,
@@ -138,7 +140,8 @@ async function seedTenant(opts: SeedOpts): Promise<SeededTenant> {
   }
   const { error: prefsErr } = await db.from("notification_preferences").insert({
     business_id: biz,
-    alert_email: ownerEmail,
+    // alert_email is text[]: one address per element, never a bare string.
+    alert_email: [ownerEmail],
     phone_number: OWNER_PHONE,
     sms_urgent: true,
     email_urgent: true,
@@ -154,7 +157,7 @@ async function seedTenant(opts: SeedOpts): Promise<SeededTenant> {
     const { error: waErr } = await db.from("whatsapp_connections").insert({
       business_id: biz,
       waba_id: "itest-waba",
-      phone_number_id: "itest-phone-number-id",
+      phone_number_id: phoneNumberId,
       display_phone_number: "+14805550100",
       access_token_encrypted: encrypted,
       templates: { nc_owner_alert: { status: "APPROVED", language: "en_US" } },
@@ -181,7 +184,7 @@ async function seedTenant(opts: SeedOpts): Promise<SeededTenant> {
     });
     if (pushErr) throw new Error(`seed push: ${pushErr.message}`);
   }
-  return { biz, ownerEmail };
+  return { biz, ownerEmail, phoneNumberId };
 }
 
 /** Run the real sweep over exactly one tenant; record vault-sync scheduling. */
@@ -246,7 +249,7 @@ const KYP_FLOW_BODY = "Your ads spent $30/day this week.";
 
 describe("knowledge-contradiction alert fan-out", () => {
   it("alerts on every enabled channel: dashboard, email, SMS, WhatsApp", async () => {
-    const { biz, ownerEmail } = await seedTenant({
+    const { biz, ownerEmail, phoneNumberId } = await seedTenant({
       name: "IT contradiction fan-out",
       identity: CONFLICT_IDENTITY,
       flowBody: CONFLICT_FLOW_BODY,
@@ -307,7 +310,7 @@ describe("knowledge-contradiction alert fan-out", () => {
 
     expect(app.metaWhatsAppSends.length).toBe(metaBefore + 1);
     const wa = app.metaWhatsAppSends[metaBefore];
-    expect(wa?.phoneNumberId).toBe("itest-phone-number-id");
+    expect(wa?.phoneNumberId).toBe(phoneNumberId);
     expect(wa?.body.to).toBe(OWNER_WA_ID);
     expect(wa?.body.template?.name).toBe("nc_owner_alert");
     const params = wa?.body.template?.components?.[0]?.parameters ?? [];
