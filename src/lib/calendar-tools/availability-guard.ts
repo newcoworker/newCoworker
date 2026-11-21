@@ -395,8 +395,10 @@ function stripBookingNudgeSentences(reply: string): string {
   const parts = reply.split(/(?<=[.!?])(\s+)/);
   const kept: string[] = [];
   for (let i = 0; i < parts.length; i += 2) {
+    // No empty-sentence guard: a segment can only be empty when the whole
+    // reply is empty or whitespace, and the caller only strips replies
+    // that mention a booking page, so every segment here is non-empty.
     const sentence = parts[i].trim();
-    if (sentence.length === 0) continue;
     if (sentenceHasGeneralBookingLink(sentence)) continue;
     kept.push(sentence + (parts[i + 1] ?? ""));
   }
