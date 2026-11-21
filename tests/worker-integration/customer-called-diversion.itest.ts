@@ -832,7 +832,7 @@ describe("customer-called diversion (real worker)", () => {
       {
         channel: "webhook",
         from: "booking_system",
-        windowText: `New booking for Gail Schuler. Phone: ${LEAD}. Tomorrow 2:00 PM.`
+        windowText: `New booking for Gail Schuler. Phone: ${LEAD}. Email: ${EMAIL}. Tomorrow 2:00 PM.`
       },
       { lead_name: "Gail Schuler", lead_phone: LEAD, lead_email: EMAIL }
     );
