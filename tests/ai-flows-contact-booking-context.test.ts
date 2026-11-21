@@ -625,6 +625,44 @@ describe("contactBookingContextForPhone", () => {
       expect.objectContaining({ error: "nango string" })
     );
   });
+
+  it("finds a booking under a different email through the texter's phone (Dougie Mckay)", async () => {
+    // The contact row carries the texter's current email, the Calendly
+    // booking another address. The email-narrowed listing is empty, so the
+    // phone must be the key that finds it, or the preamble tells the model
+    // nothing and it sends the booking link anyway.
+    const request = vi.fn(async (_b: string, _c: unknown, config: Cfg) => {
+      if (config.endpoint === "/scheduled_events") {
+        if (config.params?.status === "canceled") return { data: { collection: [] } };
+        if (config.params?.invitee_email) return { data: { collection: [] } };
+        return { data: { collection: [event("EV-DOUGIE", FUTURE, "KYP Ads | Free Strategy Call")] } };
+      }
+      const m = config.endpoint.match(/^\/scheduled_events\/(.+)\/invitees$/);
+      if (m) {
+        return {
+          data: {
+            collection: [
+              {
+                status: "active",
+                email: "dougie-other@example.com",
+                text_reminder_number: "780-803-9935"
+              }
+            ]
+          }
+        };
+      }
+      throw new Error(`unexpected endpoint ${config.endpoint}`);
+    });
+    const out = await contactBookingContextForPhone(
+      BIZ,
+      PHONE,
+      deps({ request: request as never }),
+      fakeDb([CONTACT_ROW]),
+      "America/Toronto"
+    );
+    expect(out.status).toBe("booked");
+    expect(out.line).toContain('"KYP Ads | Free Strategy Call"');
+  });
 });
 
 describe("contactBookingContextForPhone Vagaro arm", () => {

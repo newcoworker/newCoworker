@@ -495,6 +495,126 @@ describe("lookupProviderBookingsForAttendee", () => {
     );
     expect(res).toEqual({ ok: true, bookings: [] });
   });
+
+  it("detail mode falls back to a phone scan when the booking sits under a different email (Dougie Mckay)", async () => {
+    // Dougie Mckay, KYP: the run knew his phone and his current email, the
+    // Calendly booking carried another address. The email-narrowed listing
+    // is empty, so the phone must be the key that finds it.
+    const listings: Array<Record<string, string> | undefined> = [];
+    const request = vi.fn(
+      async (_b: string, _c: unknown, config: { endpoint: string; params?: Record<string, string> }) => {
+        if (config.endpoint === "/scheduled_events") {
+          listings.push(config.params);
+          if (config.params?.invitee_email) return { data: { collection: [] } };
+          return {
+            data: {
+              collection: [
+                { uri: "https://api.calendly.com/scheduled_events/EVD", name: "KYP Ads | Free Strategy Call", start_time: FUTURE }
+              ]
+            }
+          };
+        }
+        return {
+          data: {
+            collection: [
+              {
+                status: "active",
+                email: "dougie-other@example.com",
+                text_reminder_number: "+17782540414"
+              }
+            ]
+          }
+        };
+      }
+    );
+    const res = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CALENDLY_CONN,
+      { phones: ["+17782540414"], email: "dougie-current@example.com" },
+      deps({ request: request as never }),
+      { mode: "detail" }
+    );
+    expect(res.ok && res.bookings[0]).toMatchObject({ eventId: "EVD", rescheduled: false });
+    // One email-narrowed listing, then exactly one un-narrowed listing.
+    expect(listings).toHaveLength(2);
+    expect(listings[0]?.invitee_email).toBe("dougie-current@example.com");
+    expect(listings[1]?.invitee_email).toBeUndefined();
+    expect(listings[1]?.count).toBe(String(ATTENDEE_BOOKING_EVENT_SCAN));
+  });
+
+  it("detail mode email hit never runs the phone fallback listing", async () => {
+    const listings: Array<Record<string, string> | undefined> = [];
+    const request = vi.fn(
+      async (_b: string, _c: unknown, config: { endpoint: string; params?: Record<string, string> }) => {
+        if (config.endpoint === "/scheduled_events") {
+          listings.push(config.params);
+          return {
+            data: {
+              collection: [
+                { uri: "https://api.calendly.com/scheduled_events/EVA", name: "Call", start_time: FUTURE }
+              ]
+            }
+          };
+        }
+        return {
+          data: {
+            collection: [{ status: "active", email: "lead@example.com" }]
+          }
+        };
+      }
+    );
+    const res = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CALENDLY_CONN,
+      { phones: ["+16136067906"], email: "lead@example.com" },
+      deps({ request: request as never }),
+      { mode: "detail" }
+    );
+    expect(res.ok && res.bookings[0]).toMatchObject({ eventId: "EVA" });
+    expect(listings).toHaveLength(1);
+  });
+
+  it("detail mode phone fallback refuses when the un-narrowed listing refuses", async () => {
+    const request = vi.fn(
+      async (_b: string, _c: unknown, config: { endpoint: string; params?: Record<string, string> }) => {
+        if (config.endpoint === "/scheduled_events") {
+          if (config.params?.invitee_email) return { data: { collection: [] } };
+          return null;
+        }
+        return { data: { collection: [] } };
+      }
+    );
+    const res = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CALENDLY_CONN,
+      { phones: ["+17782540414"], email: "dougie-current@example.com" },
+      deps({ request: request as never }),
+      { mode: "detail" }
+    );
+    expect(res).toEqual({ ok: false, reason: "refused" });
+  });
+
+  it("detail mode skips the phone fallback when no phone is known", async () => {
+    const listings: Array<Record<string, string> | undefined> = [];
+    const request = vi.fn(
+      async (_b: string, _c: unknown, config: { endpoint: string; params?: Record<string, string> }) => {
+        if (config.endpoint === "/scheduled_events") {
+          listings.push(config.params);
+          return { data: { collection: [] } };
+        }
+        return { data: { collection: [] } };
+      }
+    );
+    const res = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CALENDLY_CONN,
+      { phones: [], email: "lead@example.com" },
+      deps({ request: request as never }),
+      { mode: "detail" }
+    );
+    expect(res).toEqual({ ok: true, bookings: [] });
+    expect(listings).toHaveLength(1);
+  });
 });
 
 describe("findUpcomingBookingsForAttendee", () => {
