@@ -350,7 +350,9 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "src/lib/ai-flows/inbound-call-completed.ts::listRows":
     "exclusion lookups only: ai_flow_team_members, telnyx_voice_routes, businesses, notification_preferences, and outreach_prospects. None of those are in RESIDENCY_MOVED_TABLES, so central is the only copy",
   "supabase/functions/_shared/owner_alert_preferences.ts::saveStandingAlertPreference":
-    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read."
+    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read.",
+  "supabase/functions/_shared/ai_flows/customer_called.ts::isRoutedPartnerNumber":
+    "loops over exactly two literal table names, voice_caller_transfer_rules and voice_handoff_chains, to check whether the caller is a routed-partner line rather than a lead. Neither table is in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward. The read is an existence check (maybeSingle on business_id + from_e164) that fails open toward pausing on error, so a missed row can only pause a run, never silently skip one"
 };
 
 /**
