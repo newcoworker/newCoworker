@@ -128,6 +128,40 @@ describe("resolveActorDisplayLabels", () => {
     expect(labels.get(ADMIN_ID)).toBe("the New Coworker team");
   });
 
+  it("labels an admin editor as the New Coworker team even when they have a membership row", async () => {
+    // The admin check used to run only on the auth-lookup path, so an admin
+    // with a business_members row showed their email in History.
+    const listMembers = vi.fn(async () => [
+      member({ user_id: ADMIN_ID, email: "admin@newcoworker.com" })
+    ]);
+    const findEmailById = vi.fn(async () => "never@example.com");
+    const isAdminEmail = vi.fn((email: string | null | undefined) =>
+      email === "admin@newcoworker.com"
+    );
+    const labels = await resolveActorDisplayLabels(BIZ, [ADMIN_ID], {
+      listMembers,
+      findEmailById,
+      isAdminEmail
+    });
+    expect(labels.get(ADMIN_ID)).toBe("the New Coworker team");
+    expect(findEmailById).not.toHaveBeenCalled();
+  });
+
+  it("renders the Rowboat dashboard-chat system label in words, without touching the database", async () => {
+    // The Rowboat webhook carries no caller identity, so its confirmed edits
+    // stamp the dashboard_chat system label; History must show words, not
+    // the snake_case label.
+    const listMembers = vi.fn(async () => []);
+    const findEmailById = vi.fn(async () => "never@example.com");
+    const labels = await resolveActorDisplayLabels(BIZ, ["dashboard_chat"], {
+      listMembers,
+      findEmailById
+    });
+    expect(labels.get("dashboard_chat")).toBe("dashboard chat");
+    expect(listMembers).not.toHaveBeenCalled();
+    expect(findEmailById).not.toHaveBeenCalled();
+  });
+
   it("still shows the owner's email when the admin check is not the owner", async () => {
     const listMembers = vi.fn(async () => [member()]);
     const findEmailById = vi.fn(async (id: string) =>

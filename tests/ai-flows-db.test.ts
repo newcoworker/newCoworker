@@ -369,6 +369,29 @@ describe("updateAiFlow", () => {
       })
     );
   });
+  it("a Rowboat dashboard-chat edit passes the fail-closed check", async () => {
+    // The Rowboat webhook carries no caller identity, so its confirmed edits
+    // and undos stamp the dashboard_chat system label: a non-empty,
+    // non-UUID actor that satisfies the stamped-source check.
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await updateAiFlow(
+      {
+        businessId: "biz-1",
+        id: "flow-1",
+        definition: VALID_DEF,
+        editSource: "ai_edit_dashboard",
+        editActor: "dashboard_chat"
+      },
+       
+      db as any
+    );
+    expect(builder.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        edit_source: "ai_edit_dashboard",
+        edit_actor: "dashboard_chat"
+      })
+    );
+  });
   it("a null actor is still stamped, so the history says 'unattributed', not 'unstamped'", async () => {
     const { db, builder } = makeDb({ single: FLOW_ROW });
     await updateAiFlow(
