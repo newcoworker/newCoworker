@@ -324,6 +324,7 @@ import {
   followUpHumanReplied,
   isNurtureCadence,
   NURTURE_DEFAULT_PAUSE_DAYS,
+  nurtureEnteredOnSend,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
@@ -4236,6 +4237,7 @@ async function followUpCadenceStep(
   let contactOwner: string | null = null;
   let neverAutoFollowUp = false;
   let notInterested = false;
+  let marketingUnsubscribed = false;
   if (nurture) {
     booked = scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1";
     const contact = await readNurtureContact(supabase, run.business_id, dial, email);
@@ -4243,6 +4245,7 @@ async function followUpCadenceStep(
       contactTags = contact.tags;
       contactOwner = contact.owner;
       neverAutoFollowUp = contact.neverAutoFollowUp;
+      marketingUnsubscribed = contact.marketingUnsubscribed;
     }
     if (prior.anchorMs > 0) {
       notInterested = await followUpLatestReplyNotInterested(
@@ -4267,6 +4270,7 @@ async function followUpCadenceStep(
     contactOwner,
     neverAutoFollowUp,
     notInterested,
+    marketingUnsubscribed,
     pauseDays,
     leadName: cadenceGreetingName(
       action.name,
@@ -4383,9 +4387,10 @@ async function followUpCadenceStep(
       }
     };
   }
-  // The first pool message landing enters nurture. Rotation advancing is
-  // the signal: the opening email leaves it alone.
-  const entered = nurture && settled.state.rotation > prior.rotation;
+  // The first pool message landing enters nurture. Only the first one:
+  // the opening email leaves it alone because it does not advance
+  // rotation, and later pool messages are already inside nurture.
+  const entered = nurture && nurtureEnteredOnSend(prior, settled.state);
   if (entered) {
     await emitNurtureTransition(supabase, run, index, "entered", {});
   }
@@ -4431,6 +4436,186 @@ async function loadFollowUpCadence(
   const parsed = parseLeadFollowUpCadence(raw);
   if (!parsed) throw new Error("follow_up_cadence: saved schedule is not usable");
   return parsed;
+}
+
+
+/** Nurture state transitions, emitted for the portal write-back. */
+type NurtureTransition = "entered" | "paused" | "ended" | "converted";
+
+/**
+ * One nurture transition as a telemetry event and a system log, both under
+ * `ai_flow_run_nurture_<transition>`, with the run and step on the payload
+ * so the portal write-back can consume them without reading run vars.
+ * Best-effort: telemetryRecord and systemLog already swallow their own
+ * failures, so a transition can never fail the step.
+ */
+async function emitNurtureTransition(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  transition: NurtureTransition,
+  detail: Record<string, unknown>
+): Promise<void> {
+  const event = `ai_flow_run_nurture_${transition}`;
+  const payload = {
+    run_id: run.id,
+    business_id: run.business_id,
+    flow_id: run.flow_id,
+    step_index: index,
+    ...detail
+  };
+  await telemetryRecord(supabase, event, payload);
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "info",
+    event,
+    message: `Nurture ${transition} for run ${run.id}`,
+    payload
+  });
+}
+
+type NurtureContact = {
+  /** Tags across every contact row this lead matches (merged duplicates). */
+  tags: string[];
+  /** First non-empty owner_employee_id, "" when the lead has no owner. */
+  owner: string;
+  /** True when any matched row sets never_auto_follow_up. */
+  neverAutoFollowUp: boolean;
+  /** True when any matched row sets marketing_unsubscribed_at. */
+  marketingUnsubscribed: boolean;
+};
+
+/**
+ * The contact row(s) for a nurture lead, merged across duplicate rows the
+ * way isContactDoNotContact does: a phone can be the primary number on one
+ * row and an alias on another, and a stop tag on either row counts. Null
+ * when no row matches (the checks are skipped that wake). Throws when the
+ * read fails so the run retries instead of texting past a stop it could
+ * not see. A non-dialable phone and a missing email match nothing.
+ */
+async function readNurtureContact(
+  supabase: Supabase,
+  businessId: string,
+  dial: string | null,
+  email: string
+): Promise<NurtureContact | null> {
+  const query = supabase
+    .from("contacts")
+    .select("tags, owner_employee_id, never_auto_follow_up, marketing_unsubscribed_at")
+    .eq("business_id", businessId)
+    .limit(8);
+  if (dial) {
+    query.or(`customer_e164.eq.${dial},alias_e164s.cs.{${dial}}`);
+  } else if (email) {
+    query.ilike("email", emailIlikePattern(email));
+  } else {
+    return null;
+  }
+  const { data, error } = await query;
+  if (error) throw new Error(`nurture contact lookup: ${error.message}`);
+  const rows = (data ?? []) as Array<{
+    tags?: unknown;
+    owner_employee_id?: unknown;
+    never_auto_follow_up?: unknown;
+    marketing_unsubscribed_at?: unknown;
+  }>;
+  if (rows.length === 0) return null;
+  const tags: string[] = [];
+  let owner = "";
+  let neverAutoFollowUp = false;
+  let marketingUnsubscribed = false;
+  for (const row of rows) {
+    for (const tag of Array.isArray(row.tags) ? row.tags : []) {
+      if (typeof tag === "string" && tag.trim() && !tags.includes(tag)) tags.push(tag);
+    }
+    if (!owner && typeof row.owner_employee_id === "string" && row.owner_employee_id) {
+      owner = row.owner_employee_id;
+    }
+    if (row.never_auto_follow_up === true) neverAutoFollowUp = true;
+    if (row.marketing_unsubscribed_at !== null && row.marketing_unsubscribed_at !== undefined) {
+      marketingUnsubscribed = true;
+    }
+  }
+  return { tags, owner, neverAutoFollowUp, marketingUnsubscribed };
+}
+
+/**
+ * The latest inbound reply since the anchor, SMS or email, read as an
+ * explicit not-interested. Only the latest reply counts: a refusal followed
+ * by a re-engagement is not a refusal anymore. The SMS body is unwrapped
+ * the same way the contact timeline does (payload.data.payload), and the
+ * email body is the log preview (first ~500 chars, enough to classify).
+ * Throws on a read failure so the run retries instead of texting someone
+ * who already said no.
+ */
+async function followUpLatestReplyNotInterested(
+  supabase: Supabase,
+  businessId: string,
+  dial: string | null,
+  email: string,
+  anchorMs: number
+): Promise<boolean> {
+  const sinceIso = new Date(anchorMs).toISOString();
+  if (dial) {
+    const { data, error } = await supabase
+      .from("sms_inbound_jobs")
+      .select("payload, created_at")
+      .eq("business_id", businessId)
+      .eq("customer_e164", dial)
+      .gt("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(`follow-up reply text lookup: ${error.message}`);
+    const row = ((data ?? []) as Array<{ payload?: unknown }>)[0];
+    const envelope = row?.payload as { data?: { payload?: Record<string, unknown> } } | null;
+    const inner = envelope?.data?.payload ?? (row?.payload as Record<string, unknown> | undefined);
+    if (inner && classifyCadenceReply(inboundSmsBody(inner)) === "not_interested") {
+      return true;
+    }
+  }
+  if (email) {
+    const body = await followUpLatestInboundEmailPreview(supabase, businessId, email, sinceIso);
+    if (body && classifyCadenceReply(body) === "not_interested") return true;
+  }
+  return false;
+}
+
+/** Latest inbound email body preview since an instant, "" when none. */
+async function followUpLatestInboundEmailPreview(
+  supabase: Supabase,
+  businessId: string,
+  email: string,
+  sinceIso: string
+): Promise<string> {
+  // Same residency split as the reply check: email_log lives on the box
+  // for a vps tenant, and a box failure throws so the run retries.
+  if (await edgeIsVpsReadMode(supabase, businessId)) {
+    const rows = await edgeReadMovedRows<{ body_preview: string | null }>(supabase, businessId, {
+      table: "email_log",
+      columns: ["body_preview"],
+      filters: [
+        { column: "business_id", op: "eq", value: businessId },
+        { column: "direction", op: "eq", value: "inbound" },
+        { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
+        { column: "created_at", op: "gt", value: sinceIso }
+      ],
+      order: [{ column: "created_at", ascending: false }],
+      limit: 1
+    });
+    return rows[0]?.body_preview ?? "";
+  }
+  const { data, error } = await supabase
+    .from("email_log")
+    .select("body_preview")
+    .eq("business_id", businessId)
+    .eq("direction", "inbound")
+    .ilike("from_email", emailIlikePattern(email))
+    .gt("created_at", sinceIso)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
+  return ((data ?? []) as Array<{ body_preview?: string | null }>)[0]?.body_preview ?? "";
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */

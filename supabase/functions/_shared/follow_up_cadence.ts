@@ -205,6 +205,11 @@ export type CadenceFacts = {
   /** Nurture only: the latest reply since the anchor reads as not interested. */
   notInterested?: boolean;
   /**
+   * Nurture only: contacts.marketing_unsubscribed_at is set on the lead.
+   * Email touches are skipped while it is set.
+   */
+  marketingUnsubscribed?: boolean;
+  /**
    * Nurture only: days a reply pauses the series (flow pauseOnResponse,
    * else the nurture default). Null outside nurture mode.
    */
@@ -994,7 +999,8 @@ function defer(
  * Refusal phrases that end a nurture series. Deliberately narrow: a bare
  * "not interested" ends it, but a question or a "but tell me about ..."
  * continuation does not, and neither does a deferral ("call me in 6
- * months"). A STOP-style opt-out is also a refusal here, though the opt-out
+ * months", "not right now", "not at this time", "not looking"). A
+ * STOP-style opt-out is also a refusal here, though the opt-out
  * check ends the series first. Keep the list short and anchored: the whole
  * message must BE the refusal, or start with it and carry no continuation.
  */
@@ -1007,9 +1013,6 @@ const REFUSAL_PHRASES = [
   "no interest",
   "no thanks",
   "no thank you",
-  "not looking",
-  "not at this time",
-  "not right now",
   "please remove me",
   "remove me",
   "take me off your list",
@@ -1021,10 +1024,28 @@ const REFUSAL_PHRASES = [
   "leave me alone",
   "not for me",
   "unsubscribe",
-  "stop",
-  "nope",
-  "nah",
-  "pass"
+  "stop"
+] as const;
+
+/**
+ * Short refusals that count only when they are the whole message. "Pass
+ * on this one" and "nah, call me later" are deferrals, not refusals.
+ */
+const WHOLE_MESSAGE_REFUSALS = ["pass", "nope", "nah"] as const;
+
+/**
+ * Words that mean the lead is deferring, not refusing: a reply carrying
+ * one keeps the series going (it pauses on the reply, it does not end).
+ */
+const KEEP_GOING_WORDS = [
+  "until",
+  "yet",
+  "maybe",
+  "spring",
+  "summer",
+  "fall",
+  "autumn",
+  "winter"
 ] as const;
 
 /** Words after a refusal phrase that mean the lead is still engaging. */
@@ -1061,12 +1082,19 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "other";
+  // A deferral is not a refusal: until, yet, maybe, and season words mean
+  // the lead is putting the conversation off, not ending it.
+  const words = new Set(cleaned.split(" "));
+  if (KEEP_GOING_WORDS.some((word) => words.has(word))) return "other";
   // A bare greeting in front ("hi, not interested") is not part of the
   // refusal. Only the greeting word is stripped, never a following word,
   // so "hi not interested" still reads as a refusal.
   const noGreeting = cleaned.replace(/^(hi|hello|hey) /, "");
   const candidates = noGreeting === cleaned ? [cleaned] : [cleaned, noGreeting];
   for (const body of candidates) {
+    if ((WHOLE_MESSAGE_REFUSALS as readonly string[]).includes(body)) {
+      return "not_interested";
+    }
     for (const phrase of REFUSAL_PHRASES) {
       if (body === phrase) return "not_interested";
       if (!body.startsWith(phrase)) continue;
@@ -1258,7 +1286,14 @@ export function decideFollowUp(input: {
   if (nurture) state = stampNurtureSnapshot(cadence, state, facts);
   if (facts.connected) return { action: "done", reason: "connected", state };
   if (facts.optedOut) return { action: "done", reason: "opted_out", state };
-  if (!facts.hasPhone && !facts.hasEmail) return { action: "done", reason: "no_channel", state };
+  // A marketing unsubscribe takes email out of the series: email touches
+  // fall back to SMS, and an email-only lead has no channel left. The
+  // pause and reply checks above still see the real facts.
+  const sendFacts: CadenceFacts =
+    facts.marketingUnsubscribed === true ? { ...facts, hasEmail: false } : facts;
+  if (!sendFacts.hasPhone && !sendFacts.hasEmail) {
+    return { action: "done", reason: "no_channel", state };
+  }
 
   // Nurture stops beat the pause below: a conversion or a refusal ends the
   // series even while a reply pause is active.
@@ -1290,7 +1325,7 @@ export function decideFollowUp(input: {
   const quiet = quietResumeAt(cadence, facts.nowMs);
   if (quiet !== null) return defer("quiet", quiet, state);
 
-  if (!facts.hasPhone && cadence.openingEmail && !state.openingEmailSent) {
+  if (!sendFacts.hasPhone && cadence.openingEmail && !state.openingEmailSent) {
     const hold = emailHold(state, facts.nowMs);
     if (hold.blocked) return defer("gap", pushOutOfQuiet(cadence, hold.readyAt), state);
     return {
@@ -1301,14 +1336,14 @@ export function decideFollowUp(input: {
     };
   }
 
-  if (nurture) return decideNurtureSend(cadence, state, facts);
+  if (nurture) return decideNurtureSend(cadence, state, sendFacts);
 
   if (state.index >= cadence.touches.length) return { action: "done", reason: "complete", state };
   const touch = cadence.touches[state.index];
   const dueAt = state.anchorMs + touch.delayMinutes * 60_000;
   if (facts.nowMs < dueAt) return defer("next_touch", pushOutOfQuiet(cadence, dueAt), state);
 
-  const pick = pickSendChannel(cadence, state, facts, touch);
+  const pick = pickSendChannel(cadence, state, sendFacts, touch);
   if ("deferAtMs" in pick) return defer("gap", pushOutOfQuiet(cadence, pick.deferAtMs), state);
 
   const next: CadenceRuntimeState = {
@@ -1318,7 +1353,20 @@ export function decideFollowUp(input: {
     lastSmsMs: pick.channel === "sms" ? facts.nowMs : state.lastSmsMs,
     lastEmailMs: pick.channel === "email" ? facts.nowMs : state.lastEmailMs
   };
-  return sendDecision(next, facts, touch, pick.channel);
+  return sendDecision(next, sendFacts, touch, pick.channel);
+}
+
+/**
+ * Does this send enter nurture? Only the first pool message does: the
+ * opening email leaves nurture alone (it does not advance rotation), and
+ * later pool messages are already inside nurture. Three monthly sends
+ * therefore emit exactly one entered transition.
+ */
+export function nurtureEnteredOnSend(
+  prior: CadenceRuntimeState,
+  settled: CadenceRuntimeState
+): boolean {
+  return prior.rotation === 0 && settled.rotation > prior.rotation;
 }
 
 /**

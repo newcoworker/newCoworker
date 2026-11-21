@@ -14,6 +14,7 @@ import {
   continueAfterCadenceSend,
   decideFollowUp,
   emptyCadenceState,
+  nurtureEnteredOnSend,
   parseLeadFollowUpCadence,
   readCadenceState,
   writeCadenceState,
@@ -660,12 +661,16 @@ describe("classifyCadenceReply", () => {
     ["not interested in listing right now", "not_interested"],
     ["No thanks", "not_interested"],
     ["no thank you!", "not_interested"],
-    ["Not looking, thanks", "not_interested"],
     ["please remove me", "not_interested"],
     ["STOP", "not_interested"],
     ["leave me alone", "not_interested"],
     ["do not contact me", "not_interested"],
-    ["not interested, remove me", "not_interested"]
+    ["not interested, remove me", "not_interested"],
+    ["pass", "not_interested"],
+    ["Pass", "not_interested"],
+    ["nope", "not_interested"],
+    ["nah", "not_interested"],
+    ["nah.", "not_interested"]
   ])("reads %p as not interested", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
   });
@@ -682,9 +687,144 @@ describe("classifyCadenceReply", () => {
     ["What is the price?", "other"],
     ["!!!", "other"],
     ["", "other"],
-    ["   ", "other"]
+    ["   ", "other"],
+    ["Not looking, thanks", "other"],
+    ["not looking", "other"],
+    ["not right now", "other"],
+    ["not at this time", "other"],
+    ["not right now, call me in 6 months", "other"],
+    ["pass for now", "other"],
+    ["pass on this one", "other"],
+    ["nope, not today", "other"],
+    ["nah, call me later", "other"],
+    ["not interested until spring", "other"],
+    ["not interested yet", "other"],
+    ["not interested, maybe", "other"],
+    ["not interested, maybe in the fall", "other"],
+    ["nope, maybe in the summer", "other"],
+    ["nah, call me in the winter", "other"]
   ])("reads %p as something else", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
+  });
+});
+
+describe("nurture entered transition", () => {
+  /** Drive sends through decide + settle, counting entered transitions. */
+  function driveSends(
+    cadence: LeadFollowUpCadence,
+    sends: number,
+    start: CadenceRuntimeState = state({ anchorMs: ANCHOR }),
+    factsOver: Partial<CadenceFacts> = {}
+  ): { entered: number; sent: number } {
+    let current = start;
+    let nowMs = ANCHOR;
+    let entered = 0;
+    let sent = 0;
+    let guard = 0;
+    while (sent < sends && guard < 200) {
+      guard += 1;
+      const decision = decideFollowUp({
+        cadence,
+        state: current,
+        facts: facts({ nowMs, ...factsOver })
+      });
+      if (decision.action === "done") {
+        throw new Error(`nurture ended early as ${decision.reason}`);
+      }
+      if (decision.action === "defer") {
+        if (decision.resumeAtMs <= nowMs) throw new Error("defer did not advance time");
+        nowMs = decision.resumeAtMs;
+        current = decision.state;
+        continue;
+      }
+      const prior = current;
+      const settled = continueAfterCadenceSend({
+        cadence,
+        sentState: decision.state,
+        facts: facts({ nowMs, ...factsOver }),
+        status: "sent"
+      });
+      if (settled.kind === "retry") throw new Error("send did not land");
+      if (nurtureEnteredOnSend(prior, settled.state)) entered += 1;
+      sent += 1;
+      current = settled.state;
+      if (settled.kind === "defer") nowMs = Math.max(nowMs, settled.resumeAtMs);
+      else break;
+    }
+    return { entered, sent };
+  }
+
+  it("emits entered exactly once across three monthly sends", () => {
+    const cadence = nurtureCadence({}, { intervalDays: 30 });
+    const { entered, sent } = driveSends(cadence, 3);
+    expect(sent).toBe(3);
+    expect(entered).toBe(1);
+  });
+
+  it("does not enter on the opening email, only on the first pool message", () => {
+    const opening = {
+      subject: "A note from Amy",
+      body: "Hi {{vars.lead_first_name}},\n\nA note from Amy. Reply to this email and say stop, and I will not contact you again."
+    };
+    const cadence = nurtureCadence({ openingEmail: opening }, { intervalDays: 30 });
+    const { entered, sent } = driveSends(cadence, 3, state(), { hasPhone: false });
+    expect(sent).toBe(3);
+    expect(entered).toBe(1);
+  });
+
+  it("enters only when rotation advances past zero", () => {
+    expect(nurtureEnteredOnSend(state({ rotation: 0 }), state({ rotation: 0 }))).toBe(false);
+    expect(nurtureEnteredOnSend(state({ rotation: 0 }), state({ rotation: 1 }))).toBe(true);
+    expect(nurtureEnteredOnSend(state({ rotation: 1 }), state({ rotation: 2 }))).toBe(false);
+    expect(nurtureEnteredOnSend(state({ rotation: 2 }), state({ rotation: 3 }))).toBe(false);
+  });
+});
+
+describe("nurture marketing unsubscribe", () => {
+  it("skips an email touch for an unsubscribed lead and texts instead", () => {
+    const cadence = nurtureCadence();
+    // Rotation 1 is the email-channel pool message.
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR, rotation: 1 }),
+      facts: facts({
+        nowMs: ANCHOR + 14 * 24 * 60 * 60_000,
+        marketingUnsubscribed: true
+      })
+    });
+    expect(decision.action).toBe("send_sms");
+    if (decision.action !== "send_sms") return;
+    expect(decision.body).toContain("a quick note from Amy");
+    expect(decision.state.rotation).toBe(2);
+  });
+
+  it("ends an email-only unsubscribed lead instead of sending the opening email", () => {
+    const opening = {
+      subject: "A note from Amy",
+      body: "Hi {{vars.lead_first_name}},\n\nA note from Amy. Reply to this email and say stop, and I will not contact you again."
+    };
+    const decision = decideFollowUp({
+      cadence: nurtureCadence({ openingEmail: opening }),
+      state: state(),
+      facts: facts({ hasPhone: false, marketingUnsubscribed: true })
+    });
+    expect(decision).toMatchObject({ action: "done", reason: "no_channel" });
+  });
+
+  it("still emails a subscribed lead", () => {
+    const cadence = nurtureCadence();
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR, rotation: 1 }),
+      facts: facts({
+        nowMs: ANCHOR + 14 * 24 * 60 * 60_000,
+        marketingUnsubscribed: false
+      })
+    });
+    expect(decision.action).toBe("send_email");
+    if (decision.action !== "send_email") return;
+    expect(decision.body).toContain("A quick note from Amy");
+    expect(decision.state.rotation).toBe(2);
   });
 });
 
