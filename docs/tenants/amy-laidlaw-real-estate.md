@@ -716,7 +716,7 @@ Change" fallback) when its adapter lands.
   `browseActionStepAttempt`, Edge bridge
   `supabase/functions/portal-update-sweep`, route
   `src/app/api/internal/portal-update-sweep`, migration
-  `20261121023143_portal_status_writeback.sql`. Tests:
+  `20261121112930_portal_status_writeback.sql`. Tests:
   `tests/portal-updates.test.ts`, `tests/portal-updates-sweep.test.ts`
   (100% coverage on the shared module),
   `tests/worker-integration/portal-updates.itest.ts` (real tables, CI-only).
