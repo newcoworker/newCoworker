@@ -2,11 +2,12 @@
  * Recipient clocks are contact, then location, then business.
  * Staff clocks are team member, then location, then business.
  * A teammate zone never decides when a customer is contacted.
- * An explicit IANA name wins. A name that is not a zone does not
- * fall through to a different clock.
+ * A step literal is the location-level default, below the contact.
+ * A name that is not a zone does not fall through to a different
+ * clock, unless a known contact zone exists.
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   isValidIanaTimezone,
   normalizeIanaTimezone,
@@ -15,8 +16,10 @@ import {
 import {
   inferContactTimezone,
   leadAddressFromVars,
+  persistInferredContactTimezone,
   zonesForAddress,
-  zonesForNanpPhone
+  zonesForNanpPhone,
+  zonesForUsState
 } from "../supabase/functions/_shared/ai_flows/contact_timezone.ts";
 
 const CONTACT = "America/Chicago";
@@ -166,6 +169,17 @@ describe("resolveTimezone", () => {
     ).toEqual({ zone: null, source: "unresolved" });
   });
 
+  it("never lets a junk literal fall through on a staff clock", () => {
+    expect(
+      resolveTimezone({
+        audience: "staff",
+        explicit: "Not/AZone",
+        teamMemberTimezone: MEMBER,
+        contactTimezone: CONTACT
+      })
+    ).toEqual({ zone: null, source: "unresolved" });
+  });
+
   it("treats a missing explicit zone as a request to resolve", () => {
     expect(
       resolveTimezone({ audience: "recipient", businessTimezone: BUSINESS })
@@ -219,6 +233,20 @@ describe("zonesForNanpPhone", () => {
     expect(zonesForNanpPhone("5550100")).toEqual([]);
     expect(zonesForNanpPhone("")).toEqual([]);
     expect(zonesForNanpPhone(null)).toEqual([]);
+  });
+});
+
+describe("zonesForUsState", () => {
+  it("maps an abbreviation to its zones, case-insensitively", () => {
+    expect(zonesForUsState("ND")).toEqual(["America/Chicago"]);
+    expect(zonesForUsState("nd")).toEqual(["America/Chicago"]);
+    expect(zonesForUsState("IN")).toEqual(["America/New_York", "America/Chicago"]);
+  });
+
+  it("returns [] for an unknown abbreviation and for a non-string", () => {
+    expect(zonesForUsState("XX")).toEqual([]);
+    expect(zonesForUsState(null)).toEqual([]);
+    expect(zonesForUsState(undefined)).toEqual([]);
   });
 });
 
@@ -330,6 +358,54 @@ describe("inferContactTimezone", () => {
     });
   });
 
+  it("keeps every candidate when two ambiguous signals share more than one zone", () => {
+    expect(
+      inferContactTimezone({ address: "Bloomington, IN", phone: "+18125550100" })
+    ).toEqual({
+      kind: "ambiguous",
+      zones: ["America/New_York", "America/Chicago"],
+      source: "area_code",
+      persist: null
+    });
+  });
+
+  it("keeps the union when two ambiguous signals contradict each other", () => {
+    expect(
+      inferContactTimezone({ address: "Bloomington, IN", phone: "+19075550100" })
+    ).toEqual({
+      kind: "ambiguous",
+      zones: [
+        "America/New_York",
+        "America/Chicago",
+        "America/Anchorage",
+        "America/Adak"
+      ],
+      source: "area_code",
+      persist: null
+    });
+  });
+
+  it("keeps every candidate from a split-state address with no area-code signal", () => {
+    expect(
+      inferContactTimezone({ address: "45 Ocean Dr, Miami, FL 33139", phone: "+15555550100" })
+    ).toEqual({
+      kind: "ambiguous",
+      zones: ["America/New_York", "America/Chicago"],
+      source: "address",
+      persist: null
+    });
+  });
+
+  it("treats an unrecognized stored source as import, never as a strong source", () => {
+    expect(
+      inferContactTimezone({
+        storedZone: "America/Denver",
+        storedSource: "bogus",
+        phone: "+18005550100"
+      })
+    ).toEqual({ kind: "stored", zone: "America/Denver", source: "import", persist: null });
+  });
+
   it("keeps a stored zone when nothing can be inferred", () => {
     expect(
       inferContactTimezone({
@@ -363,6 +439,167 @@ describe("leadAddressFromVars", () => {
     expect(leadAddressFromVars({})).toBeNull();
     expect(leadAddressFromVars(undefined)).toBeNull();
     expect(leadAddressFromVars({ lead_address: "   " })).toBeNull();
+  });
+});
+
+describe("persistInferredContactTimezone", () => {
+  type Call = {
+    op: "update" | "insert";
+    row?: Record<string, unknown>;
+    obj?: Record<string, unknown>;
+    eqs?: Array<[string, unknown]>;
+  };
+  function fakeSupabase(opts: { insertError?: { message: string } | null; throwFrom?: boolean } = {}) {
+    const calls: Call[] = [];
+    return {
+      calls,
+      from(_table: string) {
+        if (opts.throwFrom) throw new Error("db down");
+        return {
+          update: (row: Record<string, unknown>) => {
+            const eqs: Array<[string, unknown]> = [];
+            const second = {
+              eq: (col: string, val: unknown) => {
+                eqs.push([col, val]);
+                calls.push({ op: "update", row, eqs });
+                return Promise.resolve({});
+              }
+            };
+            return {
+              eq: (col: string, val: unknown) => {
+                eqs.push([col, val]);
+                return second;
+              }
+            };
+          },
+          insert: (obj: Record<string, unknown>) => {
+            calls.push({ op: "insert", obj });
+            return Promise.resolve({ error: opts.insertError ?? null });
+          }
+        };
+      }
+    };
+  }
+
+  const PATCH = { zone: "America/Chicago", source: "area_code" } as const;
+  const ROW = { timezone: "America/Chicago", timezone_source: "area_code" };
+
+  it("updates the existing row on the stored primary key", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: true,
+      primaryE164: "+17015550101"
+    });
+    expect(db.calls).toEqual([
+      {
+        op: "update",
+        row: ROW,
+        eqs: [
+          ["business_id", "biz-1"],
+          ["customer_e164", "+17015550101"]
+        ]
+      }
+    ]);
+  });
+
+  it("falls back to the passed key when no primary is stored", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: true,
+      primaryE164: null
+    });
+    expect(db.calls).toEqual([
+      {
+        op: "update",
+        row: ROW,
+        eqs: [
+          ["business_id", "biz-1"],
+          ["customer_e164", "+17015550100"]
+        ]
+      }
+    ]);
+  });
+
+  it("inserts a new row when none exists, without an email for a phone key", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: false,
+      primaryE164: null
+    });
+    expect(db.calls).toEqual([
+      {
+        op: "insert",
+        obj: {
+          business_id: "biz-1",
+          customer_e164: "+17015550100",
+          timezone: "America/Chicago",
+          timezone_source: "area_code"
+        }
+      }
+    ]);
+  });
+
+  it("stores the email on the row for an email key", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(
+      db,
+      "biz-1",
+      "email:val@example.com",
+      { zone: "America/New_York", source: "address" },
+      { exists: false, primaryE164: null }
+    );
+    expect(db.calls).toEqual([
+      {
+        op: "insert",
+        obj: {
+          business_id: "biz-1",
+          customer_e164: "email:val@example.com",
+          email: "val@example.com",
+          timezone: "America/New_York",
+          timezone_source: "address"
+        }
+      }
+    ]);
+  });
+
+  it("falls back to an update when the insert fails", async () => {
+    const db = fakeSupabase({ insertError: { message: "boom" } });
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: false,
+      primaryE164: null
+    });
+    expect(db.calls).toEqual([
+      {
+        op: "insert",
+        obj: {
+          business_id: "biz-1",
+          customer_e164: "+17015550100",
+          timezone: "America/Chicago",
+          timezone_source: "area_code"
+        }
+      },
+      {
+        op: "update",
+        row: ROW,
+        eqs: [
+          ["business_id", "biz-1"],
+          ["customer_e164", "+17015550100"]
+        ]
+      }
+    ]);
+  });
+
+  it("never throws when the client fails", async () => {
+    const db = fakeSupabase({ throwFrom: true });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(
+      persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+        exists: true,
+        primaryE164: null
+      })
+    ).resolves.toBeUndefined();
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
   });
 });
 
