@@ -32,6 +32,14 @@ import {
 } from "./telnyx-call-actions.js";
 import { speakVoicemailDeterministic as speakVoicemailOnBridge } from "./voicemail-speak.js";
 import {
+  claimOwnerSummary,
+  fallbackOwnerSummary,
+  ownerSummaryAlreadyHandled,
+  ownerSummaryIdempotencyKey,
+  recordOwnerSummarySent,
+  releaseOwnerSummary
+} from "./owner-summary.js";
+import {
   parseReachLadderConfig,
   runReachLadder,
   type ReachLadderConfig
@@ -40,6 +48,7 @@ import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
   inboundVoicemailScript,
+  voicemailMessageBeingLeft,
   type IntakeAlertContext,
   type IntakeKnownLead
 } from "./intake.js";
@@ -816,7 +825,12 @@ async function meterGeminiLiveSpend(params: {
   }
 }
 
-/** Max characters of transcript to include in the intake SMS (Telnyx segments long bodies). */
+/**
+ * Max characters of transcript to include in the intake SMS. A first pass
+ * only: composeIntakeLeadSms also trims to Telnyx's 10-segment sendable
+ * limit, because the carrier rejects longer bodies outright (error 40302)
+ * instead of splitting them.
+ */
 const INTAKE_SMS_MAX_CHARS = 3000;
 
 /**
@@ -928,68 +942,126 @@ async function sendIntakeLeadSms(params: {
     return;
   }
 
-  let transcript = "";
+  // Exactly one summary per (call, recipient): a second close event for
+  // this call re-runs the finalize block, and this is where it stops.
+  // Claim first (synchronous, closes the interleave race between two
+  // finalize blocks), then the durable system_logs check (covers a
+  // restart / second process that never saw the in-process claim).
+  const summaryKey = ownerSummaryIdempotencyKey(callControlId, notifyE164);
+  if (!claimOwnerSummary(summaryKey)) {
+    console.log("voice-bridge: intake SMS skipped (duplicate close)", {
+      callControlId,
+      to: notifyE164
+    });
+    return;
+  }
+  // Everything after the claim runs inside this try: a throw from the
+  // durable check, the delivery, the fallback post, or the sent-row
+  // write would otherwise leave the in-process claim held with no
+  // durable row, so the owner never gets the summary. Release the
+  // claim so a second close event retries; log the throw, never
+  // rethrow (same pattern as sendTransferPreAlertSms below).
   try {
-    const { data: t } = await supabase
-      .from("voice_call_transcripts")
-      .select("id")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const transcriptId = (t as { id?: string } | null)?.id;
-    if (transcriptId) {
-      const { data: turns } = await supabase
-        .from("voice_call_transcript_turns")
-        .select("role, content, turn_index")
-        .eq("transcript_id", transcriptId)
-        .order("turn_index", { ascending: true });
-      transcript = (turns ?? [])
-        .map((r) => {
-          const row = r as { role?: string; content?: string };
-          const who = row.role === "assistant" ? "AI" : "Client";
-          return `${who}: ${row.content ?? ""}`;
-        })
-        .join("\n");
+    if (await ownerSummaryAlreadyHandled(supabase, businessId, summaryKey)) {
+      console.log("voice-bridge: intake SMS skipped (already sent)", {
+        callControlId,
+        to: notifyE164
+      });
+      return;
+    }
+
+    let transcript = "";
+    try {
+      const { data: t } = await supabase
+        .from("voice_call_transcripts")
+        .select("id")
+        .eq("call_control_id", callControlId)
+        .maybeSingle();
+      const transcriptId = (t as { id?: string } | null)?.id;
+      if (transcriptId) {
+        const { data: turns } = await supabase
+          .from("voice_call_transcript_turns")
+          .select("role, content, turn_index")
+          .eq("transcript_id", transcriptId)
+          .order("turn_index", { ascending: true });
+        transcript = (turns ?? [])
+          .map((r) => {
+            const row = r as { role?: string; content?: string };
+            const who = row.role === "assistant" ? "AI" : "Client";
+            return `${who}: ${row.content ?? ""}`;
+          })
+          .join("\n");
+      }
+    } catch (err) {
+      console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
+    }
+
+    const text = composeIntakeLeadSms({
+      businessName,
+      lead,
+      transferFromE164,
+      transcript,
+      maxChars: INTAKE_SMS_MAX_CHARS,
+      starFrame: params.starFrame === true,
+      callDirection: params.callDirection,
+      leadE164: params.leadE164,
+      known: params.known,
+      flowContextNote: params.flowContextNote,
+      voicemail: params.voicemail,
+      noAnswerSummaryNote: params.noAnswerSummaryNote,
+      runVars: params.runVars
+    });
+
+    const res = await deliverBridgeOperationalSms({
+      supabase,
+      apiKey,
+      businessId,
+      toE164: notifyE164,
+      fromE164: settings.smsFromE164,
+      messagingProfileId: settings.messagingProfileId ?? undefined,
+      text,
+      source: "voice_owner_summary",
+      capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+      capAlertBearer: CAP_ALERT_BEARER,
+      reloadAppUrl: SMS_RELOAD_APP_URL,
+      reloadBearer: SMS_RELOAD_BEARER
+    });
+    if (res.capped) {
+      console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
+    } else if (!res.ok) {
+      console.error("voice-bridge: intake SMS failed", res.status, res.body);
+      // Non-cap failure: the summary still reaches the owner by email /
+      // push / dashboard, and the failure is written to system_logs. The
+      // cap refusal above is not a failure for this purpose: the
+      // once-per-window cap alert already fired inside the delivery path.
+      const fallbackResult = await fallbackOwnerSummary(supabase, {
+        businessId,
+        callControlId,
+        notifyE164,
+        text,
+        detail: `Telnyx ${res.status}: ${String(res.body ?? "").slice(0, 200)}`,
+        notifyUrl: CAP_ALERT_NOTIFY_URL,
+        bearer: CAP_ALERT_BEARER
+      });
+      if (fallbackResult === "post_failed") {
+        // The owner got nothing, and the durable check treats that row as
+        // not handled so a later close event may retry. Release the
+        // in-process claim too, or the retry would stop at the
+        // duplicate-close skip in this process.
+        releaseOwnerSummary(summaryKey);
+      }
+    } else {
+      console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
+      await recordOwnerSummarySent(supabase, {
+        businessId,
+        key: summaryKey,
+        callControlId,
+        notifyE164
+      });
     }
   } catch (err) {
-    console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
-  }
-
-  const text = composeIntakeLeadSms({
-    businessName,
-    lead,
-    transferFromE164,
-    transcript,
-    maxChars: INTAKE_SMS_MAX_CHARS,
-    starFrame: params.starFrame === true,
-    callDirection: params.callDirection,
-    leadE164: params.leadE164,
-    known: params.known,
-    flowContextNote: params.flowContextNote,
-    voicemail: params.voicemail,
-    noAnswerSummaryNote: params.noAnswerSummaryNote,
-    runVars: params.runVars
-  });
-
-  const res = await deliverBridgeOperationalSms({
-    supabase,
-    apiKey,
-    businessId,
-    toE164: notifyE164,
-    fromE164: settings.smsFromE164,
-    messagingProfileId: settings.messagingProfileId ?? undefined,
-    text,
-    source: "voice_owner_summary",
-    capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
-    capAlertBearer: CAP_ALERT_BEARER,
-    reloadAppUrl: SMS_RELOAD_APP_URL,
-    reloadBearer: SMS_RELOAD_BEARER
-  });
-  if (res.capped) {
-    console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
-  } else if (!res.ok) {
-    console.error("voice-bridge: intake SMS failed", res.status, res.body);
-  } else {
-    console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
+    console.error("voice-bridge: intake SMS threw, claim released for retry", err);
+    releaseOwnerSummary(summaryKey);
   }
 }
 
@@ -1210,6 +1282,13 @@ type BootedGemini = {
   callDirection: "inbound" | "outbound";
   tenantSettings: TenantTelnyxSettings;
   businessName: string;
+  /**
+   * Whether the deterministic voicemail mode is armed for this call (the
+   * edge/sweep speaks the script after the stream stops). The close
+   * handler needs it to decide whether "being left" is still honest at
+   * alert time; see voicemailMessageBeingLeft.
+   */
+  deterministicVoicemail: boolean;
 };
 
 type EarlyLiveSession = BootedGemini & {
@@ -1793,6 +1872,22 @@ async function bootGeminiCall(args: {
             if (rowErr) console.error("voice-bridge: transfer voicemail row write failed", rowErr);
           },
           /**
+           * The end_call plausibility gate refused to confirm the read: the
+           * script handover happened too close to hangup for the message to
+           * have played. Stamp the refusal so the close handler does not
+           * render the still-held claim as "being left" (Brittnee Smith,
+           * Nov 17 2026). Best-effort like confirmSpoken, and errs toward
+           * understating: a missing stamp only re-opens the old "being
+           * left" hedge, it never claims a message that was not left.
+           */
+          markCutShort: async () => {
+            const { error } = await supabase.rpc("voice_session_context_merge", {
+              p_call_control_id: callControlId,
+              p_patch: { voicemail_cut_short: true }
+            });
+            if (error) console.error("voice-bridge: voicemail_cut_short stamp failed", error);
+          },
+          /**
            * What the platform currently believes about this leg's machine
            * verdict, for the deterministic hold's poll. "speaking" beats
            * "live" on purpose: once someone holds the voicemail claim the
@@ -2128,7 +2223,8 @@ async function bootGeminiCall(args: {
     intakeNoAnswerSummaryNote,
     callDirection,
     tenantSettings,
-    businessName
+    businessName,
+    deterministicVoicemail
   });
 
   if (geminiLiveEnabled && apiKey) {
@@ -2926,6 +3022,7 @@ function main(): void {
       const intakeAlsoNotifyE164 = booted.intakeAlsoNotifyE164;
       const intakeStarFrame = booted.intakeStarFrame;
       const intakeNoAnswerSummaryNote = booted.intakeNoAnswerSummaryNote;
+      const deterministicVoicemail = booted.deterministicVoicemail;
       const callDirection = booted.callDirection;
       const onTelnyxGemini = booted.onTelnyxMessage;
       const geminiTeardown = booted.teardown;
@@ -3046,7 +3143,8 @@ function main(): void {
           let alertCtx: IntakeAlertContext = {
             machineDetected: false,
             voicemailSpoken: false,
-            voicemailBeingLeft: false
+            voicemailBeingLeft: false,
+            voicemailCutShort: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3149,7 +3247,14 @@ function main(): void {
                   voicemail: {
                     detected: alertCtx.machineDetected,
                     messageLeft: alertCtx.voicemailSpoken,
-                    messageBeingLeft: alertCtx.voicemailBeingLeft
+                    // "Being left" only when a platform speak is genuinely
+                    // still pending (deterministic path). A held claim the
+                    // end_call gate refused to confirm renders "no message
+                    // left" instead of the mid-call claim.
+                    messageBeingLeft: voicemailMessageBeingLeft(
+                      alertCtx,
+                      deterministicVoicemail
+                    )
                   },
                   // Prefer the live session (the originate write). The attach
                   // copy covers a re-read that failed before the note was seen.

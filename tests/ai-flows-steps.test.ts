@@ -1198,6 +1198,73 @@ describe("planStep: send_sms", () => {
       skipped.ok && skipped.action.kind === "send_sms" && "attachScreenshot" in skipped.action
     ).toBe(false);
   });
+  it("carries ownerFacing only on a real send, and never by default", () => {
+    // Footer scope, inverted: the worker skips the footer only for a
+    // recipient positively known to be internal. The planner passes the
+    // step's explicit owner-facing flag through; an ordinary lead text
+    // carries no flag, so the footer stays.
+    const flagged = planStep(
+      { ...step, ownerFacing: true },
+      { vars: { seller_phone: "+15555550123" }, trigger: { from: "+15551112222" } }
+    );
+    expect(flagged.ok && flagged.action.kind === "send_sms" && flagged.action.ownerFacing).toBe(
+      true
+    );
+    const plain = planStep(step, {
+      vars: { seller_phone: "+15555550123" },
+      trigger: { from: "+15551112222" }
+    });
+    expect(plain.ok && plain.action.kind === "send_sms" && "ownerFacing" in plain.action).toBe(
+      false
+    );
+    const skipped = planStep({ ...step, ownerFacing: true }, { vars: {}, trigger: { from: "+1" } });
+    expect(skipped.ok && skipped.action.kind === "send_sms" && "ownerFacing" in skipped.action).toBe(
+      false
+    );
+  });
+
+  it("carries ownerFacing through the toAgentName / toAgentNameVar / toRef / replyToGroup paths", () => {
+    // Every real-send arm threads the flag: each is its own branch in
+    // planStep, and the 100% coverage gate needs the true side of each.
+    const scope: StepScope = {
+      vars: { claimed_agent: "Dave Lane" },
+      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025551234"] }
+    };
+    const agent = planStep(
+      { id: "a", type: "send_sms", toAgentName: "Dave", body: "heads up", ownerFacing: true },
+      scope
+    );
+    expect(agent.ok && agent.action.kind === "send_sms" && agent.action.ownerFacing).toBe(true);
+    const handOff = planStep(
+      {
+        id: "h",
+        type: "send_sms",
+        toAgentNameVar: "claimed_agent",
+        body: "heads up",
+        ownerFacing: true
+      },
+      scope
+    );
+    expect(handOff.ok && handOff.action.kind === "send_sms" && handOff.action.ownerFacing).toBe(
+      true
+    );
+    const ref = planStep(
+      {
+        id: "r",
+        type: "send_sms",
+        toRef: { source: "employee", id: "11111111-1111-1111-1111-111111111111", label: "Dave" },
+        body: "heads up",
+        ownerFacing: true
+      },
+      scope
+    );
+    expect(ref.ok && ref.action.kind === "send_sms" && ref.action.ownerFacing).toBe(true);
+    const group = planStep(
+      { id: "g", type: "send_sms", replyToGroup: true, body: "heads up", ownerFacing: true },
+      scope
+    );
+    expect(group.ok && group.action.kind === "send_sms" && group.action.ownerFacing).toBe(true);
+  });
   it("plans a SKIP for 'none'-class templated recipients (extraction answered 'none')", () => {
     for (const none of ["none", "N/A", "unknown", "null", "na"]) {
       const r = planStep(step, { vars: { seller_phone: none }, trigger: { from: "+1" } });

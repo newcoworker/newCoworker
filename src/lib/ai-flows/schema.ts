@@ -1114,6 +1114,15 @@ const nonBranchStepMembers = [
     // time. Mutually exclusive with to/toAgentName/replyToGroup (enforced in
     // validateDefinitionSemantics alongside the other recipient sources).
     toRef: contactRefSchema.optional(),
+    /**
+     * Explicit owner-facing flag: this text goes to the owner (or another
+     * internal number the owner tables do not know, e.g. a hardcoded alert
+     * number in the flow), so the opt-out footer is skipped. See the
+     * send_sms step type: the footer is skipped ONLY for recipients
+     * positively known to be internal, so a plain `to` to any other number
+     * keeps the footer. Never set on a lead text.
+     */
+    ownerFacing: z.boolean().optional(),
     when: whenSchema.optional()
   }),
   z.object({

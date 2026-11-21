@@ -277,7 +277,13 @@ export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: s
 /**
  * Refuse a cut-off body. Otherwise append or strip the footer from what the
  * thread has already been sent. A history read that fails leaves the body
- * unchanged.
+ * unchanged. `skipFooter` sends an internal recipient's text as authored:
+ * the cut-off refusal still applies, but no thread history is read and no
+ * footer is appended. The caller decides the skip, and the rule is inverted
+ * from the old "not the lead" check: skip ONLY for a recipient positively
+ * known to be internal (the step's owner-facing flag, the owner tables, or
+ * the roster). A non-lead consumer number is not internal, so it keeps the
+ * footer on its first SMS.
  */
 export async function guardLeadOutboundSms(
   db: Db,
@@ -286,10 +292,12 @@ export async function guardLeadOutboundSms(
     toE164: string | string[];
     body: string;
     locale?: string | null;
+    skipFooter?: boolean;
   }
 ): Promise<GuardedLeadSms> {
   const reason = smsBodyIncompleteReason(args.body);
   if (reason) return { ok: false, reason };
+  if (args.skipFooter === true) return { ok: true, text: args.body.trim() };
   const recipients = (Array.isArray(args.toE164) ? args.toE164 : [args.toE164])
     .map((value) => value.trim())
     .filter((value) => value.length > 0);

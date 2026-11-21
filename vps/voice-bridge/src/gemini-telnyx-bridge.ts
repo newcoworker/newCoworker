@@ -293,6 +293,22 @@ export type VoicemailCapability = {
    */
   confirmSpoken?: () => Promise<void>;
   /**
+   * Record that the script read was cut short: the model was handed a
+   * script but the end_call plausibility gate refused to confirm delivery
+   * (the handover happened too close to hangup). Called in the refusal
+   * branch below. It is NOT what flips the owner summary's line on the
+   * model path: `voicemailMessageBeingLeft` already returns false there,
+   * because its `deterministicVoicemail` term is false whenever the model
+   * (rather than the platform) held the read. The stamp is kept for two
+   * reasons: it is the durable, session-level record of the gate's FINAL
+   * refusal verdict (a held claim with no verdict is exactly the ambiguity
+   * that misread Brittnee Smith, Nov 17 2026, as "being left"), and it is
+   * the backstop term in that helper's conjunction for any call where
+   * deterministic delivery is armed and a refusal also lands.
+   * Best-effort like confirmSpoken.
+   */
+  markCutShort?: () => Promise<void>;
+  /**
    * DETERMINISTIC MODE ONLY: what the platform currently believes about this
    * leg's machine verdict (see VoicemailResolutionState). Polled while the
    * mute-and-hold is pending, because the verdict can be WITHDRAWN: Apple
@@ -3036,6 +3052,16 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               playable_ms: playableMs,
               grace_ms: graceMs,
               script_chars: voicemailScriptChars
+            });
+            // Stamp the refusal on the session as the durable record of
+            // this final verdict: a held claim with no verdict is the
+            // ambiguity that misread Brittnee Smith (Nov 17 2026) as
+            // "being left". The alert line itself on the model path is
+            // already decided by the deterministicVoicemail term in
+            // voicemailMessageBeingLeft (false there); the stamp is the
+            // verdict record and the backstop term in that helper.
+            void opts.voicemail?.markCutShort?.().catch((err) => {
+              console.error("gemini-bridge: voicemail markCutShort threw", err);
             });
           }
         }

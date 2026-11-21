@@ -396,6 +396,14 @@ export type StepAction =
       body: string;
       quiet?: SendSmsQuietPlan;
       /**
+       * Explicit owner-facing flag from the step: the text goes to the
+       * owner (or another internal number the owner tables do not know),
+       * so the worker skips the opt-out footer for it. Absent/false on
+       * every other send, including non-lead consumer numbers, which keep
+       * the footer.
+       */
+      ownerFacing?: boolean;
+      /**
        * Resolved image URL to attach (an earlier generate_image step's var):
        * the worker sends MMS instead of plain SMS. Absent when the step has
        * no mediaUrlVar or the var resolved empty (plain-text degrade).
@@ -1259,6 +1267,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             to: "",
             body: step.body,
             toAgentName: step.toAgentName.trim(),
+            ...(step.ownerFacing === true ? { ownerFacing: true } : {}),
             ...(quiet ? { quiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
@@ -1284,6 +1293,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             to: "",
             body: step.body,
             toAgentNameValue: wanted,
+            ...(step.ownerFacing === true ? { ownerFacing: true } : {}),
             ...(quiet ? { quiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
@@ -1301,6 +1311,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             to: "",
             body: step.body,
             toRef: step.toRef,
+            ...(step.ownerFacing === true ? { ownerFacing: true } : {}),
             ...(quiet ? { quiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
@@ -1348,6 +1359,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             to: recipients[0],
             recipients,
             body,
+            ...(step.ownerFacing === true ? { ownerFacing: true } : {}),
             ...(quiet ? { quiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
@@ -1394,6 +1406,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           kind: "send_sms",
           to,
           body,
+          ...(step.ownerFacing === true ? { ownerFacing: true } : {}),
           ...(quiet ? { quiet } : {}),
           ...(mediaUrl ? { mediaUrl } : {}),
           ...shot

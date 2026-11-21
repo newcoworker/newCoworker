@@ -4456,6 +4456,21 @@ function StepFields({
           />
           Attach the screenshot from an earlier browse step (sent as a picture message)
         </label>
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={Boolean(step.ownerFacing)}
+            onChange={(ev) =>
+              patchStep(index, { ownerFacing: ev.target.checked ? true : undefined })
+            }
+          />
+          This text goes to the owner, not a customer (skips the opt-out footer)
+        </label>
+        <p className="text-[11px] text-parchment/50">
+          Only for owner alerts sent as a plain text (e.g. a hardcoded alert number the owner
+          tables do not know). The footer is skipped only for recipients positively known to be
+          internal; a non-lead consumer number still gets it. Never check this on a lead text.
+        </p>
         <div className="rounded-md border border-parchment/10 bg-deep-ink/30 px-3 py-2 space-y-2">
           <label className="flex items-center gap-2 text-xs text-parchment/70">
             <input
