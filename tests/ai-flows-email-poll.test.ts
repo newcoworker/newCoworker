@@ -475,6 +475,77 @@ describe("pollEmailTriggers", () => {
     );
   });
 
+  it("does NOT fire a contains condition on a keyword that only sits in the prior thread", async () => {
+    // NCPO review of #2298: the poller prepends prior-thread context to
+    // windowText for classify, so a keyword in an older message used to
+    // satisfy a contains condition the new mail does not. Conditions test
+    // the newest message only (scope.newestText).
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          threadId: "t-pricing",
+          payload: {
+            headers: [
+              { name: "From", value: "Luis <luis@agency.example.com>" },
+              { name: "Subject", value: "Re: [Contact form] Quick idea" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Just following up, no numbers here.") }
+          }
+        }
+      } as never)
+      // threads.get: the prior message on the thread mentions pricing;
+      // the current message is listed too and excluded by id.
+      .mockResolvedValueOnce({
+        data: {
+          messages: [
+            {
+              id: "m0",
+              internalDate: "1759000000000",
+              payload: {
+                headers: [{ name: "From", value: "luis@agency.example.com" }],
+                mimeType: "text/plain",
+                body: { data: b64url("Our pricing is $100/week, happy to discuss.") }
+              }
+            },
+            {
+              id: "m1",
+              internalDate: "1760000000000",
+              payload: {
+                headers: [{ name: "From", value: "luis@agency.example.com" }],
+                mimeType: "text/plain",
+                body: { data: b64url("Just following up, no numbers here.") }
+              }
+            }
+          ]
+        }
+      } as never);
+    const res = await pollEmailTriggers(
+      dbWith([
+        flowRow("f-pricing", emailTrigger([{ type: "contains", value: "pricing" }])),
+        flowRow("f-any", emailTrigger())
+      ])
+    );
+    expect(res.enqueued).toBe(1);
+    expect(enqueueAiFlowRun).toHaveBeenCalledTimes(1);
+    expect(enqueueAiFlowRun).toHaveBeenCalledWith(
+      expect.objectContaining({ flowId: "f-any" }),
+      expect.anything()
+    );
+    // The context WAS attached (the bug's precondition): the keyword sits
+    // in the window the classifier sees, so the old evaluation would have
+    // fired f-pricing too.
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger as {
+      windowText: string;
+      newestText: string;
+    };
+    expect(trigger.windowText).toContain("pricing");
+    expect(trigger.newestText).not.toContain("pricing");
+    expect(trigger.newestText).toContain("Just following up, no numbers here.");
+  });
+
   it("records an outreach reply and marks the classify window so it cannot stay bulk", async () => {
     const findOutreachReply = vi.fn().mockResolvedValue({
       matched: true,

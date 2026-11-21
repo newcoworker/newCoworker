@@ -255,6 +255,11 @@ export const VAR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 export const TRIGGER_SCOPE_KEYS = [
   "url",
   "windowText",
+  // The newest email message only (subject plus body), without the
+  // prior-thread context block or the reply markers: the text trigger
+  // conditions test against, and the text a step should template when it
+  // must not see thread history.
+  "newestText",
   "from",
   "to",
   // Email channels (email / tenant_email). These were emitted by the trigger

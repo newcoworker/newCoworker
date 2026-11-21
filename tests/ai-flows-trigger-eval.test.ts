@@ -82,6 +82,89 @@ describe("evaluateTriggerConditions", () => {
       )
     ).toBe(true);
   });
+
+  it("tests contains and regex against the newest message only, never thread history", () => {
+    // NCPO review of #2298: scope.windowText carries the prior-thread
+    // context block and the relationship hint for the classifier, so a
+    // keyword in either used to satisfy a condition the new mail does not.
+    // The poller passes the newest message as conditionText; the window
+    // text still contains the keyword, which is exactly the bug.
+    const windowText =
+      "[relationship] Luis Casas is an existing contact.\n" +
+      "[thread history]\n2026-11-20 luis@agency.example.com: Our pricing is $100/week.\n\n" +
+      "Re: [Contact form] Quick idea\nJust following up, no numbers here.";
+    const newestText = "Re: [Contact form] Quick idea\nJust following up, no numbers here.";
+    const from = "luis@agency.example.com";
+    const pricing = [{ type: "contains" as const, value: "pricing" }];
+    expect(evaluateTriggerConditions(pricing, windowText, from)).toBe(true);
+    expect(
+      evaluateTriggerConditions(pricing, windowText, from, undefined, undefined, newestText)
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "regex" as const, value: "pricing" }],
+        windowText,
+        from,
+        undefined,
+        undefined,
+        newestText
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains" as const, value: "following up" }],
+        windowText,
+        from,
+        undefined,
+        undefined,
+        newestText
+      )
+    ).toBe(true);
+  });
+
+  it("tests has_url against the newest message only when conditionText is given", () => {
+    const windowText =
+      "[thread history]\n2026-11-20 luis@agency.example.com: See https://old.example.com/playbook\n\n" +
+      "Re: a note\nNo link here.";
+    const newestText = "Re: a note\nNo link here.";
+    expect(evaluateTriggerConditions([{ type: "has_url" }], windowText, "")).toBe(true);
+    expect(
+      evaluateTriggerConditions([{ type: "has_url" }], windowText, "", undefined, undefined, newestText)
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "has_url" }],
+        windowText,
+        "",
+        undefined,
+        undefined,
+        "Re: a note\nSee https://new.example.com/x"
+      )
+    ).toBe(true);
+  });
+
+  it("still tests alsoMatch strings alongside the newest message", () => {
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains" as const, value: "Connect" }],
+        "title: Weekly sync",
+        "a@b.c",
+        undefined,
+        ["Connect"],
+        "title: Weekly sync"
+      )
+    ).toBe(true);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains" as const, value: "Connect" }],
+        "title: Weekly sync",
+        "a@b.c",
+        undefined,
+        undefined,
+        "title: Weekly sync"
+      )
+    ).toBe(false);
+  });
   it("supports regex and case-sensitive contains", () => {
     expect(evaluateTriggerConditions([{ type: "regex", value: "rfrl\\.to/\\w+" }], text, "")).toBe(
       true
@@ -238,6 +321,7 @@ describe("emailTriggerScope", () => {
     expect(scope).toEqual({
       channel: "email",
       windowText: "New lead\nOpen https://rfrl.to/abc",
+      newestText: "New lead\nOpen https://rfrl.to/abc",
       url: "https://rfrl.to/abc",
       from: "leads@referralexchange.com",
       subject: "New lead",
@@ -981,6 +1065,35 @@ describe("emailTriggerScope: prior thread context", () => {
       ])
     });
     expect(scope.url).toBeNull();
+  });
+
+  it("carries the newest message on its own key, without the context or the markers", () => {
+    // The key trigger conditions test against: a keyword in the prior
+    // thread, or in the relationship hint, must not satisfy a condition
+    // the new mail does not (NCPO review of #2298).
+    const scope = emailTriggerScope({
+      ...base,
+      threadContext: buildEmailThreadContext(
+        [{ from: "luis@agency.example.com", snippet: "Our pricing is $100/week." }],
+        "Luis Casas is an existing contact."
+      ),
+      weRepliedOnThread: true
+    });
+    expect(scope.newestText).toBe(
+      "Re: [Contact form] Quick idea\nFollowing up on the playbook I sent."
+    );
+    expect(scope.newestText).not.toContain("pricing");
+    expect(scope.newestText).not.toContain(EMAIL_THREAD_REPLY_MARKER);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains", value: "pricing" }],
+        scope.windowText,
+        "luis@agency.example.com",
+        undefined,
+        undefined,
+        scope.newestText
+      )
+    ).toBe(false);
   });
 
   it("omits thread_context when there is no context", () => {

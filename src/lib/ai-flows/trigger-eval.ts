@@ -50,15 +50,24 @@ function textContains(haystack: string, needle: string, caseInsensitive?: boolea
  * never match it. Testing the title on its own lets that pattern match an
  * event titled Connect. A non-anchored pattern still matches the combined
  * block, and each condition must pass on at least one of the strings.
+ *
+ * `conditionText` overrides the text `contains`, `regex` and `has_url` test
+ * against. The email poller passes the newest message only: windowText
+ * carries the prior-thread context block and the reply markers for the
+ * classifier, and a keyword in either must not satisfy a condition the new
+ * mail does not. Omitted everywhere else, where windowText already is the
+ * newest message.
  */
 export function evaluateTriggerConditions(
   conditions: TriggerCondition[],
   windowText: string,
   from: string,
   refValues?: ReadonlyMap<string, string[]>,
-  alsoMatch?: readonly string[]
+  alsoMatch?: readonly string[],
+  conditionText?: string
 ): boolean {
-  const texts = alsoMatch ? [windowText, ...alsoMatch] : [windowText];
+  const matchText = conditionText ?? windowText;
+  const texts = alsoMatch ? [matchText, ...alsoMatch] : [matchText];
   return conditions.every((cond) => {
     switch (cond.type) {
       case "contains":
@@ -66,7 +75,7 @@ export function evaluateTriggerConditions(
       case "regex":
         return texts.some((text) => safeRegexTest(cond.value, text, cond.caseInsensitive));
       case "has_url":
-        return firstUrlInText(windowText) !== null;
+        return firstUrlInText(matchText) !== null;
       case "from_matches": {
         if (cond.ref) {
           const candidates = refValues?.get(`${cond.ref.source}:${cond.ref.id}`) ?? [];
@@ -129,6 +138,14 @@ export function looksLikeStrippedTemplate(text: string): boolean {
 export type TriggerScope = {
   channel: "manual" | "email" | "schedule" | "tenant_email" | "webhook" | "calendar";
   windowText: string;
+  /**
+   * The newest message only (subject plus body), without the prior-thread
+   * context block or the reply markers. The email poller tests trigger
+   * conditions against this, not windowText: a keyword in an older message,
+   * or in the relationship hint, must not satisfy a condition the new mail
+   * does not. Only the email channel sets it.
+   */
+  newestText?: string;
   url: string | null;
   from: string;
   [key: string]: unknown;
@@ -335,6 +352,12 @@ export function emailTriggerScope(
   return {
     channel: "email",
     windowText,
+    // The newest message only (subject plus body), without the context
+    // block or the reply markers: trigger conditions test against this, so
+    // a keyword in an older message, or in the relationship hint, can never
+    // satisfy a condition the new mail does not. Same newest-only rule as
+    // `url` below.
+    newestText: bodyWindow,
     // Also a plain key, so a step can branch on it without parsing text.
     thread_has_our_reply: threadHasOurReply ? "yes" : "no",
     // The prospect, split so a send step can use them: `to` takes one address

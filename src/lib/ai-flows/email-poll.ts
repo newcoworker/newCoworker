@@ -912,7 +912,11 @@ export async function pollEmailTriggers(
       // distinct thread (capped), one email_log read for thread + sender
       // history, one contacts scan for the relationship hint. Every leg is
       // best-effort, so a failure here degrades to the context-free scope
-      // the poller built before, never a thrown poll.
+      // the poller built before, never a thrown poll. The context is for
+      // classify only: trigger conditions test the newest message
+      // (scope.newestText), never this block, so a keyword in an older
+      // message, or in the relationship hint, cannot fire a flow the new
+      // mail does not match.
       const threadIds = [
         ...new Set(inbound.map((m) => m.threadId).filter((t): t is string => Boolean(t)))
       ];
@@ -1028,7 +1032,13 @@ export async function pollEmailTriggers(
                 conditions,
                 scope.windowText,
                 scope.from,
-                refValuesByFlow.get(flow.id)
+                refValuesByFlow.get(flow.id),
+                undefined,
+                // Newest message only: windowText carries the prior-thread
+                // context block and the reply markers for the classifier,
+                // and a keyword in either must not satisfy a condition the
+                // new mail does not. Same newest-only rule as scope.url.
+                scope.newestText
               )
             )
           )
