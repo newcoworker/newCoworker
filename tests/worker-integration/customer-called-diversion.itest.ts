@@ -44,14 +44,24 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * notified null, and the diversion must still write the
  * ai_flow_customer_called_owner_alert_failed row.
  *
+ * P1 (Brian, Nov 20 2026) replaces the round-2 stamp scope with the
+ * lead-follow-up scope (flowIsLeadFollowUp): when a contact calls in,
+ * ONLY pending lead follow-up automations stop. (vi) pins the other half
+ * of that call: a pure-send cadence (no wait, no call) stops too. (vii)
+ * pins an owner-alert flow that keeps running. (viii) pins a
+ * calendar-triggered appointment reminder that keeps running, and (ix) a
+ * schedule-triggered billing run that keeps running. Both carry a
+ * wait_for_reply, so they fail on the round-2 scope (which stamped any
+ * flow with a wait) and pass on the P1 scope.
+ *
  * The nudge/last-note steps carry NO quietHours on purpose: a send inside
  * the flow's overnight window would defer instead of sending, and the
  * "no text to the lead" assertion would pass vacuously on main too.
  *
- * The (iii)/(iv)/(v) flows are lead-pursuit (they wait for a reply), so
- * the D1 stamp scope (lead-pursuit flows only, the NCPO round-2 default)
- * stamps them. A send-only flow is out of scope and is pinned at the unit
- * level in tests/customer-called.test.ts instead.
+ * The (iii)/(iv)/(v) flows are lead follow-up (they wait for a reply),
+ * so the P1 stamp scope stamps them. The (vi) cadence is lead follow-up
+ * too (pure-send); (vii) has no pursuit step at all, and (viii)/(ix) run
+ * on operational triggers, so the scope leaves those three alone.
  */
 
 const LEAD = "+14165550123";
@@ -521,5 +531,250 @@ describe("customer-called diversion (real worker)", () => {
     expect(nudge?.step_type).toBe("send_sms");
     expect(nudge?.status).toBe("skipped");
     expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("(vi) P1-a: a pure-send lead cadence stops, with no wait or call in the flow", async () => {
+    const biz = await seedBusiness(db, "IT customer-called pure-send cadence");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // No wait_for_reply, no place_ai_call: two nudges with a sleep
+    // between them. Under the round-2 scope (wait/call only) this flow
+    // was never stamped, so both texts went out after the call. Under P1
+    // a send-only cadence IS lead follow-up, so the first nudge is the
+    // diversion point and nothing reaches the lead.
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "nudge_1",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        },
+        {
+          id: "pause",
+          type: "sleep",
+          minutes: 120
+        },
+        {
+          id: "nudge_2",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "One more note: the intro call link is still open."
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    // The call comes in before the run is ever claimed: the queued run
+    // defers two hours AND carries the stamp into its wake.
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+    const deferred = await getRun(db, runId);
+    expect(deferred.status).toBe("queued");
+    expect(typeof deferred.context.vars?.__customer_called_at).toBe("string");
+    expect(deferred.context.vars?.__customer_called_from).toBe(LEAD);
+
+    // Wake it now: the gate stands in front of the first nudge.
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+
+    const steps = await getSteps(db, runId);
+    // Flat order: extract(0), nudge_1(1).
+    const nudge = steps.find((s) => s.step_index === STEP_OFFSET);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("(vii) P1-b: a standalone owner-alert flow keeps running after the same contact calls in", async () => {
+    const biz = await seedBusiness(db, "IT customer-called owner alert");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // No pursuit step at all: the flow only pages the owner. The call
+    // must not defer it, stamp it, or divert it.
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "alert_owner",
+          type: "notify_owner",
+          message: "Heads up: a lead just called in."
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    const untouched = await getRun(db, runId);
+    expect(untouched.status).toBe("queued");
+    expect(untouched.context.vars?.__customer_called_at).toBeUndefined();
+    expect(untouched.earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+    expect(ownerSends[0].body.text ?? "").toContain("called in");
+  });
+
+  it("(viii) P1-c: a calendar-triggered appointment reminder keeps running after the same contact calls in", async () => {
+    const biz = await seedBusiness(db, "IT customer-called reminder");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // Calendar trigger (event_start): the appointment lifecycle, not a
+    // sales cadence. The confirmation wait would have made this flow
+    // lead-pursuit under the round-2 scope, so the reminder would have
+    // been stamped and diverted. Under P1 it keeps running.
+    const def = {
+      version: 1,
+      trigger: { channel: "calendar", on: "event_start", leadMinutes: 60, conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" }
+          ]
+        },
+        {
+          id: "reminder",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Reminder: your appointment is tomorrow at 2:00 PM. Reply YES to confirm."
+        },
+        {
+          id: "confirm_wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // The run is matched by its lead_phone var (a calendar per-guest run
+    // carries the organizer email as trigger.from, not the guest), seeded
+    // here as a run that already filed the attendee would carry it.
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "calendar",
+        from: "owner@example.com",
+        guest_phone: LEAD,
+        windowText: `Appointment with Gail Schuler. Phone: ${LEAD}. Tomorrow 2:00 PM.`
+      },
+      { lead_name: "Gail Schuler", lead_phone: LEAD }
+    );
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    const untouched = await getRun(db, runId);
+    expect(untouched.status).toBe("queued");
+    expect(untouched.context.vars?.__customer_called_at).toBeUndefined();
+    expect(untouched.earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_reply");
+    const sends = sendsSince(mark);
+    const leadSends = sends.filter((s) => s.body.to === LEAD);
+    expect(leadSends).toHaveLength(1);
+    expect(leadSends[0].body.text ?? "").toContain("Reminder");
+    expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
+  });
+
+  it("(ix) P1-d: a schedule-triggered billing run keeps running after the same contact calls in", async () => {
+    const biz = await seedBusiness(db, "IT customer-called billing");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // Schedule trigger (hourly sweep): operational, not a sales cadence.
+    // The payment-confirmation wait would have made this flow
+    // lead-pursuit under the round-2 scope. Under P1 it keeps running.
+    const def = {
+      version: 1,
+      trigger: { channel: "schedule", everyMinutes: 60 },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" }
+          ]
+        },
+        {
+          id: "billing_note",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Your monthly invoice is ready. Reply if you have a question about the charge."
+        },
+        {
+          id: "confirm_wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // A schedule run carries no sender: the run is matched by its
+    // lead_phone var, as a run that already filed the contact would
+    // carry it.
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "schedule",
+        windowText: `Monthly billing run. Invoice for Gail Schuler. Phone: ${LEAD}.`
+      },
+      { lead_name: "Gail Schuler", lead_phone: LEAD }
+    );
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    const untouched = await getRun(db, runId);
+    expect(untouched.status).toBe("queued");
+    expect(untouched.context.vars?.__customer_called_at).toBeUndefined();
+    expect(untouched.earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_reply");
+    const sends = sendsSince(mark);
+    const leadSends = sends.filter((s) => s.body.to === LEAD);
+    expect(leadSends).toHaveLength(1);
+    expect(leadSends[0].body.text ?? "").toContain("invoice");
+    expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
   });
 });

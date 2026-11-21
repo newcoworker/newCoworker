@@ -7,7 +7,7 @@ import {
   CUSTOMER_CALLED_TAG,
   customerCalledBranchVars,
   flowHandlesCustomerCalled,
-  flowIsLeadPursuit,
+  flowIsLeadFollowUp,
   isCustomerCalledRun,
   pauseLeadAutomationOnCall
 } from "../supabase/functions/_shared/ai_flows/customer_called";
@@ -377,23 +377,78 @@ describe("pauseLeadAutomationOnCall", () => {
     ).toHaveLength(1);
   });
 
-  it("lead-pursuit scope: a non-lead-pursuit queued run is left alone, a lead-pursuit one is stamped (D1)", async () => {
-    const sendOnlyFlow = {
+  it("lead-follow-up scope: a calendar-triggered reminder run is left alone, a send-only lead cadence is stamped (P1)", async () => {
+    const reminderFlow = {
       id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "calendar", on: "event_start", leadMinutes: 60, conditions: [] },
+        steps: [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Reminder" },
+          { id: "wait", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    const cadenceFlow = {
+      id: "f2",
       definition: {
         version: 1,
         trigger: { channel: "sms", conditions: [] },
         steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
       }
     };
-    // The flow never chases the lead (no wait, no call): no defer, no
-    // stamp, no tag. The run keeps its resume time and its vars.
+    // The reminder never chases the lead as a sale (calendar trigger):
+    // no defer, no stamp, no tag for it. The send-only cadence IS lead
+    // follow-up under P1 (no wait needed): it defers and carries the
+    // stamp into its wake.
+    const { db, calls } = makeDb([
+      {
+        data: [
+          { id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 },
+          { id: "q2", flow_id: "f2", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }
+        ],
+        error: null
+      },
+      { data: [reminderFlow, cadenceFlow], error: null },
+      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
+      { data: [], error: null }, // no parked waits
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(1);
+    // Only the cadence was stamped: the reminder was never touched, so
+    // it keeps its resume time and its vars.
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q1")).toBe(false);
+    const ctx = (updates[0].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(ctx.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
+  });
+
+  it("lead-follow-up scope: a reminder-only pause defers nothing and tags nothing (P1)", async () => {
+    const reminderFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "calendar", on: "event_start", leadMinutes: 60, conditions: [] },
+        steps: [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Reminder" },
+          { id: "wait", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    // The only queued run is a reminder: the scope filter empties the
+    // defer list, so nothing is stamped and the contact is not tagged.
     const { db, calls } = makeDb([
       {
         data: [{ id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }],
         error: null
       },
-      { data: [sendOnlyFlow], error: null },
+      { data: [reminderFlow], error: null },
       { data: [], error: null } // no parked waits
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
@@ -402,7 +457,125 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(calls.some((c) => c.table === "contacts")).toBe(false);
   });
 
-  it("lead-pursuit scope: lookup failure and missing flow row fail open toward pausing (D1)", async () => {
+  it("lead-follow-up scope: null flow data in the resume lookup fails open toward resolving (P1)", async () => {
+    const { db } = makeDb([
+      { data: [], error: null }, // no queued runs to defer
+      {
+        data: [
+          { id: "r1", flow_id: "f1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 }
+        ],
+        error: null
+      },
+      { data: null, error: null }, // resume scope lookup returns null data, no error
+      { data: [{ id: "r1" }], error: null }, // r1 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    expect(await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 1,
+      deferredRuns: 0,
+      tagged: true
+    });
+  });
+
+  it("lead-follow-up scope: a parked reminder wait stays parked, a parked cadence wait resolves (P1)", async () => {
+    const leadFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }]
+      }
+    };
+    const reminderFlow = {
+      id: "f2",
+      definition: {
+        version: 1,
+        trigger: { channel: "calendar", on: "event_start", leadMinutes: 60, conditions: [] },
+        steps: [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Reminder" },
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    // Both waits watch the same caller. Only the cadence wait resolves
+    // with the sentinel: the reminder wait stays parked on its own
+    // timeout, so the confirmation flow still runs.
+    const { db, calls } = makeDb([
+      { data: [], error: null }, // no queued runs to defer
+      {
+        data: [
+          { id: "r1", flow_id: "f1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 },
+          { id: "r2", flow_id: "f2", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 1 }
+        ],
+        error: null
+      },
+      { data: [leadFlow, reminderFlow], error: null }, // resume scope lookup
+      { data: [{ id: "r1" }], error: null }, // r1 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 1, deferredRuns: 0, tagged: true });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(1);
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "r2")).toBe(false);
+    const ctx = (updates[0].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(ctx.vars.reply_text).toBe(CUSTOMER_CALLED_SENTINEL);
+    expect(ctx.vars[CUSTOMER_CALLED_AT_VAR]).toBe(new Date(NOW).toISOString());
+    expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
+  });
+
+  it("lead-follow-up scope: a resume scope lookup failure resolves the parked waits anyway (P1)", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db } = makeDb([
+      { data: [], error: null }, // no queued runs to defer
+      {
+        data: [
+          { id: "r1", flow_id: "f1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 }
+        ],
+        error: null
+      },
+      { data: null, error: { message: "flows down" } }, // resume scope lookup errors: fail open
+      { data: [{ id: "r1" }], error: null }, // r1 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    expect(await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW)).toEqual({
+      resumedWaits: 1,
+      deferredRuns: 0,
+      tagged: true
+    });
+    err.mockRestore();
+  });
+
+  it("lead-follow-up scope: a missing flow row or malformed definition in the resume lookup fails open toward resolving (P1)", async () => {
+    const { db, calls } = makeDb([
+      { data: [], error: null }, // no queued runs to defer
+      {
+        data: [
+          { id: "r1", flow_id: "f1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 3 },
+          { id: "r2", flow_id: "f2", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 1 }
+        ],
+        error: null
+      },
+      // f1's definition has no steps array (cannot be scoped) and f2 has
+      // no row at all: both waits resolve, the old behavior.
+      { data: [{ id: "f1", definition: { version: 1 } }], error: null },
+      { data: [{ id: "r1" }], error: null }, // r1 resume landed
+      { data: [{ id: "r2" }], error: null }, // r2 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 2, deferredRuns: 0, tagged: true });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(2);
+  });
+
+  it("lead-follow-up scope: lookup failure and missing flow row fail open toward pausing (D1)", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const queuedRow = {
       id: "q1",
@@ -458,7 +631,7 @@ describe("pauseLeadAutomationOnCall", () => {
     err.mockRestore();
   });
 
-  it("lead-pursuit scope: null flow data and a malformed definition fail open toward pausing (D1)", async () => {
+  it("lead-follow-up scope: null flow data and a malformed definition fail open toward pausing (D1)", async () => {
     const queuedRow = {
       id: "q1",
       flow_id: "f1",
@@ -1034,38 +1207,180 @@ describe("flowHandlesCustomerCalled", () => {
  * a place_ai_call step anywhere in the tree. A send-only flow has no lead
  * texts to stop, so its queued runs are left alone.
  */
-describe("flowIsLeadPursuit", () => {
-  const def = (steps: unknown[]): AiFlowDefinition =>
+describe("flowIsLeadFollowUp", () => {
+  const def = (steps: unknown[], channel = "sms"): AiFlowDefinition =>
     ({
       version: 1,
-      trigger: { channel: "sms", conditions: [] },
+      trigger: { channel, conditions: [] },
       steps
     }) as AiFlowDefinition;
 
-  it("is false for a send-only flow", () => {
+  it("is true for a send-only lead flow (P1: a pure-send cadence stops)", () => {
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }])
       )
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it("is true for a top-level wait_for_reply or place_ai_call", () => {
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }])
       )
     ).toBe(true);
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([{ id: "c", type: "place_ai_call", phoneVar: "lead_phone" }])
       )
     ).toBe(true);
   });
 
+  it("is true for the other lead-directed steps: warm_call, follow_up_cadence, reply_to_comment, send_email, share_document", () => {
+    expect(
+      flowIsLeadFollowUp(def([{ id: "w", type: "warm_call", phoneVar: "lead_phone" }]))
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(def([{ id: "f", type: "follow_up_cadence", phoneVar: "lead_phone" }]))
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(
+        def([{ id: "r", type: "reply_to_comment", replyMode: "private", body: "Hi" }])
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(
+        def([{ id: "e", type: "send_email", to: "{{vars.lead_email}}", body: "Hi" }])
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(
+        def([{ id: "d", type: "share_document", documentId: "doc1", to: "{{vars.lead_phone}}" }])
+      )
+    ).toBe(true);
+  });
+
+  it("is true for webhook and manual lead flows, and for a contact-ref send", () => {
+    expect(
+      flowIsLeadFollowUp(
+        def(
+          [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }],
+          "webhook"
+        )
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(
+        def(
+          [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }],
+          "manual"
+        )
+      )
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "nudge",
+            type: "send_sms",
+            toRef: { source: "contact", id: "c1" },
+            body: "Hi"
+          }
+        ])
+      )
+    ).toBe(true);
+  });
+
+  it("is false for an operational trigger even when the flow waits for a reply (P1)", () => {
+    const reminder = (channel: string) =>
+      def(
+        [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Reminder" },
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ],
+        channel
+      );
+    expect(flowIsLeadFollowUp(reminder("calendar"))).toBe(false);
+    expect(flowIsLeadFollowUp(reminder("schedule"))).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }], "birthday")
+      )
+    ).toBe(false);
+  });
+
+  it("is false for an owner-alert flow, and for sends directed at a teammate (P1)", () => {
+    expect(
+      flowIsLeadFollowUp(
+        def([{ id: "alert", type: "notify_owner", message: "A lead called in." }])
+      )
+    ).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "alert",
+            type: "send_sms",
+            toAgentName: "Brett",
+            body: "A lead called in."
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "alert",
+            type: "send_sms",
+            toAgentNameVar: "claimed_agent",
+            body: "A lead called in."
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "alert",
+            type: "send_sms",
+            toRef: { source: "employee", id: "e1" },
+            body: "A lead called in."
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "alert",
+            type: "send_sms",
+            to: "+12187702372",
+            body: "A lead called in.",
+            ownerFacing: true
+          }
+        ])
+      )
+    ).toBe(false);
+    expect(
+      flowIsLeadFollowUp(
+        def([
+          {
+            id: "alert",
+            type: "send_whatsapp",
+            toRef: { source: "employee", id: "e1" },
+            body: "A lead called in."
+          }
+        ])
+      )
+    ).toBe(false);
+  });
+
   it("finds the pursuit step nested in a branch arm or an else path", () => {
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([
           {
             id: "g",
@@ -1083,7 +1398,7 @@ describe("flowIsLeadPursuit", () => {
       )
     ).toBe(true);
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([
           {
             id: "g",
@@ -1100,7 +1415,7 @@ describe("flowIsLeadPursuit", () => {
 
   it("skips a malformed arm in the branches array instead of throwing", () => {
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([
           {
             id: "g",
@@ -1122,7 +1437,7 @@ describe("flowIsLeadPursuit", () => {
 
   it("is false for a branch whose arms never pursue the lead, and tolerates malformed input", () => {
     expect(
-      flowIsLeadPursuit(
+      flowIsLeadFollowUp(
         def([
           {
             id: "g",
@@ -1139,10 +1454,29 @@ describe("flowIsLeadPursuit", () => {
         ])
       )
     ).toBe(false);
-    expect(flowIsLeadPursuit(def([]))).toBe(false);
-    expect(flowIsLeadPursuit({} as AiFlowDefinition)).toBe(false);
+    expect(flowIsLeadFollowUp(def([]))).toBe(false);
+    expect(flowIsLeadFollowUp({} as AiFlowDefinition)).toBe(false);
     expect(
-      flowIsLeadPursuit(def([{ id: "g", type: "branch" }, null, { id: "s", type: "send_sms", body: "x" }]))
+      flowIsLeadFollowUp(
+        def([{ id: "g", type: "branch" }, null, { id: "s", type: "notify_owner", message: "x" }])
+      )
     ).toBe(false);
+    // A non-string channel or a null trigger cannot be operational, so
+    // the step walk still decides: a send-only flow on either is lead
+    // follow-up.
+    expect(
+      flowIsLeadFollowUp({
+        version: 1,
+        trigger: { channel: 123, conditions: [] },
+        steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
+      } as unknown as AiFlowDefinition)
+    ).toBe(true);
+    expect(
+      flowIsLeadFollowUp({
+        version: 1,
+        trigger: null,
+        steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
+      } as unknown as AiFlowDefinition)
+    ).toBe(true);
   });
 });

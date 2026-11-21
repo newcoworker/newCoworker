@@ -135,25 +135,87 @@ export function flowHandlesCustomerCalled(def: AiFlowDefinition): boolean {
 }
 
 /**
- * Is this a lead-pursuit flow: does any step (trunk, branch arm, else)
- * chase the lead with a wait_for_reply or a place_ai_call? The walk is
- * recursive because the pursuit step can sit inside a branch arm.
- *
- * This is the stamp-scope default (NCPO #2290 round 2): the
- * customer-called stamp lands only on lead-pursuit flows. A flow that
- * never pursues the lead has no lead texts to stop, so its queued runs
- * are left alone entirely. The scope call itself (P1) is still pending
- * with Brian, so this default is the build-toward, not the final word:
- * if the call goes the other way, the filter in deferQueuedRuns is the
- * one place to change. Awaiting-reply runs need no check: parking at a
- * wait_for_reply makes a run lead-pursuit by construction.
+ * Operational trigger channels: flows serving a booked appointment, a
+ * clock-driven sweep, or an annual relationship touch, never a sales
+ * cadence. A calendar trigger is the appointment lifecycle (reminders
+ * and review asks: the product's own "Ask for a review after
+ * appointments" template is calendar-triggered). A schedule trigger
+ * carries no lead identity in its scope, so it cannot be a per-lead
+ * cadence; it fires sweeps and digests. A birthday trigger is an annual
+ * touch to an existing contact, not sales pursuit. A flow on one of
+ * these channels is out of scope even when it waits for a reply: a
+ * reminder that asks the contact to confirm is still a reminder.
  */
-export function flowIsLeadPursuit(def: AiFlowDefinition): boolean {
+const OPERATIONAL_TRIGGER_CHANNELS = new Set(["calendar", "schedule", "birthday"]);
+
+/**
+ * Is this flow a lead follow-up automation (a sales/outreach cadence for
+ * a contact)? P1 scope (Brian, Nov 20 2026): when a contact calls in,
+ * ONLY pending lead follow-up automations stop. Owner alerts,
+ * appointment reminders, and billing/operational runs keep running.
+ *
+ * Two tests, in order:
+ *
+ *   1. The trigger channel: an operational trigger (see
+ *      OPERATIONAL_TRIGGER_CHANNELS) is out of scope outright.
+ *   2. The steps: does any step (trunk, branch arm, else) pursue the
+ *      lead? The pursuit set mirrors the worker gate's lead-facing set
+ *      (isLeadFacingStep): waits and calls (wait_for_reply,
+ *      place_ai_call, warm_call, follow_up_cadence, reply_to_comment)
+ *      are lead-directed by construction, and sends (send_sms,
+ *      send_whatsapp, send_email, share_document) count unless they are
+ *      positively directed away from the lead: a named teammate
+ *      (toAgentName / toAgentNameVar), an employee ref, or an explicit
+ *      ownerFacing send_sms. A plain send is presumed lead-directed:
+ *      the run matched this caller, and the gate still verifies the
+ *      recipient per step before diverting. outbound_call is in neither
+ *      list: the gate does not treat it as lead-facing, so this
+ *      classifier does not either.
+ *
+ * The walk is recursive because the pursuit step can sit inside a branch
+ * arm. Malformed input returns false; callers fail OPEN toward pausing
+ * when a flow cannot be scoped at all (missing row, malformed
+ * definition, lookup error), because a missed stamp is a lead texted
+ * mid-call. A flow that is positively known to be operational is the
+ * only shape that is left alone.
+ */
+export function flowIsLeadFollowUp(def: AiFlowDefinition): boolean {
+  const trigger = (def as { trigger?: { channel?: unknown } } | null | undefined)?.trigger;
+  if (
+    trigger &&
+    typeof trigger.channel === "string" &&
+    OPERATIONAL_TRIGGER_CHANNELS.has(trigger.channel)
+  ) {
+    return false;
+  }
+  const isPursuitStep = (step: Record<string, unknown>): boolean => {
+    switch (step.type) {
+      case "wait_for_reply":
+      case "place_ai_call":
+      case "warm_call":
+      case "follow_up_cadence":
+      case "reply_to_comment":
+        return true;
+      case "send_sms":
+      case "send_whatsapp":
+      case "send_email":
+      case "share_document": {
+        if (typeof step.toAgentName === "string" && step.toAgentName.trim()) return false;
+        if (typeof step.toAgentNameVar === "string" && step.toAgentNameVar.trim()) return false;
+        const toRef = step.toRef as { source?: unknown } | undefined;
+        if (toRef && toRef.source === "employee") return false;
+        if (step.ownerFacing === true) return false;
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
   const walk = (steps: unknown): boolean => {
     if (!Array.isArray(steps)) return false;
     for (const step of steps as Array<Record<string, unknown>>) {
       if (!step || typeof step !== "object") continue;
-      if (step.type === "wait_for_reply" || step.type === "place_ai_call") return true;
+      if (isPursuitStep(step)) return true;
       if (step.type === "branch") {
         const arms = Array.isArray(step.branches) ? step.branches : [];
         for (const arm of arms as Array<Record<string, unknown>>) {
@@ -232,8 +294,14 @@ export async function pauseLeadAutomationOnCall(
  * Resolve every parked wait_for_reply run watching this caller with the
  * customer_called sentinel (revision-gated like the SMS-reply resume in
  * wait_reply_resume.ts; losing a race means that run already resolved).
- * No lead-pursuit scope check here: a run parked at a wait_for_reply is
- * lead-pursuit by construction, so every row this scan finds is in scope.
+ * P1 scope (see flowIsLeadFollowUp): only lead follow-up runs resolve
+ * here. A run parked at a confirmation wait in an appointment reminder
+ * or a billing flow is not lead pursuit, so it stays parked: its wait
+ * keeps its own timeout and the reminder still goes out. The scope read
+ * mirrors deferQueuedRuns (one ai_flows query for the distinct flow
+ * ids); anything unknown fails open toward resolving (missing row,
+ * malformed definition, lookup error, or no flow_id on the row),
+ * because a missed resume is a lead texted mid-call.
  */
 async function resumeWaitsWithSentinel(
   supabase: AnyClient,
@@ -243,7 +311,7 @@ async function resumeWaitsWithSentinel(
 ): Promise<number> {
   const { data, error } = await supabase
     .from("ai_flow_runs")
-    .select("id, context, revision")
+    .select("id, flow_id, context, revision")
     .eq("business_id", businessId)
     .eq("status", "awaiting_reply")
     .eq("context->waiting_reply->>from", from)
@@ -254,11 +322,46 @@ async function resumeWaitsWithSentinel(
   }
   const rows = (data ?? []) as Array<{
     id: string;
+    flow_id: string | null;
     context: Record<string, unknown> | null;
     revision: number;
   }>;
+  // P1 scope: partition the parked waits by flow, exactly like the
+  // defer below. The lookup is skipped when no row carries a flow_id,
+  // so the unscoped path (old behavior) is untouched.
+  const flowIds = [
+    ...new Set(
+      rows
+        .map((r) => r.flow_id)
+        .filter((f): f is string => typeof f === "string" && f.length > 0)
+    )
+  ];
+  const followUpByFlow = new Map<string, boolean>();
+  if (flowIds.length > 0) {
+    const { data: flows, error: flowsErr } = await supabase
+      .from("ai_flows")
+      .select("id, definition")
+      .in("id", flowIds);
+    if (flowsErr) {
+      console.error(
+        "customer_called: lead-follow-up lookup failed, resolving all parked waits",
+        flowsErr
+      );
+    } else {
+      for (const row of (flows ?? []) as Array<{ id: string; definition: unknown }>) {
+        const steps = (row.definition as { steps?: unknown } | null)?.steps;
+        if (Array.isArray(steps)) {
+          followUpByFlow.set(row.id, flowIsLeadFollowUp(row.definition as AiFlowDefinition));
+        }
+      }
+    }
+  }
+  const inScope = rows.filter((r) => {
+    if (typeof r.flow_id !== "string" || !r.flow_id) return true;
+    return followUpByFlow.get(r.flow_id) !== false;
+  });
   let resumed = 0;
-  for (const run of rows) {
+  for (const run of inScope) {
     const waiting =
       (run.context?.waiting_reply as { save_as?: unknown; marker?: unknown } | undefined) ?? {};
     const saveAs =
@@ -353,14 +456,14 @@ async function deferQueuedRuns(
     (r) => r.earliest_claim_at === null || r.earliest_claim_at < resumeIso
   );
   if (due.length === 0) return 0;
-  // Lead-pursuit scope (see flowIsLeadPursuit): the definition lives in
-  // ai_flows, never in run.context, so it is read here, one query for
-  // the distinct flow ids. A run is paused only when its flow is known
-  // to pursue the lead; anything unknown fails OPEN toward pausing (a
-  // missing row, a malformed definition, or a lookup error stamps the
-  // run, the old behavior), because a missed stamp is a lead texted
-  // mid-call. A run with no flow_id on the row cannot be scoped, so it
-  // fails open the same way.
+  // P1 lead-follow-up scope (see flowIsLeadFollowUp): the definition
+  // lives in ai_flows, never in run.context, so it is read here, one
+  // query for the distinct flow ids. A run is paused only when its flow
+  // is known to be a lead follow-up; anything unknown fails OPEN toward
+  // pausing (a missing row, a malformed definition, or a lookup error
+  // stamps the run, the old behavior), because a missed stamp is a lead
+  // texted mid-call. A run with no flow_id on the row cannot be scoped,
+  // so it fails open the same way.
   const flowIds = [
     ...new Set(
       due
@@ -368,7 +471,7 @@ async function deferQueuedRuns(
         .filter((f): f is string => typeof f === "string" && f.length > 0)
     )
   ];
-  const pursuitByFlow = new Map<string, boolean>();
+  const followUpByFlow = new Map<string, boolean>();
   if (flowIds.length > 0) {
     const { data: flows, error: flowsErr } = await supabase
       .from("ai_flows")
@@ -376,21 +479,21 @@ async function deferQueuedRuns(
       .in("id", flowIds);
     if (flowsErr) {
       console.error(
-        "customer_called: lead-pursuit lookup failed, pausing all due runs",
+        "customer_called: lead-follow-up lookup failed, pausing all due runs",
         flowsErr
       );
     } else {
       for (const row of (flows ?? []) as Array<{ id: string; definition: unknown }>) {
         const steps = (row.definition as { steps?: unknown } | null)?.steps;
         if (Array.isArray(steps)) {
-          pursuitByFlow.set(row.id, flowIsLeadPursuit(row.definition as AiFlowDefinition));
+          followUpByFlow.set(row.id, flowIsLeadFollowUp(row.definition as AiFlowDefinition));
         }
       }
     }
   }
   const scoped = due.filter((r) => {
     if (typeof r.flow_id !== "string" || !r.flow_id) return true;
-    return pursuitByFlow.get(r.flow_id) !== false;
+    return followUpByFlow.get(r.flow_id) !== false;
   });
   if (scoped.length === 0) return 0;
   // Per-run update, not one bulk `.in("id", ...)`: the stamp is a run-level

@@ -72,6 +72,10 @@ describe("customer-called diversion: branch hook", () => {
     expect(hook).toContain("return divertCustomerCalledRun(");
     expect(hook).toContain("recordCurrentAsSkipped: false");
   });
+
+  it("stays out of flows that are not lead follow-up (P1 scope)", () => {
+    expect(hook).toContain("flowIsLeadFollowUp(scope.definition)");
+  });
 });
 
 describe("customer-called diversion: run-level gate", () => {
@@ -92,6 +96,11 @@ describe("customer-called diversion: run-level gate", () => {
     const gateSlice = worker.slice(gateCall - 1500, gateCall);
     expect(gateSlice).toContain("!flowHandlesCalled");
     expect(gateSlice).toContain("!scope.testMode");
+  });
+
+  it("stays out of flows that are not lead follow-up (P1 scope)", () => {
+    const gateSlice = worker.slice(gateCall - 1500, gateCall);
+    expect(gateSlice).toContain("flowIsLeadFollowUp(def)");
   });
 
   it("records the never-run step as skipped, unlike the branch hook", () => {

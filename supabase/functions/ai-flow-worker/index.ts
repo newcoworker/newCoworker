@@ -364,6 +364,7 @@ import {
   CUSTOMER_CALLED_RUN_SKIP,
   customerCalledBranchVars,
   flowHandlesCustomerCalled,
+  flowIsLeadFollowUp,
   isCustomerCalledRun
 } from "../_shared/ai_flows/customer_called.ts";
 import {
@@ -1675,14 +1676,18 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // notEquals / contains arms that MATCH the sentinel, and sends guarded
     // only by `when` (live flow 4ad64fd1's s_text_mountain_last guards on
     // `intent_2 notEquals declined`). Flows that DO handle customer_called
-    // are excluded up front (flowHandlesCalled). Test runs never divert:
-    // their sends are simulated. The check is deliberately BEFORE runStep
-    // (and its `when` evaluation): a customer-called run ends here with
-    // the owner alert, it does not matter whether this particular send
-    // would have been skipped by its own guard.
+    // are excluded up front (flowHandlesCalled). Flows that are not lead
+    // follow-up are excluded too (flowIsLeadFollowUp, P1): a stamped
+    // reminder or billing run keeps going, so a stamp written before this
+    // deploy, or by a path that did not scope, cannot divert it. Test runs
+    // never divert: their sends are simulated. The check is deliberately
+    // BEFORE runStep (and its `when` evaluation): a customer-called run
+    // ends here with the owner alert, it does not matter whether this
+    // particular send would have been skipped by its own guard.
     if (
       !scope.testMode &&
       !flowHandlesCalled &&
+      flowIsLeadFollowUp(def) &&
       isCustomerCalledRun(scope.vars) &&
       (await isLeadFacingStep(supabase, run, step, scope))
     ) {
@@ -3422,6 +3427,12 @@ async function maybeDivertCustomerCalledRun(
   routing: Record<string, unknown>
 ): Promise<boolean> {
   if (scope.vars[branchChoiceVar(step.id)] !== BRANCH_ELSE_ARM) return false;
+  // P1 scope: only lead follow-up automations divert. A sentinel parked
+  // in an owner alert, reminder, or billing run (stamped before this
+  // deploy, or by a path that did not scope) must not end that run here.
+  // scope.definition is always set on the executeRun path; an absent
+  // definition fails open toward diverting.
+  if (scope.definition && !flowIsLeadFollowUp(scope.definition)) return false;
   const sentinelVars = customerCalledBranchVars(step, scope.vars);
   if (sentinelVars.length === 0) return false;
   return divertCustomerCalledRun(supabase, run, flat, index, step, scope, approval, routing, {
