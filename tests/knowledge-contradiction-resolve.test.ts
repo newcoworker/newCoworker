@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AiFlowRow } from "@/lib/ai-flows/db";
 import { detectConflicts } from "@/lib/knowledge-contradictions/detect";
+import type { MemoryFactRow } from "@/lib/memory/graph-db";
 import {
   replaceIdentitySection,
   sectionBody,
@@ -96,7 +98,9 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     if (!spliced.ok) return spliced;
     state.identityDoc = spliced.next;
     return {
-      ok: true,
+      // Literal true, not widened boolean: the success member of
+      // KnowledgeUpdateResult discriminates on `ok: true`.
+      ok: true as const,
       sections: splitIdentitySections(state.identityDoc).map((s) => ({
         ...s,
         content: sectionBody(s)
@@ -105,35 +109,50 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     };
   });
   const readConfig = vi.fn(async () => ({
+    business_id: BIZ,
     identity_md: state.identityDoc,
     soul_md: state.soulDoc,
     memory_md: state.memoryDoc,
     website_md: "",
-    profile_md: ""
+    profile_md: "",
+    updated_at: "2026-11-20T15:00:00Z"
   }));
   const patchConfig = vi.fn(async (_biz: string, patch: Record<string, unknown>) => {
     if (typeof patch.memory_md === "string") state.memoryDoc = patch.memory_md;
     if (typeof patch.identity_md === "string") state.identityDoc = patch.identity_md;
     if (typeof patch.soul_md === "string") state.soulDoc = patch.soul_md;
   });
-  const fetchFlow = vi.fn(async () => ({
-    id: FLOW_ID,
-    business_id: BIZ,
-    name: "KYP Leads",
-    enabled: true,
-    definition: state.flowDef,
-    created_by: null,
-    created_at: "2026-11-01T00:00:00Z",
-    updated_at: "2026-11-01T00:00:00Z"
-  }));
+  const fetchFlow = vi.fn(async () => {
+    return {
+      id: FLOW_ID,
+      business_id: BIZ,
+      name: "KYP Leads",
+      enabled: true,
+      definition: state.flowDef,
+      created_by: null,
+      created_at: "2026-11-01T00:00:00Z",
+      updated_at: "2026-11-01T00:00:00Z"
+      // The fake definition is a plain object, not a parsed AiFlowDefinition.
+    } as unknown as AiFlowRow;
+  });
   const persistFlow = vi.fn(async (input: Record<string, unknown>) => {
     state.flowDef = JSON.parse(JSON.stringify(input.definition)) as Record<string, unknown>;
-    return { id: FLOW_ID, business_id: BIZ, name: "KYP Leads", enabled: true, definition: state.flowDef };
+    return {
+      id: FLOW_ID,
+      business_id: BIZ,
+      name: "KYP Leads",
+      enabled: true,
+      definition: state.flowDef,
+      created_by: null,
+      created_at: "2026-11-01T00:00:00Z",
+      updated_at: "2026-11-01T00:00:00Z"
+      // Same fake-definition cast as fetchFlow above.
+    } as unknown as AiFlowRow;
   });
-  const listFacts = vi.fn(async () => state.facts);
+  const listFacts = vi.fn(async () => state.facts as unknown as MemoryFactRow[]);
   const replaceFact = vi.fn(async () => ({ factId: "fact-2", retired: 1, inserted: true }));
-  const markResolved = vi.fn(async () => ({}));
-  const reopen = vi.fn(async () => ({}));
+  const markResolved = vi.fn(async (_id: string, _resolution: ConflictResolution) => kypConflict());
+  const reopen = vi.fn(async (_id: string) => kypConflict());
   const scheduleVault = vi.fn();
   const deps = {
     getConflict: vi.fn(async () => kypConflict()),

@@ -39,13 +39,13 @@ import {
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 /** Outbound window: only recent sends can still mislead the next customer. */
-export const OUTBOUND_WINDOW_DAYS = 14;
+const OUTBOUND_WINDOW_DAYS = 14;
 
 /** Per-table page cap: the window is short, this is a guard, not a filter. */
-export const OUTBOUND_LIMIT = 200;
+const OUTBOUND_LIMIT = 200;
 
-export type OutboundSmsRow = { id: string; body: string; created_at: string };
-export type OutboundEmailRow = {
+type OutboundSmsRow = { id: string; body: string; created_at: string };
+type OutboundEmailRow = {
   id: string;
   subject: string | null;
   body_preview: string | null;
@@ -54,7 +54,7 @@ export type OutboundEmailRow = {
 
 export type RecentOutbound = { sms: OutboundSmsRow[]; email: OutboundEmailRow[] };
 
-export type ListOutboundDeps = {
+type ListOutboundDeps = {
   client?: SupabaseClient;
   /** Injectable mode check (tests); production reads the residency mode. */
   isVpsMode?: (businessId: string) => Promise<boolean>;
@@ -120,6 +120,9 @@ async function readCentralOutbound(
   businessId: string,
   sinceIso: string
 ): Promise<RecentOutbound> {
+  // residency: routed - listRecentOutboundMessages sends vps tenants to
+  // readMovedRows and only central tenants reach this function, where
+  // central is the complete copy. A vps tenant never reads central here.
   const [smsRes, emailRes] = await Promise.all([
     db
       .from("sms_outbound_log")
@@ -185,7 +188,7 @@ function shortDate(iso: string): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-export type ScanBusinessDeps = {
+type ScanBusinessDeps = {
   client?: SupabaseClient;
   fetchConfig?: typeof getBusinessConfig;
   fetchFacts?: typeof listActiveFactsForBusiness;
@@ -199,7 +202,7 @@ export type ScanBusinessDeps = {
   now?: () => Date;
 };
 
-export type ScanBusinessResult = {
+type ScanBusinessResult = {
   businessId: string;
   sourcesScanned: number;
   conflictsFound: number;

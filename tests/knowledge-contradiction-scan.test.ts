@@ -224,6 +224,17 @@ describe("knowledge-contradiction scan", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it("still scans flow sources when no config row exists", async () => {
+    const { deps, dispatch } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue(null)
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.sourcesScanned).toBe(3);
+    expect(result.conflictsFound).toBe(0);
+    expect(result.newConflicts).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it("scans every tenant and records a failed tenant without stopping", async () => {
     const { deps } = kypDeps();
     const listBusinesses = vi.fn().mockResolvedValue([{ id: BIZ }, { id: "biz-2" }]);

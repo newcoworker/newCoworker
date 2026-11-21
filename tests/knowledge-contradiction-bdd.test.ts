@@ -16,6 +16,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import type { AiFlowRow } from "@/lib/ai-flows/db";
 import type { DetectedConflict } from "@/lib/knowledge-contradictions/detect";
 import {
   replaceIdentitySection,
@@ -56,25 +57,31 @@ describe("KYP pricing contradiction, end to end", () => {
 
     const scanDeps = {
       fetchConfig: vi.fn(async () => ({
+        business_id: BIZ,
         identity_md: tenant.identityDoc,
         soul_md: "",
         memory_md: tenant.memoryDoc,
         website_md: "",
-        profile_md: ""
+        profile_md: "",
+        updated_at: "2026-11-20T15:00:00Z"
       })),
       fetchFacts: vi.fn(async () => []),
-      fetchFlows: vi.fn(async () => [
-        {
-          id: FLOW_ID,
-          business_id: BIZ,
-          name: "KYP Leads",
-          enabled: true,
-          definition: tenant.flowDef,
-          created_by: null,
-          created_at: "2026-11-01T00:00:00Z",
-          updated_at: "2026-11-01T00:00:00Z"
-        }
-      ]),
+      fetchFlows: vi.fn(
+        async () =>
+          ([
+            {
+              id: FLOW_ID,
+              business_id: BIZ,
+              name: "KYP Leads",
+              enabled: true,
+              definition: tenant.flowDef,
+              created_by: null,
+              created_at: "2026-11-01T00:00:00Z",
+              updated_at: "2026-11-01T00:00:00Z"
+              // The fake definition is a plain object, not a parsed AiFlowDefinition.
+            }
+          ]) as unknown as AiFlowRow[]
+      ),
       fetchOutbound: vi.fn(async () => ({
         sms: [],
         email: [{ id: "email-1", subject: "Welcome", body_preview: tenant.sentEmail, created_at: "2026-11-18T00:00:00Z" }]
@@ -154,7 +161,9 @@ describe("KYP pricing contradiction, end to end", () => {
       if (!spliced.ok) return spliced;
       tenant.identityDoc = spliced.next;
       return {
-        ok: true,
+        // Literal true, not widened boolean: the success member of
+        // KnowledgeUpdateResult discriminates on `ok: true`.
+        ok: true as const,
         sections: splitIdentitySections(tenant.identityDoc).map((s) => ({
           ...s,
           content: sectionBody(s)
@@ -163,28 +172,43 @@ describe("KYP pricing contradiction, end to end", () => {
       };
     });
     const readConfig = vi.fn(async () => ({
+      business_id: BIZ,
       identity_md: tenant.identityDoc,
       soul_md: "",
       memory_md: tenant.memoryDoc,
       website_md: "",
-      profile_md: ""
+      profile_md: "",
+      updated_at: "2026-11-20T15:00:00Z"
     }));
     const patchConfig = vi.fn(async (_biz: string, patch: Record<string, unknown>) => {
       if (typeof patch.memory_md === "string") tenant.memoryDoc = patch.memory_md;
     });
-    const fetchFlow = vi.fn(async () => ({
-      id: FLOW_ID,
-      business_id: BIZ,
-      name: "KYP Leads",
-      enabled: true,
-      definition: tenant.flowDef,
-      created_by: null,
-      created_at: "2026-11-01T00:00:00Z",
-      updated_at: "2026-11-01T00:00:00Z"
-    }));
+    const fetchFlow = vi.fn(async () => {
+      return {
+        id: FLOW_ID,
+        business_id: BIZ,
+        name: "KYP Leads",
+        enabled: true,
+        definition: tenant.flowDef,
+        created_by: null,
+        created_at: "2026-11-01T00:00:00Z",
+        updated_at: "2026-11-01T00:00:00Z"
+        // The fake definition is a plain object, not a parsed AiFlowDefinition.
+      } as unknown as AiFlowRow;
+    });
     const persistFlow = vi.fn(async (input: Record<string, unknown>) => {
       tenant.flowDef = JSON.parse(JSON.stringify(input.definition)) as Record<string, unknown>;
-      return { id: FLOW_ID, business_id: BIZ, name: "KYP Leads", enabled: true, definition: tenant.flowDef };
+      return {
+        id: FLOW_ID,
+        business_id: BIZ,
+        name: "KYP Leads",
+        enabled: true,
+        definition: tenant.flowDef,
+        created_by: null,
+        created_at: "2026-11-01T00:00:00Z",
+        updated_at: "2026-11-01T00:00:00Z"
+        // Same fake-definition cast as fetchFlow above.
+      } as unknown as AiFlowRow;
     });
     const markResolved = vi.fn(async (id: string, resolution: ConflictResolution) => {
       const row = conflicts.find((c) => c.id === id) as KnowledgeConflictRow;

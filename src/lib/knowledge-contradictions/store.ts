@@ -17,7 +17,7 @@ import type { ConflictLocationRef, FactKind } from "./extract";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-export type ConflictStatus = "open" | "resolved";
+type ConflictStatus = "open" | "resolved";
 
 /** One edit the owner confirmation made (or skipped, with the reason). */
 export type ConflictEditRecord = {
@@ -90,13 +90,12 @@ export async function listConflicts(
   client?: SupabaseClient
 ): Promise<KnowledgeConflictRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  let query = db
+  const base = db
     .from("knowledge_conflicts")
     .select()
     .eq("business_id", businessId)
     .order("detected_at", { ascending: false });
-  if (opts.status) query = query.eq("status", opts.status);
-  const { data, error } = await query;
+  const { data, error } = await (opts.status ? base.eq("status", opts.status) : base);
   if (error) throw new Error(`listConflicts: ${error.message}`);
   return (data ?? []) as KnowledgeConflictRow[];
 }

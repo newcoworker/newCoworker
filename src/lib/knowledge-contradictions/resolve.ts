@@ -49,7 +49,7 @@ import {
   type KnowledgeConflictRow
 } from "./store";
 
-export const RESOLUTION_EDIT_SOURCE = "knowledge-contradiction-resolution";
+const RESOLUTION_EDIT_SOURCE = "knowledge-contradiction-resolution";
 
 export type ResolveDeps = {
   getConflict?: typeof getConflictById;
