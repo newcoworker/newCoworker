@@ -892,8 +892,10 @@ describe("customer-called diversion (real worker)", () => {
   it("(xi) round 3: a HomeLight-shaped flow where the routed call line calls leaves the run untouched", async () => {
     const biz = await seedBusiness(db, "IT customer-called homelight partner");
     // The lead is Salma, a HomeLight referral; the caller is HomeLight's
-    // live-transfer line, a routed partner, not the lead.
-    const PARTNER = "+14159157879";
+    // call line +14159851909, a routed partner, not the lead. (The
+    // texting line +14159157879 is in neither routing table; the
+    // unrouted-texting-line case is (xii).)
+    const PARTNER = "+14159851909";
     const SALES_LEAD = "+14805550199";
     await seedContact(db, biz, SALES_LEAD);
     await seedSmsConfig(biz);
