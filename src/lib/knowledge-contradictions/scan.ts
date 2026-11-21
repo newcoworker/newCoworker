@@ -32,10 +32,12 @@ import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
-import { detectConflicts, conflictQuestion, type ConflictSource } from "./detect";
+import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type DetectedConflict } from "./detect";
+import { extractFacts } from "./extract";
 import {
   findMatchingConflict,
   insertConflict,
+  listResolvedConflicts,
   markConflictAlerted,
   type KnowledgeConflictRow
 } from "./store";
@@ -199,6 +201,8 @@ type ScanBusinessDeps = {
   fetchFlows?: typeof listAiFlows;
   fetchOutbound?: (businessId: string, sinceIso: string) => Promise<RecentOutbound>;
   findMatching?: typeof findMatchingConflict;
+  /** Resolved rows for the re-ask guard below; production reads the table. */
+  listResolved?: typeof listResolvedConflicts;
   insert?: typeof insertConflict;
   markAlerted?: typeof markConflictAlerted;
   dispatch?: typeof dispatchUrgentNotification;
@@ -233,6 +237,7 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
           deps.client ? { client: deps.client } : {}
         )),
     findMatching: deps.findMatching ?? findMatchingConflict,
+    listResolved: deps.listResolved ?? listResolvedConflicts,
     insert: deps.insert ?? insertConflict,
     markAlerted: deps.markAlerted ?? markConflictAlerted,
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
@@ -332,6 +337,55 @@ async function gatherSources(
   return sources;
 }
 
+/** Sources that are history, never live knowledge: sent SMS and email. */
+const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
+
+/**
+ * Whether this detected conflict is only the echo of one the owner
+ * already settled. Sent messages are never rewritten, so the old value
+ * stays in the 14-day window and keeps disagreeing with the confirmed
+ * live value; that is not a new conflict. Outbound may still help
+ * detect a FIRST conflict, but it must never form a new one against a
+ * confirmed value: skip when some cluster still agrees with the
+ * confirmed value and every cluster that disagrees with it is
+ * outbound-only. A live value that moved on since the confirmation
+ * keeps its disagreeing live cluster, so that case still alerts.
+ */
+function conflictRehashesResolved(
+  conflict: DetectedConflict,
+  resolvedRows: KnowledgeConflictRow[]
+): boolean {
+  for (const row of resolvedRows) {
+    if (row.fact_key !== conflict.factKey || !row.resolution) continue;
+    const confirmed = extractFacts({
+      source: "identity",
+      location: "confirmed value",
+      ref: { kind: "identity" },
+      text: row.resolution.confirmedValue
+    }).find((fact) => fact.factKey === conflict.factKey);
+    if (!confirmed) continue;
+    let agrees = false;
+    let allDisagreeingOutboundOnly = true;
+    for (const value of conflict.values) {
+      if (
+        factValuesAgree(
+          { kind: conflict.kind, normalized: value.normalized, rangeHigh: value.rangeHigh },
+          confirmed
+        )
+      ) {
+        agrees = true;
+        continue;
+      }
+      if (!value.locations.every((loc) => OUTBOUND_SOURCES.has(loc.source))) {
+        allDisagreeingOutboundOnly = false;
+        break;
+      }
+    }
+    if (agrees && allDisagreeingOutboundOnly) return true;
+  }
+  return false;
+}
+
 /**
  * Scan one tenant: gather, detect, store what is new, alert once per new
  * conflict. Returns the counts; throws only when gathering itself fails.
@@ -343,12 +397,17 @@ export async function scanBusiness(
   const resolved = resolveScanDeps(deps);
   const sources = await gatherSources(businessId, resolved);
   const conflicts = detectConflicts(sources);
+  const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
   let newConflicts = 0;
   let deduped = 0;
   let alertsSent = 0;
   for (const conflict of conflicts) {
     const existing = await resolved.findMatching(businessId, conflict);
     if (existing) {
+      deduped += 1;
+      continue;
+    }
+    if (conflictRehashesResolved(conflict, resolvedRows)) {
       deduped += 1;
       continue;
     }

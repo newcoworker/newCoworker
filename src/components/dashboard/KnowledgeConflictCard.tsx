@@ -81,7 +81,12 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
       setError(result.message ?? "Something went wrong.");
       return;
     }
-    setDone({ message: result.message ?? "", edits: result.edits ?? [] });
+    // A successful undo re-opens the conflict, so the card goes back to
+    // the question: the owner can answer it again instead of staring at
+    // an Undo button for a resolution that no longer exists.
+    setDone(null);
+    setSelected(null);
+    setCustomValue("");
   }
 
   if (done) {

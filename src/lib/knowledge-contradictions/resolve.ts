@@ -40,7 +40,14 @@ import {
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import type { ConflictValue, DetectedConflict } from "./detect";
-import type { ConflictLocation, ConflictLocationRef } from "./extract";
+import {
+  extractFacts,
+  moneySpellings,
+  type ConflictLocation,
+  type ConflictLocationRef,
+  type ExtractedFact,
+  type MoneyValue
+} from "./extract";
 import {
   getConflictById,
   markConflictResolved,
@@ -115,6 +122,89 @@ function replaceAll(haystack: string, needle: string, replacement: string): stri
   return haystack.split(needle).join(replacement);
 }
 
+/** The stale value behind one location's excerpt, as extraction reads it. */
+function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
+  return extractFacts({
+    source: location.source,
+    location: location.location,
+    ref: location.ref,
+    text: location.excerpt
+  })[0];
+}
+
+/**
+ * Every spelling of the stale value present in `text`. For money, all
+ * spellings that agree with the excerpt's value ("$100/week" and
+ * "$100 per week" are the same value written twice); for anything
+ * else, the excerpt itself when present. The confirmed value itself is
+ * never a stale spelling: it may sit within tolerance of the old value
+ * and must not be flagged as a leftover.
+ */
+function staleSpellingsIn(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string
+): string[] {
+  const fact = excerptFact(location);
+  if (!fact) {
+    return location.excerpt === confirmedValue || !text.includes(location.excerpt)
+      ? []
+      : [location.excerpt];
+  }
+  const found =
+    fact.kind === "price" && typeof fact.normalized === "number"
+      ? moneySpellings(text, fact.factKey, {
+          normalized: fact.normalized,
+          rangeHigh: fact.rangeHigh
+        } satisfies MoneyValue)
+      : text.includes(location.excerpt)
+        ? [location.excerpt]
+        : [];
+  return found.filter((spelling) => spelling !== confirmedValue);
+}
+
+/** Replace every stale spelling in `text` with the confirmed value. */
+function replaceStaleSpellings(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string
+): string {
+  let next = text;
+  for (const spelling of staleSpellingsIn(text, location, confirmedValue)) {
+    next = replaceAll(next, spelling, confirmedValue);
+  }
+  return next;
+}
+
+/** Whether any stale spelling of this location still survives in `text`. */
+function hasStaleSpelling(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string
+): boolean {
+  return staleSpellingsIn(text, location, confirmedValue).length > 0;
+}
+
+/** A rewrite record for a spot that already says the confirmed value. */
+function alreadyConfirmedEdit(
+  location: ConflictLocation,
+  currentText: string,
+  confirmedValue: string
+): ConflictEditRecord {
+  // A retry after a partial confirm: the spot was already rewritten, so
+  // there is nothing to do, but the record still carries the before
+  // text (the confirmed value swapped back to the excerpt) so an undo
+  // of this resolution can put the old value back.
+  return {
+    location: location.location,
+    source: location.source,
+    before: replaceAll(currentText, confirmedValue, location.excerpt),
+    after: currentText,
+    status: "rewritten",
+    ref: location.ref
+  };
+}
+
 function failedEdit(location: ConflictLocation, reason: string): ConflictEditRecord {
   return {
     location: location.location,
@@ -139,70 +229,129 @@ function skippedEdit(location: ConflictLocation, reason: string): ConflictEditRe
   };
 }
 
+/**
+ * Rewrite every section of identity.md that still states the stale
+ * value, in every spelling of it. One record per rewritten section, so
+ * an undo can put each section back through the same splice.
+ */
 async function rewriteIdentityLocation(
   businessId: string,
   location: ConflictLocation,
   confirmedValue: string,
   deps: ResolvedDeps
-): Promise<ConflictEditRecord> {
+): Promise<ConflictEditRecord[]> {
   const read = await deps.readKnowledge(businessId);
   const sections = read.sections;
-  const target = sections.find((section) => section.content.includes(location.excerpt));
-  if (!target) {
-    return failedEdit(location, "The text moved since detection, so this spot was left unchanged.");
+  const targets = sections.filter(
+    (section) => staleSpellingsIn(section.content, location, confirmedValue).length > 0
+  );
+  if (targets.length === 0) {
+    const already = sections.find((section) => section.content.includes(confirmedValue));
+    if (already) return [alreadyConfirmedEdit(location, already.content, confirmedValue)];
+    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
-  const before = target.content;
-  const after = replaceAll(before, location.excerpt, confirmedValue);
-  const result = await deps.updateKnowledge(businessId, {
-    mode: "replace",
-    sectionIndex: target.index,
-    content: after,
-    confirmRemoval: true
-  });
-  if (!result.ok) {
-    return failedEdit(location, `The knowledge save refused the edit: ${result.message}`);
+  // Plan every section first: a stale copy that survives the rewrite
+  // (a spelling the finder cannot match) fails the whole location
+  // before anything is written, so the conflict is never marked
+  // resolved while a stale copy remains.
+  const planned: Array<{ index: number; before: string; after: string }> = [];
+  for (const target of targets) {
+    const before = target.content;
+    const after = replaceStaleSpellings(before, location, confirmedValue);
+    if (hasStaleSpelling(after, location, confirmedValue)) {
+      return [
+        failedEdit(
+          location,
+          "A stale copy of the old value remains, so this spot was left unchanged."
+        )
+      ];
+    }
+    planned.push({ index: target.index, before, after });
   }
-  return {
-    location: location.location,
-    source: location.source,
-    before,
-    after,
-    status: "rewritten",
-    ref: location.ref
-  };
+  const records: ConflictEditRecord[] = [];
+  for (const plan of planned) {
+    const result = await deps.updateKnowledge(businessId, {
+      mode: "replace",
+      sectionIndex: plan.index,
+      content: plan.after,
+      confirmRemoval: true
+    });
+    if (!result.ok) {
+      records.push(
+        failedEdit(location, `The knowledge save refused the edit: ${result.message}`)
+      );
+      return records;
+    }
+    records.push({
+      location: location.location,
+      source: location.source,
+      before: plan.before,
+      after: plan.after,
+      status: "rewritten",
+      ref: location.ref
+    });
+  }
+  return records;
 }
 
+/**
+ * Rewrite every section of soul.md / memory.md that still states the
+ * stale value, in every spelling of it, then patch once. One record
+ * per rewritten section.
+ */
 async function rewriteDocLocation(
   businessId: string,
   location: ConflictLocation,
   confirmedValue: string,
   field: "soul_md" | "memory_md",
   deps: ResolvedDeps
-): Promise<ConflictEditRecord> {
+): Promise<ConflictEditRecord[]> {
   const config = await deps.readConfig(businessId);
   const doc = config?.[field] ?? "";
   const sections = splitIdentitySections(doc);
-  const target = sections.find((section) => sectionBody(section).includes(location.excerpt));
-  if (!target) {
-    return failedEdit(location, "The text moved since detection, so this spot was left unchanged.");
+  const targets = sections.filter(
+    (section) => staleSpellingsIn(sectionBody(section), location, confirmedValue).length > 0
+  );
+  if (targets.length === 0) {
+    const already = sections.find((section) => sectionBody(section).includes(confirmedValue));
+    if (already) {
+      return [alreadyConfirmedEdit(location, sectionBody(already), confirmedValue)];
+    }
+    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
-  const before = sectionBody(target);
-  const after = replaceAll(before, location.excerpt, confirmedValue);
   // Same splice the identity editor uses: one section's body swapped, the
-  // heading and every other section preserved verbatim.
-  const spliced = replaceIdentitySection(doc, { index: target.index }, after);
-  if (!spliced.ok) {
-    return failedEdit(location, `The document save refused the edit: ${spliced.message}`);
+  // heading and every other section preserved verbatim. Every touched
+  // section is spliced in memory first, so a stale copy that survives
+  // the rewrite fails the location before anything is written.
+  let next = doc;
+  const planned: Array<{ before: string; after: string }> = [];
+  for (const target of targets) {
+    const before = sectionBody(target);
+    const after = replaceStaleSpellings(before, location, confirmedValue);
+    if (hasStaleSpelling(after, location, confirmedValue)) {
+      return [
+        failedEdit(
+          location,
+          "A stale copy of the old value remains, so this spot was left unchanged."
+        )
+      ];
+    }
+    const spliced = replaceIdentitySection(next, { index: target.index }, after);
+    if (!spliced.ok) {
+      return [failedEdit(location, `The document save refused the edit: ${spliced.message}`)];
+    }
+    next = spliced.next;
+    planned.push({ before, after });
   }
-  await deps.patchConfig(businessId, { [field]: spliced.next });
-  return {
+  await deps.patchConfig(businessId, { [field]: next });
+  return planned.map(({ before, after }) => ({
     location: location.location,
     source: location.source,
     before,
     after,
     status: "rewritten",
     ref: location.ref
-  };
+  }));
 }
 
 async function rewriteFlowLocation(
@@ -211,29 +360,45 @@ async function rewriteFlowLocation(
   confirmedValue: string,
   actor: string,
   deps: ResolvedDeps
-): Promise<ConflictEditRecord> {
+): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
      calls this for flow refs, so the guard is a seatbelt, not a branch. */
   if (ref.kind !== "flow") {
-    return failedEdit(location, "This location is not a flow step.");
+    return [failedEdit(location, "This location is not a flow step.")];
   }
   const flow = await deps.fetchFlow(businessId, ref.flowId);
   if (!flow) {
-    return failedEdit(location, "The automation no longer exists, so this step was left unchanged.");
+    // A deleted automation has nothing left to rewrite; skipping it
+    // must not fail the whole confirm.
+    return [
+      skippedEdit(location, "The automation was deleted, so there was nothing to rewrite.")
+    ];
   }
   const definition = JSON.parse(JSON.stringify(flow.definition)) as {
     steps?: Array<Record<string, unknown>>;
   };
   const step = (definition.steps ?? []).find((candidate) => candidate.id === ref.stepId);
   if (!step || typeof step[ref.field] !== "string") {
-    return failedEdit(location, "The step moved since detection, so this spot was left unchanged.");
+    return [failedEdit(location, "The step moved since detection, so this spot was left unchanged.")];
   }
   const before = step[ref.field] as string;
-  if (!before.includes(location.excerpt)) {
-    return failedEdit(location, "The text moved since detection, so this spot was left unchanged.");
+  if (staleSpellingsIn(before, location, confirmedValue).length === 0) {
+    if (before.includes(confirmedValue)) {
+      return [alreadyConfirmedEdit(location, before, confirmedValue)];
+    }
+    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
-  step[ref.field] = replaceAll(before, location.excerpt, confirmedValue);
+  const after = replaceStaleSpellings(before, location, confirmedValue);
+  if (hasStaleSpelling(after, location, confirmedValue)) {
+    return [
+      failedEdit(
+        location,
+        "A stale copy of the old value remains, so this spot was left unchanged."
+      )
+    ];
+  }
+  step[ref.field] = after;
   await deps.persistFlow({
     businessId,
     id: ref.flowId,
@@ -241,34 +406,63 @@ async function rewriteFlowLocation(
     editSource: RESOLUTION_EDIT_SOURCE,
     editActor: actor
   });
-  return {
-    location: location.location,
-    source: location.source,
-    before,
-    after: step[ref.field] as string,
-    status: "rewritten",
-    ref: location.ref
-  };
+  return [
+    {
+      location: location.location,
+      source: location.source,
+      before,
+      after,
+      status: "rewritten",
+      ref: location.ref
+    }
+  ];
 }
 
+/**
+ * Rewrite a memory fact. The scan pulls facts out of object_value plus
+ * source_text, so the rewrite matches the same way: the excerpt only
+ * has to appear in either field, not equal object_value exactly. A
+ * fact whose price lives in "weekly fee of $100/week", or only in
+ * source_text, rewrites instead of failing forever.
+ */
 async function rewriteMemoryFactLocation(
   businessId: string,
   location: ConflictLocation,
   confirmedValue: string,
   deps: ResolvedDeps
-): Promise<ConflictEditRecord> {
+): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
      calls this for memory_fact refs, so the guard is a seatbelt, not a branch. */
   if (ref.kind !== "memory_fact") {
-    return failedEdit(location, "This location is not a memory fact.");
+    return [failedEdit(location, "This location is not a memory fact.")];
   }
   const current = await deps.listFacts(businessId, ref.subjectEntityId, ref.predicate);
+  const already = current.find(
+    (row) => !row.object_entity_id && (row.object_value ?? "") === confirmedValue
+  );
+  if (already) {
+    // A retry after a partial confirm: the fact already says the
+    // confirmed value.
+    return [
+      {
+        location: location.location,
+        source: location.source,
+        before: location.excerpt,
+        after: confirmedValue,
+        status: "rewritten",
+        ref: location.ref
+      }
+    ];
+  }
   const matching = current.find(
-    (row) => !row.object_entity_id && (row.object_value ?? "") === location.excerpt
+    (row) =>
+      !row.object_entity_id &&
+      ((row.object_value ?? "").includes(location.excerpt) ||
+        (row.source_text ?? "").includes(location.excerpt))
   );
   if (!matching) {
-    return failedEdit(location, "The fact changed since detection, so it was left unchanged.");
+    return [failedEdit(location, "The fact changed since detection, so it was left unchanged.")];
   }
   const result = await deps.replaceFact(
     businessId,
@@ -284,16 +478,20 @@ async function rewriteMemoryFactLocation(
     OWNER_PROVENANCE
   );
   if ("needsConfirmation" in result && result.needsConfirmation) {
-    return failedEdit(location, "The fact replacement still needs confirmation, so it was left unchanged.");
+    return [
+      failedEdit(location, "The fact replacement still needs confirmation, so it was left unchanged.")
+    ];
   }
-  return {
-    location: location.location,
-    source: location.source,
-    before: location.excerpt,
-    after: confirmedValue,
-    status: "rewritten",
-    ref: location.ref
-  };
+  return [
+    {
+      location: location.location,
+      source: location.source,
+      before: matching.object_value ?? location.excerpt,
+      after: confirmedValue,
+      status: "rewritten",
+      ref: location.ref
+    }
+  ];
 }
 
 async function rewriteLocation(
@@ -302,7 +500,7 @@ async function rewriteLocation(
   confirmedValue: string,
   actor: string,
   deps: ResolvedDeps
-): Promise<ConflictEditRecord> {
+): Promise<ConflictEditRecord[]> {
   switch (location.ref.kind) {
     case "identity":
       return rewriteIdentityLocation(businessId, location, confirmedValue, deps);
@@ -315,10 +513,12 @@ async function rewriteLocation(
     case "memory_fact":
       return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps);
     case "outbound":
-      return skippedEdit(
-        location,
-        "Already sent, so it cannot be rewritten. It ages out of the scan in 14 days."
-      );
+      return [
+        skippedEdit(
+          location,
+          "Already sent, so it cannot be rewritten. It ages out of the scan in 14 days."
+        )
+      ];
   }
 }
 
@@ -328,10 +528,20 @@ function allLocations(conflict: KnowledgeConflictRow): ConflictLocation[] {
 
 function summarizeEdits(edits: ConflictEditRecord[]): string {
   const rewritten = edits.filter((edit) => edit.status === "rewritten").length;
-  const skipped = edits.filter((edit) => edit.status === "skipped").length;
+  const skippedOutbound = edits.filter(
+    (edit) => edit.status === "skipped" && edit.ref.kind === "outbound"
+  ).length;
+  const skippedGone = edits.filter(
+    (edit) => edit.status === "skipped" && edit.ref.kind !== "outbound"
+  ).length;
   const failed = edits.filter((edit) => edit.status === "failed").length;
   const parts = [`${rewritten} location${rewritten === 1 ? "" : "s"} updated`];
-  if (skipped > 0) parts.push(`${skipped} already-sent message${skipped === 1 ? "" : "s"} left as history`);
+  if (skippedOutbound > 0) {
+    parts.push(`${skippedOutbound} already-sent message${skippedOutbound === 1 ? "" : "s"} left as history`);
+  }
+  if (skippedGone > 0) {
+    parts.push(`${skippedGone} location${skippedGone === 1 ? "" : "s"} had nothing left to rewrite`);
+  }
   if (failed > 0) parts.push(`${failed} location${failed === 1 ? "" : "s"} could not be updated`);
   return parts.join(", ");
 }
@@ -339,8 +549,11 @@ function summarizeEdits(edits: ConflictEditRecord[]): string {
 /**
  * Apply the owner's answer: rewrite every conflicting location to the
  * confirmed value, then mark the conflict resolved with the edit record.
- * Any failed rewrite leaves the conflict open and reports what changed
- * so far; the owner can retry once the text stops moving.
+ * A location that already says the confirmed value counts as done, so
+ * a retry after a partial confirm succeeds; a deleted automation is
+ * skipped instead of failing the whole confirm. Any location that still
+ * fails rolls the locations rewritten in this attempt back, in reverse
+ * order, so the conflict stays open and a retry starts clean.
  */
 export async function resolveConflict(
   businessId: string,
@@ -364,22 +577,39 @@ export async function resolveConflict(
   }
   const edits: ConflictEditRecord[] = [];
   for (const location of allLocations(conflict)) {
-    edits.push(await rewriteLocation(businessId, location, confirmedValue, actor, resolved));
+    edits.push(...(await rewriteLocation(businessId, location, confirmedValue, actor, resolved)));
   }
   const failed = edits.filter((edit) => edit.status === "failed");
   if (failed.length > 0) {
-    if (edits.some((edit) => edit.status === "rewritten")) resolved.scheduleVault(businessId);
+    const rewrites = edits.filter((edit) => edit.status === "rewritten");
+    const rollback: ConflictEditRecord[] = [];
+    for (const edit of [...rewrites].reverse()) {
+      rollback.push(await revertEdit(businessId, edit, actor, resolved));
+    }
+    const rollbackFailed = rollback.filter((edit) => edit.status === "failed");
+    if (rollbackFailed.length > 0) {
+      logger.warn("knowledge-contradiction: resolution rollback incomplete", {
+        businessId,
+        conflictId,
+        failed: rollbackFailed.map((edit) => `${edit.location}: ${edit.reason}`)
+      });
+      resolved.scheduleVault(businessId);
+    }
     logger.warn("knowledge-contradiction: resolution partially applied", {
       businessId,
       conflictId,
       failed: failed.map((edit) => `${edit.location}: ${edit.reason}`)
     });
+    const rollbackNote =
+      rollbackFailed.length > 0
+        ? " Some locations could not be put back, so a retry may still see spots that already say the confirmed value."
+        : " The locations updated in this attempt were put back, so a retry starts clean.";
     return {
       ok: false,
       conflictId,
       confirmedValue,
       edits,
-      message: `Some locations could not be updated, so the conflict stays open. ${summarizeEdits(edits)}.`
+      message: `Some locations could not be updated, so the conflict stays open.${rollbackNote} ${summarizeEdits(edits)}.`
     };
   }
   await resolved.markResolved(conflictId, {
@@ -508,9 +738,10 @@ async function revertEdit(
 
 /**
  * Undo a resolution: put every rewritten location back to its prior
- * text through the same save paths, then re-open the conflict so the
- * owner can answer it again. Refuses any location that moved since the
- * resolution instead of clobbering it.
+ * text through the same save paths, in reverse order so chained edits
+ * to one section or step replay correctly, then re-open the conflict so
+ * the owner can answer it again. Refuses any location that moved since
+ * the resolution instead of clobbering it.
  */
 export async function revertConflictResolution(
   businessId: string,
@@ -527,9 +758,12 @@ export async function revertConflictResolution(
     return { ok: false, conflictId, edits: [], message: "That conflict has no resolution to undo." };
   }
   const rewrites = conflict.resolution.edits.filter((edit) => edit.status === "rewritten");
-  const edits: ConflictEditRecord[] = [];
-  for (const edit of rewrites) {
-    edits.push(await revertEdit(businessId, edit, actor, resolved));
+  // Chained edits to one section or step (S0 to S1 to S2) must replay in
+  // reverse: the first undo in forward order looks for S1 while the
+  // text is now S2, and fails. Results stay in resolution order.
+  const edits: ConflictEditRecord[] = new Array(rewrites.length);
+  for (let i = rewrites.length - 1; i >= 0; i--) {
+    edits[i] = await revertEdit(businessId, rewrites[i] as ConflictEditRecord, actor, resolved);
   }
   const failed = edits.filter((edit) => edit.status === "failed");
   if (failed.length > 0) {

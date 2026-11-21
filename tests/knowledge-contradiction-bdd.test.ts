@@ -94,6 +94,7 @@ describe("KYP pricing contradiction, end to end", () => {
               conflictSignature(detected.factKey, detected.values)
         ) ?? null
       ),
+      listResolved: vi.fn(async () => conflicts.filter((c) => c.status === "resolved")),
       insert: vi.fn(async (_biz: string, detected: DetectedConflict) => {
         const row: KnowledgeConflictRow = {
           id: `conflict-${conflicts.length + 1}`,
@@ -260,6 +261,16 @@ describe("KYP pricing contradiction, end to end", () => {
     expect(tenant.sentEmail).toContain("$800/month");
     expect(conflicts[0]?.status).toBe("resolved");
     expect(formatHoldOffNote(conflicts.filter((c) => c.status === "open"))).toBeNull();
+
+    // ── When: the daily scan runs again after the confirm ─────────────
+    // The sent email still says $800/month, but the owner settled
+    // $150/week, so the sweep must not open a new conflict or alert again.
+    const third = await scanBusiness(BIZ, scanDeps);
+    expect(third.conflictsFound).toBe(1);
+    expect(third.newConflicts).toBe(0);
+    expect(third.deduped).toBe(1);
+    expect(third.alertsSent).toBe(0);
+    expect(dispatch).toHaveBeenCalledTimes(1);
 
     // ── When: the owner undoes the confirmation ──────────────────────
     const undone = await revertConflictResolution(BIZ, conflictId, "owner-1", resolveDeps);

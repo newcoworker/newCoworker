@@ -56,6 +56,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     ]),
     fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
     findMatching: vi.fn().mockResolvedValue(null),
+    listResolved: vi.fn().mockResolvedValue([]),
     insert,
     markAlerted: vi.fn().mockResolvedValue(undefined),
     dispatch,
@@ -193,6 +194,170 @@ describe("knowledge-contradiction scan", () => {
     );
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("does not re-open a confirmed value just because a sent email still says the old figure", async () => {
+    const resolvedRow = {
+      id: "conflict-0",
+      business_id: BIZ,
+      fact_key: "price",
+      status: "resolved",
+      values: [],
+      resolution: {
+        confirmedValue: "$150/week",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $150/week.",
+        soul_md: "",
+        memory_md: "The owner confirmed the price is $150/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "em-1",
+            subject: "Welcome",
+            body_preview: "Welcome! Your membership is $800/month.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow])
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("still alerts when a live value moved on after the confirmation", async () => {
+    const resolvedRow = {
+      id: "conflict-0",
+      business_id: BIZ,
+      fact_key: "price",
+      status: "resolved",
+      values: [],
+      resolution: {
+        confirmedValue: "$150/week",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $180/week.",
+        soul_md: "",
+        memory_md: "The owner confirmed the price is $150/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "em-1",
+            subject: "Welcome",
+            body_preview: "Welcome! Your membership is $800/month.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow])
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("still detects a first conflict with outbound help when nothing was confirmed", async () => {
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "em-1",
+            subject: "Welcome",
+            body_preview: "Welcome! Your membership is $800/month.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound)
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores resolved rows that do not match the detected conflict", async () => {
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "em-1",
+            subject: "Welcome",
+            body_preview: "Welcome! Your membership is $800/month.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([
+        { id: "c-hours", fact_key: "hours", status: "resolved", resolution: null },
+        {
+          id: "c-price-nores",
+          fact_key: "price",
+          status: "resolved",
+          resolution: null
+        },
+        {
+          id: "c-price-free",
+          fact_key: "price",
+          status: "resolved",
+          resolution: { confirmedValue: "free", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" }
+        }
+      ])
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("does not re-ask an open conflict and does not re-sync the vault", async () => {

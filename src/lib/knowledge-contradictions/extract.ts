@@ -79,6 +79,8 @@ export type ExtractedFact = {
   displayValue: string;
   /** Comparable form: monthly-equivalent dollars for rates, minutes for hours. */
   normalized: number | string;
+  /** High end of a range ("$25-$30/day" normalizes to 750 with rangeHigh 900). */
+  rangeHigh?: number;
   source: FactSourceKind;
   location: string;
   excerpt: string;
@@ -88,8 +90,44 @@ export type ExtractedFact = {
 /** Two monthly-equivalent prices agree when within 10% of each other. */
 const PRICE_AGREEMENT_TOLERANCE = 0.1;
 
-const MONEY_RE =
-  /\$\s*(\d+(?:\.\d{1,2})?)(?:\s*-\s*\$?\s*(\d+(?:\.\d{1,2})?))?\s*(?:a|per|\/)?\s*(weeks?|days?|months?|years?|hours?|sessions?|visits?|each)?/gi;
+/**
+ * One comparable money value: the low end and, for a range, the high end.
+ * A range agrees with any amount inside it, so the high end has to travel
+ * with the fact instead of being dropped at extraction.
+ */
+export type MoneyValue = { normalized: number; rangeHigh?: number };
+
+/**
+ * A range agrees with any amount inside it (inclusive); two ranges agree
+ * when they overlap; otherwise the 10% tolerance applies between the
+ * nearest ends. Points fall through to the plain tolerance check.
+ */
+export function moneyValuesAgree(a: MoneyValue, b: MoneyValue): boolean {
+  const aHigh = a.rangeHigh ?? a.normalized;
+  const bHigh = b.rangeHigh ?? b.normalized;
+  if (a.normalized <= bHigh && b.normalized <= aHigh) return true;
+  return (
+    priceValuesAgree(a.normalized, b.normalized) ||
+    priceValuesAgree(a.normalized, bHigh) ||
+    priceValuesAgree(aHigh, b.normalized) ||
+    priceValuesAgree(aHigh, bHigh)
+  );
+}
+
+const AMOUNT_PATTERN = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?`;
+const UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?|sessions?|visits?|each`;
+
+/**
+ * A money mention. Amounts accept thousands separators ("$1,200/month"
+ * is 1200, not $1), and the "a / per / an" connector only matches when
+ * a real unit follows it, so "$500 and up" extracts as "$500" with no
+ * unit and "$100 person" never becomes "$100 per".
+ */
+const MONEY_RE = new RegExp(
+  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*\\$?\\s*(${AMOUNT_PATTERN}))?` +
+    `(?:\\s*(?:an?|per|\\/)(?=\\s*(?:${UNIT_PATTERN})\\b))?\\s*(?:(${UNIT_PATTERN})\\b)?`,
+  "gi"
+);
 
 const HOURS_RE =
   /(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:-|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
@@ -102,6 +140,105 @@ const ADDRESS_RE = new RegExp(
   `\\b(\\d{1,6}\\s+[A-Za-z0-9][A-Za-z0-9 .'-]{2,60}?\\b${STREET_SUFFIX})\\b`,
   "gi"
 );
+
+const DAY_WORD_RE =
+  /\b(weekdays?|monday\s*[-\u2013\u2014]\s*friday|mon\s*[-\u2013\u2014]\s*fri|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekends?|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b/gi;
+
+function canonicalDayQualifier(raw: string): string {
+  const compact = raw.toLowerCase().replace(/[\u2013\u2014]/g, "-").replace(/\s+/g, "");
+  switch (compact) {
+    case "saturday":
+    case "sat":
+      return "saturday";
+    case "sunday":
+    case "sun":
+      return "sunday";
+    case "weekend":
+    case "weekends":
+      return "weekend";
+    case "weekday":
+    case "weekdays":
+    case "monday-friday":
+    case "mon-fri":
+      return "weekday";
+    case "mon":
+      return "monday";
+    case "tue":
+    case "tues":
+      return "tuesday";
+    case "wed":
+      return "wednesday";
+    case "thu":
+    case "thur":
+    case "thurs":
+      return "thursday";
+    case "fri":
+      return "friday";
+    default:
+      return compact;
+  }
+}
+
+/**
+ * The day qualifier for one hours range, from the nearest day word in
+ * the same sentence: the last one before the range, else the first one
+ * after it. Null when the sentence names no day, so unqualified hours
+ * keep the bare "hours" key. Weekday hours and Saturday hours are
+ * different facts, never a conflict with each other.
+ */
+export function hoursDayQualifier(text: string, start: number, end: number): string | null {
+  const sentenceStart =
+    Math.max(
+      text.lastIndexOf(".", start),
+      text.lastIndexOf("\n", start),
+      text.lastIndexOf("!", start),
+      text.lastIndexOf("?", start)
+    ) + 1;
+  const afterCandidates = [
+    text.indexOf(".", end),
+    text.indexOf("\n", end),
+    text.indexOf("!", end),
+    text.indexOf("?", end)
+  ].filter((i) => i !== -1);
+  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
+  const beforeMatches = [...text.slice(sentenceStart, start).matchAll(DAY_WORD_RE)];
+  const lastBefore = beforeMatches[beforeMatches.length - 1]?.[1];
+  if (lastBefore) return canonicalDayQualifier(lastBefore);
+  const firstAfter = [...text.slice(end, sentenceEnd).matchAll(DAY_WORD_RE)][0]?.[1];
+  if (firstAfter) return canonicalDayQualifier(firstAfter);
+  return null;
+}
+
+/**
+ * Every distinct spelling in `text` of the money value with this
+ * normalized form: "$100/week" and "$100 per week" are the same value
+ * written twice, and a rewrite must catch both. A spelling that agrees
+ * with the target only through the 10% tolerance is included too: it
+ * sits in the same detection cluster, so confirming the value away
+ * means rewriting it as well.
+ */
+export function moneySpellings(text: string, factKey: string, target: MoneyValue): string[] {
+  const spellings: string[] = [];
+  for (const match of stripTemplatePlaceholders(text).matchAll(MONEY_RE)) {
+    const low = Number((match[1] as string).replace(/,/g, ""));
+    if (!Number.isFinite(low)) continue;
+    const unit = moneyUnit(match[3]);
+    if (priceFactKey(unit) !== factKey) continue;
+    const monthly = monthlyEquivalent(low, unit);
+    const normalized = monthly ?? low;
+    const highRaw =
+      match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
+    const highMonthly =
+      highRaw === undefined || !Number.isFinite(highRaw)
+        ? undefined
+        : monthlyEquivalent(highRaw, unit);
+    const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
+    if (!moneyValuesAgree({ normalized, rangeHigh }, target)) continue;
+    const display = match[0].trim().replace(/\s+/g, " ");
+    if (!spellings.includes(display)) spellings.push(display);
+  }
+  return spellings;
+}
 
 type MoneyUnit = "week" | "day" | "month" | "year" | "hour" | "session" | "visit" | "each" | null;
 
@@ -207,11 +344,18 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   };
 
   for (const match of text.matchAll(MONEY_RE)) {
-    const low = Number(match[1]);
+    const low = Number((match[1] as string).replace(/,/g, ""));
     if (!Number.isFinite(low)) continue;
     const unit = moneyUnit(match[3]);
     const monthly = monthlyEquivalent(low, unit);
     const normalized = monthly ?? low;
+    const highRaw =
+      match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
+    const highMonthly =
+      highRaw === undefined || !Number.isFinite(highRaw)
+        ? undefined
+        : monthlyEquivalent(highRaw, unit);
+    const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
     const display = match[0].trim().replace(/\s+/g, " ");
     push({
       kind: "price",
@@ -219,6 +363,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       factLabel: priceFactLabel(unit),
       displayValue: display,
       normalized,
+      ...(rangeHigh === undefined ? {} : { rangeHigh }),
       excerpt: display,
       ...base
     });
@@ -228,9 +373,12 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     const start = toMinutes(match[1] as string, match[2], match[3] as string);
     const end = toMinutes(match[4] as string, match[5], match[6] as string);
     const display = match[0].trim().replace(/\s+/g, " ");
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const matchStart = match.index ?? 0;
+    const qualifier = hoursDayQualifier(text, matchStart, matchStart + match[0].length);
     push({
       kind: "hours",
-      factKey: "hours",
+      factKey: qualifier === null ? "hours" : `hours:${qualifier}`,
       factLabel: "business hours",
       displayValue: display,
       normalized: `${start}-${end}`,

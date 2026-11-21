@@ -11,6 +11,7 @@ import {
   insertConflict,
   listConflicts,
   listOpenConflicts,
+  listResolvedConflicts,
   markConflictAlerted,
   markConflictResolved,
   reopenConflict,
@@ -214,6 +215,7 @@ describe("knowledge-contradiction store", () => {
       resolvedAt: "2026-11-20T16:00:00Z"
     });
     expect(resolved.status).toBe("resolved");
+    expect(await listResolvedConflicts(BIZ)).toHaveLength(1);
     const reopened = await reopenConflict(inserted.id);
     expect(reopened.status).toBe("open");
     expect(vi.mocked(createSupabaseServiceClient).mock.calls.length).toBeGreaterThan(0);
@@ -228,6 +230,30 @@ describe("knowledge-contradiction store", () => {
     expect(await listConflicts(BIZ, {}, db as never)).toEqual([]);
     db.nullDataNext = true;
     expect(await findMatchingConflict(BIZ, detected(), db as never)).toBeNull();
+    db.nullDataNext = true;
+    expect(await listResolvedConflicts(BIZ, db as never)).toEqual([]);
+  });
+
+  it("lists only resolved conflicts, newest first", async () => {
+    const db = new FakeDb();
+    await insertConflict(BIZ, detected(), db as never);
+    const resolved = await insertConflict(BIZ, { ...detected(), factKey: "hours", kind: "hours" }, db as never);
+    await markConflictResolved(
+      resolved.id,
+      { confirmedValue: "9am-5pm", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const rows = await listResolvedConflicts(BIZ, db as never);
+    expect(rows.map((r) => r.fact_key)).toEqual(["hours"]);
+    expect(rows[0]?.resolution?.confirmedValue).toBe("9am-5pm");
+  });
+
+  it("throws a readable error when the resolved list read fails", async () => {
+    const db = new FakeDb();
+    db.failNext = new Error("db down");
+    await expect(listResolvedConflicts(BIZ, db as never)).rejects.toThrow(
+      "listResolvedConflicts: db down"
+    );
   });
 
   it("lists only open conflicts, oldest first", async () => {

@@ -14,7 +14,7 @@
 
 import {
   extractFacts,
-  priceValuesAgree,
+  moneyValuesAgree,
   type ConflictLocation,
   type ExtractedFact,
   type ExtractInput,
@@ -29,8 +29,28 @@ export type ConflictValue = {
   displayValues: string[];
   /** Comparable form of the representative value. */
   normalized: number | string;
+  /** High end of the anchor's range, when the anchor is a range. */
+  rangeHigh?: number;
   locations: ConflictLocation[];
 };
+
+/**
+ * Do two extracted values agree: prices by the range-aware money
+ * comparison (a range agrees with any amount inside it), everything
+ * else by exact normalized equality.
+ */
+export function factValuesAgree(
+  a: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh">,
+  b: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh">
+): boolean {
+  if (a.kind === "price" && typeof a.normalized === "number" && typeof b.normalized === "number") {
+    return moneyValuesAgree(
+      { normalized: a.normalized, rangeHigh: a.rangeHigh },
+      { normalized: b.normalized, rangeHigh: b.rangeHigh }
+    );
+  }
+  return a.normalized === b.normalized;
+}
 
 export type DetectedConflict = {
   factKey: string;
@@ -47,10 +67,7 @@ function valuesAgree(a: ExtractedFact, b: ExtractedFact): boolean {
   // fact key, and the key derives from the kind, so mixed kinds never
   // reach this. A number and a string normalized never compare equal,
   // so cross-kind values cannot agree by accident either.
-  if (a.kind === "price" && typeof a.normalized === "number" && typeof b.normalized === "number") {
-    return priceValuesAgree(a.normalized, b.normalized);
-  }
-  return a.normalized === b.normalized;
+  return factValuesAgree(a, b);
 }
 
 function toLocation(fact: ExtractedFact): ConflictLocation {
@@ -77,18 +94,17 @@ export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
   });
   type Cluster = {
     members: ExtractedFact[];
-    normalized: number | string;
+    /** The first member in normalized order; later values join by agreeing with it. */
+    anchor: ExtractedFact;
   };
   const clusters: Cluster[] = [];
   for (const fact of ordered) {
-    const anchor = clusters.find((cluster) =>
-      valuesAgree(fact, { ...fact, normalized: cluster.normalized })
-    );
+    const anchor = clusters.find((cluster) => valuesAgree(fact, cluster.anchor));
     if (anchor) {
       anchor.members.push(fact);
       continue;
     }
-    clusters.push({ members: [fact], normalized: fact.normalized });
+    clusters.push({ members: [fact], anchor: fact });
   }
   // The representative spelling is the value seen FIRST in document
   // order, so the question and the choices read the way the tenant wrote
@@ -106,7 +122,8 @@ export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
     return {
       displayValue: representative.displayValue,
       displayValues,
-      normalized: cluster.normalized,
+      normalized: cluster.anchor.normalized,
+      ...(cluster.anchor.rangeHigh === undefined ? {} : { rangeHigh: cluster.anchor.rangeHigh }),
       locations: members.map(toLocation),
       firstSeen: facts.indexOf(representative)
     };
@@ -120,12 +137,17 @@ export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
  * Detect every conflicting fact across the given sources. A source with
  * no extractable facts contributes nothing; a fact key with one cluster
  * is agreement even when spelled several ways.
+ *
+ * Bare amounts ("price:amount") never conflict in v1: a $500 setup fee
+ * next to a $200 deposit shares the key but the two figures are
+ * unrelated facts, not two spellings of one price.
  */
 export function detectConflicts(sources: ConflictSource[]): DetectedConflict[] {
   const byKey = new Map<string, ExtractedFact[]>();
   const meta = new Map<string, { factLabel: string; kind: FactKind }>();
   for (const source of sources) {
     for (const fact of extractFacts(source)) {
+      if (fact.factKey === "price:amount") continue;
       const list = byKey.get(fact.factKey) ?? [];
       list.push(fact);
       byKey.set(fact.factKey, list);
