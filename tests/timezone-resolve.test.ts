@@ -195,10 +195,16 @@ describe("resolveTimezone", () => {
 });
 
 describe("zonesForNanpPhone", () => {
-  it("maps 701 to America/Chicago", () => {
-    expect(zonesForNanpPhone("+17015550100")).toEqual(["America/Chicago"]);
-    expect(zonesForNanpPhone("7015550100")).toEqual(["America/Chicago"]);
-    expect(zonesForNanpPhone("1-701-555-0100")).toEqual(["America/Chicago"]);
+  it("maps 701 to Chicago and Denver, never one guess (southwestern ND is Mountain)", () => {
+    expect(zonesForNanpPhone("+17015550100")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+    expect(zonesForNanpPhone("7015550100")).toEqual(["America/Chicago", "America/Denver"]);
+    expect(zonesForNanpPhone("1-701-555-0100")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
   });
 
   it("maps a split code to every candidate zone, never one guess", () => {
@@ -238,8 +244,8 @@ describe("zonesForNanpPhone", () => {
 
 describe("zonesForUsState", () => {
   it("maps an abbreviation to its zones, case-insensitively", () => {
-    expect(zonesForUsState("ND")).toEqual(["America/Chicago"]);
-    expect(zonesForUsState("nd")).toEqual(["America/Chicago"]);
+    expect(zonesForUsState("ND")).toEqual(["America/Chicago", "America/Denver"]);
+    expect(zonesForUsState("nd")).toEqual(["America/Chicago", "America/Denver"]);
     expect(zonesForUsState("IN")).toEqual(["America/New_York", "America/Chicago"]);
   });
 
@@ -252,8 +258,14 @@ describe("zonesForUsState", () => {
 
 describe("zonesForAddress", () => {
   it("reads a state abbreviation anchored to a ZIP code or a trailing comma", () => {
-    expect(zonesForAddress("123 Main St, Fargo, ND 58102")).toEqual(["America/Chicago"]);
-    expect(zonesForAddress("123 Main St, Fargo, ND")).toEqual(["America/Chicago"]);
+    expect(zonesForAddress("123 Main St, Fargo, ND 58102")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+    expect(zonesForAddress("123 Main St, Fargo, ND")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
     expect(zonesForAddress("45 Ocean Dr, Miami, FL 33139")).toEqual([
       "America/New_York",
       "America/Chicago"
@@ -261,7 +273,10 @@ describe("zonesForAddress", () => {
   });
 
   it("reads a spelled-out state name", () => {
-    expect(zonesForAddress("123 Main St, Fargo, North Dakota")).toEqual(["America/Chicago"]);
+    expect(zonesForAddress("123 Main St, Fargo, North Dakota")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
     expect(zonesForAddress("9 Elm St, Austin, Texas 78701")).toEqual([
       "America/Chicago",
       "America/Denver"
@@ -293,7 +308,7 @@ describe("inferContactTimezone", () => {
   it("infers a unique zone from the address first, and persists it", () => {
     expect(
       inferContactTimezone({
-        address: "123 Main St, Fargo, ND 58102",
+        address: "123 Main St, Chicago, IL 60601",
         phone: "+12125550100"
       })
     ).toEqual({
@@ -305,7 +320,7 @@ describe("inferContactTimezone", () => {
   });
 
   it("infers a unique zone from the area code and persists it", () => {
-    expect(inferContactTimezone({ phone: "+17015550100" })).toEqual({
+    expect(inferContactTimezone({ phone: "+13125550100" })).toEqual({
       kind: "unique",
       zone: "America/Chicago",
       source: "area_code",
@@ -318,7 +333,7 @@ describe("inferContactTimezone", () => {
       inferContactTimezone({
         storedZone: "America/Chicago",
         storedSource: "area_code",
-        phone: "+17015550100"
+        phone: "+13125550100"
       }).persist
     ).toBeNull();
   });
@@ -328,13 +343,45 @@ describe("inferContactTimezone", () => {
       inferContactTimezone({
         storedZone: "America/Denver",
         storedSource: "location",
-        phone: "+17015550100"
+        phone: "+13125550100"
       })
     ).toEqual({
       kind: "unique",
       zone: "America/Chicago",
       source: "area_code",
       persist: { zone: "America/Chicago", source: "area_code" }
+    });
+  });
+
+  it("returns every candidate zone for a 701 phone and persists nothing", () => {
+    expect(inferContactTimezone({ phone: "+17015550100" })).toEqual({
+      kind: "ambiguous",
+      zones: ["America/Chicago", "America/Denver"],
+      source: "area_code",
+      persist: null
+    });
+  });
+
+  it("returns every candidate zone for a North Dakota address and persists nothing", () => {
+    expect(inferContactTimezone({ address: "123 Main St, Fargo, ND 58102" })).toEqual({
+      kind: "ambiguous",
+      zones: ["America/Chicago", "America/Denver"],
+      source: "address",
+      persist: null
+    });
+  });
+
+  it("keeps both candidates when a 701 phone and a North Dakota address agree on the pair", () => {
+    expect(
+      inferContactTimezone({
+        address: "123 Main St, Fargo, ND 58102",
+        phone: "+17015550100"
+      })
+    ).toEqual({
+      kind: "ambiguous",
+      zones: ["America/Chicago", "America/Denver"],
+      source: "area_code",
+      persist: null
     });
   });
 

@@ -17,8 +17,9 @@
  *   2. The lead address (vars lead_address, property_address, full_address,
  *      address), resolved to a US state, then to that state's zones.
  *   3. The NANP area code of the contact's phone, resolved to its zones.
- *      701 is America/Chicago. A code that spans zones (812 covers
- *      Indiana ET and CT) yields every candidate zone, never one guess.
+ *      701 spans North Dakota CT and MT (southwestern ND is Mountain).
+ *      A code that spans zones (812 covers Indiana ET and CT) yields
+ *      every candidate zone, never one guess.
  *   4. Any other stored zone on the row (address, area_code, location,
  *      import). It is still the contact's zone when no live signal beats it.
  *   5. Nothing: the caller falls through to the location, then the
@@ -34,8 +35,9 @@
  * The tables below are a curated NANP subset, checked against the
  * well-known area-code assignments. A code that is not listed returns no
  * inference and falls through: an unknown code must never guess a clock.
- * A state that spans zones (Florida, Texas, Indiana) yields every zone
- * for that state, so an address alone can also come back ambiguous.
+ * A state that spans zones (Florida, Texas, Indiana, North Dakota)
+ * yields every zone for that state, so an address alone can also come
+ * back ambiguous.
  */
 
 // deno-lint-ignore no-explicit-any
@@ -104,7 +106,7 @@ export const US_STATE_TIMEZONES: Readonly<Record<string, readonly string[]>> = {
   NM: ["America/Denver"],
   NY: ["America/New_York"],
   NC: ["America/New_York"],
-  ND: ["America/Chicago"],
+  ND: ["America/Chicago", "America/Denver"],
   OH: ["America/New_York"],
   OK: ["America/Chicago", "America/Denver"],
   OR: ["America/Los_Angeles", "America/Denver"],
@@ -190,10 +192,10 @@ const US_STATE_NAMES: Readonly<Record<string, string>> = {
 
 /**
  * NANP area code to its candidate IANA zones. Single-zone entries are the
- * common case (701 is all Chicago per the brief). Multi-zone entries are
- * codes whose territory genuinely spans zones: 812 covers Indiana ET and
- * CT, 605 covers South Dakota CT and MT, 907 covers Alaska Anchorage and
- * Adak time, 928 covers Arizona Phoenix and the Navajo Nation Denver
+ * common case. Multi-zone entries are codes whose territory genuinely
+ * spans zones: 701 covers North Dakota CT and MT, 812 covers Indiana ET
+ * and CT, 605 covers South Dakota CT and MT, 907 covers Alaska Anchorage
+ * and Adak time, 928 covers Arizona Phoenix and the Navajo Nation Denver
  * observance. A code that is not listed yields no inference.
  */
 export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]>> = {
@@ -452,8 +454,8 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "919": ["America/New_York"],
   "980": ["America/New_York"],
   "984": ["America/New_York"],
-  // North Dakota, Central.
-  "701": ["America/Chicago"],
+  // North Dakota: Central, except the southwest, which is Mountain.
+  "701": ["America/Chicago", "America/Denver"],
   // Ohio, Eastern.
   "216": ["America/New_York"],
   "220": ["America/New_York"],

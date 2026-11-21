@@ -266,6 +266,55 @@ describe("smsQuietDecisionMultiZone", () => {
   });
 });
 
+describe("smsQuietDecision across DST transitions", () => {
+  // US DST 2026: spring forward Mar 8 (2 AM CST becomes 3 AM CDT), fall
+  // back Nov 1 (2 AM EDT becomes 1 AM EST). nextTimeOfDayMs works in
+  // wall-clock minutes, so a resume computed across the jump lands within
+  // an hour of the boundary (documented on nextTimeOfDayMs): an hour late
+  // in March, which is safe, and an hour early for the first pass through
+  // the repeated hour in November, where a re-check at the resume instant
+  // defers again to the true 9 AM instead of sending during quiet hours.
+  const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
+
+  it("defers across the March spring-forward jump, resuming after 9 AM CDT", () => {
+    // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. The 2 AM hour is
+    // skipped, so the resume lands at 10 AM CDT (15:00 UTC), an hour past
+    // the 9 AM boundary, never before it.
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 15, 0) });
+    // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC. The resume is the
+    // true 9 AM CDT (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 8, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+  });
+
+  it("defers across the November fall-back jump, resuming at the true 9 AM EST", () => {
+    // 2:30 AM EST Nov 1, after the fallback: 07:30 UTC. The resume is
+    // the true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 7, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EDT Nov 1, the first pass through the repeated hour:
+    // 05:30 UTC. The resume lands at 8 AM EST (13:00 UTC), an hour
+    // before the boundary, so a re-check at that instant defers again
+    // to 9 AM EST instead of sending during quiet hours.
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 13, 0) });
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 13, 0), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EST Nov 1, the second pass through the repeated hour:
+    // 06:30 UTC. The fallback already happened, so the resume is the
+    // true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 6, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+  });
+});
+
 describe("formatInTimeZone", () => {
   it("renders a human deadline in the owner's zone", () => {
     expect(formatInTimeZone(phx(8, 40), PHX)).toBe("8:40 AM on Jun 9");
