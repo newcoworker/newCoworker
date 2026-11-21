@@ -1095,8 +1095,10 @@ src/lib/knowledge-contradictions/scan.ts :: RecentOutbound
 src/lib/knowledge-contradictions/scan.ts :: collectFlowStepTexts
 src/lib/knowledge-contradictions/scan.ts :: listRecentOutboundMessages
 src/lib/knowledge-contradictions/scan.ts :: scanBusiness
+src/lib/knowledge-contradictions/store.ts :: ConflictMatchKind
 src/lib/knowledge-contradictions/store.ts :: conflictSignature
 src/lib/knowledge-contradictions/store.ts :: listConflicts
+src/lib/knowledge-contradictions/store.ts :: matchConflictRow
 src/lib/knowledge-tools/identity-sections.ts :: IdentityReadResult
 src/lib/knowledge-tools/identity-sections.ts :: IdentitySection
 src/lib/knowledge-tools/identity-sections.ts :: SpliceResult
