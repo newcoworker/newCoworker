@@ -262,10 +262,32 @@ describe("availability guard default dependencies", () => {
     expect(result.reason).not.toBe("owner_schedule_paste");
   });
 
+  it("still checks a single range next to one day label", async () => {
+    // "Monday 2-3pm works for Dave" names one slot: a single range
+    // counts as a paste only with more than one day label or more
+    // than one line, so one label on one line still runs the check.
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: "11111111-1111-4111-8111-111111111111",
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: "Monday 2-3pm works for Dave",
+        now: NOW,
+        timezone: "America/New_York",
+        audience: "owner"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(findSlots).toHaveBeenCalled();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("owner_schedule_paste");
+  });
+
   it.each([
     ["two ranges", "2-3pm and 4-5pm work for Dave"],
     ["a range plus another clock", "Ana 2-3pm, Ben 5pm"],
-    ["a range next to a day label", "Mon: 2-3pm works for Dave"],
+    ["a range next to two day labels", "Mon and Tue: 2-3pm works for Dave"],
     ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?"]
   ])("still skips the check for %s", async (_label, customerText) => {
     const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));

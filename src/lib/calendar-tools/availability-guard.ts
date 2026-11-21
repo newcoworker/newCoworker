@@ -69,17 +69,20 @@ const SHIFT_RANGE_RE_G = new RegExp(SHIFT_RANGE_RE.source, "gi");
 /** A weekday label ("Mon", "Tuesday"): a schedule listing names days. */
 const DAY_LABEL_RE =
   /\b(?:Mon|Monday|Tue|Tues|Tuesday|Wed|Wednesday|Thu|Thur|Thurs|Thursday|Fri|Friday|Sat|Saturday|Sun|Sunday)\b/i;
+/** Global twin of DAY_LABEL_RE, for counting day labels in a turn. */
+const DAY_LABEL_RE_G = new RegExp(DAY_LABEL_RE.source, "gi");
 
 /**
  * True when an owner turn pastes staff schedules instead of naming one
  * slot: two or more shift ranges, one range plus other clock times, a
- * range in a multi-line message or next to a day label, or two or more
- * distinct clocks with no range at all. A single window on one line
- * ("2-3pm works for Dave") is one specific time, not a paste, so it
- * still runs through the check. A bare day label or a multi-line
+ * range in a multi-line message or next to more than one day label, or
+ * two or more distinct clocks with no range at all. A single window on
+ * one line ("2-3pm works for Dave") is one specific time, not a paste,
+ * so it still runs through the check. A bare day label or a multi-line
  * message naming one specific time ("Monday 5pm works for Dave") is
- * likewise still checked: the day and line signals only gate the
- * single-range case, they never skip a check on their own (JBB
+ * likewise still checked, and so is a single range next to one day
+ * label ("Monday 2-3pm works for Dave"): the day and line signals only
+ * gate the single-range case, they never skip a check on their own (JBB
  * Healthcare, Nov 2026). A bare "9-5" with no meridiem is not counted:
  * it also reads as a date range, and the multi-clock rule covers the
  * usual pasted form.
@@ -95,7 +98,7 @@ function ownerTurnPastesSchedule(text: string): boolean {
     const withoutRange =
       text.slice(0, rangeIndex) + " " + text.slice(rangeIndex + rangeText.length);
     if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
-    if (DAY_LABEL_RE.test(text)) return true;
+    if ((text.match(DAY_LABEL_RE_G) ?? []).length > 1) return true;
     if (text.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
     return false;
   }

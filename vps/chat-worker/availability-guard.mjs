@@ -51,12 +51,13 @@ const DAY_LABEL_RE =
  * Mirror of the canonical guard's ownerTurnPastesSchedule: true when an
  * owner turn pastes staff schedules instead of naming one slot. Two or
  * more shift ranges, one range plus other clock times, a range in a
- * multi-line message or next to a day label, or two or more distinct
- * clocks with no range at all. A single window on one line ("2-3pm
- * works for Dave") is one specific time, not a paste. The worker uses
- * this only when the platform cannot answer, so a pasted schedule is
- * never denied as an unverified time during an outage; when the
- * platform answers, the canonical guard decides.
+ * multi-line message or next to more than one day label, or two or more
+ * distinct clocks with no range at all. A single window on one line
+ * ("2-3pm works for Dave") is one specific time, not a paste, and so is
+ * a single range next to one day label ("Monday 2-3pm works for Dave").
+ * The worker uses this only when the platform cannot answer, so a pasted
+ * schedule is never denied as an unverified time during an outage; when
+ * the platform answers, the canonical guard decides.
  * @param {string} text
  * @returns {boolean}
  */
@@ -71,7 +72,7 @@ export function ownerTurnPastesSchedule(text) {
     const withoutRange =
       source.slice(0, rangeIndex) + " " + source.slice(rangeIndex + rangeText.length);
     if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
-    if (DAY_LABEL_RE.test(source)) return true;
+    if ((source.match(new RegExp(DAY_LABEL_RE.source, "gi")) ?? []).length > 1) return true;
     if (source.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
     return false;
   }
