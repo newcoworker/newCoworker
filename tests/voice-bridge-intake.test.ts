@@ -1516,7 +1516,9 @@ describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () 
     const line = gatekeeperLine("BA Fitness");
     expect(line).toContain('"please hold"');
     expect(line).toContain("one moment");
-    expect(line).toContain("stay on the line");
+    // Round 5: "stay on the line" is no longer a fetch-offer example,
+    // carrier/IVR recordings say it constantly.
+    expect(line).not.toContain("stay on the line");
     expect(line).toContain("who's calling?");
     expect(line).toContain(
       "only mean the speaker is fetching someone else when they are offering to get the lead"
@@ -1818,7 +1820,14 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("greet them and continue");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
-    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never hang up");
+    // Round 5: "never hang up" is too absolute, inbound live-transfer
+    // intake still needs a goodbye plus end_call after capture.
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("never hang up");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "after intake, wrap up as the rest of the prompt requires"
+    );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain(
       "Only a real mailbox greeting on the seller's line is a mailbox"
     );
@@ -1900,6 +1909,94 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(script).not.toMatch(/\$/);
     expect(script).not.toMatch(/—/);
     expect(script).toContain("Amy Laidlaw Real Estate");
+  });
+});
+
+/**
+ * #2296 round 5 (NCPO review of 43716f4a): fourth round of late Bugbot
+ * findings on prompt wording. One failing-first test per thread.
+ */
+describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
+  it("a recording saying only 'stay on the line' is not a fetch offer (c66Vu3B)", () => {
+    // Carrier/IVR recordings say "stay on the line" constantly, so it must
+    // not count as a strong fetch offer: only a live person offering to
+    // fetch the lead opens the wait. "please hold" and "stay on the line"
+    // stay out of MACHINE_PHRASES for the same reason.
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).not.toContain("stay on the line");
+    expect(line).toContain("I'll see if this person is available.");
+    expect(line).toContain("If a real person answers and offers to fetch");
+    expect(bridgeLooksMachineGenerated("stay on the line")).toBe(false);
+    expect(edgeLooksMachineGenerated("stay on the line")).toBe(false);
+    expect(bridgeLooksMachineGenerated("please hold")).toBe(false);
+    // Hold music after a recording-only "stay on the line" is still a
+    // recording: the carve-out needs a live person's offer.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("If a live person offered to fetch");
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "Without such an offer, hold music is still a recording"
+    );
+  });
+
+  it("the non-deterministic voicemail line carries the screening carve-out (c66Vu3G)", () => {
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("CALL SCREENING IS NOT A MAILBOX");
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, so follow the call screening rule instead"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("do not call `voicemail_reached` for it");
+    // The no-offer hold rule still stands for real mailboxes.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "Without such an offer, hold music is still a recording"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+    // In the assembled unscripted-outbound prompt the screening rule comes
+    // first, so "follow the call screening rule instead" points at a rule
+    // the model has already been given.
+    const instr = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true
+    );
+    expect(instr).toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    // The deterministic line is unchanged by this round.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).toContain(
+      "CALL SCREENING IS NOT A MAILBOX"
+    );
+  });
+
+  it("a returning gatekeeper is still the gatekeeper, not the lead (c66Vu3K)", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).not.toContain("or starts talking");
+    expect(line).toContain("opens the conversation as the lead");
+    expect(line).toContain('says "hello"');
+    expect(line).toContain('"speaking"');
+    expect(line).toContain("their name");
+    expect(line).toContain("If the same person who offered to fetch");
+    expect(line).toContain("keep waiting");
+    expect(line).toContain("close only after a clear not-available");
+  });
+
+  it("a live seller on the transfer line is not a 'never hang up' absolute (c66Vu3O)", () => {
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("never hang up");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "after intake, wrap up as the rest of the prompt requires"
+    );
+    // The real-mailbox sentence is untouched.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("report it with `voicemail_reached`");
   });
 });
 
