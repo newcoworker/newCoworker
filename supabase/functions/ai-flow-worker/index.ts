@@ -13830,11 +13830,15 @@ async function remindOrOwnerFallback(
     });
   }
 
-  // Claim race, second check: the compose above awaits the owner name, the
-  // roster names, and a live-offer count per recipient, so a claim can land
-  // while the texts are being built. Re-read before the park: a claim here
+  // Claim race, second check: the compose above awaits the owner name and a
+  // live-offer count per recipient, so a claim can land while the texts are
+  // being built. The roster names load BEFORE the re-read, so no await sits
+  // between the re-read and the park write: a dashboard claim landing during
+  // the roster lookup is still seen by the fresh read, and a claim after the
+  // re-read has no await left to slip through before the park. A claim here
   // still costs nothing (the texts were never sent), a claim after the park
   // would have to fight the overwrite.
+  const offeredNames = await rosterNamesFor(supabase, run.business_id, live);
   const freshBeforePark = await freshRunRouting(supabase, run);
   const eventBeforePark = freshOfferEvent(routing, freshBeforePark);
   if (eventBeforePark && freshBeforePark) {
@@ -13849,7 +13853,7 @@ async function remindOrOwnerFallback(
   // claimer in the owner's notice, and a re-park that set only offered_all
   // sent Amy Laidlaw "[AiFlow]  confirmed they spoke with ..." with an empty
   // name for every lead claimed off a reminder (Aug 2026).
-  routing.offered_names = await rosterNamesFor(supabase, run.business_id, live);
+  routing.offered_names = offeredNames;
   stampOfferPark(routing, nowMs, deadlineMs);
   // A reminder is not a new offeree: `offered` belongs to the single-offer
   // shape and must stay clear while a broadcast park is live.

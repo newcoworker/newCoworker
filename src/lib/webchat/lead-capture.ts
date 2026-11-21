@@ -27,6 +27,9 @@ import {
   ensureCapturedContact
 } from "@/lib/customer-memory/capture-contact";
 import { coerceOwnerPhoneToE164 } from "@/lib/telnyx/assign-did";
+// Same shared gate linkCustomerEmail uses (see src/lib/customer-memory/db.ts):
+// exactly one @, dot in the domain, no filter metacharacters.
+import { emailContactKey } from "../../../supabase/functions/_shared/contact_key";
 import { ingestCapturedLead } from "@/lib/memory/graph-deterministic";
 import { logger } from "@/lib/logger";
 
@@ -156,6 +159,12 @@ export async function captureWebchatLead(
       channel: "webchat"
     });
     emailInvalid = captured.emailInvalid;
+  } else if (email) {
+    // No coercible phone, so ensureCapturedContact never runs: validate the
+    // address against the same shared gate, or an email-only capture passes
+    // a bad address through with a quiet success and the model is never told
+    // to ask the person to repeat it.
+    emailInvalid = emailContactKey(email) === null;
   }
 
   // Knowledge graph: structured lead details map deterministically at

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { OfferRouting } from "../supabase/functions/_shared/ai_flows/routing";
 import {
@@ -253,5 +255,31 @@ describe("mergeFreshOfferRouting", () => {
     // Snapshot-only fields survive: the next tick finalizes from the merge.
     expect(snapshot.tried).toEqual(["+16025245719"]);
     expect(snapshot.reminder_rounds).toBe(1);
+  });
+});
+
+describe("remindOrOwnerFallback: roster load precedes the pre-park re-read", () => {
+  it("loads rosterNamesFor before freshRunRouting, with no await between the re-read and the park", () => {
+    // The worker entry is Deno code the vitest suite cannot import, so the
+    // ordering is pinned structurally: a dashboard claim landing during the
+    // roster lookup must still be seen by the fresh read, and once the
+    // fresh read has run, no await may sit between it and the park write
+    // for a claim to slip through before the write.
+    const src = readFileSync(
+      join(__dirname, "..", "supabase/functions/ai-flow-worker/index.ts"),
+      "utf8"
+    );
+    const fn = src.slice(src.indexOf("async function remindOrOwnerFallback"));
+    const rosterAt = fn.indexOf("await rosterNamesFor(");
+    const freshAt = fn.indexOf("freshBeforePark = await freshRunRouting(");
+    expect(rosterAt).toBeGreaterThan(-1);
+    expect(freshAt).toBeGreaterThan(-1);
+    expect(rosterAt).toBeLessThan(freshAt);
+    const afterFreshLine = fn.indexOf("\n", freshAt);
+    const between = fn.slice(
+      afterFreshLine,
+      fn.indexOf("stampOfferPark(", afterFreshLine)
+    );
+    expect(between).not.toMatch(/\bawait\b/);
   });
 });
