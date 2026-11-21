@@ -64,6 +64,15 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * before the run is ever claimed: the routed-partner denylist leaves
  * the run untouched, and the run then proceeds to its wait.
  *
+ * Round 5 fails closed when the lead phone is not yet known: a
+ * partner line that is in neither routing table (HomeLight's
+ * texting line +14159157879, the sender on the referral SMS) must
+ * not stamp runs whose lead is not yet extracted. (xii) pins that
+ * shape: the partner calls, the run is untouched, and no owner
+ * alert goes out. Because the pause now needs a known lead phone,
+ * (iii), (iv) and (v) seed the already-filed lead phone at enqueue,
+ * so the call still matches a known lead and the defer still lands.
+ *
  * The nudge/last-note steps carry NO quietHours on purpose: a send inside
  * the flow's overnight window would defer instead of sending, and the
  * "no text to the lead" assertion would pass vacuously on main too.
@@ -372,10 +381,13 @@ describe("customer-called diversion (real worker)", () => {
         }
       ])
     );
-    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler", lead_phone: LEAD });
 
     // The call comes in before the run is ever claimed: the queued run
-    // defers two hours AND carries the stamp into its wake.
+    // defers two hours AND carries the stamp into its wake. The lead
+    // phone is already filed, so the call matches a known lead (round
+    // 5 fails closed on an unknown lead phone; the pre-extraction
+    // case is (xii)).
     const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
     expect(paused.deferredRuns).toBe(1);
     const deferred = await getRun(db, runId);
@@ -408,12 +420,14 @@ describe("customer-called diversion (real worker)", () => {
     const biz = await seedBusiness(db, "IT customer-called trigger-from");
     await seedContact(db, biz, LEAD);
     await seedSmsConfig(biz);
-    // The send comes FIRST: at send time no step has produced lead_phone,
-    // so the gate only knows the lead as {{trigger.from}} and the
-    // __customer_called_from stamp. On the PR head the gate compares
-    // against lead_phone only, and this text goes out after the call.
-    // The trailing wait makes the flow lead-pursuit, so the D1 scope
-    // default stamps it.
+    // The send comes FIRST: at send time no step has produced
+    // lead_phone, so the gate has to compare the
+    // __customer_called_from stamp against the {{trigger.from}}
+    // target. On the PR head the gate compared against lead_phone
+    // only, and this text went out after the call. The lead phone is
+    // filed at enqueue, so the pause can match a known lead (round 5
+    // fails closed on an unknown lead phone). The trailing wait makes
+    // the flow lead-pursuit, so the D1 scope default stamps it.
     const def = {
       version: 1,
       trigger: { channel: "sms", conditions: [] },
@@ -444,7 +458,12 @@ describe("customer-called diversion (real worker)", () => {
     };
     parseAiFlowDefinition(def);
     const flowId = await createFlow(db, biz, def);
-    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+    // The lead phone is already filed at enqueue, so the call matches
+    // a known lead (round 5 fails closed on an unknown lead phone;
+    // the pre-extraction case is (xii)). The send itself still goes
+    // to {{trigger.from}}, so the gate still has to compare the
+    // __customer_called_from stamp, not just the lead_phone var.
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler", lead_phone: LEAD });
 
     // The call comes in before the run is ever claimed: the queued run
     // defers two hours AND carries the stamp (and the caller number)
@@ -511,8 +530,11 @@ describe("customer-called diversion (real worker)", () => {
         }
       ])
     );
-    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler", lead_phone: LEAD });
 
+    // The lead phone is already filed, so the call matches a known
+    // lead (round 5 fails closed on an unknown lead phone; the
+    // pre-extraction case is (xii)).
     const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
     expect(paused.deferredRuns).toBe(1);
 
@@ -867,7 +889,7 @@ describe("customer-called diversion (real worker)", () => {
     }
   });
 
-  it("(xi) round 3: a HomeLight-shaped flow where the partner calls leaves the run untouched", async () => {
+  it("(xi) round 3: a HomeLight-shaped flow where the routed call line calls leaves the run untouched", async () => {
     const biz = await seedBusiness(db, "IT customer-called homelight partner");
     // The lead is Salma, a HomeLight referral; the caller is HomeLight's
     // live-transfer line, a routed partner, not the lead.
@@ -931,6 +953,77 @@ describe("customer-called diversion (real worker)", () => {
 
     // The run proceeds: the nudge goes to the lead (not the partner),
     // and the run parks at its wait.
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_reply");
+    const sends = sendsSince(mark);
+    const leadSends = sends.filter((s) => s.body.to === SALES_LEAD);
+    expect(leadSends).toHaveLength(1);
+    expect(leadSends[0].body.text ?? "").toContain("intro call");
+    expect(sends.filter((s) => s.body.to === PARTNER)).toHaveLength(0);
+    expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
+  });
+
+  it("(xii) round 5: a HomeLight-shaped flow where the unrouted texting line calls leaves the run untouched when the lead phone is not yet extracted", async () => {
+    const biz = await seedBusiness(db, "IT customer-called homelight texting line");
+    // The lead is Salma, a HomeLight referral; the caller is
+    // HomeLight's texting line +14159157879, the sender on the
+    // referral SMS. In prod it is in NEITHER routing table: the
+    // handoff chain holds the call line +14159851909 instead. The
+    // lead phone is not yet extracted, so on the round 4 head the
+    // trigger.from match stamps and defers this run and the owner
+    // gets a "called in" alert for a lead who never called. Round 5
+    // fails closed: an unknown lead phone is not the lead.
+    const PARTNER = "+14159157879";
+    const SALES_LEAD = "+14805550199";
+    await seedContact(db, biz, SALES_LEAD);
+    await seedSmsConfig(biz);
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "nudge",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ])
+    );
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "sms",
+        from: PARTNER,
+        windowText: `New HomeLight Referral: Salma - $250K seller in Mesa, AZ. Phone: ${SALES_LEAD}.`
+      },
+      { lead_name: "Salma" }
+    );
+
+    // The partner calls before the run is ever claimed: lead_phone is
+    // not yet extracted and the caller is in no routing table, so
+    // nothing is deferred, resumed, or tagged.
+    const paused = await pauseLeadAutomationOnCall(db, biz, PARTNER, Date.now());
+    expect(paused).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    const untouched = await getRun(db, runId);
+    expect(untouched.status).toBe("queued");
+    expect(untouched.context.vars?.__customer_called_at).toBeUndefined();
+    expect(untouched.earliest_claim_at).toBeNull();
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    // The run proceeds: the nudge goes to the lead (not the partner),
+    // the run parks at its wait, and no owner "called in" alert goes
+    // out for a lead who never called.
     const run = await getRun(db, runId);
     expect(run.status).toBe("awaiting_reply");
     const sends = sendsSince(mark);

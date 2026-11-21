@@ -245,13 +245,19 @@ const NOOP: CustomerCalledResult = { resumedWaits: 0, deferredRuns: 0, tagged: f
  * Two tables carry the partner numbers: voice_caller_transfer_rules
  * (per-caller warm-transfer rules, e.g. Clever's +18332253837, seeded
  * per tenant) and voice_handoff_chains (per-caller handoff chains,
- * e.g. HomeLight's +14159157879, which rings Dave, then Amy, then
- * AI). A partner who phones in must never pause the runs it started:
- * one call would cancel every queued or parked run that partner fed,
- * across all its leads, and page each lead's owner about a "called
- * in" lead who never called. Returns true only on a positive row; a
- * lookup error fails open toward pausing (the old behavior), because
- * this module must never break call routing.
+ * e.g. HomeLight's +14159851909, the call line, which rings Dave,
+ * then Amy, then AI). HomeLight's texting line +14159157879 is in
+ * neither table: it is the sender on the referral SMS, not a routed
+ * call line, so it is not denylisted here and must not be treated as
+ * the lead either (see isCallerTheRunsLead). A partner who phones in
+ * must never pause the runs it started: one call would cancel every
+ * queued or parked run that partner fed, across all its leads, and
+ * page each lead's owner about a "called in" lead who never called.
+ * Returns true only on a positive row; a lookup error fails open
+ * toward pausing (the old behavior), because this module must never
+ * break call routing. The read uses limit(1), not maybeSingle: a
+ * duplicate row must still read as a partner, never error into "not
+ * a partner".
  */
 async function isRoutedPartnerNumber(
   supabase: AnyClient,
@@ -265,10 +271,10 @@ async function isRoutedPartnerNumber(
         .select("from_e164")
         .eq("business_id", businessId)
         .eq("from_e164", callerE164)
-        .maybeSingle();
+        .limit(1);
       if (error) {
         console.error("customer_called: routed-partner lookup", error);
-      } else if (data) {
+      } else if (Array.isArray(data) && data.length > 0) {
         return true;
       }
     } catch (e) {
@@ -283,12 +289,17 @@ async function isRoutedPartnerNumber(
  * (see flowDealsInLeadPhone), trigger.from is the partner's line when
  * the flow is partner-fed, so the caller counts as the lead only when
  * the run's extracted lead phone is the caller. When the lead phone
- * is not yet known (not extracted, or extracted empty), the run
- * matched on trigger.from and the caller is taken as the lead: the
- * routed-partner denylist already excluded partner lines, and a
- * missed pause here is a lead texted mid-call. A run whose lead
- * phone is known and differs from the caller is a different lead's
- * run (or a partner-fed run), and stays untouched.
+ * is not yet known (not extracted, extracted empty, or not
+ * normalizable), the caller is NOT the lead: fail closed, matching
+ * ownershipLeadPhone, which returns null for a lead-phone flow with
+ * no extracted number. The denylist cannot save this case: a
+ * partner line that is in neither routing table (HomeLight's
+ * texting line +14159157879, the sender on the referral SMS) would
+ * otherwise match on trigger.from and stamp and cancel every
+ * unclaimed run that partner fed, paging each lead's owner about a
+ * "called in" lead who never called. A run whose lead phone is
+ * known and differs from the caller is a different lead's run (or a
+ * partner-fed run), and stays untouched.
  */
 function isCallerTheRunsLead(
   context: Record<string, unknown> | null,
@@ -299,9 +310,9 @@ function isCallerTheRunsLead(
       ? (context.vars as Record<string, unknown>)
       : {};
   const leadPhone = leadPhoneFromVars(vars);
-  if (!leadPhone) return true;
+  if (!leadPhone) return false;
   const leadE164 = normalizeE164(leadPhone);
-  if (leadE164 === null) return true;
+  if (leadE164 === null) return false;
   return leadE164 === normalizeE164(caller);
 }
 
@@ -425,7 +436,8 @@ async function resumeWaitsWithSentinel(
     if (dealsInLeadPhoneByFlow.get(r.flow_id) !== true) return true;
     // The query matched waiting_reply.from to the caller, so the wait
     // is parked on the lead only when the run's lead phone is the
-    // caller (or not yet known; see isCallerTheRunsLead).
+    // caller (see isCallerTheRunsLead: an unknown lead phone fails
+    // closed, so a wait parked on a partner's line stays parked).
     return isCallerTheRunsLead(r.context, from);
   });
   let resumed = 0;
@@ -488,9 +500,10 @@ async function resumeWaitsWithSentinel(
  * Push out this lead's QUEUED runs (identified by the triggering sender or
  * the extracted lead phone) so sleeping follow-ups don't fire mid-call. Only
  * runs that would wake sooner than the defer window are touched. For a flow
- * that deals in lead phones, only runs whose lead phone is the caller (or
- * not yet known) are touched: a partner-fed run matched on the partner's
- * trigger.from stays untouched.
+ * that deals in lead phones, only runs whose lead phone is the caller are
+ * touched: a partner-fed run matched on the partner's trigger.from stays
+ * untouched, and a run whose lead phone is not yet known fails closed
+ * (see isCallerTheRunsLead).
  */
 async function deferQueuedRuns(
   supabase: AnyClient,
@@ -573,9 +586,9 @@ async function deferQueuedRuns(
     if (dealsInLeadPhoneByFlow.get(r.flow_id) !== true) return true;
     // The query matched trigger.from or lead_phone to the caller, so
     // for a lead-phone flow the caller is the lead only when the
-    // run's lead phone is the caller (or not yet known; see
-    // isCallerTheRunsLead). A partner-fed run matched on the
-    // partner's trigger.from stays untouched.
+    // run's lead phone is the caller (see isCallerTheRunsLead: an
+    // unknown lead phone fails closed). A partner-fed run matched on
+    // the partner's trigger.from stays untouched.
     return isCallerTheRunsLead(r.context, caller);
   });
   if (scoped.length === 0) return 0;

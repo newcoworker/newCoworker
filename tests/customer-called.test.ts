@@ -44,7 +44,21 @@ function makeDb(results: Scripted[]) {
     }
     builder["maybeSingle"] = async () => {
       calls.push({ table, name: "maybeSingle", args: [] });
-      return next();
+      // Mirror real PostgREST: maybeSingle errors (PGRST116) when the
+      // query matches more than one row, instead of returning the
+      // first. The routed-partner denylist used to rely on this and
+      // read a duplicate row as "not a partner"; it now uses limit(1).
+      const result = next();
+      if (Array.isArray(result.data) && result.data.length > 1) {
+        return {
+          data: null,
+          error: {
+            code: "PGRST116",
+            message: "JSON object requested, multiple (or no) rows returned"
+          }
+        };
+      }
+      return result;
     };
     builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
     return builder;
@@ -335,12 +349,14 @@ describe("pauseLeadAutomationOnCall", () => {
       }
     });
     // The run left queued between the scan and the update: no second
-    // update, no defer counted, no tag (nothing was paused).
+    // update, no defer counted, no tag (nothing was paused). The run
+    // carries a known lead phone (round 5 fail-closed: without one it
+    // never reaches the race at all).
     const movedOn = makeDb([
       { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
       { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
-        data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
+        data: [{ id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 5 }],
         error: null
       },
       { data: [pursuitFlow("f1")], error: null },
@@ -362,7 +378,7 @@ describe("pauseLeadAutomationOnCall", () => {
       { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
       { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
-        data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
+        data: [{ id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 5 }],
         error: null
       },
       { data: [pursuitFlow("f1")], error: null },
@@ -985,7 +1001,7 @@ describe("pauseLeadAutomationOnCall", () => {
     // Clever's +18332253837 calls Amy's line often; it is a partner
     // line, not a lead. One call must not cancel the runs it started.
     const { db, calls } = makeDb([
-      { data: { from_e164: CALLER }, error: null } // transfer rule matches: partner
+      { data: [{ from_e164: CALLER }], error: null } // transfer rule matches: partner
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
@@ -995,16 +1011,45 @@ describe("pauseLeadAutomationOnCall", () => {
   });
 
   it("a routed-partner caller in voice_handoff_chains pauses nothing (round 3: HomeLight)", async () => {
-    // HomeLight's +14159157879 rings Dave, then Amy, then AI; it is a
-    // partner line even though it has no transfer rule.
+    // HomeLight's call line +14159851909 rings Dave, then Amy, then
+    // AI; it is a partner line even though it has no transfer rule.
+    // (The texting line +14159157879 is in neither table; see the
+    // round 5 fail-closed tests for what happens when it calls.)
     const { db, calls } = makeDb([
-      { data: null, error: null }, // no transfer rule for this caller
-      { data: { from_e164: CALLER }, error: null } // handoff chain matches: partner
+      { data: [], error: null }, // no transfer rule for this caller
+      { data: [{ from_e164: CALLER }], error: null } // handoff chain matches: partner
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
     expect(calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
     expect(calls.some((c) => c.table === "contacts")).toBe(false);
+  });
+
+  it("a routed-partner lookup with duplicate rows still reads as a partner (round 5: limit(1), not maybeSingle)", async () => {
+    // Two rows for the same caller (a duplicate that maybeSingle
+    // errors on, PGRST116, falling through to "not a partner"): the
+    // denylist must still stop the pause outright. On the round 4
+    // head this test fails: the maybeSingle error logs and the
+    // queued run below defers.
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db, calls } = makeDb([
+      { data: [{ from_e164: CALLER }, { from_e164: CALLER }], error: null },
+      // Reached only on the old head, once the denylist misses: a
+      // queued run that would defer, then its update, waits, and tag.
+      // Null (not []) here: old maybeSingle code reads any truthy
+      // data, including an empty array, as a match.
+      { data: null, error: null },
+      { data: [{ id: "q1", earliest_claim_at: null }], error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    expect(calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
+    expect(calls.some((c) => c.table === "contacts")).toBe(false);
+    err.mockRestore();
   });
 
   it("a routed-partner lookup error fails open toward pausing (round 3)", async () => {
@@ -1023,12 +1068,16 @@ describe("pauseLeadAutomationOnCall", () => {
     err.mockRestore();
   });
 
-  it("a partner-fed run whose lead phone differs from the caller is left alone, while the lead's own run and a pre-extraction run defer (round 3)", async () => {
+  it("a partner-fed run whose lead phone differs from the caller is left alone, while the lead's own run defers and a pre-extraction run does not (round 3, round 5 fail-closed)", async () => {
     // HomeLight-shaped flow: it deals in lead phones (extract + wait),
     // so trigger.from is the partner's line, not the lead's. q1's lead
     // is a different number, so the partner's call leaves it alone;
-    // q2's lead IS the caller, so it defers; q3 has not extracted its
-    // lead phone yet, so it defers on the trigger.from match.
+    // q2's lead IS the caller, so it defers. q3 has not extracted its
+    // lead phone yet, so round 5 fails closed and leaves it alone:
+    // with no known lead phone the caller cannot be proven to be the
+    // lead, and a partner line calling on trigger.from must not stamp
+    // every unclaimed run it fed. (Round 3 had q3 defer; the round 5
+    // itest (xii) pins the same case end to end.)
     const LEAD = "+14802715202";
     const partnerFlow = {
       id: "f1",
@@ -1054,17 +1103,18 @@ describe("pauseLeadAutomationOnCall", () => {
       },
       { data: [partnerFlow], error: null },
       { data: [{ id: "q2" }], error: null }, // q2 defer update landed
-      { data: [{ id: "q3" }], error: null }, // q3 defer update landed
       { data: [], error: null }, // no parked waits
       { data: { id: "c1", tags: [] }, error: null },
       { data: null, error: null } // tag update
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
-    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 2, tagged: true });
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
     const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
-    expect(updates).toHaveLength(2);
-    // q1 was never touched: its lead is a different number.
+    expect(updates).toHaveLength(1);
+    // q1 was never touched: its lead is a different number. q3 was
+    // never touched either: its lead phone is not yet known.
     expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q1")).toBe(false);
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q3")).toBe(false);
   });
 
   it("a wait parked on a partner's number stays parked, a wait parked on the lead's number resolves (round 3)", async () => {
@@ -1111,11 +1161,13 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
   });
 
-  it("a run with no vars and a run whose lead phone does not normalize both count as the lead and defer (round 3 coverage: isCallerTheRunsLead fallbacks)", async () => {
-    // CI coverage: the vars-missing fallback (context with no vars key)
-    // and the un-normalizable lead phone (normalizeE164 returns null)
-    // both fail open toward pausing, so the run defers rather than
-    // being left to text a lead mid-call.
+  it("a run with no vars and a run whose lead phone does not normalize both fail closed and stay untouched (round 5: isCallerTheRunsLead fail-closed)", async () => {
+    // Round 3 had both runs count as the lead and defer. Round 5
+    // reverses that: when the lead phone is unknown (context with no
+    // vars key) or un-normalizable (normalizeE164 returns null), the
+    // caller cannot be proven to be the lead, so the run stays
+    // untouched, matching ownershipLeadPhone. A partner line calling
+    // on trigger.from must not stamp runs whose lead is not yet known.
     const partnerFlow = {
       id: "f1",
       definition: {
@@ -1127,7 +1179,7 @@ describe("pauseLeadAutomationOnCall", () => {
         ]
       }
     };
-    const { db } = makeDb([
+    const { db, calls } = makeDb([
       { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
       { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
@@ -1144,14 +1196,13 @@ describe("pauseLeadAutomationOnCall", () => {
         error: null
       },
       { data: [partnerFlow], error: null },
-      { data: [{ id: "q1" }], error: null }, // q1 defer update landed
-      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
-      { data: [], error: null }, // no parked waits
-      { data: { id: "c1", tags: [] }, error: null },
-      { data: null, error: null } // tag update
+      { data: [], error: null } // no parked waits
     ]);
     const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
-    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 2, tagged: true });
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(0);
+    expect(calls.some((c) => c.table === "contacts")).toBe(false);
   });
 });
 
