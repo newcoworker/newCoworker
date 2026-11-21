@@ -612,7 +612,11 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
  * an English word ("2 via Zillow"), so it only counts capitalized; the
  * other Spanish prefixes match in either case. The two branches live in
  * separate patterns because the prefix branch must stay case-sensitive
- * for Via while the suffix branch stays case-insensitive.
+ * for Via while the suffix branch stays case-insensitive. The house
+ * number is anchored so it cannot sit inside a phone-number run: a digit
+ * group preceded by another digit group cannot start the match, and the
+ * street name cannot span a digit-group boundary, so "Call 602 555 1234
+ * about 123 Main St, Phoenix, AZ 85004" still reads the street.
  * Returns the matched address, or "" when the text carries none.
  */
 const STREET_SUFFIX_WORD =
@@ -620,12 +624,12 @@ const STREET_SUFFIX_WORD =
 const STREET_TYPE_PREFIX_WORD = "[Cc]alle|[Aa]venida|[Cc]amino|Via";
 
 const BRIEFING_STREET_SUFFIX_RE = new RegExp(
-  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
+  `(?<!\\d\\s)\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?(?:(?!\\d+\\s+\\d)[A-Za-z0-9 .'-])+?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
   "i"
 );
 
 const BRIEFING_STREET_PREFIX_RE = new RegExp(
-  `\\b\\d{1,6}\\s+(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
+  `(?<!\\d\\s)\\b\\d{1,6}\\s+(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+(?:(?!\\d+\\s+\\d)[A-Za-z0-9 .'-])+?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
 );
 
 export function streetAddressInText(text: string): string {

@@ -746,6 +746,11 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // A phone number or listing stats before the city are not a street:
     // the street name must close with a street-type word.
     expect(streetAddressInText("Call 602 555 1234, Phoenix, AZ 85004.")).toBe("");
+    // A phone-number run before a real street must not swallow it: the
+    // house number cannot sit inside the run, so the street still reads.
+    expect(
+      streetAddressInText("Call 602 555 1234 about 123 Main St, Phoenix, AZ 85004")
+    ).toBe("123 Main St, Phoenix, AZ 85004");
     expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("2 bed 1 bath, 1,400 sq ft, Phoenix, AZ 85004.")).toBe("");
