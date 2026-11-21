@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
 import { siteUrl } from "@/lib/marketing/site-url";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
@@ -757,15 +757,26 @@ type FakeReplyRow = Record<string, unknown>;
  * % wildcards, it only escapes %, _ and backslash, so the pattern unescapes
  * to the address itself. The businesses row answers the residency lookup
  * (supabase mode) so the email path reads the central table, as in prod for
- * a non-vps tenant; the vps edge-read path needs a live gateway and is
- * covered by the residency tests instead.
+ * a non-vps tenant. `overrides` forces one table's terminal result (an
+ * error, or a null page) so the lookup's throw and fallback paths are
+ * reachable. `is` / `not` / `order` exist only for the gateway-token
+ * lookup the vps path runs (revoked_at null, deployed_at set, newest first).
  */
-function makeReplyDb(tables: Record<string, FakeReplyRow[]>) {
-  type Filter = { op: "eq" | "neq" | "gt" | "ilike"; column: string; value: unknown };
+function makeReplyDb(
+  tables: Record<string, FakeReplyRow[]>,
+  overrides: Record<string, { data?: unknown; error?: unknown }> = {}
+) {
+  type Filter = {
+    op: "eq" | "neq" | "gt" | "ilike" | "is" | "not";
+    column: string;
+    value: unknown;
+  };
   const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
   const from = (table: string) => {
     const filters: Filter[] = [];
     let limit: number | null = null;
+    let order: { column: string; ascending: boolean } | null = null;
+    const override = overrides[table];
     const run = () => {
       let rows = [...(tables[table] ?? [])];
       for (const f of filters) {
@@ -773,6 +784,8 @@ function makeReplyDb(tables: Record<string, FakeReplyRow[]>) {
           const v = row[f.column];
           if (f.op === "eq") return v === f.value;
           if (f.op === "neq") return v !== f.value;
+          if (f.op === "is") return v === f.value;
+          if (f.op === "not") return v !== f.value;
           if (f.op === "gt") {
             return typeof v === "string" && typeof f.value === "string" && v > f.value;
           }
@@ -781,6 +794,14 @@ function makeReplyDb(tables: Record<string, FakeReplyRow[]>) {
             return typeof v === "string" && v.toLowerCase() === pattern.toLowerCase();
           }
           return true;
+        });
+      }
+      if (order) {
+        const { column, ascending } = order;
+        rows = [...rows].sort((a, b) => {
+          const av = String(a[column] ?? "");
+          const bv = String(b[column] ?? "");
+          return ascending ? (av < bv ? -1 : av > bv ? 1 : 0) : av > bv ? -1 : av < bv ? 1 : 0;
         });
       }
       if (limit !== null) rows = rows.slice(0, limit);
@@ -811,14 +832,39 @@ function makeReplyDb(tables: Record<string, FakeReplyRow[]>) {
       filters.push({ op: "ilike", column, value });
       return builder;
     };
+    builder["is"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "is", args: [column, value] });
+      filters.push({ op: "is", column, value });
+      return builder;
+    };
+    builder["not"] = (column: string, _op: string, value: unknown) => {
+      calls.push({ table, name: "not", args: [column, _op, value] });
+      filters.push({ op: "not", column, value });
+      return builder;
+    };
+    builder["order"] = (column: string, opts: { ascending: boolean }) => {
+      calls.push({ table, name: "order", args: [column, opts] });
+      order = { column, ascending: opts.ascending };
+      return builder;
+    };
     builder["limit"] = (n: number) => {
       calls.push({ table, name: "limit", args: [n] });
       limit = n;
       return builder;
     };
-    builder["maybeSingle"] = async () => ({ data: run()[0] ?? null, error: null });
-    builder["then"] = (resolve: (v: unknown) => unknown) =>
-      Promise.resolve({ data: run(), error: null }).then(resolve);
+    builder["maybeSingle"] = async () => {
+      if (override) return { data: override.data ?? null, error: override.error ?? null };
+      return { data: run()[0] ?? null, error: null };
+    };
+    builder["then"] = (resolve: (v: unknown) => unknown) => {
+      if (override) {
+        return Promise.resolve({
+          data: override.data ?? null,
+          error: override.error ?? null
+        }).then(resolve);
+      }
+      return Promise.resolve({ data: run(), error: null }).then(resolve);
+    };
     return builder;
   };
   return { db: { from }, calls };
@@ -847,12 +893,53 @@ function emailRow(id: string, createdAtMs: number, from = REPLY_EMAIL) {
   };
 }
 
-function replyDb(sms: FakeReplyRow[] = [], email: FakeReplyRow[] = []) {
+function replyDb(
+  sms: FakeReplyRow[] = [],
+  email: FakeReplyRow[] = [],
+  overrides: Record<string, { data?: unknown; error?: unknown }> = {}
+) {
+  return makeReplyDb(
+    {
+      businesses: [{ id: REPLY_BIZ, data_residency_mode: "supabase" }],
+      sms_inbound_jobs: sms,
+      email_log: email
+    },
+    overrides
+  );
+}
+
+// A vps tenant: the email path reads from their box through the gateway,
+// never the central table. A separate business id keeps the residency mode
+// cache (30s, per business) from handing this test the supabase mode an
+// earlier test cached for REPLY_BIZ.
+const REPLY_BIZ_VPS = "00000000-0000-0000-0000-000000000002";
+
+function vpsReplyDb() {
   return makeReplyDb({
-    businesses: [{ id: REPLY_BIZ, data_residency_mode: "supabase" }],
-    sms_inbound_jobs: sms,
-    email_log: email
+    businesses: [{ id: REPLY_BIZ_VPS, data_residency_mode: "vps" }],
+    vps_gateway_tokens: [
+      {
+        business_id: REPLY_BIZ_VPS,
+        token: "tok-1",
+        revoked_at: null,
+        deployed_at: "2026-06-01T00:00:00.000Z",
+        created_at: "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    sms_inbound_jobs: [],
+    email_log: []
   });
+}
+
+/** Stand in for the tenant's box: answers the gateway select with `rows`. */
+function stubGateway(rows: Array<Record<string, unknown>>) {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const fetchMock = vi.fn(async (url: string, init: { body?: string }) => {
+    calls.push({ url, body: init.body ? (JSON.parse(init.body) as unknown) : null });
+    return { ok: true, json: async () => ({ ok: true, rows }) };
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return { fetchMock, calls };
 }
 
 describe("pause trigger: the opening reply is excluded by its row id", () => {
@@ -980,6 +1067,10 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
     });
     vars[RESPONSE_PAUSE_TRIGGER_VAR] = "not json";
     expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = "null";
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = "5";
+    expect(readResponsePauseTrigger(vars)).toEqual({});
     vars[RESPONSE_PAUSE_TRIGGER_VAR] = JSON.stringify({ sms: 42, email: null, other: "x" });
     expect(readResponsePauseTrigger(vars)).toEqual({});
     vars[RESPONSE_PAUSE_TRIGGER_VAR] = JSON.stringify({ sms: "sms-only" });
@@ -1079,6 +1170,82 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
     expect(resumed.action).toBe("send_email");
     if (resumed.action !== "send_email") return;
     expect(resumed.state.index).toBe(2);
+  });
+
+  it("a lookup error throws so the run retries instead of texting", async () => {
+    const smsDown = replyDb([], [], { sms_inbound_jobs: { error: { message: "sms down" } } });
+    await expect(
+      followUpHumanReplied(smsDown.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)
+    ).rejects.toThrow("follow-up reply lookup: sms down");
+    const emailDown = replyDb([], [], { email_log: { error: { message: "email down" } } });
+    await expect(
+      followUpHumanReplied(emailDown.db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)
+    ).rejects.toThrow("follow-up email reply lookup: email down");
+  });
+
+  it("a null page reads as no reply", async () => {
+    const smsNull = replyDb([], [], { sms_inbound_jobs: { data: null } });
+    expect(
+      await followUpHumanReplied(smsNull.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)
+    ).toBeNull();
+    const emailNull = replyDb([], [], { email_log: { data: null } });
+    expect(
+      await followUpHumanReplied(emailNull.db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)
+    ).toBeNull();
+  });
+
+  it("no email on file skips the email lookup", async () => {
+    const { db } = replyDb([]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, "", cutoffMs)).toBeNull();
+  });
+
+  it("a vps tenant reads the reply from their box, not the central table", async () => {
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([{ id: "email-vps" }]);
+    try {
+      const found = await followUpHumanReplied(
+        db,
+        REPLY_BIZ_VPS,
+        null,
+        REPLY_EMAIL,
+        cutoffMs,
+        {}
+      );
+      expect(found).toEqual({ channel: "email", id: "email-vps" });
+      expect(gateway.fetchMock).toHaveBeenCalledTimes(1);
+      expect(gateway.calls[0]?.url).toContain("/v1/select");
+      const sent = gateway.calls[0]?.body as { table?: string; filters?: unknown[] };
+      expect(sent.table).toBe("email_log");
+      expect(
+        (sent.filters ?? []).some(
+          (f) => (f as { column?: string }).column === "id"
+        )
+      ).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a vps tenant excludes the trigger row by id in the gateway request", async () => {
+    const { db } = vpsReplyDb();
+    // The gateway applies the filters: with the trigger excluded it returns
+    // no rows, so the opening reply does not count as a new reply.
+    const gateway = stubGateway([]);
+    try {
+      const found = await followUpHumanReplied(
+        db,
+        REPLY_BIZ_VPS,
+        null,
+        REPLY_EMAIL,
+        cutoffMs,
+        { email: "email-opening" }
+      );
+      expect(found).toBeNull();
+      const sent = gateway.calls[0]?.body as { filters?: Array<Record<string, unknown>> };
+      expect(sent.filters).toContainEqual({ column: "id", op: "neq", value: "email-opening" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
