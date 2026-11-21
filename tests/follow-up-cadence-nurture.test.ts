@@ -148,8 +148,58 @@ describe("nurture validation", () => {
     expect(problems(nurtureCadence({}, { pauseDays: 0 }))).toMatch(/1 to 30/);
     expect(problems(nurtureCadence({}, { pauseDays: 31 }))).toMatch(/1 to 30/);
     expect(problems(nurtureCadence({}, { stopTags: [""] }))).toMatch(/tag names/);
+    expect(cadenceProblems(nurtureCadence({}, { stopTags: ["Booked"] }))).toEqual([]);
     expect(problems(nurtureCadence({}, { nurtureTag: "  " }))).toMatch(/tag name/);
     expect(problems(nurtureCadence({ nurture: undefined }))).toMatch(/interval and message pool/);
+  });
+
+  it("rejects a malformed pool message, an empty email subject, and bad stop tags", () => {
+    const problems = (c: LeadFollowUpCadence) => cadenceProblems(c).join(" ");
+    const badChannel = messages();
+    badChannel[0] = { ...badChannel[0], channel: "call" } as never;
+    expect(problems(nurtureCadence({}, { messages: badChannel }))).toMatch(
+      /missing a channel or copy/
+    );
+    const nullMessage = [null as never, ...messages().slice(1)];
+    expect(problems(nurtureCadence({}, { messages: nullMessage }))).toMatch(
+      /missing a channel or copy/
+    );
+    const noSmsBody = messages();
+    noSmsBody[1] = { ...noSmsBody[1], smsBody: undefined } as never;
+    expect(problems(nurtureCadence({}, { messages: noSmsBody }))).toMatch(
+      /missing a channel or copy/
+    );
+    const noEmailSubject = messages();
+    noEmailSubject[2] = { ...noEmailSubject[2], emailSubject: undefined } as never;
+    expect(problems(nurtureCadence({}, { messages: noEmailSubject }))).toMatch(
+      /missing a channel or copy/
+    );
+    const noEmailBody = messages();
+    noEmailBody[0] = { ...noEmailBody[0], emailBody: undefined } as never;
+    expect(problems(nurtureCadence({}, { messages: noEmailBody }))).toMatch(
+      /missing a channel or copy/
+    );
+    const blankSubject = messages();
+    blankSubject[0] = { ...blankSubject[0], emailSubject: "   " };
+    expect(problems(nurtureCadence({}, { messages: blankSubject }))).toMatch(/needs a subject/);
+    expect(problems(nurtureCadence({}, { stopTags: ["Booked", 42] as never }))).toMatch(
+      /tag names/
+    );
+    expect(
+      problems(
+        nurtureCadence({}, { stopTags: Array.from({ length: 31 }, (_, i) => `Tag${i}`) })
+      )
+    ).toMatch(/cannot exceed 30/);
+    expect(problems(nurtureCadence({}, { nurtureTag: 42 as never }))).toMatch(/tag name/);
+  });
+
+  it("rejects an unknown mode, and a nurture schedule with no touch list", () => {
+    expect(cadenceProblems(nurtureCadence({ mode: "repeat" as never })).join(" ")).toMatch(
+      /must be nurture/
+    );
+    expect(cadenceProblems(nurtureCadence({ touches: undefined })).join(" ")).toMatch(
+      /needs a touch list/
+    );
   });
 
   it("rejects a repeated text and a dash in the pool copy", () => {
@@ -294,6 +344,57 @@ describe("nurture rotation", () => {
     });
   });
 
+  it("defers the first message when a recent text is inside the 20 hour gap", () => {
+    // A run that texted under an earlier schedule and was edited to nurture
+    // still owes the 20 hour SMS gap, even though the pool has not sent yet.
+    // The last text landed an hour before the window end, so the day-0
+    // window cap does not move the resume past the gap end.
+    const lastSmsMs = ANCHOR + 24 * 60 * 60_000 - 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR, rotation: 0, smsCount: 2, lastSmsMs }),
+      facts: facts({ hasEmail: false, nowMs: ANCHOR + 24 * 60 * 60_000 })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "gap",
+      resumeAtMs: lastSmsMs + 20 * 60 * 60_000
+    });
+  });
+
+  it("finishes when nurture mode carries no pool", () => {
+    const atDue = { nowMs: ANCHOR + 180 * 60_000 };
+    const emptyPool = decideFollowUp({
+      cadence: nurtureCadence({}, { messages: [] }),
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts(atDue)
+    });
+    expect(emptyPool).toMatchObject({ action: "done", reason: "complete" });
+    const missingPool = decideFollowUp({
+      cadence: nurtureCadence({ nurture: { intervalDays: 14 } as never }),
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts(atDue)
+    });
+    expect(missingPool).toMatchObject({ action: "done", reason: "complete" });
+  });
+
+  it("falls back to the 7 day minimum interval when none is configured", () => {
+    const noInterval: LeadFollowUpCadence = {
+      ...nurtureCadence(),
+      nurture: { messages: messages() } as unknown as NurtureConfig
+    };
+    const lastSmsMs = ANCHOR + 180 * 60_000;
+    const decision = decideFollowUp({
+      cadence: noInterval,
+      state: state({ anchorMs: ANCHOR, rotation: 1, lastSmsMs }),
+      facts: facts({ nowMs: lastSmsMs + 7 * 24 * 60 * 60_000 })
+    });
+    expect(decision.action).toBe("send_email");
+    if (decision.action !== "send_email") return;
+    expect(decision.body).toContain("A quick note from Amy");
+    expect(decision.state.rotation).toBe(2);
+  });
+
   it("keeps the pool rotating after a flow edit, by step id", () => {
     const { bodies, end } = sendBodies(cadence, 5);
     expect(bodies[4]).toContain("A quick note from Amy");
@@ -367,6 +468,23 @@ describe("nurture stop conditions", () => {
         cadence: nurtureCadence({}, { stopTags: ["Sold"] }),
         state: sent,
         facts: facts({ contactTags: ["Sold"] })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+  });
+
+  it("drops blank stop tags and falls back to the defaults, and skips a non-string contact tag", () => {
+    expect(
+      decideFollowUp({
+        cadence: nurtureCadence({}, { stopTags: [""] }),
+        state: sent,
+        facts: facts({ contactTags: ["Booked"] })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sent,
+        facts: facts({ contactTags: [42, "Booked"] as never })
       })
     ).toMatchObject({ action: "done", reason: "converted" });
   });
@@ -517,6 +635,19 @@ describe("nurture pause on reply", () => {
       resumeAtMs: ANCHOR + 60_000 + 10 * 24 * 60 * 60_000
     });
   });
+
+  it("falls back to 5 days when neither the flow nor the nurture config sets pause days", () => {
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 60_000, humanReplied: true, pauseDays: undefined })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: ANCHOR + 60_000 + 5 * 24 * 60 * 60_000
+    });
+  });
 });
 
 describe("classifyCadenceReply", () => {
@@ -544,9 +675,11 @@ describe("classifyCadenceReply", () => {
     ["Not interested, when can we talk?", "other"],
     ["not interested, call me in 6 months", "other"],
     ["stop by the office tomorrow", "other"],
+    ["stop in the office tomorrow", "other"],
     ["Sounds good, when can we talk?", "other"],
     ["Yes, I am interested", "other"],
     ["What is the price?", "other"],
+    ["!!!", "other"],
     ["", "other"],
     ["   ", "other"]
   ])("reads %p as something else", (text, expected) => {
@@ -576,6 +709,38 @@ describe("nurture runtime state", () => {
         "s_nurture"
       )
     ).toMatchObject({ rotation: 0, nurtureOwner: null, nurtureTagPresent: null });
+  });
+
+  it("round-trips a false tag snapshot, a numeric owner, and a set tag", () => {
+    const vars: Record<string, string> = {};
+    writeCadenceState(vars, "s_nurture", {
+      ...emptyCadenceState(),
+      anchorMs: ANCHOR,
+      nurtureTagPresent: false
+    });
+    expect(vars.__fu_s_nurture_nurture_tag).toBe("0");
+    expect(readCadenceState(vars, "s_nurture").nurtureTagPresent).toBe(false);
+
+    expect(
+      readCadenceState(
+        { __fu_s_nurture_nurture_tag: "1", __fu_s_nurture_nurture_owner: 42 },
+        "s_nurture"
+      )
+    ).toMatchObject({ nurtureTagPresent: true, nurtureOwner: "42" });
+  });
+
+  it("records an empty owner when the contact row was never read", () => {
+    const cadence = nurtureCadence({}, { nurtureTag: "Nurture" });
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({
+        nowMs: ANCHOR + 180 * 60_000,
+        contactTags: ["Nurture"],
+        contactOwner: null
+      })
+    });
+    expect(decision.state.nurtureOwner).toBe("");
   });
 
   it("stamps the entry snapshot on the first read contact, and keeps it after", () => {

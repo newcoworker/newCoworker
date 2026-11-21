@@ -1071,7 +1071,6 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
       if (body === phrase) return "not_interested";
       if (!body.startsWith(phrase)) continue;
       const rest = body.slice(phrase.length).trim();
-      if (!rest) return "not_interested";
       // "Stop by the office" is a visit, not a refusal.
       if (phrase === "stop" && (rest.startsWith("by ") || rest.startsWith("in "))) continue;
       if (REFUSAL_CONTINUATIONS.some((word) => rest.includes(word))) continue;
@@ -1081,10 +1080,9 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
   return "other";
 }
 
-function tagsContain(tags: readonly string[] | null | undefined, tag: string): boolean {
+function tagsContain(tags: readonly string[], tag: string): boolean {
   const want = tag.trim().toLowerCase();
-  if (!want) return false;
-  return (tags ?? []).some((t) => typeof t === "string" && t.trim().toLowerCase() === want);
+  return tags.some((t) => typeof t === "string" && t.trim().toLowerCase() === want);
 }
 
 /**
