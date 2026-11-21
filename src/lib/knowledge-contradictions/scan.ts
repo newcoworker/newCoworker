@@ -369,7 +369,12 @@ function conflictRehashesResolved(
     for (const value of conflict.values) {
       if (
         factValuesAgree(
-          { kind: conflict.kind, normalized: value.normalized, rangeHigh: value.rangeHigh },
+          {
+            kind: conflict.kind,
+            normalized: value.normalized,
+            rangeHigh: value.rangeHigh,
+            unit: value.unit
+          },
           confirmed
         )
       ) {

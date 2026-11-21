@@ -133,11 +133,12 @@ function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
 }
 
 /**
- * Every spelling of the stale value present in `text`. For money, all
- * spellings that agree with the excerpt's value ("$100/week" and
- * "$100 per week" are the same value written twice); for anything
+ * Every spelling of the stale value present in `text`. For money, the
+ * exact alternate writings of the excerpt's value ("$100/week" and
+ * "$100 per week" are the same value written twice); a nearby price
+ * like $109/week is a different value and is left alone. For anything
  * else, the excerpt itself when present. The confirmed value itself is
- * never a stale spelling: it may sit within tolerance of the old value
+ * never a stale spelling: it may be another spelling of the old value
  * and must not be flagged as a leftover.
  */
 function staleSpellingsIn(
@@ -155,7 +156,8 @@ function staleSpellingsIn(
     fact.kind === "price" && typeof fact.normalized === "number"
       ? moneySpellings(text, fact.factKey, {
           normalized: fact.normalized,
-          rangeHigh: fact.rangeHigh
+          rangeHigh: fact.rangeHigh,
+          unit: fact.unit
         } satisfies MoneyValue)
       : text.includes(location.excerpt)
         ? [location.excerpt]

@@ -2,11 +2,12 @@
  * Conflict detection over extracted facts.
  *
  * Facts group by fact key; within a group, values cluster by agreement
- * (prices within 10% of each other, everything else by exact normalized
- * equality). More than one cluster means the tenant's own records
- * disagree about one fact, which is the conflict the owner is asked to
- * settle. One cluster, however many spellings it holds ("$200/week" and
- * "$800/month" are one price, not two), is agreement, not a conflict.
+ * (prices by exact match within a unit, or within 1% across week/month/
+ * year conversions; everything else by exact normalized equality). More
+ * than one cluster means the tenant's own records disagree about one
+ * fact, which is the conflict the owner is asked to settle. One cluster,
+ * however many spellings it holds ("$200/week" and "$800/month" are one
+ * price, not two), is agreement, not a conflict.
  *
  * Pure: no database, no model. The KYP fixture pins the behavior in
  * tests/knowledge-contradiction-detect.test.ts.
@@ -18,7 +19,8 @@ import {
   type ConflictLocation,
   type ExtractedFact,
   type ExtractInput,
-  type FactKind
+  type FactKind,
+  type MoneyUnit
 } from "./extract";
 
 /** One disagreeing value cluster inside a conflict. */
@@ -31,6 +33,8 @@ export type ConflictValue = {
   normalized: number | string;
   /** High end of the anchor's range, when the anchor is a range. */
   rangeHigh?: number;
+  /** The unit the anchor's amount was written in, for price values. */
+  unit?: MoneyUnit;
   locations: ConflictLocation[];
 };
 
@@ -40,13 +44,13 @@ export type ConflictValue = {
  * else by exact normalized equality.
  */
 export function factValuesAgree(
-  a: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh">,
-  b: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh">
+  a: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh" | "unit">,
+  b: Pick<ExtractedFact, "kind" | "normalized" | "rangeHigh" | "unit">
 ): boolean {
   if (a.kind === "price" && typeof a.normalized === "number" && typeof b.normalized === "number") {
     return moneyValuesAgree(
-      { normalized: a.normalized, rangeHigh: a.rangeHigh },
-      { normalized: b.normalized, rangeHigh: b.rangeHigh }
+      { normalized: a.normalized, rangeHigh: a.rangeHigh, unit: a.unit },
+      { normalized: b.normalized, rangeHigh: b.rangeHigh, unit: b.unit }
     );
   }
   return a.normalized === b.normalized;
@@ -82,8 +86,9 @@ function toLocation(fact: ExtractedFact): ConflictLocation {
 /**
  * Cluster one fact key's values by agreement. Greedy in normalized
  * order: prices sort by monthly equivalent and join the first cluster
- * they agree with, so a chain like $100, $109, $118 never bridges two
- * genuinely different prices through the middle.
+ * they agree with. Agreement is exact within a unit (or within 1%
+ * across week/month/year conversions), so nearby prices stay separate
+ * clusters instead of bridging through the middle.
  */
 export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
   const ordered = [...facts].sort((a, b) => {
@@ -124,6 +129,7 @@ export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
       displayValues,
       normalized: cluster.anchor.normalized,
       ...(cluster.anchor.rangeHigh === undefined ? {} : { rangeHigh: cluster.anchor.rangeHigh }),
+      ...(cluster.anchor.unit === undefined ? {} : { unit: cluster.anchor.unit }),
       locations: members.map(toLocation),
       firstSeen: facts.indexOf(representative)
     };

@@ -27,6 +27,14 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBeCloseTo((100 * 52) / 12, 5);
   });
 
+  it("records the unit on price facts and leaves it off other facts", () => {
+    expect(extractFacts(input("Our rate is $100/week."))[0]?.unit).toBe("week");
+    expect(extractFacts(input("Ad spend runs $25-$30/day."))[0]?.unit).toBe("day");
+    expect(extractFacts(input("Setup fee is $500."))[0]?.unit).toBeNull();
+    expect(extractFacts(input("We are open 9am-5pm every weekday."))[0]?.unit).toBeUndefined();
+    expect(extractFacts(input("Call us at (480) 555-1234."))[0]?.unit).toBeUndefined();
+  });
+
   it("extracts a monthly rate on the same fact key", () => {
     const facts = extractFacts(input("Membership is $800/month."));
     expect(facts).toHaveLength(1);
@@ -116,6 +124,45 @@ describe("knowledge-contradiction extract", () => {
     ).toEqual(["$50-$75/session"]);
   });
 
+  it("returns only exact spellings of the target value, never a nearby price", () => {
+    const week100 = { normalized: (100 * 52) / 12, unit: "week" as const };
+    // Both writings of $100/week come back; $109/week next to them does not.
+    expect(
+      moneySpellings("Rate is $100/week ($100 per week), not $109/week.", "price", week100)
+    ).toEqual(["$100/week", "$100 per week"]);
+    // The same number in another unit is a different price, not a spelling.
+    expect(moneySpellings("Rate is $100/month.", "price", week100)).toEqual([]);
+    expect(
+      moneySpellings("Rate is $100/week.", "price", {
+        normalized: 100,
+        unit: "month" as const
+      })
+    ).toEqual([]);
+    // A point inside a range is not a spelling of the range, and a range
+    // containing a point is not a spelling of the point.
+    const range = {
+      normalized: (100 * 52) / 12,
+      rangeHigh: (150 * 52) / 12,
+      unit: "week" as const
+    };
+    expect(moneySpellings("Plans run $100/week.", "price", range)).toEqual([]);
+    expect(moneySpellings("Plans run $100-$150/week.", "price", week100)).toEqual([]);
+    expect(moneySpellings("Plans run $100-$150/week.", "price", range)).toEqual([
+      "$100-$150/week"
+    ]);
+    // A nearby range is not a spelling either.
+    expect(
+      moneySpellings("Plans run $100-$140/week.", "price", range)
+    ).toEqual([]);
+    // A bare amount is a spelling of a bare target.
+    expect(
+      moneySpellings("Setup is $500.", "price:amount", { normalized: 500, unit: null })
+    ).toEqual(["$500"]);
+    expect(
+      moneySpellings("Setup is $500.", "price:amount", { normalized: 600, unit: null })
+    ).toEqual([]);
+  });
+
   it("skips unparseable amounts when finding spellings", () => {
     expect(
       moneySpellings(`Founders rate is $${"9".repeat(400)} and the rate is $100/week.`, "price", {
@@ -168,8 +215,22 @@ describe("knowledge-contradiction extract", () => {
     expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 1200 })).toBe(false);
     expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 750, rangeHigh: 900 })).toBe(true);
     expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 870, rangeHigh: 1050 })).toBe(true);
-    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(false);
     expect(moneyValuesAgree({ normalized: 100 }, { normalized: 112 })).toBe(false);
+    // The same range with its unit carried still agrees with an amount
+    // inside it (KYP $25-$30/day vs $30/day) and not with one outside it.
+    expect(
+      moneyValuesAgree(
+        { normalized: 750, rangeHigh: 900, unit: "day" },
+        { normalized: 900, unit: "day" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: 750, rangeHigh: 900, unit: "day" },
+        { normalized: 1200, unit: "day" }
+      )
+    ).toBe(false);
   });
 
   it("dedupes the same value twice in one source", () => {
@@ -253,14 +314,189 @@ describe("knowledge-contradiction extract", () => {
     expect(monthlyEquivalent(50, null)).toBeNull();
   });
 
-  it("agrees within 10 percent and disagrees beyond it", () => {
-    expect(moneyValuesAgree({ normalized: 800 }, { normalized: (200 * 52) / 12 })).toBe(true);
+  it("agrees only on an exact match for the same unit, within 1 percent across week, month, and year", () => {
+    // Cross-unit: $200/week is $800/month by the x4 conversion, and
+    // $100/week is not $800/month by either conversion.
+    expect(
+      moneyValuesAgree(
+        { normalized: (200 * 52) / 12, unit: "week" },
+        { normalized: 800, unit: "month" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: 800, unit: "month" },
+        { normalized: (200 * 52) / 12, unit: "week" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 800, unit: "month" }
+      )
+    ).toBe(false);
+    // The x52/12 conversion also agrees: $200/week is $866.67/month.
+    expect(
+      moneyValuesAgree(
+        { normalized: (200 * 52) / 12, unit: "week" },
+        { normalized: (200 * 52) / 12, unit: "month" }
+      )
+    ).toBe(true);
+    // Near misses on the x52/12 conversion still agree within 1%.
+    expect(
+      moneyValuesAgree(
+        { normalized: (200 * 52) / 12, unit: "week" },
+        { normalized: 867, unit: "month" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: 867, unit: "month" },
+        { normalized: (200 * 52) / 12, unit: "week" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: (200 * 52) / 12, unit: "week" },
+        { normalized: 875, unit: "month" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: (200 * 52) / 12, unit: "week" },
+        { normalized: 880, unit: "month" }
+      )
+    ).toBe(false);
+    // Year conversions near the 1% edge, both directions.
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 5205 / 12, unit: "year" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: 5205 / 12, unit: "year" },
+        { normalized: (100 * 52) / 12, unit: "week" }
+      )
+    ).toBe(true);
+    expect(moneyValuesAgree({ normalized: 100, unit: "month" }, { normalized: 1205 / 12, unit: "year" })).toBe(
+      true
+    );
+    expect(moneyValuesAgree({ normalized: 1205 / 12, unit: "year" }, { normalized: 100, unit: "month" })).toBe(
+      true
+    );
+    // Year conversions in both directions: $1200/year is $100/month,
+    // and $5200/year is $100/week.
+    expect(
+      moneyValuesAgree({ normalized: 100, unit: "year" }, { normalized: 100, unit: "month" })
+    ).toBe(true);
+    expect(
+      moneyValuesAgree({ normalized: 100, unit: "month" }, { normalized: 100, unit: "year" })
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 100, unit: "year" }
+      )
+    ).toBe(false);
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 5200 / 12, unit: "year" }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree(
+        { normalized: 5200 / 12, unit: "year" },
+        { normalized: (100 * 52) / 12, unit: "week" }
+      )
+    ).toBe(true);
+    // Same unit, no tolerance band: $100 vs $109 is a conflict.
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: (109 * 52) / 12, unit: "week" }
+      )
+    ).toBe(false);
+    expect(
+      moneyValuesAgree(
+        { normalized: (99 * 52) / 12, unit: "week" },
+        { normalized: (109 * 52) / 12, unit: "week" }
+      )
+    ).toBe(false);
+    expect(moneyValuesAgree({ normalized: 1000, unit: "month" }, { normalized: 1090, unit: "month" })).toBe(false);
+    // The same amount in the same unit still agrees, however it is written.
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: (100 * 52) / 12, unit: "week" }
+      )
+    ).toBe(true);
     expect(moneyValuesAgree({ normalized: 100 }, { normalized: 100 })).toBe(true);
     expect(moneyValuesAgree({ normalized: 0 }, { normalized: 0 })).toBe(true);
     expect(
-      moneyValuesAgree({ normalized: (100 * 52) / 12 }, { normalized: (200 * 52) / 12 })
+      moneyValuesAgree({ normalized: 0, unit: "week" }, { normalized: 0, unit: "month" })
+    ).toBe(true);
+    // Different families never agree, even on the same number.
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 3000, unit: "day" }
+      )
     ).toBe(false);
+    expect(
+      moneyValuesAgree(
+        { normalized: 100, unit: "month" },
+        { normalized: (100 * 52) / 12, unit: "week" }
+      )
+    ).toBe(false);
+    // Per-session spellings of one occurrence agree with each other.
+    expect(
+      moneyValuesAgree({ normalized: 50, unit: "session" }, { normalized: 50, unit: "visit" })
+    ).toBe(true);
+    expect(
+      moneyValuesAgree({ normalized: 50, unit: "session" }, { normalized: 60, unit: "session" })
+    ).toBe(false);
+    // A per-session price is not a weekly rate, even on the same number.
+    expect(
+      moneyValuesAgree(
+        { normalized: 50, unit: "session" },
+        { normalized: (50 * 52) / 12, unit: "week" }
+      )
+    ).toBe(false);
+    // No unit carried: the raw numbers must match exactly.
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(false);
     expect(moneyValuesAgree({ normalized: 100 }, { normalized: 112 })).toBe(false);
-    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(true);
+    // A unit on one side only: the comparable numbers must match exactly.
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: (100 * 52) / 12 }
+      )
+    ).toBe(true);
+    expect(
+      moneyValuesAgree({ normalized: (100 * 52) / 12, unit: "week" }, { normalized: 100 })
+    ).toBe(false);
+    // Bare amounts carry a null unit: they agree with each other, never
+    // with a rate.
+    expect(
+      moneyValuesAgree({ normalized: 100, unit: null }, { normalized: 100, unit: null })
+    ).toBe(true);
+    expect(
+      moneyValuesAgree({ normalized: 100, unit: null }, { normalized: 110, unit: null })
+    ).toBe(false);
+    expect(
+      moneyValuesAgree(
+        { normalized: 100, unit: null },
+        { normalized: (100 * 52) / 12, unit: "week" }
+      )
+    ).toBe(false);
+    expect(
+      moneyValuesAgree(
+        { normalized: (100 * 52) / 12, unit: "week" },
+        { normalized: 100, unit: null }
+      )
+    ).toBe(false);
   });
 });
