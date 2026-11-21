@@ -1797,6 +1797,27 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not call `voicemail_reached`");
   });
 
+  it("post-accept connect hold is the wait, not a mailbox", () => {
+    // Bugbot on #2296 round 3: after the accept digit the partner's connect
+    // audio is hold music with no fetch offer, so the voicemail rule's
+    // "Without such an offer, hold music is still a recording" sentence
+    // could stamp the referral as a mailbox while the partner is still
+    // dialing the seller.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not call `voicemail_reached` for it");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not leave a message");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("until the seller's own line is reached");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("a real mailbox greeting on the seller's line");
+    expect(gated).toContain(TRANSFER_PARTNER_MENU_LINE);
+    // The carve-out is what the model reads for the connect phase, and it
+    // comes after the rule it narrows.
+    expect(gated.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeGreaterThan(
+      gated.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+  });
+
   it("states the exception AFTER the rule it narrows", () => {
     expect(gated.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)).toBeGreaterThanOrEqual(0);
     expect(gated.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeGreaterThan(

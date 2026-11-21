@@ -287,9 +287,15 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
  *
  * Phrased as the SEQUENCE, not as a list of exempt phrases: the menu wording
  * changes between partners, but "before the keypress" and "after it" do not.
+ * The same sequence bounds the connect phase: after the accept digit the
+ * partner's connect audio is hold music or a ringback with no fetch offer,
+ * so without a carve-out the voicemail rule's "Without such an offer, hold
+ * music is still a recording" sentence could stamp the referral as a mailbox
+ * while the partner is still dialing the seller (Bugbot, PR #2296 round 3).
+ * Only the seller's own line, once reached, can be reported after that.
  */
 export const TRANSFER_PARTNER_MENU_LINE =
-  "ONE EXCEPTION, and it comes first: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting.";
+  "ONE EXCEPTION, and it comes first: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting. After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until the seller's own line is reached. A live person speaking, or a real mailbox greeting on the seller's line, is what can be reported after that.";
 
 export function intakeSystemInstruction(
   businessName: string,
