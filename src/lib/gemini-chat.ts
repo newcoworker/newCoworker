@@ -240,7 +240,7 @@ export async function geminiChatStep(params: GeminiChatStepParams): Promise<Gemi
  * context for the model. The input is never mutated; a cyclic input degrades
  * to a dropped node instead of recursing forever.
  */
-export function stripFunctionResponseRefs(value: unknown): unknown {
+function stripFunctionResponseRefs(value: unknown): unknown {
   return stripRefs(value, new Set<object>());
 }
 

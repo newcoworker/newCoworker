@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   buildFunctionResponseContent,
   geminiChatStep,
-  stripFunctionResponseRefs,
+  type GeminiChatContent,
   type GeminiFunctionDeclaration
 } from "@/lib/gemini-chat";
 import { aiFlowDefinitionSchema } from "@/lib/ai-flows/schema";
@@ -210,6 +210,14 @@ describe("geminiChatStep", () => {
 });
 
 describe("buildFunctionResponseContent", () => {
+  function echoedResult(content: GeminiChatContent): unknown {
+    return (
+      content.parts[0] as {
+        functionResponse: { response: { result: unknown } };
+      }
+    ).functionResponse.response.result;
+  }
+
   it("wraps each result in a functionResponse part on one user turn", () => {
     const content = buildFunctionResponseContent([
       { name: "a", response: { ok: true } },
@@ -246,20 +254,17 @@ describe("buildFunctionResponseContent", () => {
     expect(serialized).not.toContain('"$ref"');
     // The rest of the result survives: the $defs block stays (inert without
     // a $ref pointing at it) and the vocabulary is intact.
-    const echoed = (
-      content.parts[0] as {
-        functionResponse: { response: { result: { step_types: string[]; json_schema: Record<string, unknown> } } };
-      }
-    ).functionResponse.response.result;
+    const echoed = echoedResult(content) as {
+      step_types: string[];
+      json_schema: Record<string, unknown>;
+    };
     expect(echoed.step_types).toEqual(["send_sms", "wait"]);
     expect(echoed.json_schema.$defs).toBeDefined();
     // And the input was not mutated: the original still carries the $refs.
     expect(JSON.stringify(jsonSchema)).toContain("#/$defs/__schema0");
   });
-});
 
-describe("stripFunctionResponseRefs", () => {
-  it("drops $ref keys at any depth and leaves everything else untouched", () => {
+  it("strips $ref keys at any depth and leaves everything else untouched", () => {
     const input = {
       a: { $ref: "#/$defs/__schema0", type: "object" },
       b: [{ $ref: "#/elsewhere", keep: 1 }, "plain", { nested: { $ref: "https://example.com/x" } }],
@@ -267,7 +272,8 @@ describe("stripFunctionResponseRefs", () => {
       d: 0,
       e: null
     };
-    expect(stripFunctionResponseRefs(input)).toEqual({
+    const content = buildFunctionResponseContent([{ name: "t", response: input }]);
+    expect(echoedResult(content)).toEqual({
       a: { type: "object" },
       b: [{ keep: 1 }, "plain", { nested: {} }],
       c: "$ref is only special as a key",
@@ -278,12 +284,18 @@ describe("stripFunctionResponseRefs", () => {
     expect((input.a as Record<string, unknown>).$ref).toBe("#/$defs/__schema0");
   });
 
-  it("passes primitives through and degrades a cycle to a dropped node", () => {
-    expect(stripFunctionResponseRefs("x")).toBe("x");
-    expect(stripFunctionResponseRefs(null)).toBeNull();
+  it("passes primitive results through and degrades a cycle to a dropped node", () => {
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: "x" }]))
+    ).toBe("x");
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: null }]))
+    ).toBeNull();
     const cyclic: Record<string, unknown> = { ok: true };
     cyclic.self = cyclic;
-    expect(stripFunctionResponseRefs(cyclic)).toEqual({ ok: true });
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: cyclic }]))
+    ).toEqual({ ok: true });
   });
 });
 
