@@ -77,6 +77,16 @@ const HEDGE_RE = /\b(?:around|about|roughly|approximately|sometime)\b|\bish\b/i;
  * invitation to choose one is not a confirmation of one.
  */
 const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
+/**
+ * Invitation wording: asking the lead to pick a time names no specific
+ * time, even when the definite article makes DEFINITE_TIME_RE match
+ * ("pick the time that works for you"). The verbs cover the handover
+ * phrasings, and the bare phrase covers an ask with no invitation verb
+ * ("let me know the time that works for you").
+ * (cursor/bugbot invitation-copy-still-counts-as-confirmation)
+ */
+const INVITATION_RE =
+  /\b(?:pick|choose|select|grab)\b[^.?!]{0,40}\btime\b|\bthe time that works for you\b/i;
 
 export function isValidTimeZone(tz: string): boolean {
   return isValidIanaTimezone(tz);
@@ -313,6 +323,10 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   const trimmed = sentence.trim();
   if (trimmed.endsWith("?")) return false;
   if (/\bif\b/i.test(trimmed) && /\bworks\b/i.test(trimmed)) return false;
+  // Invitation wording is never a confirmation, even when it names
+  // "the time": "pick the time that works for you" invites the lead to
+  // choose, it confirms no specific time.
+  if (INVITATION_RE.test(trimmed)) return false;
   if (/\b(?:that|this) time works\b/i.test(trimmed)) return true;
   if (/\bthat works\b/i.test(trimmed) && namedClock) return true;
   if (/\bworks for\b/i.test(trimmed) && (namedClock || DEFINITE_TIME_RE.test(trimmed))) return true;

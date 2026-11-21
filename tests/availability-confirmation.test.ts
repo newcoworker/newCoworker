@@ -1582,6 +1582,70 @@ describe("calendar-check regression: calendar requests, reschedule intents, owne
     expect(applied.reply).toBe(handover);
   });
 
+  it("excludes invitation wording even when it names 'the time'", () => {
+    // NCPO review, Nov 20 2026: "pick the time that works for you"
+    // still counted as a confirmation, because DEFINITE_TIME_RE matches
+    // "the time" and the "works for" branch fires. An invitation to
+    // choose a time names no specific time, in all three copies (edge,
+    // voice-bridge, chat worker). The earlier tests only covered "a time".
+    const handovers = [
+      `Here is the calendar, pick the time that works for you: ${LINK}`,
+      `Choose the time that works for you: ${LINK}`,
+      `Select the time that works for you: ${LINK}`,
+      `You can grab the time that works for you: ${LINK}`,
+      `Let me know the time that works for you: ${LINK}`
+    ];
+    for (const reply of handovers) {
+      expect(replyNeedsAvailabilityCheck(reply, "Send me the calendar please")).toBe(false);
+      expect(replyNeedsAvailabilityCheck(reply, "Hi")).toBe(false);
+      expect(mightConfirmTime(reply, "Send me the calendar please")).toBe(false);
+      expect(mightConfirmTime(reply, "Hi")).toBe(false);
+      expect(
+        confirmationViolates(reply, "Send me the calendar please", [], "America/Phoenix", NOW)
+      ).toBe(false);
+      const applied = applyAvailabilityEvidence({
+        reply,
+        customerText: "Send me the calendar please",
+        evidence: OPEN_EVIDENCE,
+        businessTimezone: "America/Phoenix",
+        now: NOW
+      });
+      expect(applied.rewritten).toBe(false);
+      expect(applied.reply).toBe(reply);
+    }
+    // A definite time subject that is not an invitation still affirms,
+    // and a clock still names the slot even when the reply says "for you".
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for you.", "Send me the calendar for 5pm PST")
+    ).toBe(true);
+    expect(mightConfirmTime("The time works for James.", "hello")).toBe(true);
+    expect(mightConfirmTime("5pm PST works for you.", "Send me the calendar for 5pm PST")).toBe(
+      true
+    );
+  });
+
+  it("runs no calendar lookup for a 'the time' invitation handover", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const handover = `Here is the calendar, pick the time that works for you: ${LINK}`;
+    const calendar = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: handover,
+        customerText: "Send me the calendar please",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(calendar.rewritten).toBe(false);
+    expect(calendar.reply).toBe(handover);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
   it("lets link-handover phrasings through even with no calendar intent in the turn", () => {
     // Layer 1 on its own: the bare word "time" is not a named clock.
     // A definite time subject ("The time works for James") still affirms.

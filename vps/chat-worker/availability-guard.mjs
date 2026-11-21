@@ -27,6 +27,17 @@ const CLOCK_RE =
 /** A time the sentence itself identifies: "the/that/this/your time". */
 const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
 
+/**
+ * Invitation wording: asking the lead to pick a time names no specific
+ * time, even when the definite article makes DEFINITE_TIME_RE match
+ * ("pick the time that works for you"). The verbs cover the handover
+ * phrasings, and the bare phrase covers an ask with no invitation verb
+ * ("let me know the time that works for you").
+ * (cursor/bugbot invitation-copy-still-counts-as-confirmation)
+ */
+const INVITATION_RE =
+  /\b(?:pick|choose|select|grab)\b[^.?!]{0,40}\btime\b|\bthe time that works for you\b/i;
+
 /** A clock with a meridiem marker ("9am", "10:30 PM"). */
 const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/gi;
 /** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
@@ -101,7 +112,7 @@ export function mightConfirmTime(reply, customerText) {
   if (typeof reply !== "string" || reply.trim().length === 0) return false;
   // Mirror of the canonical guard's scoping: only the CURRENT customer
   // turn can name the slot, except when it is still pursuing an earlier
-  // booking ask ("that link will not book") — then a clock from an
+  // booking ask ("that link will not book"), then a clock from an
   // earlier line names the slot, exactly as replyNeedsAvailabilityCheck
   // does (lupe/correctness/worker-predicate-misses-follow-up). The
   // predicate stays a superset: it may route a reply to the canonical
@@ -132,6 +143,10 @@ export function mightConfirmTime(reply, customerText) {
   return sentences(reply).some((sentence) => {
     if (sentence.endsWith("?")) return false;
     if (/\bif\b/i.test(sentence) && /\bworks\b/i.test(sentence)) return false;
+    // Invitation wording is never a confirmation, even when it names
+    // "the time": "pick the time that works for you" invites the lead to
+    // choose, it confirms no specific time.
+    if (INVITATION_RE.test(sentence)) return false;
     if (/\bthat time works\b|\bthis time works\b/i.test(sentence)) return true;
     if (LINK_RE.test(sentence) && clockNamed) return true;
     if (AFFIRM_CLOCKED_RE.test(sentence) && clockNamed) return true;
