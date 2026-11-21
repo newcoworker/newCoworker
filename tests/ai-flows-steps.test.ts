@@ -3612,6 +3612,23 @@ describe("planStep: public lead source name on lead-facing copy", () => {
   });
 });
 
+describe("followUpCadenceStep: a nurture pause uses the nurture default for the reply cutoff", () => {
+  it("computes pauseDays from the nurture default when the flow sets none", async () => {
+    // #2299's responsePauseStartedAtMs subtracts only the flow's own pause
+    // days. A nurture flow with no pauseOnResponse still pauses 5 days on
+    // a reply, so the cutoff must use the pause length the nurture pause
+    // actually applies: with the flow-only days (null) the cutoff is 0,
+    // the reply that opened the pause counts again at the pause-end wake,
+    // and the series re-pauses forever instead of resuming.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("?? NURTURE_DEFAULT_PAUSE_DAYS");
+    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+  });
+});
+
 describe("followUpCadenceStep: the reply cutoff is the pause start, not the pause end", () => {
   it("passes the pause start to followUpHumanReplied", async () => {
     // Bugbot: the backstop used the pause end as the reply cutoff, so a

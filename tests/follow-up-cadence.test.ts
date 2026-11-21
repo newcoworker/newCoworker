@@ -24,6 +24,7 @@ import {
   defaultFirstWeekCadence,
   emptyCadenceState,
   followUpHumanReplied,
+  NURTURE_DEFAULT_PAUSE_DAYS,
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
@@ -63,7 +64,6 @@ function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
     optedOut: false,
     pausedUntilMs: 0,
     leadName: "Sam",
-    pausedUntilMs: 0,
     ...over
   };
 }
@@ -1247,6 +1247,48 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("nurture pause: the opening reply does not count again after the pause", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // A nurture flow sets no pauseOnResponse, so the backstop stamps the
+  // pause with the 5-day nurture default. The opening reply arrives 2h
+  // after the anchor; the pause is stamped at the next wake, 1h later.
+  // No trigger is recorded (a pause stamped before triggers were kept),
+  // so the time cutoff is the only guard: it must be the pause start.
+  const openingReplyAt = anchor + 2 * 60 * 60_000;
+  const pauseWriteAt = openingReplyAt + 60 * 60_000;
+  const recordedPauseUntilMs = pauseWriteAt + 5 * dayMs;
+
+  it("the effective nurture days put the pause start at the stamp", () => {
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)).toBe(
+      pauseWriteAt
+    );
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, null)).toBe(0);
+  });
+
+  it("the opening reply is not found at the pause-end wake", async () => {
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)
+    );
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toBeNull();
+  });
+
+  it("the same reply counts again when the cutoff uses the flow-only days", async () => {
+    // The bug mode, pinned so the contrast is explicit: with the flow-only
+    // days (null, no pauseOnResponse) the cutoff is 0, the opener counts
+    // again, and the series re-pauses forever instead of resuming.
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(anchor, responsePauseStartedAtMs(recordedPauseUntilMs, null));
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toEqual({ channel: "sms", id: "sms-opening" });
   });
 });
 

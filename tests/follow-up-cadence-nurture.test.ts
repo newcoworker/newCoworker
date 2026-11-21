@@ -711,6 +711,9 @@ describe("classifyCadenceReply", () => {
     // An opt-out wins over a time word: the opt-out check runs first.
     ["stop texting me now", "not_interested"],
     ["remove me now", "not_interested"],
+    // An imperative unsubscribe from our list is an opt-out too.
+    ["Unsubscribe from your list", "not_interested"],
+    ["Unsubscribe from this list", "not_interested"],
     // Negation counts only directly before the stop verb.
     ["I dont care, stop texting me", "not_interested"],
     ["Never, ever, do not contact me", "not_interested"],
@@ -719,6 +722,10 @@ describe("classifyCadenceReply", () => {
     ["not now or ever", "not_interested"],
     ["Not interested now or ever", "not_interested"],
     ["not interested, not now not ever", "not_interested"],
+    // "in the future" is permanent too: "not interested now or in the
+    // future" ends the series even though "now" alone keeps it going.
+    ["Not interested now or in the future", "not_interested"],
+    ["not interested in the future", "not_interested"],
     ["not interested in the 2-bed but tell me about the 3-bed", "other"],
     ["not interested?", "other"],
     ["Not interested, when can we talk?", "other"],
@@ -785,9 +792,14 @@ describe("classifyCadenceReply", () => {
     ["me interesa, cuéntame más", "other"],
     // "remove me from" counts only when its object is our list, texts,
     // contacts or mailing, or "this". "unsubscribe" counts only bare or
-    // as "unsubscribe me".
+    // as "unsubscribe me". A question about how to unsubscribe, or a
+    // past-tense mention of it, is not an instruction to stop.
     ["remove me from the showing on Saturday", "other"],
-    ["unsubscribe from Zillow alerts", "other"]
+    ["unsubscribe from Zillow alerts", "other"],
+    ["how do I unsubscribe?", "other"],
+    ["How do I unsubscribe from your list?", "other"],
+    ["I didn't unsubscribe", "other"],
+    ["I did not unsubscribe", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {

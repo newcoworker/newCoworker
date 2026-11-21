@@ -1038,9 +1038,9 @@ const REFUSAL_PHRASES = [
  * ("maybe", "until", "yet") cannot rescue an explicit opt-out. Whole words
  * only, and the object must mean the lead themselves: "stop texting my
  * wife" and "do not contact my tenant" are not opt-outs, and neither is
- * "take me off the waitlist" (the list must be ours). "unsubscribe"
- * counts only bare or as "unsubscribe me": "unsubscribe from Zillow
- * alerts" is about someone else's alerts. A match preceded directly by
+ * "take me off the waitlist" (the list must be ours). "unsubscribe" is
+ * not a pattern here: it needs its object and its mood checked, so
+ * hasUnsubscribeOptOut handles it. A match preceded directly by
  * dont, do not, never or nunca does not count: "please dont stop texting
  * me" is asking us to continue. "remove me from" is not a pattern here:
  * it needs its object checked, so hasRemoveMeOptOut handles it.
@@ -1049,7 +1049,6 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bstop (texting|contacting|messaging|emailing|calling) (me|us|this number)\b/,
   /\b(do not|dont) (contact|text|call) (me|us)\b/,
   /\btake me off (your|this|the) list\b/,
-  /\bunsubscribe( me)?\b(?!\s+from\b)/,
   /\bleave me alone\b/,
   /\bno me contacte[ns]?\b/,
   /\bno me escriba[ns]?\b/,
@@ -1111,6 +1110,28 @@ function hasRemoveMeOptOut(cleaned: string): boolean {
   return true;
 }
 
+/**
+ * True when "unsubscribe" is an instruction to us: bare, "unsubscribe
+ * me", or "unsubscribe from" our own list, texts, contacts or mailing.
+ * A question about how to unsubscribe ("how do I unsubscribe?") asks
+ * how; it does not tell us to stop. A past-tense mention ("I didn't
+ * unsubscribe") reports the past; it does not tell us to stop either.
+ * "unsubscribe from Zillow alerts" is about someone else's list.
+ */
+function hasUnsubscribeOptOut(cleaned: string): boolean {
+  const match = /\bunsubscribe\b/.exec(cleaned);
+  if (!match) return false;
+  if (isNegatedOptOut(cleaned, match.index)) return false;
+  const before = cleaned.slice(0, match.index).trim();
+  // "how do I unsubscribe?" asks how; "how to unsubscribe?" the same.
+  if (/how (to|(do|can|could|would) (i|we|you))$/.test(before)) return false;
+  // "I didn't unsubscribe" / "I did not unsubscribe" mention the past.
+  if (/(didnt|did not)$/.test(before)) return false;
+  const after = cleaned.slice(match.index + match[0].length);
+  if (after.startsWith(" from ")) return isOurListObject(after.slice(" from ".length));
+  return true;
+}
+
 /** True when a hard opt-out pattern matches somewhere in the cleaned text. */
 function hasOptOut(cleaned: string): boolean {
   for (const pattern of NEVER_OPT_OUT_PATTERNS) {
@@ -1118,6 +1139,7 @@ function hasOptOut(cleaned: string): boolean {
     if (pattern.exec(cleaned)) return true;
   }
   if (hasRemoveMeOptOut(cleaned)) return true;
+  if (hasUnsubscribeOptOut(cleaned)) return true;
   for (const pattern of OPT_OUT_PATTERNS) {
     pattern.lastIndex = 0;
     const match = pattern.exec(cleaned);
@@ -1173,8 +1195,14 @@ const KEEP_GOING_PHRASES = [
 /**
  * Words that make a refusal permanent, wherever they appear in it:
  * "not now or ever" ends the series while plain "not now" keeps going.
+ * Multi-word phrases live in PERMANENT_PHRASES below: "in the future"
+ * is permanent the same way, so "not interested now or in the future"
+ * ends the series even though "now" alone keeps it going.
  */
 const PERMANENT_WORDS = ["ever", "never", "forever", "nunca", "jamas"] as const;
+
+/** Phrases that make a refusal permanent, wherever they appear in it. */
+const PERMANENT_PHRASES = ["in the future"] as const;
 
 /** Words after a refusal phrase that mean the lead is still engaging. */
 const REFUSAL_CONTINUATIONS = [
@@ -1201,7 +1229,8 @@ const REFUSAL_CONTINUATIONS = [
  * after it. The guards keep over-matches out: a bare "stop" counts only
  * as the whole message, "take me off" only for our list, "remove me
  * from" only for our list, texts, contacts or mailing, or "this", and
- * "unsubscribe" only bare or as "unsubscribe me".
+ * "unsubscribe from" never matches here at all: our-list cases end the
+ * series through the opt-out check, and other lists are not about us.
  */
 function findRefusal(body: string): { phrase: string; rest: string } | null {
   if ((WHOLE_MESSAGE_REFUSALS as readonly string[]).includes(body)) {
@@ -1235,6 +1264,12 @@ function findRefusal(body: string): { phrase: string; rest: string } | null {
 function hasPermanentWord(body: string): boolean {
   const words = new Set(body.split(" "));
   return PERMANENT_WORDS.some((word) => words.has(word));
+}
+
+/** True when a permanent phrase appears anywhere in the message. */
+function hasPermanentPhrase(body: string): boolean {
+  const padded = ` ${body} `;
+  return PERMANENT_PHRASES.some((phrase) => padded.includes(` ${phrase} `));
 }
 
 /** True when the message carries a keep-going time phrase. */
@@ -1280,9 +1315,9 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
   for (const body of candidates) {
     const refusal = findRefusal(body);
     if (!refusal) continue;
-    // (2) A permanent word anywhere in a refusal ends the series, and is
-    // checked before the keep-going time phrases.
-    if (hasPermanentWord(body)) return "not_interested";
+    // (2) A permanent word or phrase anywhere in a refusal ends the
+    // series, and is checked before the keep-going time phrases.
+    if (hasPermanentWord(body) || hasPermanentPhrase(body)) return "not_interested";
     // (3) A refusal with a time qualifier is a timing objection: the
     // series keeps going. Deliberate: "not interested right now" pauses
     // instead of ending, while bare "not interested" ends it.
