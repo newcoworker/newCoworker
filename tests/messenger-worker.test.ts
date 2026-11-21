@@ -253,7 +253,7 @@ describe("processMessengerJobs", () => {
         reply: "",
         refusedOverCap: true,
         suppressedOverCap: true,
-        suppressReason: "pause",
+        suppressReason: "pause" as const,
         toolRounds: 0
       }))
     });
@@ -275,7 +275,7 @@ describe("processMessengerJobs", () => {
         reply: "",
         refusedOverCap: true,
         suppressedOverCap: true,
-        suppressReason: "local_handoff_sent",
+        suppressReason: "local_handoff_sent" as const,
         toolRounds: 0
       }))
     });
