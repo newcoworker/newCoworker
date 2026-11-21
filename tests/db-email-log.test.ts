@@ -1103,4 +1103,97 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)
     ).toEqual([]);
   });
+
+  /**
+   * A fake email_log that behaves like Postgres for `.in()`: text `=`
+   * is case-sensitive, so a row stored as Luis@Agency.example.com never
+   * matches a query for luis@agency.example.com. The real lookup must
+   * normalize both sides, or the relationship hint loses the prior mail.
+   */
+  function caseSensitiveEmailLogDb() {
+    const rows: Array<Record<string, unknown>> = [];
+    let nextId = 1;
+    const from = () => ({
+      insert: (values: Record<string, unknown>) => {
+        const row = {
+          id: `elog-${nextId++}`,
+          created_at: "2026-11-19T10:00:00Z",
+          ...values
+        };
+        rows.push(row);
+        return {
+          select: () => ({
+            single: () => Promise.resolve({ data: { id: row.id }, error: null })
+          })
+        };
+      },
+      select: (_columns: string) => {
+        const eqs: Array<[string, unknown]> = [];
+        const ins: Array<[string, unknown[]]> = [];
+        const chain = {
+          eq: (col: string, val: unknown) => {
+            eqs.push([col, val]);
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            ins.push([col, vals]);
+            return chain;
+          },
+          order: () => chain,
+          limit: () => {
+            const out = rows.filter(
+              (r) =>
+                eqs.every(([c, v]) => r[c] === v) &&
+                ins.every(([c, vs]) => (vs as unknown[]).includes(r[c]))
+            );
+            return Promise.resolve({ data: out, error: null });
+          }
+        };
+        return chain;
+      }
+    });
+    return { from, rows };
+  }
+
+  it("finds a row stored with mixed-case from_email when queried lowercase", async () => {
+    // Bugbot, PR #2298 round 4: listPriorEmailLogForThreadAndSender used
+    // .in("from_email", senders) with provider casing while
+    // recordInboundTriggerEmail stored from_email as the provider sent it,
+    // so a casing mismatch never returned the row and the relationship
+    // hint lost the prior mail.
+    const db = caseSensitiveEmailLogDb();
+    await recordInboundTriggerEmail(
+      {
+        businessId: "biz",
+        fromEmail: "Luis@Agency.example.com",
+        subject: "Re: idea",
+        bodyText: "Hello",
+        flowId: "flow-1",
+        runId: null,
+        providerMessageId: "m-luis"
+      },
+      db as never
+    );
+    // The stored side is normalized too: lowercasing only the query
+    // values would still miss the mixed-case row.
+    expect(db.rows[0]?.from_email).toBe("luis@agency.example.com");
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["luis@agency.example.com"],
+      db as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["elog-1"]);
+  });
+
+  it("lowercases the sender values it queries with", async () => {
+    const c = historyChain([{ data: [], error: null }]);
+    await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["Luis@Agency.example.com"],
+      makeDb(c) as never
+    );
+    expect(c.inFn).toHaveBeenCalledWith("from_email", ["luis@agency.example.com"]);
+  });
 });

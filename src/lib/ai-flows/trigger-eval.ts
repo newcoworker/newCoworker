@@ -217,6 +217,15 @@ export type InboundEmailMessage = {
 /** Max chars of subject+body kept in the run context / matched against. */
 export const EMAIL_WINDOW_TEXT_MAX = 6000;
 
+/**
+ * Max chars of an email trigger's whole windowText (context + newest
+ * subject/body + reply markers). Must match buildClassifyPrompt's default
+ * maxChars in supabase/functions/_shared/ai_flows/engine.ts: the classify
+ * prompt keeps only the last 4000 chars, so a window budgeted to 6000
+ * loses its prepended context and the newest subject under the tail clip.
+ */
+export const EMAIL_CLASSIFY_WINDOW_MAX = 4000;
+
 /** One prior message on the same provider thread, for the classify context. */
 export type EmailThreadPriorMessage = {
   /** Display sender: bare address; rendered as "us" when ours is true. */
@@ -328,22 +337,28 @@ export function emailTriggerScope(
   }
 ): TriggerScope {
   const contextBlock = (msg.threadContext ?? "").trim().slice(0, EMAIL_THREAD_CONTEXT_MAX);
-  // The context sits FIRST, oldest first, and the body slice shrinks to pay
-  // for it, so the newest message stays at the END of windowText, inside
-  // buildClassifyPrompt's 4000-char tail clip. A context block appended after
-  // the body would push the newest message out of the classify budget on a
-  // long thread, which is the message being classified.
+  // The whole window must fit buildClassifyPrompt's 4000-char tail clip:
+  // the context sits FIRST, oldest first, and the body slice shrinks to
+  // pay for it AND for the reply markers, so the newest message stays at
+  // the END of windowText and the clip keeps the context, the newest
+  // subject and the start of the body. Budgeting against 6000 used to
+  // drop the prepended context and the subject under the clip on a long
+  // message. Order: context first, then newest subject and start of
+  // body, markers last. The markers go last, after the body slice, so a
+  // long message cannot truncate them away.
+  const markerSuffix =
+    (msg.weRepliedOnThread ? `\n\n${EMAIL_THREAD_REPLY_MARKER}` : "") +
+    (msg.outreachReply ? `\n\n${OUTREACH_REPLY_MARKER}` : "");
   const bodyBudget = Math.max(
     0,
-    EMAIL_WINDOW_TEXT_MAX - (contextBlock ? contextBlock.length + 2 : 0)
+    EMAIL_CLASSIFY_WINDOW_MAX -
+      (contextBlock ? contextBlock.length + 2 : 0) -
+      markerSuffix.length
   );
   const bodyWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, bodyBudget);
-  let windowText = contextBlock ? `${contextBlock}\n\n${bodyWindow}` : bodyWindow;
-  // AFTER the body slice, so a long message cannot truncate the marker away.
-  // The outreach marker goes last for the same reason, and so a test that
-  // only sets weRepliedOnThread still sees the thread marker at the end.
-  if (msg.weRepliedOnThread) windowText = `${windowText}\n\n${EMAIL_THREAD_REPLY_MARKER}`;
-  if (msg.outreachReply) windowText = `${windowText}\n\n${OUTREACH_REPLY_MARKER}`;
+  const windowText = contextBlock
+    ? `${contextBlock}\n\n${bodyWindow}${markerSuffix}`
+    : `${bodyWindow}${markerSuffix}`;
   const threadHasOurReply = Boolean(msg.weRepliedOnThread || msg.outreachReply);
   const connectionId = opts?.connectionId?.trim();
   const others = otherRecipients(

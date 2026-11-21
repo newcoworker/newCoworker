@@ -843,7 +843,12 @@ export async function recordInboundTriggerEmail(
     direction: "inbound",
     to_email: input.toRecipients?.trim() || null,
     cc_email: input.ccRecipients?.trim() || null,
-    from_email: input.fromEmail,
+    // Lowercased, never provider casing: email addresses are
+    // case-insensitive, and listPriorEmailLogForThreadAndSender matches
+    // senders on lowercase, so a stored "Luis@Agency.example.com" would
+    // never match a query for "luis@agency.example.com" and the
+    // relationship hint would lose the prior mail.
+    from_email: input.fromEmail.trim().toLowerCase(),
     subject: input.subject,
     body_preview: input.bodyText.slice(0, 500),
     body_full: input.bodyText,
@@ -910,7 +915,10 @@ export async function recordTenantMailboxInbound(
         business_id: input.businessId,
         direction: "inbound",
         to_email: input.toEmail,
-        from_email: input.fromEmail,
+        // Lowercased like recordInboundTriggerEmail: the prior-mail
+        // lookup matches senders on lowercase, so provider casing here
+        // would hide the row from the relationship hint.
+        from_email: input.fromEmail.trim().toLowerCase(),
         subject: input.subject,
         body_preview: input.bodyText.slice(0, 500),
         body_full: input.bodyText,
@@ -993,7 +1001,14 @@ export async function listPriorEmailLogForThreadAndSender(
   client?: SupabaseClient
 ): Promise<PriorEmailLogRow[]> {
   const threads = [...new Set(threadIds.map((t) => t.trim()).filter(Boolean))];
-  const senders = [...new Set(senderEmails.map((s) => s.trim()).filter(Boolean))];
+  // Lowercased: the stored side is normalized to lowercase on write
+  // (recordInboundTriggerEmail, recordTenantMailboxInbound), and Postgres
+  // text `=` is case-sensitive, so querying with provider casing would
+  // miss a row stored under different casing. Dedupe after lowercasing,
+  // so "Luis@x" and "luis@x" query once.
+  const senders = [
+    ...new Set(senderEmails.map((s) => s.trim().toLowerCase()).filter(Boolean))
+  ];
   if (threads.length === 0 && senders.length === 0) return [];
   const columns =
     "id, thread_id, direction, from_email, subject, body_preview, provider_message_id, created_at";

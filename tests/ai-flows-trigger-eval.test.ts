@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 import {
   EMAIL_WINDOW_TEXT_MAX,
+  EMAIL_CLASSIFY_WINDOW_MAX,
   EMAIL_RELATIONSHIP_MARKER,
   EMAIL_THREAD_CONTEXT_MAX,
   EMAIL_THREAD_HISTORY_MARKER,
@@ -460,7 +461,9 @@ describe("emailTriggerScope", () => {
       subject: "s",
       bodyText: "x".repeat(EMAIL_WINDOW_TEXT_MAX + 500)
     });
-    expect(scope.windowText.length).toBe(EMAIL_WINDOW_TEXT_MAX);
+    // The whole window must fit buildClassifyPrompt's 4000-char tail clip,
+    // so the clip is the window itself, not a 6000-char run context.
+    expect(scope.windowText.length).toBe(EMAIL_CLASSIFY_WINDOW_MAX);
     expect("received_at" in scope).toBe(false);
   });
 
@@ -1062,10 +1065,40 @@ describe("emailTriggerScope: prior thread context", () => {
         { from: "luis@agency.example.com", snippet: "Sending the playbook." }
       ])
     });
-    expect(scope.windowText.length).toBe(EMAIL_WINDOW_TEXT_MAX);
+    expect(scope.windowText.length).toBe(EMAIL_CLASSIFY_WINDOW_MAX);
     // The subject still leads the body block, and the context is intact.
     expect(scope.windowText).toContain("[thread history]");
     expect(scope.windowText).toContain("Re: [Contact form] Quick idea");
+  });
+
+  it("keeps context, subject and body start inside the classify tail clip", () => {
+    // Bugbot, PR #2298 round 4: emailTriggerScope budgeted context + body
+    // against 6000 chars while buildClassifyPrompt keeps only the last
+    // 4000, so a long newest message dropped [relationship], [thread
+    // history], the subject and the start of the body from the classify
+    // prompt. The whole window must fit the clip: context first, then the
+    // newest subject and start of body, markers last.
+    const context = buildEmailThreadContext(
+      [{ from: "luis@agency.example.com", snippet: "Sending the playbook." }],
+      "Luis Casas is an existing contact."
+    );
+    const scope = emailTriggerScope({
+      ...base,
+      threadContext: context,
+      bodyText: "y".repeat(EMAIL_WINDOW_TEXT_MAX),
+      weRepliedOnThread: true,
+      outreachReply: true
+    });
+    expect(scope.windowText.length).toBeLessThanOrEqual(EMAIL_CLASSIFY_WINDOW_MAX);
+    // Apply the same tail clip classify uses: the context, the newest
+    // subject and the start of the body must survive it, markers last.
+    const clipped = scope.windowText.slice(-4000);
+    expect(clipped).toContain("[relationship]");
+    expect(clipped).toContain("[thread history]");
+    expect(clipped).toContain("Re: [Contact form] Quick idea");
+    expect(clipped).toContain("yyyy");
+    expect(String(scope.windowText).trimEnd().endsWith(OUTREACH_REPLY_MARKER)).toBe(true);
+    expect(String(scope.windowText)).toContain(EMAIL_THREAD_REPLY_MARKER);
   });
 
   it("keeps the markers last, after the context and the body", () => {

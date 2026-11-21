@@ -2674,4 +2674,46 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
     expect(res.enqueued).toBe(1);
     expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger.thread_has_our_reply).toBe("no");
   });
+
+  it("counts a prior row stored with mixed-case from_email in the relationship hint", async () => {
+    // Bugbot, PR #2298 round 4: the prior row must reach the poller for
+    // the hint to count it. The DB side (stored lowercased, queried
+    // lowercased) is pinned in tests/db-email-log.test.ts; this pins the
+    // poller half: once the row is returned, a stored
+    // "Luis@Agency.example.com" still counts against the lowercase sender
+    // key, so the hint names the prior mail.
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        id: "e1",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "Luis@Agency.example.com",
+        subject: "Earlier idea",
+        body_preview: "First note.",
+        provider_message_id: "m-early",
+        created_at: "2026-11-17T10:00:00Z"
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage(
+          "t-luis",
+          "luis@agency.example.com",
+          "Re: [Contact form] Quick idea",
+          "Quick follow-up on the playbook I sent."
+        ) as never
+      )
+      .mockResolvedValueOnce(
+        gmailThread([
+          threadMsg("m1", "luis@agency.example.com", "Quick follow-up on the playbook I sent.")
+        ]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain("[relationship]");
+    expect(String(trigger.windowText)).toContain("1 prior email");
+    expect(String(trigger.windowText)).toContain("luis@agency.example.com");
+  });
 });
