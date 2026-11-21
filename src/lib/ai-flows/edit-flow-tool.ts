@@ -1,6 +1,8 @@
 /**
  * Shared core for the owner coworker's `edit_aiflow` tool, used by the
- * dashboard-chat INLINE path (src/lib/dashboard-chat/action-tools.ts) and the
+ * dashboard-chat INLINE path (src/lib/dashboard-chat/action-tools.ts), the
+ * Rowboat worker fallback path (src/app/api/rowboat/tool-call/route.ts,
+ * where the tool is named `dashboard_edit_aiflow`), and the
  * owner-over-SMS surface (both run the same inline engine).
  *
  * TWO CALLS, not one. The first call compiles the edit, diffs it against the
@@ -66,6 +68,15 @@ export type EditFlowToolDeps = {
   announce?: typeof announceFlowChange;
   /** Defaults to "rich"; the SMS and email surfaces pass "text". */
   surfaceKind?: EditSurfaceKind;
+  /**
+   * The name the model calls on this path, used in the notes the core
+   * hands back. Defaults to "edit_aiflow" (inline dashboard chat, SMS,
+   * email). The Rowboat worker path passes "dashboard_edit_aiflow": its
+   * model has no bare `edit_aiflow` tool, so a note naming the bare name
+   * would send it to a tool that does not exist there and the edit
+   * would never apply.
+   */
+  toolName?: "edit_aiflow" | "dashboard_edit_aiflow";
   editSource?: string;
   editActor?: string | null;
 };
@@ -129,6 +140,7 @@ export async function editAiFlowTool(
   const peekEdit = deps.peekEdit ?? peekPendingEdit;
   const announce = deps.announce ?? announceFlowChange;
   const surfaceKind = deps.surfaceKind ?? "rich";
+  const toolName = deps.toolName ?? "edit_aiflow";
   /* c8 ignore stop */
 
   const flows = await listFlows(businessId);
@@ -174,7 +186,7 @@ export async function editAiFlowTool(
       questions,
       flowId: flow.id,
       flowName: flow.name,
-      note: `NOTHING HAS CHANGED, and nothing is staged. Working out this change meant guessing about the points listed in questions. Ask the owner those questions in your own words, in one short message, and when they answer, call edit_aiflow again with their answers folded into the instructions. Do not guess on their behalf, and do not ask for confirmation of a change you have not described yet.`
+      note: `NOTHING HAS CHANGED, and nothing is staged. Working out this change meant guessing about the points listed in questions. Ask the owner those questions in your own words, in one short message, and when they answer, call ${toolName} again with their answers folded into the instructions. Do not guess on their behalf, and do not ask for confirmation of a change you have not described yet.`
     };
   }
 
@@ -243,7 +255,7 @@ export async function editAiFlowTool(
     risk,
     summary: diff.summary,
     note:
-      `NOTHING HAS CHANGED YET. Read the summary above back to the owner in your own plain words, including any exact new wording, and ask them to confirm. Only if they clearly say yes, call edit_aiflow again with the SAME flow and instructions plus confirmationToken "${staged.token}". If they say no, or say anything ambiguous, do not call it again and tell them nothing was changed. The staged change expires on its own; never claim it was applied.`
+      `NOTHING HAS CHANGED YET. Read the summary above back to the owner in your own plain words, including any exact new wording, and ask them to confirm. Only if they clearly say yes, call ${toolName} again with the SAME flow and instructions plus confirmationToken "${staged.token}". If they say no, or say anything ambiguous, do not call it again and tell them nothing was changed. The staged change expires on its own; never claim it was applied.`
   };
 }
 

@@ -5,6 +5,7 @@ import { NextResponse } from "next/server";
 import { resolveRowboatWebhookClaims } from "@/lib/rowboat/webhook-jwt";
 import { resolveBusinessIdForRowboatProject } from "@/lib/db/vps-gateway-tokens";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
+import { checkInFlightChatJobEditGate } from "@/lib/db/dashboard-chat-jobs";
 import {
   createSignupPaymentLink,
   findUnpaidSignupByContact
@@ -84,6 +85,8 @@ import {
   runAiFlowTool,
   runAiflowToolArgsSchema
 } from "@/lib/ai-flows/manual-run-tool";
+import { editAiFlowTool, editAiflowToolArgsSchema } from "@/lib/ai-flows/edit-flow-tool";
+import { undoAiFlowEditTool, undoAiflowToolArgsSchema } from "@/lib/ai-flows/undo-flow-tool";
 import {
   startAiFlowForContactTool,
   startAiflowForContactArgsSchema
@@ -522,6 +525,38 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
       return await runAiFlowTool(businessId, parsed.data);
+    }
+    // Edit-automations tools (dashboard_ names only, see TOOL_GATES): the
+    // SAME cores as the inline dashboard path, so the Rowboat fallback path
+    // stages, confirms, applies, versions, and undoes edits byte-identically.
+    // editSource "ai_edit_dashboard" is the dashboard-chat surface, which
+    // also selects the step-patch compile mode in the shared core; the
+    // worker IS the dashboard chat fallback, so it edits as that surface.
+    // Actor is null: the Rowboat webhook carries no caller identity (same
+    // as the custom-table deps above). surfaceKind stays the "rich" default:
+    // the owner reads the reply in dashboard chat, where they can see the
+    // automation, so a wording change and a behavior change are both
+    // approvable here, unlike the text surfaces.
+    case "edit_aiflow": {
+      const parsed = editAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await editAiFlowTool(businessId, parsed.data, {
+        toolName: "dashboard_edit_aiflow",
+        editSource: "ai_edit_dashboard",
+        editActor: null
+      });
+    }
+    case "undo_aiflow_edit": {
+      const parsed = undoAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await undoAiFlowEditTool(businessId, parsed.data, {
+        editSource: "ai_edit_dashboard",
+        editActor: null
+      });
     }
     // Custom tables (dashboard_ names only, see TOOL_GATES). Same cores as
     // the inline dashboard path, so the fallback resolves tables, refuses,
@@ -1091,6 +1126,51 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
   }
 }
 
+/**
+ * What the model is told when an edit/undo tool is disabled. The generic
+ * tool_disabled line says "tell them plainly", but an edit refusal needs
+ * the two facts in the reply itself: the edit did not go through and was
+ * not applied, and the next step (the dashboard editor, or the toggle).
+ * Never a "platform limitation": the toggle is the owner's own setting.
+ */
+const EDIT_TOOL_DISABLED_MESSAGE =
+  "The edit did not go through and was not applied: the owner turned off " +
+  "Settings → Coworker tools → Edit automations. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or turn " +
+  "the toggle back on.";
+
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * turn's initiator may not use it. Same honest shape as the toggle-off
+ * refusal (the edit did not go through, was not applied, next step),
+ * with the real reason instead: the inline path offers these tools only
+ * when editAiflowEnabled && canManageAiflows, and the dashboard chat
+ * job for this turn was started by a teammate without the
+ * manage_aiflows role. Never a "platform limitation": the role bar is
+ * the same one /api/aiflows/[id] enforces.
+ */
+const EDIT_TOOL_ROLE_MESSAGE =
+  "The edit did not go through and was not applied: editing automations " +
+  "from dashboard chat needs a manager or owner role, and this chat was " +
+  "started by a teammate without that access. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or " +
+  "ask a manager or the owner to make it.";
+
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * in-flight job lookup could not confirm the turn may use it: no job, a
+ * NULL bit, several jobs in flight, a stale claim, or a read error.
+ * Same honest shape as the role refusal (the edit did not go through,
+ * was not applied, next step), but it claims no missing role: none of
+ * these reasons says anything about who started the chat, so the next
+ * step is to try again, not to find a manager.
+ */
+const EDIT_TOOL_UNCONFIRMED_MESSAGE =
+  "The edit did not go through and was not applied: I couldn't confirm " +
+  "permission for this chat, so I can't tell whether editing automations " +
+  "is allowed from here. Please try again, and if it keeps happening, " +
+  "make the change directly at /dashboard/aiflows.";
+
 export async function POST(request: Request) {
   const jwt = request.headers.get("x-signature-jwt") ?? "";
   const claims = await resolveRowboatWebhookClaims(jwt);
@@ -1154,8 +1234,40 @@ export async function POST(request: Request) {
       ok: false,
       detail: "tool_disabled",
       message:
-        "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
+        name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit"
+          ? EDIT_TOOL_DISABLED_MESSAGE
+          : "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
     });
+  }
+
+  // Role bar for the two dashboard edit tools (PR #2302 rework round 1,
+  // reason split round 4): the toggle above is only half the inline gate.
+  // Inline offers edit_aiflow / undo_aiflow_edit only when
+  // editAiflowEnabled && canManageAiflows, so the worker path must refuse
+  // a turn whose initiating caller lacks manage_aiflows, even with the
+  // toggle on. The bit lives on the in-flight dashboard chat job
+  // (snapshotted at enqueue from callerRole); the webhook carries no
+  // caller identity and no job id, so the lookup resolves the live job
+  // by business. Fail closed: no job, a NULL bit, or an ambiguous lookup
+  // all refuse. Toggle-off still refuses above, before this check runs.
+  // Only a false bit gets the role copy: the other refusals say nothing
+  // about who started the chat, so they get honest fail-closed copy
+  // ("couldn't confirm permission, please try again") instead.
+  if (name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit") {
+    const gate = await checkInFlightChatJobEditGate(businessId);
+    if (!gate.allowed) {
+      logger.info("rowboat/tool-call: edit tool refused", {
+        businessId,
+        tool: name,
+        reason: gate.reason
+      });
+      return NextResponse.json({
+        ok: false,
+        detail: "tool_disabled",
+        message:
+          gate.reason === "role" ? EDIT_TOOL_ROLE_MESSAGE : EDIT_TOOL_UNCONFIRMED_MESSAGE
+      });
+    }
   }
 
   try {

@@ -650,6 +650,50 @@ describe("editAiFlowTool: applying (second call)", () => {
   });
 });
 
+describe("editAiFlowTool: the tool name in the notes follows the calling path", () => {
+  it("the worker path names dashboard_edit_aiflow in the staged note, never the bare name", async () => {
+    const res = await editAiFlowTool(BIZ, ARGS, happyDeps({ toolName: "dashboard_edit_aiflow" }));
+    expect(res.ok).toBe(true);
+    if (res.ok && "confirmationToken" in res) {
+      expect(res.note).toContain("call dashboard_edit_aiflow again");
+      expect(res.note).not.toContain("call edit_aiflow again");
+    } else {
+      throw new Error("expected a staged result");
+    }
+  });
+
+  it("the worker path names dashboard_edit_aiflow in the open-questions note too", async () => {
+    const deps = happyDeps({
+      toolName: "dashboard_edit_aiflow",
+      compileEdit: vi.fn(async () => ({
+        ok: true as const,
+        definition: EDITED,
+        warnings: [],
+        questions: ["Which teammate should it text?"]
+      }))
+    });
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res.ok).toBe(true);
+    if (res.ok && "questions" in res) {
+      expect(res.note).toContain("call dashboard_edit_aiflow again");
+      expect(res.note).not.toContain("call edit_aiflow again");
+    } else {
+      throw new Error("expected an open-questions result");
+    }
+  });
+
+  it("the inline path keeps the bare edit_aiflow name by default", async () => {
+    const res = await editAiFlowTool(BIZ, ARGS, happyDeps());
+    expect(res.ok).toBe(true);
+    if (res.ok && "confirmationToken" in res) {
+      expect(res.note).toContain("call edit_aiflow again");
+      expect(res.note).not.toContain("call dashboard_edit_aiflow again");
+    } else {
+      throw new Error("expected a staged result");
+    }
+  });
+});
+
 describe("editAiflowToolArgsSchema", () => {
   it("requires flow + instructions, bounds newName and the token", () => {
     expect(editAiflowToolArgsSchema.safeParse(ARGS).success).toBe(true);

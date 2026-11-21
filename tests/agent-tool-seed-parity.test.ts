@@ -69,10 +69,13 @@ const DASHBOARD_NAME_MAP: Record<string, string[] | null> = {
     "dashboard_custom_table_delete",
     "dashboard_custom_table_restore"
   ],
-  // Inline-only by design (same posture as create_aiflow, which the seed
-  // never carries): edits run the platform compile pipeline, which the
-  // Rowboat worker fallback cannot host.
-  edit_aiflow: null,
+  // Edit-automations parity with the inline dashboard path (PR: Amy
+  // backup-worker fixes). The worker fallback stages and applies edits
+  // through the SAME edit-flow-tool.ts core, so both names share the single
+  // edit_aiflow toggle. Gating on the worker path is toggle-only: the
+  // Rowboat webhook carries no caller identity, so the inline path's
+  // manage_aiflows role bar cannot be enforced there.
+  edit_aiflow: ["dashboard_edit_aiflow", "dashboard_undo_aiflow_edit"],
   // INLINE-ONLY by design: the dashboard settings-mutation tool is declared
   // only where the authed caller's manage_settings role is verified per turn
   // (the inline Gemini path). The Rowboat OwnerCoworker fallback carries no
