@@ -746,6 +746,11 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // A phone number or listing stats before the city are not a street:
     // the street name must close with a street-type word.
     expect(streetAddressInText("Call 602 555 1234, Phoenix, AZ 85004.")).toBe("");
+    // A phone-number run before a real street must not swallow it: the
+    // house number cannot sit inside the run, so the street still reads.
+    expect(
+      streetAddressInText("Call 602 555 1234 about 123 Main St, Phoenix, AZ 85004")
+    ).toBe("123 Main St, Phoenix, AZ 85004");
     expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("2 bed 1 bath, 1,400 sq ft, Phoenix, AZ 85004.")).toBe("");
@@ -762,6 +767,84 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // The other Spanish prefixes still match in either case.
     expect(streetAddressInText("4821 E calle Ventura, Phoenix, AZ 85018.")).toBe(
       "4821 E calle Ventura, Phoenix, AZ 85018"
+    );
+  });
+
+  it("does not let a phone-number run before the street become the house number", () => {
+    // The phone run is stripped before matching, so the digit groups in it
+    // can never read as the house number, whatever separators it uses.
+    // Suffix pattern: a real street after the phone still reads.
+    expect(streetAddressInText("Call 602 555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602-555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602.555.1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call +1 (602) 555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    // No house number after the phone run: nothing to return, never a
+    // phone digit group dressed up as a street.
+    expect(streetAddressInText("Call 602 555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 602  555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    // Prefix pattern: the same phone shapes before each Spanish prefix.
+    expect(streetAddressInText("Call 602 555 1234 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
+      "123 Calle Ventura, Phoenix, AZ 85004"
+    );
+    expect(
+      streetAddressInText("Call 602-555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+    ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
+    expect(streetAddressInText("Call 602 555 1234 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
+      "123 Camino Ventura, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602 555 1234 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
+      "123 Via Del Sol, Phoenix, AZ 85004"
+    );
+    expect(
+      streetAddressInText("Call +1 (602) 555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+    ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
+    expect(streetAddressInText("Call 602  555 1234 Calle Ventura, Phoenix, AZ 85004")).toBe("");
+  });
+
+  it("does not strip a lot or unit number as a phone number", () => {
+    // A bare "3 digits, space, 4 digits" is not a phone number: the space
+    // separated 7-digit form only counts with a dot or dash separator, or
+    // with no separator at all. A leading lot, unit, or suite number must
+    // never be stripped, and never read as the house number either: the
+    // house number is the last digit group before the street name.
+    expect(streetAddressInText("Lot 123 4567 E Calle Ventura, Phoenix, AZ 85018")).toBe(
+      "4567 E Calle Ventura, Phoenix, AZ 85018"
+    );
+    expect(streetAddressInText("Unit 205 1234 Main St, Phoenix, AZ 85004")).toBe(
+      "1234 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Suite 101 4521 W Main St, Phoenix, AZ 85004")).toBe(
+      "4521 W Main St, Phoenix, AZ 85004"
+    );
+    // "call 555 1234 Main St": 555 is a leading number, not a phone run,
+    // so 1234 reads as the house number.
+    expect(streetAddressInText("call 555 1234 Main St, Phoenix, AZ 85004")).toBe(
+      "1234 Main St, Phoenix, AZ 85004"
+    );
+    // A bare 7-digit number with a dot or dash separator, or none, is
+    // still stripped as a phone run, so no street reads from it.
+    expect(streetAddressInText("Call 555-1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 555.1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 5551234 Main St, Phoenix, AZ 85004")).toBe("");
+    // A full 10-digit run still strips, whatever separators it uses,
+    // including no separator and a double space.
+    expect(streetAddressInText("Call 6025551234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602  555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    // Numbered street names still match after a phone run.
+    expect(streetAddressInText("Call 602 555 1234 123 7th Ave, Phoenix, AZ 85004")).toBe(
+      "123 7th Ave, Phoenix, AZ 85004"
     );
   });
 

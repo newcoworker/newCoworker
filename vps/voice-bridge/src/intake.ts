@@ -612,24 +612,49 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
  * an English word ("2 via Zillow"), so it only counts capitalized; the
  * other Spanish prefixes match in either case. The two branches live in
  * separate patterns because the prefix branch must stay case-sensitive
- * for Via while the suffix branch stays case-insensitive.
+ * for Via while the suffix branch stays case-insensitive. Phone-number
+ * runs are replaced with a space before matching, so no digit group in
+ * a phone number can read as the house number, whatever separators the
+ * number uses ("602 555 1234", "602-555-1234", "+1 (602) 555-1234").
+ * The street name still cannot span a digit-group boundary, so "Call
+ * 602 555 1234 about 123 Main St, Phoenix, AZ 85004" still reads the
+ * street. The house number is the last digit group before the street
+ * name, so a lot or unit number ahead of it ("Lot 123 4567 E Calle
+ * Ventura", "Unit 205 1234 Main St") never reads as the house number.
  * Returns the matched address, or "" when the text carries none.
  */
 const STREET_SUFFIX_WORD =
   "St|Street|Ave|Avenue|Blvd|Boulevard|Cir|Circle|Ct|Court|Dr|Drive|Hwy|Highway|Ln|Lane|Pl|Place|Pkwy|Parkway|Rd|Road|Sq|Square|Ter|Terrace|Trl|Trail|Way|Aly|Alley|Plz|Plaza";
 const STREET_TYPE_PREFIX_WORD = "[Cc]alle|[Aa]venida|[Cc]amino|Via";
 
+/**
+ * A phone-number run, in two forms. The full ten-digit form needs its
+ * area code (parenthesised or bare) and an optional +1, with spaces, dots,
+ * or dashes between the groups, any run of them, so "602  555 1234" counts
+ * too. The bare seven-digit form counts only with a dot or dash separator,
+ * or with no separator at all, never with a plain space: "123 4567" is a
+ * lot number plus a house number, not a phone number, and stripping it
+ * would lose the street. The groups are guarded on both sides so a longer
+ * digit run never matches in part.
+ */
+const BRIEFING_PHONE_RE =
+  /(?<!\d)(?:(?:\+?1[\s.-]*)?(?:\(\d{3}\)|\d{3})[\s.-]*\d{3}[\s.-]*\d{4}|\d{3}[.-]\d{4}|\d{7})(?!\d)/g;
+
 const BRIEFING_STREET_SUFFIX_RE = new RegExp(
-  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
+  `\\b\\d{1,6}\\s+(?!\\d+\\s)(?:[NSEW]\\s+)?(?:(?!\\d+\\s+\\d)[A-Za-z0-9 .'-])+?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
   "i"
 );
 
 const BRIEFING_STREET_PREFIX_RE = new RegExp(
-  `\\b\\d{1,6}\\s+(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
+  `\\b\\d{1,6}\\s+(?!\\d+\\s)(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+(?:(?!\\d+\\s+\\d)[A-Za-z0-9 .'-])+?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
 );
 
 export function streetAddressInText(text: string): string {
-  const matches = [text.match(BRIEFING_STREET_SUFFIX_RE), text.match(BRIEFING_STREET_PREFIX_RE)]
+  const withoutPhones = text.replace(BRIEFING_PHONE_RE, " ");
+  const matches = [
+    withoutPhones.match(BRIEFING_STREET_SUFFIX_RE),
+    withoutPhones.match(BRIEFING_STREET_PREFIX_RE)
+  ]
     .filter((match): match is RegExpMatchArray => match !== null)
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
   return matches.length > 0 ? matches[0][0].trim() : "";
