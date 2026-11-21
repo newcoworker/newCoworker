@@ -4,7 +4,11 @@
  * without pulling the @google/genai-coupled bridge module.
  */
 import { currentDateTimeLine } from "./datetime-line.js";
-import { applyStandardLeadHeader } from "./lead-alert-header.js";
+import {
+  applyStandardLeadHeader,
+  isCoarsePostalAddress,
+  isPlaceholderAddress
+} from "./lead-alert-header.js";
 import { guardOwnerFacingAlertText } from "./owner-alert-text.js";
 import {
   END_CALL_STAY_SILENT,
@@ -20,6 +24,8 @@ import {
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
+  canonicalizeLeadSourceMentions,
+  canonicalLeadSourceName,
   leadSourceSpeechInstruction
 } from "./public-lead-source.js";
 
@@ -274,8 +280,13 @@ export function intakeSystemInstruction(
   // The persona and the briefing are what this call will say. Rewrite them
   // before either is quoted, and keep one never-say line for the model.
   // The stored note the owner reads is unchanged. This copy is the model's.
+  // A garbled source in the briefing ("RealRealEstateAgents com") is
+  // canonicalized first, so the model hears the site name and never repeats
+  // the garble into a capture or a note.
   const personaSources = applyLeadFacingSourceNames(persona ?? "");
-  const contextSources = applyLeadFacingSourceNames(contextNote ?? "");
+  const contextSources = applyLeadFacingSourceNames(
+    canonicalizeLeadSourceMentions(contextNote ?? "")
+  );
   const sourceInstruction = leadSourceSpeechInstruction([
     ...personaSources.mentions,
     ...contextSources.mentions
@@ -315,6 +326,12 @@ export function intakeSystemInstruction(
         : `When you have what you need, let them know someone from ${businessName} will call them back shortly about their home, thank them, and wrap up.`
     );
   }
+  // An unknown address must stay unknown: the model fills the gap with a
+  // placeholder ("the area") when nothing tells it otherwise, and the owner
+  // summary then prints "Address: the area". Leave the field out instead.
+  lines.push(
+    "If you do not know the property address, leave it out of `capture_lead`: never write a guess or a placeholder such as \"the area\" in its place."
+  );
   // Every intake branch gets the home-value rule: the question arrives on
   // both live-transfer and outbound calls, and a pivot to appraiser timing
   // without a capture is how the owner never hears about it (call 486375c4).
@@ -585,6 +602,64 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
 }
 
 /**
+ * A street address inside referral or briefing text: a house number, a
+ * street name, then city, state, and ZIP. The full tail is required so a
+ * price, a phone number, or a bare city can never read as a street. The
+ * street name must close with a street-type word (St, Ave, Rd, ...), so a
+ * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
+ * "1,800 sqft") can never match. Spanish street names open with the type
+ * word instead ("4821 E Calle Ventura"), so those count too. Via is also
+ * an English word ("2 via Zillow"), so it only counts capitalized; the
+ * other Spanish prefixes match in either case. The two branches live in
+ * separate patterns because the prefix branch must stay case-sensitive
+ * for Via while the suffix branch stays case-insensitive.
+ * Returns the matched address, or "" when the text carries none.
+ */
+const STREET_SUFFIX_WORD =
+  "St|Street|Ave|Avenue|Blvd|Boulevard|Cir|Circle|Ct|Court|Dr|Drive|Hwy|Highway|Ln|Lane|Pl|Place|Pkwy|Parkway|Rd|Road|Sq|Square|Ter|Terrace|Trl|Trail|Way|Aly|Alley|Plz|Plaza";
+const STREET_TYPE_PREFIX_WORD = "[Cc]alle|[Aa]venida|[Cc]amino|Via";
+
+const BRIEFING_STREET_SUFFIX_RE = new RegExp(
+  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
+  "i"
+);
+
+const BRIEFING_STREET_PREFIX_RE = new RegExp(
+  `\\b\\d{1,6}\\s+(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
+);
+
+export function streetAddressInText(text: string): string {
+  const matches = [text.match(BRIEFING_STREET_SUFFIX_RE), text.match(BRIEFING_STREET_PREFIX_RE)]
+    .filter((match): match is RegExpMatchArray => match !== null)
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  return matches.length > 0 ? matches[0][0].trim() : "";
+}
+
+/** Insert an Address line after the Lead type line, or after the first line when there is none. */
+function insertAddressLine(body: string, street: string): string {
+  const lines = body.split("\n");
+  const typeIdx = lines.findIndex((line) => /^lead type\s*:/i.test(line.trim()));
+  lines.splice(typeIdx >= 0 ? typeIdx + 1 : 1, 0, `Address: ${street}`);
+  return lines.join("\n");
+}
+
+/**
+ * Fill or repair the Address line with a full street from the briefing.
+ * No Address line: insert one after the Lead type line. A coarse one
+ * (city and ZIP only, from the run vars): replace it with the street. A
+ * real street stays: the capture and the run vars outrank the briefing.
+ */
+function replaceCoarseAddressLine(body: string, street: string): string {
+  const lines = body.split("\n");
+  const addressIdx = lines.findIndex((line) => /^address\s*:/i.test(line.trim()));
+  if (addressIdx < 0) return insertAddressLine(body, street);
+  const current = lines[addressIdx].replace(/^address\s*:/i, "").trim();
+  if (!isCoarsePostalAddress(current)) return body;
+  lines[addressIdx] = `Address: ${street}`;
+  return lines.join("\n");
+}
+
+/**
  * Build the owner-facing SMS body for a completed intake call: a short header,
  * what the platform already knew about the lead, the structured captured
  * fields, the flow's briefing, and the transcript. Truncated to `maxChars`
@@ -687,22 +762,34 @@ export function composeIntakeLeadSms(input: {
   }
   const knownEmail = input.known?.email?.trim() ?? "";
   if (knownEmail) lines.push(`Lead email: ${knownEmail}`);
+  // A garbled source files as "RealRealEstateAgents com"; the line shows
+  // the canonical site instead. Clean values pass through unchanged.
   const knownSource = input.known?.leadSource?.trim() ?? "";
-  if (knownSource) lines.push(`Lead source: ${knownSource}`);
+  if (knownSource) lines.push(`Lead source: ${canonicalLeadSourceName(knownSource)}`);
   // Render known fields first in a stable order, then any custom captured
   // fields (capture_lead honors the chain's ai_takeover.capture_fields, so the
   // SMS must surface whatever the AI stored, not just the standard five).
+  // An address that only says the street is unknown ("the area") renders
+  // nothing: the line is left out, and the referral fallback below may
+  // still supply a real street.
+  const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
   const rendered = new Set<string>();
   for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
     const v = input.lead[key];
     if (typeof v === "string" && v.trim()) {
+      if (isAddressKey(key) && isPlaceholderAddress(v)) {
+        rendered.add(key);
+        continue;
+      }
       lines.push(`${fieldLabel(key)}: ${v.trim()}`);
       rendered.add(key);
     }
   }
   for (const [key, v] of Object.entries(input.lead)) {
     if (rendered.has(key)) continue;
-    if (typeof v === "string" && v.trim()) lines.push(`${fieldLabel(key)}: ${v.trim()}`);
+    if (typeof v !== "string" || !v.trim()) continue;
+    if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
+    lines.push(`${fieldLabel(key)}: ${v.trim()}`);
   }
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
@@ -712,7 +799,10 @@ export function composeIntakeLeadSms(input: {
   // so rendering it there would push prompt language into an owner SMS that
   // is otherwise unchanged by this feature (Bugbot, PR #1600).
   const note = outbound ? input.flowContextNote?.trim() ?? "" : "";
-  if (note) lines.push(`Call briefing: ${note}`);
+  // The briefing renders as the flow wrote it, with one exception: a
+  // garbled source name inside it is canonicalized, so the owner never
+  // reads "RealRealEstateAgents com" where the flow meant the site.
+  if (note) lines.push(`Call briefing: ${canonicalizeLeadSourceMentions(note)}`);
   if (input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
@@ -721,9 +811,21 @@ export function composeIntakeLeadSms(input: {
   }
   const text = lines.join("\n");
   const headed = input.runVars !== undefined ? applyStandardLeadHeader(text, input.runVars) : text;
+  // The referral text often carries the street the call never captured
+  // (the flow briefed the call with it). When neither the capture nor the
+  // run vars supplied a real address, use the one from the briefing, which
+  // is outbound-only for the same reason the briefing line is. The capture
+  // and the run vars both outrank it: this only fills a missing line, or
+  // replaces a coarse one (city and ZIP) that the header stamped from the
+  // run vars.
+  let withBriefingAddress = headed;
+  if (outbound) {
+    const street = streetAddressInText(input.flowContextNote ?? "");
+    if (street) withBriefingAddress = replaceCoarseAddressLine(withBriefingAddress, street);
+  }
   // A captured field or briefing can still hold a flow reason code. Replace
   // it before the length cap so a sliced token cannot leak through.
-  const guarded = guardOwnerFacingAlertText(headed);
+  const guarded = guardOwnerFacingAlertText(withBriefingAddress);
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;

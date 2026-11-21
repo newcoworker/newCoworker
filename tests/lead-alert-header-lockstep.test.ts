@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { applyStandardLeadHeader as shared } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
-import { applyStandardLeadHeader as bridge } from "../vps/voice-bridge/src/lead-alert-header";
+import {
+  applyStandardLeadHeader as shared,
+  isPlaceholderAddress as sharedIsPlaceholder
+} from "../supabase/functions/_shared/ai_flows/lead_alert_header";
+import {
+  applyStandardLeadHeader as bridge,
+  isPlaceholderAddress as bridgeIsPlaceholder
+} from "../vps/voice-bridge/src/lead-alert-header";
 
 const FIXTURES: {
   body: string;
@@ -20,6 +26,18 @@ const FIXTURES: {
     vars: { property_address: "3075 East Agritopia Loop North, Gilbert AZ 85296" }
   },
   { body: "Address: none", vars: {} },
+  // A placeholder address is no address: dropped when the run has none,
+  // replaced when it has a street.
+  { body: "Address: the area\n\nHello", vars: {} },
+  {
+    body: "Address: the area",
+    vars: { lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+  },
+  { body: "New lead", vars: { lead_address: "the area" } },
+  // A garbled source is canonicalized on the Source extra and on a line
+  // the template already printed.
+  { body: "Hello", vars: { web_source: "RealRealEstateAgents com" }, extra: ["source"] },
+  { body: "Lead source: RealRealEstateAgents com\nHello", vars: {} },
   {
     body: "Address: Florence, AZ 85132\n\nHello",
     vars: { lead_address: "12357 N Hohokam Rd, Florence, AZ 85132" }
@@ -57,6 +75,12 @@ describe("voice-bridge lead alert header lockstep", () => {
       expect(fn("New lead", { lead_phone: "+14805550123" }, { omitUnknownLeadType: true })).toBe(
         "Lead type: Unknown\nNew lead"
       );
+    }
+  });
+
+  it("agrees on which addresses are placeholders in both copies", () => {
+    for (const value of ["the area", "in the area", "none", "", "72 Farnsworth Drive"]) {
+      expect(bridgeIsPlaceholder(value)).toBe(sharedIsPlaceholder(value));
     }
   });
 });
