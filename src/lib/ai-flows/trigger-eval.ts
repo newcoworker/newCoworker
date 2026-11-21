@@ -293,6 +293,8 @@ export function buildEmailThreadContext(
 export function formatRelationshipHint(args: {
   senderEmail: string;
   contactName?: string | null;
+  /** True when a contacts row exists even if it has no display name. */
+  hasContact?: boolean;
   priorCount: number;
   lastDate?: string | null;
 }): string {
@@ -301,12 +303,13 @@ export function formatRelationshipHint(args: {
   const name = (args.contactName ?? "").trim();
   const last = (args.lastDate ?? "").slice(0, 10);
   const lastPart = last ? `, most recent ${last}` : "";
-  if (name) {
+  if (name || args.hasContact) {
     const countPart =
       args.priorCount > 0
         ? ` with ${args.priorCount} prior email${args.priorCount === 1 ? "" : "s"}${lastPart}`
         : "";
-    return `${name} (${email}) is an existing contact${countPart}. Treat this as a message from someone we already work with, not a first contact.`;
+    const who = name ? `${name} (${email})` : email;
+    return `${who} is an existing contact${countPart}. Treat this as a message from someone we already work with, not a first contact.`;
   }
   if (args.priorCount <= 0) return "";
   return (

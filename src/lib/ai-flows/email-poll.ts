@@ -331,6 +331,7 @@ type GraphMessage = {
   from?: { emailAddress?: { address?: string } };
   body?: { contentType?: string; content?: string };
   receivedDateTime?: string;
+  isDraft?: boolean;
 };
 
 async function fetchMicrosoftMessages(
@@ -605,6 +606,9 @@ export async function fetchEmailThreadHistory(
       let hasOurSentReply = false;
       for (const m of d?.messages ?? []) {
         const id = typeof m.id === "string" ? m.id : "";
+        // A draft is unsent: it is not a turn in the thread, and it must
+        // not set hasOurSentReply or appear in prior as "us".
+        if ((m.labelIds ?? []).includes("DRAFT")) continue;
         const from = parseFromAddress(gmailHeader(m.payload?.headers, "From"));
         // SENT is the provider's own word for "from this mailbox", which
         // catches a send-as alias on an unrelated domain that no address
@@ -630,15 +634,18 @@ export async function fetchEmailThreadHistory(
       // Gmail returns the thread oldest first; keep the newest prior lines.
       return { prior: prior.slice(-EMAIL_THREAD_PRIOR_MAX), hasOurSentReply };
     }
-    // Newest first from the provider, reversed below so the context reads
-    // oldest first. $top 50 bounds the scan: a sent reply older than the 50
-    // newest messages is missed, and the email_log signal still applies.
+    // Graph requires every $orderby property to also appear in $filter,
+    // so a conversationId-only filter cannot order by receivedDateTime:
+    // the request would 400 with InefficientFilter and the catch below
+    // would return an empty history, silently dropping sent-reply
+    // detection and thread context for Outlook tenants. No $orderby:
+    // sort by receivedDateTime in code instead. $top 50 bounds the scan;
+    // the email_log signal still applies for anything older than that.
     const conv = threadId.trim().replace(/'/g, "''");
     const params =
       `$filter=${encodeURIComponent(`conversationId eq '${conv}'`)}` +
-      `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
       `&$top=50` +
-      `&$select=id,subject,from,body,receivedDateTime`;
+      `&$select=id,subject,from,body,receivedDateTime,isDraft`;
     const res = await workspaceProxyForBusiness(businessId, link, {
       endpoint: `/v1.0/me/messages?${params}`,
       method: "GET"
@@ -649,6 +656,9 @@ export async function fetchEmailThreadHistory(
     let hasOurSentReply = false;
     for (const r of d?.value ?? []) {
       const id = typeof r.id === "string" ? r.id : "";
+      // A draft is unsent: it is not a turn in the thread, and it must
+      // not set hasOurSentReply or appear in prior as "us".
+      if (r.isDraft) continue;
       const from = r.from?.emailAddress?.address ?? "";
       const ours = isOwnOutboundSender(from, accountEmail, tenantDomain);
       if (ours) hasOurSentReply = true;
@@ -666,7 +676,11 @@ export async function fetchEmailThreadHistory(
         ...(ours ? { ours: true } : {})
       });
     }
-    prior.reverse();
+    // No $orderby on the request, so the provider returns no guaranteed
+    // order: sort oldest first by receivedDateTime, so the newest prior
+    // turns survive the slice below. Messages with no date sort first;
+    // they are still context.
+    prior.sort((a, b) => (Date.parse(a.date ?? "") || 0) - (Date.parse(b.date ?? "") || 0));
     return { prior: prior.slice(-EMAIL_THREAD_PRIOR_MAX), hasOurSentReply };
   } catch (e) {
     console.error("fetchEmailThreadHistory", e instanceof Error ? e.message : String(e));
@@ -1005,6 +1019,7 @@ export async function pollEmailTriggers(
         const relationship = formatRelationshipHint({
           senderEmail: msg.fromEmail,
           contactName: contact?.displayName ?? null,
+          hasContact: Boolean(contact),
           priorCount: senderLogRows.length,
           lastDate: senderLogRows[0]?.created_at ?? null
         });

@@ -974,6 +974,30 @@ describe("formatRelationshipHint", () => {
     ).toContain("is an existing contact.");
   });
 
+  it("still names an existing contact when the contacts row has no name", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: null,
+        hasContact: true,
+        priorCount: 0
+      })
+    ).toBe(
+      "luis@agency.example.com is an existing contact. Treat this as a message from someone we already work with, not a first contact."
+    );
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: null,
+        hasContact: true,
+        priorCount: 3,
+        lastDate: "2026-11-19T15:02:00Z"
+      })
+    ).toBe(
+      "luis@agency.example.com is an existing contact with 3 prior emails, most recent 2026-11-19. Treat this as a message from someone we already work with, not a first contact."
+    );
+  });
+
   it("counts prior correspondence when there is no contacts row", () => {
     expect(
       formatRelationshipHint({
