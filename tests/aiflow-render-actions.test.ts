@@ -20,6 +20,11 @@ import {
   capForEachList,
   waitForForEachLinks,
   FOREACH_LINK_APPEAR_MS,
+  waitForForEachListSettled,
+  formatForEachWaitNote,
+  FOREACH_LINK_STEADY_MS,
+  FOREACH_LINK_STEADY_POLL_MS,
+  FOREACH_LIST_WAIT_REDEPLOY_NOTE,
   optionalTargetPresent,
   CLICK_TEXT_APPEAR_MS,
   isHomeLightContactBrowse,
@@ -837,21 +842,169 @@ describe("waitForForEachLinks", () => {
 
   it("the sweep waits before it snapshots the list", () => {
     // server.mjs calls app.listen at import time and exports nothing, so the
-    // wiring is pinned by source, like the dry-run structural test below:
-    // performForEach must wait for the rows BEFORE the querySelectorAll that
-    // collects them, never after.
+    // wiring is pinned by source, like the dry-run structural test below.
+    // Two waits, one budget: the forEachLink branch in respondWithActions
+    // waits at the TOP of the branch (before its first snapshot/count), and
+    // performForEach waits again as a fallback for any other entry, so the
+    // querySelectorAll that collects the rows never runs on an un-waited
+    // page. The branch threads its outcome into performForEach so the wait
+    // runs once on the real path.
     const server = readFileSync(
       new URL("../vps/aiflow-render/server.mjs", import.meta.url),
       "utf8"
     );
-    const start = server.indexOf("async function performForEach(");
-    expect(start).toBeGreaterThan(-1);
-    const body = server.slice(start, server.indexOf("\nasync function", start + 10));
-    const waitAt = body.indexOf("waitForForEachLinks(page, forEachLink)");
-    const snapshotAt = body.indexOf("page.evaluate(");
-    expect(waitAt).toBeGreaterThan(-1);
+    const performStart = server.indexOf("async function performForEach(");
+    expect(performStart).toBeGreaterThan(-1);
+    const performBody = server.slice(performStart, server.indexOf("\nasync function", performStart + 10));
+    const performWaitAt = performBody.indexOf("waitForForEachListSettled(page, forEachLink)");
+    const snapshotAt = performBody.indexOf("page.evaluate(");
+    expect(performWaitAt).toBeGreaterThan(-1);
     expect(snapshotAt).toBeGreaterThan(-1);
-    expect(waitAt).toBeLessThan(snapshotAt);
+    expect(performWaitAt).toBeLessThan(snapshotAt);
+
+    const branchStart = server.indexOf("if (forEachLink) {");
+    expect(branchStart).toBeGreaterThan(-1);
+    const branchBody = server.slice(branchStart, server.indexOf("const fe = await performForEach", branchStart));
+    const branchWaitAt = branchBody.indexOf("waitForForEachListSettled(page, forEachLink)");
+    const dismissAt = branchBody.indexOf("dismissBlockingOverlays(page)");
+    const shotAt = branchBody.indexOf("captureScreenshot(page)");
+    expect(branchWaitAt).toBeGreaterThan(-1);
+    expect(branchWaitAt).toBeLessThan(dismissAt);
+    expect(branchWaitAt).toBeLessThan(shotAt);
+    expect(server).toContain(
+      "performForEach(page, forEachLink, actions, forEachMatch, listWait)"
+    );
+  });
+});
+
+/**
+ * forEachLink steady-row wait (rework of the 2026-11-18 fix, NCPO review):
+ * waiting for the FIRST row only proves the list STARTED hydrating. A React
+ * InfiniteList appends rows in batches as chunks arrive, so snapshotting the
+ * moment the first row attaches can still count a partially-hydrated list
+ * (5 of 25). The sweep must also wait until the row count stops growing,
+ * under ONE overall budget shared by both waits, and record the outcome so
+ * a 0-card result is distinguishable from a wait timeout in later debugging.
+ */
+describe("waitForForEachListSettled", () => {
+  const SEL = 'section[data-sentry-component="InfiniteList"] a.clickable-card';
+  // Test seam: tiny steady windows so cases do not pay the production 1s
+  // stability window each. Production callers omit opts and get the defaults.
+  const FAST = { steadyMs: 60, pollMs: 10 };
+
+  function settledStubPage(opts: {
+    attached: boolean;
+    counts: number[];
+    countThrowsAt?: number;
+  }) {
+    let countCalls = 0;
+    const locator = {
+      first: () => locator,
+      waitFor: async (w: { state: string; timeout: number }) => {
+        if (!opts.attached) throw new Error("waiting for locator to be attached");
+      },
+      count: async () => {
+        const i = countCalls++;
+        if (opts.countThrowsAt === i) throw new Error("page closed");
+        return opts.counts[Math.min(i, opts.counts.length - 1)] ?? 0;
+      }
+    };
+    return { page: { locator: (_selector: string) => locator } };
+  }
+
+  it("waits for the count to stop growing and reports the full set", async () => {
+    const { page } = settledStubPage({ attached: true, counts: [5, 15, 25, 25, 25] });
+    const out = await waitForForEachListSettled(page as never, SEL, 5000, FAST);
+    expect(out).toMatchObject({ appeared: true, rows: 25, stable: true, timedOut: false });
+    expect(out.waitedMs).toBeGreaterThanOrEqual(0);
+    expect(out.waitedMs).toBeLessThan(5000);
+  });
+
+  it("times out, never throws, when rows keep arriving past the budget", async () => {
+    const growing = Array.from({ length: 200 }, (_, i) => i + 1);
+    const { page } = settledStubPage({ attached: true, counts: growing });
+    const startedAt = Date.now();
+    const out = await waitForForEachListSettled(page as never, SEL, 150, FAST);
+    expect(out.appeared).toBe(true);
+    expect(out.stable).toBe(false);
+    expect(out.timedOut).toBe(true);
+    expect(out.rows).toBeGreaterThanOrEqual(1);
+    expect(Date.now() - startedAt).toBeLessThan(150 + 1000);
+  });
+
+  it("reports a genuinely empty list as no-appear, not as settled", async () => {
+    const { page } = settledStubPage({ attached: false, counts: [] });
+    const out = await waitForForEachListSettled(page as never, SEL, 50, FAST);
+    expect(out).toMatchObject({ appeared: false, rows: 0, stable: false, timedOut: true });
+  });
+
+  it("never throws when the count read fails mid-wait", async () => {
+    const { page } = settledStubPage({ attached: true, counts: [3], countThrowsAt: 1 });
+    const out = await waitForForEachListSettled(page as never, SEL, 5000, FAST);
+    expect(out).toMatchObject({ appeared: true, rows: 3, stable: false, timedOut: true });
+  });
+
+  it("a zero budget returns immediately instead of waiting forever", async () => {
+    // Playwright treats timeout 0 as "no timeout": a zero remaining budget
+    // must skip the wait, never pass 0 through.
+    const { page } = settledStubPage({ attached: false, counts: [] });
+    const startedAt = Date.now();
+    const out = await waitForForEachListSettled(page as never, SEL, 0, FAST);
+    expect(out).toMatchObject({ appeared: false, timedOut: true });
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+  });
+
+  it("the steady window is far shorter than the overall budget", () => {
+    expect(FOREACH_LINK_STEADY_MS).toBeGreaterThan(0);
+    expect(FOREACH_LINK_STEADY_MS).toBeLessThan(FOREACH_LINK_APPEAR_MS);
+    expect(FOREACH_LINK_STEADY_POLL_MS).toBeGreaterThan(0);
+    expect(FOREACH_LINK_STEADY_POLL_MS).toBeLessThan(FOREACH_LINK_STEADY_MS);
+  });
+});
+
+describe("formatForEachWaitNote", () => {
+  const SEL = "a.clickable-card";
+
+  it("a no-appear timeout says so, instead of looking like an empty list", () => {
+    const note = formatForEachWaitNote(
+      { appeared: false, rows: 0, stable: false, timedOut: true, waitedMs: 15000 },
+      SEL
+    );
+    expect(note).toContain("no rows appeared");
+    expect(note).toContain("timed out");
+    expect(note).toContain("not a confirmed-empty list");
+  });
+
+  it("a still-growing timeout says the snapshot may be partial", () => {
+    const note = formatForEachWaitNote(
+      { appeared: true, rows: 12, stable: false, timedOut: true, waitedMs: 15000 },
+      SEL
+    );
+    expect(note).toContain("12 row(s)");
+    expect(note).toContain("still growing");
+    expect(note).toContain("may be partial");
+  });
+
+  it("a stable wait reports the count and the time waited", () => {
+    const note = formatForEachWaitNote(
+      { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 },
+      SEL
+    );
+    expect(note).toContain("25 row(s)");
+    expect(note).toContain("count stable");
+  });
+});
+
+describe("forEachLink list-wait redeploy marker", () => {
+  it("names the manual per-tenant redeploy, because merge alone does not ship the sidecar", () => {
+    expect(FOREACH_LIST_WAIT_REDEPLOY_NOTE).toContain("REDEPLOY REQUIRED");
+    expect(FOREACH_LIST_WAIT_REDEPLOY_NOTE).toContain(
+      "tsx debug/redeploy-aiflow-render.ts --business-id <uuid>"
+    );
+    expect(FOREACH_LIST_WAIT_REDEPLOY_NOTE).toContain(
+      "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3"
+    );
+    expect(actionsSource).toContain("REDEPLOY MARKER");
   });
 });
 

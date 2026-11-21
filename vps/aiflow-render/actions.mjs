@@ -187,6 +187,162 @@ export async function waitForForEachLinks(page, selector, timeoutMs = FOREACH_LI
     return false;
   }
 }
+
+/**
+ * How long a forEachLink sweep waits, after the first row attaches, for the
+ * row count to stop growing before it snapshots the list.
+ *
+ * Why this exists: the first-row wait alone only proves the list STARTED
+ * hydrating. A React InfiniteList (Clever's portal list) appends rows in
+ * batches as its chunks arrive, so snapshotting the moment the first row
+ * attaches can still count a partially-hydrated list (5 of 25) and report
+ * success on a partial sweep. The sweep must also wait until no new rows
+ * have appeared for this window, so a list still growing is not counted
+ * early. One second: long enough to bridge chunk gaps, short enough that a
+ * genuinely stable list costs ~1s, not the full appear budget.
+ */
+export const FOREACH_LINK_STEADY_MS = Number(
+  process.env.AIFLOW_FOREACH_LINK_STEADY_MS ?? 1_000
+);
+
+/**
+ * How often the steady-row wait re-counts the list while waiting for it to
+ * stop growing. Short enough that the steady window is measured tightly,
+ * long enough that a sweep does not hammer the page with counts.
+ */
+export const FOREACH_LINK_STEADY_POLL_MS = Number(
+  process.env.AIFLOW_FOREACH_LINK_STEADY_POLL_MS ?? 250
+);
+
+/**
+ * REDEPLOY MARKER — merging this file does NOT ship it.
+ *
+ * vps/aiflow-render runs as a per-tenant sidecar container built from a
+ * manually redeployed tree, not from main: after this change merges, each
+ * tenant's sidecar must be redeployed before its sweeps wait at all, with
+ * `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` (Amy Laidlaw:
+ * 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3). A sweep that still posts 0 of 25
+ * after merge almost certainly means the redeploy has not happened yet;
+ * check the sidecar's deployed commit before re-investigating the wait.
+ * Tests pin this marker (tests/aiflow-render-actions.test.ts) so a future
+ * edit cannot silently drop the reminder.
+ */
+export const FOREACH_LIST_WAIT_REDEPLOY_NOTE =
+  "REDEPLOY REQUIRED: vps/aiflow-render ships on a manual per-tenant sidecar redeploy, not on merge — run `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merging (Amy Laidlaw: 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3).";
+
+/**
+ * Wait for a forEachLink list to hydrate AND stop growing, under a single
+ * overall budget. Returns an outcome object, never throws:
+ *
+ *   { appeared, rows, stable, timedOut, waitedMs }
+ *
+ * - appeared: at least one matching row attached before the budget ran out.
+ * - rows: the row count seen when the wait ended (0 when nothing appeared).
+ * - stable: the count held still for FOREACH_LINK_STEADY_MS before the
+ *   budget ran out. False when the list was still growing at the deadline,
+ *   or when nothing appeared at all.
+ * - timedOut: the budget ran out before the list settled. A genuinely empty
+ *   list times out by design and the caller still snapshots to 0; the flag
+ *   exists so the run can RECORD the timeout instead of silently reporting
+ *   "0 items" as if the list were empty (see formatForEachWaitNote).
+ * - waitedMs: wall-clock time the wait consumed.
+ *
+ * The two waits share ONE budget (FOREACH_LINK_APPEAR_MS, 15s by default):
+ * the first-row wait consumes what it needs and the steady wait gets the
+ * remainder, so a slow-to-start list that then grows in batches can never
+ * hold the sweep longer than the budget. Best effort throughout: a page
+ * that errors mid-wait reports what it saw instead of throwing.
+ */
+export async function waitForForEachListSettled(
+  page,
+  selector,
+  timeoutMs = FOREACH_LINK_APPEAR_MS,
+  opts = {}
+) {
+  const startedAt = Date.now();
+  const deadline = startedAt + Math.max(0, timeoutMs);
+  // Test seam only: unit tests pass a tiny steady window so they do not pay
+  // the production 1s stability window per case. Production callers omit it.
+  const steadyMs = opts.steadyMs ?? FOREACH_LINK_STEADY_MS;
+  const pollMs = opts.pollMs ?? FOREACH_LINK_STEADY_POLL_MS;
+  const outcome = (partial) => ({
+    appeared: false,
+    rows: 0,
+    stable: false,
+    timedOut: false,
+    waitedMs: Date.now() - startedAt,
+    ...partial
+  });
+  try {
+    const remainingFirst = deadline - Date.now();
+    if (remainingFirst <= 0) {
+      return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
+    }
+    // A Playwright timeout of 0 disables the timeout (waits forever), so a
+    // zero remaining budget must skip the wait instead of passing 0 through.
+    const firstRow = await waitForForEachLinks(page, selector, remainingFirst);
+    if (!firstRow) {
+      return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
+    }
+    let lastCount = 0;
+    try {
+      lastCount = await page.locator(selector).count();
+    } catch {
+      lastCount = 0;
+    }
+    let previousCount = lastCount;
+    let stableSince = Date.now();
+    while (Date.now() < deadline) {
+      let count;
+      try {
+        count = await page.locator(selector).count();
+      } catch {
+        return outcome({ appeared: true, rows: lastCount, stable: false, timedOut: true });
+      }
+      if (count !== previousCount) {
+        previousCount = count;
+        lastCount = count;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= steadyMs) {
+        return outcome({ appeared: true, rows: count, stable: true, timedOut: false });
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+    }
+    // Deadline hit while rows were still arriving (or the steady window never
+    // completed): report what was seen so far. The caller snapshots anyway.
+    return outcome({ appeared: true, rows: lastCount, stable: false, timedOut: true });
+  } catch {
+    return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
+  }
+}
+
+/**
+ * One-line, human-readable record of a forEachLink list wait, for the run's
+ * errors/notes. The point is diagnosability: a sweep that reports 0 items
+ * because the list was genuinely empty and one that reports 0 because the
+ * wait timed out look identical without it. Callers record the note when the
+ * wait timed out or the snapshot found nothing; a clean, stable sweep stays
+ * quiet so a weekly bulk update does not gain a noise line.
+ */
+export function formatForEachWaitNote(listWait, selector) {
+  const waited = `${listWait?.waitedMs ?? 0}ms`;
+  const rows = listWait?.rows ?? 0;
+  if (!listWait?.appeared) {
+    return (
+      `forEachLink "${selector}": no rows appeared within ${waited} ` +
+      `(list wait timed out) — 0 items is a wait timeout, not a confirmed-empty list`
+    );
+  }
+  if (listWait.timedOut) {
+    return (
+      `forEachLink "${selector}": list wait timed out after ${waited} with ` +
+      `${rows} row(s) seen and the count still growing — snapshot may be partial`
+    );
+  }
+  return `forEachLink "${selector}": waited ${waited}, ${rows} row(s), count stable`;
+}
 export const ACTION_KINDS = new Set([
   "click_text",
   "click_selector",

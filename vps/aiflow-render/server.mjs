@@ -103,7 +103,8 @@ import {
   performActions,
   referralIdFromRequest,
   waitForExpectedText,
-  waitForForEachLinks,
+  waitForForEachListSettled,
+  formatForEachWaitNote,
   checkActions,
   dismissBlockingOverlays,
   dismissReferralExchangeAnnouncements
@@ -746,13 +747,16 @@ async function capturePageSource(page) {
  * SAME action sequence. Per-item failures are recorded but DON'T abort the loop,
  * a weekly bulk update shouldn't stop because one lead's page changed.
  */
-async function performForEach(page, forEachLink, actions, matchNames) {
+async function performForEach(page, forEachLink, actions, matchNames, listWait = null) {
   // The snapshot below is a single synchronous querySelectorAll: on a
   // hydrating SPA it runs before the rows exist and reports 0 items on a page
-  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). Wait for the
-  // first row to attach first; best effort, so a genuinely empty list still
-  // snapshots to 0 exactly as before.
-  await waitForForEachLinks(page, forEachLink);
+  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). The
+  // forEachLink branch in respondWithActions already waited at the top of the
+  // branch, before its first snapshot/count, and passes the outcome in; this
+  // wait is the fallback for any other entry into performForEach, so the
+  // snapshot is never taken on an un-waited page. Best effort either way, so
+  // a genuinely empty list still snapshots to 0 exactly as before.
+  listWait = listWait ?? (await waitForForEachListSettled(page, forEachLink));
   let hrefs = [];
   try {
     hrefs = await page.evaluate(
@@ -791,6 +795,7 @@ async function performForEach(page, forEachLink, actions, matchNames) {
       failed: 0,
       remaining: 0,
       actionsCompleted: 0,
+      listWait,
       errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
     };
   }
@@ -808,6 +813,14 @@ async function performForEach(page, forEachLink, actions, matchNames) {
   let actionsCompleted = 0;
   const errors = [];
   if (cap.capNote) errors.push(cap.capNote);
+  // Record the wait outcome so a 0-card result is distinguishable from a
+  // wait timeout in later debugging: a timed-out wait, or a snapshot that
+  // found nothing at all, always leaves a note; a clean stable sweep stays
+  // quiet. The structured outcome rides along as `listWait` in the return
+  // (and the response) either way.
+  if (listWait.timedOut || totalMatched === 0) {
+    errors.push(formatForEachWaitNote(listWait, forEachLink));
+  }
   for (const href of hrefs) {
     try {
       await page.goto(href, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
@@ -832,6 +845,7 @@ async function performForEach(page, forEachLink, actions, matchNames) {
     failed,
     remaining: cap.remaining,
     actionsCompleted,
+    listWait,
     errors: errors.slice(0, 20)
   };
 }
@@ -876,6 +890,15 @@ async function respondWithActions(
   referralId
 ) {
   if (forEachLink) {
+    // Wait at the TOP of the forEachLink branch, before the branch does its
+    // first snapshot/count (the debug before-shot below, and the sweep
+    // snapshot inside performForEach): every entry into this path waits for
+    // the list to hydrate and stop growing, under one overall budget. The
+    // outcome is threaded into performForEach so the wait runs once, and
+    // recorded on the run (see performForEach) so a 0-card result is
+    // distinguishable from a wait timeout. Best effort: a genuinely empty
+    // list still reports 0 items.
+    const listWait = await waitForForEachListSettled(page, forEachLink);
     // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) can
     // sit over the list page: enumeration reads the DOM, so the rows are
     // still found, but the debug screenshot would show the modal instead of
@@ -898,7 +921,7 @@ async function respondWithActions(
     const wantListDebug = wantDebug || wantScreenshot;
     const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;
     const beforeSource = wantListDebug ? await capturePageSource(page) : null;
-    const fe = await performForEach(page, forEachLink, actions, forEachMatch);
+    const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait);
     // An empty or partially failed loop returns the list-page evidence
     // instead of empty strings, just like single-page respondWithActions
     // returns the stuck page on action_failed: the owner (and the worker,
@@ -915,6 +938,7 @@ async function respondWithActions(
         succeeded: fe.succeeded,
         failed: fe.failed,
         remaining: fe.remaining,
+        listWait: fe.listWait,
         errors: fe.errors
       },
       text: "",
