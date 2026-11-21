@@ -1130,7 +1130,7 @@ describe("customer-called diversion (real worker)", () => {
                 {
                   id: "gate2_note",
                   type: "notify_owner",
-                  message: "Gate2 customer_called arm handled the call from {{vars.lead_name}}."
+                  message: "Gate2 called-in arm handled the call from {{vars.lead_name}}."
                 }
               ]
             }
@@ -1175,8 +1175,15 @@ describe("customer-called diversion (real worker)", () => {
     const sends = sendsSince(mark);
     const ownerSends = sends.filter((s) => s.body.to === OWNER);
     expect(ownerSends).toHaveLength(2);
-    expect(ownerSends.map((s) => s.body.text ?? "")).toContain("Gate1 else path reached for Gail Schuler.");
-    expect(ownerSends.map((s) => s.body.text ?? "")).toContain("Gate2 customer_called arm handled the call from Gail Schuler.");
+    // toContain on the joined string, not on the array: the planner
+    // prepends a "Lead type:" header to every owner alert, so no array
+    // element ever equals the bare sentence. The gate2 note says
+    // "called-in", not the customer_called token: the owner-alert guard
+    // rewrites that token to the call summary (or the missing-summary
+    // sentence) before the text goes out.
+    const ownerText = ownerSends.map((s) => s.body.text ?? "").join("\n");
+    expect(ownerText).toContain("Gate1 else path reached for Gail Schuler.");
+    expect(ownerText).toContain("Gate2 called-in arm handled the call from Gail Schuler.");
     expect(ownerSends.filter((s) => (s.body.text ?? "").includes("called in"))).toHaveLength(0);
     expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
 
@@ -1252,7 +1259,12 @@ describe("customer-called diversion (real worker)", () => {
       {
         channel: "email",
         from: PARTNER_EMAIL,
-        windowText: `New partner referral. Phone: ${LEAD}. Email: ${LEAD_EMAIL}.`
+        // One labeled line per field, as in (x): LINE_RE matches one
+        // label per line, so a single-line window text never yields an
+        // "email" bag key and the extract clobbers the seeded lead
+        // email to "" (the lead step then skips for no_recipient_email
+        // instead of diverting). No trailing period after the address.
+        windowText: `New partner referral.\nPhone: ${LEAD}\nEmail: ${LEAD_EMAIL}`
       },
       { lead_name: "Gail Schuler", lead_phone: LEAD, lead_email: LEAD_EMAIL }
     );
