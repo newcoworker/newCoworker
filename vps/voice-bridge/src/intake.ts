@@ -21,6 +21,7 @@ import {
   customerLanguageLine,
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
+import { smsSegmentCount } from "./sms-text-units.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
@@ -540,6 +541,16 @@ export interface IntakeKnownLead {
 export const NO_ANSWER_SUMMARY_NOTE_MAX = 200;
 
 /**
+ * Telnyx hard-rejects any SMS over 10 segments (error 40302, "Message too
+ * large"): it does NOT split a long body for us. A summary that composes
+ * past this is lost whole, so composeIntakeLeadSms trims the transcript
+ * tail until the finished text fits. Lockstep with the 10-segment cap in
+ * src/lib/sms/segment-info.ts and supabase/functions/_shared/ai_flows/
+ * compliance.ts.
+ */
+export const INTAKE_SMS_MAX_SEGMENTS = 10;
+
+/**
  * The clause that continues an outcome sentence, or "" when there is nothing
  * to add. Leading commas and a trailing period are stripped so the author can
  * write "and sent text" or "and sent text." and the line still has one comma
@@ -579,6 +590,60 @@ export interface IntakeAlertContext {
    * Rendered as "being left" rather than the flatly wrong "no message left".
    */
   voicemailBeingLeft: boolean;
+  /**
+   * The end_call plausibility gate refused to confirm the read: the script
+   * handover happened too close to hangup for the message to have played
+   * (Brittnee Smith, Nov 17 2026: the claim was held, the gate refused, and
+   * the alert still said "being left"). A stamped refusal is a final
+   * verdict, not a race: see voicemailMessageBeingLeft.
+   */
+  voicemailCutShort: boolean;
+}
+
+/**
+ * Is the scripted message genuinely still being left at alert time? Only
+ * when a platform speak is still pending: the deterministic edge/sweep
+ * speak plays AFTER the media stream (and this alert) is torn down. On the
+ * model path the end_call verdict is final by the time the close handler
+ * reads the session, so a held claim without a delivered stamp means the
+ * read was cut short (or the session dropped mid-read) and the honest line
+ * is "no message left", never "being left". Errs toward understating, per
+ * the voicemail-timing doctrine.
+ */
+export function voicemailMessageBeingLeft(
+  ctx: IntakeAlertContext,
+  deterministicVoicemail: boolean
+): boolean {
+  return ctx.voicemailBeingLeft && !ctx.voicemailCutShort && deterministicVoicemail;
+}
+
+export type VoicemailOutcome =
+  | "voicemail_left"
+  | "voicemail_being_left"
+  | "voicemail_not_left"
+  | "not_voicemail";
+
+/**
+ * Derive the owner summary's voicemail outcome line from the FINAL call
+ * stamps, in one place, so the composer never re-derives it from a
+ * mid-call claim. Precedence is finality order: a delivered stamp beats a
+ * lingering being-left flag (a delivered message is left even if the
+ * in-between flag was never cleared); being-left only when a platform
+ * speak is genuinely still pending (the value `voicemailMessageBeingLeft`
+ * already resolved at the close handler: deterministic speak after
+ * teardown, never the model path, never a cut-short read); everything
+ * else is not-left. Not-detected is its own outcome so a caller that
+ * forgot the detected guard renders nothing sensible by accident.
+ */
+export function resolveVoicemailOutcome(voicemail?: {
+  detected?: boolean;
+  messageLeft?: boolean;
+  messageBeingLeft?: boolean;
+}): VoicemailOutcome {
+  if (voicemail?.detected !== true) return "not_voicemail";
+  if (voicemail.messageLeft === true) return "voicemail_left";
+  if (voicemail.messageBeingLeft === true) return "voicemail_being_left";
+  return "voicemail_not_left";
 }
 
 /** Parse `IntakeAlertContext` out of a raw `voice_handoff_sessions.context`. */
@@ -597,7 +662,8 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     ...(noAnswer ? { noAnswerSummaryNote: noAnswer } : {}),
     machineDetected: c.machine_detected === true,
     voicemailSpoken: spoken,
-    voicemailBeingLeft: !spoken && c.voicemail_claimed === true
+    voicemailBeingLeft: !spoken && c.voicemail_claimed === true,
+    voicemailCutShort: c.voicemail_cut_short === true
   };
 }
 
@@ -687,8 +753,9 @@ function replaceCoarseAddressLine(body: string, street: string): string {
 /**
  * Build the owner-facing SMS body for a completed intake call: a short header,
  * what the platform already knew about the lead, the structured captured
- * fields, the flow's briefing, and the transcript. Truncated to `maxChars`
- * (Telnyx segments long bodies automatically).
+ * fields, the flow's briefing, and the transcript. Truncated to `maxChars`,
+ * then trimmed further until it fits Telnyx's 10-segment sendable limit
+ * (the carrier rejects longer bodies outright instead of splitting them).
  *
  * Direction decides what the remote number MEANS, and the two cases are
  * opposites:
@@ -768,13 +835,15 @@ export function composeIntakeLeadSms(input: {
     // has no outcome line, so the clause cannot attach and the summary stays
     // as it was. Inbound alerts ignore the clause: it is a place_ai_call
     // field, and a partner transfer is not that step.
-    const base = input.voicemail.messageLeft
-      ? "Outcome: reached voicemail, left the scripted message"
-      : input.voicemail.messageBeingLeft === true
-        ? // The platform speaks the script AFTER the media stream (and so
-          // this alert) is torn down; the call page shows the final result.
-          "Outcome: reached voicemail, the scripted message is being left"
-        : "Outcome: reached voicemail, no message left";
+    const outcome = resolveVoicemailOutcome(input.voicemail);
+    const base =
+      outcome === "voicemail_left"
+        ? "Outcome: reached voicemail, left the scripted message"
+        : outcome === "voicemail_being_left"
+          ? // The platform speaks the script AFTER the media stream (and so
+            // this alert) is torn down; the call page shows the final result.
+            "Outcome: reached voicemail, the scripted message is being left"
+          : "Outcome: reached voicemail, no message left";
     lines.push(outcomeWithNoAnswerNote(base, input.noAnswerSummaryNote, outbound));
   }
   // What the platform already knew, before anything the conversation added.
@@ -854,6 +923,15 @@ export function composeIntakeLeadSms(input: {
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
-  const body = guarded.length > budget ? guarded.slice(0, budget) : guarded;
-  return input.starFrame ? `${STAR_ROW}\n${body.trim()}\n${STAR_ROW}` : body;
+  let body = guarded.length > budget ? guarded.slice(0, budget) : guarded;
+  // The transcript sits last, so trimming the tail eats it first and the
+  // header, outcome, lead, and briefing survive. The floor keeps the header
+  // line: a 160-char body is at most 3 segments even in UCS-2, so the loop
+  // always terminates with a sendable text instead of losing the whole SMS.
+  const frame = (text: string): string =>
+    input.starFrame ? `${STAR_ROW}\n${text.trim()}\n${STAR_ROW}` : text;
+  while (smsSegmentCount(frame(body)) > INTAKE_SMS_MAX_SEGMENTS && body.length > 160) {
+    body = body.slice(0, Math.max(160, Math.floor(body.length * 0.9)));
+  }
+  return frame(body);
 }

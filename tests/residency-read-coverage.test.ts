@@ -72,6 +72,8 @@ const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
     "same read-after-write on the call in flight, keyed by call_control_id, to attach the intake SMS to it",
   "vps/voice-bridge/src/index.ts::sendIntakeLeadSms::voice_call_transcript_turns":
     "the turns of that same in-flight transcript, written by this process moments before and not yet replayed",
+  "vps/voice-bridge/src/owner-summary.ts::fallbackOwnerSummary::notifications":
+    "fallback notify dedupe for the notification being sent now, same shape as the worker's sendOwnerNotifyFallback entry in the engine map below. It only ever matches a row this function posted for the same call minutes earlier (a prior close event's fallback), so the row is seconds old, unread, and inside the 72h purge keep floor: central is complete by construction. The JSON-path filters (payload->>taskType/runId/stepIndex) cannot move box-ward anyway, the box validator rejects them. Worst case when it reads empty is one duplicate fallback email, and the primary duplicate guard is the system_logs check in sendIntakeLeadSms (a kept table)",
   "src/lib/email/delivery.ts::applyEmailDeliveryStatus::email_log":
     "provider-webhook lookup with NO tenant in hand: a Resend receipt carries only its own message id, and the whole point of this read is to DISCOVER which business the mail belonged to, so there is no box to route to. Fanning out across every residency tenant per receipt would be one tunnel round trip each, on the hot path of every delivered email on the account. It is also a read-after-write on a row this system wrote centrally minutes earlier (the send logs it, the receipt lands in seconds), and the journal replays the UPDATE box-ward, so the box still ends up with the receipt. A receipt arriving after the purge keep-floor finds nothing and records nothing, which loses information but never states anything false",
   "src/lib/email/delivery.ts::applyEmailDeliveryStatusByRecipient::email_log":
@@ -348,7 +350,9 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "src/lib/ai-flows/inbound-call-completed.ts::listRows":
     "exclusion lookups only: ai_flow_team_members, telnyx_voice_routes, businesses, notification_preferences, and outreach_prospects. None of those are in RESIDENCY_MOVED_TABLES, so central is the only copy",
   "supabase/functions/_shared/owner_alert_preferences.ts::saveStandingAlertPreference":
-    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read."
+    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read.",
+  "supabase/functions/_shared/ai_flows/customer_called.ts::isRoutedPartnerNumber":
+    "loops over exactly two literal table names, voice_caller_transfer_rules and voice_handoff_chains, to check whether the caller is a routed-partner line rather than a lead. Neither table is in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward. The read is an existence check (maybeSingle on business_id + from_e164) that fails open toward pausing on error, so a missed row can only pause a run, never silently skip one"
 };
 
 /**

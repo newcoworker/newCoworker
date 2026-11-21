@@ -691,6 +691,18 @@ export type FlowStep =
        */
       toRef?: ContactRef;
       /**
+       * Explicit owner-facing flag: this text goes to the owner (or another
+       * internal number the owner tables do not know, e.g. a hardcoded alert
+       * number in the flow), so the opt-out footer is skipped. The footer
+       * rule is inverted: it is skipped ONLY for recipients positively
+       * known to be internal (this flag, the owner tables, or the roster),
+       * so a plain `to` to any other number keeps the footer, including a
+       * non-lead consumer number. Setting this on a lead text would be a
+       * compliance hole; the flag is for owner alerts sent down the
+       * send_sms path, never for outreach.
+       */
+      ownerFacing?: boolean;
+      /**
        * Attach the image URL held in this var (an earlier generate_image
        * step's saveAs) so the text goes out as MMS. An empty/unset var at run
        * time degrades to a plain text send.

@@ -446,3 +446,80 @@ describe("guardLeadOutboundSms", () => {
     expect(await leadThreadHasOptOutFooter(down, "biz-vps-down", "+15551212000")).toBeNull();
   });
 });
+
+/**
+ * Footer scope, INVERTED (NCPO #2290 rework): the opt-out footer is skipped
+ * ONLY for a recipient positively known to be internal (the step's
+ * owner-facing flag, the owner tables, or the roster). The old rule skipped
+ * it for any number that merely was not the lead, which let a non-lead
+ * consumer number (a partner text, a referral-service number) go out
+ * footerless. The guard itself only honors the caller's skipFooter decision;
+ * the "positively internal" decision lives in the worker's sendSmsStep, and
+ * is pinned by tests/ai-flows-owner-alert-footer.test.ts and the
+ * worker-integration footer-scope itest. What stays pinned here: the guard
+ * appends the footer to a first SMS whenever skipFooter is false, whoever
+ * the recipient is, and still refuses a cut-off body when it is true.
+ *
+ * Brittnee Smith's owner alert ("New clinic lead added: Brittnee Smith -
+ * Weight Loss Champion", Nov 17 2026) went to the owner's number
+ * +15555550102 down the lead-facing send_sms path and came back with
+ * "Reply STOP to opt out." because it was the first send in that thread.
+ * Under the inverted rule that alert skips the footer only because the
+ * owner number is positively known (owner tables / owner-facing flag),
+ * not because it is not the lead.
+ */
+describe("footer scope (inverted rule)", () => {
+  it("keeps the footer for a non-lead consumer number when skipFooter is false", async () => {
+    // The old rule skipped the footer for any number that was not the lead;
+    // a partner text or referral-service number went out footerless. The
+    // guard appends the footer whenever the caller does not skip it,
+    // whoever the recipient is; only a positively-internal recipient
+    // (owner-facing flag, owner tables, roster) earns the skip, and that
+    // decision is the worker's, pinned in ai-flows-owner-alert-footer.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: "biz-footer-scope",
+      toE164: "+15555550102",
+      body: "See you tomorrow.",
+      skipFooter: false
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+});
+
+describe("guardLeadOutboundSms with skipFooter", () => {
+  const biz = "biz-footer-skip";
+
+  it("sends a non-lead recipient's text as authored, without reading history", async () => {
+    const throwingDb = { from() { throw new Error("must not read history"); } };
+    const out = await guardLeadOutboundSms(throwingDb, {
+      businessId: biz,
+      toE164: "+15555550102",
+      body: "New clinic lead added: Brittnee Smith - Weight Loss Champion",
+      skipFooter: true
+    });
+    expect(out).toEqual({
+      ok: true,
+      text: "New clinic lead added: Brittnee Smith - Weight Loss Champion"
+    });
+  });
+
+  it("still refuses a cut-off body for a non-lead recipient", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15555550102",
+      body: CAMALOTT_SENT,
+      skipFooter: true
+    });
+    expect(out).toEqual({ ok: false, reason: "dangling_word" });
+  });
+
+  it("keeps the footer for a lead recipient when skipFooter is false", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "See you tomorrow.",
+      skipFooter: false
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+});
