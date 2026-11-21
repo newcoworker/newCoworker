@@ -555,6 +555,30 @@ describe("checkInFlightChatJobEditGate", () => {
     });
   });
 
+  it("reports no_job when the stale-claim lookup returns no rows object (data null, no error)", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: null, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
+  });
+
+  it("reports read_error when the stale-claim lookup throws a non-Error value", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockRejectedValueOnce("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
   it("reports read_error when the read throws a non-Error value (a DB blip must not open the gate)", async () => {
     const c = chain();
     c.limit.mockRejectedValue("boom");
