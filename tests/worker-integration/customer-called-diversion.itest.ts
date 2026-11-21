@@ -801,7 +801,8 @@ describe("customer-called diversion (real worker)", () => {
           type: "extract_text",
           fields: [
             { name: "lead_phone", description: "The lead's phone number" },
-            { name: "lead_name", description: "The lead's name" }
+            { name: "lead_name", description: "The lead's name" },
+            { name: "lead_email", description: "The lead's email address" }
           ]
         },
         {
