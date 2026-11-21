@@ -28,16 +28,21 @@
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --since 2026-08-22
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --business-id <uuid>
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --limit 100
+ *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --phones /tmp/phones.txt
  *
  * The phone list is capped (default 500, --limit overrides): the Nov 20
  * audit counted 71 seller/both leads, so 500 bounds a bad run while
  * leaving headroom. Rows past the cap are reported as over_limit and
- * nothing past it is written.
+ * nothing past it is written. --phones <file> limits the run to an exact
+ * list instead: one phone per line, any format. Email-only runs never
+ * match a phone list and are skipped as not_in_phone_list.
  *
  * Exit codes: 0 done / dry-run, 1 Supabase error, 2 bad env or shape.
  */
+import { readFileSync } from "node:fs";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
+  parsePhoneList,
   planPartnerLinkBackfill,
   recordPartnerLink,
   type BackfillRunRow
@@ -128,6 +133,24 @@ async function main(): Promise<void> {
     console.error(`--limit must be a positive integer, got "${phoneLimitRaw}"`);
     process.exit(2);
   }
+  const phonesPath = argValue("phones", "");
+  if (process.argv.includes("--phones") && !phonesPath) {
+    console.error("--phones needs a file path");
+    process.exit(2);
+  }
+  let phones: Set<string> | undefined;
+  if (phonesPath) {
+    try {
+      phones = parsePhoneList(readFileSync(phonesPath, "utf8"));
+    } catch {
+      console.error(`--phones file unreadable: ${phonesPath}`);
+      process.exit(2);
+    }
+    if (phones.size === 0) {
+      console.error(`--phones file has no usable phone numbers: ${phonesPath}`);
+      process.exit(2);
+    }
+  }
 
   const db = createClient(
     requireEnv("NEXT_PUBLIC_SUPABASE_URL", process.env.SUPABASE_URL),
@@ -158,7 +181,7 @@ async function main(): Promise<void> {
     page += 1;
   }
 
-  const plan = planPartnerLinkBackfill(rows, { limit: phoneLimit });
+  const plan = planPartnerLinkBackfill(rows, { limit: phoneLimit, phones });
   const skippedByReason = new Map<string, number>();
   for (const s of plan.skipped) {
     skippedByReason.set(s.reason, (skippedByReason.get(s.reason) ?? 0) + 1);
@@ -170,7 +193,8 @@ async function main(): Promise<void> {
       `(${[...skippedByReason.entries()].map(([r, n]) => `${r}: ${n}`).join(", ") || "none"}).` +
       (phoneLimit < Number.POSITIVE_INFINITY && plan.links.length >= phoneLimit
         ? ` Phone-list limit ${phoneLimit} reached; the rest are over_limit.`
-        : "")
+        : "") +
+      (phones ? ` Limited to ${phones.size} phone(s) from ${phonesPath}.` : "")
   );
   for (const link of plan.links) {
     console.log(`  ${link.contactKey} -> ${link.leadUrl}`);
@@ -213,6 +237,7 @@ async function main(): Promise<void> {
       flow_id: flowId,
       since,
       phone_limit: phoneLimit,
+      phones_count: phones?.size ?? null,
       runs_read: rows.length,
       links_planned: plan.links.length,
       links_written: written,

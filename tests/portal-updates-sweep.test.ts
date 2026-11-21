@@ -35,6 +35,7 @@ import {
   executePortalBrowse,
   findContactPartnerLinks,
   findPortalContact,
+  PORTAL_MAX_ATTEMPTS,
   portalUpdateContactKey,
   portalWritebackEnabled,
   portalWritebackEnabledBusinessIds,
@@ -621,6 +622,44 @@ describe("claimPendingPortalUpdates", () => {
       expect(call.args[0]).toBe("updated_at");
       expect(call.args[1]).toBe(new Date(NOW - 15 * 60_000).toISOString());
     }
+  });
+
+  it("increments attempts when reclaiming a stuck row", async () => {
+    const stale = updateRow({ status: "processing", attempts: 0 });
+    const { db, calls } = makeDb([
+      { data: [stale] },
+      { data: [] },
+      { data: [{ ...stale, attempts: 1 }] }
+    ]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([
+      { ...stale, attempts: 1 }
+    ]);
+    const update = calls.find((c) => c.name === "update");
+    expect(update?.args[0]).toEqual({
+      status: "processing",
+      attempts: 1,
+      updated_at: new Date(NOW).toISOString()
+    });
+  });
+
+  it("fails a stuck row after PORTAL_MAX_ATTEMPTS instead of reclaiming it", async () => {
+    const stale = updateRow({
+      status: "processing",
+      attempts: PORTAL_MAX_ATTEMPTS - 1
+    });
+    const { db, calls } = makeDb([
+      { data: [stale] },
+      { data: [] },
+      { data: [{ ...stale, status: "failed", attempts: PORTAL_MAX_ATTEMPTS }] }
+    ]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([]);
+    const update = calls.find((c) => c.name === "update");
+    expect(update?.args[0]).toEqual({
+      status: "failed",
+      attempts: PORTAL_MAX_ATTEMPTS,
+      last_error: "retry_exhausted: stuck_in_processing",
+      updated_at: new Date(NOW).toISOString()
+    });
   });
 
   it("claims nothing for an empty business set, without querying", async () => {

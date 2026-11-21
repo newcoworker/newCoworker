@@ -1047,9 +1047,7 @@ export async function claimPendingPortalUpdates(
     const candidates = [...staleRows, ...pendingRows].slice(0, limit);
     if (candidates.length === 0) return [];
     const claimedById = new Map<string, PortalUpdateRow>();
-    const staleIds = candidates
-      .filter((r) => r.status === "processing")
-      .map((r) => r.id);
+    const staleCandidates = candidates.filter((r) => r.status === "processing");
     const pendingIds = candidates
       .filter((r) => r.status === "pending")
       .map((r) => r.id);
@@ -1070,17 +1068,34 @@ export async function claimPendingPortalUpdates(
         claimedById.set(row.id, row);
       }
     }
-    if (staleIds.length > 0) {
-      const { data, error } = await supabase
-        .from("portal_updates")
-        .update({ status: "processing", updated_at: nowIso })
-        .in("id", staleIds)
-        .eq("status", "processing")
-        .lte("updated_at", staleCutoffIso)
-        .select("*");
-      if (error) {
-        console.error("portal updates stale claim write", error);
-      } else {
+    if (staleCandidates.length > 0) {
+      // Reclaim one row at a time: each reclaim counts as an attempt, so
+      // a row that keeps dying in processing is failed after
+      // PORTAL_MAX_ATTEMPTS instead of being reclaimed forever.
+      for (const staleRow of staleCandidates) {
+        const attempts = staleRow.attempts + 1;
+        const exhausted = attempts >= PORTAL_MAX_ATTEMPTS;
+        const { data, error } = await supabase
+          .from("portal_updates")
+          .update(
+            exhausted
+              ? {
+                  status: "failed",
+                  attempts,
+                  last_error: "retry_exhausted: stuck_in_processing",
+                  updated_at: nowIso
+                }
+              : { status: "processing", attempts, updated_at: nowIso }
+          )
+          .eq("id", staleRow.id)
+          .eq("status", "processing")
+          .lte("updated_at", staleCutoffIso)
+          .select("*");
+        if (error) {
+          console.error("portal updates stale claim write", error);
+          continue;
+        }
+        if (exhausted) continue;
         for (const row of (Array.isArray(data) ? data : [])
           .map((r) => asPortalRow(r))
           .filter((r): r is PortalUpdateRow => r !== null)) {
@@ -1905,20 +1920,39 @@ export type BackfillPlan = {
 };
 
 /**
+ * One phone per line, in any format the planner accepts; blank lines and
+ * lines that do not coerce to a dialable number are dropped. The backfill
+ * script reads its --phones file through this so the list and the planner
+ * normalize the same way.
+ */
+export function parsePhoneList(text: string): Set<string> {
+  const phones = new Set<string>();
+  for (const line of text.split(/\r?\n/)) {
+    const phone = coerceDialableE164(line.trim(), {});
+    if (phone) phones.add(phone);
+  }
+  return phones;
+}
+
+/**
  * Shape past intake runs into partner links. The Nov 20 audit counted the
  * seller/both leads whose final text went out with no portal update; buyer
  * leads are out of that scope and skipped here. A run with no lead URL or
  * no contact key cannot name a link. First run wins per contact key so a
  * lead referred twice keeps its earliest page. `limit` caps the phone
  * list the script will write; rows past it are skipped as over_limit.
+ * `phones` limits the plan to an exact list of normalized phones; a run
+ * whose phone is not on it (or has no phone) is skipped as
+ * not_in_phone_list.
  */
 export function planPartnerLinkBackfill(
   rows: BackfillRunRow[],
-  opts?: { limit?: number }
+  opts?: { limit?: number; phones?: Set<string> }
 ): BackfillPlan {
   const links: BackfillPlan["links"] = [];
   const skipped: BackfillPlan["skipped"] = [];
   const limit = opts?.limit ?? Number.POSITIVE_INFINITY;
+  const phones = opts?.phones;
   const seenPhones = new Set<string>();
   const seenEmails = new Set<string>();
   for (const row of rows) {
@@ -1942,6 +1976,10 @@ export function planPartnerLinkBackfill(
     const contactKey = phone ?? (email ? `email:${email}` : "");
     if (!contactKey) {
       skipped.push({ runId: row.runId, reason: "no_contact_key" });
+      continue;
+    }
+    if (phones !== undefined && !(phone && phones.has(phone))) {
+      skipped.push({ runId: row.runId, reason: "not_in_phone_list" });
       continue;
     }
     // Dedupe on the normalized phone when there is one: every formatting

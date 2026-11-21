@@ -21,6 +21,7 @@ import {
   applyPortalTagPlan,
   formatPortalDate,
   isReferralExchangeLeadUrl,
+  parsePhoneList,
   partnerFromIntegrationLabel,
   planPartnerLinkBackfill,
   planPortalTagChange,
@@ -789,5 +790,35 @@ describe("planPartnerLinkBackfill", () => {
     );
     expect(plan.links).toHaveLength(2);
     expect(plan.skipped).toEqual([{ runId: "run-dup", reason: "duplicate_contact" }]);
+  });
+
+  it("limits the plan to an exact phone list, in any format", () => {
+    const phones = parsePhoneList("+14805551234\n(480) 555-1235\n");
+    const plan = planPartnerLinkBackfill(
+      [
+        row({ runId: "run-1" }),
+        row({ runId: "run-2", leadPhone: "(480) 555-1235", leadEmail: null }),
+        row({ runId: "run-3", leadPhone: "+14805551236" }),
+        row({ runId: "run-e", leadPhone: null, leadEmail: "jim@example.com" })
+      ],
+      { phones }
+    );
+    expect(plan.links.map((l) => l.runId)).toEqual(["run-1", "run-2"]);
+    expect(plan.skipped).toEqual([
+      { runId: "run-3", reason: "not_in_phone_list" },
+      { runId: "run-e", reason: "not_in_phone_list" }
+    ]);
+  });
+});
+
+describe("parsePhoneList", () => {
+  it("normalizes each line, drops blanks and unparseable lines, dedupes", () => {
+    expect(
+      parsePhoneList("+14805551234\n(480) 555-1235\n\n   \nnot-a-phone\n480-555-1234\n")
+    ).toEqual(new Set(["+14805551234", "+14805551235"]));
+  });
+
+  it("returns an empty set for a blank file", () => {
+    expect(parsePhoneList("\n  \n")).toEqual(new Set());
   });
 });
