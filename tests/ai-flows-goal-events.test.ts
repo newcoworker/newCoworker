@@ -5,6 +5,7 @@ import {
   goalReachedVar,
   goalStepMatches
 } from "../supabase/functions/_shared/ai_flows/goal_events";
+import { RESPONSE_PAUSE_VAR } from "../supabase/functions/_shared/follow_up_cadence";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 /**
@@ -296,6 +297,67 @@ describe("applyGoalEvent", () => {
     expect(
       await applyGoalEvent(db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
     ).toEqual({ jumpedRuns: 1 });
+  });
+
+  it("jumps a queued pause-flow run whose claim is in the future", async () => {
+    // The pause parks the run by pushing earliest_claim_at to the pause end,
+    // so the worker cannot wake it early. A signup must still reach it: the
+    // goal lookup is status-bounded only and never filters on the claim, and
+    // the jump clears the claim so the goal step runs next.
+    const claimAt = new Date(Date.now() + 5 * 24 * 60 * 60_000).toISOString();
+    const steps = [sms("s0"), goal("g1", [{ kind: "tag_added", tag: "Signed up" }])];
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            current_step: 0,
+            earliest_claim_at: claimAt,
+            context: {
+              vars: {
+                lead_phone: LEAD,
+                [RESPONSE_PAUSE_VAR]: String(Date.parse(claimAt))
+              },
+              trigger: { from: LEAD }
+            }
+          })
+        ],
+        error: null
+      },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps,
+              options: { pauseOnResponse: { days: 5 } }
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }, // jump update landed
+      { data: null, error: null } // skip upsert for s0
+    ]);
+    expect(
+      await applyGoalEvent(db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
+    ).toEqual({ jumpedRuns: 1 });
+
+    // The candidate lookup never constrains the claim: a future
+    // earliest_claim_at is not a reason to leave the run behind.
+    const lookup = calls.filter(
+      (c) => c.table === "ai_flow_runs" && c.name !== "update" && c.name !== "upsert"
+    );
+    expect(lookup.flatMap((c) => c.args.map(String)).join(" ")).not.toContain(
+      "earliest_claim_at"
+    );
+
+    // The jump clears the parked claim so the goal step is claimed next.
+    const update = calls.find((c) => c.name === "update" && c.table === "ai_flow_runs")!
+      .args[0] as Record<string, unknown>;
+    expect(update.current_step).toBe(1);
+    expect(update.earliest_claim_at).toBeNull();
   });
 
   it("awaiting_reply runs get waiting_reply.result and the wait marker stamped", async () => {

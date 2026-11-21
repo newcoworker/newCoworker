@@ -582,6 +582,23 @@ describe("pause on response", () => {
     expect(decision).toMatchObject({ action: "defer", reason: "paused" });
   });
 
+  it("an opt-out during a live pause finishes as opted_out, it does not defer", () => {
+    // The opt-out check runs before the pause check: a STOP that lands
+    // mid-pause ends the series instead of parking it until the pause end.
+    // The worker builds these facts from the live opt-out list plus the
+    // recorded pause var (see followUpCadenceStep).
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: anchor + 24 * 60 * 60_000,
+        optedOut: true,
+        pausedUntilMs: anchor + 5 * 24 * 60 * 60_000
+      })
+    });
+    expect(decision).toMatchObject({ action: "done", reason: "opted_out" });
+  });
+
   it("pushes a pause that ends in quiet hours to the morning resume", () => {
     const decision = decideFollowUp({
       cadence,
