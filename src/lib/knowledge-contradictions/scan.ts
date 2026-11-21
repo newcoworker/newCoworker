@@ -1,0 +1,413 @@
+/**
+ * Daily per-tenant contradiction scan.
+ *
+ * Sources, in the order the detector reads them: identity_md, soul_md,
+ * memory_md, active memory facts, every flow's outbound step text
+ * (SMS/WhatsApp/comment/email bodies and subjects), and the last 14 days
+ * of outbound SMS and email. A fact that disagrees across any two of
+ * those becomes one knowledge_conflicts row, the owner gets one alert
+ * for it, and the vault re-syncs so the customer-facing coworker holds
+ * off quoting it until the owner settles it.
+ *
+ * Dedupe is by value signature (see store.findMatchingConflict): a
+ * still-open conflict is never re-asked, and a settled one is never
+ * re-created for the same values. Per-tenant failures are collected and
+ * the sweep continues, a dead tenant must not silence the fleet.
+ *
+ * Outbound messages are residency-moved tables (sms_outbound_log,
+ * email_log): a vps tenant reads them from the box, everyone else from
+ * central, the same branch getNotifications uses.
+ */
+
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { getBusinessConfig } from "@/lib/db/configs";
+import { listBusinesses } from "@/lib/db/businesses";
+import { listActiveFactsForBusiness } from "@/lib/memory/graph-db";
+import { listAiFlows, type AiFlowRow } from "@/lib/ai-flows/db";
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
+import { logger } from "@/lib/logger";
+import { detectConflicts, conflictQuestion, type ConflictSource } from "./detect";
+import {
+  findMatchingConflict,
+  insertConflict,
+  markConflictAlerted,
+  type KnowledgeConflictRow
+} from "./store";
+
+type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
+
+/** Outbound window: only recent sends can still mislead the next customer. */
+export const OUTBOUND_WINDOW_DAYS = 14;
+
+/** Per-table page cap: the window is short, this is a guard, not a filter. */
+export const OUTBOUND_LIMIT = 200;
+
+export type OutboundSmsRow = { id: string; body: string; created_at: string };
+export type OutboundEmailRow = {
+  id: string;
+  subject: string | null;
+  body_preview: string | null;
+  created_at: string;
+};
+
+export type RecentOutbound = { sms: OutboundSmsRow[]; email: OutboundEmailRow[] };
+
+export type ListOutboundDeps = {
+  client?: SupabaseClient;
+  /** Injectable mode check (tests); production reads the residency mode. */
+  isVpsMode?: (businessId: string) => Promise<boolean>;
+  /** Injectable box read (tests); production reads the tenant's box. */
+  readMoved?: typeof readMovedRows;
+};
+
+/**
+ * Recent outbound SMS and email for one tenant. Central tenants read
+ * central; vps tenants read the box, where the rows live after the purge.
+ * A box read failure surfaces loudly: falling back to central would
+ * quietly scan a 72-hour stub as if it were the full 14 days.
+ */
+export async function listRecentOutboundMessages(
+  businessId: string,
+  sinceIso: string,
+  deps: ListOutboundDeps = {}
+): Promise<RecentOutbound> {
+  /* c8 ignore start -- production default; tests inject isVpsMode */
+  const isVps =
+    deps.isVpsMode ??
+    (async (bid: string) => {
+      const db = await createSupabaseServiceClient();
+      return isVpsReadMode(bid, db);
+    });
+  const readBox = deps.readMoved ?? readMovedRows;
+  /* c8 ignore stop */
+  const vpsMode = await isVps(businessId);
+  if (vpsMode) {
+    const [sms, email] = await Promise.all([
+      readBox<OutboundSmsRow>(businessId, {
+        table: "sms_outbound_log",
+        columns: ["id", "body", "created_at"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: OUTBOUND_LIMIT
+      }),
+      readBox<OutboundEmailRow>(businessId, {
+        table: "email_log",
+        columns: ["id", "subject", "body_preview", "created_at"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "outbound" },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: OUTBOUND_LIMIT
+      })
+    ]);
+    return { sms, email };
+  }
+  /* c8 ignore next -- production default; tests inject a client */
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  return readCentralOutbound(db, businessId, sinceIso);
+}
+
+/** The two central reads, kept in their own function so the routing above stays readable. */
+async function readCentralOutbound(
+  db: SupabaseClient,
+  businessId: string,
+  sinceIso: string
+): Promise<RecentOutbound> {
+  const [smsRes, emailRes] = await Promise.all([
+    db
+      .from("sms_outbound_log")
+      .select("id, body, created_at")
+      .eq("business_id", businessId)
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(OUTBOUND_LIMIT),
+    db
+      .from("email_log")
+      .select("id, subject, body_preview, created_at")
+      .eq("business_id", businessId)
+      .eq("direction", "outbound")
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(OUTBOUND_LIMIT)
+  ]);
+  if (smsRes.error) throw new Error(`listRecentOutboundMessages(sms): ${smsRes.error.message}`);
+  if (emailRes.error) throw new Error(`listRecentOutboundMessages(email): ${emailRes.error.message}`);
+  return {
+    sms: (smsRes.data ?? []) as OutboundSmsRow[],
+    email: (emailRes.data ?? []) as OutboundEmailRow[]
+  };
+}
+
+/** One outbound text field of one flow step, for the detector. */
+export type FlowStepText = {
+  stepId: string;
+  stepType: string;
+  field: "body" | "subject";
+  text: string;
+};
+
+/**
+ * The customer-visible text of a flow definition: send_sms, send_whatsapp,
+ * reply_to_comment bodies and send_email subjects and bodies. Anything
+ * else in a step (recipients, windows, vars) cannot state a price.
+ */
+export function collectFlowStepTexts(definition: unknown): FlowStepText[] {
+  if (!definition || typeof definition !== "object") return [];
+  const steps = (definition as { steps?: unknown }).steps;
+  if (!Array.isArray(steps)) return [];
+  const texts: FlowStepText[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== "object") continue;
+    const record = step as Record<string, unknown>;
+    const stepId = typeof record.id === "string" ? record.id : null;
+    const stepType = typeof record.type === "string" ? record.type : null;
+    if (!stepId || !stepType) continue;
+    for (const field of ["subject", "body"] as const) {
+      const value = record[field];
+      if (typeof value === "string" && value.trim() !== "") {
+        texts.push({ stepId, stepType, field, text: value });
+      }
+    }
+  }
+  return texts;
+}
+
+function shortDate(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export type ScanBusinessDeps = {
+  client?: SupabaseClient;
+  fetchConfig?: typeof getBusinessConfig;
+  fetchFacts?: typeof listActiveFactsForBusiness;
+  fetchFlows?: typeof listAiFlows;
+  fetchOutbound?: (businessId: string, sinceIso: string) => Promise<RecentOutbound>;
+  findMatching?: typeof findMatchingConflict;
+  insert?: typeof insertConflict;
+  markAlerted?: typeof markConflictAlerted;
+  dispatch?: typeof dispatchUrgentNotification;
+  scheduleVault?: typeof scheduleVaultSync;
+  now?: () => Date;
+};
+
+export type ScanBusinessResult = {
+  businessId: string;
+  sourcesScanned: number;
+  conflictsFound: number;
+  newConflicts: number;
+  deduped: number;
+  alertsSent: number;
+};
+
+function resolveScanDeps(deps: ScanBusinessDeps): Required<
+  Omit<ScanBusinessDeps, "client">
+> & { client?: SupabaseClient } {
+  /* c8 ignore start -- production defaults; tests inject every dep */
+  return {
+    client: deps.client,
+    fetchConfig: deps.fetchConfig ?? getBusinessConfig,
+    fetchFacts: deps.fetchFacts ?? listActiveFactsForBusiness,
+    fetchFlows: deps.fetchFlows ?? listAiFlows,
+    fetchOutbound:
+      deps.fetchOutbound ??
+      ((businessId: string, sinceIso: string) =>
+        listRecentOutboundMessages(
+          businessId,
+          sinceIso,
+          deps.client ? { client: deps.client } : {}
+        )),
+    findMatching: deps.findMatching ?? findMatchingConflict,
+    insert: deps.insert ?? insertConflict,
+    markAlerted: deps.markAlerted ?? markConflictAlerted,
+    dispatch: deps.dispatch ?? dispatchUrgentNotification,
+    scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
+    now: deps.now ?? (() => new Date())
+  };
+  /* c8 ignore stop */
+}
+
+async function gatherSources(
+  businessId: string,
+  deps: ReturnType<typeof resolveScanDeps>
+): Promise<ConflictSource[]> {
+  const sinceIso = new Date(
+    deps.now().getTime() - OUTBOUND_WINDOW_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+  const [config, facts, flows, outbound] = await Promise.all([
+    deps.fetchConfig(businessId),
+    deps.fetchFacts(businessId),
+    deps.fetchFlows(businessId),
+    deps.fetchOutbound(businessId, sinceIso)
+  ]);
+  const sources: ConflictSource[] = [];
+  if (config?.identity_md) {
+    sources.push({
+      source: "identity",
+      location: "identity.md",
+      text: config.identity_md,
+      ref: { kind: "identity" }
+    });
+  }
+  if (config?.soul_md) {
+    sources.push({
+      source: "soul",
+      location: "soul.md",
+      text: config.soul_md,
+      ref: { kind: "soul" }
+    });
+  }
+  if (config?.memory_md) {
+    sources.push({
+      source: "memory",
+      location: "memory.md",
+      text: config.memory_md,
+      ref: { kind: "memory" }
+    });
+  }
+  for (const fact of facts) {
+    const text = `${fact.object_value ?? ""} ${fact.source_text ?? ""}`.trim();
+    if (!text) continue;
+    sources.push({
+      source: "memory_fact",
+      location: `memory fact ${fact.predicate}`,
+      text,
+      ref: {
+        kind: "memory_fact",
+        factId: fact.id,
+        predicate: fact.predicate,
+        subjectEntityId: fact.subject_entity_id
+      }
+    });
+  }
+  for (const flow of flows as AiFlowRow[]) {
+    for (const step of collectFlowStepTexts(flow.definition)) {
+      sources.push({
+        source: "flow",
+        location: `flow ${flow.name}, step ${step.stepId} (${step.stepType})`,
+        text: step.text,
+        ref: {
+          kind: "flow",
+          flowId: flow.id,
+          flowName: flow.name,
+          stepId: step.stepId,
+          field: step.field
+        }
+      });
+    }
+  }
+  for (const sms of outbound.sms) {
+    sources.push({
+      source: "sms_outbound",
+      location: `sent SMS ${shortDate(sms.created_at)}`,
+      text: sms.body,
+      ref: { kind: "outbound", table: "sms_outbound_log", rowId: sms.id }
+    });
+  }
+  for (const email of outbound.email) {
+    const text = `${email.subject ?? ""} ${email.body_preview ?? ""}`.trim();
+    if (!text) continue;
+    sources.push({
+      source: "email_outbound",
+      location: `sent email ${shortDate(email.created_at)}`,
+      text,
+      ref: { kind: "outbound", table: "email_log", rowId: email.id }
+    });
+  }
+  return sources;
+}
+
+/**
+ * Scan one tenant: gather, detect, store what is new, alert once per new
+ * conflict. Returns the counts; throws only when gathering itself fails.
+ */
+export async function scanBusiness(
+  businessId: string,
+  deps: ScanBusinessDeps = {}
+): Promise<ScanBusinessResult> {
+  const resolved = resolveScanDeps(deps);
+  const sources = await gatherSources(businessId, resolved);
+  const conflicts = detectConflicts(sources);
+  let newConflicts = 0;
+  let deduped = 0;
+  let alertsSent = 0;
+  for (const conflict of conflicts) {
+    const existing = await resolved.findMatching(businessId, conflict);
+    if (existing) {
+      deduped += 1;
+      continue;
+    }
+    const row: KnowledgeConflictRow = await resolved.insert(businessId, conflict);
+    newConflicts += 1;
+    await resolved.dispatch({
+      businessId,
+      summary: conflictQuestion(conflict),
+      kind: "knowledge_conflict",
+      ctaPath: "/dashboard",
+      payload: { conflict_id: row.id, fact_key: conflict.factKey }
+    });
+    await resolved.markAlerted(row.id);
+    alertsSent += 1;
+  }
+  if (newConflicts > 0) resolved.scheduleVault(businessId);
+  return {
+    businessId,
+    sourcesScanned: sources.length,
+    conflictsFound: conflicts.length,
+    newConflicts,
+    deduped,
+    alertsSent
+  };
+}
+
+export type ScanAllDeps = ScanBusinessDeps & {
+  listBusinesses?: typeof listBusinesses;
+};
+
+export type ScanAllResult = {
+  scanned: number;
+  newConflicts: number;
+  deduped: number;
+  alertsSent: number;
+  errors: Array<{ businessId: string; message: string }>;
+};
+
+/** Scan every tenant. One tenant's failure is recorded, never fatal. */
+export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAllResult> {
+  /* c8 ignore start -- production default; tests inject listBusinesses */
+  const list = deps.listBusinesses ?? listBusinesses;
+  /* c8 ignore stop */
+  const businesses = await list();
+  const result: ScanAllResult = {
+    scanned: 0,
+    newConflicts: 0,
+    deduped: 0,
+    alertsSent: 0,
+    errors: []
+  };
+  for (const business of businesses) {
+    try {
+      const one = await scanBusiness(business.id, deps);
+      result.scanned += 1;
+      result.newConflicts += one.newConflicts;
+      result.deduped += one.deduped;
+      result.alertsSent += one.alertsSent;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      result.errors.push({ businessId: business.id, message });
+      logger.error("knowledge-contradiction-sweep: tenant scan failed", {
+        businessId: business.id,
+        error: message
+      });
+    }
+  }
+  return result;
+}

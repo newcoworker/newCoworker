@@ -20,6 +20,7 @@ import {
 import { staffModeEnabled } from "@/lib/owner-surfaces/staff-mode";
 import { CoworkerProvisioningProgress } from "@/components/dashboard/CoworkerProvisioningProgress";
 import { PhoneNumberCard } from "@/components/dashboard/PhoneNumberCard";
+import { KnowledgeConflictsSection } from "@/components/dashboard/KnowledgeConflictsSection";
 import { UnverifiedEmailBanner } from "@/components/dashboard/UnverifiedEmailBanner";
 import { getCustomerProfileByEmail } from "@/lib/db/customer-profiles";
 import { Card } from "@/components/ui/Card";
@@ -190,6 +191,8 @@ export default async function DashboardPage() {
               <p className="text-xs text-parchment/60 mt-1">{t("pausedBody")}</p>
             </Card>
           )}
+
+          <KnowledgeConflictsSection businessId={business.id} />
 
           {showProvisioningWidget && (
             <CoworkerProvisioningProgress

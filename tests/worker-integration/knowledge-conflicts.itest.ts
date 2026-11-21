@@ -1,0 +1,124 @@
+/**
+ * The knowledge_conflicts table, its columns, its kind check, and its RLS
+ * posture are real predicates. A mocked builder cannot prove the table
+ * exists or that anon cannot read it. This seeds a business and a conflict
+ * row with the service-role client and asserts the persisted shape, then
+ * proves the anon key sees nothing.
+ */
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { beforeAll, describe, expect, it } from "vitest";
+import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
+
+let db: SupabaseClient;
+
+beforeAll(() => {
+  db = serviceDb();
+});
+
+function anonKey(): string {
+  const key = process.env.ITEST_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
+  if (!key) {
+    throw new Error(
+      "ITEST_ANON_KEY is not set. Export the anon key from `supabase status`. The service role bypasses RLS."
+    );
+  }
+  return key;
+}
+
+function anonClient(): SupabaseClient {
+  return createClient(SUPABASE_URL, anonKey(), {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+}
+
+const CONFLICT_VALUES = [
+  {
+    displayValue: "$100/week",
+    displayValues: ["$100/week"],
+    normalized: (100 * 52) / 12,
+    locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+  },
+  {
+    displayValue: "$200/week",
+    displayValues: ["$200/week"],
+    normalized: (200 * 52) / 12,
+    locations: [
+      {
+        source: "flow",
+        location: "flow KYP Leads",
+        excerpt: "$200/week",
+        ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+      }
+    ]
+  }
+];
+
+describe("knowledge_conflicts table", () => {
+  it("stores and returns a conflict row with its values, status, and timestamps", async () => {
+    const biz = await seedBusiness(db, "Knowledge conflicts KYP");
+    const { data, error } = await db
+      .from("knowledge_conflicts")
+      .insert({
+        business_id: biz,
+        fact_key: "price",
+        fact_label: "price",
+        kind: "price",
+        values: CONFLICT_VALUES,
+        status: "open"
+      })
+      .select()
+      .single();
+    expect(error).toBeNull();
+    expect(data.id).toBeTruthy();
+    expect(data.business_id).toBe(biz);
+    expect(data.fact_key).toBe("price");
+    expect(data.values).toHaveLength(2);
+    expect(data.values[0].displayValue).toBe("$100/week");
+    expect(data.status).toBe("open");
+    expect(data.detected_at).toBeTruthy();
+    expect(data.resolved_at).toBeNull();
+
+    const { data: read, error: readErr } = await db
+      .from("knowledge_conflicts")
+      .select("*")
+      .eq("business_id", biz)
+      .eq("status", "open");
+    expect(readErr).toBeNull();
+    expect(read).toHaveLength(1);
+    expect(read[0].id).toBe(data.id);
+  });
+
+  it("rejects an unknown kind through the check constraint", async () => {
+    const biz = await seedBusiness(db, "Knowledge conflicts kind check");
+    const { error } = await db.from("knowledge_conflicts").insert({
+      business_id: biz,
+      fact_key: "price",
+      fact_label: "price",
+      kind: "not_a_kind",
+      values: CONFLICT_VALUES,
+      status: "open"
+    });
+    expect(error).not.toBeNull();
+    expect(error?.message).toMatch(/check constraint|violates check/i);
+  });
+
+  it("keeps anon clients out: RLS is on and no policy lets anon read rows", async () => {
+    const biz = await seedBusiness(db, "Knowledge conflicts RLS");
+    const { error: insErr } = await db.from("knowledge_conflicts").insert({
+      business_id: biz,
+      fact_key: "price",
+      fact_label: "price",
+      kind: "price",
+      values: CONFLICT_VALUES,
+      status: "open"
+    });
+    expect(insErr).toBeNull();
+
+    const { data, error } = await anonClient()
+      .from("knowledge_conflicts")
+      .select("id")
+      .eq("business_id", biz);
+    expect(error).toBeNull();
+    expect(data).toHaveLength(0);
+  });
+});

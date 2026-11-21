@@ -3087,7 +3087,16 @@
       "billing": "Billing →",
       "billingBlurb": "Voice minutes and top-ups",
       "accountSettings": "Account Settings →",
-      "accountSettingsBlurb": "Account and preferences"
+      "accountSettingsBlurb": "Account and preferences",
+      "knowledgeConflictTitle": "Your coworker found conflicting facts",
+      "knowledgeConflictSubtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise.",
+      "knowledgeConflictAlsoSeenAs": "Also seen as {values}",
+      "knowledgeConflictFoundIn": "Found in {places}",
+      "knowledgeConflictOtherValue": "Or type the current value",
+      "knowledgeConflictConfirm": "Confirm this value",
+      "knowledgeConflictConfirming": "Confirming...",
+      "knowledgeConflictUndo": "Undo",
+      "knowledgeConflictUndoing": "Undoing..."
     },
     "activityFilters": {
       "filterByType": "Filter by type",
