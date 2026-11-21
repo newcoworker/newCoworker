@@ -944,9 +944,11 @@ describe("softDeleteEmailLogEntry", () => {
 
 describe("listPriorEmailLogForThreadAndSender", () => {
   /**
-   * select → eq(biz) → in → order → limit, one chain serving both queries.
+   * select → eq(biz) → in/or → order → limit, one chain serving both queries.
    * The two queries run in Promise.all, so limit() is invoked thread-first,
-   * sender-second, and each call consumes the next queued result.
+   * sender-second, and each call consumes the next queued result. The thread
+   * axis uses `.in()`; the sender axis uses `.or()` with an escaped exact
+   * ilike per sender (see listPriorEmailLogForThreadAndSender).
    */
   function historyChain(results: Array<{ data: unknown; error: { message: string } | null }>) {
     let i = 0;
@@ -954,9 +956,10 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     limit.mockImplementation(() => Promise.resolve(results[Math.min(i++, results.length - 1)]));
     const order = vi.fn(() => ({ limit }));
     const inFn = vi.fn(() => ({ order }));
-    const eq = vi.fn(() => ({ in: inFn }));
+    const orFn = vi.fn(() => ({ order }));
+    const eq = vi.fn(() => ({ in: inFn, or: orFn }));
     const select = vi.fn(() => ({ eq }));
-    return { select, eq, inFn, order, limit };
+    return { select, eq, inFn, orFn, order, limit };
   }
 
   const threadRow = (id: string, created_at: string) => ({
@@ -990,19 +993,21 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows.map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
     expect(c.eq).toHaveBeenCalledWith("business_id", "biz");
     expect(c.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
-    expect(c.inFn).toHaveBeenCalledWith("from_email", ["luis@agency.example.com"]);
+    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."luis@agency.example.com"');
   });
 
   it("queries only the axis that has values", async () => {
     const c = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["a@x.com"], makeDb(c) as never);
     expect(c.select).toHaveBeenCalledTimes(1);
-    expect(c.inFn).toHaveBeenCalledWith("from_email", ["a@x.com"]);
+    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."a@x.com"');
+    expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", ["t1"], [], makeDb(c2) as never);
     expect(c2.select).toHaveBeenCalledTimes(1);
     expect(c2.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
+    expect(c2.orFn).not.toHaveBeenCalled();
   });
 
   it("builds its own client when none is passed", async () => {
@@ -1105,14 +1110,37 @@ describe("listPriorEmailLogForThreadAndSender", () => {
   });
 
   /**
-   * A fake email_log that behaves like Postgres for `.in()`: text `=`
-   * is case-sensitive, so a row stored as Luis@Agency.example.com never
-   * matches a query for luis@agency.example.com. The real lookup must
-   * normalize both sides, or the relationship hint loses the prior mail.
+   * A fake email_log that behaves like Postgres for the sender lookup:
+   * text `=` (`.in()`) is case-sensitive, while `ilike` compares
+   * case-insensitively with LIKE metacharacters (`%` and `_` wildcards,
+   * backslash escapes). The real lookup must compare in the database with
+   * an escaped exact ilike, or the relationship hint loses prior mail
+   * stored under provider casing.
    */
   function caseSensitiveEmailLogDb() {
     const rows: Array<Record<string, unknown>> = [];
     let nextId = 1;
+    const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Apply LIKE semantics to a pattern: \x is a literal x, % matches any
+    // run, _ matches one character, everything else is literal. The
+    // comparison itself is case-insensitive, like Postgres ilike.
+    const likeMatches = (pattern: string, value: string): boolean => {
+      let re = "^";
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === "\\" && i + 1 < pattern.length) {
+          i++;
+          re += escapeRegExp(pattern[i]);
+        } else if (ch === "%") {
+          re += ".*";
+        } else if (ch === "_") {
+          re += ".";
+        } else {
+          re += escapeRegExp(ch);
+        }
+      }
+      return new RegExp(`${re}$`, "i").test(value);
+    };
     const from = () => ({
       insert: (values: Record<string, unknown>) => {
         const row = {
@@ -1121,15 +1149,18 @@ describe("listPriorEmailLogForThreadAndSender", () => {
           ...values
         };
         rows.push(row);
+        const selected = { data: { id: row.id }, error: null };
         return {
           select: () => ({
-            single: () => Promise.resolve({ data: { id: row.id }, error: null })
+            single: () => Promise.resolve(selected),
+            maybeSingle: () => Promise.resolve(selected)
           })
         };
       },
       select: (_columns: string) => {
         const eqs: Array<[string, unknown]> = [];
         const ins: Array<[string, unknown[]]> = [];
+        const ors: Array<[string, string]> = [];
         const chain = {
           eq: (col: string, val: unknown) => {
             eqs.push([col, val]);
@@ -1139,12 +1170,23 @@ describe("listPriorEmailLogForThreadAndSender", () => {
             ins.push([col, vals]);
             return chain;
           },
+          or: (filter: string) => {
+            // from_email.ilike."pattern",from_email.ilike."pattern":
+            // unescape the filter grammar (\" and \\) back to the LIKE
+            // pattern, one arm per sender.
+            for (const m of filter.matchAll(/([A-Za-z_]+)\.ilike\.("(?:[^"\\]|\\.)*")/g)) {
+              ors.push([m[1], m[2].slice(1, -1).replace(/\\(.)/g, "$1")]);
+            }
+            return chain;
+          },
           order: () => chain,
           limit: () => {
             const out = rows.filter(
               (r) =>
                 eqs.every(([c, v]) => r[c] === v) &&
-                ins.every(([c, vs]) => (vs as unknown[]).includes(r[c]))
+                ins.every(([c, vs]) => (vs as unknown[]).includes(r[c])) &&
+                (ors.length === 0 ||
+                  ors.some(([c, pattern]) => likeMatches(pattern, String(r[c] ?? ""))))
             );
             return Promise.resolve({ data: out, error: null });
           }
@@ -1156,11 +1198,74 @@ describe("listPriorEmailLogForThreadAndSender", () => {
   }
 
   it("finds a row stored with mixed-case from_email when queried lowercase", async () => {
-    // Bugbot, PR #2298 round 4: listPriorEmailLogForThreadAndSender used
-    // .in("from_email", senders) with provider casing while
-    // recordInboundTriggerEmail stored from_email as the provider sent it,
-    // so a casing mismatch never returned the row and the relationship
-    // hint lost the prior mail.
+    // NCPO, PR #2298 round 5: the row sits in prod with provider casing
+    // (recordInboundTriggerEmail stores from_email as sent), so seed it
+    // mixed-case directly instead of through the writer. The lookup must
+    // compare case-insensitively in the database: round 4 lowercased only
+    // the bind values and used a case-sensitive `.in()`, so this failed
+    // on e3421ced.
+    const db = caseSensitiveEmailLogDb();
+    db.rows.push({
+      id: "elog-1",
+      business_id: "biz",
+      thread_id: "t-other",
+      direction: "inbound",
+      from_email: "Luis@Agency.example.com",
+      subject: "Earlier idea",
+      body_preview: "First note.",
+      provider_message_id: "m-early",
+      created_at: "2026-11-17T10:00:00Z"
+    });
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["luis@agency.example.com"],
+      db as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["elog-1"]);
+  });
+
+  it("does not match a different address that merely contains the sender", async () => {
+    // The ilike must be exact, not a substring: "xluis@agency.example.com"
+    // and "luis@agency.example.com.evil.com" are different mailboxes.
+    const db = caseSensitiveEmailLogDb();
+    db.rows.push(
+      {
+        id: "elog-1",
+        business_id: "biz",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "xluis@agency.example.com",
+        subject: "Other mailbox",
+        body_preview: "Not Luis.",
+        provider_message_id: "m-x",
+        created_at: "2026-11-17T10:00:00Z"
+      },
+      {
+        id: "elog-2",
+        business_id: "biz",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "luis@agency.example.com.evil.com",
+        subject: "Other mailbox",
+        body_preview: "Not Luis either.",
+        provider_message_id: "m-evil",
+        created_at: "2026-11-17T10:00:00Z"
+      }
+    );
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["luis@agency.example.com"],
+      db as never
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("stores from_email with its original casing", async () => {
+    // NCPO, PR #2298 round 5: round 4 lowercased from_email on write,
+    // which mangled 'Name <address>' display names on the Emails page and
+    // activity feed. Both writers keep provider casing now.
     const db = caseSensitiveEmailLogDb();
     await recordInboundTriggerEmail(
       {
@@ -1174,19 +1279,25 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       },
       db as never
     );
-    // The stored side is normalized too: lowercasing only the query
-    // values would still miss the mixed-case row.
-    expect(db.rows[0]?.from_email).toBe("luis@agency.example.com");
-    const rows = await listPriorEmailLogForThreadAndSender(
-      "biz",
-      [],
-      ["luis@agency.example.com"],
+    expect(db.rows[0]?.from_email).toBe("Luis@Agency.example.com");
+    await recordTenantMailboxInbound(
+      {
+        businessId: "biz",
+        toEmail: "amy@newcoworker.com",
+        fromEmail: "Luis <Luis@Agency.example.com>",
+        subject: "Re: idea",
+        bodyText: "Hello"
+      },
       db as never
     );
-    expect(rows.map((r) => r.id)).toEqual(["elog-1"]);
+    expect(db.rows[1]?.from_email).toBe("Luis <Luis@Agency.example.com>");
   });
 
-  it("lowercases the sender values it queries with", async () => {
+  it("queries the sender axis with an escaped exact ilike", async () => {
+    // NCPO, PR #2298 round 5: the comparison happens in the database.
+    // The pattern keeps the query casing (ilike is case-insensitive) and
+    // escapes LIKE metacharacters, so joe_smith does not wildcard-match
+    // joeXsmith.
     const c = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender(
       "biz",
@@ -1194,6 +1305,11 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       ["Luis@Agency.example.com"],
       makeDb(c) as never
     );
-    expect(c.inFn).toHaveBeenCalledWith("from_email", ["luis@agency.example.com"]);
+    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."Luis@Agency.example.com"');
+    expect(c.inFn).not.toHaveBeenCalled();
+
+    const c2 = historyChain([{ data: [], error: null }]);
+    await listPriorEmailLogForThreadAndSender("biz", [], ["joe_smith@x.com"], makeDb(c2) as never);
+    expect(c2.orFn).toHaveBeenCalledWith('from_email.ilike."joe\\\\_smith@x.com"');
   });
 });

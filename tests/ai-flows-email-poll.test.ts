@@ -2676,9 +2676,10 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
   });
 
   it("counts a prior row stored with mixed-case from_email in the relationship hint", async () => {
-    // Bugbot, PR #2298 round 4: the prior row must reach the poller for
-    // the hint to count it. The DB side (stored lowercased, queried
-    // lowercased) is pinned in tests/db-email-log.test.ts; this pins the
+    // Bugbot, PR #2298 round 5: the prior row must reach the poller for
+    // the hint to count it. The DB side (stored with original casing,
+    // compared case-insensitively in the database with an escaped exact
+    // ilike) is pinned in tests/db-email-log.test.ts; this pins the
     // poller half: once the row is returned, a stored
     // "Luis@Agency.example.com" still counts against the lowercase sender
     // key, so the hint names the prior mail.
