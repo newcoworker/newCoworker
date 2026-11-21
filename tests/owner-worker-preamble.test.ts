@@ -74,4 +74,22 @@ describe("OWNER_WORKER_PREAMBLE names only the tools the worker declares", () =>
     }
     expect(OWNER_PREAMBLE).not.toContain("dashboard_");
   });
+
+  it("reads right in both variants: no article before the edit tool name (round 3)", () => {
+    const workerPreferences = section(
+      OWNER_WORKER_PREAMBLE,
+      "LEAD ALERT PREFERENCES"
+    );
+    expect(workerPreferences).not.toMatch(
+      /an dashboard_edit_aiflow apply succeeded/i
+    );
+    expect(workerPreferences).toMatch(
+      /dashboard_edit_aiflow apply succeeded in this turn/i
+    );
+    const inlinePreferences = section(OWNER_PREAMBLE, "LEAD ALERT PREFERENCES");
+    expect(inlinePreferences).not.toMatch(/an edit_aiflow apply succeeded/i);
+    expect(inlinePreferences).toMatch(
+      /edit_aiflow apply succeeded in this turn/i
+    );
+  });
 });
