@@ -57,6 +57,54 @@ type AvailabilityGuardDeps = {
 /** Alert reason when the lead's own booking lookup fails outright. */
 const BOOKING_LOOKUP_FAILED_REASON = "attendee_booking_lookup_failed";
 
+/** A clock with a meridiem marker ("9am", "10:30 PM"). */
+const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/gi;
+/** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
+const SHIFT_RANGE_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b\d{1,2}(?::[0-5]\d)?\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i;
+/** Global twin of SHIFT_RANGE_RE, for counting ranges in a turn. */
+const SHIFT_RANGE_RE_G = new RegExp(SHIFT_RANGE_RE.source, "gi");
+/** A weekday label ("Mon", "Tuesday"): a schedule listing names days. */
+const DAY_LABEL_RE =
+  /\b(?:Mon|Monday|Tue|Tues|Tuesday|Wed|Wednesday|Thu|Thur|Thurs|Thursday|Fri|Friday|Sat|Saturday|Sun|Sunday)\b/i;
+
+/**
+ * True when an owner turn pastes staff schedules instead of naming one
+ * slot: two or more shift ranges, one range plus other clock times, a
+ * range in a multi-line message or next to a day label, or two or more
+ * distinct clocks with no range at all. A single window on one line
+ * ("2-3pm works for Dave") is one specific time, not a paste, so it
+ * still runs through the check. A bare day label or a multi-line
+ * message naming one specific time ("Monday 5pm works for Dave") is
+ * likewise still checked: the day and line signals only gate the
+ * single-range case, they never skip a check on their own (JBB
+ * Healthcare, Nov 2026). A bare "9-5" with no meridiem is not counted:
+ * it also reads as a date range, and the multi-clock rule covers the
+ * usual pasted form.
+ */
+function ownerTurnPastesSchedule(text: string): boolean {
+  const ranges = [...text.matchAll(SHIFT_RANGE_RE_G)];
+  if (ranges.length >= 2) return true;
+  if (ranges.length === 1) {
+    const [range] = ranges;
+    const rangeText = range[0];
+    /* c8 ignore next -- matchAll always sets index on a match, so the fallback never runs */
+    const rangeIndex = range.index ?? 0;
+    const withoutRange =
+      text.slice(0, rangeIndex) + " " + text.slice(rangeIndex + rangeText.length);
+    if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
+    if (DAY_LABEL_RE.test(text)) return true;
+    if (text.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
+    return false;
+  }
+  const clocks = new Set(
+    (text.match(CLOCK_WITH_MERIDIAN_RE) ?? []).map((clock) =>
+      clock.toLowerCase().replace(/\s+/g, "")
+    )
+  );
+  return clocks.size > 1;
+}
+
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
 const SPEAKER_LINE_RE = /^(?:\[(Visitor|Owner)\]:|Texter:)\s*(.*)$/;
@@ -317,6 +365,22 @@ export async function guardOutgoingTimeConfirmation(
     timezone?: string | null;
     customerPhone?: string | null;
     customerEmail?: string | null;
+    /**
+     * The current turn on its own, when the caller knows it. The box
+     * chat worker builds customerText from the whole history, so it
+     * passes the owner's current turn separately: the paste detector
+     * runs on this, never on an earlier turn's pasted schedule. When
+     * absent, the whole customerText is the turn, which is what the
+     * inline owner chat already passes.
+     */
+    currentTurnText?: string | null;
+    /**
+     * Who the reply goes to. "owner" is dashboard owner chat: the reply
+     * is owner-facing, so a rewrite never fires the "lead accepted a
+     * time" alert, and a pasted staff schedule never runs the check.
+     * Every other caller is lead-facing and defaults to "lead".
+     */
+    audience?: "lead" | "owner";
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
@@ -383,6 +447,20 @@ export async function guardOutgoingTimeConfirmation(
       }
     }
     const result = { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+    logDecision(result, bookingLookup);
+    return result;
+  }
+  // Owner chat is not a lead turn: a pasted staff schedule names many
+  // times, never one specific slot, so the check never runs on it (JBB
+  // Healthcare, Nov 2026). The detector reads the current owner turn
+  // only: the worker builds customerText from the whole history, so a
+  // paste from an earlier turn must not suppress the check on this
+  // turn ("tell Dave 5pm works"). A genuine single-clock operational
+  // ask ("Tell Dave that 5pm works for him") still runs through the
+  // check.
+  const pasteSource = args.currentTurnText ?? args.customerText;
+  if (args.audience === "owner" && ownerTurnPastesSchedule(pasteSource)) {
+    const result = { reply: args.reply, rewritten: false, reason: "owner_schedule_paste" };
     logDecision(result, bookingLookup);
     return result;
   }
@@ -456,7 +534,12 @@ export async function guardOutgoingTimeConfirmation(
 }
 
 async function finish(
-  args: { businessId: string; reply: string; customerText: string },
+  args: {
+    businessId: string;
+    reply: string;
+    customerText: string;
+    audience?: "lead" | "owner";
+  },
   now: Date,
   businessTimezone: string | null,
   evidence: AvailabilityEvidence,
@@ -481,12 +564,15 @@ async function finish(
   // happened to name), and a booking lookup failure alerts even when the
   // slot check still passes, so a broken booking read never goes quiet.
   // When both happen, the rewrite reason wins and the failure is logged.
+  // Owner chat never alerts: the "lead accepted a time" alert is about a
+  // lead, and no lead accepted anything in an owner turn (JBB Healthcare,
+  // Nov 2026). The rewrite itself still happens there.
   const alertReason = result.rewritten
     ? result.reason
     : bookingLookupFailed
       ? BOOKING_LOOKUP_FAILED_REASON
       : null;
-  if (alertReason) {
+  if (alertReason && args.audience !== "owner") {
     const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
     try {
       await notify(args.businessId, alertReason);

@@ -6,6 +6,8 @@ export const UNVERIFIED_TIME_REPLY: string;
 
 export function mightConfirmTime(reply: string, customerText: string): boolean;
 
+export function ownerTurnPastesSchedule(text: string): boolean;
+
 export function customerContextFromMessages(
   inputMessages: Array<{ role?: string; content?: unknown }> | null | undefined
 ): string;
