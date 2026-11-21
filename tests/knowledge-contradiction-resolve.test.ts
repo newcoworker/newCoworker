@@ -1397,7 +1397,7 @@ describe("knowledge-contradiction resolve", () => {
       source: "flow",
       location: "flow flow-2 step 0 body",
       excerpt: "$200/week",
-      ref: { kind: "flow", flowId: "flow-2", stepIndex: 0, field: "body" }
+      ref: { kind: "flow", flowId: "flow-2", flowName: "KYP Leads 2", stepId: "send_sms", field: "body" }
     });
     const harness = makeHarness({
       getConflict: vi.fn(async () => conflict),

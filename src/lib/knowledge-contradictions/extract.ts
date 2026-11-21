@@ -186,7 +186,7 @@ function canonicalDayQualifier(raw: string): string {
  * keep the bare "hours" key. Weekday hours and Saturday hours are
  * different facts, never a conflict with each other.
  */
-export function hoursDayQualifier(text: string, start: number, end: number): string | null {
+function hoursDayQualifier(text: string, start: number, end: number): string | null {
   const sentenceStart =
     Math.max(
       text.lastIndexOf(".", start),
@@ -422,7 +422,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
 }
 
 /** Do two normalized price values agree within the tolerance? */
-export function priceValuesAgree(a: number, b: number): boolean {
+function priceValuesAgree(a: number, b: number): boolean {
+  /* c8 ignore next -- equal values short-circuit in moneyValuesAgree's overlap check before reaching here. */
   if (a === b) return true;
   const larger = Math.max(Math.abs(a), Math.abs(b));
   return Math.abs(a - b) / larger <= PRICE_AGREEMENT_TOLERANCE;
