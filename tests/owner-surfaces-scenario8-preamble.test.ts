@@ -83,10 +83,10 @@ describe("BDD scenario 8: owner ask to change what lead automations send", () =>
       expect(preferences).toMatch(/Confirm it only when this turn's note says the preference was saved/i);
     });
 
-    it("still never claims an automation edit without an edit_aiflow apply in this turn", () => {
+    it("still never claims an automation edit unless edit_aiflow apply succeeded in this turn", () => {
       const preferences = section(OWNER_PREAMBLE, "LEAD ALERT PREFERENCES");
       expect(preferences).toMatch(
-        /Never say you edited an automation, a flow, or a template unless an edit_aiflow apply succeeded in this turn/i
+        /Never say you edited an automation, a flow, or a template unless edit_aiflow apply succeeded in this turn/i
       );
     });
 
