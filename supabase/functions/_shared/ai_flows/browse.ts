@@ -121,6 +121,22 @@ export function renderErrorFields(body: unknown): { error: string; detail: strin
   };
 }
 
+/** The render service's forEachLink list-wait outcome, when it reports one. */
+export type ForEachListWait = {
+  /** At least one matching row attached before the budget ran out. */
+  appeared: boolean;
+  /** The row count seen when the wait ended (0 when nothing appeared). */
+  rows: number;
+  /** The count held still for the steady window before the budget ran out. */
+  stable: boolean;
+  /** The budget ran out while rows were still growing; the snapshot may be partial. */
+  timedOut: boolean;
+  /** Wall-clock time the wait consumed, in ms. */
+  waitedMs: number;
+  /** True when the full budget passed with 0 rows: a confirmed-empty list. */
+  empty?: boolean;
+};
+
 /** Loop-over-list outcome when a browse_action carried `forEachLink`. */
 export type ForEachSummary = {
   /** How many list links the service MATCHED (the pre-cap total, not visits). */
@@ -141,6 +157,15 @@ export type ForEachSummary = {
   remaining: number;
   /** Up to a few human-readable per-item failure reasons. */
   errors: string[];
+  /**
+   * Human-readable list-wait diagnostics (e.g. a confirmed-empty list, or a
+   * wait that timed out while rows were still growing). Diagnostic only:
+   * never a failure reason, and never what decides fail_collect. Absent on
+   * an older render service.
+   */
+  notes?: string[];
+  /** The render service's structured list-wait outcome, when it reports one. */
+  listWait?: ForEachListWait;
 };
 
 export type ActionRenderResult = {
@@ -231,7 +256,45 @@ function parseForEach(raw: unknown): ForEachSummary | null {
   const errors = Array.isArray(f.errors)
     ? f.errors.filter((e): e is string => typeof e === "string").slice(0, 20)
     : [];
-  return { items, succeeded, failed, remaining, errors };
+  const notes = Array.isArray(f.notes)
+    ? f.notes.filter((e): e is string => typeof e === "string").slice(0, 20)
+    : [];
+  const listWait = parseForEachListWait(f.listWait);
+  return {
+    items,
+    succeeded,
+    failed,
+    remaining,
+    errors,
+    ...(notes.length ? { notes } : {}),
+    ...(listWait ? { listWait } : {})
+  };
+}
+
+/** Coerce a render `listWait` outcome, or undefined when absent/malformed. */
+function parseForEachListWait(raw: unknown): ForEachListWait | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const w = raw as Record<string, unknown>;
+  const bool = (v: unknown) => (typeof v === "boolean" ? v : null);
+  const num = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+  const appeared = bool(w.appeared);
+  const rows = num(w.rows);
+  const stable = bool(w.stable);
+  const timedOut = bool(w.timedOut);
+  const waitedMs = num(w.waitedMs);
+  if (appeared === null || rows === null || stable === null || timedOut === null || waitedMs === null) {
+    return undefined;
+  }
+  const empty = bool(w.empty);
+  return {
+    appeared,
+    rows,
+    stable,
+    timedOut,
+    waitedMs,
+    ...(empty === true ? { empty: true } : {})
+  };
 }
 
 /**

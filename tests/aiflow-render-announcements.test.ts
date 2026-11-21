@@ -667,7 +667,9 @@ describe("the forEachLink loop captures the list page before navigating away", (
   it("captures the list-page screenshot and source before performForEach navigates away", () => {
     const shotAt = branch.indexOf("const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;");
     const srcAt = branch.indexOf("const beforeSource = wantListDebug ? await capturePageSource(page) : null;");
-    const loopAt = branch.indexOf("await performForEach(page, forEachLink, actions, forEachMatch)");
+    const loopAt = branch.indexOf(
+      "await performForEach(page, forEachLink, actions, forEachMatch, listWait)"
+    );
     expect(shotAt).toBeGreaterThan(-1);
     expect(srcAt).toBeGreaterThan(shotAt);
     expect(loopAt).toBeGreaterThan(srcAt);

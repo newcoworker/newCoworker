@@ -9,7 +9,8 @@
     "extension/**"
   ],
   "ignoreIssues": {
-    "tests/micromatch-picomatch-override.test.ts": ["unlisted"]
+    "tests/micromatch-picomatch-override.test.ts": ["unlisted"],
+    "tests/aiflow-render-foreach-chromium.test.ts": ["unlisted"]
   },
   "ignoreBinaries": ["jq", "openssl"]
 }

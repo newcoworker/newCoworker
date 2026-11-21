@@ -51,6 +51,11 @@ export function capForEachList(hrefs: string[]): {
   capNote: string | null;
 };
 export const CLICK_TEXT_APPEAR_MS: number;
+export const FOREACH_LINK_APPEAR_MS: number;
+export const FOREACH_LINK_STEADY_MS: number;
+export const FOREACH_LINK_STEADY_POLL_MS: number;
+/** Redeploy marker: merging vps/aiflow-render does not ship the sidecar. */
+export const FOREACH_LIST_WAIT_REDEPLOY_NOTE: string;
 export const CHECK_TOTAL_APPEAR_MS: number;
 export const CLICK_TEXT_APPEAR_POLL_MS: number;
 export const EXPECT_TEXT_TIMEOUT_MS: number;
@@ -211,6 +216,30 @@ export function waitForExpectedText(
   text: unknown,
   timeoutMs?: number
 ): Promise<boolean>;
+export function waitForForEachLinks(
+  page: RenderPage,
+  selector: string,
+  timeoutMs?: number
+): Promise<boolean>;
+export interface ForEachListWaitOutcome {
+  appeared: boolean;
+  rows: number;
+  stable: boolean;
+  timedOut: boolean;
+  waitedMs: number;
+  /** True when the full budget passed with 0 rows: a confirmed-empty list. */
+  empty?: boolean;
+}
+export function waitForForEachListSettled(
+  page: RenderPage,
+  selector: string,
+  timeoutMs?: number,
+  opts?: { steadyMs?: number; pollMs?: number }
+): Promise<ForEachListWaitOutcome>;
+export function formatForEachWaitNote(
+  listWait: ForEachListWaitOutcome | null | undefined,
+  selector: string
+): string;
 
 /**
  * One action's dry-run verdict. `options` is present only on

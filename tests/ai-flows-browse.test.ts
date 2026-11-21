@@ -355,6 +355,70 @@ describe("parseActionResponse", () => {
       forEach: { items: 2, succeeded: 1, failed: 1, remaining: 0, errors: ["real error", "second"] }
     });
   });
+
+  it("passes list-wait notes and the structured outcome through", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: {
+            items: 0,
+            succeeded: 0,
+            failed: 0,
+            errors: [],
+            notes: ['forEachLink "a.card": no rows appeared within 15000ms, list confirmed empty'],
+            listWait: { appeared: false, rows: 0, stable: true, timedOut: false, waitedMs: 15000, empty: true }
+          }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({
+      items: 0,
+      succeeded: 0,
+      failed: 0,
+      remaining: 0,
+      errors: [],
+      notes: ['forEachLink "a.card": no rows appeared within 15000ms, list confirmed empty'],
+      listWait: { appeared: false, rows: 0, stable: true, timedOut: false, waitedMs: 15000, empty: true }
+    });
+  });
+
+  it("parses a listWait without the empty flag and leaves it absent", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: {
+            items: 25,
+            succeeded: 25,
+            failed: 0,
+            errors: [],
+            listWait: { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 }
+          }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({
+      items: 25,
+      succeeded: 25,
+      failed: 0,
+      remaining: 0,
+      errors: [],
+      listWait: { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 }
+    });
+  });
+
+  it("drops a malformed listWait instead of passing it through", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: { items: 2, succeeded: 2, failed: 0, errors: [], listWait: { appeared: "yes", rows: 2 } }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({ items: 2, succeeded: 2, failed: 0, remaining: 0, errors: [] });
+  });
 });
 
 /**
@@ -472,6 +536,76 @@ describe("decideForEach", () => {
       updated: 6,
       left: 24,
       terminal: "lost_list"
+    });
+  });
+
+  it("an empty list with only a wait note in notes is a clean finish (Bugbot discussion_r4649856064)", () => {
+    // Round-2 rework: the list-wait diagnostic moved out of `errors` into
+    // `notes`, so a genuinely empty sweep no longer fails as fail_collect.
+    expect(
+      decideForEach(
+        fe({
+          notes: ['forEachLink "a.card": no rows appeared within 15000ms, list confirmed empty'],
+          listWait: { appeared: false, rows: 0, stable: true, timedOut: false, waitedMs: 15000, empty: true }
+        }),
+        null,
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 1,
+      updated: 0,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
+  it("a stable list whose name filter matches 0 rows is a clean finish", () => {
+    // The list hydrated fine (25 rows, count stable) but the name filter
+    // matched none of them: items 0, no errors, only the wait note. That is
+    // a drained list, not a collection failure.
+    expect(
+      decideForEach(
+        fe({
+          listWait: { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 },
+          notes: ['forEachLink "a.card": waited 2340ms, 25 row(s), count stable']
+        }),
+        null,
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 1,
+      updated: 0,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
+  it("a partial-count timeout sweeps the rows it saw and finishes drained, with no error deciding it", () => {
+    // The list was still growing at the deadline, so the snapshot is
+    // partial (12 seen of more), but the 12 it saw all updated. The timeout
+    // note rides in `notes` and the structured outcome in `listWait`;
+    // neither turns this into fail_collect.
+    expect(
+      decideForEach(
+        fe({
+          items: 12,
+          succeeded: 12,
+          failed: 0,
+          remaining: 0,
+          listWait: { appeared: true, rows: 12, stable: false, timedOut: true, waitedMs: 15000 },
+          notes: ["forEachLink \"a.card\": list wait timed out after 15000ms with 12 row(s) seen"]
+        }),
+        null,
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 1,
+      updated: 12,
+      left: 0,
+      terminal: "list_drained"
     });
   });
 
