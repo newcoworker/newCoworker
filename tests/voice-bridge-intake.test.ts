@@ -1803,13 +1803,26 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     // "Without such an offer, hold music is still a recording" sentence
     // could stamp the referral as a mailbox while the partner is still
     // dialing the seller.
+    // Bugbot on #2296 round 4: the old last sentence made a live seller
+    // reportable as voicemail, which drops the referral. Only a real
+    // mailbox greeting on the seller's line is reportable after that.
     expect(TRANSFER_PARTNER_MENU_LINE).toContain(
       "After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox"
     );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not call `voicemail_reached` for it");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not leave a message");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("until the seller's own line is reached");
-    expect(TRANSFER_PARTNER_MENU_LINE).toContain("a real mailbox greeting on the seller's line");
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("is what can be reported");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "A live person speaking on the seller's line is the referral"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("greet them and continue");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never hang up");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("report it with `voicemail_reached`");
     expect(gated).toContain(TRANSFER_PARTNER_MENU_LINE);
     // The carve-out is what the model reads for the connect phase, and it
     // comes after the rule it narrows.
