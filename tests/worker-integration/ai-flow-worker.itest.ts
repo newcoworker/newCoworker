@@ -595,6 +595,7 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
       .eq("business_id", biz);
     expect(outbound ?? []).toHaveLength(0);
   });
+  const FIRST = "+14165550124";
   const OTHER = "+14165550125";
   const BUSINESS_DID = "+16028053377";
 
