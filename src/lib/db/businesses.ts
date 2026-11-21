@@ -700,7 +700,8 @@ export async function setCustomerChannelsEnabled(
  * The owner's over-cap choice for this business. Null (pre-migration row),
  * undefined, or 'local' all mean 'local'; any other stored value fails
  * closed to 'pause' (see parseOverCapBehavior). Throws on a read error;
- * callers that must keep serving turns catch and default to 'pause'.
+ * callers that must keep serving turns catch and default to 'local'
+ * (Brian's default).
  */
 export async function getOverCapBehavior(
   id: string,

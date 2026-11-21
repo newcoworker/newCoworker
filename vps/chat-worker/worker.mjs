@@ -666,11 +666,10 @@ async function resolveOwnerChatCap() {
 // The tenant's over-cap choice: what an over-cap turn does. Reads
 // businesses.over_cap_behavior fresh on every over-cap turn so an owner
 // switching the choice in Settings takes effect on the next turn without
-// a worker restart. On ANY read error it fails CLOSED to 'pause' (the flat
-// refusal is today's behavior), so a DB blip can never silently switch a
-// tenant onto the local model. parseOverCapBehavior maps null (a
-// pre-migration row) to the migration default 'local' and any unknown
-// string to 'pause'.
+// a worker restart. On ANY read error it falls back to 'local' (Brian's
+// default), so a DB blip can never silently pause a tenant that never
+// chose pause. parseOverCapBehavior maps null (a pre-migration row) to
+// the migration default 'local' and any unknown string to 'pause'.
 async function resolveOverCapBehavior() {
   try {
     const { data, error } = await sb
@@ -682,7 +681,7 @@ async function resolveOverCapBehavior() {
     return parseOverCapBehavior(data?.over_cap_behavior);
   } catch (err) {
     log("warn", "over_cap_behavior_read_failed", { error: err?.message || String(err) });
-    return "pause";
+    return "local";
   }
 }
 
@@ -1180,7 +1179,7 @@ async function processJob(job) {
     const { periodStart, overCap } = await resolveOwnerChatCap();
 
     // Over-cap routing follows the tenant's businesses.over_cap_behavior
-    // choice (resolveOverCapBehavior, fail closed to 'pause'):
+    // choice (resolveOverCapBehavior, read errors fall back to 'local'):
     //   * 'pause': the turn is REFUSED with the flat budget message, no
     //     AI reply at all. The reply is stored like any assistant message
     //     and the job completes normally; the owner can buy a Gemini credit
@@ -1652,6 +1651,31 @@ async function finishWebchatJob(job, content, conversationId, nextState) {
   return msg.id;
 }
 
+// End a webchat turn with NO outbound message: the job flips to done
+// without an assistant row, so the visitor's poll sees a done job and no
+// new message. Used for pause-mode turns and for local turns the gate or
+// the output filter suppresses: a canned line would still be an
+// AI-generated reply, which pause forbids, and a filtered local reply
+// must never reach the visitor. The session's last_seen_at still
+// advances so the session does not look abandoned.
+async function completeWebchatJobSilently(job) {
+  const { error: sErr } = await sb
+    .from("webchat_sessions")
+    .update({ last_seen_at: new Date().toISOString() })
+    .eq("id", job.session_id);
+  if (sErr) log("warn", "webchat_session_update_failed", { error: sErr.message });
+  const { error: jobErr } = await sb
+    .from("webchat_jobs")
+    .update({ status: "done", completed_at: new Date().toISOString() })
+    .eq("id", job.id);
+  if (jobErr) {
+    // The job stays 'processing' and the reclaimer retries it; a re-run
+    // re-evaluates the same gate and suppresses again, so the visitor
+    // still never sees a reply.
+    log("error", "webchat_job_update_failed", { jobId: job.id, error: jobErr.message });
+  }
+}
+
 async function processWebchatJob(job) {
   const t0 = Date.now();
   log("info", "webchat_process_start", {
@@ -1682,16 +1706,27 @@ async function processWebchatJob(job) {
     // Gemini turns meter into owner_chat_model_spend via the llm-router), so
     // the cap read is identical. Anonymous traffic degrading to the free
     // local model, not billing unbounded Gemini, is the entire point.
-    const { overCap } = await resolveOwnerChatCap();
+    const { periodStart, overCap } = await resolveOwnerChatCap();
 
-    // 'pause' means no AI-generated reply on any channel: refuse the
-    // webchat turn even when a local agent is configured. 'local' keeps
-    // the existing degrade to WebchatCoworkerLocal below.
-    if (overCap && (await resolveOverCapBehavior()) === "pause") {
-      log("warn", "webchat_turn_refused_over_cap", { jobId: job.id, behavior: "pause" });
-      await finishWebchatJob(job, WEBCHAT_OVER_CAP_REFUSAL, null, undefined);
-      log("info", "webchat_process_done", { jobId: job.id, ms: Date.now() - t0, refused: true });
-      return;
+    // 'pause' means no AI-generated reply on any channel: the turn ends
+    // with no outbound message at all, not even the visitor-facing
+    // refusal. The claim-time cap alert fires here (once per period,
+    // deduped by sendCapAlertOnce behind the platform endpoint), so a
+    // webchat-only tenant still hears about the cap. 'local' keeps the
+    // existing degrade to WebchatCoworkerLocal below.
+    if (overCap) {
+      const overCapBehavior = await resolveOverCapBehavior();
+      void notifyChatCapAlert(periodStart, overCapBehavior);
+      if (overCapBehavior === "pause") {
+        log("warn", "webchat_turn_suppressed_over_cap", { jobId: job.id, behavior: "pause" });
+        await completeWebchatJobSilently(job);
+        log("info", "webchat_process_done", {
+          jobId: job.id,
+          ms: Date.now() - t0,
+          suppressed: true
+        });
+        return;
+      }
     }
 
     if (overCap && !WEBCHAT_LOCAL_AGENT) {
@@ -1716,6 +1751,24 @@ async function processWebchatJob(job) {
     // over-cap downgrade mid-conversation). The enqueue route replays the
     // history tail in the input every turn, so no context is lost.
     const turnMessages = fallbackMessages ?? job.input_messages;
+
+    // Local-model webchat turns get the same gate customer SMS applies:
+    // a complex visitor ask never reaches the local model. Under cap the
+    // main model answers ungated, as before.
+    if (overCap) {
+      const latestVisitorMessage = extractLatestOwnerMessage(turnMessages);
+      if (classifyLocalTurn(latestVisitorMessage) === "complex") {
+        log("warn", "webchat_turn_local_complex", { jobId: job.id });
+        await completeWebchatJobSilently(job);
+        log("info", "webchat_process_done", {
+          jobId: job.id,
+          ms: Date.now() - t0,
+          suppressed: true
+        });
+        return;
+      }
+    }
+
     let result;
     try {
       result = await callRowboat(turnMessages, null, null, startAgentOpts);
@@ -1730,6 +1783,16 @@ async function processWebchatJob(job) {
       result = await callRowboat(turnMessages, null, null, startAgentOpts);
     }
     const { content, conversationId, state: nextState } = result;
+
+    // A local reply the output filter rejects is suppressed, not sent:
+    // customers get silence, same as customer SMS. Under cap the main
+    // model reply flows through the sentinel strip below, as before.
+    if (overCap && !localReplyPassesFilter(content)) {
+      log("warn", "webchat_turn_local_filtered", { jobId: job.id });
+      await completeWebchatJobSilently(job);
+      log("info", "webchat_process_done", { jobId: job.id, ms: Date.now() - t0, suppressed: true });
+      return;
+    }
 
     // The widget surface has NO sentinel tools. Strip any EMAIL_SEND-style
     // block a confused/prompt-injected model emits: nothing is sent, the

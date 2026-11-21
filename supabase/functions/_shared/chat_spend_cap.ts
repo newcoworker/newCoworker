@@ -332,9 +332,9 @@ export function parseOverCapBehavior(value: unknown): OverCapBehavior {
 /**
  * Read one tenant's over-cap choice from businesses.over_cap_behavior.
  * Callers only read this once the cap is actually hit, so under-cap turns
- * pay no extra read. Never throws: on any read error it fails CLOSED to
- * 'pause', the flat refusal is today's behavior, so a DB blip can never
- * silently switch a tenant onto the local model.
+ * pay no extra read. Never throws: on any read error it falls back to
+ * 'local', Brian's default, so a DB blip can never silently pause a tenant
+ * that never chose pause.
  */
 export async function resolveOverCapBehavior(
   supabase: SpendSupabase,
@@ -346,11 +346,11 @@ export async function resolveOverCapBehavior(
       .select("over_cap_behavior")
       .eq("id", businessId)
       .maybeSingle();
-    if (error) return "pause";
+    if (error) return "local";
     const raw = (data as { over_cap_behavior?: unknown } | null)?.over_cap_behavior;
     return parseOverCapBehavior(raw);
   } catch {
-    return "pause";
+    return "local";
   }
 }
 

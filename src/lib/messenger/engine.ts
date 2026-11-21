@@ -39,6 +39,8 @@ import {
 } from "@/lib/db/business-language";
 import { getContactLanguage, type ContactLanguageRow } from "@/lib/db/contact-language";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
+import { getOverCapBehavior } from "@/lib/db/businesses";
+import type { OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import {
   getChatSpendSnapshotForBusiness,
   type ChatSpendSnapshot
@@ -75,6 +77,9 @@ import {
   US_SPELLING_PROMPT_LINE
 } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 
 /** Same honest copy as the webchat engine's over-cap refusal. */
 export const MESSENGER_ENGINE_OVER_CAP_REFUSAL = edgeEn.MESSENGER_OVER_CAP;
@@ -313,12 +318,29 @@ export type MessengerGeminiTurnDeps = {
   checkScheduleTextEnabled?: (businessId: string) => Promise<boolean>;
   /** Injectable schedule-text core (tests). */
   scheduleText?: typeof scheduleTextTool;
+  /** Injectable over-cap choice read (tests). Defaults to the real read. */
+  getOverCapBehavior?: (businessId: string) => Promise<OverCapBehavior>;
+  /**
+   * Injectable cap-reached alert (tests). Defaults to the real
+   * sendCapAlertOnce call (kind chat_spend, once per period).
+   */
+  fireCapAlert?: (alert: {
+    businessId: string;
+    periodStart: string;
+    overCapBehavior: OverCapBehavior;
+    spendMicros: number;
+  }) => Promise<void>;
 };
 
 export type MessengerGeminiTurnResult = {
   reply: string;
   /** True when the shared AI budget refused the turn (no Gemini call). */
   refusedOverCap: boolean;
+  /**
+   * True when pause mode suppressed the turn entirely: the worker must
+   * send no outbound message. Only ever set alongside refusedOverCap.
+   */
+  suppressedOverCap: boolean;
   toolRounds: number;
 };
 
@@ -381,6 +403,41 @@ export async function runMessengerGeminiTurn(
     // every customer chat surface; there is no separate messenger agent card.
     ((businessId: string) => isAgentToolEnabled(businessId, "sms", "schedule_text"));
   const scheduleText = deps.scheduleText ?? scheduleTextTool;
+  // The raw behavior read; the use site below catches a failure and falls
+  // back to 'local', Brian's default (same as the dashboard route, the SMS
+  // worker, and the chat worker).
+  const readOverCapBehavior = deps.getOverCapBehavior ?? getOverCapBehavior;
+  // The cap-reached alert, fired at over-cap detection in either mode.
+  // Never throws: a failed alert must not fail the turn.
+  const fireCapAlert =
+    deps.fireCapAlert ??
+    (async (alert: {
+      businessId: string;
+      periodStart: string;
+      overCapBehavior: OverCapBehavior;
+      spendMicros: number;
+    }) => {
+      try {
+        const db = await createSupabaseServiceClient();
+        await sendCapAlertOnce(db, {
+          businessId: alert.businessId,
+          kind: "chat_spend",
+          periodKey: alert.periodStart,
+          notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
+          bearer: notificationsWebhookBearer(),
+          payload: {
+            surface: "messenger",
+            over_cap_behavior: alert.overCapBehavior,
+            spend_micros: alert.spendMicros
+          }
+        });
+      } catch (err) {
+        logger.warn("messenger engine: cap-reached alert failed", {
+          businessId: alert.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    });
   /* c8 ignore stop */
 
   const apiKey = env.GOOGLE_API_KEY ?? env.GEMINI_API_KEY ?? "";
@@ -488,9 +545,38 @@ export async function runMessengerGeminiTurn(
     (detected.persist ? detected.language : args.conversation.preferred_language ?? null);
 
   if (overCap) {
+    const overCapBehavior = await readOverCapBehavior(args.businessId).catch(
+      () => "local" as OverCapBehavior
+    );
+    // Messenger never fired the cap alert before: the meter's fuse only
+    // trips on a metered Gemini write, which never happens once turns
+    // refuse here. Fire at detection, in either mode; the once-per-period
+    // dedupe makes this safe on every over-cap turn.
+    await fireCapAlert({
+      businessId: args.businessId,
+      periodStart: snapshot.periodStart,
+      overCapBehavior,
+      spendMicros: snapshot.spendMicros
+    });
+    if (overCapBehavior === "pause") {
+      // Pause: no AI-generated reply on any channel, not even the
+      // visitor-facing refusal. The worker ends the job with no outbound
+      // message when suppressedOverCap is set.
+      logger.warn("messenger engine: over-cap turn suppressed in pause mode; no reply sent", {
+        businessId: args.businessId,
+        conversationId: args.conversation.id
+      });
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0
+      };
+    }
     return {
       reply: messengerOverCapRefusal(threadLanguage ?? detected.language),
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0
     };
   }
@@ -682,7 +768,7 @@ export async function runMessengerGeminiTurn(
           // see it. Null means no identity and no booking lookup.
           customerPhone: bookingPhone
         });
-        return { reply: guarded.reply, refusedOverCap: false, toolRounds };
+        return { reply: guarded.reply, refusedOverCap: false, suppressedOverCap: false, toolRounds };
       }
       // No text and no executable calls: an empty/thinking-only step.
       throw new Error("messenger_engine_no_reply");

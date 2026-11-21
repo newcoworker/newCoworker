@@ -536,14 +536,14 @@ describe("resolveOverCapBehavior", () => {
     );
   });
 
-  it("read error fails closed to pause", async () => {
+  it("read error falls back to local, Brian's default", async () => {
     expect(
       await resolveOverCapBehavior(makeStub({ businessError: "db down" }), "biz")
-    ).toBe("pause");
+    ).toBe("local");
   });
 
-  it("thrown read fails closed to pause", async () => {
-    expect(await resolveOverCapBehavior(makeStub({ tierThrows: true }), "biz")).toBe("pause");
+  it("thrown read falls back to local, Brian's default", async () => {
+    expect(await resolveOverCapBehavior(makeStub({ tierThrows: true }), "biz")).toBe("local");
   });
 
   it("reads the choice from the businesses table", async () => {

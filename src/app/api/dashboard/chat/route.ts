@@ -1152,15 +1152,15 @@ export async function handleDashboardChatPost(
       return null;
     });
     const apiKeyPresent = Boolean(process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY);
-    // The tenant's over-cap choice. A read failure fails CLOSED to 'pause'
-    // (today's flat-refusal behavior) rather than risking a local reply the
-    // owner never chose.
+    // The tenant's over-cap choice. A read failure falls back to 'local'
+    // (Brian's default: customers keep getting replies) rather than
+    // silently pausing a tenant that never chose pause.
     const overCapBehavior = await getOverCapBehavior(body.businessId).catch((behaviorErr) => {
-      logger.warn("dashboard chat: over-cap behavior read failed; failing closed to pause", {
+      logger.warn("dashboard chat: over-cap behavior read failed; falling back to local", {
         businessId: body.businessId,
         error: behaviorErr instanceof Error ? behaviorErr.message : String(behaviorErr)
       });
-      return "pause" as const;
+      return "local" as const;
     });
     const route = resolveChatTurnRoute({
       hasAttachment: attachment !== null,

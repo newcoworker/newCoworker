@@ -50,20 +50,32 @@ const webchatOverCapBlock = WORKER.slice(
   WORKER.indexOf("const startAgent = overCap && WEBCHAT_LOCAL_AGENT")
 );
 
+/** The webchat local turn: gate before the model call, filter after it. */
+const webchatLocalBlock = WORKER.slice(
+  WORKER.indexOf("const startAgent = overCap && WEBCHAT_LOCAL_AGENT"),
+  WORKER.indexOf("const msgId = await finishWebchatJob(job, finalContent")
+);
+
+/** The silent webchat completion helper (pause + gated/filtered local turns). */
+const silentWebchatBlock = WORKER.slice(
+  WORKER.indexOf("async function completeWebchatJobSilently"),
+  WORKER.indexOf("async function processWebchatJob")
+);
+
 describe("chat-worker owner turns over the AI budget", () => {
   it("keeps the flat budget message, in Brian's exact words, for the pause path", () => {
     expect(WORKER).toContain(`const OWNER_CHAT_OVER_CAP_MESSAGE = "${FLAT}";`);
     expect(ownerOverCapBlock).toContain("OWNER_CHAT_OVER_CAP_MESSAGE");
   });
 
-  it("reads the tenant's over_cap_behavior and fails closed to pause", () => {
+  it("reads the tenant's over_cap_behavior and falls back to local on a read error", () => {
     expect(WORKER).toContain('from "./local-gate.mjs"');
     const start = WORKER.indexOf("async function resolveOverCapBehavior");
     expect(start).toBeGreaterThan(-1);
     const fn = WORKER.slice(start, WORKER.indexOf("async function notifyChatCapAlert", start));
     expect(fn).toContain('.select("over_cap_behavior")');
     expect(fn).toContain("parseOverCapBehavior");
-    expect(fn).toContain('return "pause";');
+    expect(fn).toContain('return "local";');
     expect(fn).toContain("over_cap_behavior_read_failed");
   });
 
@@ -131,12 +143,17 @@ describe("chat-worker owner turns over the AI budget", () => {
 });
 
 describe("chat-worker webchat turns over the AI budget", () => {
-  it("pause behavior refuses, even when a local webchat agent is configured", () => {
-    expect(webchatOverCapBlock).toContain(
-      'if (overCap && (await resolveOverCapBehavior()) === "pause") {'
+  it("pause behavior ends the turn with no reply at all, and fires the cap alert", () => {
+    expect(webchatOverCapBlock).toContain('if (overCapBehavior === "pause") {');
+    expect(webchatOverCapBlock).toContain("webchat_turn_suppressed_over_cap");
+    expect(webchatOverCapBlock).toContain("completeWebchatJobSilently(job)");
+    expect(webchatOverCapBlock).toContain("notifyChatCapAlert(periodStart, overCapBehavior)");
+    const pauseBlock = webchatOverCapBlock.slice(
+      webchatOverCapBlock.indexOf('if (overCapBehavior === "pause") {'),
+      webchatOverCapBlock.indexOf("if (overCap && !WEBCHAT_LOCAL_AGENT) {")
     );
-    expect(webchatOverCapBlock).toContain("WEBCHAT_OVER_CAP_REFUSAL");
-    expect(webchatOverCapBlock).toContain("webchat_turn_refused_over_cap");
+    expect(pauseBlock).not.toContain("WEBCHAT_OVER_CAP_REFUSAL");
+    expect(pauseBlock).not.toContain("finishWebchatJob");
   });
 
   it("local behavior still degrades to the local webchat agent instead of refusing", () => {
@@ -148,5 +165,30 @@ describe("chat-worker webchat turns over the AI budget", () => {
   it("still refuses with the visitor-facing line only on no-local-model hosts", () => {
     expect(WORKER).toContain("if (overCap && !WEBCHAT_LOCAL_AGENT) {");
     expect(WORKER).toContain("WEBCHAT_OVER_CAP_REFUSAL");
+  });
+
+  it("local behavior gates complex webchat turns before any model call, sending nothing", () => {
+    expect(webchatLocalBlock).toContain("classifyLocalTurn(latestVisitorMessage)");
+    expect(webchatLocalBlock).toContain('=== "complex"');
+    expect(webchatLocalBlock).toContain("webchat_turn_local_complex");
+    expect(webchatLocalBlock).toContain("completeWebchatJobSilently(job)");
+    const gateBlock = webchatLocalBlock.slice(
+      webchatLocalBlock.indexOf('if (classifyLocalTurn(latestVisitorMessage)'),
+      webchatLocalBlock.indexOf("let result;")
+    );
+    expect(gateBlock).not.toContain("callRowboat");
+  });
+
+  it("local behavior filters the local webchat reply and suppresses it on failure", () => {
+    expect(webchatLocalBlock).toContain("localReplyPassesFilter(content)");
+    expect(webchatLocalBlock).toContain("webchat_turn_local_filtered");
+    expect(webchatLocalBlock).toContain("completeWebchatJobSilently(job)");
+  });
+
+  it("silent completion flips the job done with no assistant row", () => {
+    expect(silentWebchatBlock).toContain('from("webchat_jobs")');
+    expect(silentWebchatBlock).toContain('status: "done"');
+    expect(silentWebchatBlock).not.toContain('from("webchat_messages")');
+    expect(silentWebchatBlock).toContain("last_seen_at");
   });
 });

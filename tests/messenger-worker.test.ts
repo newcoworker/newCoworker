@@ -110,6 +110,7 @@ function makeDeps(
     runTurn: vi.fn(async () => ({
       reply: "Happy to help!",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0
     })),
     send: vi.fn(async () => ({ messageId: "mid-out" })),
@@ -218,6 +219,27 @@ describe("processMessengerJobs", () => {
     });
     await processMessengerJobs({}, deps3);
     expect(deps3.updateContact).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing in pause mode when the engine suppresses the over-cap turn", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_paused",
+      "over_cap_behavior_pause",
+      "2026-07-15T20:05:00Z"
+    );
   });
 
   it("does not generate or send a reply when Messenger auto-reply is off", async () => {

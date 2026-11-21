@@ -1737,7 +1737,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     );
   });
 
-  it("over-cap behavior read failure fails closed to pause", async () => {
+  it("over-cap behavior read failure falls back to local, Brian's default", async () => {
     vi.mocked(getOverCapBehavior).mockRejectedValueOnce(new Error("db down"));
     vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
       periodStart: "2026-07-01T00:00:00.000Z",
@@ -1748,10 +1748,21 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     });
     const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
     const env = await readEnvelope(res);
-    expect(env.data).toMatchObject({ mode: "inline" });
-    expect(insertChatJob).not.toHaveBeenCalled();
+    expect(env.data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+    expect(runInlineChatTurn).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
-    expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
+    expect(assistantAppend).toBeUndefined();
+    // The fire-and-forget alert needs a tick to start.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sendCapAlertOnce).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "chat_spend",
+        periodKey: "2026-07-01T00:00:00.000Z",
+        payload: expect.objectContaining({ surface: "dashboard_chat", over_cap_behavior: "local" })
+      })
+    );
   });
 
   it("attachment turn over cap with the local choice: honest attachment refusal, no job", async () => {
