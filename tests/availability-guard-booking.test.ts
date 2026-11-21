@@ -22,6 +22,7 @@ import {
 } from "../supabase/functions/_shared/availability_confirmation";
 import { assertsBanned, policyClaims } from "../supabase/functions/_shared/knowledge_precedence";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 // 9 AM EDT, Oct 28 2026. The KYP lead's confirmed time is noon EDT.
@@ -736,5 +737,726 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
       email: null
     });
     expect(findSlots).not.toHaveBeenCalled();
+  });
+});
+
+describe("availability guard booking-link nudge (Duane Bull, Dougie Mckay)", () => {
+  // Duane Bull, KYP, Nov 15 2026: booked, then the SMS coworker answered
+  // his "No" with a booking link. Times are the real ones (UTC).
+  const DUANE_NOW = new Date("2026-11-15T20:34:43.000Z");
+  const DUANE_BOOKING = "2026-11-18T14:30:00.000Z"; // Nov 18, 7:30 AM MST
+  const DUANE_REPLY =
+    "Starting fresh. Fair enough, everyone has to start somewhere. Since you're looking to get those leads coming in, grab a quick spot on James's calendar whenever you're ready to map out a plan: https://calendly.com/james-kyp-ads/my-free-scale-plan";
+  // A nudge that is only the booking sentence: the guard has nothing to
+  // keep, so it falls back to the booked-time acknowledgement.
+  const DUANE_LINK_ONLY =
+    "Grab a quick spot on James's calendar whenever you're ready: https://calendly.com/james-kyp-ads/my-free-scale-plan";
+  const DUANE_PHONE = "+13689997109";
+  const DUANE_BOOKING_ROW = {
+    provider: "calendly",
+    source: "external",
+    eventId: "EV-DUANE",
+    startIso: DUANE_BOOKING,
+    name: "KYP Ads | Free Strategy Call",
+    rescheduled: false
+  };
+
+  function linkGuardDeps(bookings: unknown[] | Error) {
+    return {
+      findSlots: vi.fn(closedSlots()) as never,
+      findUpcomingBookings: vi.fn(async () => {
+        if (bookings instanceof Error) throw bookings;
+        return bookings;
+      }) as never,
+      notifyTeam: async () => {}
+    };
+  }
+
+  it("strips the booking-nudge sentence and appends the booked time after the rest", async () => {
+    const alerts: string[] = [];
+    const findSlots = vi.fn(closedSlots());
+    const findUpcomingBookings = vi.fn(async () => [DUANE_BOOKING_ROW]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(
+      "Starting fresh. Fair enough, everyone has to start somewhere. " +
+        "Looks like you already have a booking: KYP Ads | Free Strategy Call on Wed, Nov 18, 7:30 AM MST. " +
+        "You're all set, let me know if you need to move it."
+    );
+    expect(result.reply).not.toContain("calendly.com");
+    expect(result.reply).not.toContain("grab a quick spot");
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(findUpcomingBookings).toHaveBeenCalledWith(BIZ, {
+      phones: [DUANE_PHONE],
+      email: null
+    });
+    expect(alerts).toEqual([]);
+  });
+
+  it("names the soonest booking when several upcoming bookings exist", async () => {
+    const later = { ...DUANE_BOOKING_ROW, eventId: "EV-LATER", startIso: "2026-11-20T14:30:00.000Z" };
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([later, DUANE_BOOKING_ROW])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reply).toContain("Nov 18");
+    expect(result.reply).not.toContain("Nov 20");
+  });
+
+  it("acknowledges a booking with no start and no name, still with no link", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([
+        {
+          provider: "calendly",
+          source: "external",
+          eventId: "EV-NOSTART",
+          startIso: "",
+          name: null,
+          rescheduled: false
+        }
+      ])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("already have a booking");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("acknowledges a booking with a start but no name", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([{ ...DUANE_BOOKING_ROW, name: null }])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reply).toContain("Nov 18");
+    expect(result.reply).toContain("7:30 AM");
+  });
+
+  it("passes the nudge through when no upcoming booking exists", async () => {
+    const findUpcomingBookings = vi.fn(async () => []);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: DUANE_REPLY, rewritten: false, reason: "not_a_confirmation" });
+    expect(findUpcomingBookings).toHaveBeenCalledWith(BIZ, {
+      phones: [DUANE_PHONE],
+      email: null
+    });
+  });
+
+  it("passes the nudge through when only a past booking exists", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([{ ...DUANE_BOOKING_ROW, startIso: "2026-11-14T14:30:00.000Z" }])
+    );
+    expect(result).toEqual({ reply: DUANE_REPLY, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("fails open when the booking lookup throws, without an alert", async () => {
+    const alerts: string[] = [];
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => {
+          throw new Error("calendly down");
+        }) as never,
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result).toEqual({ reply: DUANE_REPLY, rewritten: false, reason: "not_a_confirmation" });
+    expect(alerts).toEqual([]);
+  });
+
+  it("skips the lookup entirely when no identity is known", async () => {
+    const findUpcomingBookings = vi.fn(async () => [DUANE_BOOKING_ROW]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix"
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: DUANE_REPLY, rewritten: false, reason: "not_a_confirmation" });
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+  });
+
+  it("passes the email identity to the lookup when no phone is known", async () => {
+    const findUpcomingBookings = vi.fn(async () => [DUANE_BOOKING_ROW]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerEmail: "dougie-current@example.com"
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(findUpcomingBookings).toHaveBeenCalledWith(BIZ, {
+      phones: [],
+      email: "dougie-current@example.com"
+    });
+  });
+
+  it("leaves a time confirmation with a booking link on the slot-check path", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [
+      { ...DUANE_BOOKING_ROW, startIso: "2026-10-29T16:00:00.000Z" }
+    ]);
+    const reply =
+      "You're confirmed for 12pm EDT, here is your booking link: https://calendly.com/james-kyp-ads/my-free-scale-plan";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText: ASK,
+        now: NOW,
+        timezone: "America/New_York",
+        customerPhone: "+17788919520"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply, rewritten: false, reason: "verified_open" });
+    expect(findSlots).toHaveBeenCalled();
+  });
+
+  it("loads the business timezone when none is passed, and falls back to UTC when the load throws", async () => {
+    const loaded = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => [DUANE_BOOKING_ROW]) as never,
+        businessTimezone: async () => "America/Phoenix",
+        notifyTeam: async () => {}
+      }
+    );
+    expect(loaded.rewritten).toBe(true);
+    expect(loaded.reply).toContain("7:30 AM");
+
+    const utc = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => [DUANE_BOOKING_ROW]) as never,
+        businessTimezone: async () => {
+          throw new Error("no zone");
+        },
+        notifyTeam: async () => {}
+      }
+    );
+    expect(utc.rewritten).toBe(true);
+    expect(utc.reply).toContain("2:30 PM");
+    expect(utc.reply).toContain("UTC");
+  });
+
+  it("falls back to the raw start when the zone is not a real IANA zone", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "Bogus/Zone",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([DUANE_BOOKING_ROW])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reply).toContain(DUANE_BOOKING);
+  });
+
+  it("acknowledges a booking with no start but a name", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([{ ...DUANE_BOOKING_ROW, startIso: "" }])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("KYP Ads | Free Strategy Call");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("uses the default booking lookup when no lookup dep is given", async () => {
+    findUpcomingMock.mockReset().mockResolvedValue([DUANE_BOOKING_ROW]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      { findSlots: vi.fn(closedSlots()) as never, notifyTeam: async () => {} }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(findUpcomingMock).toHaveBeenCalledWith(BIZ, {
+      phones: [DUANE_PHONE],
+      email: null
+    });
+  });
+
+  it("defaults the clock to now when no now is passed", async () => {
+    const future = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      linkGuardDeps([{ ...DUANE_BOOKING_ROW, startIso: future }])
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("falls back to the default business-timezone loader, and to UTC when it answers null", async () => {
+    vi.mocked(getBusinessTimezone).mockResolvedValue(null);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_LINK_ONLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => [DUANE_BOOKING_ROW]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reply).toContain("2:30 PM");
+    expect(result.reply).toContain("UTC");
+    expect(getBusinessTimezone).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("fails open when the booking lookup throws a bare string", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: DUANE_REPLY,
+        customerText: "No",
+        now: DUANE_NOW,
+        timezone: "America/Phoenix",
+        customerPhone: DUANE_PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => {
+          throw "calendly down";
+        }) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({ reply: DUANE_REPLY, rewritten: false, reason: "not_a_confirmation" });
+  });
+});
+
+describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", () => {
+  const NOW = new Date("2026-11-15T20:34:43.000Z");
+  const BOOKING = "2026-11-18T14:30:00.000Z"; // Nov 18, 7:30 AM MST
+  const PHONE = "+13689997109";
+  const ROW = {
+    provider: "calendly",
+    source: "external",
+    eventId: "EV-DUANE",
+    startIso: BOOKING,
+    name: "KYP Ads | Free Strategy Call",
+    rescheduled: false
+  };
+  const GENERAL_LINK = "https://calendly.com/james-kyp-ads/my-free-scale-plan";
+  const LINK_ONLY = `Grab a quick spot on James's calendar whenever you're ready: ${GENERAL_LINK}`;
+  const BOOKED_LINE =
+    "Looks like you already have a booking: KYP Ads | Free Strategy Call on Wed, Nov 18, 7:30 AM MST. " +
+    "You're all set, let me know if you need to move it.";
+
+  function deps(bookings: unknown[] = [ROW]) {
+    return {
+      findSlots: vi.fn(closedSlots()) as never,
+      findUpcomingBookings: vi.fn(async () => bookings) as never,
+      notifyTeam: async () => {}
+    };
+  }
+
+  async function guard(reply: string, customerText: string) {
+    return guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText,
+        now: NOW,
+        timezone: "America/Phoenix",
+        customerPhone: PHONE
+      },
+      deps()
+    );
+  }
+
+  it("passes a reschedule link when the turn asks to reschedule", async () => {
+    const reply =
+      "No problem. Here is your reschedule link: https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    const result = await guard(reply, "I need to reschedule my appointment");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the general scheduling link when the turn asks to reschedule and no per-booking link exists", async () => {
+    // knowledge_precedence tells the AI to send the scheduling link for a
+    // reschedule when no per-booking reschedule link is listed. That link
+    // starts a new booking, it does not nudge an already-booked lead.
+    const reply = `No problem. Pick a new time here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "I need to reschedule, something came up");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the link when the turn asks to cancel", async () => {
+    const reply = `You can pick a new time here if you change your mind: ${GENERAL_LINK}`;
+    const result = await guard(reply, "I need to cancel my appointment");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the link when the turn asks to change the booking", async () => {
+    const reply = `You can pick a new time here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "Can we change our appointment to Thursday?");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("still guards a link when the turn only changes the subject", async () => {
+    const result = await guard(LINK_ONLY, "Can we change the subject?");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("still guards when the turn names a family member with no booking word", async () => {
+    // "for my wife" alone is not an additional-booking ask: it needs a
+    // booking word beside it, so a vague "hold a spot" does not pass the
+    // nudge through.
+    const result = await guard(LINK_ONLY, "Can you hold a spot for my wife?");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("passes the link when the turn asks for another booking", async () => {
+    const reply = `Of course. Grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "Can I book another appointment for my wife?");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the link when the turn asks for a second booking", async () => {
+    const reply = `Of course. Grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "I need a second session next week");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the link when the turn books for a family member", async () => {
+    const reply = `Of course. Grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "Can I book one for my husband too?");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes the link when the turn only asks for another day", async () => {
+    // NCPO review, Nov 20 2026: "another day" is a different day for the
+    // same booking, a reschedule ask, not a second booking. The earlier
+    // rework test guarded it; the review overturns that call.
+    const reply = `Of course. Grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "Can we do another day instead?");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("appends the booked time after a one-word lead-in, never a bare fragment", async () => {
+    // NCPO review, Nov 20 2026, test 2: the nudge sentence is stripped
+    // and the booked-time line follows what is left.
+    const reply = `Great! If you need another, grab a spot: ${GENERAL_LINK}`;
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`Great! ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("keeps line breaks in what is left after stripping the nudge", async () => {
+    // NCPO review, Nov 20 2026 (optional): stripping a nudge sentence
+    // keeps the reply's line breaks instead of collapsing them to spaces.
+    // The nudge sentence ends with punctuation so the line after it is
+    // its own sentence; a bare link with no trailing punctuation would
+    // join the next line into the same sentence, as before.
+    const reply = `Thanks!\nGrab a quick spot on James's calendar: ${GENERAL_LINK} whenever you're ready.\nLet me know if that works.`;
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`Thanks!\nLet me know if that works. ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it.each([
+    ["push the call", "can we push my call to next week?"],
+    ["bump the appointment", "can you bump my appointment to Friday?"],
+    ["move the booking back", "can we move back my appointment to next week?"],
+    ["move it back", "can we move it back a day?"],
+    ["a different time", "need a different time"],
+    ["a different day", "can we do a different day?"],
+    ["another day", "can we do another day?"],
+    ["another time", "can we do another time?"],
+    ["cannot do a named day", "I can't do Wednesday"],
+    ["something came up", "Something came up"]
+  ])("passes the general link when the turn asks to reschedule (%s)", async (_label, turn) => {
+    // NCPO review, Nov 20 2026: each phrasing is a reschedule ask, so
+    // the general link passes through unchanged, the way the AI is told
+    // to send the scheduling link for a reschedule.
+    const reply = `No problem. Pick a new time here: ${GENERAL_LINK}`;
+    const result = await guard(reply, turn);
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("still guards when the turn only asks about a different time zone", async () => {
+    // "Different time zone" is not a different time: the zone lookahead
+    // keeps the guard firing.
+    const result = await guard(LINK_ONLY, "Can you send a link for a different time zone?");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("Nov 18");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("passes a Calendly per-booking reschedule link on its own", async () => {
+    const reply =
+      "Here is your reschedule link: https://calendly.com/reschedulings/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes a Calendly per-booking cancel link on its own", async () => {
+    const reply =
+      "Here is your cancel link: https://calendly.com/cancellations/1d896eae-e5a9-4f53-a1a6-e50bfa4bb98d";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes a Cal.com per-booking manage link on its own", async () => {
+    const reply = "Here is your booking link: https://cal.com/booking/abc123def";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes an Acuity per-booking view-or-change link on its own", async () => {
+    const reply =
+      "View or change your appointment here: https://app.acuityscheduling.com/schedule.php?owner=32639029&id%5B%5D=6965ad373ecb9559e653f6dcbc19918c&action=appt&ref=email";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("passes an Acuity per-booking link identified by its appointment id", async () => {
+    const reply =
+      "View or change your appointment here: https://app.acuityscheduling.com/schedule.php?owner=32639029&apptId=1414932698&ref=email";
+    const result = await guard(reply, "No");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("still guards a general Acuity scheduling page link", async () => {
+    const reply =
+      "Grab a spot here: https://app.acuityscheduling.com/schedule.php?owner=32639029";
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("acuityscheduling.com");
+  });
+
+  it("still guards a general Cal.com event link", async () => {
+    const reply = "Grab a spot here: https://cal.com/james/30min";
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("cal.com");
+  });
+
+  it("keeps the rest of a mixed reply, drops the nudge sentence, and appends the booked time", async () => {
+    const reply = `Thanks for letting me know. Grab a quick spot on the calendar whenever you are ready: ${GENERAL_LINK}`;
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`Thanks for letting me know. ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("keeps a reschedule-link sentence, drops the general nudge, and appends the booked time", async () => {
+    const reply =
+      `Here is your reschedule link: https://calendly.com/reschedulings/abc. ` +
+      `If you would rather start fresh, grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(
+      `Here is your reschedule link: https://calendly.com/reschedulings/abc. ${BOOKED_LINE}`
+    );
+    expect(result.reply).not.toContain("my-free-scale-plan");
+  });
+
+  it("falls back to the booked-time acknowledgement only when nothing is left", async () => {
+    const result = await guard(LINK_ONLY, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("KYP Ads | Free Strategy Call");
+    expect(result.reply).toContain("Nov 18");
+    expect(result.reply).toContain("7:30 AM");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("guards a booking link even when the turn claims an existing booking", async () => {
+    const result = await guard(LINK_ONLY, "i already made an appointment");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("Nov 18");
+    expect(result.reply).toContain("7:30 AM");
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("keeps the rest of a mixed reply in the claim branch too, then appends the booked time", async () => {
+    const reply = `You are all set. Grab a spot here if you need anything else: ${GENERAL_LINK}`;
+    const result = await guard(reply, "i already made an appointment");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`You are all set. ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it("still passes a reschedule link in the claim branch when the turn asks to reschedule", async () => {
+    const reply =
+      "Here is your reschedule link: https://calendly.com/reschedulings/abc";
+    const result = await guard(reply, "i already made an appointment and I need to reschedule it");
+    expect(result).toEqual({ reply, rewritten: false, reason: "existing_booking" });
+  });
+
+  it("guards a booking link in the claim branch when no now is passed", async () => {
+    const future = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: LINK_ONLY,
+        customerText: "i already made an appointment",
+        timezone: "America/Phoenix",
+        customerPhone: PHONE
+      },
+      {
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => [{ ...ROW, startIso: future }]) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).not.toContain("calendly.com");
   });
 });

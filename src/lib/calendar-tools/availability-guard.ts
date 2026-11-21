@@ -18,6 +18,7 @@ import {
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
+  replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   zonedWallToUtc,
   slotsFromUnknown,
@@ -25,6 +26,7 @@ import {
   type ParsedRequest,
   type SlotInstant
 } from "../../../supabase/functions/_shared/availability_confirmation";
+import { inboundAsksToChangeBooking } from "../../../supabase/functions/_shared/knowledge_precedence";
 import { notifyAvailabilityHandoff } from "./availability-handoff";
 import { findCalendarSlots, type CalendarToolResult, type FindSlotsArgs } from "./handlers";
 
@@ -280,6 +282,244 @@ function attendeeIdentifiers(args: {
 }
 
 /**
+ * The booked start rendered business-local with a named zone, so the model
+ * never silently mis-converts it. No zone on file degrades to honest UTC
+ * labeling; an unrecognized zone string falls back to the raw ISO rather
+ * than throwing.
+ */
+function formatBookingStart(startIso: string, timeZone: string | null): string {
+  const zone = (timeZone ?? "").trim() || "UTC";
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short"
+    }).format(new Date(startIso));
+  } catch {
+    return startIso;
+  }
+}
+
+/**
+ * The replacement for a booking-link nudge sent to a lead who already
+ * holds a future booking: acknowledge or confirm the booked time, and
+ * nothing else. No booking link, no nudge to grab a spot.
+ */
+function alreadyBookedLinkReply(
+  booking: UpcomingAttendeeBooking,
+  timeZone: string | null
+): string {
+  const name = (booking.name ?? "").trim();
+  const startMs = Date.parse(booking.startIso);
+  if (Number.isFinite(startMs)) {
+    const when = formatBookingStart(booking.startIso, timeZone);
+    const what = name ? `${name} on ${when}` : `on ${when}`;
+    return (
+      `Looks like you already have a booking: ${what}. ` +
+      "You're all set, let me know if you need to move it."
+    );
+  }
+  const what = name ? ` (${name})` : "";
+  return (
+    `Looks like you already have a booking${what}. ` +
+    "You're all set, let me know if you need to move it."
+  );
+}
+
+/**
+ * True when this turn asks to move or drop a booking, in the words the
+ * lead uses. inboundAsksToChangeBooking covers reschedule and cancel;
+ * "change my appointment" is the same ask in plainer words, and it is
+ * not covered there, so the change pattern joins it here. The rest are
+ * the reschedule phrasings leads actually use: push or bump the booking,
+ * move it back, a different time or day, another day or time, not being
+ * able to do a named day, and "something came up" (NCPO review, Nov 20
+ * 2026). "Another day" is a different day for the same booking, not a
+ * second booking: the additional-booking check only fires on another
+ * appointment, session, or booking word, so the two never collide.
+ */
+const CHANGE_BOOKING_RE =
+  /\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b|\bpush\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bbump\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bmove\s+(?:it\s+back\b|back\s+(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bdifferent\s+(?:time|day)(?!\s+zone)\b|\banother\s+(?:day|time)\b|\bcan(?:'t|not| not)\s+do\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b|\bsomething\s+came\s+up\b/i;
+
+function customerTurnRequestsReschedule(text: string): boolean {
+  return inboundAsksToChangeBooking(text) || CHANGE_BOOKING_RE.test(text);
+}
+
+/**
+ * True when this turn asks for one more booking on top of the one the
+ * lead already holds: "another appointment", "a second session", or a
+ * booking for someone else ("book one for my wife"). A bare "another
+ * day" is not an additional booking, it is a different day for the same
+ * one, and "for my wife" with no booking word is not a booking ask.
+ */
+const ADDITIONAL_BOOKING_RE =
+  /\b(?:another|second|one more|an additional|a second)\b[^.?!]{0,40}\b(?:appointment|booking|meeting|call|session|visit|slot|time|one)\b/i;
+const BOOK_FOR_PERSON_RE =
+  /\bfor my (?:wife|husband|kid|kids|son|daughter|partner|mom|mother|dad|father|friend|brother|sister)\b/i;
+const BOOKING_WORD_RE = /\b(?:book|schedule|reserve|appointment|booking|session|meeting)\b/i;
+
+function customerTurnRequestsAdditionalBooking(text: string): boolean {
+  if (ADDITIONAL_BOOKING_RE.test(text)) return true;
+  return BOOK_FOR_PERSON_RE.test(text) && BOOKING_WORD_RE.test(text);
+}
+
+/**
+ * True when this URL opens one specific booking to change it, rather
+ * than the general page for starting a new booking. Calendly mints
+ * per-booking reschedule and cancel URLs; Cal.com points at the
+ * booking's manage page; Acuity points at the appointment's own
+ * confirmation page, marked by action=appt with an appointment id.
+ * The general pages (a Calendly event link, a Cal.com event link, an
+ * Acuity scheduling page with only an owner id) are not per-booking.
+ */
+function isPerBookingChangeLink(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (/calendly\.com\/(?:reschedulings|cancellations)\//.test(lower)) return true;
+  if (/cal\.com\/booking\//.test(lower)) return true;
+  // Acuity: the appointment's own confirmation page, schedule.php with
+  // an appointment action. The host and path are checked first, then the
+  // query params on their own: no wildcard spans the query, so the
+  // match stays linear on uncontrolled input (CodeQL polynomial regex,
+  // Nov 20 2026).
+  if (!/(?:acuityscheduling\.com|\.as\.me)\/schedule\.php\?/.test(lower)) return false;
+  return (
+    /(?:^|[?&])action=appt(?:[&#]|$)/.test(lower) || /(?:^|[?&])apptId=/i.test(lower)
+  );
+}
+
+/** True when every booking link in the reply is a per-booking change link. */
+function replyHasOnlyPerBookingChangeLinks(reply: string): boolean {
+  const urls = [...reply.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  const bookingUrls = urls.filter((url) => replyMentionsBookingPage(url));
+  if (bookingUrls.length === 0) return false;
+  return bookingUrls.every(isPerBookingChangeLink);
+}
+
+/**
+ * True when the booking-link guard must not fire for this turn. A
+ * reschedule, cancel, or change needs its link to move the booking the
+ * lead already holds; an additional booking needs the link to start the
+ * second one; and a reply whose only link is a per-booking change link
+ * is already pointing at the booking it may change, not pitching a new
+ * one. The knowledge document tells the AI to send the scheduling link
+ * for a reschedule when no per-booking link exists, so the turn-level
+ * skips come first: the link shape alone cannot tell that case apart
+ * from a nudge.
+ */
+function bookingLinkGuardSkipped(reply: string, customerText: string): boolean {
+  const currentTurn = currentCustomerTurn(customerText);
+  if (customerTurnRequestsReschedule(currentTurn)) return true;
+  if (customerTurnRequestsAdditionalBooking(currentTurn)) return true;
+  if (replyHasOnlyPerBookingChangeLinks(reply)) return true;
+  return false;
+}
+
+/**
+ * True when this sentence pitches a new booking: it names a booking
+ * page that is not a per-booking change link. A reschedule-link
+ * sentence names a booking page too, but it points at the booking the
+ * lead already holds, so it is kept.
+ */
+function sentenceHasGeneralBookingLink(sentence: string): boolean {
+  const urls = [...sentence.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  return urls
+    .filter((url) => replyMentionsBookingPage(url))
+    .some((url) => !isPerBookingChangeLink(url));
+}
+
+/**
+ * The reply with only its booking-nudge sentences removed, the rest
+ * kept verbatim. Sentences split the same way the shared confirmation
+ * module splits them, on sentence-ending punctuation followed by space,
+ * and the separator between two kept sentences is preserved, so a line
+ * break in the original reply survives the strip instead of collapsing
+ * to a space.
+ */
+function stripBookingNudgeSentences(reply: string): string {
+  const parts = reply.split(/(?<=[.!?])(\s+)/);
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    // No empty-sentence guard: a segment can only be empty when the whole
+    // reply is empty or whitespace, and the caller only strips replies
+    // that mention a booking page, so every segment here is non-empty.
+    const sentence = parts[i].trim();
+    if (sentenceHasGeneralBookingLink(sentence)) continue;
+    kept.push(sentence + (parts[i + 1] ?? ""));
+  }
+  return kept.join("").trim();
+}
+
+type BookingLinkGuardCheck = {
+  /** The rewritten reply, or null when the reply passes through untouched. */
+  result: AvailabilityGuardResult | null;
+  /** True when the lead holds at least one future booking. */
+  hasUpcoming: boolean;
+};
+
+/**
+ * The booking-link guard shared by the link-nudge block and the
+ * existing-booking claim branch: when the lead already holds a future
+ * booking, a booking link in the reply is a nudge they do not need.
+ * Only the nudge sentences are stripped, so the rest of the reply
+ * still goes out, and the booked-time acknowledgement is appended
+ * after whatever text is left, so a stripped reply never goes out as
+ * a fragment (NCPO review, Nov 20 2026). When the reply was nothing
+ * but the nudge, the acknowledgement is the whole reply. Skips
+ * (reschedule, cancel, change, additional booking, per-booking-only
+ * link) pass the reply through untouched. A lookup that found no
+ * future booking passes through too, so the caller can tell that case
+ * apart from a skip.
+ */
+async function checkBookingLinkNudge(
+  args: {
+    businessId: string;
+    reply: string;
+    customerText: string;
+    timezone?: string | null;
+  },
+  bookings: UpcomingAttendeeBooking[],
+  nowMs: number,
+  deps?: AvailabilityGuardDeps
+): Promise<BookingLinkGuardCheck> {
+  const upcoming = bookings.filter((booking) => {
+    const ms = Date.parse(booking.startIso);
+    return !Number.isFinite(ms) || ms > nowMs;
+  });
+  if (upcoming.length === 0) return { result: null, hasUpcoming: false };
+  // The skips run before the link gate: a reschedule turn passes through
+  // whether or not the reply carries a link, and the only-link check
+  // also runs on link-less replies from the claim branch.
+  if (bookingLinkGuardSkipped(args.reply, args.customerText)) {
+    return { result: null, hasUpcoming: true };
+  }
+  if (!replyMentionsBookingPage(args.reply)) return { result: null, hasUpcoming: true };
+  const stripped = stripBookingNudgeSentences(args.reply);
+  let zone = args.timezone ?? null;
+  if (args.timezone === undefined) {
+    try {
+      const load = deps?.businessTimezone ?? getBusinessTimezone;
+      zone = await load(args.businessId);
+    } catch {
+      zone = null;
+    }
+  }
+  const timed = upcoming
+    .filter((booking) => Number.isFinite(Date.parse(booking.startIso)))
+    .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+  const first = timed[0] ?? upcoming[0]!;
+  const bookedLine = alreadyBookedLinkReply(first, zone);
+  const reply = stripped.length > 0 ? `${stripped} ${bookedLine}` : bookedLine;
+  return {
+    result: { reply, rewritten: true, reason: "already_booked_link_removed" },
+    hasUpcoming: true
+  };
+}
+
+/**
  * True when every confirmed instant is the start of one of the lead's own
  * upcoming bookings. A booking with no start cannot prove a time, and a
  * partial match does not pass: confirming two times when only one is
@@ -432,10 +672,60 @@ export async function guardOutgoingTimeConfirmation(
             logger.info("availability confirmation passed on existing booking", {
               businessId: args.businessId
             });
+            // The claim pass no longer lets a booking link through
+            // unguarded: "I already booked" plus a link nudge still
+            // sends the nudge. The link check runs on the bookings
+            // already fetched, and a reschedule or additional booking
+            // still passes through untouched.
+            const nowMs = (args.now ?? new Date()).getTime();
+            const linkCheck = await checkBookingLinkNudge(args, bookings, nowMs, deps);
+            if (linkCheck.result) {
+              logDecision(linkCheck.result, bookingLookup);
+              return linkCheck.result;
+            }
             const result = { reply: args.reply, rewritten: false, reason: "existing_booking" };
             logDecision(result, bookingLookup);
             return result;
           }
+        } catch (err) {
+          bookingLookupFailed = true;
+          bookingLookup = "failed";
+          logger.warn("availability guard attendee booking lookup failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
+    // A reply that only nudges toward the booking page names no time, so
+    // the slot check below never runs, yet it is still a booking pitch: a
+    // lead who already holds a future booking must not get it (KYP / Duane
+    // Bull, Nov 15 2026: booked, then the SMS coworker sent "grab a quick
+    // spot on James's calendar"). The lookup matches on the texter's phone
+    // (E.164) as well as the email, so a booking under a different email
+    // still counts (Dougie Mckay). A failed lookup fails open to the reply,
+    // exactly like the preamble: an outage must not silence booking links
+    // for every other lead. A hit strips only the nudge sentences and
+    // keeps the rest of the reply, then appends the booked-time
+    // acknowledgement, so the reply never goes out as a fragment; when
+    // the reply was nothing but the nudge, the acknowledgement is the
+    // whole reply, with no link and no team alert: the guard worked,
+    // nobody needs to follow up. A reschedule, cancel, change, or
+    // additional booking skips the guard: the link is how the lead moves
+    // the booking they hold, or starts the second one.
+    if (replyMentionsBookingPage(args.reply)) {
+      const linkIdentifiers = attendeeIdentifiers(args);
+      if (linkIdentifiers) {
+        const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+        try {
+          const bookings = await lookup(args.businessId, linkIdentifiers);
+          const nowMs = (args.now ?? new Date()).getTime();
+          const linkCheck = await checkBookingLinkNudge(args, bookings, nowMs, deps);
+          if (linkCheck.result) {
+            logDecision(linkCheck.result, "matched");
+            return linkCheck.result;
+          }
+          bookingLookup = linkCheck.hasUpcoming ? "skipped" : "none";
         } catch (err) {
           bookingLookupFailed = true;
           bookingLookup = "failed";
