@@ -34,16 +34,16 @@ export function isChatOverCap(snapshot: AllowanceSnapshot | null): boolean {
 type Props = {
   businessId: string;
   initialBehavior: OverCapBehavior;
-  chatAllowance: AllowanceSnapshot | null;
+  isOverCap: boolean;
 };
 
-export function OverCapBehaviorCard({ businessId, initialBehavior, chatAllowance }: Props) {
+export function OverCapBehaviorCard({ businessId, initialBehavior, isOverCap }: Props) {
   const router = useRouter();
   const t = useTranslations("dashboard.home.overCap");
   const [behavior, setBehavior] = useState<OverCapBehavior>(initialBehavior);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const overCap = isChatOverCap(chatAllowance);
+  const overCap = isOverCap;
 
   async function saveBehavior(next: OverCapBehavior) {
     if (next === behavior || saving) return;

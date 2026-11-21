@@ -719,6 +719,9 @@ src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_MAX_TEXT_CHARS
 src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_PDF_MIME_TYPE
 src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_TEXT_MIME_TYPES
 src/lib/dashboard-chat/inline-turn.ts :: buildAttachmentParts
+src/lib/dashboard-chat/local-gate.ts :: LOCAL_TURN_HONEST_MESSAGE
+src/lib/dashboard-chat/local-gate.ts :: classifyLocalTurn
+src/lib/dashboard-chat/local-gate.ts :: localReplyPassesFilter
 src/lib/dashboard-chat/mcp-bridge.ts :: MCP_BRIDGE_EXCLUDED
 src/lib/dashboard-chat/mcp-bridge.ts :: MCP_BRIDGE_GATE_KEYS
 src/lib/dashboard-chat/mcp-bridge.ts :: MCP_BRIDGE_OWNER_ONLY
