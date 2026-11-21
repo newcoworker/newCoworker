@@ -772,7 +772,7 @@ describe("availability guard booking-link nudge (Duane Bull, Dougie Mckay)", () 
     };
   }
 
-  it("strips only the booking-nudge sentence and keeps the rest of the reply", async () => {
+  it("strips the booking-nudge sentence and appends the booked time after the rest", async () => {
     const alerts: string[] = [];
     const findSlots = vi.fn(closedSlots());
     const findUpcomingBookings = vi.fn(async () => [DUANE_BOOKING_ROW]);
@@ -795,7 +795,11 @@ describe("availability guard booking-link nudge (Duane Bull, Dougie Mckay)", () 
     );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
-    expect(result.reply).toBe("Starting fresh. Fair enough, everyone has to start somewhere.");
+    expect(result.reply).toBe(
+      "Starting fresh. Fair enough, everyone has to start somewhere. " +
+        "Looks like you already have a booking: KYP Ads | Free Strategy Call on Wed, Nov 18, 7:30 AM MST. " +
+        "You're all set, let me know if you need to move it."
+    );
     expect(result.reply).not.toContain("calendly.com");
     expect(result.reply).not.toContain("grab a quick spot");
     expect(findSlots).not.toHaveBeenCalled();
@@ -1174,6 +1178,9 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
   };
   const GENERAL_LINK = "https://calendly.com/james-kyp-ads/my-free-scale-plan";
   const LINK_ONLY = `Grab a quick spot on James's calendar whenever you're ready: ${GENERAL_LINK}`;
+  const BOOKED_LINE =
+    "Looks like you already have a booking: KYP Ads | Free Strategy Call on Wed, Nov 18, 7:30 AM MST. " +
+    "You're all set, let me know if you need to move it.";
 
   function deps(bookings: unknown[] = [ROW]) {
     return {
@@ -1260,10 +1267,53 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
   });
 
-  it("still guards a link when the turn only asks for another day", async () => {
-    const result = await guard(LINK_ONLY, "Can we do another day instead?");
+  it("passes the link when the turn only asks for another day", async () => {
+    // NCPO review, Nov 20 2026: "another day" is a different day for the
+    // same booking, a reschedule ask, not a second booking. The earlier
+    // rework test guarded it; the review overturns that call.
+    const reply = `Of course. Grab a spot here: ${GENERAL_LINK}`;
+    const result = await guard(reply, "Can we do another day instead?");
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("appends the booked time after a one-word lead-in, never a bare fragment", async () => {
+    // NCPO review, Nov 20 2026, test 2: the nudge sentence is stripped
+    // and the booked-time line follows what is left.
+    const reply = `Great! If you need another, grab a spot: ${GENERAL_LINK}`;
+    const result = await guard(reply, "No");
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`Great! ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
+  it.each([
+    ["push the call", "can we push my call to next week?"],
+    ["bump the appointment", "can you bump my appointment to Friday?"],
+    ["move the booking back", "can we move back my appointment to next week?"],
+    ["move it back", "can we move it back a day?"],
+    ["a different time", "need a different time"],
+    ["a different day", "can we do a different day?"],
+    ["another day", "can we do another day?"],
+    ["another time", "can we do another time?"],
+    ["cannot do a named day", "I can't do Wednesday"],
+    ["something came up", "Something came up"]
+  ])("passes the general link when the turn asks to reschedule (%s)", async (_label, turn) => {
+    // NCPO review, Nov 20 2026: each phrasing is a reschedule ask, so
+    // the general link passes through unchanged, the way the AI is told
+    // to send the scheduling link for a reschedule.
+    const reply = `No problem. Pick a new time here: ${GENERAL_LINK}`;
+    const result = await guard(reply, turn);
+    expect(result).toEqual({ reply, rewritten: false, reason: "not_a_confirmation" });
+  });
+
+  it("still guards when the turn only asks about a different time zone", async () => {
+    // "Different time zone" is not a different time: the zone lookahead
+    // keeps the guard firing.
+    const result = await guard(LINK_ONLY, "Can you send a link for a different time zone?");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toContain("Nov 18");
     expect(result.reply).not.toContain("calendly.com");
   });
 
@@ -1318,23 +1368,25 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result.reply).not.toContain("cal.com");
   });
 
-  it("keeps the rest of a mixed reply and drops only the nudge sentence", async () => {
+  it("keeps the rest of a mixed reply, drops the nudge sentence, and appends the booked time", async () => {
     const reply = `Thanks for letting me know. Grab a quick spot on the calendar whenever you are ready: ${GENERAL_LINK}`;
     const result = await guard(reply, "No");
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
-    expect(result.reply).toBe("Thanks for letting me know.");
+    expect(result.reply).toBe(`Thanks for letting me know. ${BOOKED_LINE}`);
     expect(result.reply).not.toContain("calendly.com");
   });
 
-  it("keeps a reschedule-link sentence and drops only the general nudge sentence", async () => {
+  it("keeps a reschedule-link sentence, drops the general nudge, and appends the booked time", async () => {
     const reply =
       `Here is your reschedule link: https://calendly.com/reschedulings/abc. ` +
       `If you would rather start fresh, grab a spot here: ${GENERAL_LINK}`;
     const result = await guard(reply, "No");
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
-    expect(result.reply).toBe("Here is your reschedule link: https://calendly.com/reschedulings/abc.");
+    expect(result.reply).toBe(
+      `Here is your reschedule link: https://calendly.com/reschedulings/abc. ${BOOKED_LINE}`
+    );
     expect(result.reply).not.toContain("my-free-scale-plan");
   });
 
@@ -1357,12 +1409,12 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result.reply).not.toContain("calendly.com");
   });
 
-  it("keeps the rest of a mixed reply in the claim branch too", async () => {
+  it("keeps the rest of a mixed reply in the claim branch too, then appends the booked time", async () => {
     const reply = `You are all set. Grab a spot here if you need anything else: ${GENERAL_LINK}`;
     const result = await guard(reply, "i already made an appointment");
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
-    expect(result.reply).toBe("You are all set.");
+    expect(result.reply).toBe(`You are all set. ${BOOKED_LINE}`);
     expect(result.reply).not.toContain("calendly.com");
   });
 

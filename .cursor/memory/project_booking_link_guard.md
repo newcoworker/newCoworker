@@ -71,3 +71,15 @@ fires it strips only the booking-nudge sentences and keeps the rest,
 falling back to the acknowledgement only when nothing is left. The
 "I already booked" claim branch runs the link check too, on the
 bookings it already fetched, so a link no longer slips out there.
+
+Second NCPO review round, Nov 20 2026: when the guard fires, the
+booked-time acknowledgement is appended after whatever text is left,
+so a stripped reply never goes out as a fragment (Duane's reply now
+ends with the booked Wed, Nov 18, 7:30 AM MST line; "Great!" plus a
+stripped nudge becomes "Great!" plus the booked line). The reschedule
+phrasings grew too: push or bump the booking, move it back, a
+different time or day, another day or time, not being able to do a
+named day, and "something came up" all pass the general link through
+unchanged. "Another day" is a reschedule ask, not a second booking:
+the earlier rework test that guarded it was overturned by this
+review. A "different time zone" ask still guards.

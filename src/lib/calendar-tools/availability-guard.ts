@@ -286,10 +286,16 @@ function alreadyBookedLinkReply(
  * True when this turn asks to move or drop a booking, in the words the
  * lead uses. inboundAsksToChangeBooking covers reschedule and cancel;
  * "change my appointment" is the same ask in plainer words, and it is
- * not covered there, so the change pattern joins it here.
+ * not covered there, so the change pattern joins it here. The rest are
+ * the reschedule phrasings leads actually use: push or bump the booking,
+ * move it back, a different time or day, another day or time, not being
+ * able to do a named day, and "something came up" (NCPO review, Nov 20
+ * 2026). "Another day" is a different day for the same booking, not a
+ * second booking: the additional-booking check only fires on another
+ * appointment, session, or booking word, so the two never collide.
  */
 const CHANGE_BOOKING_RE =
-  /\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b/i;
+  /\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b|\bpush\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bbump\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bmove\s+(?:it\s+back\b|back\s+(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bdifferent\s+(?:time|day)(?!\s+zone)\b|\banother\s+(?:day|time)\b|\bcan(?:'t|not| not)\s+do\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b|\bsomething\s+came\s+up\b/i;
 
 function customerTurnRequestsReschedule(text: string): boolean {
   return inboundAsksToChangeBooking(text) || CHANGE_BOOKING_RE.test(text);
@@ -402,11 +408,14 @@ type BookingLinkGuardCheck = {
  * existing-booking claim branch: when the lead already holds a future
  * booking, a booking link in the reply is a nudge they do not need.
  * Only the nudge sentences are stripped, so the rest of the reply
- * still goes out; the booked-time acknowledgement is the fallback for
- * a reply that was nothing but the nudge. Skips (reschedule, cancel,
- * change, additional booking, per-booking-only link) pass the reply
- * through untouched. A lookup that found no future booking passes
- * through too, so the caller can tell that case apart from a skip.
+ * still goes out, and the booked-time acknowledgement is appended
+ * after whatever text is left, so a stripped reply never goes out as
+ * a fragment (NCPO review, Nov 20 2026). When the reply was nothing
+ * but the nudge, the acknowledgement is the whole reply. Skips
+ * (reschedule, cancel, change, additional booking, per-booking-only
+ * link) pass the reply through untouched. A lookup that found no
+ * future booking passes through too, so the caller can tell that case
+ * apart from a skip.
  */
 async function checkBookingLinkNudge(
   args: {
@@ -432,12 +441,6 @@ async function checkBookingLinkNudge(
   }
   if (!replyMentionsBookingPage(args.reply)) return { result: null, hasUpcoming: true };
   const stripped = stripBookingNudgeSentences(args.reply);
-  if (stripped.length > 0) {
-    return {
-      result: { reply: stripped, rewritten: true, reason: "already_booked_link_removed" },
-      hasUpcoming: true
-    };
-  }
   let zone = args.timezone ?? null;
   if (args.timezone === undefined) {
     try {
@@ -451,12 +454,10 @@ async function checkBookingLinkNudge(
     .filter((booking) => Number.isFinite(Date.parse(booking.startIso)))
     .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
   const first = timed[0] ?? upcoming[0]!;
+  const bookedLine = alreadyBookedLinkReply(first, zone);
+  const reply = stripped.length > 0 ? `${stripped} ${bookedLine}` : bookedLine;
   return {
-    result: {
-      reply: alreadyBookedLinkReply(first, zone),
-      rewritten: true,
-      reason: "already_booked_link_removed"
-    },
+    result: { reply, rewritten: true, reason: "already_booked_link_removed" },
     hasUpcoming: true
   };
 }
@@ -632,12 +633,13 @@ export async function guardOutgoingTimeConfirmation(
     // still counts (Dougie Mckay). A failed lookup fails open to the reply,
     // exactly like the preamble: an outage must not silence booking links
     // for every other lead. A hit strips only the nudge sentences and
-    // keeps the rest of the reply, falling back to an acknowledgement of
-    // the booked time when the reply was nothing but the nudge, with no
-    // link and no team alert: the guard worked, nobody needs to follow
-    // up. A reschedule, cancel, change, or additional booking skips the
-    // guard: the link is how the lead moves the booking they hold, or
-    // starts the second one.
+    // keeps the rest of the reply, then appends the booked-time
+    // acknowledgement, so the reply never goes out as a fragment; when
+    // the reply was nothing but the nudge, the acknowledgement is the
+    // whole reply, with no link and no team alert: the guard worked,
+    // nobody needs to follow up. A reschedule, cancel, change, or
+    // additional booking skips the guard: the link is how the lead moves
+    // the booking they hold, or starts the second one.
     if (replyMentionsBookingPage(args.reply)) {
       const linkIdentifiers = attendeeIdentifiers(args);
       if (linkIdentifiers) {
