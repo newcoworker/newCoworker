@@ -370,7 +370,14 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
       .update({ timezone: "America/New_York" })
       .eq("id", biz);
     expect(bizErr).toBeNull();
-    await seedContact(db, biz, LEAD, { timezone: "America/Los_Angeles" });
+    // The stored zone is authoritative (owner source): the lead number
+    // is a 416 Toronto number, so a weak stored zone would be overwritten
+    // by area-code inference and the send would no longer defer on the
+    // Los Angeles clock this test is built around.
+    await seedContact(db, biz, LEAD, {
+      timezone: "America/Los_Angeles",
+      timezone_source: "owner"
+    });
 
     // A 3h quiet window centred on the current Los Angeles hour: inside it
     // on the contact clock, outside it on the business clock (New York is
