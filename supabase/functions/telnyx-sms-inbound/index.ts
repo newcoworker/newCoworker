@@ -5850,22 +5850,34 @@ serve(async (req: Request) => {
           // Persist FIRST so a sibling "text then link" webhook can correlate
           // against this job. status=done: the worker never claims it, so there
           // is no double-forward and no AI reply. It also precedes the
-          // stop/pause below: the pause start is inferred from the pause-write
-          // time, so a row written after the pause would look like a new
-          // reply on wake and extend the pause a second time. Then evaluate.
-          const { error: smJobErr } = await supabase.from("sms_inbound_jobs").insert({
-            business_id: businessId,
-            telnyx_event_id: eventId,
-            payload: envelope as unknown as Record<string, unknown>,
-            status: "done",
-            suppress_reply: true,
-            customer_e164: from,
-            outbound_idempotency_key: crypto.randomUUID(),
-            channel: inboundChannel
-          });
+          // stop/pause below: the pause call passes this row's id as the
+          // pause trigger, so a row written after the pause would have no id
+          // to pass and the opening reply would look new on wake and extend
+          // the pause a second time. Then evaluate.
+          const { data: persistedSafeJob, error: smJobErr } = await supabase
+            .from("sms_inbound_jobs")
+            .insert({
+              business_id: businessId,
+              telnyx_event_id: eventId,
+              payload: envelope as unknown as Record<string, unknown>,
+              status: "done",
+              suppress_reply: true,
+              customer_e164: from,
+              outbound_idempotency_key: crypto.randomUUID(),
+              channel: inboundChannel
+            })
+            .select("id")
+            .single();
           if (smJobErr && (smJobErr as { code?: string }).code !== "23505") {
             console.error("safe mode inbound persist", smJobErr);
           }
+          // The row id this reply was persisted as, for the pause trigger
+          // (a retried webhook dedupes on 23505; the first attempt already
+          // recorded the trigger).
+          const persistedSafeJobId =
+            typeof (persistedSafeJob as { id?: unknown } | null)?.id === "string"
+              ? (persistedSafeJob as { id: string }).id
+              : undefined;
           // Stop on response: cancel this sender's pending runs of flows
           // that stop when the contact replies, BEFORE the enqueue below,
           // so a run this very reply starts is never eaten by its own
@@ -5875,7 +5887,14 @@ serve(async (req: Request) => {
           // Best-effort, both.
           if (from) {
             await stopRunsOnResponse(supabase, businessId, from);
-            await pauseRunsOnResponse(supabase, businessId, from);
+            await pauseRunsOnResponse(
+              supabase,
+              businessId,
+              from,
+              [],
+              Date.now(),
+              persistedSafeJobId
+            );
           }
           // A natural-language stop still has to be stored. This return used
           // to sit above the explicit-stop check, so "Stop texting me." was
@@ -6272,20 +6291,31 @@ serve(async (req: Request) => {
     // only when no suppressing flow queued and the wait does not own the
     // coworker. An explicit stop never reaches this insert.
     const inboundIdempotencyKey = crypto.randomUUID();
-    const { error: persistErr } = await supabase.from("sms_inbound_jobs").insert({
-      business_id: businessId,
-      telnyx_event_id: eventId,
-      payload: envelope as unknown as Record<string, unknown>,
-      status: "pending",
-      suppress_reply: true,
-      customer_e164: from,
-      outbound_idempotency_key: inboundIdempotencyKey,
-      channel: inboundChannel
-    });
+    const { data: persistedJob, error: persistErr } = await supabase
+      .from("sms_inbound_jobs")
+      .insert({
+        business_id: businessId,
+        telnyx_event_id: eventId,
+        payload: envelope as unknown as Record<string, unknown>,
+        status: "pending",
+        suppress_reply: true,
+        customer_e164: from,
+        outbound_idempotency_key: inboundIdempotencyKey,
+        channel: inboundChannel
+      })
+      .select("id")
+      .single();
     if (persistErr && (persistErr as { code?: string }).code !== "23505") {
       console.error("sms queue insert", persistErr);
       return new Response("Queue error", { status: 500 });
     }
+    // The row id this reply was persisted as, so the pause below can record
+    // it as the pause trigger. A retried webhook dedupes on 23505 and has
+    // no id to pass; the first attempt already recorded the trigger.
+    const persistedJobId =
+      typeof (persistedJob as { id?: unknown } | null)?.id === "string"
+        ? (persistedJob as { id: string }).id
+        : undefined;
 
     // wait_for_reply resume: if a flow run is parked waiting for THIS sender's
     // next text, capture the message into the run and re-queue it so remaining
@@ -6324,7 +6354,14 @@ serve(async (req: Request) => {
     // canceling them, same exemptions. Best-effort, both.
     if (from) {
       await stopRunsOnResponse(supabase, businessId, from, resumedWaitRunIds);
-      await pauseRunsOnResponse(supabase, businessId, from, resumedWaitRunIds);
+      await pauseRunsOnResponse(
+        supabase,
+        businessId,
+        from,
+        resumedWaitRunIds,
+        Date.now(),
+        persistedJobId
+      );
     }
 
     // Goal Events: any lead text may fast-forward their OTHER parked/queued

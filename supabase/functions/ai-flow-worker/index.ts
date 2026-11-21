@@ -290,20 +290,23 @@ import {
   continueAfterCadenceSend,
   decideFollowUp,
   defaultFirstWeekCadence,
+  followUpHumanReplied,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
+  readResponsePauseTrigger,
   responsePauseStartedAtMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
   writeCadenceState,
   writeResponsePauseMs,
+  writeResponsePauseTrigger,
   type CadenceRuntimeState,
+  type FoundHumanReply,
   type LeadFollowUpCadence
 } from "../_shared/follow_up_cadence.ts";
-import { edgeIsVpsReadMode, edgeReadMovedRows } from "../_shared/residency.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
   isContactDoNotContact
@@ -3131,34 +3134,43 @@ async function followUpCadenceStep(
       optedOut = true;
     }
   }
-  let humanReplied = false;
-  // The pause recorded by an earlier reply. The reply cutoff is the start
-  // of the pause window, not its end: a reply that arrived during the pause
-  // is a new reply the inbound extension may have missed, so it must count
-  // when the run wakes. The reply that opened the pause stays excluded: it
-  // was inserted just before the inbound write stamped the pause end, so
-  // it falls before the window start.
+  // The pause recorded by an earlier reply, and the inbound row that
+  // caused it. The reply cutoff is the start of the pause window, not its
+  // end: a reply that arrived during the pause is a new reply the inbound
+  // extension may have missed, so it must count when the run wakes. The
+  // reply that opened the pause stays excluded by its recorded trigger id:
+  // its row may have been inserted after the pause stamp, so a created_at
+  // cutoff alone cannot tell it from a genuinely new reply. Without a
+  // recorded trigger the time cutoff is the only guard, and a late insert
+  // still counts (pauses recorded before triggers were kept).
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
+  const pauseTrigger = readResponsePauseTrigger(scope.vars);
   const pauseDays = pauseOnResponseDays(scope.definition?.options);
   const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
+  let replyTrigger: FoundHumanReply | null = null;
   if (!optedOut && prior.anchorMs > 0) {
-    humanReplied = await followUpHumanReplied(
+    replyTrigger = await followUpHumanReplied(
       supabase,
       run.business_id,
       dial,
       email,
-      Math.max(prior.anchorMs, pauseStartedAtMs)
+      Math.max(prior.anchorMs, pauseStartedAtMs),
+      pauseTrigger
     );
   }
+  const humanReplied = replyTrigger !== null;
   // A reply the inbound pause write missed (the run was executing when it
   // arrived, so the parked-run lookup could not see it) still pauses
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
   // pushes the claim out); this is the backstop, measured from this wake.
+  // The reply that stamps the pause becomes the new trigger, so the next
+  // wake does not count it again.
   let pausedUntilMs = recordedPauseUntilMs;
-  if (humanReplied && pauseDays !== null) {
+  if (replyTrigger && pauseDays !== null) {
     pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
     writeResponsePauseMs(scope.vars, pausedUntilMs);
+    writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);
   }
   const facts = {
     nowMs,
@@ -3283,58 +3295,6 @@ async function loadFollowUpCadence(
   const parsed = parseLeadFollowUpCadence(raw);
   if (!parsed) throw new Error("follow_up_cadence: saved schedule is not usable");
   return parsed;
-}
-
-async function followUpHumanReplied(
-  supabase: Supabase,
-  businessId: string,
-  dial: string | null,
-  email: string,
-  anchorMs: number
-): Promise<boolean> {
-  const sinceIso = new Date(anchorMs).toISOString();
-  if (dial) {
-    const { data, error } = await supabase
-      .from("sms_inbound_jobs")
-      .select("id")
-      .eq("business_id", businessId)
-      .eq("customer_e164", dial)
-      .gt("created_at", sinceIso)
-      .limit(1);
-    if (error) throw new Error(`follow-up reply lookup: ${error.message}`);
-    if (((data ?? []) as unknown[]).length > 0) return true;
-  }
-  if (email) {
-    // email_log is purged from central for a vps tenant. A reply weeks into
-    // this series only exists on their box. A box failure throws so the run
-    // retries instead of texting someone who already answered.
-    if (await edgeIsVpsReadMode(supabase, businessId)) {
-      const rows = await edgeReadMovedRows<{ id: string }>(supabase, businessId, {
-        table: "email_log",
-        columns: ["id"],
-        filters: [
-          { column: "business_id", op: "eq", value: businessId },
-          { column: "direction", op: "eq", value: "inbound" },
-          { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
-          { column: "created_at", op: "gt", value: sinceIso }
-        ],
-        limit: 1
-      });
-      if (rows.length > 0) return true;
-    } else {
-      const { data, error } = await supabase
-        .from("email_log")
-        .select("id")
-        .eq("business_id", businessId)
-        .eq("direction", "inbound")
-        .ilike("from_email", emailIlikePattern(email))
-        .gt("created_at", sinceIso)
-        .limit(1);
-      if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
-      if (((data ?? []) as unknown[]).length > 0) return true;
-    }
-  }
-  return false;
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */

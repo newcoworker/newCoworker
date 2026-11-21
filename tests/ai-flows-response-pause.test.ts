@@ -6,6 +6,7 @@ import {
 } from "../supabase/functions/_shared/ai_flows/response_stop";
 import { stopRunsOnResponse } from "../supabase/functions/_shared/ai_flows/response_stop";
 import {
+  RESPONSE_PAUSE_TRIGGER_VAR,
   RESPONSE_PAUSE_VAR,
   RESPONSE_PAUSE_DAY_MS
 } from "../supabase/functions/_shared/follow_up_cadence";
@@ -533,5 +534,117 @@ describe("pauseRunsOnEmailResponse", () => {
     expect(await pauseRunsOnEmailResponse(testRun.db, BIZ, "jane@example.com", NOW)).toEqual({
       pausedRuns: 0
     });
+  });
+});
+
+describe("pause trigger recording", () => {
+  it("records the SMS trigger id on the run vars and the pause record", async () => {
+    const { db, calls } = makeDb([
+      { data: [runRow({ status: "queued" })], error: null },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, "job-1")).toEqual({ pausedRuns: 1 });
+    const update = pauseUpdate(calls);
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[RESPONSE_PAUSE_TRIGGER_VAR]).toBe(JSON.stringify({ sms: "job-1" }));
+    const pause = (update.context as Record<string, unknown>).response_pause as Record<
+      string,
+      unknown
+    >;
+    expect(pause.trigger).toEqual({ channel: "sms", id: "job-1" });
+  });
+
+  it("records the email trigger id on the email path", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: { vars: { lead_email: "jane@example.com" }, trigger: { from: "meta" } }
+          })
+        ],
+        error: null
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnEmailResponse(db, BIZ, "jane@example.com", NOW, "log-1")).toEqual({
+      pausedRuns: 1
+    });
+    const update = pauseUpdate(calls);
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[RESPONSE_PAUSE_TRIGGER_VAR]).toBe(JSON.stringify({ email: "log-1" }));
+    const pause = (update.context as Record<string, unknown>).response_pause as Record<
+      string,
+      unknown
+    >;
+    expect(pause.trigger).toEqual({ channel: "email", id: "log-1" });
+  });
+
+  it("a pause without a trigger keeps the recorded trigger, never clears it", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            status: "queued",
+            context: {
+              vars: {
+                [RESPONSE_PAUSE_VAR]: String(NOW + FIVE_DAYS_MS),
+                [RESPONSE_PAUSE_TRIGGER_VAR]: JSON.stringify({ sms: "job-0" })
+              },
+              trigger: { from: LEAD }
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    // A retried webhook whose insert deduped has no id to pass: the pause
+    // still extends, and the first attempt's trigger stays recorded.
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW + 60_000)).toEqual({ pausedRuns: 1 });
+    const update = pauseUpdate(calls);
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[RESPONSE_PAUSE_TRIGGER_VAR]).toBe(JSON.stringify({ sms: "job-0" }));
+    const pause = (update.context as Record<string, unknown>).response_pause as Record<
+      string,
+      unknown
+    >;
+    expect(pause.trigger).toBeUndefined();
+  });
+
+  it("a second pause on the other channel merges triggers, it does not replace", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: {
+              vars: {
+                lead_email: "jane@example.com",
+                [RESPONSE_PAUSE_TRIGGER_VAR]: JSON.stringify({ sms: "job-0" })
+              },
+              trigger: { from: "meta" }
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnEmailResponse(db, BIZ, "jane@example.com", NOW, "log-1")).toEqual({
+      pausedRuns: 1
+    });
+    const update = pauseUpdate(calls);
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[RESPONSE_PAUSE_TRIGGER_VAR]).toBe(
+      JSON.stringify({ sms: "job-0", email: "log-1" })
+    );
+    const pause = (update.context as Record<string, unknown>).response_pause as Record<
+      string,
+      unknown
+    >;
+    expect(pause.trigger).toEqual({ channel: "email", id: "log-1" });
   });
 });

@@ -39,7 +39,10 @@
  * `earliest_claim_at` pushed to the pause end, so the worker cannot wake
  * the run early; the cadence step defers past quiet hours on resume and
  * ignores replies from before the pause when deciding whether the lead
- * answered. Never combined with stopOnResponse or a "replied" goal
+ * answered. The inbound row that caused the pause is recorded alongside
+ * it (`__fu_response_pause_trigger`, one id per channel), so the backstop
+ * can exclude exactly that message even if its row was inserted after the
+ * pause was stamped. Never combined with stopOnResponse or a "replied" goal
  * (rejected at save, like the stop contradiction).
  */
 import { emailIlikePattern } from "../contact_key.ts";
@@ -47,7 +50,8 @@ import {
   RESPONSE_PAUSE_VAR,
   pauseOnResponseDays,
   readResponsePauseMs,
-  responsePauseUntilMs
+  responsePauseUntilMs,
+  writeResponsePauseTrigger
 } from "../follow_up_cadence.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
 
@@ -211,13 +215,19 @@ export const PAUSE_ON_RESPONSE_PAUSED_BY = "pause_on_response";
  * `earliest_claim_at` is pushed to the pause end so the worker cannot wake
  * it early. A second reply during the pause extends it: the new end is the
  * later of the recorded end and this reply plus the flow's days.
+ * `triggerSmsId` is the sms_inbound_jobs row that carried this reply; it is
+ * recorded on the run so the backstop never counts that message as a new
+ * reply, even if its row lands after the pause stamp. When the id is
+ * unknown (a retried webhook whose insert deduped) the existing trigger is
+ * kept, never cleared.
  */
 export async function pauseRunsOnResponse(
   supabase: AnyClient,
   businessId: string,
   leadE164: string,
   excludeRunIds: string[] = [],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  triggerSmsId?: string
 ): Promise<ResponsePauseResult> {
   if (!leadE164) return PAUSE_NOOP;
   try {
@@ -231,7 +241,16 @@ export async function pauseRunsOnResponse(
     for (const run of runs) {
       const days = pauseDays.get(run.flow_id);
       if (days === undefined) continue;
-      if (await pauseRun(supabase, run, responsePauseUntilMs(nowMs, days), days, nowMs)) {
+      if (
+        await pauseRun(
+          supabase,
+          run,
+          responsePauseUntilMs(nowMs, days),
+          days,
+          nowMs,
+          triggerSmsId ? { channel: "sms", id: triggerSmsId } : undefined
+        )
+      ) {
         paused += 1;
       }
     }
@@ -245,13 +264,16 @@ export async function pauseRunsOnResponse(
 /**
  * Pause pending pause-on-response runs for a person who emailed back.
  * Same email match as the stop path (filter, never spliced into an or()
- * string). Never throws.
+ * string). `triggerEmailId` is the email_log row that carried this reply,
+ * recorded on the run for the same backstop exclusion as the SMS path.
+ * Never throws.
  */
 export async function pauseRunsOnEmailResponse(
   supabase: AnyClient,
   businessId: string,
   leadEmail: string,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  triggerEmailId?: string
 ): Promise<ResponsePauseResult> {
   const email = leadEmail.trim().toLowerCase();
   if (!email || !email.includes("@")) return PAUSE_NOOP;
@@ -279,7 +301,16 @@ export async function pauseRunsOnEmailResponse(
     for (const run of runs) {
       const days = pauseDays.get(run.flow_id);
       if (days === undefined) continue;
-      if (await pauseRun(supabase, run, responsePauseUntilMs(nowMs, days), days, nowMs)) {
+      if (
+        await pauseRun(
+          supabase,
+          run,
+          responsePauseUntilMs(nowMs, days),
+          days,
+          nowMs,
+          triggerEmailId ? { channel: "email", id: triggerEmailId } : undefined
+        )
+      ) {
         paused += 1;
       }
     }
@@ -353,20 +384,25 @@ async function loadPauseOnResponseFlowDays(
  * Park one run until `untilMs`. The pause var is the later of the recorded
  * end and this reply's end, so a reply during the pause extends it; the
  * claim is pushed to the same instant (never pulled earlier than a later
- * resume the run already holds). Returns whether the park landed (false =
- * revision race lost or a write failure). Status is untouched: the run is
- * still pending, it just cannot be claimed before the pause ends.
+ * resume the run already holds). When `trigger` is given, the inbound row
+ * that caused this pause is recorded on the run so the backstop excludes
+ * exactly that message; without one the existing trigger is kept, never
+ * cleared. Returns whether the park landed (false = revision race lost or
+ * a write failure). Status is untouched: the run is still pending, it just
+ * cannot be claimed before the pause ends.
  */
 async function pauseRun(
   supabase: AnyClient,
   run: CandidateRun,
   untilMs: number,
   days: number,
-  nowMs: number
+  nowMs: number,
+  trigger?: { channel: "sms" | "email"; id: string }
 ): Promise<boolean> {
   const vars = { ...((run.context?.vars as Record<string, unknown> | undefined) ?? {}) };
   const nextUntilMs = Math.max(readResponsePauseMs(vars), untilMs);
   vars[RESPONSE_PAUSE_VAR] = String(nextUntilMs);
+  if (trigger) writeResponsePauseTrigger(vars, trigger.channel, trigger.id);
   const nextContext = {
     ...(run.context ?? {}),
     vars,
@@ -375,7 +411,8 @@ async function pauseRun(
       at: new Date(nowMs).toISOString(),
       until: new Date(nextUntilMs).toISOString(),
       days,
-      from_status: run.status
+      from_status: run.status,
+      ...(trigger ? { trigger: { channel: trigger.channel, id: trigger.id } } : {})
     }
   };
   const existingClaim =

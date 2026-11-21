@@ -62,10 +62,11 @@ describe("persist inbound before AiFlow trigger eval", () => {
   });
 
   it("Safe Mode persists the inbound job BEFORE stop/pause on response", () => {
-    // The pause start is inferred as the pause-write time (until minus
-    // days), so a sms_inbound_jobs row written AFTER the pause stamp has a
-    // created_at after the pause start. On wake the opening reply then looks
-    // new and the backstop adds a second window, one reply becomes a 10-day
+    // The pause call passes the persisted row's id as the pause trigger,
+    // so the backstop can exclude exactly that message on wake. A
+    // sms_inbound_jobs row written AFTER the pause stamp would have no id
+    // to pass, and the opening reply would then look new on wake and the
+    // backstop would add a second window, one reply becomes a 10-day
     // pause. The insert must land before the ai_flow_runs pause update, and
     // the stop/pause must still happen before the enqueue below.
     // Slice the Safe Mode block: from its forwarded telemetry (which precedes
