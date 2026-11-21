@@ -61,6 +61,14 @@ describe("findFairHousingLanguage", () => {
     ).toEqual([]);
   });
 
+  it("does not match steering clients in generic business copy", () => {
+    // "Clients" is not a housing object: any business steers clients, so
+    // it is not a housing-compliance signal the way buyers and renters are.
+    expect(
+      findFairHousingLanguage("We steer clients toward the package that fits them best.")
+    ).toEqual([]);
+  });
+
   it("still flags housing steering phrases", () => {
     expect(
       findFairHousingLanguage(

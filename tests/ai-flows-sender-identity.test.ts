@@ -143,18 +143,99 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
-  it("skips a sms addressed through a contact ref", () => {
+  it("skips a sms addressed through an employee contact ref", () => {
     expect(
       findSenderIdentityWarnings(
         defWithSteps([
           SMS("s1", "New lead came in.", {
-            toRef: { kind: "employee", employeeId: "emp-1" },
+            toRef: { source: "employee", id: "aaaaaaaa-1111-4111-8111-111111111111" },
             to: undefined
           })
         ]),
         { businessName: "Acme Dental" }
       )
     ).toEqual([]);
+  });
+
+  it("warns on a sms addressed through a customer contact ref", () => {
+    // A toRef with source "contact" is a saved CRM contact, a customer,
+    // not a teammate, so the warning still applies.
+    const warnings = findSenderIdentityWarnings(
+      defWithSteps([
+        SMS("s1", "New lead came in.", {
+          toRef: { source: "contact", id: "aaaaaaaa-1111-4111-8111-111111111111" },
+          to: undefined
+        })
+      ]),
+      { businessName: "Acme Dental" }
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Step s1 (send_sms)");
+  });
+
+  it("does not count a business_hours variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "We are open {{vars.business_hours}} today.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("does not count a lead_agent variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi, {{vars.lead_agent}} will call you.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("counts a sender_name variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi, {{vars.sender_name}} here.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("counts an owner_name variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi, {{vars.owner_name}} here.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("does not count a stop word from the business name as identification", () => {
+    // "New Day Dental": "New" is a stop word, so a message that merely
+    // says "new" must still warn.
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "We have a new opening tomorrow.")]),
+        { businessName: "New Day Dental" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("still identifies the sender from the distinctive words of a name with stop words", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi from New Day Dental, see you tomorrow.")]),
+        { businessName: "New Day Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("does not count a stop word from the owner name as identification", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi, this is the owner speaking.")]),
+        { businessName: "Acme Dental", ownerName: "The Smith" }
+      )
+    ).toHaveLength(1);
   });
 
   it("returns empty for a missing definition instead of crashing", () => {

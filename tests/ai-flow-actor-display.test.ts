@@ -10,6 +10,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 const MEMBER_ID = "aaaaaaaa-1111-4111-8111-111111111111";
 const OWNER_ID = "bbbbbbbb-2222-4222-8222-222222222222";
 const UNKNOWN_ID = "cccccccc-3333-4333-8333-333333333333";
+const ADMIN_ID = "dddddddd-4444-4444-8444-444444444444";
 
 function member(over: Partial<BusinessMemberRow> = {}): BusinessMemberRow {
   return {
@@ -83,6 +84,69 @@ describe("resolveActorDisplayLabels", () => {
   it("falls back to a team member when neither lookup matches", async () => {
     const listMembers = vi.fn(async () => [member()]);
     const findEmailById = vi.fn(async () => null);
+    const labels = await resolveActorDisplayLabels(BIZ, [UNKNOWN_ID], {
+      listMembers,
+      findEmailById
+    });
+    expect(labels.get(UNKNOWN_ID)).toBe(UNKNOWN_ACTOR_LABEL);
+  });
+
+  it("falls back to the auth lookup when the membership read throws", async () => {
+    // A failed membership read must not 500 the history GET: every id
+    // falls through to its auth lookup.
+    const listMembers = vi.fn(async () => {
+      throw new Error("db down");
+    });
+    const findEmailById = vi.fn(async (id: string) =>
+      id === OWNER_ID ? "owner@example.com" : null
+    );
+    const labels = await resolveActorDisplayLabels(BIZ, [OWNER_ID, UNKNOWN_ID], {
+      listMembers,
+      findEmailById
+    });
+    expect(labels.get(OWNER_ID)).toBe("owner@example.com");
+    expect(labels.get(UNKNOWN_ID)).toBe(UNKNOWN_ACTOR_LABEL);
+    expect(findEmailById).toHaveBeenCalledWith(OWNER_ID);
+    expect(findEmailById).toHaveBeenCalledWith(UNKNOWN_ID);
+  });
+
+  it("labels an admin editor as the New Coworker team, never their email", async () => {
+    // Admin and white-glove edits run as the admin user; the tenant's
+    // history panel must never show the admin's email.
+    const listMembers = vi.fn(async () => [member()]);
+    const findEmailById = vi.fn(async (id: string) =>
+      id === ADMIN_ID ? "admin@newcoworker.com" : null
+    );
+    const isAdminEmail = vi.fn((email: string | null | undefined) =>
+      email === "admin@newcoworker.com"
+    );
+    const labels = await resolveActorDisplayLabels(BIZ, [ADMIN_ID], {
+      listMembers,
+      findEmailById,
+      isAdminEmail
+    });
+    expect(labels.get(ADMIN_ID)).toBe("the New Coworker team");
+  });
+
+  it("still shows the owner's email when the admin check is not the owner", async () => {
+    const listMembers = vi.fn(async () => [member()]);
+    const findEmailById = vi.fn(async (id: string) =>
+      id === OWNER_ID ? "owner@example.com" : null
+    );
+    const isAdminEmail = vi.fn(() => false);
+    const labels = await resolveActorDisplayLabels(BIZ, [OWNER_ID], {
+      listMembers,
+      findEmailById,
+      isAdminEmail
+    });
+    expect(labels.get(OWNER_ID)).toBe("owner@example.com");
+  });
+
+  it("falls back to a team member when the auth lookup throws", async () => {
+    const listMembers = vi.fn(async () => [member()]);
+    const findEmailById = vi.fn(async () => {
+      throw new Error("auth down");
+    });
     const labels = await resolveActorDisplayLabels(BIZ, [UNKNOWN_ID], {
       listMembers,
       findEmailById

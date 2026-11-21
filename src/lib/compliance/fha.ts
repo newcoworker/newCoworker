@@ -46,7 +46,7 @@ const FAIR_HOUSING_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   {
     label: "steering",
     pattern:
-      /\b(?:racial steering|steer(?:s|ing)? (?:buyers?|renters?|home ?buyers?|clients?|tenants?|families|homeowners?)|steer(?:s|ing)? based on protected class(?:es)?)\b/i
+      /\b(?:racial steering|steer(?:s|ing)? (?:buyers?|renters?|home ?buyers?|tenants?|families|homeowners?)|steer(?:s|ing)? based on protected class(?:es)?)\b/i
   },
   { label: "redlining", pattern: /\bredlining\b/i },
   { label: "equal housing", pattern: /\bequal housing\b/i },

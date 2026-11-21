@@ -13,12 +13,18 @@
  *      has a membership row, and an invited member's row has no user id
  *      until they first log in, so both fall through to here.
  *
+ * A failed membership read falls through to the auth lookup instead of
+ * failing the history GET. An id that resolves to the New Coworker admin
+ * email (admin and white-glove edits run as the admin user) renders as
+ * "the New Coworker team", never the admin's email.
+ *
  * Only values shaped like a user id are resolved. Phones and labels the
  * writers stamp (`white_glove`, and any email an older row already
  * carries) are not user ids and pass through untouched. A user id with
  * no match anywhere renders as "a team member" rather than the raw id.
  */
 import { findAuthUserEmailById } from "@/lib/auth";
+import { isAdminEmail } from "@/lib/auth/admin-aal";
 import { listBusinessMembers } from "@/lib/db/business-members";
 
 /** What an unresolvable user id renders as in the History panel. */
@@ -34,6 +40,9 @@ export function isUserIdActor(actor: string | null): boolean {
 export type ActorDisplayDeps = {
   listMembers?: typeof listBusinessMembers;
   findEmailById?: typeof findAuthUserEmailById;
+  /** True when an email belongs to a New Coworker admin. Defaults to the
+   * configured admin-email check; tests inject a stub. */
+  isAdminEmail?: (email: string | null | undefined) => boolean;
 };
 
 /**
@@ -41,6 +50,12 @@ export type ActorDisplayDeps = {
  * value. Non-id actors (phones, labels, null) get no entry and render
  * exactly as stamped. One membership read covers the whole page, and
  * each distinct unresolved id costs one auth lookup.
+ *
+ * A failed membership read never fails the history GET: it falls through
+ * to the auth lookup for every id, and an id that still does not resolve
+ * renders as "a team member". A resolved email that belongs to a New
+ * Coworker admin (an admin or white-glove edit runs as the admin user)
+ * renders as "the New Coworker team", never the admin's email.
  */
 export async function resolveActorDisplayLabels(
   businessId: string,
@@ -50,12 +65,20 @@ export async function resolveActorDisplayLabels(
   /* c8 ignore start -- production defaults; tests inject */
   const listMembers = deps.listMembers ?? listBusinessMembers;
   const findEmailById = deps.findEmailById ?? findAuthUserEmailById;
+  const isAdmin = deps.isAdminEmail ?? isAdminEmail;
   /* c8 ignore stop */
   const labels = new Map<string, string>();
   const userIds = [...new Set(actors.filter(isUserIdActor) as string[])];
   if (userIds.length === 0) return labels;
 
-  const members = await listMembers(businessId);
+  let members: Awaited<ReturnType<typeof listMembers>> = [];
+  try {
+    members = await listMembers(businessId);
+  } catch {
+    // A failed membership read must not 500 the history GET. Fall through
+    // with no members, so every id gets its auth lookup below.
+    members = [];
+  }
   const emailByUserId = new Map(
     members
       .filter((m) => m.user_id !== null)
@@ -68,8 +91,15 @@ export async function resolveActorDisplayLabels(
     else unresolved.push(id);
   }
   for (const id of unresolved) {
-    const email = await findEmailById(id);
-    labels.set(id, email ?? UNKNOWN_ACTOR_LABEL);
+    let email: string | null = null;
+    try {
+      email = await findEmailById(id);
+    } catch {
+      // A failed auth lookup degrades to the fallback label, never a 500.
+      email = null;
+    }
+    if (email && isAdmin(email)) labels.set(id, "the New Coworker team");
+    else labels.set(id, email ?? UNKNOWN_ACTOR_LABEL);
   }
   return labels;
 }

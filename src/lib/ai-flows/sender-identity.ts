@@ -32,24 +32,148 @@ type SenderIdentity = {
 };
 
 /**
- * Template-ref path segments that resolve to a sender identity at run time:
- * {{vars.business_name}}, {{business.name}}, {{agent.name}},
- * {{vars.sender_name}}, {{vars.owner_email}}, and kin. A ref to anything
- * else ({{vars.lead_name}}, {{trigger.message}}) says nothing about who
- * sent the message, so it does not count.
+ * Template refs that resolve to a sender identity at run time, as whole
+ * "scope.key" names. Only these count: {{vars.business_name}},
+ * {{business.name}}, {{agent.name}}, {{vars.sender_name}} and
+ * {{vars.owner_name}}. A ref that merely contains an identity token does
+ * not count: {{vars.business_hours}} and {{vars.lead_agent}} say nothing
+ * about who sent the message, so they must still warn.
  */
-const IDENTITY_REF_TOKENS = ["business", "company", "brand", "agent", "owner", "sender"];
+const IDENTITY_REF_NAMES = new Set([
+  "vars.business_name",
+  "business.name",
+  "agent.name",
+  "vars.sender_name",
+  "vars.owner_name"
+]);
+
+/**
+ * Common words that never identify a sender on their own: "The", "And"
+ * and "New" ("New Day Dental" must not count a message that merely says
+ * "new"), plus the usual function words. Dropped before matching, so only
+ * the distinctive words of a name count.
+ */
+const NAME_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "but",
+  "of",
+  "for",
+  "to",
+  "in",
+  "on",
+  "at",
+  "by",
+  "with",
+  "from",
+  "as",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "new",
+  "my",
+  "your",
+  "our",
+  "their",
+  "his",
+  "her",
+  "its",
+  "it",
+  "this",
+  "that",
+  "these",
+  "those",
+  "we",
+  "you",
+  "he",
+  "she",
+  "they",
+  "i",
+  "me",
+  "us",
+  "them",
+  "him",
+  "do",
+  "does",
+  "did",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "can",
+  "could",
+  "should",
+  "not",
+  "no",
+  "all",
+  "any",
+  "some",
+  "more",
+  "most",
+  "other",
+  "into",
+  "over",
+  "under",
+  "up",
+  "down",
+  "out",
+  "off",
+  "about",
+  "after",
+  "before",
+  "between",
+  "through",
+  "during",
+  "each",
+  "every",
+  "both",
+  "either",
+  "neither",
+  "nor",
+  "so",
+  "than",
+  "too",
+  "very",
+  "just",
+  "only",
+  "own",
+  "same",
+  "such",
+  "if",
+  "then",
+  "else",
+  "when",
+  "while",
+  "who",
+  "whom",
+  "which",
+  "what",
+  "where",
+  "why",
+  "how"
+]);
 
 function mentionsName(text: string, name: string | null | undefined): boolean {
-  // Any word of the name counts: "Hi, this is Brian" identifies the sender
-  // when the owner is Brian Lane, and "Hi from Acme" does when the business
-  // is Acme Dental. Matched on word boundaries, so "Lane" never matches
-  // inside "plane". A one- or two-letter word matches inside unrelated
-  // words ("Al" in "also"), so short words never count as identification.
+  // Any distinctive word of the name counts: "Hi, this is Brian"
+  // identifies the sender when the owner is Brian Lane, and "Hi from
+  // Acme" does when the business is Acme Dental. Matched on word
+  // boundaries, so "Lane" never matches inside "plane". A one- or
+  // two-letter word matches inside unrelated words ("Al" in "also"), so
+  // short words never count as identification. Stop words are dropped
+  // first, so "New" in "New Day Dental" never identifies a message that
+  // merely says "new".
   const words = (name ?? "")
     .trim()
     .split(/\s+/)
-    .filter((word) => word.length >= 3);
+    .filter((word) => word.length >= 3)
+    .filter((word) => !NAME_STOP_WORDS.has(word.toLowerCase()));
   if (words.length === 0) return false;
   const lowered = text.toLowerCase();
   return words.some((word) => {
@@ -60,22 +184,24 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
 
 function hasIdentityVar(text: string): boolean {
   return collectTemplateRefs(text).some((ref) => {
-    const path = `${ref.scope}.${ref.key}`.toLowerCase();
-    return IDENTITY_REF_TOKENS.some((token) => path.includes(token));
+    const name = `${ref.scope}.${ref.key}`.toLowerCase();
+    return IDENTITY_REF_NAMES.has(name);
   });
 }
 
 /**
- * A send_sms addressed to a named teammate (or a saved contact ref) is an
- * internal note, not a customer-facing message, so it never earns the
- * warning. send_email has no teammate addressing in the step vocabulary,
- * so every send_email step is treated as customer-facing.
+ * A send_sms addressed to a named teammate (or a teammate variable, or an
+ * employee ref) is an internal note, not a customer-facing message, so it
+ * never earns the warning. A toRef with source "contact" is a saved CRM
+ * contact, a customer, so it still warns. send_email has no teammate
+ * addressing in the step vocabulary, so every send_email step is treated
+ * as customer-facing.
  */
 function isTeammateSmsStep(step: Extract<FlowStep, { type: "send_sms" }>): boolean {
   return (
     step.toAgentName !== undefined ||
     step.toAgentNameVar !== undefined ||
-    step.toRef !== undefined
+    step.toRef?.source === "employee"
   );
 }
 
