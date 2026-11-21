@@ -107,6 +107,16 @@ vi.mock("@/lib/db/chat-usage", () => ({
   }))
 }));
 
+vi.mock("@/lib/db/businesses", () => ({
+  // Paused by default, so the existing over-cap tests keep asserting the
+  // flat refusal; the local-mode tests override per-call.
+  getOverCapBehavior: vi.fn(async () => "pause")
+}));
+
+vi.mock("../supabase/functions/_shared/cap_alerts", () => ({
+  sendCapAlertOnce: vi.fn(async () => "sent")
+}));
+
 vi.mock("@/lib/dashboard-chat/inline-turn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/dashboard-chat/inline-turn")>(
     "@/lib/dashboard-chat/inline-turn"
@@ -220,13 +230,18 @@ import {
 } from "@/lib/db/dashboard-chat-turn-lease";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { getChatSpendSnapshotForBusiness } from "@/lib/db/chat-usage";
+import { getOverCapBehavior } from "@/lib/db/businesses";
+import { sendCapAlertOnce } from "../supabase/functions/_shared/cap_alerts";
 import {
   runInlineChatTurn,
   type InlineChatDraft,
   type InlineTurnResult
 } from "@/lib/dashboard-chat/inline-turn";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
-import { AI_BUDGET_EXHAUSTED_MESSAGE } from "@/lib/dashboard-chat/routing";
+import {
+  AI_BUDGET_EXHAUSTED_MESSAGE,
+  ATTACHMENT_NOT_CONFIGURED_MESSAGE
+} from "@/lib/dashboard-chat/routing";
 import {
   listMailCapableConnections,
   resolveCalendarConnection,
@@ -297,6 +312,7 @@ beforeEach(() => {
     result: await turn
   }));
   vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValue(null);
+  vi.mocked(getOverCapBehavior).mockResolvedValue("pause");
   vi.mocked(getAuthUser).mockResolvedValue({
     email: "owner@example.com",
     isAdmin: false
@@ -1667,6 +1683,99 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
+  });
+
+  it("over cap with the pause choice: refuses flat and fires the cap alert naming pause", async () => {
+    vi.mocked(getOverCapBehavior).mockResolvedValue("pause");
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 10_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline" });
+    expect(insertChatJob).not.toHaveBeenCalled();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
+    // The fire-and-forget alert needs a tick to start.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sendCapAlertOnce).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "chat_spend",
+        periodKey: "2026-07-01T00:00:00.000Z",
+        payload: expect.objectContaining({ surface: "dashboard_chat", over_cap_behavior: "pause" })
+      })
+    );
+  });
+
+  it("over cap with the local choice: enqueues a worker job and fires the cap alert naming local", async () => {
+    vi.mocked(getOverCapBehavior).mockResolvedValue("local");
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 10_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
+    expect(runInlineChatTurn).not.toHaveBeenCalled();
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sendCapAlertOnce).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "chat_spend",
+        periodKey: "2026-07-01T00:00:00.000Z",
+        payload: expect.objectContaining({ surface: "dashboard_chat", over_cap_behavior: "local" })
+      })
+    );
+  });
+
+  it("over-cap behavior read failure fails closed to pause", async () => {
+    vi.mocked(getOverCapBehavior).mockRejectedValueOnce(new Error("db down"));
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 10_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline" });
+    expect(insertChatJob).not.toHaveBeenCalled();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
+  });
+
+  it("attachment turn over cap with the local choice: honest attachment refusal, no job", async () => {
+    vi.mocked(getOverCapBehavior).mockResolvedValue("local");
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 20_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const form = new FormData();
+    form.set("businessId", BIZ);
+    form.set("message", "summarize this");
+    form.set("file", new File(["text"], "notes.txt", { type: "text/plain" }));
+    const res = await POST(
+      new Request("http://localhost/api/dashboard/chat", { method: "POST", body: form })
+    );
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline" });
+    expect(runInlineChatTurn).not.toHaveBeenCalled();
+    expect(insertChatJob).not.toHaveBeenCalled();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(ATTACHMENT_NOT_CONFIGURED_MESSAGE);
   });
 
   it("multipart attachment turn: runs inline with the file and marks the stored user message", async () => {

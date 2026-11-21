@@ -49,22 +49,63 @@ describe("resolveChatTurnRoute", () => {
     ).toEqual({ kind: "refuse", message: ATTACHMENT_NOT_CONFIGURED_MESSAGE });
   });
 
-  it("refuses text turns over cap with the flat budget message, never the worker local-model degrade", () => {
+  it("refuses text turns over cap with the flat budget message when the tenant chose pause", () => {
+    expect(
+      resolveChatTurnRoute({
+        hasAttachment: false,
+        apiKeyPresent: true,
+        spend: spend(100, 100),
+        overCapBehavior: "pause"
+      })
+    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+  });
+
+  it("refuses attachment turns over cap with the same flat budget message when paused", () => {
+    expect(
+      resolveChatTurnRoute({
+        hasAttachment: true,
+        apiKeyPresent: true,
+        spend: spend(150, 100),
+        overCapBehavior: "pause"
+      })
+    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+  });
+
+  it("refuses over cap even without an API key when the tenant chose pause", () => {
+    expect(
+      resolveChatTurnRoute({
+        hasAttachment: false,
+        apiKeyPresent: false,
+        spend: spend(150, 100),
+        overCapBehavior: "pause"
+      })
+    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+  });
+
+  it("routes text turns over cap to the worker as local turns when the tenant chose local", () => {
+    expect(
+      resolveChatTurnRoute({
+        hasAttachment: false,
+        apiKeyPresent: true,
+        spend: spend(100, 100),
+        overCapBehavior: "local"
+      })
+    ).toEqual({ kind: "worker", local: true });
+    // The setting default is local, so an omitted behavior routes the same way.
     expect(
       resolveChatTurnRoute({ hasAttachment: false, apiKeyPresent: true, spend: spend(100, 100) })
-    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+    ).toEqual({ kind: "worker", local: true });
   });
 
-  it("refuses attachment turns over cap with the same flat budget message", () => {
+  it("refuses attachment turns over cap even when the tenant chose local, the local model cannot read PDFs", () => {
     expect(
-      resolveChatTurnRoute({ hasAttachment: true, apiKeyPresent: true, spend: spend(150, 100) })
-    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
-  });
-
-  it("refuses over cap even without an API key, the worker has no honest path left", () => {
-    expect(
-      resolveChatTurnRoute({ hasAttachment: false, apiKeyPresent: false, spend: spend(150, 100) })
-    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+      resolveChatTurnRoute({
+        hasAttachment: true,
+        apiKeyPresent: true,
+        spend: spend(150, 100),
+        overCapBehavior: "local"
+      })
+    ).toEqual({ kind: "refuse", message: ATTACHMENT_NOT_CONFIGURED_MESSAGE });
   });
 
   it("uses Brian's exact words for the flat budget message", () => {

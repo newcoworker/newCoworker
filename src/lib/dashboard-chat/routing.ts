@@ -9,11 +9,13 @@
  * remains for: a missing platform API key, and inline-call failures (the
  * caller enqueues after a failed inline attempt).
  *
- * Budget-exhausted turns NEVER reach the worker: the worker used to degrade
- * them to the tenant's local model, which answered owners with nonsense
- * (BA Fitness, Nov 13-14 2026). Over cap the turn is refused here with the
- * flat budget message, and the worker refuses the same way as a backstop
- * for jobs queued before the fuse tripped.
+ * Budget-exhausted turns reach the worker ONLY when the tenant chose the
+ * local model (over_cap_behavior 'local', the default): the worker runs
+ * the local model behind the complexity gate and output filter in
+ * local-gate.ts, and refuses honestly when the turn is too complex. When
+ * the tenant chose 'pause', the turn is refused here with the flat budget
+ * message, and the worker refuses the same way as a backstop for jobs
+ * queued before the fuse tripped.
  *
  * Attachment turns can never fall back, the local model cannot read PDFs
  * and the worker input protocol is text-only, so over-budget/unconfigured
@@ -21,10 +23,11 @@
  */
 
 import type { ChatSpendSnapshot } from "@/lib/db/chat-usage";
+import { parseOverCapBehavior, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 
 export type ChatTurnRoute =
   | { kind: "inline" }
-  | { kind: "worker" }
+  | { kind: "worker"; local?: boolean }
   | { kind: "refuse"; message: string };
 
 /**
@@ -45,13 +48,25 @@ export function resolveChatTurnRoute(args: {
   apiKeyPresent: boolean;
   /** Null when the spend read failed, fail OPEN to inline (quality over fuse on a transient DB blip, same posture as the worker). */
   spend: ChatSpendSnapshot | null;
+  /**
+   * The tenant's over-cap choice. Omitted (or null) reads as the setting
+   * default 'local', matching getOverCapBehavior.
+   */
+  overCapBehavior?: OverCapBehavior | null;
 }): ChatTurnRoute {
   const overCap = args.spend !== null && args.spend.spendMicros >= args.spend.effectiveCapMicros;
   if (overCap) {
     // Checked before the API key: a budget-exhausted turn must never reach
-    // the worker, where it used to degrade to the tenant's local model.
-    // The flat message is the whole reply, for text and attachment turns.
-    return { kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE };
+    // the worker unless the tenant chose the local model, and then only
+    // for text turns (the local model cannot read PDFs). The worker
+    // classifies and filters the turn before any local reply is stored.
+    if (parseOverCapBehavior(args.overCapBehavior) === "pause") {
+      return { kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE };
+    }
+    if (args.hasAttachment) {
+      return { kind: "refuse", message: ATTACHMENT_NOT_CONFIGURED_MESSAGE };
+    }
+    return { kind: "worker", local: true };
   }
   if (!args.apiKeyPresent) {
     if (args.hasAttachment) {

@@ -82,6 +82,7 @@ import { after } from "next/server";
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole, type AuthUser } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 import { rateLimit } from "@/lib/rate-limit";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { loadRecentLeadFactsBlock } from "@/lib/owner-alerts/lead-facts";
@@ -131,8 +132,11 @@ import {
 import { getAgentToolStates } from "@/lib/db/agent-tool-settings";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getChatSpendSnapshotForBusiness } from "@/lib/db/chat-usage";
+import { getOverCapBehavior } from "@/lib/db/businesses";
+import { sendCapAlertOnce } from "../../../../../supabase/functions/_shared/cap_alerts";
 import type { PlanTier } from "@/lib/plans/tier";
 import { resolveChatTurnRoute } from "@/lib/dashboard-chat/routing";
+import type { OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import {
   runInlineChatTurn,
   type InlineChatDraft,
@@ -507,6 +511,43 @@ async function emitInlineFallbackTelemetry(
     });
   } catch (err) {
     logger.warn("dashboard chat: inline fallback telemetry emit failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Best-effort cap-reached owner alert at an over-cap DETECTION point.
+ * The meter only fires on a Gemini spend write that crosses the cap, so a
+ * cap crossed by an expiring credit pack (or crossed while every turn goes
+ * local and unmetered) never alerts: BA Fitness hit $10.018535 against a
+ * $10.00 cap on Nov 13 2026 and usage_cap_alerts has no cap-reached row
+ * for the period. The mark_usage_cap_alert dedupe makes this safe to call
+ * from every surface. Never throws: a failed alert must not fail the turn.
+ */
+async function fireChatCapAlert(
+  businessId: string,
+  periodStart: string,
+  overCapBehavior: OverCapBehavior,
+  spendMicros: number
+): Promise<void> {
+  try {
+    const db = await createSupabaseServiceClient();
+    await sendCapAlertOnce(db, {
+      businessId,
+      kind: "chat_spend",
+      periodKey: periodStart,
+      notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
+      bearer: notificationsWebhookBearer(),
+      payload: {
+        surface: "dashboard_chat",
+        over_cap_behavior: overCapBehavior,
+        spend_micros: spendMicros
+      }
+    });
+  } catch (err) {
+    logger.warn("dashboard chat: cap-reached alert failed", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
@@ -1111,16 +1152,36 @@ export async function handleDashboardChatPost(
       return null;
     });
     const apiKeyPresent = Boolean(process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY);
+    // The tenant's over-cap choice. A read failure fails CLOSED to 'pause'
+    // (today's flat-refusal behavior) rather than risking a local reply the
+    // owner never chose.
+    const overCapBehavior = await getOverCapBehavior(body.businessId).catch((behaviorErr) => {
+      logger.warn("dashboard chat: over-cap behavior read failed; failing closed to pause", {
+        businessId: body.businessId,
+        error: behaviorErr instanceof Error ? behaviorErr.message : String(behaviorErr)
+      });
+      return "pause" as const;
+    });
     const route = resolveChatTurnRoute({
       hasAttachment: attachment !== null,
       apiKeyPresent,
-      spend
+      spend,
+      overCapBehavior
     });
+    // Over-cap detection must always alert the owner once per period, even
+    // when the meter's fuse never trips (see fireChatCapAlert). The
+    // sendCapAlertOnce dedupe makes this safe to call on every over-cap
+    // turn, in either mode.
+    const overCap = spend !== null && spend.spendMicros >= spend.effectiveCapMicros;
+    if (overCap) {
+      void fireChatCapAlert(body.businessId, spend.periodStart, overCapBehavior, spend.spendMicros);
+    }
     // Worker routing here only ever means the PRIMARY path is unavailable
-    // (no API key): over-cap turns refuse at the route instead, so make a
-    // worker routing loud.
-    if (route.kind === "worker" && !apiKeyPresent) {
-      fallbackReason = "no_api_key";
+    // (no API key) or the tenant chose the local model over cap: over-cap
+    // local turns are a tenant choice, not a primary-path failure, so they
+    // must not emit the no_api_key fallback telemetry.
+    if (route.kind === "worker" && !route.local && !apiKeyPresent) {
+      void emitInlineFallbackTelemetry(body.businessId, "no_api_key");
     }
 
     // Persist the user message BEFORE running/enqueueing the turn. If the
@@ -1338,11 +1399,13 @@ export async function handleDashboardChatPost(
     // (no fallback). Forwarding "" anyway would have the worker call
     // Rowboat with an invalid empty conversationId and fail permanently.
     // NOTE: the worker still re-checks the spend cap at claim time from
-    // live period spend (vps/chat-worker/worker.mjs) and refuses over-cap
-    // owner turns with the same flat message. That is the backstop for jobs
-    // queued before the fuse tripped (an inline failure demotes here after
-    // the route already passed it): the route refuses fresh over-cap turns,
-    // the worker refuses stale ones.
+    // live period spend (vps/chat-worker/worker.mjs) and applies the
+    // tenant's over_cap_behavior there: local turns run the local model
+    // behind the gate and filter, paused turns refuse with the same flat
+    // message. That is the backstop for jobs queued before the fuse
+    // tripped (an inline failure demotes here after the route already
+    // passed it): the route refuses fresh over-cap turns only when the
+    // tenant chose pause, the worker handles stale ones per the choice.
     const job = await insertChatJob({
       businessId: body.businessId,
       threadId: thread.id,

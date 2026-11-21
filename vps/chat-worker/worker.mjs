@@ -100,6 +100,12 @@ import {
   ownerTurnPastesSchedule,
   UNVERIFIED_TIME_REPLY
 } from "./availability-guard.mjs";
+import {
+  LOCAL_TURN_HONEST_MESSAGE,
+  classifyLocalTurn,
+  localReplyPassesFilter,
+  parseOverCapBehavior
+} from "./local-gate.mjs";
 import { maybeBuildGraphDb } from "./graph-db-build.mjs";
 import {
   QUEUE_RPC_RETRY_MS,
@@ -151,6 +157,18 @@ const OWNER_START_AGENT_OPTS = OWNER_START_AGENT
 const WEBCHAT_START_AGENT = (process.env.CHAT_WORKER_WEBCHAT_START_AGENT ?? "WebchatCoworker").trim();
 const WEBCHAT_LOCAL_AGENT = (process.env.CHAT_WORKER_WEBCHAT_LOCAL_AGENT ?? "WebchatCoworkerLocal").trim();
 
+// Owner-chat over-cap local agent (OwnerCoworkerLocal, the Gemini agent's
+// local twin). OWNER_CHAT_LOCAL_AGENT wins when set; otherwise the
+// CHAT_WORKER_OWNER_LOCAL_AGENT value deploy-client.sh writes into the
+// worker .env; both default to OwnerCoworkerLocal. Empty on kvm1 (no local
+// model): over-cap 'local' turns then refuse flat instead of routing to an
+// agent that cannot run.
+const OWNER_CHAT_LOCAL_AGENT = (
+  process.env.OWNER_CHAT_LOCAL_AGENT ??
+  process.env.CHAT_WORKER_OWNER_LOCAL_AGENT ??
+  "OwnerCoworkerLocal"
+).trim();
+
 // --- Owner-chat spend cap ("runaway fuse") --------------------------------
 // The Gemini-backed OwnerCoworker agent bills per token. We meter estimated
 // per-turn cost into owner_chat_model_spend (period-keyed). This is the
@@ -161,12 +179,16 @@ const WEBCHAT_LOCAL_AGENT = (process.env.CHAT_WORKER_WEBCHAT_LOCAL_AGENT ?? "Web
 // /api/internal/meter-gemini-spend. Metering a chars/4 estimate here on top
 // of that would double-count the same turn.
 //
-// Over cap an owner turn is REFUSED with the flat budget message below,
-// never degraded to the tenant's local model: the local model answered
-// owners with nonsense (BA Fitness, Nov 13-14 2026). The platform route
-// refuses fresh over-cap turns the same way; this worker is the backstop
-// for jobs queued before the fuse tripped. Webchat keeps its own local
-// degrade (customer-facing, unchanged); only the owner path refuses.
+// Over cap an owner turn follows the tenant's businesses.over_cap_behavior
+// choice: 'pause' REFUSES with the flat budget message below, 'local'
+// (default) runs simple turns on the free local agent behind the local
+// gate (local-gate.mjs) and answers complex turns with the honest
+// local-turn message. Ungated local turns answered owners with nonsense
+// (BA Fitness, Nov 13-14 2026), so the gate and the output filter are
+// what make the local path safe. The platform route handles fresh
+// over-cap turns the same way; this worker is the backstop for jobs queued
+// before the fuse tripped. Webchat degrades to its local agent when the
+// behavior is 'local' and refuses when it is 'pause'.
 //
 // The flat message is Brian's exact words. Kept in lockstep with the same
 // string in src/lib/dashboard-chat/routing.ts (AI_BUDGET_EXHAUSTED_MESSAGE)
@@ -641,13 +663,81 @@ async function resolveOwnerChatCap() {
   }
 }
 
+// The tenant's over-cap choice: what an over-cap turn does. Reads
+// businesses.over_cap_behavior fresh on every over-cap turn so an owner
+// switching the choice in Settings takes effect on the next turn without
+// a worker restart. On ANY read error it fails CLOSED to 'pause' (the flat
+// refusal is today's behavior), so a DB blip can never silently switch a
+// tenant onto the local model. parseOverCapBehavior maps null (a
+// pre-migration row) to the migration default 'local' and any unknown
+// string to 'pause'.
+async function resolveOverCapBehavior() {
+  try {
+    const { data, error } = await sb
+      .from("businesses")
+      .select("over_cap_behavior")
+      .eq("id", BUSINESS_ID)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return parseOverCapBehavior(data?.over_cap_behavior);
+  } catch (err) {
+    log("warn", "over_cap_behavior_read_failed", { error: err?.message || String(err) });
+    return "pause";
+  }
+}
+
+// Claim-time over-cap detection: fire-and-forget POST to the platform
+// /api/internal/chat-cap-alert endpoint when this worker finds a job
+// already over the cap at claim time (the platform route handles fresh
+// over-cap turns itself, so this is the backstop for jobs queued before
+// the fuse tripped). Same auth pattern as the summarize callback below
+// (WORKER_VERCEL_BEARER). Tolerates a missing endpoint (404) and any
+// non-2xx: the endpoint may not be deployed yet, and a missed alert
+// self-heals on the next over-cap turn. Never throws.
+async function notifyChatCapAlert(periodStart, behavior) {
+  if (!VERCEL_BASE_URL || !VERCEL_BEARER) return;
+  const url = `${VERCEL_BASE_URL}/api/internal/chat-cap-alert`;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), SUMMARIZE_CALLBACK_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${VERCEL_BEARER}`
+      },
+      body: JSON.stringify({
+        businessId: BUSINESS_ID,
+        periodStart,
+        surface: "worker",
+        over_cap_behavior: behavior
+      }),
+      signal: ctl.signal
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      log("warn", "chat_cap_alert_non_2xx", {
+        status: res.status,
+        detail: detail.slice(0, 200)
+      });
+    }
+  } catch (err) {
+    const reason = ctl.signal.aborted ? "timeout" : err?.message || "fetch failed";
+    log("warn", "chat_cap_alert_failed", { reason });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // NOTE: owner-chat spend is no longer metered here. Exact billed tokens are
 // recorded by the llm-router sidecar (the only component that sees Gemini's
 // real `usage`), which POSTs them to /api/internal/meter-gemini-spend →
 // owner_chat_model_spend. The fuse-tripped owner alert moved there too
-// (src/lib/billing/ai-spend-meter.ts via _shared/cap_alerts.ts). This worker
-// only READS that spend (resolveOwnerChatCap, above) to refuse over-cap
-// owner turns with the flat budget message.
+// (src/lib/billing/ai-spend-meter.ts via _shared/cap_alerts.ts); this worker
+// additionally fires its own claim-time alert (notifyChatCapAlert, above)
+// for jobs that were already queued when the fuse tripped. This worker
+// only READS that spend (resolveOwnerChatCap, above) to route over-cap
+// owner turns per the tenant's over_cap_behavior choice.
 
 // Fire-and-forget callback to Vercel after a job successfully
 // persists an assistant message. The endpoint runs shouldSummarize +
@@ -1003,6 +1093,41 @@ function isRetryableErrorCode(code) {
   return false;
 }
 
+// Store an over-cap reply (flat refusal, honest local-turn message, or a
+// gated local reply) as the assistant message and complete the job, the
+// same terminal writes the old flat-refusal block did. Used by every
+// over-cap path, so a local turn can never fall through to the Gemini call
+// or the memory-capture enqueue below.
+async function completeOwnerJobWithStoredReply(job, reply, t0, extra = {}) {
+  const { data: storedMsg, error: insertErr } = await sb
+    .from("dashboard_chat_messages")
+    .insert({ thread_id: job.thread_id, role: "assistant", content: reply })
+    .select("id")
+    .single();
+  if (insertErr) {
+    throw new Error(`message_insert_failed:${insertErr.message}`);
+  }
+  const { error: threadErr } = await sb
+    .from("dashboard_chat_threads")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", job.thread_id);
+  if (threadErr) {
+    log("warn", "thread_update_failed", { error: threadErr.message });
+  }
+  const { error: jobErr } = await sb
+    .from("dashboard_chat_jobs")
+    .update({
+      status: "done",
+      assistant_message_id: storedMsg.id,
+      completed_at: new Date().toISOString()
+    })
+    .eq("id", job.id);
+  if (jobErr) {
+    log("error", "job_update_failed", { jobId: job.id, error: jobErr.message });
+  }
+  log("info", "process_done", { jobId: job.id, ms: Date.now() - t0, ...extra });
+}
+
 async function processJob(job) {
   const t0 = Date.now();
   log("info", "process_start", {
@@ -1052,44 +1177,71 @@ async function processJob(job) {
     // fuse tripped still refuses once it has, and the cap lives in exactly
     // one place (this worker + the RPC). Fails open to the Gemini agent on a
     // read error (quality over fuse on a transient DB blip).
-    const { overCap } = await resolveOwnerChatCap();
+    const { periodStart, overCap } = await resolveOwnerChatCap();
 
-    // Over cap the turn is REFUSED with the flat budget message, never run
-    // on the local model (and never silently kept on Gemini, which would
-    // defeat the fuse with unbounded spend). The reply is stored like any
-    // assistant message and the job completes normally; the owner can buy a
-    // Gemini credit pack (billing page) or wait for the period reset: both
-    // paths un-trip the fuse automatically.
+    // Over-cap routing follows the tenant's businesses.over_cap_behavior
+    // choice (resolveOverCapBehavior, fail closed to 'pause'):
+    //   * 'pause': the turn is REFUSED with the flat budget message, no
+    //     AI reply at all. The reply is stored like any assistant message
+    //     and the job completes normally; the owner can buy a Gemini credit
+    //     pack (billing page) or wait for the period reset: both paths
+    //     un-trip the fuse automatically.
+    //   * 'local' (default): simple turns run on the free local agent
+    //     (OWNER_CHAT_LOCAL_AGENT) behind the local gate; complex turns,
+    //     filtered replies, and no-local-model hosts get the honest
+    //     local-turn message instead. Local turns NEVER reach Gemini
+    //     (which would defeat the fuse) and NEVER write memory: every
+    //     local path below stores its reply and returns before the
+    //     background memory-capture enqueue at the end of this function.
+    // The claim-time cap alert fires for both behaviors, before either
+    // branch runs.
     if (overCap) {
-      log("warn", "owner_turn_refused_over_cap", { jobId: job.id });
-      const refusal = OWNER_CHAT_OVER_CAP_MESSAGE;
-      const { data: refusalMsg, error: refusalInsertErr } = await sb
-        .from("dashboard_chat_messages")
-        .insert({ thread_id: job.thread_id, role: "assistant", content: refusal })
-        .select("id")
-        .single();
-      if (refusalInsertErr) {
-        throw new Error(`message_insert_failed:${refusalInsertErr.message}`);
+      const behavior = await resolveOverCapBehavior();
+      void notifyChatCapAlert(periodStart, behavior);
+      if (behavior === "pause") {
+        log("warn", "owner_turn_refused_over_cap", { jobId: job.id, behavior });
+        await completeOwnerJobWithStoredReply(job, OWNER_CHAT_OVER_CAP_MESSAGE, t0, {
+          refused: true
+        });
+        return;
       }
-      const { error: refusalThreadErr } = await sb
-        .from("dashboard_chat_threads")
-        .update({ updated_at: new Date().toISOString() })
-        .eq("id", job.thread_id);
-      if (refusalThreadErr) {
-        log("warn", "thread_update_failed", { error: refusalThreadErr.message });
+      const latestOwnerMessage = extractLatestOwnerMessage(job.input_messages);
+      if (classifyLocalTurn(latestOwnerMessage) === "complex") {
+        log("warn", "owner_turn_local_complex", { jobId: job.id });
+        await completeOwnerJobWithStoredReply(job, LOCAL_TURN_HONEST_MESSAGE, t0, {
+          local: true,
+          gated: "complex"
+        });
+        return;
       }
-      const { error: refusalJobErr } = await sb
-        .from("dashboard_chat_jobs")
-        .update({
-          status: "done",
-          assistant_message_id: refusalMsg.id,
-          completed_at: new Date().toISOString()
-        })
-        .eq("id", job.id);
-      if (refusalJobErr) {
-        log("error", "job_update_failed", { jobId: job.id, error: refusalJobErr.message });
+      if (!OWNER_CHAT_LOCAL_AGENT) {
+        log("warn", "owner_turn_refused_over_cap", { jobId: job.id, reason: "no_local_agent" });
+        await completeOwnerJobWithStoredReply(job, OWNER_CHAT_OVER_CAP_MESSAGE, t0, {
+          refused: true
+        });
+        return;
       }
-      log("info", "process_done", { jobId: job.id, ms: Date.now() - t0, refused: true });
+      let localContent;
+      try {
+        const localResult = await callRowboat(fallbackMessages ?? primaryMessages, null, null, {
+          startAgent: OWNER_CHAT_LOCAL_AGENT
+        });
+        localContent = localResult.content;
+      } catch (err) {
+        // A failed local turn degrades to the honest message, not a job
+        // error: the owner still gets an answer, and the outer catch would
+        // otherwise re-queue a turn the fuse already decided.
+        log("warn", "owner_turn_local_failed", {
+          jobId: job.id,
+          error: err?.message || String(err)
+        });
+        localContent = LOCAL_TURN_HONEST_MESSAGE;
+      }
+      if (!localReplyPassesFilter(localContent)) {
+        log("warn", "owner_turn_local_filtered", { jobId: job.id });
+        localContent = LOCAL_TURN_HONEST_MESSAGE;
+      }
+      await completeOwnerJobWithStoredReply(job, localContent, t0, { local: true });
       return;
     }
 
@@ -1119,7 +1271,7 @@ async function processJob(job) {
     //
     // So we never resume. Each owner turn is a fresh Rowboat call with an
     // explicit startAgent (OwnerCoworker, the Gemini agent; over-cap turns
-    // refuse above and never reach Rowboat) and no conversationId/state. The
+    // are handled above and never reach this call) and no conversationId/state. The
     // enqueue route replays the rolling summary + recent tail in
     // input_messages every turn, so dropping Rowboat's server-side state
     // loses no conversational context. The fuller stateless tail
@@ -1298,6 +1450,8 @@ async function processJob(job) {
 
     // === Owner-rule extraction: fully DECOUPLED background work ===
     //
+    // Local over-cap turns return from the over-cap branch above and never
+    // reach this enqueue, so they never write memory_facts or memory_md.
     // Hand capture off to the background queue and return immediately. This is
     // intentionally NOT awaited: processLoop() claims the next job the moment
     // processJob() returns, so a back-to-back owner message is never stuck
@@ -1530,6 +1684,16 @@ async function processWebchatJob(job) {
     // local model, not billing unbounded Gemini, is the entire point.
     const { overCap } = await resolveOwnerChatCap();
 
+    // 'pause' means no AI-generated reply on any channel: refuse the
+    // webchat turn even when a local agent is configured. 'local' keeps
+    // the existing degrade to WebchatCoworkerLocal below.
+    if (overCap && (await resolveOverCapBehavior()) === "pause") {
+      log("warn", "webchat_turn_refused_over_cap", { jobId: job.id, behavior: "pause" });
+      await finishWebchatJob(job, WEBCHAT_OVER_CAP_REFUSAL, null, undefined);
+      log("info", "webchat_process_done", { jobId: job.id, ms: Date.now() - t0, refused: true });
+      return;
+    }
+
     if (overCap && !WEBCHAT_LOCAL_AGENT) {
       log("warn", "webchat_turn_refused_over_cap", { jobId: job.id });
       await finishWebchatJob(job, WEBCHAT_OVER_CAP_REFUSAL, null, undefined);
@@ -1699,6 +1863,7 @@ async function main() {
     rowboatTimeoutMs: ROWBOAT_TIMEOUT_MS,
     maxAttempts: MAX_ATTEMPTS,
     ownerStartAgent: OWNER_START_AGENT || "(workflow default)",
+    ownerLocalAgent: OWNER_CHAT_LOCAL_AGENT || "(none: over-cap local turns refuse)",
     webchatStartAgent: WEBCHAT_START_AGENT || "(workflow default)",
     webchatLocalAgent: WEBCHAT_LOCAL_AGENT,
     ownerSpendMetering: OWNER_CHAT_SPEND_METERING_ENABLED ? "on" : "off",

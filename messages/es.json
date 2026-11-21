@@ -3087,7 +3087,19 @@
       "billing": "Facturación →",
       "billingBlurb": "Minutos de voz y recargas",
       "accountSettings": "Configuración de cuenta →",
-      "accountSettingsBlurb": "Cuenta y preferencias"
+      "accountSettingsBlurb": "Cuenta y preferencias",
+      "overCap": {
+        "title": "Cuando se agote tu presupuesto de IA",
+        "body": "Elige lo que hace tu coworker cuando se agote el presupuesto de IA de este periodo. Puedes cambiarlo cuando quieras.",
+        "localTitle": "Seguir respondiendo con el modelo gratuito",
+        "localDefault": "(predeterminado)",
+        "localBody": "Las respuestas siguen con el modelo local gratuito. Solo maneja respuestas simples y lo dice con honestidad cuando una solicitud necesita el modelo completo.",
+        "pauseTitle": "Pausar las respuestas hasta comprar más",
+        "pauseBody": "No habrá respuestas generadas por IA en ningún canal hasta que compres más uso. Los mensajes entrantes se siguen registrando y seguirás recibiendo avisos.",
+        "buyMore": "Comprar más uso",
+        "overCapBadge": "Presupuesto agotado",
+        "saveError": "No se pudo guardar esa opción. Inténtalo de nuevo."
+      }
     },
     "activityFilters": {
       "filterByType": "Filtrar por tipo",

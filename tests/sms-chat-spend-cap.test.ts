@@ -8,9 +8,11 @@ import {
   effectiveChatCapMicros,
   geminiCostMicrosFromTokens,
   monthStartIso,
+  parseOverCapBehavior,
   pickSmsTurn,
   readActiveChatCreditMicros,
   readChatSpendMicros,
+  resolveOverCapBehavior,
   resolveSmsChatCap,
   tenantHasLocalModel,
   type SpendSupabase
@@ -165,6 +167,10 @@ type Scenario = {
   // businesses.tier. undefined = no row; null = row with a null tier.
   tier?: string | null;
   tierThrows?: boolean;
+  // businesses.over_cap_behavior. undefined = column absent from the row.
+  overCapBehavior?: unknown;
+  // businesses read returns a hard error (data null, error set).
+  businessError?: string;
 };
 
 function makeStub(s: Scenario) {
@@ -210,10 +216,14 @@ function makeStub(s: Scenario) {
         }
         if (table === "businesses") {
           if (s.tierThrows) return Promise.reject(new Error("businesses read failed"));
-          return Promise.resolve({
-            data: s.tier === undefined ? null : { tier: s.tier },
-            error: null
-          });
+          if (s.businessError) {
+            return Promise.resolve({ data: null, error: { message: s.businessError } });
+          }
+          const row =
+            s.tier === undefined && s.overCapBehavior === undefined
+              ? null
+              : { tier: s.tier, over_cap_behavior: s.overCapBehavior };
+          return Promise.resolve({ data: row, error: null });
         }
         return Promise.resolve({ data: null, error: null });
       }
@@ -473,5 +483,73 @@ describe("callRowboatChatOnce startAgent", () => {
       captureFetch(captured)
     );
     expect(captured.body && "startAgent" in captured.body).toBe(false);
+  });
+});
+
+// --- parseOverCapBehavior ----------------------------------------------------
+
+describe("parseOverCapBehavior", () => {
+  it("null/undefined mean the migration default, local", () => {
+    expect(parseOverCapBehavior(null)).toBe("local");
+    expect(parseOverCapBehavior(undefined)).toBe("local");
+  });
+
+  it("passes local and pause through", () => {
+    expect(parseOverCapBehavior("local")).toBe("local");
+    expect(parseOverCapBehavior("pause")).toBe("pause");
+  });
+
+  it("fails closed to pause on anything else", () => {
+    // A corrupt value must never silently switch a tenant onto the local
+    // model; the flat refusal is today's behavior.
+    expect(parseOverCapBehavior("LOCAL")).toBe("pause");
+    expect(parseOverCapBehavior("")).toBe("pause");
+    expect(parseOverCapBehavior("banana")).toBe("pause");
+    expect(parseOverCapBehavior(42)).toBe("pause");
+    expect(parseOverCapBehavior({})).toBe("pause");
+  });
+});
+
+// --- resolveOverCapBehavior --------------------------------------------------
+
+describe("resolveOverCapBehavior", () => {
+  it("reads the stored choice", async () => {
+    expect(await resolveOverCapBehavior(makeStub({ overCapBehavior: "pause" }), "biz")).toBe(
+      "pause"
+    );
+    expect(await resolveOverCapBehavior(makeStub({ overCapBehavior: "local" }), "biz")).toBe(
+      "local"
+    );
+  });
+
+  it("null stored value means local (pre-migration row)", async () => {
+    expect(await resolveOverCapBehavior(makeStub({ overCapBehavior: null }), "biz")).toBe("local");
+  });
+
+  it("no businesses row means local", async () => {
+    expect(await resolveOverCapBehavior(makeStub({}), "biz")).toBe("local");
+  });
+
+  it("unknown stored value fails closed to pause", async () => {
+    expect(await resolveOverCapBehavior(makeStub({ overCapBehavior: "banana" }), "biz")).toBe(
+      "pause"
+    );
+  });
+
+  it("read error fails closed to pause", async () => {
+    expect(
+      await resolveOverCapBehavior(makeStub({ businessError: "db down" }), "biz")
+    ).toBe("pause");
+  });
+
+  it("thrown read fails closed to pause", async () => {
+    expect(await resolveOverCapBehavior(makeStub({ tierThrows: true }), "biz")).toBe("pause");
+  });
+
+  it("reads the choice from the businesses table", async () => {
+    const stub = makeStub({ overCapBehavior: "pause" });
+    const fromSpy = vi.spyOn(stub, "from");
+    await resolveOverCapBehavior(stub, "biz");
+    expect(fromSpy).toHaveBeenCalledWith("businesses");
   });
 });

@@ -1,4 +1,5 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { parseOverCapBehavior, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import type { Business } from "@/lib/db/schema";
 import type { EnterpriseLimitsOverride } from "@/lib/plans/enterprise-limits";
 import type { Branding } from "@/lib/plans/branding";
@@ -58,6 +59,13 @@ export type BusinessRow = {
    * fully online.
    */
   customer_channels_enabled?: boolean;
+  /**
+   * What happens when the AI budget is used up. 'local' keeps replying on
+   * the free local model (default); 'pause' stops AI-generated replies
+   * until the owner buys more usage. Null on rows written before the
+   * column existed; parse via getOverCapBehavior, never read raw.
+   */
+  over_cap_behavior?: "local" | "pause" | string | null;
   /** Enterprise tier only: partial TierLimits JSON; merged with defaults in app + Edge. */
   enterprise_limits?: Record<string, unknown> | null;
   /** Lifetime abuse-tracking profile, null for pre-lifecycle businesses. */
@@ -686,6 +694,41 @@ export async function setCustomerChannelsEnabled(
     .update({ customer_channels_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`setCustomerChannelsEnabled: ${error.message}`);
+}
+
+/**
+ * The owner's over-cap choice for this business. Null (pre-migration row),
+ * undefined, or 'local' all mean 'local'; any other stored value fails
+ * closed to 'pause' (see parseOverCapBehavior). Throws on a read error;
+ * callers that must keep serving turns catch and default to 'pause'.
+ */
+export async function getOverCapBehavior(
+  id: string,
+  client?: SupabaseClient
+): Promise<OverCapBehavior> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .select("over_cap_behavior")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`getOverCapBehavior: ${error.message}`);
+  return parseOverCapBehavior(
+    (data as { over_cap_behavior?: string | null } | null)?.over_cap_behavior
+  );
+}
+
+export async function setOverCapBehavior(
+  id: string,
+  behavior: OverCapBehavior,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ over_cap_behavior: behavior })
+    .eq("id", id);
+  if (error) throw new Error(`setOverCapBehavior: ${error.message}`);
 }
 
 /**

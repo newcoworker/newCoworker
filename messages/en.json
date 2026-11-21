@@ -3087,7 +3087,19 @@
       "billing": "Billing →",
       "billingBlurb": "Voice minutes and top-ups",
       "accountSettings": "Account Settings →",
-      "accountSettingsBlurb": "Account and preferences"
+      "accountSettingsBlurb": "Account and preferences",
+      "overCap": {
+        "title": "When your AI budget runs out",
+        "body": "Choose what your coworker does once this period's AI budget is used up. You can change this any time.",
+        "localTitle": "Keep replying on the free model",
+        "localDefault": "(default)",
+        "localBody": "Replies keep going on the free local model. It only handles simple replies, and says so honestly when a request needs the full model.",
+        "pauseTitle": "Pause replies until I buy more",
+        "pauseBody": "No AI-generated replies on any channel until you buy more usage. Inbound messages are still logged and you are still notified.",
+        "buyMore": "Buy more usage",
+        "overCapBadge": "Budget used up",
+        "saveError": "Could not save that choice. Try again."
+      }
     },
     "activityFilters": {
       "filterByType": "Filter by type",

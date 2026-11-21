@@ -311,6 +311,49 @@ export async function effectiveChatCapMicros(
   return capMicrosForTier(tier, baseCapMicros) + credits;
 }
 
+/** What the tenant chose for over-cap turns. Default 'local'. */
+export type OverCapBehavior = "local" | "pause";
+
+/**
+ * Parse a stored over_cap_behavior value. Null (a pre-migration row) means
+ * the migration default, 'local'. An unknown string fails CLOSED to
+ * 'pause': the flat refusal is today's behavior, so a corrupt value can
+ * never silently switch a tenant onto the local model. Mirrors
+ * parseOverCapBehavior in src/lib/dashboard-chat/local-gate.ts and
+ * supabase/functions/_shared/local_gate.ts.
+ */
+export function parseOverCapBehavior(value: unknown): OverCapBehavior {
+  if (value === null || value === undefined) return "local";
+  if (value === "local") return "local";
+  if (value === "pause") return "pause";
+  return "pause";
+}
+
+/**
+ * Read one tenant's over-cap choice from businesses.over_cap_behavior.
+ * Callers only read this once the cap is actually hit, so under-cap turns
+ * pay no extra read. Never throws: on any read error it fails CLOSED to
+ * 'pause', the flat refusal is today's behavior, so a DB blip can never
+ * silently switch a tenant onto the local model.
+ */
+export async function resolveOverCapBehavior(
+  supabase: SpendSupabase,
+  businessId: string
+): Promise<OverCapBehavior> {
+  try {
+    const { data, error } = await supabase
+      .from("businesses")
+      .select("over_cap_behavior")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (error) return "pause";
+    const raw = (data as { over_cap_behavior?: unknown } | null)?.over_cap_behavior;
+    return parseOverCapBehavior(raw);
+  } catch {
+    return "pause";
+  }
+}
+
 export type CapDecision = {
   periodStart: string | null;
   overCap: boolean;
