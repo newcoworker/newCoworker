@@ -38,8 +38,13 @@ an open slot is untouched.
 
 The SMS worker (`guardSmsReply`) routes booking-page replies through the
 availability-confirmation route whenever the lead's phone is known, so the
-guard runs before the reply is cached or sent. Owner turns pass no phone
-and skip the route.
+guard runs before the reply is cached or sent. Only lead turns pass the
+phone (`smsGuardCustomerPhone`): staff turns and the owner-fallback turn
+pass none, because on those turns the texter's number is the staff
+member's or owner's own, and guarding against it would strip a link they
+asked for whenever their own number matches a future booking (NCPO
+review, Nov 20 2026). Stripping a nudge sentence keeps the reply's line
+breaks instead of collapsing them to spaces.
 
 The Calendly detail-mode adapter
 (`src/lib/calendar-tools/attendee-bookings.ts`) now falls back to a phone

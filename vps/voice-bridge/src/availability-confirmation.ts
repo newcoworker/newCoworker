@@ -663,6 +663,23 @@ export function replyMentionsBookingPage(reply: string): boolean {
   return BOOKING_URL_RE.test(reply);
 }
 
+/**
+ * The phone the booking-link guard may look bookings up against on an
+ * SMS turn. Only a lead turn has a lead to look up: on a staff turn or
+ * the owner-fallback turn, fromE164 is the staff member's or owner's
+ * own number, and guarding against it would strip a link they asked
+ * for whenever their own number matches a future booking (NCPO review,
+ * Nov 20 2026, PR #2294).
+ */
+export function smsGuardCustomerPhone(args: {
+  isStaff: boolean;
+  ownerFallback: boolean;
+  fromE164: string;
+}): string | undefined {
+  if (args.isStaff || args.ownerFallback) return undefined;
+  return args.fromE164;
+}
+
 function httpsUrl(url?: string): string | undefined {
   if (!url || !/^https:\/\/\S+$/i.test(url)) return undefined;
   return url;

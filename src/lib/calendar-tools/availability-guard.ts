@@ -386,14 +386,21 @@ function sentenceHasGeneralBookingLink(sentence: string): boolean {
 /**
  * The reply with only its booking-nudge sentences removed, the rest
  * kept verbatim. Sentences split the same way the shared confirmation
- * module splits them, on sentence-ending punctuation followed by space.
+ * module splits them, on sentence-ending punctuation followed by space,
+ * and the separator between two kept sentences is preserved, so a line
+ * break in the original reply survives the strip instead of collapsing
+ * to a space.
  */
 function stripBookingNudgeSentences(reply: string): string {
-  const parts = reply
-    .split(/(?<=[.!?])\s+/)
-    .map((sentence) => sentence.trim())
-    .filter((sentence) => sentence.length > 0);
-  return parts.filter((sentence) => !sentenceHasGeneralBookingLink(sentence)).join(" ");
+  const parts = reply.split(/(?<=[.!?])(\s+)/);
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const sentence = parts[i].trim();
+    if (sentence.length === 0) continue;
+    if (sentenceHasGeneralBookingLink(sentence)) continue;
+    kept.push(sentence + (parts[i + 1] ?? ""));
+  }
+  return kept.join("").trim();
 }
 
 type BookingLinkGuardCheck = {

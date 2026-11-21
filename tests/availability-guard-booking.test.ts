@@ -1287,6 +1287,20 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result.reply).not.toContain("calendly.com");
   });
 
+  it("keeps line breaks in what is left after stripping the nudge", async () => {
+    // NCPO review, Nov 20 2026 (optional): stripping a nudge sentence
+    // keeps the reply's line breaks instead of collapsing them to spaces.
+    // The nudge sentence ends with punctuation so the line after it is
+    // its own sentence; a bare link with no trailing punctuation would
+    // join the next line into the same sentence, as before.
+    const reply = `Thanks!\nGrab a quick spot on James's calendar: ${GENERAL_LINK} whenever you're ready.\nLet me know if that works.`;
+    const result = await guard(reply, "No");
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("already_booked_link_removed");
+    expect(result.reply).toBe(`Thanks!\nLet me know if that works. ${BOOKED_LINE}`);
+    expect(result.reply).not.toContain("calendly.com");
+  });
+
   it.each([
     ["push the call", "can we push my call to next week?"],
     ["bump the appointment", "can you bump my appointment to Friday?"],

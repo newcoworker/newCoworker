@@ -79,7 +79,8 @@ import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
   replyMentionsBookingPage,
-  replyNeedsAvailabilityCheck
+  replyNeedsAvailabilityCheck,
+  smsGuardCustomerPhone
 } from "../_shared/availability_confirmation.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
@@ -451,8 +452,8 @@ function unverifiedSmsReply(
  * through unchanged when the guard cannot be reached, because the guard
  * itself fails open on a lookup miss (a pure link names no time, so the
  * unverified rewrite has nothing to rewrite it to). A booking-page reply
- * with no lead phone to check against (owner turns) skips the route
- * entirely: there is no identity to look up.
+ * with no lead phone to check against (staff and owner-fallback turns)
+ * skips the route entirely: there is no identity to look up.
  */
 async function guardSmsReply(args: {
   businessId: string;
@@ -460,8 +461,8 @@ async function guardSmsReply(args: {
   customerText: string;
   timezone: string | null;
   // The texter's number, so the guard can pass a time the lead already
-  // booked even when the slot read cannot see it. Omitted on owner turns,
-  // where the sender is the owner, not the lead.
+  // booked even when the slot read cannot see it. Omitted on staff and
+  // owner-fallback turns, where the sender is not the lead.
   customerPhone?: string;
 }): Promise<string> {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
@@ -2976,8 +2977,10 @@ serve(async (req: Request) => {
             userText
           ),
           timezone: businessTimezone,
-          // This is the lead's own turn, so fromE164 is the lead's number.
-          customerPhone: fromE164
+          // Only a lead turn carries the lead's number: on a staff turn
+          // or the owner fallback, fromE164 is the texter's own number,
+          // and the guard must not look bookings up against it.
+          customerPhone: smsGuardCustomerPhone({ isStaff, ownerFallback, fromE164 })
         });
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is
