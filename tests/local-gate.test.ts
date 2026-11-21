@@ -153,6 +153,11 @@ describe("localReplyPassesFilter: plain replies pass, claims and code do not", (
     expect(localReplyPassesFilter("Here is how:\n```\nprint('hi')\n```")).toBe(false);
   });
 
+  it("rejects bare tool-call syntax with no fence or JSON around it", () => {
+    expect(localReplyPassesFilter("I will call dashboard_run_aiflow now")).toBe(false);
+    expect(localReplyPassesFilter("Let me run create_aiflow for that.")).toBe(false);
+  });
+
   it("rejects a JSON object", () => {
     expect(localReplyPassesFilter('The flow is {"name": "test"}')).toBe(false);
   });

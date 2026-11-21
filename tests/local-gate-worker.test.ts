@@ -62,6 +62,7 @@ const PLAIN_REPLIES = ["Good morning! How can I help?", "You are welcome."];
 const BAD_REPLIES = [
   "Here is how:\n```\nprint('hi')\n```",
   'The flow is {"name": "test"}',
+  "I will call dashboard_run_aiflow now",
   "I've saved that to your memory.",
   "I already updated the flow for you.",
   "",
