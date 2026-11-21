@@ -1787,7 +1787,8 @@ describe("box worker owner paste detector (outage fallback)", () => {
     ["no clocks at all", "Tell Dave that works for him", false],
     ["two ranges", "2-3pm and 4-5pm work for Dave", true],
     ["a range plus another clock", "Ana 2-3pm, Ben 5pm", true],
-    ["a range next to a day label", "Mon: 2-3pm works for Dave", true],
+    ["a range next to two day labels", "Mon and Tue: 2-3pm works for Dave", true],
+    ["a single range next to one day label", "Monday 2-3pm works for Dave", false],
     ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?", true],
     [
       "a multi-line paste",
