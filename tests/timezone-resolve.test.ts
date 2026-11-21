@@ -16,6 +16,7 @@ import {
 import {
   inferContactTimezone,
   leadAddressFromVars,
+  NANP_AREA_CODE_TIMEZONES,
   persistInferredContactTimezone,
   zonesForAddress,
   zonesForNanpPhone,
@@ -229,7 +230,6 @@ describe("zonesForNanpPhone", () => {
     expect(zonesForNanpPhone("+16025550100")).toEqual(["America/Phoenix"]);
     expect(zonesForNanpPhone("+13035550100")).toEqual(["America/Denver"]);
     expect(zonesForNanpPhone("+18085550100")).toEqual(["Pacific/Honolulu"]);
-    expect(zonesForNanpPhone("+19155550100")).toEqual(["America/Denver"]);
     expect(zonesForNanpPhone("+14165550100")).toEqual(["America/Toronto"]);
   });
 
@@ -239,6 +239,83 @@ describe("zonesForNanpPhone", () => {
     expect(zonesForNanpPhone("5550100")).toEqual([]);
     expect(zonesForNanpPhone("")).toEqual([]);
     expect(zonesForNanpPhone(null)).toEqual([]);
+  });
+});
+
+/**
+ * Every split NPA in the table, per the NANPA NPA report (11/21/2026).
+ * This table is the source of truth for the split list: a code added to
+ * or dropped from the table without updating this list fails CI, and a
+ * zone change on any split code fails here too.
+ */
+const SPLIT_NPAS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  // US, Eastern plus Central.
+  ["219", ["America/New_York", "America/Chicago"]],
+  ["270", ["America/New_York", "America/Chicago"]],
+  ["364", ["America/New_York", "America/Chicago"]],
+  ["423", ["America/New_York", "America/Chicago"]],
+  ["448", ["America/New_York", "America/Chicago"]],
+  ["574", ["America/New_York", "America/Chicago"]],
+  ["606", ["America/New_York", "America/Chicago"]],
+  ["729", ["America/New_York", "America/Chicago"]],
+  ["812", ["America/New_York", "America/Chicago"]],
+  ["850", ["America/New_York", "America/Chicago"]],
+  ["906", ["America/New_York", "America/Chicago"]],
+  ["930", ["America/New_York", "America/Chicago"]],
+  ["931", ["America/New_York", "America/Chicago"]],
+  // US, Central plus Mountain.
+  ["308", ["America/Denver", "America/Chicago"]],
+  ["580", ["America/Chicago", "America/Denver"]],
+  ["605", ["America/Chicago", "America/Denver"]],
+  ["620", ["America/Chicago", "America/Denver"]],
+  ["701", ["America/Chicago", "America/Denver"]],
+  ["785", ["America/Chicago", "America/Denver"]],
+  ["915", ["America/Chicago", "America/Denver"]],
+  // US, Pacific plus Mountain (208/986 use America/Boise for Mountain).
+  ["208", ["America/Los_Angeles", "America/Boise"]],
+  ["458", ["America/Los_Angeles", "America/Denver"]],
+  ["541", ["America/Los_Angeles", "America/Denver"]],
+  ["775", ["America/Los_Angeles", "America/Denver"]],
+  ["986", ["America/Los_Angeles", "America/Boise"]],
+  // Alaska and the Arizona Navajo Nation pocket.
+  ["907", ["America/Anchorage", "America/Adak"]],
+  ["928", ["America/Phoenix", "America/Denver"]],
+  // Canada: Ontario northwest, Newfoundland and Labrador, and the North.
+  ["807", ["America/Toronto", "America/Winnipeg"]],
+  ["709", ["America/St_Johns", "America/Goose_Bay"]],
+  ["879", ["America/St_Johns", "America/Goose_Bay"]],
+  [
+    "867",
+    [
+      "America/Whitehorse",
+      "America/Yellowknife",
+      "America/Iqaluit",
+      "America/Rankin_Inlet",
+      "America/Cambridge_Bay"
+    ]
+  ]
+];
+
+describe("NANPA split area codes", () => {
+  it("maps every split NPA to all of its zones, never one guess", () => {
+    for (const [npa, zones] of SPLIT_NPAS) {
+      expect(zonesForNanpPhone(`+1${npa}5550100`)).toEqual([...zones]);
+    }
+  });
+
+  it("keeps the split list complete: no multi-zone code outside the table", () => {
+    const inTable = Object.entries(NANP_AREA_CODE_TIMEZONES)
+      .filter(([, zones]) => zones.length > 1)
+      .map(([npa]) => npa)
+      .sort();
+    const inTest = SPLIT_NPAS.map(([npa]) => npa).sort();
+    expect(inTable).toEqual(inTest);
+  });
+
+  it("never persists a zone from a split area code alone", () => {
+    for (const [npa] of SPLIT_NPAS) {
+      expect(inferContactTimezone({ phone: `+1${npa}5550100` }).persist).toBeNull();
+    }
   });
 });
 

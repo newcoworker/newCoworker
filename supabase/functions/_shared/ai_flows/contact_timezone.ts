@@ -33,11 +33,13 @@
  * owner/contact_said zone is never overwritten by any inference.
  *
  * The tables below are a curated NANP subset, checked against the
- * well-known area-code assignments. A code that is not listed returns no
- * inference and falls through: an unknown code must never guess a clock.
- * A state that spans zones (Florida, Texas, Indiana, North Dakota)
- * yields every zone for that state, so an address alone can also come
- * back ambiguous.
+ * well-known area-code assignments. The split-NPA list follows the NANPA
+ * NPA report (11/21/2026) and is pinned by the table-driven test in
+ * tests/timezone-resolve.test.ts, so a code that drifts out of the table
+ * fails CI. A code that is not listed returns no inference and falls
+ * through: an unknown code must never guess a clock. A state that spans
+ * zones (Florida, Texas, Indiana, North Dakota) yields every zone for
+ * that state, so an address alone can also come back ambiguous.
  */
 
 // deno-lint-ignore no-explicit-any
@@ -193,10 +195,15 @@ const US_STATE_NAMES: Readonly<Record<string, string>> = {
 /**
  * NANP area code to its candidate IANA zones. Single-zone entries are the
  * common case. Multi-zone entries are codes whose territory genuinely
- * spans zones: 701 covers North Dakota CT and MT, 812 covers Indiana ET
- * and CT, 605 covers South Dakota CT and MT, 907 covers Alaska Anchorage
- * and Adak time, 928 covers Arizona Phoenix and the Navajo Nation Denver
- * observance. A code that is not listed yields no inference.
+ * spans zones, per the NANPA NPA report (11/21/2026): 701 covers North
+ * Dakota CT and MT, 812 covers Indiana ET and CT, 605 covers South Dakota
+ * CT and MT, 907 covers Alaska Anchorage and Adak time, 928 covers
+ * Arizona Phoenix and the Navajo Nation Denver observance, and the newer
+ * split codes (219, 270, 364, 423, 729, 931, 448, 574, 606, 807, 785,
+ * 915) span Eastern and Central or Central and Mountain the same way.
+ * The full split list lives in the table-driven test in
+ * tests/timezone-resolve.test.ts, which fails CI on any drift. A code
+ * that is not listed yields no inference.
  */
 export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]>> = {
   // Alabama, Central.
@@ -208,6 +215,10 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   // Alaska: Anchorage time, plus the Aleutian chain on Adak time.
   "907": ["America/Anchorage", "America/Adak"],
   // Arizona, Mountain Standard, no DST, except the Navajo Nation (928).
+  // 928 covers northeastern Arizona including the Navajo Nation, which
+  // observes DST on the Denver clock while the rest of the state stays on
+  // Phoenix time, so 928 stays Phoenix plus Denver and never persists
+  // one zone from the area code alone.
   "480": ["America/Phoenix"],
   "520": ["America/Phoenix"],
   "602": ["America/Phoenix"],
@@ -267,13 +278,15 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   // Delaware and DC, Eastern.
   "302": ["America/New_York"],
   "202": ["America/New_York"],
-  // Florida: Eastern, except the panhandle 850, which spans both.
+  // Florida: Eastern, except the panhandle 850 and its overlay 448,
+  // which span Eastern and Central.
   "239": ["America/New_York"],
   "305": ["America/New_York"],
   "321": ["America/New_York"],
   "352": ["America/New_York"],
   "386": ["America/New_York"],
   "407": ["America/New_York"],
+  "448": ["America/New_York", "America/Chicago"],
   "561": ["America/New_York"],
   "689": ["America/New_York"],
   "727": ["America/New_York"],
@@ -315,12 +328,13 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "815": ["America/Chicago"],
   "847": ["America/Chicago"],
   "872": ["America/Chicago"],
-  // Indiana: Eastern, except 219 (northwest, Central) and 812/930, split.
-  "219": ["America/Chicago"],
+  // Indiana: Eastern, except the split codes 219, 574, 812 and 930,
+  // which span Eastern and Central per the NANPA NPA report (11/21/2026).
+  "219": ["America/New_York", "America/Chicago"],
   "260": ["America/New_York"],
   "317": ["America/New_York"],
   "463": ["America/New_York"],
-  "574": ["America/New_York"],
+  "574": ["America/New_York", "America/Chicago"],
   "765": ["America/New_York"],
   "812": ["America/New_York", "America/Chicago"],
   "930": ["America/New_York", "America/Chicago"],
@@ -330,16 +344,19 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "563": ["America/Chicago"],
   "641": ["America/Chicago"],
   "712": ["America/Chicago"],
-  // Kansas: Central, except the far west (620), which spans both.
+  // Kansas: Central, except 620 (far west) and 785 (north), which span
+  // Central and Mountain per the NANPA NPA report (11/21/2026).
   "316": ["America/Chicago"],
   "620": ["America/Chicago", "America/Denver"],
-  "785": ["America/Chicago"],
+  "785": ["America/Chicago", "America/Denver"],
   "913": ["America/Chicago"],
-  // Kentucky: west Central, east Eastern.
-  "270": ["America/Chicago"],
-  "364": ["America/Chicago"],
+  // Kentucky: the split codes 270/364 (west) and 606 (east) span Eastern
+  // and Central per the NANPA NPA report (11/21/2026); 502 and 859 are
+  // Eastern.
+  "270": ["America/New_York", "America/Chicago"],
+  "364": ["America/New_York", "America/Chicago"],
   "502": ["America/New_York"],
-  "606": ["America/New_York"],
+  "606": ["America/New_York", "America/Chicago"],
   "859": ["America/New_York"],
   // Louisiana, Central.
   "225": ["America/Chicago"],
@@ -471,6 +488,9 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "740": ["America/New_York"],
   "937": ["America/New_York"],
   // Oklahoma: Central, except the panhandle (580), which spans both.
+  // The Mountain pocket is small (the panhandle only) but real, so 580
+  // stays multi-zone rather than guessing Central: a panhandle contact
+  // must never be mis-clocked as Central.
   "405": ["America/Chicago"],
   "539": ["America/Chicago"],
   "580": ["America/Chicago", "America/Denver"],
@@ -504,15 +524,19 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "864": ["America/New_York"],
   // South Dakota: east Central, west Mountain.
   "605": ["America/Chicago", "America/Denver"],
-  // Tennessee: east Eastern, west Central.
-  "423": ["America/New_York"],
+  // Tennessee: the split codes 423/729 (east) and 931 (middle) span
+  // Eastern and Central per the NANPA NPA report (11/21/2026); 865 is
+  // Eastern, 615/629/731/901 are Central.
+  "423": ["America/New_York", "America/Chicago"],
   "615": ["America/Chicago"],
   "629": ["America/Chicago"],
+  "729": ["America/New_York", "America/Chicago"],
   "731": ["America/Chicago"],
   "865": ["America/New_York"],
   "901": ["America/Chicago"],
-  "931": ["America/Chicago"],
-  // Texas: Central, except El Paso (915), which is Mountain.
+  "931": ["America/New_York", "America/Chicago"],
+  // Texas: Central, except 915 (El Paso), which spans Central and
+  // Mountain per the NANPA NPA report (11/21/2026).
   "210": ["America/Chicago"],
   "214": ["America/Chicago"],
   "254": ["America/Chicago"],
@@ -534,7 +558,7 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "830": ["America/Chicago"],
   "832": ["America/Chicago"],
   "903": ["America/Chicago"],
-  "915": ["America/Denver"],
+  "915": ["America/Chicago", "America/Denver"],
   "936": ["America/Chicago"],
   "940": ["America/Chicago"],
   "956": ["America/Chicago"],
@@ -582,7 +606,9 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "340": ["America/St_Thomas"],
   "684": ["Pacific/Pago_Pago"],
   "670": ["Pacific/Saipan"],
-  // Canada: Ontario (Toronto, except 807 in the northwest, Central).
+  // Canada: Ontario (Toronto, except 807 in the northwest, which spans
+  // Eastern around Thunder Bay and Central further west, per the NANPA
+  // NPA report (11/21/2026)).
   "226": ["America/Toronto"],
   "249": ["America/Toronto"],
   "289": ["America/Toronto"],
@@ -595,7 +621,7 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "613": ["America/Toronto"],
   "647": ["America/Toronto"],
   "905": ["America/Toronto"],
-  "807": ["America/Winnipeg"],
+  "807": ["America/Toronto", "America/Winnipeg"],
   // Canada: Quebec (Montreal).
   "263": ["America/Montreal"],
   "367": ["America/Montreal"],
@@ -607,18 +633,23 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "581": ["America/Montreal"],
   "819": ["America/Montreal"],
   "873": ["America/Montreal"],
-  // Canada: British Columbia (Vancouver).
+  // Canada: British Columbia (Vancouver). The 236/250/257/604/672/778
+  // overlay complex shares one territory, so every code in it maps to the
+  // same zone; 257 and 672 are the newer overlays in the complex.
   "236": ["America/Vancouver"],
   "250": ["America/Vancouver"],
+  "257": ["America/Vancouver"],
   "604": ["America/Vancouver"],
+  "672": ["America/Vancouver"],
   "778": ["America/Vancouver"],
   // Canada: Alberta (Edmonton).
   "403": ["America/Edmonton"],
   "587": ["America/Edmonton"],
   "780": ["America/Edmonton"],
   "825": ["America/Edmonton"],
-  // Canada: Saskatchewan (Regina, no DST).
+  // Canada: Saskatchewan (Regina, no DST). 474 overlays 306/639.
   "306": ["America/Regina"],
+  "474": ["America/Regina"],
   "639": ["America/Regina"],
   // Canada: Manitoba (Winnipeg).
   "204": ["America/Winnipeg"],
@@ -629,7 +660,9 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   // Canada: New Brunswick (Halifax).
   "506": ["America/Halifax"],
   // Canada: Newfoundland and Labrador (island St Johns, mainland Goose Bay).
+  // 879 overlays 709 with the same set.
   "709": ["America/St_Johns", "America/Goose_Bay"],
+  "879": ["America/St_Johns", "America/Goose_Bay"],
   // Canada: the North, one code across five zones.
   "867": [
     "America/Whitehorse",
