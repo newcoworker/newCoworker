@@ -675,8 +675,7 @@ describe("claimPendingPortalUpdates", () => {
         ...stale,
         status: "failed",
         attempts: PORTAL_MAX_ATTEMPTS,
-        last_error: "retry_exhausted: stuck_in_processing",
-        updated_at: new Date(NOW).toISOString()
+        last_error: "retry_exhausted: stuck_in_processing"
       }
     ]);
   });

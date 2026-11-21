@@ -1113,8 +1113,7 @@ export async function claimPendingPortalUpdates(
               ...staleRow,
               status: "failed",
               attempts,
-              last_error: "retry_exhausted: stuck_in_processing",
-              updated_at: nowIso
+              last_error: "retry_exhausted: stuck_in_processing"
             });
           }
           continue;
