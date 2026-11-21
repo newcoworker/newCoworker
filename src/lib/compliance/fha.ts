@@ -31,16 +31,26 @@ export function hasFhaRisk(text: string): boolean {
  * only show up when housing compliance text was written or pasted in. The
  * label is what the tenant health check shows, so it names the language,
  * not the rule that matched it.
+ *
+ * Two phrases are narrower than they first look. Bare "steering" also
+ * shows up in auto, marine and HR copy (power steering, steering cables,
+ * steering committees), so steering only counts with a housing object, a
+ * racial qualifier, or the "based on protected classes" compliance
+ * sentence. "Reasonable accommodation" is standard ADA and HR language,
+ * so on its own it is not a housing signal and is left out entirely.
  */
 const FAIR_HOUSING_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   { label: "Fair Housing", pattern: /\bfair housing\b/i },
   { label: "protected class", pattern: /\bprotected classes?\b/i },
   { label: "familial status", pattern: /\bfamilial status\b/i },
-  { label: "steering", pattern: /\bsteering\b/i },
+  {
+    label: "steering",
+    pattern:
+      /\b(?:racial steering|steer(?:s|ing)? (?:buyers?|renters?|home ?buyers?|clients?|tenants?|families|homeowners?)|steer(?:s|ing)? based on protected class(?:es)?)\b/i
+  },
   { label: "redlining", pattern: /\bredlining\b/i },
   { label: "equal housing", pattern: /\bequal housing\b/i },
   { label: "housing discrimination", pattern: /\bhousing discrimination\b/i },
-  { label: "reasonable accommodation", pattern: /\breasonable accommodation\b/i },
   { label: "blockbusting", pattern: /\bblockbusting\b/i }
 ];
 

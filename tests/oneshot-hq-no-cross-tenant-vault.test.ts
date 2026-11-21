@@ -34,7 +34,9 @@ describe("onboard-hq-tenant: no cross-tenant vault copy", () => {
     const calls = [...text.matchAll(/getBusinessConfig\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(calls.length).toBeGreaterThan(0);
     for (const arg of calls) {
-      expect(arg).toBe("HQ_BUSINESS_ID");
+      // The first argument is the business id; a second argument, when
+      // present, is the shared db client, not another tenant.
+      expect(arg.split(",")[0].trim()).toBe("HQ_BUSINESS_ID");
     }
   });
 

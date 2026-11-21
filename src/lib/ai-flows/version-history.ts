@@ -26,7 +26,12 @@ export type FlowHistoryEntry = {
   replacedAt: string;
   /** Who or what made the edit that replaced it, in plain English. */
   by: string;
-  /** The stamped actor (an email, usually), when the writer recorded one. */
+  /**
+   * Who made the edit, as the History panel shows it: a resolved member
+   * email (see `actorLabels`), a phone or label the writer stamped, or
+   * "a team member" when a stamped user id no longer resolves. Null when
+   * the writer recorded nothing.
+   */
   actor: string | null;
   /**
    * Plain-English lines describing the edit that replaced this snapshot.
@@ -74,10 +79,13 @@ export function describeEditSource(source: string | null): string {
 /**
  * Build the History panel's rows from newest-first snapshots plus the live
  * state. `versions` must be in the order `listFlowVersions` returns.
+ * `opts.actorLabels` maps a stamped user id to its display label (see
+ * `resolveActorDisplayLabels`); actors with no label render as stamped.
  */
 export function buildFlowHistory(
   versions: AiFlowVersionRow[],
-  current: { name: string; definition: AiFlowDefinition }
+  current: { name: string; definition: AiFlowDefinition },
+  opts: { actorLabels?: ReadonlyMap<string, string> } = {}
 ): FlowHistoryEntry[] {
   return versions.map((row, index) => {
     // What replaced this snapshot: the next-NEWER row, or the live state for
@@ -105,7 +113,8 @@ export function buildFlowHistory(
       name: row.name,
       replacedAt: row.replaced_at,
       by: describeEditSource(row.source),
-      actor: row.actor,
+      actor:
+        row.actor === null ? null : (opts.actorLabels?.get(row.actor) ?? row.actor),
       changeSummary: unchanged ? [] : diff.summary,
       isMostRecent: index === 0
     };

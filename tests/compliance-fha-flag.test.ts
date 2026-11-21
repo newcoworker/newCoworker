@@ -41,6 +41,36 @@ describe("findFairHousingLanguage", () => {
   it("does not match steering inside another word", () => {
     expect(findFairHousingLanguage("Our steeringwheel supplier is local.")).toEqual([]);
   });
+
+  it("does not match bare steering in auto, marine or HR copy", () => {
+    // Power steering, steering cables and steering committees are ordinary
+    // business copy, not housing compliance text.
+    expect(
+      findFairHousingLanguage(
+        "Power steering repair, steering cable replacement, and the steering committee meets monthly."
+      )
+    ).toEqual([]);
+  });
+
+  it("does not match reasonable accommodation in HR copy", () => {
+    // Standard ADA and HR language, not a housing signal on its own.
+    expect(
+      findFairHousingLanguage(
+        "We provide reasonable accommodation for employees with disabilities."
+      )
+    ).toEqual([]);
+  });
+
+  it("still flags housing steering phrases", () => {
+    expect(
+      findFairHousingLanguage(
+        "Do not engage in racial steering or steering buyers toward certain neighborhoods."
+      )
+    ).toEqual(["steering"]);
+    expect(findFairHousingLanguage("Steering renters away from a building is illegal.")).toEqual(
+      ["steering"]
+    );
+  });
 });
 
 describe("checkTenantFairHousingFlag", () => {
