@@ -108,6 +108,47 @@ export const RESIDENCY_WINDOWS_OUT_OF_SCOPE = [
       "cannot overlap, so this window is never purged out from under the advisor. Recorded " +
       "rather than omitted, because at 168h it is wider than the floor and would otherwise " +
       "read as an oversight to the next person who checks"
+  },
+  {
+    file: "supabase/functions/_shared/follow_up_cadence.ts",
+    constant: "NURTURE_DEFAULT_PAUSE_DAYS",
+    literal: 5,
+    hours: 5 * 24,
+    reads: "email_log + sms_inbound_jobs, the reply cutoff for a nurture pause",
+    /** Pinned by the lockstep test: the pause default is a deferral length. */
+    evidenceFile: "supabase/functions/_shared/follow_up_cadence.ts",
+    evidence: "facts.pauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS",
+    why:
+      "a pause length, not a recency window: it sets how long a reply defers the series, and " +
+      "the reply cutoff it feeds starts at the run's own recorded pause and excludes the " +
+      "opener by its trigger id, so no fixed lookback over email_log depends on the purge " +
+      "keeping 120h of rows"
+  },
+  {
+    file: "supabase/functions/_shared/follow_up_cadence.ts",
+    constant: "NURTURE_MIN_INTERVAL_DAYS",
+    literal: 7,
+    hours: 7 * 24,
+    reads: "no purged table: validates and spaces nurture sends",
+    /** Pinned by the lockstep test: the bound only validates the cadence interval. */
+    evidenceFile: "supabase/functions/_shared/follow_up_cadence.ts",
+    evidence: "Nurture interval must be",
+    why:
+      "a cadence spacing bound, never a query window: it only validates nurture.intervalDays " +
+      "and spaces the next send, so no read over a purged table can lose rows to it"
+  },
+  {
+    file: "supabase/functions/_shared/follow_up_cadence.ts",
+    constant: "NURTURE_MAX_INTERVAL_DAYS",
+    literal: 90,
+    hours: 90 * 24,
+    reads: "no purged table: validates and spaces nurture sends",
+    /** Pinned by the lockstep test: the bound only validates the cadence interval. */
+    evidenceFile: "supabase/functions/_shared/follow_up_cadence.ts",
+    evidence: "Nurture interval must be",
+    why:
+      "a cadence spacing bound, never a query window: it only validates nurture.intervalDays " +
+      "and spaces the next send, so no read over a purged table can lose rows to it"
   }
 ] as const;
 
