@@ -12,7 +12,7 @@ import {
   failHeldChatJob,
   getChatJobById,
   getInFlightChatJobForThread,
-  inFlightChatJobAllowsFlowEdits,
+  checkInFlightChatJobEditGate,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
   serializeChatJobStatus,
   type DashboardChatJobRow
@@ -453,7 +453,7 @@ describe("getInFlightChatJobForThread", () => {
   });
 });
 
-describe("inFlightChatJobAllowsFlowEdits", () => {
+describe("checkInFlightChatJobEditGate", () => {
   function gateDb(rows: Array<{ can_manage_aiflows: boolean | null }>) {
     const c = chain();
     c.limit.mockResolvedValue({ data: rows, error: null });
@@ -461,9 +461,12 @@ describe("inFlightChatJobAllowsFlowEdits", () => {
     return c;
   }
 
-  it("allows when exactly one fresh worker-claimed job carries a true bit", async () => {
+  it("allows with reason allowed when exactly one fresh worker-claimed job carries a true bit", async () => {
     const c = gateDb([{ can_manage_aiflows: true }]);
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(true);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: true,
+      reason: "allowed"
+    });
     expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
     expect(c.eq).toHaveBeenCalledWith("status", "processing");
     expect(c.neq).toHaveBeenCalledWith("claimed_by", "vercel-inline");
@@ -476,51 +479,99 @@ describe("inFlightChatJobAllowsFlowEdits", () => {
     expect(Date.now() - floorMs).toBeLessThanOrEqual(IN_FLIGHT_CHAT_JOB_MAX_AGE_MS + 5000);
   });
 
-  it("refuses when the bit is false (staff-initiated turn), even with the toggle on", async () => {
+  it("reports role when the bit is false (staff-initiated turn), even with the toggle on", async () => {
     gateDb([{ can_manage_aiflows: false }]);
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "role"
+    });
   });
 
-  it("refuses when the bit is NULL (pre-migration row, or an insert that omitted it)", async () => {
+  it("reports null_bit when the bit is NULL (pre-migration row, or an insert that omitted it)", async () => {
     gateDb([{ can_manage_aiflows: null }]);
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "null_bit"
+    });
   });
 
-  it("refuses when no job is in flight (a tool call with no turn behind it)", async () => {
+  it("reports no_job when no processing job exists at all (a tool call with no turn behind it)", async () => {
     gateDb([]);
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
   });
 
-  it("refuses when two worker jobs are in flight (the caller cannot be attributed to one)", async () => {
+  it("reports multiple_jobs when two worker jobs are in flight (the caller cannot be attributed to one)", async () => {
     gateDb([{ can_manage_aiflows: true }, { can_manage_aiflows: true }]);
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "multiple_jobs"
+    });
   });
 
-  it("refuses when the read fails (a DB blip must not open the gate)", async () => {
+  it("reports stale_claim when a processing job exists but no fresh claim does (the worker is gone)", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: [{ id: JOB_ID }], error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "stale_claim"
+    });
+  });
+
+  it("reports read_error when the first lookup fails (a DB blip must not open the gate)", async () => {
     const c = chain();
     c.limit.mockResolvedValue({ data: null, error: { message: "boom" } });
     defaultClientSpy.mockReturnValue(makeDb(c));
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
   });
 
-  it("refuses when the query returns no rows object (data null, no error)", async () => {
+  it("reports read_error when the stale-claim lookup fails", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: null, error: { message: "boom" } });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
+  it("reports no_job when the query returns no rows object (data null, no error)", async () => {
     const c = chain();
     c.limit.mockResolvedValue({ data: null, error: null });
     defaultClientSpy.mockReturnValue(makeDb(c));
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
   });
 
-  it("refuses when the read throws a non-Error value (a DB blip must not open the gate)", async () => {
+  it("reports read_error when the read throws a non-Error value (a DB blip must not open the gate)", async () => {
     const c = chain();
     c.limit.mockRejectedValue("boom");
     defaultClientSpy.mockReturnValue(makeDb(c));
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
   });
 
   it("uses the explicit client when one is passed (no default service client created)", async () => {
     const c = chain();
     c.limit.mockResolvedValue({ data: [{ can_manage_aiflows: true }], error: null });
-    await expect(inFlightChatJobAllowsFlowEdits(BIZ, makeDb(c) as never)).resolves.toBe(true);
+    await expect(checkInFlightChatJobEditGate(BIZ, makeDb(c) as never)).resolves.toEqual({
+      allowed: true,
+      reason: "allowed"
+    });
     expect(defaultClientSpy).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,7 @@ import { NextResponse } from "next/server";
 import { resolveRowboatWebhookClaims } from "@/lib/rowboat/webhook-jwt";
 import { resolveBusinessIdForRowboatProject } from "@/lib/db/vps-gateway-tokens";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
-import { inFlightChatJobAllowsFlowEdits } from "@/lib/db/dashboard-chat-jobs";
+import { checkInFlightChatJobEditGate } from "@/lib/db/dashboard-chat-jobs";
 import {
   createSignupPaymentLink,
   findUnpaidSignupByContact
@@ -543,6 +543,7 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
       return await editAiFlowTool(businessId, parsed.data, {
+        toolName: "dashboard_edit_aiflow",
         editSource: "ai_edit_dashboard",
         editActor: null
       });
@@ -1155,6 +1156,21 @@ const EDIT_TOOL_ROLE_MESSAGE =
   "and that they can make the change directly at /dashboard/aiflows or " +
   "ask a manager or the owner to make it.";
 
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * in-flight job lookup could not confirm the turn may use it: no job, a
+ * NULL bit, several jobs in flight, a stale claim, or a read error.
+ * Same honest shape as the role refusal (the edit did not go through,
+ * was not applied, next step), but it claims no missing role: none of
+ * these reasons says anything about who started the chat, so the next
+ * step is to try again, not to find a manager.
+ */
+const EDIT_TOOL_UNCONFIRMED_MESSAGE =
+  "The edit did not go through and was not applied: I couldn't confirm " +
+  "permission for this chat, so I can't tell whether editing automations " +
+  "is allowed from here. Please try again, and if it keeps happening, " +
+  "make the change directly at /dashboard/aiflows.";
+
 export async function POST(request: Request) {
   const jwt = request.headers.get("x-signature-jwt") ?? "";
   const claims = await resolveRowboatWebhookClaims(jwt);
@@ -1224,27 +1240,32 @@ export async function POST(request: Request) {
     });
   }
 
-  // Role bar for the two dashboard edit tools (PR #2302 rework round 1):
-  // the toggle above is only half the inline gate. Inline offers
-  // edit_aiflow / undo_aiflow_edit only when editAiflowEnabled &&
-  // canManageAiflows, so the worker path must refuse a turn whose
-  // initiating caller lacks manage_aiflows, even with the toggle on.
-  // The bit lives on the in-flight dashboard chat job (snapshotted at
-  // enqueue from callerRole); the webhook carries no caller identity and
-  // no job id, so the lookup resolves the live job by business. Fail
-  // closed: no job, a NULL bit, or an ambiguous lookup all refuse.
-  // Toggle-off still refuses above, before this check runs.
+  // Role bar for the two dashboard edit tools (PR #2302 rework round 1,
+  // reason split round 4): the toggle above is only half the inline gate.
+  // Inline offers edit_aiflow / undo_aiflow_edit only when
+  // editAiflowEnabled && canManageAiflows, so the worker path must refuse
+  // a turn whose initiating caller lacks manage_aiflows, even with the
+  // toggle on. The bit lives on the in-flight dashboard chat job
+  // (snapshotted at enqueue from callerRole); the webhook carries no
+  // caller identity and no job id, so the lookup resolves the live job
+  // by business. Fail closed: no job, a NULL bit, or an ambiguous lookup
+  // all refuse. Toggle-off still refuses above, before this check runs.
+  // Only a false bit gets the role copy: the other refusals say nothing
+  // about who started the chat, so they get honest fail-closed copy
+  // ("couldn't confirm permission, please try again") instead.
   if (name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit") {
-    const allowed = await inFlightChatJobAllowsFlowEdits(businessId);
-    if (!allowed) {
-      logger.info("rowboat/tool-call: edit tool refused, initiator lacks manage_aiflows", {
+    const gate = await checkInFlightChatJobEditGate(businessId);
+    if (!gate.allowed) {
+      logger.info("rowboat/tool-call: edit tool refused", {
         businessId,
-        tool: name
+        tool: name,
+        reason: gate.reason
       });
       return NextResponse.json({
         ok: false,
         detail: "tool_disabled",
-        message: EDIT_TOOL_ROLE_MESSAGE
+        message:
+          gate.reason === "role" ? EDIT_TOOL_ROLE_MESSAGE : EDIT_TOOL_UNCONFIRMED_MESSAGE
       });
     }
   }

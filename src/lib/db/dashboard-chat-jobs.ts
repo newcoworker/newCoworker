@@ -260,33 +260,58 @@ export async function getInFlightChatJobForThread(
 }
 
 /**
+ * Why the refusal reason is a value, not a boolean: the Rowboat tool
+ * webhook must tell the model WHY the edit did not go through. Only a
+ * false bit means the turn's initiator lacks the role; every other
+ * refusal (no job, a NULL bit, several jobs in flight, a stale claim,
+ * a read error) fails closed for a reason that has nothing to do with
+ * the initiator's role, so the route answers those with honest
+ * fail-closed copy instead of claiming a missing role.
+ */
+export type InFlightChatJobEditGateReason =
+  | "allowed"
+  | "role"
+  | "no_job"
+  | "null_bit"
+  | "multiple_jobs"
+  | "stale_claim"
+  | "read_error";
+
+export type InFlightChatJobEditGateResult = {
+  allowed: boolean;
+  reason: InFlightChatJobEditGateReason;
+};
+
+/**
  * Fail-closed role gate for the Rowboat worker path (PR #2302 rework
- * round 1). The Rowboat tool webhook carries no caller identity and no
- * job id, so the only way /api/rowboat/tool-call can know who started
- * the turn is the in-flight job row: the worker claims it (status
- * processing, claimed_at = now) before it calls Rowboat, and the tool
- * call lands while that claim is live.
+ * round 1; reason split round 4). The Rowboat tool webhook carries no
+ * caller identity and no job id, so the only way /api/rowboat/tool-call
+ * can know who started the turn is the in-flight job row: the worker
+ * claims it (status processing, claimed_at = now) before it calls
+ * Rowboat, and the tool call lands while that claim is live.
  *
- * Returns true ONLY when exactly one fresh processing job for the
- * business exists and it carries can_manage_aiflows = true. Everything
- * else fails closed:
- *   - no in-flight job (a tool call with no turn behind it),
- *   - a NULL bit (pre-migration row, or an insert that omitted it),
- *   - a false bit (staff-initiated turn),
- *   - more than one worker-claimed job (two threads in flight: the
- *     caller cannot be attributed to one of them),
- *   - a stale claim (the worker is gone; a live turn re-claims),
- *   - a read error (a DB blip must not open the gate).
+ * Returns allowed true ONLY when exactly one fresh processing job for
+ * the business exists and it carries can_manage_aiflows = true.
+ * Everything else fails closed, with the reason:
+ *   - no_job (no processing worker job at all: a tool call with no
+ *     turn behind it),
+ *   - null_bit (pre-migration row, or an insert that omitted it),
+ *   - role (a false bit: staff-initiated turn),
+ *   - multiple_jobs (more than one worker-claimed job: the caller
+ *     cannot be attributed to one of them),
+ *   - stale_claim (a processing job exists but its claim is stale:
+ *     the worker is gone; a live turn re-claims),
+ *   - read_error (a DB blip must not open the gate).
  *
  * Platform-held inline jobs (claimed_by "vercel-inline") never produce
  * a webhook tool call, the inline path edits through the core directly,
  * so they are excluded from the count instead of making a worker turn
  * ambiguous.
  */
-export async function inFlightChatJobAllowsFlowEdits(
+export async function checkInFlightChatJobEditGate(
   businessId: string,
   client?: SupabaseClient
-): Promise<boolean> {
+): Promise<InFlightChatJobEditGateResult> {
   const db = client ?? (await createSupabaseServiceClient());
   const freshSince = new Date(Date.now() - IN_FLIGHT_CHAT_JOB_MAX_AGE_MS).toISOString();
   let rows: Array<{ can_manage_aiflows: boolean | null }> | null;
@@ -313,11 +338,43 @@ export async function inFlightChatJobAllowsFlowEdits(
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return false;
+    return { allowed: false, reason: "read_error" };
   }
   const workerJobs = rows ?? [];
-  if (workerJobs.length !== 1) return false;
-  return workerJobs[0].can_manage_aiflows === true;
+  if (workerJobs.length > 1) return { allowed: false, reason: "multiple_jobs" };
+  if (workerJobs.length === 1) {
+    const bit = workerJobs[0].can_manage_aiflows;
+    if (bit === true) return { allowed: true, reason: "allowed" };
+    if (bit === false) return { allowed: false, reason: "role" };
+    return { allowed: false, reason: "null_bit" };
+  }
+  // No fresh worker claim. A processing job with a stale claim is a
+  // different failure from no job at all, so a second lookup (same
+  // filters, no freshness floor) tells them apart: a row here means
+  // the turn existed but its worker is gone. Any row this lookup finds
+  // is stale by construction: a fresh one would have matched the
+  // first query.
+  let staleRows: Array<{ id: string }> | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("status", "processing")
+      .neq("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY)
+      .order("claimed_at", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(error.message);
+    staleRows = (data as Array<{ id: string }> | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate stale-claim lookup failed, refusing (fail closed)", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { allowed: false, reason: "read_error" };
+  }
+  if ((staleRows ?? []).length > 0) return { allowed: false, reason: "stale_claim" };
+  return { allowed: false, reason: "no_job" };
 }
 
 /**
