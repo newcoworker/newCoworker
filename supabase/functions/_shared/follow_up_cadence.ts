@@ -1009,7 +1009,6 @@ const REFUSAL_PHRASES = [
   "not interest",
   "im not interested",
   "i am not interested",
-  "i'm not interested",
   "no interest",
   "no thanks",
   "no thank you",
@@ -1019,12 +1018,27 @@ const REFUSAL_PHRASES = [
   "take me off",
   "do not contact me",
   "dont contact me",
-  "don't contact me",
   "stop contacting me",
   "leave me alone",
   "not for me",
   "unsubscribe",
   "stop"
+] as const;
+
+/**
+ * Hard opt-out phrases that end the series wherever they appear in the
+ * message. Checked before the keep-going words, so a deferral word
+ * ("maybe", "until", "yet") cannot rescue an explicit opt-out.
+ */
+const OPT_OUT_PHRASES = [
+  "stop texting",
+  "stop contacting",
+  "remove me",
+  "take me off",
+  "unsubscribe",
+  "do not contact",
+  "dont contact",
+  "leave me alone"
 ] as const;
 
 /**
@@ -1071,17 +1085,24 @@ const REFUSAL_CONTINUATIONS = [
 /**
  * Does this reply read as an explicit not-interested? Pure and
  * deterministic: no model call on the send path. A question mark means
- * the lead is asking something, not refusing.
+ * the lead is asking something, not refusing. Apostrophes are stripped
+ * before cleanup so "I'm" and "Don't" read as "im" and "dont".
  */
 export function classifyCadenceReply(text: string): "not_interested" | "other" {
   if (!text || !text.trim()) return "other";
   if (text.includes("?")) return "other";
   const cleaned = text
     .toLowerCase()
+    .replace(/['\u2019]/g, "")
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "other";
+  // A hard opt-out ends the series wherever it appears, even next to a
+  // deferral word: "unsubscribe until further notice" is an opt-out.
+  if (OPT_OUT_PHRASES.some((phrase) => cleaned.includes(phrase))) {
+    return "not_interested";
+  }
   // A deferral is not a refusal: until, yet, maybe, and season words mean
   // the lead is putting the conversation off, not ending it.
   const words = new Set(cleaned.split(" "));
