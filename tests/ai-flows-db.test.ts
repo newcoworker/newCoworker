@@ -388,6 +388,76 @@ describe("updateAiFlow", () => {
       updateAiFlow({ businessId: "biz-1", id: "flow-1", editSource: "mcp" }, db as any)
     ).rejects.toThrow("nothing to update");
   });
+  it("fails closed: a stamped source with no actor refuses the write", async () => {
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await expect(
+      updateAiFlow(
+        { businessId: "biz-1", id: "flow-1", definition: VALID_DEF, editSource: "dashboard" },
+        db as any
+      )
+    ).rejects.toThrow('editSource "dashboard" requires an editActor');
+    expect(builder.update).not.toHaveBeenCalled();
+  });
+  it("fails closed: a stamped source with a null actor refuses the write", async () => {
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await expect(
+      updateAiFlow(
+        {
+          businessId: "biz-1",
+          id: "flow-1",
+          definition: VALID_DEF,
+          editSource: "mcp",
+          editActor: null
+        },
+        db as any
+      )
+    ).rejects.toThrow('editSource "mcp" requires an editActor');
+    expect(builder.update).not.toHaveBeenCalled();
+  });
+  it("a blank source is treated as unstamped, not as a missing actor", async () => {
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await updateAiFlow(
+      {
+        businessId: "biz-1",
+        id: "flow-1",
+        definition: VALID_DEF,
+        editSource: "   ",
+        editActor: null
+      },
+      db as any
+    );
+    expect(builder.update).toHaveBeenCalledWith(
+      expect.objectContaining({ edit_source: "   ", edit_actor: null })
+    );
+  });
+  it("fails closed: a stamped source with a blank actor refuses the write", async () => {
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await expect(
+      updateAiFlow(
+        {
+          businessId: "biz-1",
+          id: "flow-1",
+          definition: VALID_DEF,
+          editSource: "mcp",
+          editActor: "   "
+        },
+        db as any
+      )
+    ).rejects.toThrow('editSource "mcp" requires an editActor');
+    expect(builder.update).not.toHaveBeenCalled();
+  });
+  it("an unstamped write still lands: scripts and one-shots have no actor to stamp", async () => {
+    const { db, builder } = makeDb({ single: FLOW_ROW });
+    await updateAiFlow(
+      { businessId: "biz-1", id: "flow-1", definition: VALID_DEF },
+      db as any
+    );
+    expect(builder.update).toHaveBeenCalledWith(
+      expect.objectContaining({ definition: expect.anything() })
+    );
+    expect(builder.update.mock.calls[0][0]).not.toHaveProperty("edit_source");
+    expect(builder.update.mock.calls[0][0]).not.toHaveProperty("edit_actor");
+  });
   it("throws when nothing to update", async () => {
     const { db } = makeDb({ single: FLOW_ROW });
     await expect(

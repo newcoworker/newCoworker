@@ -1235,6 +1235,10 @@ export function AiFlowsManager({
   useUnsavedChangesWarning(editorDirty);
   // Best-effort salvage notes from the last AI generate (shown until the next).
   const [aiWarnings, setAiWarnings] = useState<string[]>([]);
+  // True when the warnings above came from a save (sender identification)
+  // rather than an AI generate: the box heading says which. Cleared with
+  // the warnings themselves on every editor open/close.
+  const [aiWarningsFromSave, setAiWarningsFromSave] = useState(false);
   const [emailConns, setEmailConns] = useState<EmailConnectionOption[]>([]);
   const [calendarAccounts, setCalendarAccounts] = useState<CalendarAccountOption[]>([]);
   const [employees, setEmployees] = useState<EmployeeEmailOption[]>([]);
@@ -1712,14 +1716,36 @@ export function AiFlowsManager({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           });
-      const json = (await res.json()) as { ok: boolean; error?: { message: string } };
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: { message: string };
+        data?: { id?: string; warnings?: string[] };
+      };
       if (!json.ok) {
         setError(json.error?.message ?? "Save failed");
+        return;
+      }
+      const warnings = (json.data?.warnings ?? []).filter(
+        (w): w is string => typeof w === "string"
+      );
+      if (warnings.length > 0) {
+        // The save landed, the warnings are advisory, so the editor stays
+        // open with them shown instead of closing. A new flow gets its
+        // server id now, so a second save updates instead of duplicating.
+        const savedEditor = { ...editor, id: json.data?.id ?? editor.id };
+        setEditor(savedEditor);
+        setEditorBaseline(JSON.stringify(savedEditor));
+        setAiWarnings(warnings);
+        setAiWarningsFromSave(true);
+        setAiPrompt("");
+        setSelectedNode(null);
+        await reload();
         return;
       }
       setEditor(null);
       setEditorBaseline(null);
       setAiWarnings([]);
+      setAiWarningsFromSave(false);
       setAiPrompt("");
       setSelectedNode(null);
       await reload();
@@ -1910,6 +1936,7 @@ export function AiFlowsManager({
       // repaired/removed, tell the owner exactly what to double-check.
       const warnings = json.data.warnings ?? [];
       setAiWarnings(warnings);
+      setAiWarningsFromSave(false);
       const def = json.data.definition;
       setEditor((e) => ({
         id: e?.id ?? null,
@@ -2030,7 +2057,9 @@ export function AiFlowsManager({
         {aiWarnings.length > 0 && (
           <div className="rounded-md border border-amber-300/40 bg-amber-300/5 px-3 py-2 text-sm text-amber-200">
             <p className="font-medium">
-              Loaded a best-effort draft, a few things need your eyes:
+              {aiWarningsFromSave
+                ? "Saved, but these messages do not say who they are from:"
+                : "Loaded a best-effort draft, a few things need your eyes:"}
             </p>
             <ul className="mt-1 list-disc pl-5 text-xs space-y-0.5">
               {aiWarnings.map((w, i) => (

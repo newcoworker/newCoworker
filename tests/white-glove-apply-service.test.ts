@@ -198,7 +198,9 @@ describe("applyWhiteGloveIntake", () => {
       expect.objectContaining({
         businessId: BIZ_ID,
         name: INTAKE_FOLLOW_UP_FLOW_NAME,
-        enabled: false
+        enabled: false,
+        // The create stamps who applied it, so the flow row names its author.
+        createdBy: "white_glove"
       }),
       expect.anything()
     );
@@ -232,7 +234,14 @@ describe("applyWhiteGloveIntake", () => {
     const result = await applyWhiteGloveIntake({ intakeId: INTAKE_ID, businessId: BIZ_ID });
     expect(result.flowCreated).toBe(false);
     expect(updateAiFlow).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ_ID, id: FLOW_ID }),
+      expect.objectContaining({
+        businessId: BIZ_ID,
+        id: FLOW_ID,
+        // The re-apply stamps its provenance, so the version history names
+        // the white-glove apply (and the admin behind it when one drove it).
+        editSource: "white_glove",
+        editActor: "white_glove"
+      }),
       expect.anything()
     );
     // enabled untouched on update, the owner's toggle survives a re-apply.
@@ -255,6 +264,27 @@ describe("applyWhiteGloveIntake", () => {
     expect(result.flowCreated).toBe(true);
     expect(updateAiFlow).not.toHaveBeenCalled();
     expect(createAiFlow).toHaveBeenCalled();
+  });
+
+  it("an appliedBy admin id becomes the flow edit actor instead of the system identity", async () => {
+    vi.mocked(getWhiteGloveIntake).mockResolvedValue(
+      intakeRow({
+        business_id: BIZ_ID,
+        applied_at: "2026-07-14T02:00:00Z",
+        applied_flow_id: FLOW_ID
+      })
+    );
+    vi.mocked(getAiFlow).mockResolvedValue({ id: FLOW_ID, enabled: true } as never);
+
+    await applyWhiteGloveIntake({
+      intakeId: INTAKE_ID,
+      businessId: BIZ_ID,
+      appliedBy: "admin-1"
+    });
+    expect(updateAiFlow).toHaveBeenCalledWith(
+      expect.objectContaining({ editSource: "white_glove", editActor: "admin-1" }),
+      expect.anything()
+    );
   });
 
   it("retry after a failed stamp finds the flow BY NAME instead of duplicating it", async () => {

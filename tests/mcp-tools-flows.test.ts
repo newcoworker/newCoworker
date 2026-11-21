@@ -46,6 +46,9 @@ vi.mock("@/lib/ai-flows/drip-estimate", () => ({
 vi.mock("@/lib/ai-flows/drip-estimate-copy", () => ({
   dripQueueSummaryForOwner: vi.fn(async () => "100 queued. First send today 11:00 AM ET, last about 12:39 PM ET.")
 }));
+vi.mock("@/lib/db/businesses", () => ({
+  getBusiness: vi.fn(async () => ({ name: "Acme Dental", owner_name: null }))
+}));
 
 import { McpToolError, requireMcpBusinessRole } from "@/lib/mcp/auth";
 import {
@@ -271,7 +274,9 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
       created: true,
       flow_id: FLOW_ID,
       name: "Lead intake",
-      enabled: false
+      enabled: false,
+      // No customer-facing sends in this definition, so no warnings.
+      warnings: []
     });
   });
 
@@ -322,7 +327,50 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
       editSource: "mcp",
       editActor: "user-1"
     });
-    expect(result).toMatchObject({ updated: true, flow_id: FLOW_ID });
+    expect(result).toMatchObject({ updated: true, flow_id: FLOW_ID, warnings: [] });
+  });
+
+  it("warns when an updated definition sends without identifying the sender", async () => {
+    const anonymousDefinition = {
+      version: 1,
+      trigger: { channel: "webhook" },
+      steps: [
+        { id: "s1", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi, see you tomorrow." }
+      ]
+    };
+    vi.mocked(updateAiFlow).mockResolvedValue({
+      ...FLOW_ROW,
+      definition: anonymousDefinition
+    } as never);
+    const result = (await runTool(
+      updateFlowTool,
+      { flow_id: FLOW_ID, definition: anonymousDefinition },
+      AUTH
+    )) as { warnings: string[] };
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("Step s1 (send_sms)");
+  });
+
+  it("warns when a created definition sends without identifying the sender", async () => {
+    const anonymousDefinition = {
+      version: 1,
+      trigger: { channel: "webhook" },
+      steps: [
+        { id: "s1", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi, see you tomorrow." }
+      ]
+    };
+    vi.mocked(createAiFlow).mockResolvedValue({
+      ...FLOW_ROW,
+      enabled: false,
+      definition: anonymousDefinition
+    } as never);
+    const result = (await runTool(
+      createFlowTool,
+      { name: "Lead intake", definition: anonymousDefinition },
+      AUTH
+    )) as { warnings: string[] };
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("Step s1 (send_sms)");
   });
 
   it("toggles enabled", async () => {

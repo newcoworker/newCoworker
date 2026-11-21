@@ -71,7 +71,7 @@ export async function POST(request: Request, { params }: Ctx) {
     const result = await restoreFlowVersion(body.businessId, id, {
       ...(body.versionId !== undefined ? { versionId: body.versionId } : {}),
       editSource: "dashboard_restore",
-      editActor: user.email
+      editActor: user.userId
     });
     // restoreFlowVersion reports a refusal in its own words (no history, an
     // id that is not in this flow's history, a definition the validator now

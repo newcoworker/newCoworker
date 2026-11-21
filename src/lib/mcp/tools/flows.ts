@@ -226,10 +226,13 @@ export const createFlowTool = defineMcpTool({
     created: z.boolean(),
     flow_id: z.string(),
     name: z.string(),
-    enabled: z.boolean()
+    enabled: z.boolean(),
+    // Advisory only: a customer-facing send that never says who it is from.
+    // The flow is created either way; fix the wording when it matters.
+    warnings: z.array(z.string()).optional()
   }),
   description:
-    "Create a new AiFlow automation. The definition is validated (call get_flow_schema for the format); invalid definitions are refused with the exact issues. New flows default to disabled unless enabled is true.",
+    "Create a new AiFlow automation. The definition is validated (call get_flow_schema for the format); invalid definitions are refused with the exact issues. New flows default to disabled unless enabled is true. `warnings` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.",
   schema: {
     business_id: businessIdField,
     name: z.string().trim().min(1).max(120),
@@ -252,7 +255,16 @@ export const createFlowTool = defineMcpTool({
       definition: args.definition,
       createdBy: auth.userId
     });
-    return { created: true, flow_id: row.id, name: row.name, enabled: row.enabled };
+    const { senderIdentityWarningsForBusiness } = await import(
+      "@/lib/ai-flows/sender-identity"
+    );
+    return {
+      created: true,
+      flow_id: row.id,
+      name: row.name,
+      enabled: row.enabled,
+      warnings: await senderIdentityWarningsForBusiness(businessId, row.definition)
+    };
   }
 });
 
@@ -264,10 +276,13 @@ export const updateFlowTool = defineMcpTool({
     updated: z.boolean(),
     flow_id: z.string(),
     name: z.string(),
-    enabled: z.boolean()
+    enabled: z.boolean(),
+    // Advisory only: a customer-facing send that never says who it is from.
+    // The flow is updated either way; fix the wording when it matters.
+    warnings: z.array(z.string()).optional()
   }),
   description:
-    "Update an AiFlow's name and/or definition. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first).",
+    "Update an AiFlow's name and/or definition. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first). `warnings` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.",
   schema: {
     business_id: businessIdField,
     flow_id: z.string().uuid(),
@@ -294,7 +309,16 @@ export const updateFlowTool = defineMcpTool({
       editSource: "mcp",
       editActor: auth.userId
     });
-    return { updated: true, flow_id: row.id, name: row.name, enabled: row.enabled };
+    const { senderIdentityWarningsForBusiness } = await import(
+      "@/lib/ai-flows/sender-identity"
+    );
+    return {
+      updated: true,
+      flow_id: row.id,
+      name: row.name,
+      enabled: row.enabled,
+      warnings: await senderIdentityWarningsForBusiness(businessId, row.definition)
+    };
   }
 });
 

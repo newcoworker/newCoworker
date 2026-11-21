@@ -65,7 +65,17 @@ export type ApplyWhiteGloveIntakeResult = {
 };
 
 export async function applyWhiteGloveIntake(
-  args: { intakeId: string; businessId: string },
+  args: {
+    intakeId: string;
+    businessId: string;
+    /**
+     * Admin user id driving the apply, stamped as the flow edit's actor so
+     * the version history names who applied it. Defaults to the
+     * white-glove system identity when the caller has no user id: a
+     * stamped source with no actor would fail closed in updateAiFlow.
+     */
+    appliedBy?: string | null;
+  },
   client?: SupabaseClient
 ): Promise<ApplyWhiteGloveIntakeResult> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -146,6 +156,7 @@ export async function applyWhiteGloveIntake(
     business,
     soulMd,
     memoryMd,
+    appliedBy: args.appliedBy ?? null,
     db
   });
 }
@@ -157,6 +168,8 @@ async function performApplyWrites(args: {
   business: NonNullable<Awaited<ReturnType<typeof getBusiness>>>;
   soulMd: string;
   memoryMd: string;
+  /** Admin user id driving the apply, stamped as the flow edit's actor. */
+  appliedBy?: string | null;
   db: SupabaseClient;
 }): Promise<ApplyWhiteGloveIntakeResult> {
   const { businessId, intake, plan, business, soulMd, memoryMd, db } = args;
@@ -206,7 +219,8 @@ async function performApplyWrites(args: {
         id: existingFlowId,
         name: plan.flow.name,
         definition: plan.flow.definition,
-        editSource: "white_glove"
+        editSource: "white_glove",
+        editActor: args.appliedBy ?? "white_glove"
       },
       db
     );
@@ -217,7 +231,8 @@ async function performApplyWrites(args: {
         businessId: args.businessId,
         name: plan.flow.name,
         enabled: false,
-        definition: plan.flow.definition
+        definition: plan.flow.definition,
+        createdBy: args.appliedBy ?? "white_glove"
       },
       db
     );

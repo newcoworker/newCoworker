@@ -1,0 +1,243 @@
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/db/businesses", () => ({
+  getBusiness: vi.fn()
+}));
+
+import { getBusiness } from "@/lib/db/businesses";
+import {
+  findSenderIdentityWarnings,
+  senderIdentityWarningsForBusiness
+} from "@/lib/ai-flows/sender-identity";
+import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
+
+function defWithSteps(steps: unknown[]): AiFlowDefinition {
+  return {
+    version: 1,
+    trigger: { channel: "sms", conditions: [{ type: "has_url" }] },
+    steps
+  } as unknown as AiFlowDefinition;
+}
+
+const SMS = (id: string, body: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  type: "send_sms",
+  to: "{{vars.lead_phone}}",
+  body,
+  ...extra
+});
+
+const EMAIL = (id: string, subject: string, body: string) => ({
+  id,
+  type: "send_email",
+  to: "{{vars.lead_email}}",
+  subject,
+  body
+});
+
+describe("findSenderIdentityWarnings", () => {
+  it("warns on a customer-facing sms that never says who it is from", () => {
+    const warnings = findSenderIdentityWarnings(
+      defWithSteps([SMS("s1", "Hi, your appointment is tomorrow at 2pm.")]),
+      { businessName: "Acme Dental" }
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Step s1 (send_sms)");
+    expect(warnings[0]).toContain("does not say who it is from");
+  });
+
+  it("stays quiet when the sms names the business", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi from Acme Dental, your appointment is tomorrow.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("matches the business name case-insensitively", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from ACME DENTAL!")]), {
+        businessName: "Acme Dental"
+      })
+    ).toEqual([]);
+  });
+
+  it("stays quiet when the sms names the owner", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, this is Brian.")]), {
+        businessName: "Acme Dental",
+        ownerName: "Brian Lane"
+      })
+    ).toEqual([]);
+  });
+
+  it("never counts a one- or two-letter name as identification", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, also available tomorrow.")]), {
+        businessName: "Al"
+      })
+    ).toHaveLength(1);
+  });
+
+  it("stays quiet when the sms carries an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Hi from {{vars.business_name}}, see you tomorrow.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("counts an agent-scope variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, {{agent.name}} here.")]), {})
+    ).toEqual([]);
+  });
+
+  it("does not count a lead variable as an identity variable", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi {{vars.lead_name}}!")]), {
+        businessName: "Acme Dental"
+      })
+    ).toHaveLength(1);
+  });
+
+  it("warns on an email whose subject and body never identify the sender", () => {
+    const warnings = findSenderIdentityWarnings(
+      defWithSteps([EMAIL("e1", "Your appointment", "Just confirming tomorrow at 2pm.")]),
+      { businessName: "Acme Dental" }
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Step e1 (send_email)");
+  });
+
+  it("stays quiet when the email subject alone identifies the sender", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([EMAIL("e1", "Acme Dental: your appointment", "See you tomorrow.")]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("skips a sms addressed to a named teammate", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([
+          SMS("s1", "New lead came in.", { toAgentName: "Dana", to: undefined })
+        ]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("skips a sms addressed through a teammate variable", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([
+          SMS("s1", "New lead came in.", { toAgentNameVar: "claimed_agent", to: undefined })
+        ]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("skips a sms addressed through a contact ref", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([
+          SMS("s1", "New lead came in.", {
+            toRef: { kind: "employee", employeeId: "emp-1" },
+            to: undefined
+          })
+        ]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
+  it("returns empty for a missing definition instead of crashing", () => {
+    expect(findSenderIdentityWarnings(undefined as never)).toEqual([]);
+    expect(findSenderIdentityWarnings({} as never)).toEqual([]);
+  });
+
+  it("ignores non-send steps", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([{ id: "n1", type: "notify_owner", message: "got one" }])
+      )
+    ).toEqual([]);
+  });
+
+  it("checks sends nested inside branch arms and the else arm", () => {
+    const warnings = findSenderIdentityWarnings(
+      defWithSteps([
+        {
+          id: "b1",
+          type: "branch",
+          question: "Is it a buyer?",
+          branches: [
+            {
+              id: "arm-1",
+              label: "Buyer",
+              condition: { all: [{ field: "vars.lead_type", op: "equals", value: "buyer" }] },
+              steps: [SMS("s-arm", "Hi, thanks for reaching out.")]
+            }
+          ],
+          else: [SMS("s-else", "Hi from Acme Dental, thanks for reaching out.")]
+        }
+      ]),
+      { businessName: "Acme Dental" }
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Step s-arm (send_sms)");
+  });
+
+  it("warns once per offending step", () => {
+    const warnings = findSenderIdentityWarnings(
+      defWithSteps([
+        SMS("s1", "First message."),
+        EMAIL("e1", "Subject", "Second message."),
+        SMS("s2", "Hi from Acme Dental.")
+      ]),
+      { businessName: "Acme Dental" }
+    );
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("Step s1");
+    expect(warnings[1]).toContain("Step e1");
+  });
+});
+
+describe("senderIdentityWarningsForBusiness", () => {
+  it("uses the business row names", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      name: "Acme Dental",
+      owner_name: "Brian Lane"
+    } as never);
+    const warnings = await senderIdentityWarningsForBusiness(
+      "biz-1",
+      defWithSteps([SMS("s1", "Hi from Acme Dental.")])
+    );
+    expect(warnings).toEqual([]);
+    expect(getBusiness).toHaveBeenCalledWith("biz-1");
+  });
+
+  it("degrades to the no-name check when the business row is missing", async () => {
+    vi.mocked(getBusiness).mockResolvedValue(null);
+    const warnings = await senderIdentityWarningsForBusiness(
+      "biz-1",
+      defWithSteps([SMS("s1", "Hi, see you tomorrow.")])
+    );
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("degrades to the no-name check when the lookup throws", async () => {
+    vi.mocked(getBusiness).mockRejectedValue(new Error("db down"));
+    const warnings = await senderIdentityWarningsForBusiness(
+      "biz-1",
+      defWithSteps([SMS("s1", "Hi from {{vars.business_name}}.")])
+    );
+    expect(warnings).toEqual([]);
+  });
+});
