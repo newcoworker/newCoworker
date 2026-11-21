@@ -134,6 +134,15 @@ describe("sms-inbound-worker over-cap wiring", () => {
     expect(src).toContain('.gte("created_at", periodStart)');
   });
 
+  it("sends the handoff line once for a simple customer SMS on a no-local host instead of refusing silently", () => {
+    // A no-local host (turnPlan.refuse) has no local model to answer even
+    // a simple turn, so the customer gets the same once-per-period
+    // handoff treatment as a complex ask, then silence.
+    expect(src).toContain(
+      '!isStaff && (turnPlan.refuse || classifyLocalTurn(userText) === "complex")'
+    );
+  });
+
   it("gives complex owner asks the flat line instead of a local turn", () => {
     expect(src).toContain('classifyLocalTurn(userText) === "complex"');
   });

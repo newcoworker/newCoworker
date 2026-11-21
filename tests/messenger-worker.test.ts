@@ -253,6 +253,7 @@ describe("processMessengerJobs", () => {
         reply: "",
         refusedOverCap: true,
         suppressedOverCap: true,
+        suppressReason: "pause",
         toolRounds: 0
       }))
     });
@@ -264,6 +265,28 @@ describe("processMessengerJobs", () => {
       "job-1",
       "suppressed_over_ai_budget_paused",
       "over_cap_behavior_pause",
+      "2026-07-15T20:05:00Z"
+    );
+  });
+
+  it("sends nothing and records the local reason when the engine suppresses after the handoff already went out", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        suppressReason: "local_handoff_sent",
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_local_handoff_sent",
+      "over_cap_behavior_local_handoff_sent",
       "2026-07-15T20:05:00Z"
     );
   });

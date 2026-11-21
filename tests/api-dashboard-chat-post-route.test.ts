@@ -1700,8 +1700,8 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend?.[2]).toBe(AI_BUDGET_EXHAUSTED_MESSAGE);
-    // The fire-and-forget alert needs a tick to start.
-    await new Promise((r) => setTimeout(r, 0));
+    // The alert is scheduled through after(): run it to fire.
+    await afterCallbacks[0]();
     expect(sendCapAlertOnce).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -1726,13 +1726,42 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(env.data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
     expect(runInlineChatTurn).not.toHaveBeenCalled();
     expect(insertChatJob).toHaveBeenCalledTimes(1);
-    await new Promise((r) => setTimeout(r, 0));
+    // The alert is scheduled through after(): run it to fire.
+    await afterCallbacks[0]();
     expect(sendCapAlertOnce).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         kind: "chat_spend",
         periodKey: "2026-07-01T00:00:00.000Z",
         payload: expect.objectContaining({ surface: "dashboard_chat", over_cap_behavior: "local" })
+      })
+    );
+  });
+
+  it("over cap: schedules the cap alert through after(), it does not fire fire-and-forget", async () => {
+    vi.mocked(getOverCapBehavior).mockResolvedValue("pause");
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 10_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline" });
+    // Nothing has fired yet: the alert is scheduled through after(), and
+    // the response is already back. A floating void promise would have
+    // started it before this assertion.
+    expect(sendCapAlertOnce).not.toHaveBeenCalled();
+    expect(afterCallbacks).toHaveLength(1);
+    await afterCallbacks[0]();
+    expect(sendCapAlertOnce).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "chat_spend",
+        periodKey: "2026-07-01T00:00:00.000Z",
+        payload: expect.objectContaining({ surface: "dashboard_chat", over_cap_behavior: "pause" })
       })
     );
   });
@@ -1753,8 +1782,8 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(runInlineChatTurn).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend).toBeUndefined();
-    // The fire-and-forget alert needs a tick to start.
-    await new Promise((r) => setTimeout(r, 0));
+    // The alert is scheduled through after(): run it to fire.
+    await afterCallbacks[0]();
     expect(sendCapAlertOnce).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -2179,6 +2208,15 @@ describe("POST /api/dashboard/chat, inline-fallback telemetry (dashboard_chat_in
       business_id: BIZ,
       reason: "no_api_key"
     });
+  });
+
+  it("logs nothing when queueing the job throws: no hand-off happened, so no event", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    vi.mocked(insertChatJob).mockRejectedValueOnce(new Error("queue down"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).ok).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fallbackEvents()).toHaveLength(0);
   });
 
   it("logs inline_failed when a sync inline turn fails and falls through to the worker", async () => {

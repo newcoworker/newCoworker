@@ -359,10 +359,18 @@ export type MessengerGeminiTurnResult = {
   /** True when the shared AI budget refused the turn (no Gemini call). */
   refusedOverCap: boolean;
   /**
-   * True when pause mode suppressed the turn entirely: the worker must
-   * send no outbound message. Only ever set alongside refusedOverCap.
+   * True when the turn was suppressed entirely: the worker must send no
+   * outbound message. Only ever set alongside refusedOverCap; see
+   * suppressReason for why.
    */
   suppressedOverCap: boolean;
+  /**
+   * Why the turn was suppressed, when suppressedOverCap is set: "pause"
+   * when the tenant chose pause, "local_handoff_sent" when the local
+   * handoff already went out this period. The worker records it so the
+   * job's fail reason names the actual cause instead of always pause.
+   */
+  suppressReason?: "pause" | "local_handoff_sent";
   toolRounds: number;
 };
 
@@ -627,6 +635,7 @@ export async function runMessengerGeminiTurn(
         reply: "",
         refusedOverCap: true,
         suppressedOverCap: true,
+        suppressReason: "pause",
         toolRounds: 0
       };
     }
@@ -654,6 +663,7 @@ export async function runMessengerGeminiTurn(
         reply: "",
         refusedOverCap: true,
         suppressedOverCap: true,
+        suppressReason: "local_handoff_sent",
         toolRounds: 0
       };
     }

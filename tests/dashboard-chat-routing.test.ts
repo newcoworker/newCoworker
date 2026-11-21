@@ -97,6 +97,19 @@ describe("resolveChatTurnRoute", () => {
     ).toEqual({ kind: "worker", local: true });
   });
 
+  it("routes text turns over cap to the worker as local turns when the behavior is null", () => {
+    // A null stored value reads as local, same as an omitted one: no
+    // owner choice was ever made.
+    expect(
+      resolveChatTurnRoute({
+        hasAttachment: false,
+        apiKeyPresent: true,
+        spend: spend(100, 100),
+        overCapBehavior: null
+      })
+    ).toEqual({ kind: "worker", local: true });
+  });
+
   it("refuses attachment turns over cap even when the tenant chose local, the local model cannot read PDFs", () => {
     expect(
       resolveChatTurnRoute({

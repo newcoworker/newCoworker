@@ -351,17 +351,26 @@ export async function processMessengerJobs(
           tier
         });
         if (turn.suppressedOverCap) {
-          // Pause mode: no outbound message at all. Terminal and quiet,
-          // same pattern as the staff-mode-off path above: the job ends,
-          // the lead's message stays unanswered in the transcript, and
-          // the owner already got the once-per-period cap alert from the
-          // engine, so nothing here may send or retry.
-          logger.warn("messenger worker: over-cap turn suppressed in pause mode; no reply sent", {
+          // Suppressed over-cap turn: no outbound message at all. Terminal
+          // and quiet, same pattern as the staff-mode-off path above: the
+          // job ends, the lead's message stays unanswered in the transcript,
+          // and the owner already got the once-per-period cap alert from the
+          // engine, so nothing here may send or retry. The fail reason
+          // names the actual cause: pause, or the local handoff already
+          // went out this period.
+          const localSuppressed = turn.suppressReason === "local_handoff_sent";
+          logger.warn("messenger worker: over-cap turn suppressed; no reply sent", {
             jobId: job.id,
             conversationId: conversation.id,
-            businessId: job.business_id
+            businessId: job.business_id,
+            suppressReason: turn.suppressReason ?? "pause"
           });
-          await failJob("suppressed_over_ai_budget_paused", "over_cap_behavior_pause");
+          await failJob(
+            localSuppressed
+              ? "suppressed_over_ai_budget_local_handoff_sent"
+              : "suppressed_over_ai_budget_paused",
+            localSuppressed ? "over_cap_behavior_local_handoff_sent" : "over_cap_behavior_pause"
+          );
           continue;
         }
         reply = turn.reply;

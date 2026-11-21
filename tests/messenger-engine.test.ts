@@ -313,6 +313,7 @@ describe("runMessengerGeminiTurn", () => {
       reply: "",
       refusedOverCap: true,
       suppressedOverCap: true,
+      suppressReason: "local_handoff_sent",
       toolRounds: 0
     });
     expect(deps.chatStep).not.toHaveBeenCalled();
@@ -338,6 +339,7 @@ describe("runMessengerGeminiTurn", () => {
       reply: "",
       refusedOverCap: true,
       suppressedOverCap: true,
+      suppressReason: "pause",
       toolRounds: 0
     });
     expect(deps.chatStep).not.toHaveBeenCalled();

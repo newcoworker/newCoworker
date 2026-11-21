@@ -3090,10 +3090,11 @@ serve(async (req: Request) => {
               job_id: job.id,
               business_id: job.business_id
             });
-          } else if (!isStaff && classifyLocalTurn(userText) === "complex") {
-            // A complex customer ask never runs the local model: the
+          } else if (!isStaff && (turnPlan.refuse || classifyLocalTurn(userText) === "complex")) {
+            // A complex customer ask never runs the local model, and on a
+            // no-local host (turnPlan.refuse) even a simple ask cannot: the
             // customer gets the handoff line once per conversation per cap
-            // period, then silence on later complex turns. The owner got
+            // period, then silence on later turns. The owner got
             // the once-per-period alert from the detection point above.
             if (
               await localHandoffAlreadySent(supabase, job.business_id, fromE164, cap.periodStart)

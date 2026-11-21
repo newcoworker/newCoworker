@@ -1174,14 +1174,14 @@ export async function handleDashboardChatPost(
     // turn, in either mode.
     const overCap = spend !== null && spend.spendMicros >= spend.effectiveCapMicros;
     if (overCap) {
-      void fireChatCapAlert(body.businessId, spend.periodStart, overCapBehavior, spend.spendMicros);
+      after(() => fireChatCapAlert(body.businessId, spend.periodStart, overCapBehavior, spend.spendMicros));
     }
     // Worker routing here only ever means the PRIMARY path is unavailable
     // (no API key) or the tenant chose the local model over cap: over-cap
     // local turns are a tenant choice, not a primary-path failure, so they
     // must not emit the no_api_key fallback telemetry.
     if (route.kind === "worker" && !route.local && !apiKeyPresent) {
-      void emitInlineFallbackTelemetry(body.businessId, "no_api_key");
+      fallbackReason = "no_api_key";
     }
 
     // Persist the user message BEFORE running/enqueueing the turn. If the
