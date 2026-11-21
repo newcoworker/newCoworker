@@ -88,6 +88,17 @@ describe("knowledge-contradiction holdoff", () => {
       "Our rate is $100/week."
     );
     expect(redactContestedValues("Nothing disputed here.", [open])).toBe("Nothing disputed here.");
+    // A blank spelling in a stored row is skipped, never redacted: without
+    // the guard, split("") would splice [unconfirmed] between every character.
+    const blankSpelling = row({
+      values: [
+        { ...row().values[0], displayValues: ["$100/week", ""] },
+        row().values[1]
+      ]
+    } as Partial<KnowledgeConflictRow>);
+    expect(redactContestedValues("Our rate is $100/week.", [blankSpelling])).toBe(
+      "Our rate is [unconfirmed]."
+    );
   });
 
   it("formats the block for every open conflict, or null when none", () => {
