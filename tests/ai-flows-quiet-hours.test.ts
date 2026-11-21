@@ -190,6 +190,24 @@ describe("smsQuietDecisionMultiZone", () => {
     });
   });
 
+  it("stops after eight hops when the zones never open together", () => {
+    // London (UTC+0) and Wake (UTC+12) are twelve hours apart, so the
+    // 20:00-08:00 window never opens in both at once: each hop lands on
+    // one zone's 08:00 resume while the other zone is at 20:00, inside
+    // quiet hours. Eight hops advance four days, to Nov 20 20:00 UTC,
+    // and the scan stops there instead of hopping forever.
+    const twelveApart = {
+      timezones: ["Europe/London", "Pacific/Wake"],
+      noSendAfter: "20:00",
+      resumeAt: "08:00"
+    };
+    expect(smsQuietDecisionMultiZone(utc(0, 0), twelveApart)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 20, 20, 0),
+      resumeTimeZone: "Pacific/Wake"
+    });
+  });
+
   it("fails open on a malformed clock and closed on an unreadable zone", () => {
     expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
@@ -227,6 +245,24 @@ describe("smsQuietDecisionMultiZone", () => {
         candidateTimezones: zones
       })
     ).toEqual({ allowed: true });
+  });
+
+  it("drops a non-string candidate instead of treating it as a zone", () => {
+    // A candidate that is not a string (untyped runtime data) is dropped
+    // by the typeof guard, so the single remaining zone decides alone:
+    // 8:30 PM ET defers to 08:00 ET, not to the one-hour fail-closed
+    // deferral a multi-zone call with an unreadable zone would give.
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "America/New_York",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: ["America/New_York", 42 as unknown as string]
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(13, 0)
+    });
   });
 });
 

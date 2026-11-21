@@ -234,20 +234,15 @@ export function smsQuietDecisionMultiZone(
     }
     if (blocked === null) {
       if (hop === 0) return { allowed: true };
-      return {
-        allowed: false,
-        resumeAtMs: atMs,
-        ...(resumeZone ? { resumeTimeZone: resumeZone } : {})
-      };
+      // resumeZone is always set by a prior blocking hop: reaching a later
+      // hop means an earlier hop found a blocker and recorded its zone.
+      return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
     }
     atMs = blocked.resumeAtMs;
     resumeZone = blocked.zone;
   }
-  return {
-    allowed: false,
-    resumeAtMs: atMs,
-    ...(resumeZone ? { resumeTimeZone: resumeZone } : {})
-  };
+  // Same: eight blocking hops ran, so resumeZone was set on the first one.
+  return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
 }
 
 /**
