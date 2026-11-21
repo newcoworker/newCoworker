@@ -14,6 +14,8 @@
 import { greetingFirstName } from "./greeting_name.ts";
 import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
 import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
+import { emailIlikePattern } from "./contact_key.ts";
+import { edgeIsVpsReadMode, edgeReadMovedRows } from "./residency.ts";
 
 export const FIRST_WEEK_DELAYS = [180, 1440, 2880, 4320, 5760, 7200, 8640, 10080] as const;
 
@@ -91,6 +93,12 @@ export type CadenceFacts = {
   humanReplied: boolean;
   optedOut: boolean;
   leadName: string;
+  /**
+   * UTC millis the response pause ends, 0 when no pause is active. While
+   * now is before it, the cadence defers instead of sending or ending on
+   * the reply that caused the pause.
+   */
+  pausedUntilMs: number;
 };
 
 export type CadenceDecision =
@@ -101,7 +109,7 @@ export type CadenceDecision =
     }
   | {
       action: "defer";
-      reason: "quiet" | "gap" | "next_touch";
+      reason: "quiet" | "gap" | "next_touch" | "paused";
       resumeAtMs: number;
       state: CadenceRuntimeState;
     }
@@ -117,6 +125,206 @@ export function emptyCadenceState(): CadenceRuntimeState {
     lastSmsMs: null,
     lastEmailMs: null
   };
+}
+
+/** One day in millis, the unit pauseOnResponse days are measured in. */
+export const RESPONSE_PAUSE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Run-level response pause, written by the inbound path when a lead replies
+ * on a pauseOnResponse flow and read by the cadence step. One var for the
+ * whole run (not per step): the reply pauses the sequence, whichever step
+ * the run is parked on. Value is the UTC millis the pause ends; 0 or absent
+ * means no pause. A later reply overwrites it with a later end, so a reply
+ * during the pause extends it. Kept after expiry as the high-water mark:
+ * replies before the pause started are the ones that already caused a
+ * pause, so they must not end the series as a human reply when the run
+ * resumes. A reply during the pause is new, so the run that wakes at the
+ * pause end re-reads from the pause start.
+ */
+export const RESPONSE_PAUSE_VAR = "__fu_response_paused_until";
+
+/** UTC millis the run's response pause ends, 0 when no pause is recorded. */
+export function readResponsePauseMs(vars: Record<string, unknown>): number {
+  return readNonNeg(vars, RESPONSE_PAUSE_VAR);
+}
+
+/** Record the UTC millis a response pause ends. */
+export function writeResponsePauseMs(vars: Record<string, unknown>, untilMs: number): void {
+  vars[RESPONSE_PAUSE_VAR] = String(Math.max(0, Math.floor(untilMs)));
+}
+
+/** UTC millis a pause of `days` days starting at `nowMs` ends. */
+export function responsePauseUntilMs(nowMs: number, days: number): number {
+  return nowMs + days * RESPONSE_PAUSE_DAY_MS;
+}
+
+/** Run var holding the inbound row that caused the recorded pause, as JSON. */
+export const RESPONSE_PAUSE_TRIGGER_VAR = "__fu_response_pause_trigger";
+
+/**
+ * The inbound row that caused the recorded pause, one id per channel.
+ * Recorded on the run when the pause is stamped (inbound path or the
+ * worker backstop), so the backstop can exclude exactly that message when
+ * it looks for a reply during the pause. A row id never changes, so the
+ * exclusion holds no matter when the row itself was inserted; the time
+ * cutoff in responsePauseStartedAtMs is only the fallback for pauses
+ * recorded before this var existed.
+ */
+export type ResponsePauseTrigger = {
+  sms?: string;
+  email?: string;
+};
+
+/** An inbound reply the backstop found since the reply cutoff. */
+export type FoundHumanReply = {
+  channel: "sms" | "email";
+  id: string;
+};
+
+/** The recorded pause trigger, {} when none is recorded or it is junk. */
+export function readResponsePauseTrigger(vars: Record<string, unknown>): ResponsePauseTrigger {
+  const raw = vars[RESPONSE_PAUSE_TRIGGER_VAR];
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: ResponsePauseTrigger = {};
+    const sms = (parsed as { sms?: unknown }).sms;
+    const email = (parsed as { email?: unknown }).email;
+    if (typeof sms === "string" && sms) out.sms = sms;
+    if (typeof email === "string" && email) out.email = email;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Record the inbound row that caused the pause, keeping the other
+ * channel's trigger (one pause, one trigger per channel; a later reply on
+ * the other channel extends the same pause with its own trigger).
+ */
+export function writeResponsePauseTrigger(
+  vars: Record<string, unknown>,
+  channel: "sms" | "email",
+  id: string
+): void {
+  if (!id) return;
+  const next = readResponsePauseTrigger(vars);
+  next[channel] = id;
+  vars[RESPONSE_PAUSE_TRIGGER_VAR] = JSON.stringify(next);
+}
+
+// Minimal structural client (matches the _shared convention): only the query
+// shapes this module uses, so both the edge runtime client and test fakes fit.
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
+/**
+ * The newest inbound reply from this lead since `anchorMs`, if any. The
+ * reply that opened the recorded pause is excluded by its row id (the
+ * pause trigger recorded on the run): its row may have been inserted after
+ * the pause was stamped, so a created_at cutoff alone cannot tell it from
+ * a genuinely new reply. Without a recorded trigger the time cutoff is the
+ * only guard, and a late insert still counts (the pre-trigger behavior).
+ * Returns the found row's channel and id so the caller can record it as
+ * the trigger when it stamps a new pause from this reply.
+ */
+export async function followUpHumanReplied(
+  supabase: AnyClient,
+  businessId: string,
+  dial: string | null,
+  email: string,
+  anchorMs: number,
+  trigger: ResponsePauseTrigger = {}
+): Promise<FoundHumanReply | null> {
+  const sinceIso = new Date(anchorMs).toISOString();
+  if (dial) {
+    // The trigger row is excluded by id: it may have been inserted after
+    // the pause was stamped, so its created_at alone cannot tell it from
+    // a genuinely new reply. Without a recorded trigger the time cutoff
+    // above is the only guard.
+    let smsQuery = supabase
+      .from("sms_inbound_jobs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("customer_e164", dial)
+      .gt("created_at", sinceIso);
+    if (trigger.sms) smsQuery = smsQuery.neq("id", trigger.sms);
+    const { data, error } = await smsQuery.limit(1);
+    if (error) throw new Error(`follow-up reply lookup: ${error.message}`);
+    const row = ((data ?? []) as Array<{ id?: unknown }>)[0];
+    if (row && typeof row.id === "string" && row.id) return { channel: "sms", id: row.id };
+  }
+  if (email) {
+    // email_log is purged from central for a vps tenant. A reply weeks into
+    // this series only exists on their box. A box failure throws so the run
+    // retries instead of texting someone who already answered.
+    if (await edgeIsVpsReadMode(supabase, businessId)) {
+      const rows = await edgeReadMovedRows<{ id: string }>(supabase, businessId, {
+        table: "email_log",
+        columns: ["id"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "inbound" },
+          { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
+          { column: "created_at", op: "gt", value: sinceIso },
+          ...(trigger.email
+            ? [{ column: "id", op: "neq" as const, value: trigger.email }]
+            : [])
+        ],
+        limit: 1
+      });
+      const row = rows[0];
+      if (row && typeof row.id === "string" && row.id) return { channel: "email", id: row.id };
+    } else {
+      let emailQuery = supabase
+        .from("email_log")
+        .select("id")
+        .eq("business_id", businessId)
+        .eq("direction", "inbound")
+        .ilike("from_email", emailIlikePattern(email))
+        .gt("created_at", sinceIso);
+      if (trigger.email) emailQuery = emailQuery.neq("id", trigger.email);
+      const { data, error } = await emailQuery.limit(1);
+      if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
+      const row = ((data ?? []) as Array<{ id?: unknown }>)[0];
+      if (row && typeof row.id === "string" && row.id) return { channel: "email", id: row.id };
+    }
+  }
+  return null;
+}
+
+/**
+ * UTC millis the recorded response pause started, 0 when no pause is
+ * recorded or the days are invalid. The pause end minus its length is the
+ * start: the inbound write stamps the end from the reply's arrival, so a
+ * reply that arrived during the pause falls after the start. The reply
+ * that opened the pause is excluded by its recorded trigger id (see
+ * followUpHumanReplied); this cutoff is the fallback for pauses recorded
+ * before a trigger was kept, where the opening reply was inserted just
+ * before the inbound write ran and falls before the start.
+ */
+export function responsePauseStartedAtMs(
+  recordedPauseUntilMs: number,
+  pauseDays: number | null
+): number {
+  if (!recordedPauseUntilMs || pauseDays === null) return 0;
+  return recordedPauseUntilMs - pauseDays * RESPONSE_PAUSE_DAY_MS;
+}
+
+/**
+ * Validated pause days from a flow options object, or null when the option
+ * is unset or malformed. The schema caps days at 1..30 at save time; a row
+ * that predates the option (or was written by hand) must never pause.
+ */
+export function pauseOnResponseDays(options: unknown): number | null {
+  const raw = (options as { pauseOnResponse?: unknown } | null | undefined)?.pauseOnResponse;
+  if (!raw || typeof raw !== "object") return null;
+  const days = (raw as { days?: unknown }).days;
+  if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30) return null;
+  return days;
 }
 
 function stateKey(stepId: string, suffix: string): string {
@@ -537,7 +745,7 @@ function emailHold(state: CadenceRuntimeState, nowMs: number): { blocked: boolea
 }
 
 function defer(
-  reason: "quiet" | "gap" | "next_touch",
+  reason: "quiet" | "gap" | "next_touch" | "paused",
   resumeAtMs: number,
   state: CadenceRuntimeState
 ): CadenceDecision {
@@ -552,9 +760,16 @@ export function decideFollowUp(input: {
   const { cadence, facts } = input;
   const state: CadenceRuntimeState = { ...input.state };
   if (facts.connected) return { action: "done", reason: "connected", state };
-  if (facts.humanReplied) return { action: "done", reason: "human_replied", state };
   if (facts.optedOut) return { action: "done", reason: "opted_out", state };
   if (!facts.hasPhone && !facts.hasEmail) return { action: "done", reason: "no_channel", state };
+
+  // A live response pause beats the reply check below: the reply that
+  // caused this pause must defer the sequence, not end it. The pause end
+  // is pushed out of quiet hours, so the resume never lands overnight.
+  if (facts.nowMs < facts.pausedUntilMs) {
+    return defer("paused", pushOutOfQuiet(cadence, facts.pausedUntilMs), state);
+  }
+  if (facts.humanReplied) return { action: "done", reason: "human_replied", state };
 
   if (!state.anchorMs) state.anchorMs = facts.nowMs;
   const quiet = quietResumeAt(cadence, facts.nowMs);
@@ -670,7 +885,7 @@ export function continueAfterCadenceSend(input: {
   | { kind: "finish"; reason: string; state: CadenceRuntimeState }
   | {
       kind: "defer";
-      reason: "quiet" | "gap" | "next_touch" | "burst";
+      reason: "quiet" | "gap" | "next_touch" | "burst" | "paused";
       resumeAtMs: number;
       state: CadenceRuntimeState;
     } {

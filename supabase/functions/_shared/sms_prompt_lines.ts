@@ -402,3 +402,20 @@ export const US_SPELLING_PROMPT_LINE =
   "The same goes for other British spellings: write canceled, scheduling, " +
   "organize, recognize, apologize, neighbor, center, favorite, and " +
   "traveling.";
+
+/**
+ * Signup next step: when the business saved a signup link on its lead
+ * follow-up cadence, a lead asking what the business does (or how to get
+ * started) gets an answer that points at the signup link as the next step,
+ * instead of an answer with nowhere to go. Null when no link is saved, so
+ * the preamble stays byte-identical for every other tenant.
+ */
+export function signupNextStepLine(signupUrl: string | null | undefined): string | null {
+  const link = (signupUrl ?? "").trim();
+  if (!link) return null;
+  return (
+    "Next step: when the texter asks what this business does, or how to get " +
+    "started, answer from what you know and point them at the signup link as " +
+    `the next step: ${link}. Do not paste the link on an unrelated turn.`
+  );
+}

@@ -3542,3 +3542,18 @@ describe("planStep: public lead source name on lead-facing copy", () => {
     );
   });
 });
+
+describe("followUpCadenceStep: the reply cutoff is the pause start, not the pause end", () => {
+  it("passes the pause start to followUpHumanReplied", async () => {
+    // Bugbot: the backstop used the pause end as the reply cutoff, so a
+    // reply that arrived during the pause was invisible when the inbound
+    // extension missed, and the next touch went out at the wake.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+    expect(body).toContain("Math.max(prior.anchorMs, pauseStartedAtMs)");
+    expect(body).not.toContain("Math.max(prior.anchorMs, recordedPauseUntilMs)");
+  });
+});

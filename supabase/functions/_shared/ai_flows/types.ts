@@ -1848,6 +1848,18 @@ export type AiFlowOptions = {
    */
   stopOnResponse?: boolean;
   /**
+   * GHL "pause on response": when set, an inbound SMS or email from the
+   * lead PAUSES their pending runs of this flow for `days` days instead of
+   * canceling them: the run is parked until the pause ends (a reply during
+   * the pause extends it), then the follow-up cadence resumes at the next
+   * pending step. Only a signup/conversion goal (or STOP/opt-out) ends the
+   * sequence. Applied by telnyx-sms-inbound and the email inbound path via
+   * response_stop.ts, and honored by the follow-up cadence step. Never
+   * combined with stopOnResponse or a "replied" goal (rejected at save).
+   * Default off.
+   */
+  pauseOnResponse?: { days: number };
+  /**
    * GHL "allow re-entry": when EXPLICITLY false, a contact who already has a
    * run of this flow (any status, test runs excluded) is not enrolled again.
    * Enforced best-effort at the lead-keyed enqueue sites (inbound SMS

@@ -664,6 +664,40 @@ describe("goal step (GHL-style Goal Events)", () => {
     // And a replied goal without stopOnResponse stays valid.
     expect(validateDefinitionSemantics(aiFlowDefinitionSchema.parse(flow))).toEqual([]);
   });
+
+  it("rejects a replied goal on a pauseOnResponse flow, and a flow that both stops and pauses", () => {
+    const flow = goalFlow({
+      id: "g1",
+      type: "goal",
+      label: "Answered",
+      events: [{ kind: "replied" }]
+    }) as Record<string, unknown>;
+    const issues = validateDefinitionSemantics(
+      aiFlowDefinitionSchema.parse({ ...flow, options: { pauseOnResponse: { days: 5 } } })
+    );
+    expect(issues.some((i) => i.includes("pause when the contact replies"))).toBe(true);
+
+    const both = validateDefinitionSemantics(
+      aiFlowDefinitionSchema.parse({
+        ...flow,
+        options: { stopOnResponse: true, pauseOnResponse: { days: 5 } }
+      })
+    );
+    expect(both.some((i) => i.includes("both stops and pauses"))).toBe(true);
+
+    // A NON-replied goal (signup/booked) coexists with pauseOnResponse fine.
+    const booked = goalFlow({
+      id: "g1",
+      type: "goal",
+      label: "Booked",
+      events: [{ kind: "appointment_booked" }, { kind: "tag_added", tag: "Signed up" }]
+    }) as Record<string, unknown>;
+    expect(
+      validateDefinitionSemantics(
+        aiFlowDefinitionSchema.parse({ ...booked, options: { pauseOnResponse: { days: 5 } } })
+      )
+    ).toEqual([]);
+  });
 });
 
 describe("flow options: stopOnResponse / allowReentry / dedupeLeadRuns", () => {
@@ -677,6 +711,30 @@ describe("flow options: stopOnResponse / allowReentry / dedupeLeadRuns", () => {
     expect(def.options?.stopOnResponse).toBe(true);
     expect(def.options?.allowReentry).toBe(false);
     expect(def.options?.dedupeLeadRuns).toBe(true);
+  });
+
+  it("round-trips pauseOnResponse and rejects out-of-range days at the shape layer", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [{ id: "s1", type: "send_sms", to: "{{trigger.from}}", body: "hi" }],
+      options: { pauseOnResponse: { days: 5 } }
+    });
+    expect(def.options?.pauseOnResponse).toEqual({ days: 5 });
+    const base = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [{ id: "s1", type: "send_sms", to: "{{trigger.from}}", body: "hi" }]
+    };
+    expect(() =>
+      parseAiFlowDefinition({ ...base, options: { pauseOnResponse: { days: 0 } } })
+    ).toThrow(AiFlowValidationError);
+    expect(() =>
+      parseAiFlowDefinition({ ...base, options: { pauseOnResponse: { days: 31 } } })
+    ).toThrow(AiFlowValidationError);
+    expect(() =>
+      parseAiFlowDefinition({ ...base, options: { pauseOnResponse: { days: 2.5 } } })
+    ).toThrow(AiFlowValidationError);
   });
 
   it("both stay optional (omitted options parse unchanged)", () => {
