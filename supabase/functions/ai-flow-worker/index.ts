@@ -342,6 +342,7 @@ import {
   type FoundHumanReply,
   type LeadFollowUpCadence
 } from "../_shared/follow_up_cadence.ts";
+import { edgeIsVpsReadMode, edgeReadMovedRows } from "../_shared/residency.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
   isContactDoNotContact
