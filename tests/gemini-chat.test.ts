@@ -297,6 +297,27 @@ describe("buildFunctionResponseContent", () => {
       echoedResult(buildFunctionResponseContent([{ name: "t", response: cyclic }]))
     ).toEqual({ ok: true });
   });
+
+  it("covers the defensive guards: cyclic arrays, class instances, null-prototype objects", () => {
+    const cyclicArr: unknown[] = [];
+    cyclicArr.push(cyclicArr);
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: cyclicArr }]))
+    ).toEqual([undefined]);
+
+    const when = new Date("2026-11-18T12:14:00.000Z");
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: { at: when } }]))
+    ).toEqual({ at: when });
+
+    const bare = Object.assign(Object.create(null) as Record<string, unknown>, {
+      $ref: "#/x",
+      keep: 1
+    });
+    expect(
+      echoedResult(buildFunctionResponseContent([{ name: "t", response: bare }]))
+    ).toEqual({ keep: 1 });
+  });
 });
 
 describe("geminiChatStep thinking-level rejection retry", () => {
