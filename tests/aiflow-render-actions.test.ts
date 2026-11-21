@@ -24,6 +24,7 @@ import {
   formatForEachWaitNote,
   FOREACH_LINK_STEADY_MS,
   FOREACH_LINK_STEADY_POLL_MS,
+  FOREACH_LIST_WAIT_SLACK_MS,
   FOREACH_LIST_WAIT_REDEPLOY_NOTE,
   optionalTargetPresent,
   CLICK_TEXT_APPEAR_MS,
@@ -897,6 +898,7 @@ describe("waitForForEachListSettled", () => {
     counts: number[];
     countThrowsAt?: number;
     failFast?: boolean;
+    earlyReturnMs?: number;
   }) {
     let countCalls = 0;
     const locator = {
@@ -907,7 +909,10 @@ describe("waitForForEachListSettled", () => {
           // A real Playwright timeout consumes the whole budget before
           // throwing, so an empty list is only confirmed empty after the
           // budget passes; sleep it out instead of throwing at once.
-          await new Promise((resolve) => setTimeout(resolve, w.timeout));
+          // earlyReturnMs simulates a wait that returns a few ms before its
+          // timeout (timer granularity): the budget was still consumed.
+          const sleepMs = Math.max(0, w.timeout - (opts.earlyReturnMs ?? 0));
+          await new Promise((resolve) => setTimeout(resolve, sleepMs));
           throw new Error("waiting for locator to be attached");
         }
       },
@@ -944,8 +949,22 @@ describe("waitForForEachListSettled", () => {
     // Bugbot discussion_r4649856064: a full budget with 0 rows confirms an
     // empty list. timedOut is reserved for a list still growing at the
     // deadline, so the sweep finishes as list_drained, not fail_collect.
+    // Budget is hundreds of ms, not tens: a 50ms budget flaked on main
+    // (CI run 44860525692) because a wait returning 1ms early was read as
+    // a timeout instead of a consumed budget.
     const { page } = settledStubPage({ attached: false, counts: [] });
-    const out = await waitForForEachListSettled(page as never, SEL, 50, FAST);
+    const out = await waitForForEachListSettled(page as never, SEL, 300, FAST);
+    expect(out).toMatchObject({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
+  });
+
+  it("a wait that returns a few ms before the deadline is still confirmed empty", async () => {
+    // Post-merge main regression (CI run 44860525692): the old code compared
+    // elapsed time against the remaining budget, two different clocks, so a
+    // wait returning a few ms early labeled a truly empty list a timeout.
+    // Classification is against the deadline with slack: the budget was
+    // consumed, so the list is confirmed empty.
+    const { page } = settledStubPage({ attached: false, counts: [], earlyReturnMs: 3 });
+    const out = await waitForForEachListSettled(page as never, SEL, 300, FAST);
     expect(out).toMatchObject({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
   });
 
@@ -976,6 +995,11 @@ describe("waitForForEachListSettled", () => {
     expect(FOREACH_LINK_STEADY_MS).toBeLessThan(FOREACH_LINK_APPEAR_MS);
     expect(FOREACH_LINK_STEADY_POLL_MS).toBeGreaterThan(0);
     expect(FOREACH_LINK_STEADY_POLL_MS).toBeLessThan(FOREACH_LINK_STEADY_MS);
+    // The early-return slack covers timer granularity (a few ms), so it must
+    // stay far below the overall budget: a wait ending clearly before the
+    // deadline (fail-fast, page error) is still a timeout, not an empty list.
+    expect(FOREACH_LIST_WAIT_SLACK_MS).toBeGreaterThan(0);
+    expect(FOREACH_LIST_WAIT_SLACK_MS).toBeLessThan(FOREACH_LINK_APPEAR_MS);
   });
 });
 
