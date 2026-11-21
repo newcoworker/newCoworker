@@ -6215,6 +6215,8 @@ async function browseActionStepAttempt(
             updated_total: decision.progress.updated,
             remaining: fe.remaining,
             errors: fe.errors,
+            ...(fe.notes ? { notes: fe.notes } : {}),
+            ...(fe.listWait ? { listWait: fe.listWait } : {}),
             finalUrl: parsed.finalUrl,
             ...listDebug
           }
@@ -6265,7 +6267,9 @@ async function browseActionStepAttempt(
               step_index: index,
               passes: decision.passes,
               terminal: decision.terminal,
-              errors: fe.errors
+              errors: fe.errors,
+              ...(fe.notes ? { notes: fe.notes } : {}),
+              ...(fe.listWait ? { listWait: fe.listWait } : {})
             }
           });
         }
