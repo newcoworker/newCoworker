@@ -1110,6 +1110,49 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(ctx.vars.reply_text).toBe(CUSTOMER_CALLED_SENTINEL);
     expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
   });
+
+  it("a run with no vars and a run whose lead phone does not normalize both count as the lead and defer (round 3 coverage: isCallerTheRunsLead fallbacks)", async () => {
+    // CI coverage: the vars-missing fallback (context with no vars key)
+    // and the un-normalizable lead phone (normalizeE164 returns null)
+    // both fail open toward pausing, so the run defers rather than
+    // being left to text a lead mid-call.
+    const partnerFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          { id: "x", type: "extract", outputVar: "lead_phone" },
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    const { db } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
+      {
+        data: [
+          { id: "q1", flow_id: "f1", context: {}, earliest_claim_at: null, revision: 2 },
+          {
+            id: "q2",
+            flow_id: "f1",
+            context: { vars: { lead_phone: "not-a-phone" } },
+            earliest_claim_at: null,
+            revision: 2
+          }
+        ],
+        error: null
+      },
+      { data: [partnerFlow], error: null },
+      { data: [{ id: "q1" }], error: null }, // q1 defer update landed
+      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
+      { data: [], error: null }, // no parked waits
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 2, tagged: true });
+  });
 });
 
 /**
