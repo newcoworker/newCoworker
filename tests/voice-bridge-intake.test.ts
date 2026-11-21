@@ -1939,18 +1939,21 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
 
   it("the non-deterministic voicemail line carries the screening carve-out (c66Vu3G)", () => {
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("CALL SCREENING IS NOT A MAILBOX");
+    // Round 6 inlined the behavior in the line itself: the old "follow the
+    // call screening rule instead" dangled on the inbound paths, where the
+    // screening rule never ships.
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
-      "A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, so follow the call screening rule instead"
+      "A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, not a mailbox: say one short identifying sentence, then stay quiet until a real person speaks, and do not call `voicemail_reached` for it, hang up on it, or leave a message with it"
     );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).not.toContain("follow the call screening rule");
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("do not call `voicemail_reached` for it");
     // The no-offer hold rule still stands for real mailboxes.
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
       "Without such an offer, hold music is still a recording"
     );
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
-    // In the assembled unscripted-outbound prompt the screening rule comes
-    // first, so "follow the call screening rule instead" points at a rule
-    // the model has already been given.
+    // In the assembled unscripted-outbound prompt the screening rule still
+    // comes first, ahead of the line that now restates its behavior.
     const instr = intakeSystemInstruction(
       "BA Fitness",
       undefined,
@@ -1967,9 +1970,15 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
     expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
       instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
     );
-    // The deterministic line is unchanged by this round.
+    // The deterministic line carries the same inlined behavior.
     expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).toContain(
       "CALL SCREENING IS NOT A MAILBOX"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).toContain(
+      "say one short identifying sentence, then stay quiet until a real person speaks"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).not.toContain(
+      "follow the call screening rule"
     );
   });
 
@@ -1997,6 +2006,110 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
       "Only a real mailbox greeting on the seller's line is a mailbox"
     );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("report it with `voicemail_reached`");
+  });
+});
+
+/**
+ * #2296 round 6 (NCPO review of a93e76f3): the screening carve-out in both
+ * OUTBOUND lines pointed at "the call screening rule", which only ships on
+ * calls WE place. On the inbound paths the reference dangled: the model was
+ * told to follow a rule it was never given. The behavior is now inlined in
+ * the lines themselves, and the screener and gatekeeper lines ship on the
+ * ivr-gated inbound path too. One failing-first test per brief item.
+ */
+describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => {
+  // The four assembled paths, in the same argument order the bridge passes
+  // them (gemini-telnyx-bridge.ts). hasVoicemailTool is true on every path
+  // that can reach a recording, and hasEndCall is true so the goodbye rule
+  // ships too.
+  function assemblePaths(): Record<string, string> {
+    const base = {
+      business: "BA Fitness",
+      tz: "America/Denver",
+    };
+    return {
+      outbound: intakeSystemInstruction(
+        base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, false
+      ),
+      outboundDeterministic: intakeSystemInstruction(
+        base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, true
+      ),
+      inboundUngated: intakeSystemInstruction(
+        base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, false, undefined, false
+      ),
+      ivrGatedInbound: intakeSystemInstruction(
+        base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, true, undefined, false
+      ),
+    };
+  }
+
+  it("no path dangles 'follow the call screening rule instead'; the behavior is inlined", () => {
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      expect(instr, name).not.toContain("follow the call screening rule");
+      // The behavior itself ships in the OUTBOUND line on every path that
+      // can reach a recording, so the carve-out needs no rule from
+      // elsewhere in the prompt.
+      expect(instr, name).toContain("say one short identifying sentence");
+      expect(instr, name).toContain("stay quiet until a real person speaks");
+      expect(instr, name).toContain(
+        "do not call `voicemail_reached` for it, hang up on it, or leave a message with it"
+      );
+    }
+    // Both constants carry the inlined behavior, not the reference.
+    for (const line of [OUTBOUND_VOICEMAIL_TOOL_LINE, OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC]) {
+      expect(line).not.toContain("follow the call screening rule");
+      expect(line).toContain("CALL SCREENING IS NOT A MAILBOX");
+      expect(line).toContain("say one short identifying sentence");
+    }
+  });
+
+  it("every rule a path's prompt refers to is present in that prompt", () => {
+    // A reference names a rule; the rule's own text must ship on the same
+    // path, or the model is told to follow instructions it was never
+    // given. The table is the whole set of "follow the X rule" references
+    // the assembled intake prompt can contain.
+    const references: Array<{ reference: string; required: string }> = [
+      {
+        reference: "follow the recording rule",
+        required: "Recordings are not people",
+      },
+      {
+        reference: "wrap up as the rest of the prompt requires",
+        required: "Only end the call once the conversation is genuinely over",
+      },
+      {
+        reference: "follow the call screening rule",
+        required: "say one short identifying sentence",
+      },
+    ];
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      for (const { reference, required } of references) {
+        if (instr.includes(reference)) {
+          expect(instr, `${name}: "${reference}" needs "${required}"`).toContain(required);
+        }
+      }
+    }
+  });
+
+  it("the ivr-gated inbound prompt ships the screener and gatekeeper lines, not Apple screening", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr).toContain(gatekeeperLine("BA Fitness", true));
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+    // The screening rules land before the voicemail rule they narrow, as
+    // on the outbound paths.
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    expect(instr.indexOf(gatekeeperLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    // The transfer menu line still ships on this path.
+    expect(instr).toContain(TRANSFER_PARTNER_MENU_LINE);
+    // The plain inbound path still does not carry the outbound lines: only
+    // the ivr gate opens them.
+    expect(assemblePaths().inboundUngated).not.toContain(roboticScreenerLine("BA Fitness", true));
+    expect(assemblePaths().inboundUngated).not.toContain(gatekeeperLine("BA Fitness", true));
   });
 });
 
