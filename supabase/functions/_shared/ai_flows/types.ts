@@ -1859,7 +1859,8 @@ export type FlowStep =
        * Park and wake again for each touch on the business follow-up
        * schedule. Stops when the lead replies, opts out, or the schedule
        * ends. "stored" (the default) reads business_configs. "inline" carries
-       * the schedule on the step.
+       * the schedule on the step. A schedule with mode "nurture" repeats
+       * its message pool until a stop condition instead of ending.
        */
       type: "follow_up_cadence";
       source?: "stored" | "inline";

@@ -1,0 +1,752 @@
+import { describe, expect, it } from "vitest";
+import {
+  aiFlowDefinitionSchema,
+  parseAiFlowDefinition,
+  validateDefinitionSemantics,
+  type AiFlowDefinition,
+  type FlowStep
+} from "@/lib/ai-flows/schema";
+import {
+  cadenceIdempotencySuffix,
+  cadenceProblems,
+  classifyCadenceReply,
+  continueAfterCadenceSend,
+  decideFollowUp,
+  emptyCadenceState,
+  parseLeadFollowUpCadence,
+  readCadenceState,
+  writeCadenceState,
+  type CadenceFacts,
+  type CadenceRuntimeState,
+  type LeadFollowUpCadence,
+  type NurtureConfig
+} from "../supabase/functions/_shared/follow_up_cadence";
+
+const ANCHOR = Date.parse("2026-06-15T22:00:00.000Z");
+
+const QUIET = { timezone: "America/Phoenix", resumeAt: "08:00", noSendAfter: "20:00" };
+
+function messages() {
+  return [
+    {
+      channel: "sms" as const,
+      smsBody: "Hi {{vars.lead_first_name}}, still thinking about selling? Reply here any time.",
+      emailSubject: "Still thinking it over?",
+      emailBody:
+        "Hi {{vars.lead_first_name}},\n\nStill thinking about selling? Reply to this email and say stop, and I will not contact you again."
+    },
+    {
+      channel: "email" as const,
+      smsBody: "Hi {{vars.lead_first_name}}, a quick note from Amy about your home.",
+      emailSubject: "A quick note about your home",
+      emailBody:
+        "Hi {{vars.lead_first_name}},\n\nA quick note from Amy about your home. Reply to this email and say stop, and I will not contact you again."
+    },
+    {
+      channel: "sms" as const,
+      smsBody:
+        "Hi {{vars.lead_first_name}}, homes like yours are moving fast. Want an updated value?",
+      emailSubject: "Your updated home value",
+      emailBody:
+        "Hi {{vars.lead_first_name}},\n\nWant an updated value for your home? Reply to this email and say stop, and I will not contact you again."
+    }
+  ];
+}
+
+function nurtureCadence(
+  over: Partial<LeadFollowUpCadence> = {},
+  nurtureOver: Partial<NurtureConfig> = {}
+): LeadFollowUpCadence {
+  return {
+    version: 1,
+    preset: "decay_until_stop",
+    quietHours: QUIET,
+    smsAtAnchor: true,
+    openingEmail: null,
+    touches: [],
+    mode: "nurture",
+    nurture: {
+      intervalDays: 14,
+      messages: messages(),
+      ...nurtureOver
+    },
+    ...over
+  };
+}
+
+function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
+  return {
+    nowMs: ANCHOR,
+    hasPhone: true,
+    hasEmail: true,
+    connected: false,
+    humanReplied: false,
+    optedOut: false,
+    leadName: "Sam",
+    pausedUntilMs: 0,
+    booked: false,
+    contactTags: [],
+    contactOwner: "",
+    neverAutoFollowUp: false,
+    notInterested: false,
+    pauseDays: 5,
+    ...over
+  };
+}
+
+function state(over: Partial<CadenceRuntimeState> = {}): CadenceRuntimeState {
+  return { ...emptyCadenceState(), ...over };
+}
+
+/** Drive the series forward, returning each sent body in order. */
+function sendBodies(
+  cadence: LeadFollowUpCadence,
+  count: number,
+  start: CadenceRuntimeState = state({ anchorMs: ANCHOR })
+): { bodies: string[]; end: CadenceRuntimeState } {
+  const bodies: string[] = [];
+  let current = start;
+  let nowMs = ANCHOR;
+  for (let i = 0; i < count; i += 1) {
+    const decision = decideFollowUp({ cadence, state: current, facts: facts({ nowMs }) });
+    if (decision.action === "defer") {
+      nowMs = decision.resumeAtMs;
+      i -= 1;
+      continue;
+    }
+    if (decision.action !== "send_sms" && decision.action !== "send_email") {
+      throw new Error(`expected a send, got ${decision.action}`);
+    }
+    bodies.push(decision.body);
+    current = decision.state;
+    nowMs =
+      Math.max(current.lastSmsMs ?? 0, current.lastEmailMs ?? 0) +
+      (cadence.nurture?.intervalDays ?? 14) * 24 * 60 * 60_000;
+  }
+  return { bodies, end: current };
+}
+
+describe("nurture validation", () => {
+  it("accepts a 7 to 90 day interval with a rotating pool", () => {
+    expect(cadenceProblems(nurtureCadence())).toEqual([]);
+    expect(cadenceProblems(nurtureCadence({}, { intervalDays: 7 }))).toEqual([]);
+    expect(cadenceProblems(nurtureCadence({}, { intervalDays: 90 }))).toEqual([]);
+    expect(parseLeadFollowUpCadence(nurtureCadence())).not.toBeNull();
+  });
+
+  it("rejects a bad interval, a pool that cannot rotate, and bad options", () => {
+    const problems = (c: LeadFollowUpCadence) => cadenceProblems(c).join(" ");
+    expect(problems(nurtureCadence({}, { intervalDays: 6 }))).toMatch(/7 to 90/);
+    expect(problems(nurtureCadence({}, { intervalDays: 91 }))).toMatch(/7 to 90/);
+    expect(problems(nurtureCadence({}, { intervalDays: 7.5 }))).toMatch(/7 to 90/);
+    expect(problems(nurtureCadence({}, { messages: messages().slice(0, 1) }))).toMatch(
+      /at least 2/
+    );
+    expect(
+      problems(nurtureCadence({}, { messages: Array.from({ length: 31 }, (_, i) => ({ ...messages()[0], smsBody: `Pool text ${i}` })) }))
+    ).toMatch(/more than 30/);
+    expect(problems(nurtureCadence({}, { pauseDays: 0 }))).toMatch(/1 to 30/);
+    expect(problems(nurtureCadence({}, { pauseDays: 31 }))).toMatch(/1 to 30/);
+    expect(problems(nurtureCadence({}, { stopTags: [""] }))).toMatch(/tag names/);
+    expect(problems(nurtureCadence({}, { nurtureTag: "  " }))).toMatch(/tag name/);
+    expect(problems(nurtureCadence({ nurture: undefined }))).toMatch(/interval and message pool/);
+  });
+
+  it("rejects a repeated text and a dash in the pool copy", () => {
+    const dup = messages();
+    dup[2] = { ...dup[2], smsBody: dup[0].smsBody };
+    expect(cadenceProblems(nurtureCadence({}, { messages: dup })).join(" ")).toMatch(
+      /must not repeat/
+    );
+    const dashed = messages();
+    dashed[1] = { ...dashed[1], emailBody: dashed[1].emailBody.replace("Amy", "Amy \u2014") };
+    expect(cadenceProblems(nurtureCadence({}, { messages: dashed })).join(" ")).toMatch(/dash/);
+  });
+
+  it("rejects fixed touches on a nurture schedule, and keeps the caps on a finite one", () => {
+    expect(
+      cadenceProblems(nurtureCadence({ touches: [{ delayMinutes: 180, channel: "sms", smsBody: "x", emailSubject: "s", emailBody: "e" }] })).join(" ")
+    ).toMatch(/no fixed touches/);
+    const finite = nurtureCadence({ mode: undefined, nurture: undefined });
+    expect(cadenceProblems({ ...finite, touches: [] }).join(" ")).toMatch(/at least one touch/);
+  });
+
+  it("lifts the 14-day gap cap only in nurture mode", () => {
+    const finite = {
+      version: 1 as const,
+      preset: "decay_until_stop" as const,
+      quietHours: QUIET,
+      smsAtAnchor: true,
+      openingEmail: null,
+      touches: [
+        { delayMinutes: 180, channel: "sms" as const, smsBody: "First.", emailSubject: "First", emailBody: "First. Reply to this email and say stop." },
+        { delayMinutes: 180 + 30 * 24 * 60, channel: "email" as const, smsBody: "Second.", emailSubject: "Second", emailBody: "Second. Reply to this email and say stop." }
+      ]
+    };
+    expect(cadenceProblems(finite).join(" ")).toMatch(/14 days/);
+    expect(cadenceProblems(nurtureCadence({}, { intervalDays: 90 }))).toEqual([]);
+  });
+});
+
+describe("nurture rotation", () => {
+  const cadence = nurtureCadence();
+
+  it("rotates the pool and never repeats the previous body", () => {
+    const { bodies, end } = sendBodies(cadence, 7);
+    expect(bodies).toHaveLength(7);
+    for (let i = 1; i < bodies.length; i += 1) {
+      expect(bodies[i]).not.toBe(bodies[i - 1]);
+    }
+    expect(bodies[0]).toContain("still thinking about selling");
+    expect(bodies[1]).toContain("A quick note from Amy");
+    expect(bodies[2]).toContain("moving fast");
+    expect(bodies[3]).toBe(bodies[0]);
+    expect(end.rotation).toBe(7);
+    expect(end.index).toBe(0);
+  });
+
+  it("keys each send off its rotation, so retries reuse a key no other send uses", () => {
+    const { end } = sendBodies(cadence, 3);
+    expect(end.rotation).toBe(3);
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 })
+    });
+    if (first.action !== "send_sms") throw new Error("expected the first send");
+    expect(cadenceIdempotencySuffix(state({ anchorMs: ANCHOR }), first)).toBe("n0");
+    const second = decideFollowUp({
+      cadence,
+      state: first.state,
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 + 14 * 24 * 60 * 60_000 })
+    });
+    if (second.action !== "send_email") throw new Error("expected the second send");
+    expect(cadenceIdempotencySuffix(first.state, second)).toBe("n1");
+  });
+
+  it("sends the first message three hours after the anchor, then one interval later", () => {
+    const early = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 60 * 60_000 })
+    });
+    expect(early).toMatchObject({ action: "defer", reason: "next_touch" });
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 })
+    });
+    expect(first.action).toBe("send_sms");
+    if (first.action !== "send_sms") return;
+    const tooSoon = decideFollowUp({
+      cadence,
+      state: first.state,
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 + 60_000 })
+    });
+    expect(tooSoon).toMatchObject({
+      action: "defer",
+      reason: "next_touch",
+      resumeAtMs: ANCHOR + 180 * 60_000 + 14 * 24 * 60 * 60_000
+    });
+  });
+
+  it("falls back to the other channel when the lead has only one", () => {
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ hasPhone: false, nowMs: ANCHOR + 180 * 60_000 })
+    });
+    expect(first.action).toBe("send_email");
+    if (first.action !== "send_email") return;
+    expect(first.body).toContain("Still thinking about selling");
+    expect(first.state.rotation).toBe(1);
+  });
+
+  it("emails an email-only lead the opening email first, without advancing the pool", () => {
+    const opening = {
+      subject: "A note from Amy",
+      body: "Hi {{vars.lead_first_name}},\n\nA note from Amy. Reply to this email and say stop, and I will not contact you again."
+    };
+    const withOpening = nurtureCadence({ openingEmail: opening });
+    const first = decideFollowUp({
+      cadence: withOpening,
+      state: state(),
+      facts: facts({ hasPhone: false })
+    });
+    expect(first.action).toBe("send_email");
+    if (first.action !== "send_email") return;
+    expect(first.body).toContain("A note from Amy");
+    expect(first.state.openingEmailSent).toBe(true);
+    expect(first.state.rotation).toBe(0);
+  });
+
+  it("defers a due touch out of quiet hours", () => {
+    const anchor = Date.parse("2026-06-16T02:00:00.000Z");
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor }),
+      facts: facts({ nowMs: anchor })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "next_touch",
+      resumeAtMs: Date.parse("2026-06-16T15:00:00.000Z")
+    });
+  });
+
+  it("keeps the pool rotating after a flow edit, by step id", () => {
+    const { bodies, end } = sendBodies(cadence, 5);
+    expect(bodies[4]).toContain("A quick note from Amy");
+    const edited = nurtureCadence(
+      {},
+      {
+        intervalDays: 7,
+        messages: [
+          {
+            channel: "sms",
+            smsBody: "Hi {{vars.lead_first_name}}, new month, new check-in on your home.",
+            emailSubject: "Monthly check-in",
+            emailBody:
+              "Hi {{vars.lead_first_name}},\n\nMonthly check-in. Reply to this email and say stop, and I will not contact you again."
+          },
+          {
+            channel: "sms",
+            smsBody: "Hi {{vars.lead_first_name}}, still here when you are ready to talk.",
+            emailSubject: "Still here",
+            emailBody:
+              "Hi {{vars.lead_first_name}},\n\nStill here. Reply to this email and say stop, and I will not contact you again."
+          }
+        ]
+      }
+    );
+    const lastTouchMs = Math.max(end.lastSmsMs ?? 0, end.lastEmailMs ?? 0);
+    const resumed = decideFollowUp({
+      cadence: edited,
+      state: end,
+      facts: facts({ nowMs: lastTouchMs + 7 * 24 * 60 * 60_000 })
+    });
+    expect(resumed.action).toBe("send_sms");
+    if (resumed.action !== "send_sms") return;
+    expect(resumed.body).toContain("still here when you are ready");
+    expect(resumed.body).not.toBe(bodies[4]);
+    expect(resumed.state.rotation).toBe(6);
+  });
+});
+
+describe("nurture stop conditions", () => {
+  const cadence = nurtureCadence({}, { nurtureTag: "Nurture" });
+  const sent = state({
+    anchorMs: ANCHOR,
+    rotation: 2,
+    smsCount: 1,
+    lastSmsMs: ANCHOR + 180 * 60_000,
+    lastEmailMs: ANCHOR + 180 * 60_000 + 14 * 24 * 60 * 60_000,
+    nurtureOwner: "",
+    nurtureTagPresent: true
+  });
+
+  it("ends as converted on a booking, a stop tag, or a claim after entry", () => {
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ booked: true }) })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ contactTags: ["Booked"] }) })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ contactTags: ["listed"] }) })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sent,
+        facts: facts({ contactTags: ["Nurture"], contactOwner: "member-1" })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    expect(
+      decideFollowUp({
+        cadence: nurtureCadence({}, { stopTags: ["Sold"] }),
+        state: sent,
+        facts: facts({ contactTags: ["Sold"] })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+  });
+
+  it("does not end on a tag or an owner that was already there at entry", () => {
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sent,
+        facts: facts({ contactTags: ["Nurture"], contactOwner: "" })
+      }).action
+    ).not.toBe("done");
+    expect(
+      decideFollowUp({
+        cadence,
+        state: { ...sent, nurtureOwner: "member-1" },
+        facts: facts({ contactTags: ["Nurture"], contactOwner: "member-1" })
+      }).action
+    ).not.toBe("done");
+    expect(
+      decideFollowUp({
+        cadence: nurtureCadence({}, { stopTags: ["Sold"] }),
+        state: sent,
+        facts: facts({ contactTags: ["Booked"] })
+      }).action
+    ).not.toBe("done");
+  });
+
+  it("ends when the owner removes the nurture tag, and only then", () => {
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ contactTags: [] }) })
+    ).toMatchObject({ action: "done", reason: "nurture_tag_removed" });
+    const neverHadIt = { ...sent, nurtureTagPresent: false };
+    expect(
+      decideFollowUp({ cadence, state: neverHadIt, facts: facts({ contactTags: [] }) }).action
+    ).not.toBe("done");
+    const unknown = { ...sent, nurtureTagPresent: null, nurtureOwner: null };
+    expect(
+      decideFollowUp({
+        cadence,
+        state: unknown,
+        facts: facts({ contactTags: null, contactOwner: null })
+      }).action
+    ).not.toBe("done");
+  });
+
+  it("ends on never_auto_follow_up, a not-interested reply, or an opt-out mid-series", () => {
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ neverAutoFollowUp: true }) })
+    ).toMatchObject({ action: "done", reason: "never_auto_follow_up" });
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ notInterested: true }) })
+    ).toMatchObject({ action: "done", reason: "not_interested" });
+    expect(
+      decideFollowUp({ cadence, state: sent, facts: facts({ optedOut: true }) })
+    ).toMatchObject({ action: "done", reason: "opted_out" });
+  });
+
+  it("ends on not-interested even while a reply pause is active", () => {
+    const paused = facts({
+      nowMs: ANCHOR + 2 * 24 * 60 * 60_000,
+      pausedUntilMs: ANCHOR + 5 * 24 * 60 * 60_000,
+      notInterested: true
+    });
+    expect(decideFollowUp({ cadence, state: sent, facts: paused })).toMatchObject({
+      action: "done",
+      reason: "not_interested"
+    });
+  });
+});
+
+describe("nurture pause on reply", () => {
+  const cadence = nurtureCadence();
+
+  it("pauses five days on a reply, then resumes at the next pool message", () => {
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 })
+    });
+    expect(first.action).toBe("send_sms");
+    if (first.action !== "send_sms") return;
+    const replied = decideFollowUp({
+      cadence,
+      state: first.state,
+      facts: facts({ nowMs: ANCHOR + 2 * 60 * 60_000, humanReplied: true })
+    });
+    expect(replied).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: ANCHOR + 2 * 60 * 60_000 + 5 * 24 * 60 * 60_000
+    });
+    if (replied.action !== "defer") return;
+    expect(replied.state.rotation).toBe(1);
+
+    const pauseEnd = ANCHOR + 2 * 60 * 60_000 + 5 * 24 * 60 * 60_000;
+    const during = decideFollowUp({
+      cadence,
+      state: replied.state,
+      facts: facts({ nowMs: pauseEnd - 60_000, pausedUntilMs: pauseEnd })
+    });
+    expect(during).toMatchObject({ action: "defer", reason: "paused", resumeAtMs: pauseEnd });
+
+    const resumed = decideFollowUp({
+      cadence,
+      state: replied.state,
+      facts: facts({ nowMs: pauseEnd + 14 * 24 * 60 * 60_000, pausedUntilMs: pauseEnd })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain("A quick note from Amy");
+    expect(resumed.state.rotation).toBe(2);
+  });
+
+  it("extends the pause when a reply lands during it", () => {
+    const pauseEnd = ANCHOR + 5 * 24 * 60 * 60_000;
+    const extended = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR, rotation: 1 }),
+      facts: facts({ nowMs: pauseEnd - 60_000, pausedUntilMs: pauseEnd + 5 * 24 * 60 * 60_000 })
+    });
+    expect(extended).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: pauseEnd + 5 * 24 * 60 * 60_000
+    });
+  });
+
+  it("uses the flow pause days when one is set, and the nurture pause days otherwise", () => {
+    const withFlowPause = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 60_000, humanReplied: true, pauseDays: 2 })
+    });
+    expect(withFlowPause).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: ANCHOR + 60_000 + 2 * 24 * 60 * 60_000
+    });
+    const withNurturePause = decideFollowUp({
+      cadence: nurtureCadence({}, { pauseDays: 10 }),
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 60_000, humanReplied: true, pauseDays: null })
+    });
+    expect(withNurturePause).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: ANCHOR + 60_000 + 10 * 24 * 60 * 60_000
+    });
+  });
+});
+
+describe("classifyCadenceReply", () => {
+  it.each([
+    ["not interested", "not_interested"],
+    ["Not interested.", "not_interested"],
+    ["Hi, not interested", "not_interested"],
+    ["not interested in selling", "not_interested"],
+    ["not interested in listing right now", "not_interested"],
+    ["No thanks", "not_interested"],
+    ["no thank you!", "not_interested"],
+    ["Not looking, thanks", "not_interested"],
+    ["please remove me", "not_interested"],
+    ["STOP", "not_interested"],
+    ["leave me alone", "not_interested"],
+    ["do not contact me", "not_interested"],
+    ["not interested, remove me", "not_interested"]
+  ])("reads %p as not interested", (text, expected) => {
+    expect(classifyCadenceReply(text)).toBe(expected);
+  });
+
+  it.each([
+    ["not interested in the 2-bed but tell me about the 3-bed", "other"],
+    ["not interested?", "other"],
+    ["Not interested, when can we talk?", "other"],
+    ["not interested, call me in 6 months", "other"],
+    ["stop by the office tomorrow", "other"],
+    ["Sounds good, when can we talk?", "other"],
+    ["Yes, I am interested", "other"],
+    ["What is the price?", "other"],
+    ["", "other"],
+    ["   ", "other"]
+  ])("reads %p as something else", (text, expected) => {
+    expect(classifyCadenceReply(text)).toBe(expected);
+  });
+});
+
+describe("nurture runtime state", () => {
+  it("round-trips rotation and the entry snapshot, and ignores junk", () => {
+    const vars: Record<string, string> = {};
+    writeCadenceState(vars, "s_nurture", {
+      ...emptyCadenceState(),
+      anchorMs: ANCHOR,
+      rotation: 5,
+      nurtureOwner: "member-1",
+      nurtureTagPresent: true
+    });
+    expect(readCadenceState(vars, "s_nurture")).toMatchObject({
+      anchorMs: ANCHOR,
+      rotation: 5,
+      nurtureOwner: "member-1",
+      nurtureTagPresent: true
+    });
+    expect(
+      readCadenceState(
+        { __fu_s_nurture_rotation: "nope", __fu_s_nurture_nurture_tag: "maybe" },
+        "s_nurture"
+      )
+    ).toMatchObject({ rotation: 0, nurtureOwner: null, nurtureTagPresent: null });
+  });
+
+  it("stamps the entry snapshot on the first read contact, and keeps it after", () => {
+    const cadence = nurtureCadence({}, { nurtureTag: "Nurture" });
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({
+        nowMs: ANCHOR + 180 * 60_000,
+        contactTags: ["Nurture"],
+        contactOwner: ""
+      })
+    });
+    expect(first.action).toBe("send_sms");
+    if (first.action !== "send_sms") return;
+    expect(first.state.nurtureOwner).toBe("");
+    expect(first.state.nurtureTagPresent).toBe(true);
+    const later = decideFollowUp({
+      cadence,
+      state: first.state,
+      facts: facts({
+        nowMs: ANCHOR + 180 * 60_000,
+        contactTags: [],
+        contactOwner: "member-1"
+      })
+    });
+    expect(later).toMatchObject({ action: "done", reason: "converted" });
+  });
+});
+
+describe("nurture long run", () => {
+  it("stays one parked run with bounded vars over 24 months", () => {
+    const cadence = nurtureCadence({}, { intervalDays: 7, nurtureTag: "Nurture" });
+    const stepId = "s_nurture";
+    const vars: Record<string, string> = {};
+    let current = state({ anchorMs: ANCHOR });
+    let nowMs = ANCHOR;
+    const endMs = ANCHOR + 730 * 24 * 60 * 60_000;
+    const bodies: string[] = [];
+    let keySets: Array<Set<string>> = [];
+    let guard = 0;
+    while (nowMs < endMs && guard < 1000) {
+      guard += 1;
+      const decision = decideFollowUp({
+        cadence,
+        state: current,
+        facts: facts({ nowMs, contactTags: ["Nurture"], contactOwner: "" })
+      });
+      if (decision.action === "done") {
+        throw new Error(`nurture ended early as ${decision.reason}`);
+      }
+      if (decision.action === "defer") {
+        if (decision.resumeAtMs <= nowMs) throw new Error("defer did not advance time");
+        nowMs = decision.resumeAtMs;
+        current = decision.state;
+        continue;
+      }
+      bodies.push(decision.body);
+      current = decision.state;
+      writeCadenceState(vars, stepId, current);
+      keySets.push(new Set(Object.keys(vars)));
+      current = readCadenceState(vars, stepId);
+      nowMs =
+        Math.max(current.lastSmsMs ?? 0, current.lastEmailMs ?? 0) + 7 * 24 * 60 * 60_000;
+    }
+    expect(guard).toBeLessThan(1000);
+    expect(nowMs).toBeGreaterThanOrEqual(endMs);
+    expect(bodies.length).toBeGreaterThan(100);
+    for (let i = 1; i < bodies.length; i += 1) {
+      expect(bodies[i]).not.toBe(bodies[i - 1]);
+    }
+    expect(current.rotation).toBe(bodies.length);
+    expect(current.index).toBe(0);
+    const allowed = new Set([
+      "__fu_s_nurture_index",
+      "__fu_s_nurture_anchor",
+      "__fu_s_nurture_open_email",
+      "__fu_s_nurture_sms_count",
+      "__fu_s_nurture_rotation",
+      "__fu_s_nurture_nurture_owner",
+      "__fu_s_nurture_nurture_tag",
+      "__fu_s_nurture_last_sms",
+      "__fu_s_nurture_last_email"
+    ]);
+    for (const keys of keySets) {
+      expect(keys.size).toBeLessThanOrEqual(allowed.size);
+      for (const key of keys) expect(allowed.has(key)).toBe(true);
+    }
+    expect(keySets[keySets.length - 1]).toEqual(allowed);
+  });
+
+  it("parks until the next touch after a send, and finishes on opt-out", () => {
+    const cadence = nurtureCadence();
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 })
+    });
+    expect(first.action).toBe("send_sms");
+    if (first.action !== "send_sms") return;
+    const parked = continueAfterCadenceSend({
+      cadence,
+      sentState: first.state,
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 }),
+      status: "sent"
+    });
+    expect(parked).toMatchObject({ kind: "defer", reason: "next_touch" });
+    const ended = continueAfterCadenceSend({
+      cadence,
+      sentState: first.state,
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000, optedOut: true }),
+      status: "sent"
+    });
+    expect(ended).toMatchObject({ kind: "finish", reason: "opted_out" });
+  });
+});
+
+describe("nurture authoring", () => {
+  function flowWithCadence(cadence: unknown, options?: AiFlowDefinition["options"]): AiFlowDefinition {
+    return {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      ...(options ? { options } : {}),
+      steps: [
+        {
+          id: "s_extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "phone" },
+            { name: "lead_email", description: "email" },
+            { name: "lead_first_name", description: "first" },
+            { name: "lead_name", description: "name" }
+          ]
+        },
+        {
+          id: "s_nurture",
+          type: "follow_up_cadence",
+          source: "inline",
+          phoneVar: "lead_phone",
+          emailVar: "lead_email",
+          nameVar: "lead_name",
+          cadence
+        } as FlowStep
+      ]
+    };
+  }
+
+  it("authors an inline nurture schedule cleanly", () => {
+    const flow = flowWithCadence(nurtureCadence());
+    expect(validateDefinitionSemantics(parseAiFlowDefinition(flow))).toEqual([]);
+  });
+
+  it("rejects nurture with stopOnResponse and with a replied goal", () => {
+    const stopped = validateDefinitionSemantics(
+      aiFlowDefinitionSchema.parse(flowWithCadence(nurtureCadence(), { stopOnResponse: true }))
+    );
+    expect(stopped.some((i) => i.includes("stop when the contact replies"))).toBe(true);
+    const flow = flowWithCadence(nurtureCadence());
+    flow.steps.push({
+      id: "s_goal",
+      type: "goal",
+      label: "Answered",
+      events: [{ kind: "replied" }]
+    } as FlowStep);
+    const jumped = validateDefinitionSemantics(aiFlowDefinitionSchema.parse(flow));
+    expect(jumped.some((i) => i.includes("nurture series"))).toBe(true);
+  });
+
+  it("scope-checks the vars a nurture message references", () => {
+    const bad = nurtureCadence();
+    bad.nurture!.messages[0] = { ...bad.nurture!.messages[0], smsBody: "Hi {{vars.never_set}}" };
+    expect(() => parseAiFlowDefinition(flowWithCadence(bad))).toThrow();
+  });
+});

@@ -114,7 +114,11 @@ import {
   type OwnerNotifyFallbackReason,
   type OwnerNotifyFallbackResult
 } from "../_shared/owner_notify_fallback.ts";
-import { telnyxSendSms, telnyxSendGroupMms } from "../_shared/telnyx_sms_compliance.ts";
+import {
+  inboundSmsBody,
+  telnyxSendSms,
+  telnyxSendGroupMms
+} from "../_shared/telnyx_sms_compliance.ts";
 import { smsTextUnits, MMS_TEXT_UNITS } from "../_shared/sms_text_units.ts";
 import {
   smsDestinationCountry,
@@ -313,10 +317,13 @@ import {
 import {
   cadenceGreetingName,
   cadenceIdempotencySuffix,
+  classifyCadenceReply,
   continueAfterCadenceSend,
   decideFollowUp,
   defaultFirstWeekCadence,
   followUpHumanReplied,
+  isNurtureCadence,
+  NURTURE_DEFAULT_PAUSE_DAYS,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
@@ -4163,6 +4170,7 @@ async function followUpCadenceStep(
   const email = usableEmail(action.email) ? action.email.trim() : "";
   const cadence = await loadFollowUpCadence(supabase, run, scope, action);
   const prior = readCadenceState(scope.vars, action.stepId);
+  const nurture = isNurtureCadence(cadence);
   const nowMs = Date.now();
   let optedOut = false;
   if (dial) {
@@ -4184,7 +4192,13 @@ async function followUpCadenceStep(
   // still counts (pauses recorded before triggers were kept).
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
   const pauseTrigger = readResponsePauseTrigger(scope.vars);
-  const pauseDays = pauseOnResponseDays(scope.definition?.options);
+  // Nurture pauses on every reply by default (5 days); a flow
+  // pauseOnResponse wins when one is set. The effective pause length is
+  // what responsePauseStartedAtMs subtracts, or the reply that opened the
+  // pause counts again when the run wakes.
+  const pauseDays = nurture
+    ? (pauseOnResponseDays(scope.definition?.options) ?? NURTURE_DEFAULT_PAUSE_DAYS)
+    : pauseOnResponseDays(scope.definition?.options);
   const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
   let replyTrigger: FoundHumanReply | null = null;
   if (!optedOut && prior.anchorMs > 0) {
@@ -4211,6 +4225,35 @@ async function followUpCadenceStep(
     writeResponsePauseMs(scope.vars, pausedUntilMs);
     writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);
   }
+  // Nurture stop facts. The booking precheck already ran before this step
+  // (follow_up_cadence is a COMM step), the contact row carries the tags,
+  // the owner, and never_auto_follow_up, and the latest reply since the
+  // anchor is classified for an explicit not-interested. A read failure
+  // throws so the run retries instead of texting past a stop it could not
+  // see; a missing contact row reads as unknown, never as a stop.
+  let booked = false;
+  let contactTags: string[] | null = null;
+  let contactOwner: string | null = null;
+  let neverAutoFollowUp = false;
+  let notInterested = false;
+  if (nurture) {
+    booked = scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1";
+    const contact = await readNurtureContact(supabase, run.business_id, dial, email);
+    if (contact) {
+      contactTags = contact.tags;
+      contactOwner = contact.owner;
+      neverAutoFollowUp = contact.neverAutoFollowUp;
+    }
+    if (prior.anchorMs > 0) {
+      notInterested = await followUpLatestReplyNotInterested(
+        supabase,
+        run.business_id,
+        dial,
+        email,
+        prior.anchorMs
+      );
+    }
+  }
   const facts = {
     nowMs,
     hasPhone: Boolean(dial),
@@ -4219,6 +4262,12 @@ async function followUpCadenceStep(
     humanReplied,
     optedOut,
     pausedUntilMs,
+    booked,
+    contactTags,
+    contactOwner,
+    neverAutoFollowUp,
+    notInterested,
+    pauseDays,
     leadName: cadenceGreetingName(
       action.name,
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
@@ -4231,13 +4280,37 @@ async function followUpCadenceStep(
   if (decision.action === "done" || decision.action === "defer") {
     persist(decision.state);
     if (decision.action === "done") {
-      return { kind: "ok", result: { cadence: decision.reason } };
+      // Nurture transitions, for the portal write-back: a conversion ends
+      // the series as converted, every other done reason as ended.
+      const transition: NurtureTransition | null = nurture
+        ? decision.reason === "converted"
+          ? "converted"
+          : "ended"
+        : null;
+      if (transition) {
+        await emitNurtureTransition(supabase, run, index, transition, {
+          reason: decision.reason
+        });
+      }
+      return {
+        kind: "ok",
+        result: {
+          cadence: decision.reason,
+          ...(transition ? { nurture_transition: transition } : {})
+        }
+      };
+    }
+    if (nurture && decision.reason === "paused") {
+      await emitNurtureTransition(supabase, run, index, "paused", {});
     }
     return {
       kind: "defer",
       resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
       reason: decision.reason,
-      event: "ai_flow_run_deferred_follow_up"
+      event: "ai_flow_run_deferred_follow_up",
+      ...(nurture && decision.reason === "paused"
+        ? { result: { nurture_transition: "paused" } }
+        : {})
     };
   }
   persist({ ...prior, anchorMs: decision.state.anchorMs });
@@ -4291,13 +4364,37 @@ async function followUpCadenceStep(
   }
   persist(settled.state);
   if (settled.kind === "finish") {
-    return { kind: "ok", result: { cadence: settled.reason, skipped: status === "opted_out" } };
+    const transition: NurtureTransition | null = nurture
+      ? settled.reason === "converted"
+        ? "converted"
+        : "ended"
+      : null;
+    if (transition) {
+      await emitNurtureTransition(supabase, run, index, transition, {
+        reason: settled.reason
+      });
+    }
+    return {
+      kind: "ok",
+      result: {
+        cadence: settled.reason,
+        skipped: status === "opted_out",
+        ...(transition ? { nurture_transition: transition } : {})
+      }
+    };
+  }
+  // The first pool message landing enters nurture. Rotation advancing is
+  // the signal: the opening email leaves it alone.
+  const entered = nurture && settled.state.rotation > prior.rotation;
+  if (entered) {
+    await emitNurtureTransition(supabase, run, index, "entered", {});
   }
   return {
     kind: "defer",
     resumeAtMs: applyResumeJitter(settled.resumeAtMs, WINDOW_RESUME_JITTER_MS),
     reason: settled.reason,
-    event: "ai_flow_run_deferred_follow_up"
+    event: "ai_flow_run_deferred_follow_up",
+    ...(entered ? { result: { nurture_transition: "entered" } } : {})
   };
 }
 

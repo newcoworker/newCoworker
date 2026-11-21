@@ -63,6 +63,7 @@ function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
     optedOut: false,
     pausedUntilMs: 0,
     leadName: "Sam",
+    pausedUntilMs: 0,
     ...over
   };
 }
@@ -1258,7 +1259,10 @@ describe("runtime state and contact checks", () => {
       openingEmailSent: true,
       smsCount: 2,
       lastSmsMs: 40,
-      lastEmailMs: null
+      lastEmailMs: null,
+      rotation: 0,
+      nurtureOwner: null,
+      nurtureTagPresent: null
     });
     expect(readCadenceState(vars, "s_cadence")).toMatchObject({
       index: 3,

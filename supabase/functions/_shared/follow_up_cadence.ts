@@ -10,6 +10,14 @@
  * reject the same shapes. Delays are minutes from the moment the step first
  * runs. Gaps may only stay flat or grow, so a schedule cannot get more
  * frequent later.
+ *
+ * Nurture mode (`mode: "nurture"`) replaces the finite touch list with a
+ * rotating message pool that repeats until a stop condition: the goal is
+ * reached (a booking, a claim, or a stop tag such as Booked or Listed),
+ * the lead opts out or is do-not-contact, never_auto_follow_up is set, the
+ * latest reply reads as not interested, or the owner removes the nurture
+ * tag. A plain reply pauses for the pause days and then resumes at the
+ * next pool message. The touch caps are lifted only in nurture mode.
  */
 import { greetingFirstName } from "./greeting_name.ts";
 import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
@@ -35,6 +43,17 @@ const DAY0_MAX = 8 * 60;
 const EARLIEST_RESUME_MIN = 8 * 60;
 const LATEST_SEND_MIN = 21 * 60;
 
+/** Days a reply pauses a nurture series when the flow sets no pause days. */
+export const NURTURE_DEFAULT_PAUSE_DAYS = 5;
+/** Minutes from the anchor to the first nurture message (inside the day-0 window). */
+export const NURTURE_FIRST_DELAY_MINUTES = 180;
+export const NURTURE_MIN_INTERVAL_DAYS = 7;
+export const NURTURE_MAX_INTERVAL_DAYS = 90;
+export const NURTURE_MIN_POOL = 2;
+export const NURTURE_MAX_POOL = 30;
+/** Stop tags when a nurture schedule names none: a booking or a listing. */
+export const NURTURE_DEFAULT_STOP_TAGS = ["Booked", "Listed"] as const;
+
 export type CadenceChannel = "sms" | "email";
 
 export type CadenceTouch = {
@@ -43,6 +62,37 @@ export type CadenceTouch = {
   smsBody: string;
   emailSubject: string;
   emailBody: string;
+};
+
+/** One message in a nurture pool. Same shape as a touch, minus the delay. */
+export type NurtureMessage = {
+  channel: CadenceChannel;
+  smsBody: string;
+  emailSubject: string;
+  emailBody: string;
+};
+
+export type NurtureConfig = {
+  /** Days between nurture messages, 7 to 90. */
+  intervalDays: number;
+  /**
+   * Rotating pool, at least 2 messages with distinct SMS bodies, so no two
+   * consecutive sends repeat. The pool is read on every wake, so an owner
+   * edit applies to the next message.
+   */
+  messages: NurtureMessage[];
+  /**
+   * Tags whose presence on the contact means the goal was reached.
+   * Defaults to Booked and Listed when empty or absent.
+   */
+  stopTags?: string[];
+  /**
+   * Tag whose removal by the owner ends nurture. When absent, no
+   * tag-removal check runs.
+   */
+  nurtureTag?: string;
+  /** Days a reply pauses nurture, default 5. A flow pauseOnResponse wins. */
+  pauseDays?: number;
 };
 
 export type CadenceQuietHours = {
@@ -62,7 +112,29 @@ export type LeadFollowUpCadence = {
   senderFirstName?: string;
   signupUrl?: string;
   onboardingUrl?: string;
+  /**
+   * Absent means the finite touch list. "nurture" repeats the message pool
+   * until a stop condition; touches must then be empty.
+   */
+  mode?: "nurture";
+  /** Required when mode is nurture. */
+  nurture?: NurtureConfig;
 };
+
+/** True when this schedule repeats its message pool until a stop condition. */
+export function isNurtureCadence(cadence: LeadFollowUpCadence): boolean {
+  return cadence.mode === "nurture" && cadence.nurture !== undefined;
+}
+
+/** Effective stop tags for a nurture schedule (defaults when none are set). */
+export function nurtureStopTags(cadence: LeadFollowUpCadence): string[] {
+  const configured = cadence.nurture?.stopTags?.filter(
+    (t) => typeof t === "string" && t.trim().length > 0
+  );
+  return configured !== undefined && configured.length > 0
+    ? configured
+    : [...NURTURE_DEFAULT_STOP_TAGS];
+}
 
 export type CadenceBuildInput = {
   preset: "first_week" | "decay_until_stop";
@@ -83,6 +155,23 @@ export type CadenceRuntimeState = {
   smsCount: number;
   lastSmsMs: number | null;
   lastEmailMs: number | null;
+  /**
+   * Nurture only: messages sent so far, also the pool position
+   * (rotation % pool length). Stays 0 on a finite schedule.
+   */
+  rotation: number;
+  /**
+   * Nurture only: owner_employee_id seen when nurture first read the
+   * contact ("" = none then). Null until the first successful read, so a
+   * contact the worker could not read yet never counts as unowned.
+   */
+  nurtureOwner: string | null;
+  /**
+   * Nurture only: whether the nurture tag was present when nurture first
+   * read the contact. Null until the first successful read, or when no
+   * nurture tag is configured.
+   */
+  nurtureTagPresent: boolean | null;
 };
 
 export type CadenceFacts = {
@@ -99,12 +188,44 @@ export type CadenceFacts = {
    * the reply that caused the pause.
    */
   pausedUntilMs: number;
+  /** Nurture only: the lead already has an upcoming booking (precheck). */
+  booked?: boolean;
+  /**
+   * Nurture only: tags on the contact row, null when the row could not be
+   * read. Absent means the contact checks are skipped this wake.
+   */
+  contactTags?: string[] | null;
+  /**
+   * Nurture only: owner_employee_id on the contact row ("" when none),
+   * null when the row could not be read.
+   */
+  contactOwner?: string | null;
+  /** Nurture only: contacts.never_auto_follow_up. */
+  neverAutoFollowUp?: boolean;
+  /** Nurture only: the latest reply since the anchor reads as not interested. */
+  notInterested?: boolean;
+  /**
+   * Nurture only: days a reply pauses the series (flow pauseOnResponse,
+   * else the nurture default). Null outside nurture mode.
+   */
+  pauseDays?: number | null;
 };
+
+export type CadenceDoneReason =
+  | "connected"
+  | "human_replied"
+  | "opted_out"
+  | "no_channel"
+  | "complete"
+  | "converted"
+  | "not_interested"
+  | "never_auto_follow_up"
+  | "nurture_tag_removed";
 
 export type CadenceDecision =
   | {
       action: "done";
-      reason: "connected" | "human_replied" | "opted_out" | "no_channel" | "complete";
+      reason: CadenceDoneReason;
       state: CadenceRuntimeState;
     }
   | {
@@ -123,7 +244,10 @@ export function emptyCadenceState(): CadenceRuntimeState {
     openingEmailSent: false,
     smsCount: 0,
     lastSmsMs: null,
-    lastEmailMs: null
+    lastEmailMs: null,
+    rotation: 0,
+    nurtureOwner: null,
+    nurtureTagPresent: null
   };
 }
 
@@ -346,6 +470,8 @@ export function readCadenceState(
   const lastEmail = readNonNeg(vars, stateKey(stepId, "last_email"));
   const smsRaw = vars[stateKey(stepId, "last_sms")];
   const emailRaw = vars[stateKey(stepId, "last_email")];
+  const ownerRaw = vars[stateKey(stepId, "nurture_owner")];
+  const tagRaw = vars[stateKey(stepId, "nurture_tag")];
   return {
     index: readNonNeg(vars, stateKey(stepId, "index")),
     anchorMs: readNonNeg(vars, stateKey(stepId, "anchor")),
@@ -355,7 +481,16 @@ export function readCadenceState(
     lastEmailMs:
       emailRaw === undefined || emailRaw === null || emailRaw === "" || lastEmail <= 0
         ? null
-        : lastEmail
+        : lastEmail,
+    rotation: readNonNeg(vars, stateKey(stepId, "rotation")),
+    nurtureOwner:
+      ownerRaw === undefined || ownerRaw === null
+        ? null
+        : typeof ownerRaw === "string"
+          ? ownerRaw
+          : String(ownerRaw),
+    nurtureTagPresent:
+      tagRaw === "1" || tagRaw === 1 ? true : tagRaw === "0" || tagRaw === 0 ? false : null
   };
 }
 
@@ -368,6 +503,11 @@ export function writeCadenceState(
   vars[stateKey(stepId, "anchor")] = String(state.anchorMs);
   vars[stateKey(stepId, "open_email")] = state.openingEmailSent ? "1" : "0";
   vars[stateKey(stepId, "sms_count")] = String(state.smsCount);
+  vars[stateKey(stepId, "rotation")] = String(state.rotation);
+  if (state.nurtureOwner === null) delete vars[stateKey(stepId, "nurture_owner")];
+  else vars[stateKey(stepId, "nurture_owner")] = state.nurtureOwner;
+  if (state.nurtureTagPresent === null) delete vars[stateKey(stepId, "nurture_tag")];
+  else vars[stateKey(stepId, "nurture_tag")] = state.nurtureTagPresent ? "1" : "0";
   if (state.lastSmsMs) vars[stateKey(stepId, "last_sms")] = String(state.lastSmsMs);
   else delete vars[stateKey(stepId, "last_sms")];
   if (state.lastEmailMs) vars[stateKey(stepId, "last_email")] = String(state.lastEmailMs);
@@ -424,6 +564,90 @@ function isTouch(value: unknown): value is CadenceTouch {
   );
 }
 
+function isNurtureMessage(value: unknown): value is NurtureMessage {
+  if (!value || typeof value !== "object") return false;
+  const m = value as NurtureMessage;
+  return (
+    (m.channel === "sms" || m.channel === "email") &&
+    typeof m.smsBody === "string" &&
+    typeof m.emailSubject === "string" &&
+    typeof m.emailBody === "string"
+  );
+}
+
+/**
+ * Problems in a nurture schedule. The touch caps are lifted here: a pool
+ * that repeats has no gap to cap and no touch count to bound.
+ */
+function nurtureProblems(row: Partial<LeadFollowUpCadence>): string[] {
+  const errors: string[] = [];
+  const n = row.nurture;
+  if (!n || typeof n !== "object") {
+    errors.push("A nurture schedule needs its interval and message pool.");
+    return errors;
+  }
+  if (
+    typeof n.intervalDays !== "number" ||
+    !Number.isInteger(n.intervalDays) ||
+    n.intervalDays < NURTURE_MIN_INTERVAL_DAYS ||
+    n.intervalDays > NURTURE_MAX_INTERVAL_DAYS
+  ) {
+    errors.push(
+      `Nurture interval must be ${NURTURE_MIN_INTERVAL_DAYS} to ${NURTURE_MAX_INTERVAL_DAYS} days.`
+    );
+  }
+  if (!Array.isArray(n.messages) || n.messages.length < NURTURE_MIN_POOL) {
+    errors.push(`A nurture pool needs at least ${NURTURE_MIN_POOL} messages to rotate.`);
+    return errors;
+  }
+  if (n.messages.length > NURTURE_MAX_POOL) {
+    errors.push(`A nurture pool cannot have more than ${NURTURE_MAX_POOL} messages.`);
+    return errors;
+  }
+  const seenSms = new Set<string>();
+  for (let i = 0; i < n.messages.length; i += 1) {
+    const message = n.messages[i];
+    if (!isNurtureMessage(message)) {
+      errors.push(`Nurture message ${i + 1} is missing a channel or copy.`);
+      continue;
+    }
+    errors.push(...copyProblems(`Nurture message ${i + 1} text`, message.smsBody, "sms"));
+    if (!message.emailSubject.trim()) {
+      errors.push(`Nurture message ${i + 1} email needs a subject.`);
+    }
+    errors.push(...copyProblems(`Nurture message ${i + 1} email`, message.emailSubject, "subject"));
+    errors.push(...copyProblems(`Nurture message ${i + 1} email`, message.emailBody, "email"));
+    const smsKey = message.smsBody.trim();
+    if (seenSms.has(smsKey)) {
+      errors.push(`Nurture message ${i + 1} repeats an earlier text; the pool must not repeat.`);
+    }
+    seenSms.add(smsKey);
+  }
+  if (n.stopTags !== undefined) {
+    if (
+      !Array.isArray(n.stopTags) ||
+      n.stopTags.some((t) => typeof t !== "string" || !t.trim())
+    ) {
+      errors.push("Nurture stop tags must be tag names.");
+    } else if (n.stopTags.length > MAX_TOUCHES) {
+      errors.push(`Nurture stop tags cannot exceed ${MAX_TOUCHES}.`);
+    }
+  }
+  if (n.nurtureTag !== undefined && (typeof n.nurtureTag !== "string" || !n.nurtureTag.trim())) {
+    errors.push("Nurture tag must be a tag name.");
+  }
+  if (
+    n.pauseDays !== undefined &&
+    (typeof n.pauseDays !== "number" ||
+      !Number.isInteger(n.pauseDays) ||
+      n.pauseDays < 1 ||
+      n.pauseDays > 30)
+  ) {
+    errors.push("Nurture pause days must be 1 to 30.");
+  }
+  return errors;
+}
+
 /**
  * Problems that make a stored schedule illegal. Empty means it may be saved
  * and sent. Shape errors come first so a broken row does not throw.
@@ -435,6 +659,9 @@ export function cadenceProblems(value: unknown): string[] {
   if (row.version !== 1) errors.push("Schedule version must be 1.");
   if (row.preset !== "first_week" && row.preset !== "decay_until_stop") {
     errors.push("Schedule preset must be first week or keep following up.");
+  }
+  if (row.mode !== undefined && row.mode !== "nurture") {
+    errors.push("Schedule mode must be nurture when set.");
   }
   const quiet = row.quietHours;
   if (!quiet || typeof quiet !== "object") {
@@ -474,6 +701,17 @@ export function cadenceProblems(value: unknown): string[] {
       errors.push(...copyProblems("Opening email", row.openingEmail.subject, "subject"));
       errors.push(...copyProblems("Opening email", row.openingEmail.body, "email"));
     }
+  }
+  if (row.mode === "nurture") {
+    if (!Array.isArray(row.touches)) {
+      errors.push("Schedule needs a touch list.");
+      return errors;
+    }
+    if (row.touches.length !== 0) {
+      errors.push("A nurture schedule repeats its message pool; it takes no fixed touches.");
+    }
+    errors.push(...nurtureProblems(row));
+    return errors;
   }
   if (!Array.isArray(row.touches) || row.touches.length === 0) {
     errors.push("Schedule needs at least one touch.");
@@ -752,16 +990,284 @@ function defer(
   return { action: "defer", reason, resumeAtMs, state };
 }
 
+/**
+ * Refusal phrases that end a nurture series. Deliberately narrow: a bare
+ * "not interested" ends it, but a question or a "but tell me about ..."
+ * continuation does not, and neither does a deferral ("call me in 6
+ * months"). A STOP-style opt-out is also a refusal here, though the opt-out
+ * check ends the series first. Keep the list short and anchored: the whole
+ * message must BE the refusal, or start with it and carry no continuation.
+ */
+const REFUSAL_PHRASES = [
+  "not interested",
+  "not interest",
+  "im not interested",
+  "i am not interested",
+  "i'm not interested",
+  "no interest",
+  "no thanks",
+  "no thank you",
+  "not looking",
+  "not at this time",
+  "not right now",
+  "please remove me",
+  "remove me",
+  "take me off your list",
+  "take me off",
+  "do not contact me",
+  "dont contact me",
+  "don't contact me",
+  "stop contacting me",
+  "leave me alone",
+  "not for me",
+  "unsubscribe",
+  "stop",
+  "nope",
+  "nah",
+  "pass"
+] as const;
+
+/** Words after a refusal phrase that mean the lead is still engaging. */
+const REFUSAL_CONTINUATIONS = [
+  "but",
+  "however",
+  "what about",
+  "what",
+  "when",
+  "how",
+  "tell me",
+  "instead",
+  "call me",
+  "text me",
+  "reach out",
+  "sounds good",
+  "later",
+  "in 6 months",
+  "in six months",
+  "next year"
+] as const;
+
+/**
+ * Does this reply read as an explicit not-interested? Pure and
+ * deterministic: no model call on the send path. A question mark means
+ * the lead is asking something, not refusing.
+ */
+export function classifyCadenceReply(text: string): "not_interested" | "other" {
+  if (!text || !text.trim()) return "other";
+  if (text.includes("?")) return "other";
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "other";
+  // A bare greeting in front ("hi, not interested") is not part of the
+  // refusal. Only the greeting word is stripped, never a following word,
+  // so "hi not interested" still reads as a refusal.
+  const noGreeting = cleaned.replace(/^(hi|hello|hey) /, "");
+  const candidates = noGreeting === cleaned ? [cleaned] : [cleaned, noGreeting];
+  for (const body of candidates) {
+    for (const phrase of REFUSAL_PHRASES) {
+      if (body === phrase) return "not_interested";
+      if (!body.startsWith(phrase)) continue;
+      const rest = body.slice(phrase.length).trim();
+      if (!rest) return "not_interested";
+      // "Stop by the office" is a visit, not a refusal.
+      if (phrase === "stop" && (rest.startsWith("by ") || rest.startsWith("in "))) continue;
+      if (REFUSAL_CONTINUATIONS.some((word) => rest.includes(word))) continue;
+      return "not_interested";
+    }
+  }
+  return "other";
+}
+
+function tagsContain(tags: readonly string[] | null | undefined, tag: string): boolean {
+  const want = tag.trim().toLowerCase();
+  if (!want) return false;
+  return (tags ?? []).some((t) => typeof t === "string" && t.trim().toLowerCase() === want);
+}
+
+/**
+ * The nurture stop the facts point at, or null when the series continues.
+ * Runs before the pause check: a conversion or a refusal ends the series
+ * even while a reply pause is active. The owner/tag snapshot in state is
+ * the entry observation, so a lead who already had an owner, or never had
+ * the nurture tag, is never ended on the first wake for it.
+ */
+function nurtureStopReason(
+  cadence: LeadFollowUpCadence,
+  state: CadenceRuntimeState,
+  facts: CadenceFacts
+): CadenceDoneReason | null {
+  if (facts.booked === true) return "converted";
+  if (facts.contactTags !== null && facts.contactTags !== undefined) {
+    for (const tag of nurtureStopTags(cadence)) {
+      if (tagsContain(facts.contactTags, tag)) return "converted";
+    }
+  }
+  if (
+    state.nurtureOwner !== null &&
+    facts.contactOwner !== null &&
+    facts.contactOwner !== undefined &&
+    facts.contactOwner !== "" &&
+    facts.contactOwner !== state.nurtureOwner
+  ) {
+    return "converted";
+  }
+  if (facts.notInterested === true) return "not_interested";
+  if (facts.neverAutoFollowUp === true) return "never_auto_follow_up";
+  const nurtureTag = cadence.nurture?.nurtureTag?.trim();
+  if (
+    nurtureTag &&
+    state.nurtureTagPresent === true &&
+    facts.contactTags !== null &&
+    facts.contactTags !== undefined &&
+    !tagsContain(facts.contactTags, nurtureTag)
+  ) {
+    return "nurture_tag_removed";
+  }
+  return null;
+}
+
+/**
+ * First nurture observation of the contact, stamped into state so later
+ * wakes can tell a change (an owner appearing, a tag disappearing) from
+ * the state the lead enrolled in. Only stamps what was actually read: a
+ * wake that could not read the contact leaves the snapshot alone.
+ */
+function stampNurtureSnapshot(
+  cadence: LeadFollowUpCadence,
+  state: CadenceRuntimeState,
+  facts: CadenceFacts
+): CadenceRuntimeState {
+  if (facts.contactTags === null || facts.contactTags === undefined) return state;
+  const next = { ...state };
+  if (next.nurtureOwner === null) {
+    next.nurtureOwner = facts.contactOwner ?? "";
+  }
+  const nurtureTag = cadence.nurture?.nurtureTag?.trim();
+  if (nurtureTag && next.nurtureTagPresent === null) {
+    next.nurtureTagPresent = tagsContain(facts.contactTags, nurtureTag);
+  }
+  return next;
+}
+
+/**
+ * Which channel this touch goes out on, honoring the per-channel minimum
+ * gaps, or the earliest time either channel frees up. Shared by the finite
+ * schedule and the nurture pool so the A2P rules cannot drift apart.
+ */
+type ChannelPick = { channel: CadenceChannel } | { deferAtMs: number };
+
+function pickSendChannel(
+  cadence: LeadFollowUpCadence,
+  state: CadenceRuntimeState,
+  facts: CadenceFacts,
+  touch: CadenceTouch
+): ChannelPick {
+  let channel: CadenceChannel =
+    touch.channel === "sms"
+      ? facts.hasPhone
+        ? "sms"
+        : "email"
+      : facts.hasEmail
+        ? "email"
+        : "sms";
+  const sms = smsHold(cadence, state, facts, touch);
+  const email = emailHold(state, facts.nowMs);
+  if (channel === "sms" && sms.blocked) {
+    if (facts.hasEmail && !email.blocked) channel = "email";
+    else if (facts.hasEmail && email.readyAt < sms.readyAt) return { deferAtMs: email.readyAt };
+    else return { deferAtMs: sms.readyAt };
+  }
+  if (channel === "email" && email.blocked) {
+    if (facts.hasPhone && !sms.blocked) channel = "sms";
+    else if (facts.hasPhone && sms.readyAt < email.readyAt) return { deferAtMs: sms.readyAt };
+    else return { deferAtMs: email.readyAt };
+  }
+  return { channel };
+}
+
+function sendDecision(
+  state: CadenceRuntimeState,
+  facts: CadenceFacts,
+  touch: CadenceTouch,
+  channel: CadenceChannel
+): CadenceDecision {
+  if (channel === "sms") {
+    return { action: "send_sms", body: fillName(touch.smsBody, facts.leadName), state };
+  }
+  return {
+    action: "send_email",
+    subject: fillName(touch.emailSubject, facts.leadName),
+    body: fillName(touch.emailBody, facts.leadName),
+    state
+  };
+}
+
+/**
+ * One nurture message: the pool rotates by `rotation`, so consecutive sends
+ * never repeat while the pool holds at least two distinct texts. The first
+ * message is due three hours after the anchor (the day-0 window, like the
+ * first touch of the finite schedule); later ones land one interval after
+ * the previous send. A flow edit that reorders or shrinks the pool applies
+ * to the next message, and the rotation keeps counting, so the run never
+ * restarts or resends.
+ */
+function decideNurtureSend(
+  cadence: LeadFollowUpCadence,
+  state: CadenceRuntimeState,
+  facts: CadenceFacts
+): CadenceDecision {
+  const pool = cadence.nurture?.messages ?? [];
+  if (pool.length === 0) return { action: "done", reason: "complete", state };
+  const message = pool[state.rotation % pool.length];
+  const lastTouchMs = Math.max(state.lastSmsMs ?? 0, state.lastEmailMs ?? 0, state.anchorMs);
+  const intervalMs =
+    (cadence.nurture?.intervalDays ?? NURTURE_MIN_INTERVAL_DAYS) * DAY_MS;
+  const dueAt =
+    state.rotation === 0
+      ? state.anchorMs + NURTURE_FIRST_DELAY_MINUTES * 60_000
+      : lastTouchMs + intervalMs;
+  if (facts.nowMs < dueAt) return defer("next_touch", pushOutOfQuiet(cadence, dueAt), state);
+  const touch: CadenceTouch = {
+    delayMinutes: Math.max(1, Math.round((dueAt - state.anchorMs) / 60_000)),
+    channel: message.channel,
+    smsBody: message.smsBody,
+    emailSubject: message.emailSubject,
+    emailBody: message.emailBody
+  };
+  const pick = pickSendChannel(cadence, state, facts, touch);
+  if ("deferAtMs" in pick) return defer("gap", pushOutOfQuiet(cadence, pick.deferAtMs), state);
+  const next: CadenceRuntimeState = {
+    ...state,
+    rotation: state.rotation + 1,
+    smsCount: pick.channel === "sms" ? state.smsCount + 1 : state.smsCount,
+    lastSmsMs: pick.channel === "sms" ? facts.nowMs : state.lastSmsMs,
+    lastEmailMs: pick.channel === "email" ? facts.nowMs : state.lastEmailMs
+  };
+  return sendDecision(next, facts, touch, pick.channel);
+}
+
 export function decideFollowUp(input: {
   cadence: LeadFollowUpCadence;
   state: CadenceRuntimeState;
   facts: CadenceFacts;
 }): CadenceDecision {
   const { cadence, facts } = input;
-  const state: CadenceRuntimeState = { ...input.state };
+  let state: CadenceRuntimeState = { ...input.state };
+  const nurture = isNurtureCadence(cadence);
+  if (nurture) state = stampNurtureSnapshot(cadence, state, facts);
   if (facts.connected) return { action: "done", reason: "connected", state };
   if (facts.optedOut) return { action: "done", reason: "opted_out", state };
   if (!facts.hasPhone && !facts.hasEmail) return { action: "done", reason: "no_channel", state };
+
+  // Nurture stops beat the pause below: a conversion or a refusal ends the
+  // series even while a reply pause is active.
+  if (nurture) {
+    const stop = nurtureStopReason(cadence, state, facts);
+    if (stop !== null) return { action: "done", reason: stop, state };
+  }
 
   // A live response pause beats the reply check below: the reply that
   // caused this pause must defer the sequence, not end it. The pause end
@@ -769,7 +1275,18 @@ export function decideFollowUp(input: {
   if (facts.nowMs < facts.pausedUntilMs) {
     return defer("paused", pushOutOfQuiet(cadence, facts.pausedUntilMs), state);
   }
-  if (facts.humanReplied) return { action: "done", reason: "human_replied", state };
+  if (facts.humanReplied) {
+    if (nurture) {
+      // A plain reply pauses nurture instead of ending it. The worker
+      // stamps the pause var too, so a reply during the pause extends it
+      // and the inbound path parks the run; this is the backstop when the
+      // var was never stamped.
+      const days =
+        facts.pauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS;
+      return defer("paused", pushOutOfQuiet(cadence, facts.nowMs + days * DAY_MS), state);
+    }
+    return { action: "done", reason: "human_replied", state };
+  }
 
   if (!state.anchorMs) state.anchorMs = facts.nowMs;
   const quiet = quietResumeAt(cadence, facts.nowMs);
@@ -786,62 +1303,38 @@ export function decideFollowUp(input: {
     };
   }
 
+  if (nurture) return decideNurtureSend(cadence, state, facts);
+
   if (state.index >= cadence.touches.length) return { action: "done", reason: "complete", state };
   const touch = cadence.touches[state.index];
   const dueAt = state.anchorMs + touch.delayMinutes * 60_000;
   if (facts.nowMs < dueAt) return defer("next_touch", pushOutOfQuiet(cadence, dueAt), state);
 
-  let channel: CadenceChannel = touch.channel === "sms"
-    ? facts.hasPhone
-      ? "sms"
-      : "email"
-    : facts.hasEmail
-      ? "email"
-      : "sms";
-  const sms = smsHold(cadence, state, facts, touch);
-  const email = emailHold(state, facts.nowMs);
-  if (channel === "sms" && sms.blocked) {
-    if (facts.hasEmail && !email.blocked) channel = "email";
-    else if (facts.hasEmail && email.readyAt < sms.readyAt) {
-      return defer("gap", pushOutOfQuiet(cadence, email.readyAt), state);
-    } else {
-      return defer("gap", pushOutOfQuiet(cadence, sms.readyAt), state);
-    }
-  } else if (channel === "email" && email.blocked) {
-    if (facts.hasPhone && !sms.blocked) channel = "sms";
-    else if (facts.hasPhone && sms.readyAt < email.readyAt) {
-      return defer("gap", pushOutOfQuiet(cadence, sms.readyAt), state);
-    } else {
-      return defer("gap", pushOutOfQuiet(cadence, email.readyAt), state);
-    }
-  }
+  const pick = pickSendChannel(cadence, state, facts, touch);
+  if ("deferAtMs" in pick) return defer("gap", pushOutOfQuiet(cadence, pick.deferAtMs), state);
 
   const next: CadenceRuntimeState = {
     ...state,
     index: state.index + 1,
-    smsCount: channel === "sms" ? state.smsCount + 1 : state.smsCount,
-    lastSmsMs: channel === "sms" ? facts.nowMs : state.lastSmsMs,
-    lastEmailMs: channel === "email" ? facts.nowMs : state.lastEmailMs
+    smsCount: pick.channel === "sms" ? state.smsCount + 1 : state.smsCount,
+    lastSmsMs: pick.channel === "sms" ? facts.nowMs : state.lastSmsMs,
+    lastEmailMs: pick.channel === "email" ? facts.nowMs : state.lastEmailMs
   };
-  if (channel === "sms") {
-    return { action: "send_sms", body: fillName(touch.smsBody, facts.leadName), state: next };
-  }
-  return {
-    action: "send_email",
-    subject: fillName(touch.emailSubject, facts.leadName),
-    body: fillName(touch.emailBody, facts.leadName),
-    state: next
-  };
+  return sendDecision(next, facts, touch, pick.channel);
 }
 
 /**
  * Suffix for the provider idempotency key of this send. A retry of the same
- * touch reuses it. The next touch, and the opening email, get their own.
+ * touch reuses it. The next touch, and the opening email, get their own. A
+ * nurture send keys off its rotation instead: the touch index never moves
+ * in nurture mode, so reusing it would dedupe distinct pool messages
+ * against each other.
  */
 export function cadenceIdempotencySuffix(
   prior: CadenceRuntimeState,
   decision: Extract<CadenceDecision, { action: "send_sms" | "send_email" }>
 ): string {
+  if (decision.state.rotation !== prior.rotation) return `n${prior.rotation}`;
   const opening =
     decision.action === "send_email" &&
     !prior.openingEmailSent &&
