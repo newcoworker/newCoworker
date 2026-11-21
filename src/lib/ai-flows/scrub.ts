@@ -203,8 +203,18 @@ export function scrubDefinition(
           const qh = step.quietHours as Record<string, unknown> | undefined;
           if (qh) delete qh.emailFromConnectionId;
           if (typeof step.toAgentName === "string") step.toAgentName = EMPLOYEE_NAME_PLACEHOLDER;
+          // The location row is tenant-specific; a library copy must not
+          // carry another tenant's location id (it would resolve to nothing
+          // in the duplicating tenant and silently fall back to the
+          // business clock).
+          delete step.locationId;
           break;
         }
+        case "place_ai_call":
+          // Same tenant-specific location id as send_sms; drop it so the
+          // duplicated call resolves its window on the new tenant's clocks.
+          delete step.locationId;
+          break;
         case "send_whatsapp":
           if (typeof step.toAgentName === "string") step.toAgentName = EMPLOYEE_NAME_PLACEHOLDER;
           break;
@@ -212,8 +222,10 @@ export function scrubDefinition(
           // Pinning to one named agent is tenant-specific; default to roster
           // rotation by dropping the pin. The claim-outcome email address is
           // tenant data too (a real inbox), so it never reaches the library.
+          // The location row is tenant-specific for the same reason.
           delete step.agentName;
           delete step.claimedNotifyEmail;
+          delete step.locationId;
           break;
         case "http_call":
           // The endpoint `path` and `bodyTemplate` can embed webhook URLs, API

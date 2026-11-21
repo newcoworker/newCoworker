@@ -359,3 +359,82 @@ describe("test-mode runs", () => {
     expect(outbound ?? []).toHaveLength(0);
   });
 });
+
+describe("contact timezone refresh after a late phone (same claim)", () => {
+  it("defers the send on the lead clock when the phone is extracted mid-run", async () => {
+    const biz = await seedBusiness(db, "IT late phone tz");
+    // Business clock (New York) is 3h ahead of the contact clock (Los
+    // Angeles); both observe DST on the same dates, so the offset is stable.
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedContact(db, biz, LEAD, { timezone: "America/Los_Angeles" });
+
+    // A 3h quiet window centred on the current Los Angeles hour: inside it
+    // on the contact clock, outside it on the business clock (New York is
+    // 3h ahead, so its local time sits an hour past the window end). Every
+    // margin is at least an hour, so the verdict cannot flip while the run
+    // executes a few seconds later.
+    const laHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Los_Angeles",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(laHour - 1),
+            resumeAt: hh(laHour + 2)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // Webhook run: no trigger sender, so the claim starts with no phone key
+    // and no contact zone; the lead phone only appears when the extract
+    // step runs.
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "webhook",
+      windowText: `New integration lead. Phone: ${LEAD}. Please follow up.`
+    });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD);
+    // Deferred on the contact clock, not sent on the business clock.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    const { data: outbound } = await db
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("business_id", biz);
+    expect(outbound ?? []).toHaveLength(0);
+  });
+});

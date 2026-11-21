@@ -1109,20 +1109,30 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       ? await readContactLanguageValue(supabase, run.business_id, languageE164)
       : "";
   }
-  // Recipient clock for the whole run: the contact's stored zone, read once
-  // per claim from the same contacts row the language comes from. Keys in
-  // order: the lead phone already in vars (a resumed run), the group-lead
-  // phone, then the trigger sender. A flow whose recipient is only named by a
-  // contact ref (no phone anywhere yet) falls back to that ref's row once the
-  // flattened steps are computed below. A read failure leaves the zone unset
-  // and the business zone decides; it never fails the claim.
-  {
+  // Recipient clock for the whole run: the contact's stored zone, read at
+  // claim start from the same contacts row the language comes from, then
+  // refreshed at every step boundary when a phone key first appears (an
+  // intake or webhook run often extracts the lead phone only mid-claim).
+  // Keys in order: the lead phone already in vars (a resumed run), the
+  // group-lead phone, then the trigger sender. A flow whose recipient is
+  // only named by a contact ref (no phone anywhere yet) falls back to that
+  // ref's row once the flattened steps are computed below. A read failure
+  // leaves the zone unset and the business zone decides; it never fails the
+  // claim.
+  const contactPhoneKey = (): string => {
     const leadPhone = typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "";
     const groupLead =
       typeof scope.vars.group_lead_phone === "string" ? scope.vars.group_lead_phone : "";
     const triggerFrom = typeof scope.trigger.from === "string" ? scope.trigger.from : "";
-    const contactKey = leadPhone.trim() || groupLead.trim() || triggerFrom.trim();
+    return leadPhone.trim() || groupLead.trim() || triggerFrom.trim();
+  };
+  // The phone key the recipient clock was loaded for, so the step loop can
+  // tell a newly appeared phone from the one the claim started with.
+  let contactZonePhoneKey = "";
+  {
+    const contactKey = contactPhoneKey();
     if (contactKey) {
+      contactZonePhoneKey = contactKey;
       const state = await readContactLanguageState(supabase, run.business_id, contactKey);
       if (state.timezone) scope.contactTimezone = state.timezone;
     }
@@ -1266,6 +1276,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     } catch (e) {
       console.error("executeRun cancel check", e);
+    }
+    // Refresh the recipient clock when a phone key first appears mid-claim:
+    // an intake or webhook run extracts the lead phone in an earlier step,
+    // and the send after it must use the lead clock, not the location or
+    // business clock the claim started with. Best-effort like the
+    // claim-start read: a missing row or a read failure leaves the zone as
+    // it is, and the key is remembered so a settled phone costs no re-read.
+    {
+      const key = contactPhoneKey();
+      if (key && key !== contactZonePhoneKey) {
+        contactZonePhoneKey = key;
+        try {
+          const state = await readContactLanguageState(supabase, run.business_id, key);
+          if (state.timezone) scope.contactTimezone = state.timezone;
+        } catch (e) {
+          console.error("executeRun contact timezone refresh", e);
+        }
+      }
     }
     // File the lead as soon as the run knows a name and a phone or email.
     // The flow's own upsert step is often hours later, and a follow-up

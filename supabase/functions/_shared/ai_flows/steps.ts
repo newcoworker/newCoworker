@@ -128,9 +128,10 @@ export type StepScope = {
   businessTimezone?: string;
   /**
    * IANA zone from the run contact's contacts row, when known. The worker
-   * loads it once per claim (trigger sender / lead phone / contact ref);
-   * absent means the contact has no stored zone and resolution falls through
-   * to the location, then the business.
+   * loads it at claim start (trigger sender / lead phone / contact ref) and
+   * refreshes it when a phone key first appears mid-claim; absent means the
+   * contact has no stored zone and resolution falls through to the location,
+   * then the business.
    */
   contactTimezone?: string;
   /**
