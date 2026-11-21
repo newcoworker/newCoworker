@@ -208,7 +208,10 @@ export function roboticScreenerLine(businessName: string, hasVoicemailTool = fal
  * A gatekeeper is a live person, not a recording, so the recordings rule
  * never applies: never hang up, never call `voicemail_reached`, and never
  * use the someone-else close while they are still fetching the lead. Say
- * nothing about a clinic or a medical visit to anyone but the lead.
+ * nothing about a clinic or a medical visit to anyone but the lead. Hold
+ * music, a ringback, or silence while you wait is still that wait, not a
+ * mailbox: the recording rules name hold music a recording, so the wait
+ * needs its own carve-out in the voicemail lines too.
  *
  * The wait ends when the lead comes on: like the screening lines, this
  * rule now says to greet them with the opening line and continue. The
@@ -223,10 +226,15 @@ export function gatekeeperLine(businessName: string, hasVoicemailTool = false): 
   const report = hasVoicemailTool
     ? "do NOT call `voicemail_reached`"
     : "do NOT report it as a recording";
+  const holdReport = hasVoicemailTool
+    ? "do not call `voicemail_reached` for it"
+    : "do not report it as a recording";
   return (
     "If a real person answers and offers to fetch the person you called (\"I'll see if this person is available.\", \"stay on the line\"), that person is a gatekeeper, not a recording and not the lead. " +
     `Do NOT hang up, ${report}, and do NOT close the call. ` +
     `Identify yourself in one short sentence as ${businessName}'s office, ask for the lead by first name (the name in your briefing for this call), then wait quietly for them to come to the phone. ` +
+    "While you wait, hold music, a ringback, or silence is still that wait, not a mailbox: " +
+    `${holdReport}, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the lead is not available. ` +
     "Weaker phrases such as \"please hold\", \"one moment\", and \"who's calling?\" only mean the speaker is fetching someone else when they are offering to get the lead: if the person on the line is the lead themself, they are not a gatekeeper, so drop the wait and use your opening line. " +
     "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or starts talking), greet them naturally with your opening line as if the call just began and continue the conversation. " +
     "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
@@ -251,7 +259,7 @@ export function gatekeeperLine(businessName: string, hasVoicemailTool = false): 
  * recording you may hang up" are verbatim from the two calls that went wrong.
  */
 export const OUTBOUND_VOICEMAIL_TOOL_LINE =
-  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool and wait for its answer: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. If it returns a `script`, read that text aloud word for word, exactly as written, then call `end_call`. If it returns no script, say nothing at all and call `end_call` immediately. The one exception: if it says a message is already being left, stay completely silent and do NOT end the call, because hanging up would cut that message off part way through.";
+  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool and wait for its answer: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. If it returns a `script`, read that text aloud word for word, exactly as written, then call `end_call`. If it returns no script, say nothing at all and call `end_call` immediately. The one exception: if it says a message is already being left, stay completely silent and do NOT end the call, because hanging up would cut that message off part way through. One more carve-out: HOLD AFTER A FETCH OFFER IS NOT A MAILBOX. If a live person offered to fetch the person you called and you are waiting for them to come to the phone, hold music, a ringback, or silence is still that wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the person is not available. Without such an offer, hold music is still a recording: report it.";
 
 /**
  * The deterministic-delivery variant of the rule above: the platform speaks
@@ -262,7 +270,7 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE =
  * where the model keeps taking the older path.
  */
 export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
-  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. One carve-out: CALL SCREENING IS NOT A MAILBOX. A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, so follow the call screening rule instead and do not call `voicemail_reached` for it. The platform leaves the approved message itself, so after calling the tool say nothing more for the rest of the call and do NOT call `end_call`: the call ends automatically once the message has played. If a coordinator message later tells you the line is not a recording after all, follow it and resume the conversation.";
+  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. One carve-out: CALL SCREENING IS NOT A MAILBOX. A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, so follow the call screening rule instead and do not call `voicemail_reached` for it. One more carve-out: HOLD AFTER A FETCH OFFER IS NOT A MAILBOX. If a live person offered to fetch the person you called and you are waiting for them to come to the phone, hold music, a ringback, or silence is still that wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the person is not available. Without such an offer, hold music is still a recording: report it. The platform leaves the approved message itself, so after calling the tool say nothing more for the rest of the call and do NOT call `end_call`: the call ends automatically once the message has played. If a coordinator message later tells you the line is not a recording after all, follow it and resume the conversation.";
 
 /**
  * The carve-out a LIVE TRANSFER needs alongside the rule above.

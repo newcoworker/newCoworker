@@ -1557,6 +1557,62 @@ describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () 
     expect(bridgeLooksMachineGenerated("Your call is important to us, please hold")).toBe(true);
   });
 
+  it("hold music after a fetch offer is still the wait, not a mailbox", () => {
+    // Bugbot on #2296: gatekeeperLine banned voicemail_reached while
+    // someone fetches the lead, but the recording rules still named hold
+    // music a recording, so the live wait could be stamped as voicemail.
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("hold music, a ringback, or silence is still that wait, not a mailbox");
+    expect(line).toContain("do not call `voicemail_reached` for it");
+    expect(line).toContain("do not leave a message");
+    expect(line).toContain("until a person speaks again");
+    expect(line).toContain("the gatekeeper clearly says the lead is not available");
+    for (const voicemailLine of [
+      OUTBOUND_VOICEMAIL_TOOL_LINE,
+      OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC
+    ]) {
+      expect(voicemailLine).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+      expect(voicemailLine).toContain("If a live person offered to fetch the person you called");
+      expect(voicemailLine).toContain(
+        "hold music, a ringback, or silence is still that wait, not a mailbox"
+      );
+    }
+    // Without the tool the hold carve-out never names it, like the rest
+    // of the gatekeeper line.
+    expect(gatekeeperLine("BA Fitness")).toContain("still that wait, not a mailbox");
+    expect(gatekeeperLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(outboundInstruction()).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+    const deterministic = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true,
+      false,
+      undefined,
+      true
+    );
+    expect(deterministic).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+  });
+
+  it("a true mailbox with no prior offer still reports voicemail", () => {
+    // The hold carve-out is scoped to a wait after a live fetch offer:
+    // carrier hold with no offer is still a recording.
+    for (const voicemailLine of [
+      OUTBOUND_VOICEMAIL_TOOL_LINE,
+      OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC
+    ]) {
+      expect(voicemailLine).toContain("IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE");
+      expect(voicemailLine).toContain("call the `voicemail_reached` tool");
+      expect(voicemailLine).toContain("Without such an offer, hold music is still a recording");
+    }
+  });
+
   it("a clear not-here may use the someone-else close", () => {
     const line = gatekeeperLine("BA Fitness");
     expect(line).toContain("Only if the gatekeeper clearly says");
