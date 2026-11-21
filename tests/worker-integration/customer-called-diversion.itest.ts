@@ -38,8 +38,10 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * alert, and nothing is sent to the lead.
  *
  * Round 2 (D1) adds (iv): the send goes to {{trigger.from}} before any
- * step produces lead_phone, so the gate only knows the lead as the
- * trigger sender and the __customer_called_from stamp. (v) pins D4: with
+ * step produces lead_phone. (iv) seeds the already-filed lead phone at
+ * enqueue (see the round 5 note below), so the gate matches the send on
+ * the lead_phone var, NOT on the __customer_called_from stamp: the
+ * stamp-alone path is pinned by (xv), not by (iv). (v) pins D4: with
  * a forwarding number but no messaging profile, the owner alert returns
  * notified null, and the diversion must still write the
  * ai_flow_customer_called_owner_alert_failed row.
@@ -72,6 +74,21 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * alert goes out. Because the pause now needs a known lead phone,
  * (iii), (iv) and (v) seed the already-filed lead phone at enqueue,
  * so the call still matches a known lead and the defer still lands.
+ *
+ * Round 6 fixes three threads. (xiii) pins the branch-else hook
+ * staying out of flows that author their own customer_called
+ * handling: a declined-only gate ahead of a later customer_called
+ * arm must not end the run at the first gate. (xiv) pins isLeadEmail
+ * counting trigger.from only when the flow does not deal in lead
+ * phones: on a stamped lead-phone flow a send to the partner
+ * address goes out, while a send to vars.lead_email still diverts.
+ * (xv) pins the stamp-alone path isLeadFacingStep takes: with no
+ * lead_phone var and no trigger.from match, a send to the caller is
+ * still lead-facing through __customer_called_from alone. The worker
+ * file is not importable by the unit suite (Deno.env at top level,
+ * serve() on import), so this behavioral scenario is the coverage
+ * for that path; the unit suite pins the wiring in
+ * tests/ai-flows-customer-called-diversion.test.ts.
  *
  * The nudge/last-note steps carry NO quietHours on purpose: a send inside
  * the flow's overnight window would defer instead of sending, and the
@@ -416,18 +433,20 @@ describe("customer-called diversion (real worker)", () => {
     expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
   });
 
-  it("(iv) an SMS-triggered flow texting {{trigger.from}} diverts on the stamp, with no lead_phone var at send time (D1)", async () => {
+  it("(iv) an SMS-triggered flow texting {{trigger.from}} diverts on the filed lead phone, with no lead_phone var produced at send time (D1)", async () => {
     const biz = await seedBusiness(db, "IT customer-called trigger-from");
     await seedContact(db, biz, LEAD);
     await seedSmsConfig(biz);
     // The send comes FIRST: at send time no step has produced
-    // lead_phone, so the gate has to compare the
-    // __customer_called_from stamp against the {{trigger.from}}
-    // target. On the PR head the gate compared against lead_phone
-    // only, and this text went out after the call. The lead phone is
-    // filed at enqueue, so the pause can match a known lead (round 5
-    // fails closed on an unknown lead phone). The trailing wait makes
-    // the flow lead-pursuit, so the D1 scope default stamps it.
+    // lead_phone, but the lead phone is already filed at enqueue
+    // (round 5 fails closed on an unknown lead phone, so the pause
+    // can only match a known lead), and the send goes to
+    // {{trigger.from}}, which equals that filed number. The gate
+    // therefore matches on the lead_phone var; it does NOT exercise
+    // the __customer_called_from stamp path here. That path is
+    // pinned by (xv), which stamps a run with no lead_phone var at
+    // all. The trailing wait makes the flow lead-pursuit, so the D1
+    // scope default stamps it.
     const def = {
       version: 1,
       trigger: { channel: "sms", conditions: [] },
@@ -461,8 +480,9 @@ describe("customer-called diversion (real worker)", () => {
     // The lead phone is already filed at enqueue, so the call matches
     // a known lead (round 5 fails closed on an unknown lead phone;
     // the pre-extraction case is (xii)). The send itself still goes
-    // to {{trigger.from}}, so the gate still has to compare the
-    // __customer_called_from stamp, not just the lead_phone var.
+    // to {{trigger.from}}, which is the filed lead phone, so the gate
+    // matches on the lead_phone var. The stamp is present too, but
+    // the stamp-alone path is (xv)'s job, not this test's.
     const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler", lead_phone: LEAD });
 
     // The call comes in before the run is ever claimed: the queued run
@@ -1034,5 +1054,316 @@ describe("customer-called diversion (real worker)", () => {
     expect(leadSends[0].body.text ?? "").toContain("intro call");
     expect(sends.filter((s) => s.body.to === PARTNER)).toHaveLength(0);
     expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
+  });
+
+  it("round 6 (xiii): a declined-only gate ahead of a customer_called arm does not end the run at the first gate", async () => {
+    const biz = await seedBusiness(db, "IT customer-called own handling");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // The classify step reads {{vars.reply}}, which the extract fills
+    // with the "customer_called" sentinel from a labeled Reply line in
+    // the window text, so no model call runs (the planner pre-resolves
+    // the sentinel). The extract's raw fallback also fills lead_phone
+    // and lead_name from the labeled lines, so the trailing wait parks
+    // on the real lead number and the run ends awaiting_reply. On the
+    // round 5 head the branch-else hook ended the run at gate1, before
+    // gate2 ever ran: the gate2 note never went out and the owner got
+    // a "called in" divert alert instead.
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" },
+            { name: "reply", description: "The lead's reply text" }
+          ]
+        },
+        {
+          id: "intent",
+          type: "classify",
+          textVar: "reply",
+          question: "What did the lead say?",
+          categories: CLASSIFY_CATEGORIES,
+          saveAs: "intent_1"
+        },
+        {
+          id: "gate1",
+          type: "branch",
+          question: "Did they decline?",
+          branches: [
+            {
+              id: "declined",
+              label: "Declined",
+              condition: { var: "intent_1", equals: "declined" },
+              steps: [
+                {
+                  id: "declined_note",
+                  type: "notify_owner",
+                  message: "Gate1 declined arm reached for {{vars.lead_name}}."
+                }
+              ]
+            }
+          ],
+          else: [
+            {
+              id: "gate1_else_note",
+              type: "notify_owner",
+              message: "Gate1 else path reached for {{vars.lead_name}}."
+            }
+          ]
+        },
+        {
+          id: "gate2",
+          type: "branch",
+          question: "Did they call in?",
+          branches: [
+            {
+              id: "handled",
+              label: "Called in",
+              condition: { var: "intent_1", equals: "customer_called" },
+              steps: [
+                {
+                  id: "gate2_note",
+                  type: "notify_owner",
+                  message: "Gate2 customer_called arm handled the call from {{vars.lead_name}}."
+                }
+              ]
+            }
+          ],
+          else: []
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "sms",
+        from: LEAD,
+        windowText: `Phone: ${LEAD}\nName: Gail Schuler\nReply: customer_called`
+      },
+      { lead_name: "Gail Schuler", lead_phone: LEAD }
+    );
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+    const deferred = await getRun(db, runId);
+    expect(typeof deferred.context.vars?.__customer_called_at).toBe("string");
+    expect(deferred.context.vars?.__customer_called_from).toBe(LEAD);
+
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_reply");
+    const sends = sendsSince(mark);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(2);
+    expect(ownerSends.map((s) => s.body.text ?? "")).toContain("Gate1 else path reached for Gail Schuler.");
+    expect(ownerSends.map((s) => s.body.text ?? "")).toContain("Gate2 customer_called arm handled the call from Gail Schuler.");
+    expect(ownerSends.filter((s) => (s.body.text ?? "").includes("called in"))).toHaveLength(0);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+
+    const steps = await getSteps(db, runId);
+    // Flat order: extract(0), intent(1), gate1(2), declined_note(3),
+    // gate1_else_note(4), gate2(5), gate2_note(6), wait(7). The
+    // declined arm never runs; both notes do; the wait parks.
+    const declinedNote = steps.find((s) => s.step_index === 3);
+    expect(declinedNote?.step_type).toBe("notify_owner");
+    expect(declinedNote?.status).toBe("skipped");
+    const gate2Note = steps.find((s) => s.step_index === 6);
+    expect(gate2Note?.step_type).toBe("notify_owner");
+    expect(gate2Note?.status).toBe("done");
+    const wait = steps.find((s) => s.step_index === 7);
+    expect(wait?.step_type).toBe("wait_for_reply");
+    expect(wait?.status).toBe("pending");
+  });
+
+  it("round 6 (xiv): on a stamped lead-phone flow, an email to the partner goes out while an email to the lead still diverts", async () => {
+    const biz = await seedBusiness(db, "IT customer-called partner email");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    const PARTNER_EMAIL = "partner@agency.example.com";
+    const LEAD_EMAIL = "lead@example.com";
+    // Partner-fed: the referral email arrives from the partner's
+    // address, and the flow emails the partner back first, then the
+    // lead. On the round 5 head the run-level gate treated
+    // trigger.from as the lead, so it ended the run on the partner
+    // email and the partner never got a reply.
+    const def = {
+      version: 1,
+      trigger: { channel: "email", connectionId: "11111111-1111-4111-8111-111111111111", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" },
+            { name: "lead_email", description: "The lead's email address" }
+          ]
+        },
+        {
+          id: "partner_email",
+          type: "send_email",
+          to: "{{trigger.from}}",
+          subject: "Partner heads-up",
+          body: "A new referral came in for Gail Schuler."
+        },
+        {
+          id: "lead_email",
+          type: "send_email",
+          to: "{{vars.lead_email}}",
+          subject: "Lead follow-up",
+          body: "Hi Gail, your intro call is still open."
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "email",
+        from: PARTNER_EMAIL,
+        windowText: `New partner referral. Phone: ${LEAD}. Email: ${LEAD_EMAIL}.`
+      },
+      { lead_name: "Gail Schuler", lead_phone: LEAD, lead_email: LEAD_EMAIL }
+    );
+
+    const paused = await pauseLeadAutomationOnCall(db, biz, LEAD, Date.now());
+    expect(paused.deferredRuns).toBe(1);
+    const deferred = await getRun(db, runId);
+    expect(typeof deferred.context.vars?.__customer_called_at).toBe("string");
+    expect(deferred.context.vars?.__customer_called_from).toBe(LEAD);
+
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(5) });
+    const mark = app.telnyxSends.length;
+    const emailMark = app.resendSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const emails = app.resendSends.slice(emailMark);
+    expect(emails.filter((e) => e.body.to === PARTNER_EMAIL)).toHaveLength(1);
+    expect(emails.filter((e) => e.body.to === LEAD_EMAIL)).toHaveLength(0);
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+    expect(ownerSends[0].body.text ?? "").toContain("called in");
+
+    const steps = await getSteps(db, runId);
+    // Flat order: extract(0), partner_email(1), lead_email(2), wait(3).
+    const partnerStep = steps.find((s) => s.step_index === 1);
+    expect(partnerStep?.step_type).toBe("send_email");
+    expect(partnerStep?.status).toBe("done");
+    const leadStep = steps.find((s) => s.step_index === 2);
+    expect(leadStep?.step_type).toBe("send_email");
+    expect(leadStep?.status).toBe("skipped");
+    expect((leadStep?.result as { skipped?: string }).skipped).toBe("customer_called");
+  });
+
+  it("round 6 (xv): a send to the caller diverts on the __customer_called_from stamp alone, with no lead_phone var", async () => {
+    const biz = await seedBusiness(db, "IT customer-called stamp alone");
+    await seedContact(db, biz, LEAD);
+    await seedSmsConfig(biz);
+    // Same shape as (iv) but the run is enqueued WITHOUT lead_phone
+    // in vars, and the stamp is written directly onto the run row:
+    // pauseLeadAutomationOnCall cannot stamp it, because round 5
+    // fails closed on an unknown lead phone. The gate must still
+    // treat the send to {{trigger.from}} as lead-facing through
+    // __customer_called_from alone. This passes on the round 5 head
+    // too: it is coverage for the stamp path, not a fix test.
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "nudge",
+          type: "send_sms",
+          to: "{{trigger.from}}",
+          body: "Hi, your intro call is still open. Reply to book it."
+        },
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [
+            { name: "lead_phone", description: "The lead's phone number" },
+            { name: "lead_name", description: "The lead's name" }
+          ]
+        },
+        {
+          id: "wait",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_1",
+          timeoutMinutes: 1440
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, { lead_name: "Gail Schuler" });
+
+    const stamped = await getRun(db, runId);
+    const { error: stampErr } = await db
+      .from("ai_flow_runs")
+      .update({
+        context: {
+          ...stamped.context,
+          vars: {
+            ...stamped.context.vars,
+            __customer_called_at: new Date().toISOString(),
+            __customer_called_from: LEAD
+          }
+        }
+      })
+      .eq("id", runId);
+    if (stampErr) throw new Error(`stamp run: ${stampErr.message}`);
+
+    const mark = app.telnyxSends.length;
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const sends = sendsSince(mark);
+    expect(sends.filter((s) => s.body.to === LEAD)).toHaveLength(0);
+    const ownerSends = sends.filter((s) => s.body.to === OWNER);
+    expect(ownerSends).toHaveLength(1);
+    expect(ownerSends[0].body.text ?? "").toContain("called in");
+
+    const steps = await getSteps(db, runId);
+    const nudge = steps.find((s) => s.step_index === 0);
+    expect(nudge?.step_type).toBe("send_sms");
+    expect(nudge?.status).toBe("skipped");
+    expect((nudge?.result as { skipped?: string }).skipped).toBe("customer_called");
   });
 });

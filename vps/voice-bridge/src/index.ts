@@ -955,102 +955,113 @@ async function sendIntakeLeadSms(params: {
     });
     return;
   }
-  if (await ownerSummaryAlreadyHandled(supabase, businessId, summaryKey)) {
-    console.log("voice-bridge: intake SMS skipped (already sent)", {
-      callControlId,
-      to: notifyE164
-    });
-    return;
-  }
-
-  let transcript = "";
+  // Everything after the claim runs inside this try: a throw from the
+  // durable check, the delivery, the fallback post, or the sent-row
+  // write would otherwise leave the in-process claim held with no
+  // durable row, so the owner never gets the summary. Release the
+  // claim so a second close event retries; log the throw, never
+  // rethrow (same pattern as sendTransferPreAlertSms below).
   try {
-    const { data: t } = await supabase
-      .from("voice_call_transcripts")
-      .select("id")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const transcriptId = (t as { id?: string } | null)?.id;
-    if (transcriptId) {
-      const { data: turns } = await supabase
-        .from("voice_call_transcript_turns")
-        .select("role, content, turn_index")
-        .eq("transcript_id", transcriptId)
-        .order("turn_index", { ascending: true });
-      transcript = (turns ?? [])
-        .map((r) => {
-          const row = r as { role?: string; content?: string };
-          const who = row.role === "assistant" ? "AI" : "Client";
-          return `${who}: ${row.content ?? ""}`;
-        })
-        .join("\n");
+    if (await ownerSummaryAlreadyHandled(supabase, businessId, summaryKey)) {
+      console.log("voice-bridge: intake SMS skipped (already sent)", {
+        callControlId,
+        to: notifyE164
+      });
+      return;
+    }
+
+    let transcript = "";
+    try {
+      const { data: t } = await supabase
+        .from("voice_call_transcripts")
+        .select("id")
+        .eq("call_control_id", callControlId)
+        .maybeSingle();
+      const transcriptId = (t as { id?: string } | null)?.id;
+      if (transcriptId) {
+        const { data: turns } = await supabase
+          .from("voice_call_transcript_turns")
+          .select("role, content, turn_index")
+          .eq("transcript_id", transcriptId)
+          .order("turn_index", { ascending: true });
+        transcript = (turns ?? [])
+          .map((r) => {
+            const row = r as { role?: string; content?: string };
+            const who = row.role === "assistant" ? "AI" : "Client";
+            return `${who}: ${row.content ?? ""}`;
+          })
+          .join("\n");
+      }
+    } catch (err) {
+      console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
+    }
+
+    const text = composeIntakeLeadSms({
+      businessName,
+      lead,
+      transferFromE164,
+      transcript,
+      maxChars: INTAKE_SMS_MAX_CHARS,
+      starFrame: params.starFrame === true,
+      callDirection: params.callDirection,
+      leadE164: params.leadE164,
+      known: params.known,
+      flowContextNote: params.flowContextNote,
+      voicemail: params.voicemail,
+      noAnswerSummaryNote: params.noAnswerSummaryNote,
+      runVars: params.runVars
+    });
+
+    const res = await deliverBridgeOperationalSms({
+      supabase,
+      apiKey,
+      businessId,
+      toE164: notifyE164,
+      fromE164: settings.smsFromE164,
+      messagingProfileId: settings.messagingProfileId ?? undefined,
+      text,
+      source: "voice_owner_summary",
+      capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+      capAlertBearer: CAP_ALERT_BEARER,
+      reloadAppUrl: SMS_RELOAD_APP_URL,
+      reloadBearer: SMS_RELOAD_BEARER
+    });
+    if (res.capped) {
+      console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
+    } else if (!res.ok) {
+      console.error("voice-bridge: intake SMS failed", res.status, res.body);
+      // Non-cap failure: the summary still reaches the owner by email /
+      // push / dashboard, and the failure is written to system_logs. The
+      // cap refusal above is not a failure for this purpose: the
+      // once-per-window cap alert already fired inside the delivery path.
+      const fallbackResult = await fallbackOwnerSummary(supabase, {
+        businessId,
+        callControlId,
+        notifyE164,
+        text,
+        detail: `Telnyx ${res.status}: ${String(res.body ?? "").slice(0, 200)}`,
+        notifyUrl: CAP_ALERT_NOTIFY_URL,
+        bearer: CAP_ALERT_BEARER
+      });
+      if (fallbackResult === "post_failed") {
+        // The owner got nothing, and the durable check treats that row as
+        // not handled so a later close event may retry. Release the
+        // in-process claim too, or the retry would stop at the
+        // duplicate-close skip in this process.
+        releaseOwnerSummary(summaryKey);
+      }
+    } else {
+      console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
+      await recordOwnerSummarySent(supabase, {
+        businessId,
+        key: summaryKey,
+        callControlId,
+        notifyE164
+      });
     }
   } catch (err) {
-    console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
-  }
-
-  const text = composeIntakeLeadSms({
-    businessName,
-    lead,
-    transferFromE164,
-    transcript,
-    maxChars: INTAKE_SMS_MAX_CHARS,
-    starFrame: params.starFrame === true,
-    callDirection: params.callDirection,
-    leadE164: params.leadE164,
-    known: params.known,
-    flowContextNote: params.flowContextNote,
-    voicemail: params.voicemail,
-    noAnswerSummaryNote: params.noAnswerSummaryNote,
-    runVars: params.runVars
-  });
-
-  const res = await deliverBridgeOperationalSms({
-    supabase,
-    apiKey,
-    businessId,
-    toE164: notifyE164,
-    fromE164: settings.smsFromE164,
-    messagingProfileId: settings.messagingProfileId ?? undefined,
-    text,
-    source: "voice_owner_summary",
-    capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
-    capAlertBearer: CAP_ALERT_BEARER,
-    reloadAppUrl: SMS_RELOAD_APP_URL,
-    reloadBearer: SMS_RELOAD_BEARER
-  });
-  if (res.capped) {
-    console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
-  } else if (!res.ok) {
-    console.error("voice-bridge: intake SMS failed", res.status, res.body);
-    // Non-cap failure: the summary still reaches the owner by email /
-    // push / dashboard, and the failure is written to system_logs. The
-    // cap refusal above is not a failure for this purpose: the
-    // once-per-window cap alert already fired inside the delivery path.
-    const fallbackResult = await fallbackOwnerSummary(supabase, {
-      businessId,
-      callControlId,
-      notifyE164,
-      text,
-      detail: `Telnyx ${res.status}: ${String(res.body ?? "").slice(0, 200)}`,
-      notifyUrl: CAP_ALERT_NOTIFY_URL,
-      bearer: CAP_ALERT_BEARER
-    });
-    if (fallbackResult === "post_failed") {
-      // The owner got nothing, and the durable check treats that row as
-      // not handled so a later close event may retry. Release the
-      // in-process claim too, or the retry would stop at the
-      // duplicate-close skip in this process.
-      releaseOwnerSummary(summaryKey);
-    }
-  } else {
-    console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
-    await recordOwnerSummarySent(supabase, {
-      businessId,
-      key: summaryKey,
-      callControlId,
-      notifyE164
-    });
+    console.error("voice-bridge: intake SMS threw, claim released for retry", err);
+    releaseOwnerSummary(summaryKey);
   }
 }
 

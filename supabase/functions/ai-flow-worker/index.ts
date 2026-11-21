@@ -3171,7 +3171,15 @@ async function isLeadFacingStep(
     }
     const trigger = scope.trigger;
     if (trigger) {
-      for (const key of ["contact_email", "from"] as const) {
+      // trigger.from is the lead only when the flow does not deal in lead
+      // phones: a partner-fed flow's trigger.from is the partner's
+      // address, and a send to it is not a send to the lead (same rule
+      // as the phone side above). trigger.contact_email always counts.
+      const keys =
+        scope.dealsInLeadPhone === true
+          ? (["contact_email"] as const)
+          : (["contact_email", "from"] as const);
+      for (const key of keys) {
         const value = trigger[key];
         if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
       }
@@ -3445,6 +3453,12 @@ async function maybeDivertCustomerCalledRun(
   // scope.definition is always set on the executeRun path; an absent
   // definition fails open toward diverting.
   if (scope.definition && !flowIsLeadFollowUp(scope.definition)) return false;
+  // A flow that authors its own customer_called handling owns the call:
+  // the run-level gate already stays out of such flows (flowHandlesCalled),
+  // and this branch-else hook must too. Otherwise a declined-only gate
+  // ahead of a later customer_called arm ends the run at the first gate
+  // and the author's handler never runs.
+  if (scope.definition && flowHandlesCustomerCalled(scope.definition)) return false;
   const sentinelVars = customerCalledBranchVars(step, scope.vars);
   if (sentinelVars.length === 0) return false;
   return divertCustomerCalledRun(supabase, run, flat, index, step, scope, approval, routing, {

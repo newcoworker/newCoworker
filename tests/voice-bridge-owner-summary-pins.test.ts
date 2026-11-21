@@ -92,4 +92,27 @@ describe("owner summary: exactly one per finished call", () => {
     const failedAt = fn.indexOf("} else if (!res.ok) {");
     expect(fallbackAt).toBeGreaterThan(failedAt);
   });
+
+  it("releases the claim when anything after the claim throws, so a second close event retries (round 6)", () => {
+    // The claim is taken before the durable check and the delivery, with
+    // no durable row yet. A throw from any of those (delivery, fallback
+    // post, sent-row write) used to leave the in-process claim held, so
+    // the owner never got the summary. Everything after the claim now
+    // runs inside one try; the catch releases the claim and never
+    // rethrows, so a second close event sends the summary.
+    const claimAt = fn.indexOf("if (!claimOwnerSummary(summaryKey)) {");
+    expect(claimAt).toBeGreaterThan(-1);
+    const afterClaim = fn.slice(claimAt);
+    const deliverAt = afterClaim.indexOf("await deliverBridgeOperationalSms");
+    expect(deliverAt).toBeGreaterThan(-1);
+    // The outer catch is the LAST catch in the function: the transcript
+    // read has its own inner catch earlier, and the outer one sits after
+    // the delivery call.
+    const catchAt = afterClaim.lastIndexOf("} catch (err) {");
+    expect(catchAt).toBeGreaterThan(deliverAt);
+    const catchBlock = afterClaim.slice(catchAt, catchAt + 400);
+    expect(catchBlock).toContain("releaseOwnerSummary(summaryKey)");
+    expect(catchBlock).toContain("console.error");
+    expect(catchBlock).not.toContain("throw ");
+  });
 });

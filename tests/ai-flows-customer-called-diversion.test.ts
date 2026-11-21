@@ -76,6 +76,15 @@ describe("customer-called diversion: branch hook", () => {
   it("stays out of flows that are not lead follow-up (P1 scope)", () => {
     expect(hook).toContain("flowIsLeadFollowUp(scope.definition)");
   });
+
+  it("stays out of flows that author their own customer_called handling (round 6)", () => {
+    // A declined-only gate ahead of a later customer_called arm must not
+    // end the run at the first gate: the run-level gate already stays out
+    // of such flows (flowHandlesCalled), and this hook must match it, or
+    // the author's handler never runs.
+    expect(hook).toContain("flowHandlesCustomerCalled(scope.definition)");
+    expect(hook).toContain("if (scope.definition && flowHandlesCustomerCalled(scope.definition)) return false;");
+  });
 });
 
 describe("customer-called diversion: run-level gate", () => {
@@ -136,6 +145,25 @@ describe("customer-called diversion: run-level gate", () => {
     expect(fn).toContain("scope.trigger.from");
     expect(fn).toContain("scope.dealsInLeadPhone");
     expect(fn).not.toContain("waiting_reply");
+  });
+
+  it("isLeadEmail counts trigger.from only when the flow does not deal in lead phones (round 6)", () => {
+    // The phone side already guards trigger.from with dealsInLeadPhone;
+    // the email side did not, so on a partner-fed email flow a stamped
+    // run ended on an email to the partner. trigger.contact_email and
+    // the lead-email vars always count.
+    const fnStart = worker.indexOf("async function isLeadFacingStep");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
+    const fn = worker.slice(fnStart, fnEnd);
+    const emailAt = fn.indexOf("const isLeadEmail = (to: string): boolean => {");
+    expect(emailAt).toBeGreaterThan(-1);
+    const emailFn = fn.slice(emailAt);
+    expect(emailFn).toContain("scope.dealsInLeadPhone === true");
+    expect(emailFn).toContain('["contact_email"]');
+    expect(emailFn).toContain('["contact_email", "from"]');
+    expect(emailFn).toContain("LEAD_EMAIL_KEYS");
+    expect(emailFn).toContain('"contact_email"');
   });
 
   it("share_document is lead-facing on its own recipient (D3)", () => {
