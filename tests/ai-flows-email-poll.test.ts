@@ -2160,6 +2160,8 @@ describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", (
     // empty history, so Outlook tenants would silently lose sent-reply
     // detection and thread context. With no $orderby the provider
     // returns no guaranteed order, so the code sorts by receivedDateTime.
+    // The undated message exercises the sort's no-date fallback: it
+    // sorts first, and the comparator must not crash on a missing date.
     vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
       data: {
         value: [
@@ -2169,6 +2171,12 @@ describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", (
             from: { emailAddress: { address: "luis@agency.example.com" } },
             body: { contentType: "text", content: "Middle turn." },
             receivedDateTime: "2026-11-19T10:00:00Z"
+          },
+          {
+            id: "g-undated",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "luis@agency.example.com" } },
+            body: { contentType: "text", content: "Undated turn." }
           },
           {
             id: "g-current",
@@ -2200,7 +2208,7 @@ describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", (
     expect(endpoint).toContain("conversationId");
     expect(endpoint).not.toContain("orderby");
     expect(endpoint).toContain("isDraft");
-    expect(out.prior.map((p) => p.snippet)).toEqual(["First turn.", "Middle turn."]);
+    expect(out.prior.map((p) => p.snippet)).toEqual(["Undated turn.", "First turn.", "Middle turn."]);
   });
 
   it("skips Gmail drafts, so an unsent draft is never a sent reply", async () => {
