@@ -770,6 +770,45 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     );
   });
 
+  it("does not let a phone-number run before the street become the house number", () => {
+    // The phone run is stripped before matching, so the digit groups in it
+    // can never read as the house number, whatever separators it uses.
+    // Suffix pattern: a real street after the phone still reads.
+    expect(streetAddressInText("Call 602 555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602-555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602.555.1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call +1 (602) 555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+      "123 Main St, Phoenix, AZ 85004"
+    );
+    // No house number after the phone run: nothing to return, never a
+    // phone digit group dressed up as a street.
+    expect(streetAddressInText("Call 602 555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 602  555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    // Prefix pattern: the same phone shapes before each Spanish prefix.
+    expect(streetAddressInText("Call 602 555 1234 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
+      "123 Calle Ventura, Phoenix, AZ 85004"
+    );
+    expect(
+      streetAddressInText("Call 602-555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+    ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
+    expect(streetAddressInText("Call 602 555 1234 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
+      "123 Camino Ventura, Phoenix, AZ 85004"
+    );
+    expect(streetAddressInText("Call 602 555 1234 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
+      "123 Via Del Sol, Phoenix, AZ 85004"
+    );
+    expect(
+      streetAddressInText("Call +1 (602) 555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+    ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
+    expect(streetAddressInText("Call 602  555 1234 Calle Ventura, Phoenix, AZ 85004")).toBe("");
+  });
+
   it("canonicalizes a garbled lead source on the Lead source line and in the briefing", () => {
     // Kyla Bancroft (same for Rushab Shah and Omar Milflores): the source
     // arrived as "RealRealEstateAgents com" and the summary must show the
