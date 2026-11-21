@@ -1141,6 +1141,26 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.reopen).not.toHaveBeenCalled();
   });
 
+  it("leaves a nearby price in the same section untouched on confirm", async () => {
+    const { state, deps } = makeHarness();
+    // The section states the stale $100/week and, next to it, a $109/week
+    // that is a different price, not another spelling of the stale value.
+    state.identityDoc = "## Pricing\nOur weekly rate is $100/week, and the premium is $109/week.";
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(result.ok).toBe(true);
+    expect(state.identityDoc).toBe(
+      "## Pricing\nOur weekly rate is $200/week, and the premium is $109/week."
+    );
+  });
+
+  it("rewrites both spellings of the stale value in one section", async () => {
+    const { state, deps } = makeHarness();
+    state.identityDoc = "## Pricing\nOur weekly rate is $100/week ($100 per week).";
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(result.ok).toBe(true);
+    expect(state.identityDoc).toBe("## Pricing\nOur weekly rate is $200/week ($200/week).");
+  });
+
   it("undoes chained edits to the same section in reverse order", async () => {
     const doc = "## Pricing\nOur weekly rate is $100/week, and the premium is $200/week.";
     const conflicts = detectConflicts([

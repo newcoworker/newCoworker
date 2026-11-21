@@ -11,13 +11,16 @@
  *
  * Money normalization: a weekly, monthly, or yearly rate converts to
  * its monthly equivalent, so "$200/week" and "$800/month" compare as
- * the same price (about 8% apart, inside the agreement tolerance) while
- * "$100/week" conflicts with both. Daily rates keep their own fact key:
- * a daily figure is a different fact from a weekly fee (KYP's live
- * identity has a $100/week management fee and $25-$30/day ad spend),
- * so the two are never compared and confirming one never rewrites the
- * other. Hourly and per-session rates keep their own fact keys because
- * no monthly equivalent is meaningful.
+ * the same price (the x4 conversion lands exactly on $800) while
+ * "$100/week" conflicts with both. Agreement is exact within one unit
+ * (a cent of float slack) and within 1% across the week/month/year
+ * conversions, never a tolerance band on same-unit prices: "$100/week"
+ * and "$109/week" are different prices. Daily rates keep their own
+ * fact key: a daily figure is a different fact from a weekly fee (KYP's
+ * live identity has a $100/week management fee and $25-$30/day ad
+ * spend), so the two are never compared and confirming one never
+ * rewrites the other. Hourly and per-session rates keep their own fact
+ * keys because no monthly equivalent is meaningful.
  */
 
 /** Where one extracted fact was found. */
@@ -81,37 +84,110 @@ export type ExtractedFact = {
   normalized: number | string;
   /** High end of a range ("$25-$30/day" normalizes to 750 with rangeHigh 900). */
   rangeHigh?: number;
+  /** The unit the amount was written in, for price facts; undefined otherwise. */
+  unit?: MoneyUnit;
   source: FactSourceKind;
   location: string;
   excerpt: string;
   ref: ConflictLocationRef;
 };
 
-/** Two monthly-equivalent prices agree when within 10% of each other. */
-const PRICE_AGREEMENT_TOLERANCE = 0.1;
-
 /**
  * One comparable money value: the low end and, for a range, the high end.
- * A range agrees with any amount inside it, so the high end has to travel
- * with the fact instead of being dropped at extraction.
+ * The unit travels with the value because the normalized number alone
+ * cannot tell $866.67/month from $200/week: only the unit says which
+ * conversions may apply. A missing unit means the caller never recorded
+ * one, so the comparable numbers are compared directly.
  */
-export type MoneyValue = { normalized: number; rangeHigh?: number };
+export type MoneyValue = { normalized: number; rangeHigh?: number; unit?: MoneyUnit };
+
+/** The amount as written, recovered from the monthly equivalent. */
+function rawAmount(normalized: number, unit: MoneyUnit): number {
+  return normalized / (monthlyEquivalent(1, unit) ?? 1);
+}
+
+/** Two numbers agree when within 1% of each other. */
+function withinOnePercent(a: number, b: number): boolean {
+  if (a === b) return true;
+  const larger = Math.max(Math.abs(a), Math.abs(b));
+  return Math.abs(a - b) / larger <= 0.01;
+}
+
+/** Per-occurrence units are one family: a session, a visit, and "each" are the same price. */
+const PER_OCCURRENCE_UNITS: ReadonlySet<string> = new Set(["session", "visit", "each"]);
+
+function unitsEquivalent(a: MoneyUnit, b: MoneyUnit): boolean {
+  if (a === b) return true;
+  return (
+    a !== null && b !== null && PER_OCCURRENCE_UNITS.has(a) && PER_OCCURRENCE_UNITS.has(b)
+  );
+}
+
+function isRecurringUnit(unit: MoneyUnit | undefined): unit is "week" | "month" | "year" {
+  return unit === "week" || unit === "month" || unit === "year";
+}
+
+/**
+ * Cross-unit agreement inside the week/month/year family. Every exact
+ * conversion preserves the monthly equivalent, so a 1% match there
+ * covers week x52/12, week x52, month x12, and the inverses. The
+ * 4-weeks-per-month convention is the extra rule: $200/week is
+ * $800/month.
+ */
+function crossUnitAgree(
+  a: { normalized: number; unit: MoneyUnit },
+  b: { normalized: number; unit: MoneyUnit }
+): boolean {
+  if (withinOnePercent(a.normalized, b.normalized)) return true;
+  const aRaw = rawAmount(a.normalized, a.unit);
+  const bRaw = rawAmount(b.normalized, b.unit);
+  if (a.unit === "week" && b.unit === "month") return withinOnePercent(aRaw * 4, bRaw);
+  if (a.unit === "month" && b.unit === "week") return withinOnePercent(aRaw / 4, bRaw);
+  return false;
+}
+
+/**
+ * One endpoint pair agrees: the same unit (or a missing unit) needs an
+ * exact match within a cent; week, month, and year convert within 1%;
+ * other unit pairs never agree.
+ */
+function moneyEndpointsAgree(
+  a: { normalized: number; unit: MoneyUnit | undefined },
+  b: { normalized: number; unit: MoneyUnit | undefined }
+): boolean {
+  // A missing unit carries no conversion, so compare the comparable
+  // numbers directly: an exact match within a cent.
+  if (a.unit === undefined || b.unit === undefined) {
+    return Math.abs(a.normalized - b.normalized) <= 0.01;
+  }
+  if (unitsEquivalent(a.unit, b.unit)) {
+    return Math.abs(rawAmount(a.normalized, a.unit) - rawAmount(b.normalized, b.unit)) <= 0.01;
+  }
+  if (!isRecurringUnit(a.unit) || !isRecurringUnit(b.unit)) return false;
+  return crossUnitAgree(
+    { normalized: a.normalized, unit: a.unit },
+    { normalized: b.normalized, unit: b.unit }
+  );
+}
 
 /**
  * A range agrees with any amount inside it (inclusive); two ranges agree
- * when they overlap; otherwise the 10% tolerance applies between the
- * nearest ends. Points fall through to the plain tolerance check.
+ * when they overlap; otherwise each endpoint pair must agree under the
+ * unit-aware rule. Points fall through to the endpoint check.
  */
 export function moneyValuesAgree(a: MoneyValue, b: MoneyValue): boolean {
   const aHigh = a.rangeHigh ?? a.normalized;
   const bHigh = b.rangeHigh ?? b.normalized;
   if (a.normalized <= bHigh && b.normalized <= aHigh) return true;
-  return (
-    priceValuesAgree(a.normalized, b.normalized) ||
-    priceValuesAgree(a.normalized, bHigh) ||
-    priceValuesAgree(aHigh, b.normalized) ||
-    priceValuesAgree(aHigh, bHigh)
-  );
+  const aEnds = [
+    { normalized: a.normalized, unit: a.unit },
+    { normalized: aHigh, unit: a.unit }
+  ];
+  const bEnds = [
+    { normalized: b.normalized, unit: b.unit },
+    { normalized: bHigh, unit: b.unit }
+  ];
+  return aEnds.some((x) => bEnds.some((y) => moneyEndpointsAgree(x, y)));
 }
 
 const AMOUNT_PATTERN = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?`;
@@ -211,11 +287,13 @@ function hoursDayQualifier(text: string, start: number, end: number): string | n
 
 /**
  * Every distinct spelling in `text` of the money value with this
- * normalized form: "$100/week" and "$100 per week" are the same value
- * written twice, and a rewrite must catch both. A spelling that agrees
- * with the target only through the 10% tolerance is included too: it
- * sits in the same detection cluster, so confirming the value away
- * means rewriting it as well.
+ * exact form: "$100/week" and "$100 per week" are the same value
+ * written twice, and a rewrite must catch both. Only exact alternate
+ * writings count: the same unit and the same raw amount (within a
+ * cent), and for a range the same low AND high. A point inside a range
+ * is not a spelling of the range, a range containing a point is not a
+ * spelling of the point, and a nearby price like $109/week is never a
+ * spelling of $100/week.
  */
 export function moneySpellings(text: string, factKey: string, target: MoneyValue): string[] {
   const spellings: string[] = [];
@@ -233,14 +311,51 @@ export function moneySpellings(text: string, factKey: string, target: MoneyValue
         ? undefined
         : monthlyEquivalent(highRaw, unit);
     const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
-    if (!moneyValuesAgree({ normalized, rangeHigh }, target)) continue;
+    if (!isExactSpelling({ normalized, rangeHigh, unit }, target)) continue;
     const display = match[0].trim().replace(/\s+/g, " ");
     if (!spellings.includes(display)) spellings.push(display);
   }
   return spellings;
 }
 
-type MoneyUnit = "week" | "day" | "month" | "year" | "hour" | "session" | "visit" | "each" | null;
+/** Both range ends present and equal within a cent, or both absent. */
+function exactRangeHigh(a: number | undefined, b: number | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return Math.abs(a - b) <= 0.01;
+}
+
+/**
+ * Whether one money mention is an exact alternate writing of the target:
+ * the same unit and the same raw amount, with matching range ends. When
+ * the target carries no unit, the comparable numbers must match exactly.
+ */
+function isExactSpelling(
+  candidate: { normalized: number; rangeHigh?: number; unit: MoneyUnit },
+  target: MoneyValue
+): boolean {
+  if (target.unit === undefined) {
+    return (
+      Math.abs(candidate.normalized - target.normalized) <= 0.01 &&
+      exactRangeHigh(candidate.rangeHigh, target.rangeHigh)
+    );
+  }
+  if (!unitsEquivalent(candidate.unit, target.unit)) return false;
+  if (
+    Math.abs(rawAmount(candidate.normalized, candidate.unit) - rawAmount(target.normalized, target.unit)) >
+    0.01
+  ) {
+    return false;
+  }
+  const candidateHigh =
+    candidate.rangeHigh === undefined
+      ? undefined
+      : rawAmount(candidate.rangeHigh, candidate.unit);
+  const targetHigh =
+    target.rangeHigh === undefined ? undefined : rawAmount(target.rangeHigh, target.unit);
+  return exactRangeHigh(candidateHigh, targetHigh);
+}
+
+export type MoneyUnit = "week" | "day" | "month" | "year" | "hour" | "session" | "visit" | "each" | null;
 
 function moneyUnit(raw: string | undefined): MoneyUnit {
   if (!raw) return null;
@@ -364,6 +479,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       displayValue: display,
       normalized,
       ...(rangeHigh === undefined ? {} : { rangeHigh }),
+      unit,
       excerpt: display,
       ...base
     });
@@ -419,12 +535,4 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   }
 
   return found;
-}
-
-/** Do two normalized price values agree within the tolerance? */
-function priceValuesAgree(a: number, b: number): boolean {
-  /* c8 ignore next -- equal values short-circuit in moneyValuesAgree's overlap check before reaching here. */
-  if (a === b) return true;
-  const larger = Math.max(Math.abs(a), Math.abs(b));
-  return Math.abs(a - b) / larger <= PRICE_AGREEMENT_TOLERANCE;
 }

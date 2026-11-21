@@ -232,15 +232,44 @@ describe("knowledge-contradiction detect", () => {
     expect(clusters).toHaveLength(2);
   });
 
-  it("clusters chained prices without bridging through the middle", () => {
+  it("flags $100/week against $109/week as a conflict", () => {
+    const conflicts = detectConflicts([
+      source("Our rate is $100/week."),
+      source("Our rate is $109/week.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$100/week", "$109/week"]);
+  });
+
+  it("flags $99/week against $109/week and $1,000/month against $1,090/month", () => {
+    const weekly = detectConflicts([
+      source("Our rate is $99/week."),
+      source("Our rate is $109/week.", "soul.md")
+    ]);
+    expect(weekly).toHaveLength(1);
+    const monthly = detectConflicts([
+      source("Membership is $1,000/month."),
+      source("Membership is $1,090/month.", "soul.md")
+    ]);
+    expect(monthly).toHaveLength(1);
+    expect(monthly[0]?.values.map((v) => v.displayValue)).toEqual([
+      "$1,000/month",
+      "$1,090/month"
+    ]);
+  });
+
+  it("clusters nearby prices as separate values under exact agreement", () => {
     const facts = [
       ...extractFacts(source("Rate $100/week.")),
       ...extractFacts(source("Rate $109/week.")),
       ...extractFacts(source("Rate $118/week."))
     ];
     const clusters = clusterFacts(facts);
-    expect(clusters).toHaveLength(2);
-    expect(clusters[0]?.displayValues).toEqual(["$100/week", "$109/week"]);
-    expect(clusters[1]?.displayValues).toEqual(["$118/week"]);
+    expect(clusters).toHaveLength(3);
+    expect(clusters.map((c) => c.displayValues)).toEqual([
+      ["$100/week"],
+      ["$109/week"],
+      ["$118/week"]
+    ]);
   });
 });
