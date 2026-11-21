@@ -284,6 +284,14 @@ const SPLIT_NPAS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["807", ["America/Toronto", "America/Winnipeg"]],
   ["709", ["America/St_Johns", "America/Goose_Bay"]],
   ["879", ["America/St_Johns", "America/Goose_Bay"]],
+  // Canada: British Columbia. 250 covers the Peace River (Dawson Creek,
+  // Fort St John) and Creston Mountain-time pockets, and 236/778/257/672
+  // overlay it, so all five are multi-zone; 604 stays unique Vancouver.
+  ["236", ["America/Vancouver", "America/Dawson_Creek", "America/Creston"]],
+  ["250", ["America/Vancouver", "America/Dawson_Creek", "America/Creston"]],
+  ["257", ["America/Vancouver", "America/Dawson_Creek", "America/Creston"]],
+  ["672", ["America/Vancouver", "America/Dawson_Creek", "America/Creston"]],
+  ["778", ["America/Vancouver", "America/Dawson_Creek", "America/Creston"]],
   [
     "867",
     [
@@ -316,6 +324,25 @@ describe("NANPA split area codes", () => {
     for (const [npa] of SPLIT_NPAS) {
       expect(inferContactTimezone({ phone: `+1${npa}5550100` }).persist).toBeNull();
     }
+  });
+});
+
+describe("British Columbia overlay complex", () => {
+  it("maps 250 and its overlays to Vancouver plus the Mountain pockets, never one guess", () => {
+    const pockets = ["America/Vancouver", "America/Dawson_Creek", "America/Creston"];
+    for (const npa of ["236", "250", "257", "672", "778"]) {
+      expect(zonesForNanpPhone(`+1${npa}5550100`)).toEqual(pockets);
+      expect(inferContactTimezone({ phone: `+1${npa}5550100` }).kind).toBe("ambiguous");
+    }
+  });
+
+  it("keeps 604 unique Vancouver and leaves 474 and 879 alone", () => {
+    expect(zonesForNanpPhone("+16045550100")).toEqual(["America/Vancouver"]);
+    expect(zonesForNanpPhone("+14745550100")).toEqual(["America/Regina"]);
+    expect(zonesForNanpPhone("+18795550100")).toEqual([
+      "America/St_Johns",
+      "America/Goose_Bay"
+    ]);
   });
 });
 

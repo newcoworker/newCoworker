@@ -633,15 +633,18 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   "581": ["America/Montreal"],
   "819": ["America/Montreal"],
   "873": ["America/Montreal"],
-  // Canada: British Columbia (Vancouver). The 236/250/257/604/672/778
-  // overlay complex shares one territory, so every code in it maps to the
-  // same zone; 257 and 672 are the newer overlays in the complex.
-  "236": ["America/Vancouver"],
-  "250": ["America/Vancouver"],
-  "257": ["America/Vancouver"],
+  // Canada: British Columbia (Vancouver). 250 covers the Peace River
+  // (Dawson Creek, Fort St John) and Creston Mountain-time pockets, and
+  // 236/778/257/672 overlay it, so all five are multi-zone: Pacific
+  // Vancouver plus Mountain Dawson Creek plus Mountain Creston (Creston
+  // stays a separate zone: it holds standard time year-round, while
+  // Dawson Creek observes DST). 604 stays unique Vancouver.
+  "236": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
+  "250": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
+  "257": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
   "604": ["America/Vancouver"],
-  "672": ["America/Vancouver"],
-  "778": ["America/Vancouver"],
+  "672": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
+  "778": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
   // Canada: Alberta (Edmonton).
   "403": ["America/Edmonton"],
   "587": ["America/Edmonton"],

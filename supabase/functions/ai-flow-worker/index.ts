@@ -1082,10 +1082,19 @@ async function applyContactTimezoneInference(
     address: leadAddressFromVars(scope.vars),
     phone
   });
+  // The helper owns both scope fields: whichever it does not set, it
+  // clears, so a caller that reuses a scope (the mid-claim refresh) never
+  // sees the previous phone's zone or candidates leak into the new key's
+  // decision.
   if (inference.kind === "stored" || inference.kind === "unique") {
     scope.contactTimezone = inference.zone;
+    scope.contactTimezoneCandidates = undefined;
   } else if (inference.kind === "ambiguous") {
+    scope.contactTimezone = undefined;
     scope.contactTimezoneCandidates = inference.zones;
+  } else {
+    scope.contactTimezone = undefined;
+    scope.contactTimezoneCandidates = undefined;
   }
   if (inference.persist) {
     await persistInferredContactTimezone(
@@ -1736,20 +1745,41 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // claim started with. A missing row and a swallowed read error answer
     // the same way, and the main mid-claim case is a new lead with no row
     // yet, so a missing zone clears the old one instead of leaving the
-    // previous key's zone in place: the send then falls through to the
-    // location, then the business clock. The key is remembered so a settled
-    // phone costs no re-read.
+    // previous key's zone in place. When the new key has no saved zone,
+    // the refresh infers one from the lead address and the new phone's
+    // area code (the same inference the claim start runs), so a split
+    // area code defers on the multi-zone intersection; only when inference
+    // finds nothing does the send fall through to the location, then the
+    // business clock. The key is remembered so a settled phone costs no
+    // re-read.
     {
       const key = contactPhoneKey();
       if (key && key !== contactZonePhoneKey) {
         contactZonePhoneKey = key;
         try {
           const state = await readContactLanguageState(supabase, run.business_id, key);
-          scope.contactTimezone = state.timezone || undefined;
-          // A new key means a new contact: drop the previous key's
-          // ambiguous candidate zones too, or quiet hours would keep
-          // deciding on the previous person's clock.
-          scope.contactTimezoneCandidates = undefined;
+          if (state.timezone) {
+            scope.contactTimezone = state.timezone;
+            // A new key means a new contact: drop the previous key's
+            // ambiguous candidate zones too, or quiet hours would keep
+            // deciding on the previous person's clock.
+            scope.contactTimezoneCandidates = undefined;
+          } else {
+            // No saved zone for the new key: infer one from the lead
+            // address and the new phone's area code, the same as the
+            // claim-start read. The helper clears whichever scope field
+            // it does not set, so the previous key's zone cannot leak
+            // into the new key's decision either.
+            await applyContactTimezoneInference(
+              supabase,
+              run.business_id,
+              scope,
+              state.timezone,
+              state.timezoneSource,
+              key,
+              { exists: state.exists, primaryE164: state.primaryE164 }
+            );
+          }
         } catch (e) {
           console.error("executeRun contact timezone refresh", e);
         }

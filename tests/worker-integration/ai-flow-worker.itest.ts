@@ -445,7 +445,156 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(outbound ?? []).toHaveLength(0);
   });
 
-  const FIRST = "+14165550124";
+  it("reruns inference on a mid-claim phone change to a split number with no saved zone", async () => {
+    const biz = await seedBusiness(db, "IT late phone 701 inference");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    // The 701 lead has a contact row but no stored zone, so the claim
+    // starts with no clock and the mid-claim refresh must infer one.
+    const LEAD_701 = "+17015550100";
+    await seedContact(db, biz, LEAD_701);
+    // A 2h window around the current Chicago hour: inside it on both
+    // 701 candidate clocks (Chicago now, Denver an hour earlier), outside
+    // it on the business clock (New York is an hour ahead of Chicago, so
+    // its local time sits at the window end). An hour flip mid-test keeps
+    // Denver inside, so the verdict cannot flip while the run executes.
+    const chicagoHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(chicagoHour - 1),
+            resumeAt: hh(chicagoHour + 1)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // Webhook run: no trigger sender, so the claim starts with no phone
+    // key and no contact zone; the lead phone only appears when the
+    // extract step runs.
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "webhook",
+      windowText: `New integration lead. Phone: ${LEAD_701}. Please follow up.`
+    });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD_701);
+    // Deferred on the multi-zone intersection, not sent on the business
+    // clock: without the inference rerun the refresh leaves no zone and
+    // the send goes out on New York time.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    const { data: outbound } = await db
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("business_id", biz);
+    expect(outbound ?? []).toHaveLength(0);
+  });
+
+  it("uses America/Phoenix for a mid-claim phone change to a 602 number with no saved zone", async () => {
+    const biz = await seedBusiness(db, "IT late phone 602 inference");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    const LEAD_602 = "+16025550100";
+    await seedContact(db, biz, LEAD_602);
+    // A 3h window centred on the current Phoenix hour: inside it on the
+    // Phoenix clock, outside it on the business clock (New York is 2-3h
+    // ahead of Phoenix, so its local time sits at or past the window end).
+    const phoenixHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Phoenix",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(phoenixHour - 1),
+            resumeAt: hh(phoenixHour + 2)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "webhook",
+      windowText: `New integration lead. Phone: ${LEAD_602}. Please follow up.`
+    });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD_602);
+    // Deferred on the inferred Phoenix clock, not sent on the business
+    // clock: without the inference rerun the refresh leaves no zone and
+    // the send goes out on New York time.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    const { data: outbound } = await db
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("business_id", biz);
+    expect(outbound ?? []).toHaveLength(0);
+  });
   const OTHER = "+14165550125";
   const BUSINESS_DID = "+16028053377";
 
