@@ -5847,20 +5847,12 @@ serve(async (req: Request) => {
             event_id: eventId,
             forwarded: true
           });
-          // Stop on response: cancel this sender's pending runs of flows
-          // that stop when the contact replies, BEFORE the enqueue below,
-          // so a run this very reply starts is never eaten by its own
-          // trigger. (Safe Mode never runs the wait-resume, so there are no
-          // freshly-resumed runs to exempt.) Pause on response parks the
-          // same sender's runs of pause flows instead of canceling them.
-          // Best-effort, both.
-          if (from) {
-            await stopRunsOnResponse(supabase, businessId, from);
-            await pauseRunsOnResponse(supabase, businessId, from);
-          }
           // Persist FIRST so a sibling "text then link" webhook can correlate
           // against this job. status=done: the worker never claims it, so there
-          // is no double-forward and no AI reply. Then evaluate.
+          // is no double-forward and no AI reply. It also precedes the
+          // stop/pause below: the pause start is inferred from the pause-write
+          // time, so a row written after the pause would look like a new
+          // reply on wake and extend the pause a second time. Then evaluate.
           const { error: smJobErr } = await supabase.from("sms_inbound_jobs").insert({
             business_id: businessId,
             telnyx_event_id: eventId,
@@ -5873,6 +5865,17 @@ serve(async (req: Request) => {
           });
           if (smJobErr && (smJobErr as { code?: string }).code !== "23505") {
             console.error("safe mode inbound persist", smJobErr);
+          }
+          // Stop on response: cancel this sender's pending runs of flows
+          // that stop when the contact replies, BEFORE the enqueue below,
+          // so a run this very reply starts is never eaten by its own
+          // trigger. (Safe Mode never runs the wait-resume, so there are no
+          // freshly-resumed runs to exempt.) Pause on response parks the
+          // same sender's runs of pause flows instead of canceling them.
+          // Best-effort, both.
+          if (from) {
+            await stopRunsOnResponse(supabase, businessId, from);
+            await pauseRunsOnResponse(supabase, businessId, from);
           }
           // A natural-language stop still has to be stored. This return used
           // to sit above the explicit-stop check, so "Stop texting me." was
