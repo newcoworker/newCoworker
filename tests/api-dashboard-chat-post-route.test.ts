@@ -2201,6 +2201,9 @@ describe("POST /api/dashboard/chat, inline-fallback telemetry (dashboard_chat_in
   });
 
   it("stays silent when the turn routes to the worker over the cap", async () => {
+    // Local choice: the turn routes to the worker (the default mock is
+    // "pause", which refuses at the route instead and never hands off).
+    vi.mocked(getOverCapBehavior).mockResolvedValue("local");
     process.env.GOOGLE_API_KEY = "test-key";
     vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
       periodStart: "2026-07-01T00:00:00.000Z",
