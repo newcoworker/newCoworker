@@ -503,6 +503,20 @@ describe("inFlightChatJobAllowsFlowEdits", () => {
     await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
   });
 
+  it("refuses when the query returns no rows object (data null, no error)", async () => {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: null, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+  });
+
+  it("refuses when the read throws a non-Error value (a DB blip must not open the gate)", async () => {
+    const c = chain();
+    c.limit.mockRejectedValue("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(inFlightChatJobAllowsFlowEdits(BIZ)).resolves.toBe(false);
+  });
+
   it("uses the explicit client when one is passed (no default service client created)", async () => {
     const c = chain();
     c.limit.mockResolvedValue({ data: [{ can_manage_aiflows: true }], error: null });
