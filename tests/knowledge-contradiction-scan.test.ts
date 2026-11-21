@@ -1,0 +1,381 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn()
+}));
+
+import {
+  collectFlowStepTexts,
+  listRecentOutboundMessages,
+  scanAllBusinesses,
+  scanBusiness,
+  type RecentOutbound
+} from "@/lib/knowledge-contradictions/scan";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import type { AiFlowRow } from "@/lib/ai-flows/db";
+
+const BIZ = "biz-1";
+const FLOW_ID = "b8cf86d6-0000-4000-8000-000000000000";
+
+function kypDeps(overrides: Record<string, unknown> = {}) {
+  const dispatch = vi.fn().mockResolvedValue({ ok: true });
+  const insert = vi.fn().mockImplementation(async (_biz: string, detected: unknown) => ({
+    id: "conflict-1",
+    business_id: BIZ,
+    fact_key: "price",
+    status: "open",
+    values: (detected as { values: unknown }).values
+  }));
+  const deps = {
+    fetchConfig: vi.fn().mockResolvedValue({
+      identity_md: "## Pricing\nOur weekly rate is $100/week.",
+      soul_md: "",
+      memory_md: "The owner confirmed the price is $100/week.",
+      website_md: "",
+      profile_md: ""
+    }),
+    fetchFacts: vi.fn().mockResolvedValue([]),
+    fetchFlows: vi.fn().mockResolvedValue([
+      {
+        id: FLOW_ID,
+        business_id: BIZ,
+        name: "KYP Leads",
+        enabled: true,
+        definition: {
+          version: 1,
+          trigger: { type: "manual" },
+          steps: [
+            { id: "send_sms", type: "send_sms", body: "Your first week is just $200/week." },
+            { id: "send_email", type: "send_email", subject: "Welcome", body: "Membership is $800/month." }
+          ]
+        },
+        created_by: null,
+        created_at: "2026-11-01T00:00:00Z",
+        updated_at: "2026-11-01T00:00:00Z"
+      } as unknown as AiFlowRow
+    ]),
+    fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+    findMatching: vi.fn().mockResolvedValue(null),
+    insert,
+    markAlerted: vi.fn().mockResolvedValue(undefined),
+    dispatch,
+    scheduleVault: vi.fn(),
+    now: () => new Date("2026-11-20T15:00:00Z"),
+    ...overrides
+  };
+  return { deps, dispatch, insert };
+}
+
+describe("knowledge-contradiction scan", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("collects only the customer-visible text of flow steps", () => {
+    const texts = collectFlowStepTexts({
+      version: 1,
+      trigger: { type: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", body: "Hi, $100/week." },
+        { id: "s2", type: "send_email", subject: "Welcome", body: "Billed $800/month." },
+        { id: "s3", type: "wait", seconds: 60 },
+        { type: "send_sms", body: "No id, skipped." },
+        { id: "s4", type: "send_sms", body: "   " },
+        "not-an-object",
+        null
+      ]
+    });
+    expect(texts).toEqual([
+      { stepId: "s1", stepType: "send_sms", field: "body", text: "Hi, $100/week." },
+      { stepId: "s2", stepType: "send_email", field: "subject", text: "Welcome" },
+      { stepId: "s2", stepType: "send_email", field: "body", text: "Billed $800/month." }
+    ]);
+    expect(collectFlowStepTexts(null)).toEqual([]);
+    expect(collectFlowStepTexts({})).toEqual([]);
+    expect(collectFlowStepTexts({ steps: "nope" })).toEqual([]);
+  });
+
+  it("skips a step with an id but no type", () => {
+    const texts = collectFlowStepTexts({
+      version: 1,
+      trigger: { type: "manual" },
+      steps: [
+        { id: "s1", body: "Rate $100/week." },
+        { id: "s2", type: "send_sms", body: "Rate $200/week." }
+      ]
+    });
+    expect(texts).toEqual([{ stepId: "s2", stepType: "send_sms", field: "body", text: "Rate $200/week." }]);
+  });
+
+  it("scans soul, memory facts, and outbound messages as sources", async () => {
+    const { deps, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "Be kind. Our weekly rate is $300/week.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFacts: vi.fn().mockResolvedValue([
+        {
+          id: "fact-1",
+          subject_entity_id: "entity-1",
+          predicate: "weekly_price",
+          object_value: "$200/week",
+          source_text: ""
+        },
+        {
+          id: "fact-2",
+          subject_entity_id: "entity-1",
+          predicate: "empty_fact",
+          object_value: "",
+          source_text: ""
+        },
+        {
+          id: "fact-3",
+          subject_entity_id: "entity-1",
+          predicate: "value_only_fact",
+          object_value: null,
+          source_text: "$200/week"
+        },
+        {
+          id: "fact-4",
+          subject_entity_id: "entity-1",
+          predicate: "text_only_fact",
+          object_value: "$200/week",
+          source_text: null
+        }
+      ]),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [{ id: "sms-1", body: "Rate $800/month.", created_at: "not-a-date" }],
+        email: [
+          { id: "em-1", subject: "Hi", body_preview: "Rate $800/month.", created_at: "2026-11-19T00:00:00Z" },
+          { id: "em-2", subject: null, body_preview: null, created_at: "2026-11-19T00:00:00Z" }
+        ]
+      } as RecentOutbound)
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.sourcesScanned).toBe(7);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    const detected = insert.mock.calls[0]?.[1] as { values: Array<{ locations: Array<Record<string, unknown>> }> };
+    const sources = detected.values.flatMap((v) => v.locations.map((l) => l.source));
+    expect(sources).toContain("soul");
+    expect(sources).toContain("memory_fact");
+    expect(sources).toContain("sms_outbound");
+    expect(sources).toContain("email_outbound");
+    const locations = detected.values.flatMap((v) => v.locations.map((l) => l.location));
+    expect(locations).toContain("sent SMS not-a-date");
+    expect(locations).toContain("memory fact weekly_price");
+  });
+
+  it("detects the KYP conflict, stores it, alerts once, and re-syncs the vault", async () => {
+    const { deps, dispatch, insert } = kypDeps();
+    const result = await scanBusiness(BIZ, deps);
+    expect(result).toEqual({
+      businessId: BIZ,
+      sourcesScanned: 5,
+      conflictsFound: 1,
+      newConflicts: 1,
+      deduped: 0,
+      alertsSent: 1
+    });
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const call = dispatch.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(call.businessId).toBe(BIZ);
+    expect(call.kind).toBe("knowledge_conflict");
+    expect(call.ctaPath).toBe("/dashboard");
+    expect(call.summary).toBe(
+      "Your AI says $100/week and $200/week in different places. Which is current?"
+    );
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("does not re-ask an open conflict and does not re-sync the vault", async () => {
+    const existing = { id: "conflict-1", status: "open" };
+    const { deps, dispatch, insert } = kypDeps({ findMatching: vi.fn().mockResolvedValue(existing) });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("finds nothing when every source agrees", async () => {
+    const { deps, dispatch } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our rate is $100/week.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(0);
+    expect(result.newConflicts).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("scans every tenant and records a failed tenant without stopping", async () => {
+    const { deps } = kypDeps();
+    const listBusinesses = vi.fn().mockResolvedValue([{ id: BIZ }, { id: "biz-2" }]);
+    const failingFetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce(deps.fetchConfig())
+      .mockRejectedValueOnce(new Error("config read failed"));
+    const result = await scanAllBusinesses({
+      ...deps,
+      listBusinesses,
+      fetchConfig: failingFetchConfig
+    });
+    expect(result.scanned).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.errors).toEqual([{ businessId: "biz-2", message: "config read failed" }]);
+  });
+
+  it("records a non-Error tenant failure by its string form", async () => {
+    const { deps } = kypDeps();
+    const listBusinesses = vi.fn().mockResolvedValue([{ id: BIZ }, { id: "biz-2" }]);
+    const failingFetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce(deps.fetchConfig())
+      .mockRejectedValueOnce("config read blew up");
+    const result = await scanAllBusinesses({
+      ...deps,
+      listBusinesses,
+      fetchConfig: failingFetchConfig
+    });
+    expect(result.errors).toEqual([{ businessId: "biz-2", message: "config read blew up" }]);
+  });
+
+  it("reads recent outbound messages from central for a central tenant", async () => {
+    const smsRows = [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }];
+    const emailRows = [
+      { id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }
+    ];
+    const db = {
+      from: vi.fn((table: string) => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({
+          data: table === "sms_outbound_log" ? smsRows : emailRows,
+          error: null
+        })
+      }))
+    };
+    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+      client: db as never,
+      isVpsMode: async () => false
+    });
+    expect(out.sms).toEqual(smsRows);
+    expect(out.email).toEqual(emailRows);
+  });
+
+  it("reads recent outbound messages from the box for a vps tenant", async () => {
+    const readMoved = vi.fn(async (_biz: string, req: { table: string }) =>
+      req.table === "sms_outbound_log"
+        ? [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }]
+        : [{ id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }]
+    );
+    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+      isVpsMode: async () => true,
+      readMoved: readMoved as never
+    });
+    expect(out.sms).toHaveLength(1);
+    expect(out.email).toHaveLength(1);
+    expect(readMoved).toHaveBeenCalledTimes(2);
+  });
+
+  it("throws a readable error when the central outbound read fails", async () => {
+    const db = {
+      from: vi.fn(() => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({ data: null, error: new Error("db down") })
+      }))
+    };
+    await expect(
+      listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+        client: db as never,
+        isVpsMode: async () => false
+      })
+    ).rejects.toThrow("listRecentOutboundMessages(sms): db down");
+  });
+
+  it("reads the service client when no client is injected", async () => {
+    const smsRows = [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }];
+    const emailRows = [
+      { id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }
+    ];
+    const db = {
+      from: vi.fn((table: string) => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({
+          data: table === "sms_outbound_log" ? smsRows : emailRows,
+          error: null
+        })
+      }))
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+      isVpsMode: async () => false
+    });
+    expect(out.sms).toEqual(smsRows);
+    expect(out.email).toEqual(emailRows);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
+  });
+
+  it("throws a readable error when the central email read fails", async () => {
+    const db = {
+      from: vi.fn((table: string) => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue(
+          table === "email_log"
+            ? { data: null, error: new Error("email db down") }
+            : { data: [], error: null }
+        )
+      }))
+    };
+    await expect(
+      listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+        client: db as never,
+        isVpsMode: async () => false
+      })
+    ).rejects.toThrow("listRecentOutboundMessages(email): email db down");
+  });
+
+  it("treats null data pages as empty lists", async () => {
+    const db = {
+      from: vi.fn(() => ({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue({ data: null, error: null })
+      }))
+    };
+    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
+      client: db as never,
+      isVpsMode: async () => false
+    });
+    expect(out).toEqual({ sms: [], email: [] });
+  });
+});

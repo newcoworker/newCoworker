@@ -104,6 +104,8 @@ export const SWEEP_EXPECTATIONS: Record<
   "cron-sweep-watchdog": { maxGapMinutes: 1500, schedule: "30 3 * * *" },
   "data-retention-sweep": { maxGapMinutes: 1500, schedule: "35 1 * * *" },
   "document-expiration-sweep": { maxGapMinutes: 1500, schedule: "5 2 * * *" },
+  // Daily at 15:00 UTC (08:00 Phoenix), so the owner alert lands in business hours.
+  "knowledge-contradiction-sweep": { maxGapMinutes: 1500, schedule: "0 15 * * *" },
   // Sends only from the 3rd of the month; the daily tick is the retry.
   "monthly-growth-sweep": { maxGapMinutes: 1500, schedule: "20 16 * * *" },
   "monthly-intro-nudge-sweep": { maxGapMinutes: 1500, schedule: "15 15 * * *" },

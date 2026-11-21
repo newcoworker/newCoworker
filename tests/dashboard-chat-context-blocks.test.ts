@@ -329,4 +329,73 @@ describe("buildBusinessContextBlock", () => {
       ).toBeNull();
     }
   });
+
+  it("appends the hold-off note when an open knowledge conflict exists", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConflicts: vi.fn(async () => [
+        {
+          id: "conflict-1",
+          business_id: BIZ,
+          fact_key: "price",
+          fact_label: "price",
+          kind: "price",
+          values: [
+            {
+              displayValue: "$100/week",
+              displayValues: ["$100/week"],
+              normalized: (100 * 52) / 12,
+              locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+            },
+            {
+              displayValue: "$200/week",
+              displayValues: ["$200/week"],
+              normalized: (200 * 52) / 12,
+              locations: [
+                {
+                  source: "flow",
+                  location: "flow KYP Leads",
+                  excerpt: "$200/week",
+                  ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+                }
+              ]
+            }
+          ],
+          status: "open",
+          detected_at: "2026-11-20T15:00:00Z",
+          resolved_at: null,
+          resolved_by: null,
+          resolution: null,
+          alerted_at: null,
+          created_at: "2026-11-20T15:00:00Z",
+          updated_at: "2026-11-20T15:00:00Z"
+        }
+      ]) as never
+    });
+    expect(block).toContain("Do not quote the business's price");
+    expect(block).toContain("$100/week (identity.md)");
+    expect(block).toContain("say you will confirm it with the owner");
+  });
+
+  it("builds the block without the note when the conflicts read fails", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConflicts: vi.fn(async () => {
+        throw new Error("conflicts read failed");
+      }) as never
+    });
+    expect(block).toContain("# identity.md");
+    expect(block).not.toContain("Do not quote the business's price");
+  });
+
+  it("builds the block without the note when the conflicts read fails with a non-Error", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConflicts: vi.fn(async () => {
+        throw 42;
+      }) as never
+    });
+    expect(block).toContain("# identity.md");
+    expect(block).not.toContain("Do not quote the business's price");
+  });
 });

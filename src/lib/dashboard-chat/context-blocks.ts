@@ -21,6 +21,8 @@
 import { buildCustomTablesDigestMd } from "@/lib/custom-tables/core";
 import { countRowsByTable, listCustomTables } from "@/lib/custom-tables/db";
 import { getBusinessConfig } from "@/lib/db/configs";
+import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
+import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
 import { formatConnectedMailboxes, listCoworkerMailSenders } from "@/lib/email/coworker-send";
 import {
@@ -52,6 +54,8 @@ export type ContextBlockDeps = {
   /** Injectable for tests; production reads the owner's own tables. */
   fetchTables?: typeof listCustomTables;
   countRows?: typeof countRowsByTable;
+  /** Open knowledge conflicts, for the hold-off note. Production reads the store. */
+  fetchConflicts?: typeof listOpenConflicts;
   /** Injectable resolvers/reads (tests). */
   resolveCalendar?: typeof resolveCalendarConnection;
   resolveEmail?: typeof resolveEmailConnection;
@@ -188,9 +192,22 @@ export async function buildBusinessContextBlock(
   const fetchConfig = deps.fetchConfig ?? getBusinessConfig;
   const fetchTables = deps.fetchTables ?? listCustomTables;
   const countRows = deps.countRows ?? countRowsByTable;
+  /* c8 ignore next -- production default; tests inject */
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   try {
     const config = await fetchConfig(businessId);
     if (!config) return null;
+    // Best-effort, like the tables digest: a conflicts read that fails
+    // must not cost the owner their identity and memory context.
+    let holdOffNote: string | null = null;
+    try {
+      holdOffNote = formatHoldOffNote(await fetchConflicts(businessId));
+    } catch (err) {
+      logger.warn("owner chat: open conflicts read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
     const clipHead = (s: string): string =>
       s.length > BUSINESS_CONTEXT_MAX_CHARS
         ? `${s.slice(0, BUSINESS_CONTEXT_MAX_CHARS)}\n… (truncated)`
@@ -234,7 +251,7 @@ export async function buildBusinessContextBlock(
         });
       }
     }
-    if (!identity && !memory && !tablesMd) return null;
+    if (!identity && !memory && !tablesMd && !holdOffNote) return null;
     const parts = [
       "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):"
     ];
@@ -242,6 +259,7 @@ export async function buildBusinessContextBlock(
     if ((identity || (config.soul_md ?? "").trim()) && memory) parts.push(KNOWLEDGE_WINS_LINE);
     if (memory) parts.push(`# memory.md\n${clipTail(memory)}`);
     if (tablesMd) parts.push(tablesMd);
+    if (holdOffNote) parts.push(holdOffNote);
     return parts.join("\n\n");
   } catch (err) {
     logger.warn("owner chat: business context block read failed", {

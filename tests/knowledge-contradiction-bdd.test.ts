@@ -1,0 +1,248 @@
+/**
+ * BDD: the KYP pricing story, end to end.
+ *
+ *   Given the AI says $100/week in identity and memory, but $200/week in
+ *   a flow step and $800/month in a sent email,
+ *   When the daily scan runs,
+ *   Then the owner is asked once, the AI holds off quoting the price,
+ *   and confirming $200/week rewrites every live location while the sent
+ *   email stays as history. Undo puts it all back.
+ *
+ * The store is an in-memory stand-in for the knowledge_conflicts table
+ * (the PostgREST chains are pinned in knowledge-contradiction-store.test.ts);
+ * the docs and the flow are real strings rewritten through the real
+ * splice and flow-update paths, via the same injected fakes the resolve
+ * tests use.
+ */
+
+import { describe, expect, it, vi } from "vitest";
+import type { DetectedConflict } from "@/lib/knowledge-contradictions/detect";
+import {
+  replaceIdentitySection,
+  sectionBody,
+  splitIdentitySections
+} from "@/lib/knowledge-tools/identity-sections";
+import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
+import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
+import {
+  resolveConflict,
+  revertConflictResolution
+} from "@/lib/knowledge-contradictions/resolve";
+import { conflictSignature } from "@/lib/knowledge-contradictions/store";
+import type {
+  ConflictResolution,
+  KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
+
+const BIZ = "biz-kyp";
+const FLOW_ID = "b8cf86d6-0000-4000-8000-000000000000";
+
+describe("KYP pricing contradiction, end to end", () => {
+  it("detects once, asks once, holds off, rewrites on confirm, and undoes", async () => {
+    // ── Given: the tenant's records disagree ──────────────────────────
+    const tenant = {
+      identityDoc: "## Pricing\nOur weekly rate is $100/week.",
+      memoryDoc: "The owner confirmed the price is $100/week.",
+      flowDef: {
+        version: 1,
+        trigger: { type: "manual" },
+        steps: [{ id: "send_sms", type: "send_sms", body: "Your first week is just $200/week." }]
+      } as Record<string, unknown>,
+      sentEmail: "Welcome! Your membership is $800/month."
+    };
+    const conflicts: KnowledgeConflictRow[] = [];
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const scheduleVault = vi.fn();
+
+    const scanDeps = {
+      fetchConfig: vi.fn(async () => ({
+        identity_md: tenant.identityDoc,
+        soul_md: "",
+        memory_md: tenant.memoryDoc,
+        website_md: "",
+        profile_md: ""
+      })),
+      fetchFacts: vi.fn(async () => []),
+      fetchFlows: vi.fn(async () => [
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "KYP Leads",
+          enabled: true,
+          definition: tenant.flowDef,
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        }
+      ]),
+      fetchOutbound: vi.fn(async () => ({
+        sms: [],
+        email: [{ id: "email-1", subject: "Welcome", body_preview: tenant.sentEmail, created_at: "2026-11-18T00:00:00Z" }]
+      })),
+      findMatching: vi.fn(async (_biz: string, detected: DetectedConflict) =>
+        conflicts.find(
+          (row) =>
+            row.status === "open" &&
+            conflictSignature(row.fact_key, row.values) ===
+              conflictSignature(detected.factKey, detected.values)
+        ) ?? null
+      ),
+      insert: vi.fn(async (_biz: string, detected: DetectedConflict) => {
+        const row: KnowledgeConflictRow = {
+          id: `conflict-${conflicts.length + 1}`,
+          business_id: BIZ,
+          fact_key: detected.factKey,
+          fact_label: detected.factLabel,
+          kind: detected.kind,
+          values: detected.values,
+          status: "open",
+          detected_at: "2026-11-20T15:00:00Z",
+          resolved_at: null,
+          resolved_by: null,
+          resolution: null,
+          alerted_at: null,
+          created_at: "2026-11-20T15:00:00Z",
+          updated_at: "2026-11-20T15:00:00Z"
+        };
+        conflicts.push(row);
+        return row;
+      }),
+      markAlerted: vi.fn(async (id: string) => {
+        const row = conflicts.find((c) => c.id === id);
+        if (row) row.alerted_at = "2026-11-20T15:00:00Z";
+      }),
+      dispatch,
+      scheduleVault,
+      now: () => new Date("2026-11-20T15:00:00Z")
+    };
+
+    // ── When: the daily scan runs ─────────────────────────────────────
+    const first = await scanBusiness(BIZ, scanDeps);
+    expect(first.conflictsFound).toBe(1);
+    expect(first.newConflicts).toBe(1);
+    expect(conflicts).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(scheduleVault).toHaveBeenCalledWith(BIZ);
+
+    // ── Then: the AI holds off quoting the price ─────────────────────
+    const openBefore = conflicts.filter((c) => c.status === "open");
+    const note = formatHoldOffNote(openBefore);
+    expect(note).toContain("Do not quote the business's price");
+    expect(note).toContain("$100/week");
+    expect(note).toContain("$200/week");
+
+    // ── When: the scan runs again ────────────────────────────────────
+    const second = await scanBusiness(BIZ, scanDeps);
+    expect(second.newConflicts).toBe(0);
+    expect(second.deduped).toBe(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // ── When: the owner confirms $150/week (free text, neither found value) ─
+    const readKnowledge = vi.fn(async () => ({
+      sections: splitIdentitySections(tenant.identityDoc).map((s) => ({
+        ...s,
+        content: sectionBody(s)
+      })),
+      total_chars: tenant.identityDoc.length
+    }));
+    const updateKnowledge = vi.fn(async (_biz: string, args: Record<string, unknown>) => {
+      const spliced = replaceIdentitySection(
+        tenant.identityDoc,
+        { index: args.sectionIndex as number },
+        args.content as string
+      );
+      if (!spliced.ok) return spliced;
+      tenant.identityDoc = spliced.next;
+      return {
+        ok: true,
+        sections: splitIdentitySections(tenant.identityDoc).map((s) => ({
+          ...s,
+          content: sectionBody(s)
+        })),
+        total_chars: tenant.identityDoc.length
+      };
+    });
+    const readConfig = vi.fn(async () => ({
+      identity_md: tenant.identityDoc,
+      soul_md: "",
+      memory_md: tenant.memoryDoc,
+      website_md: "",
+      profile_md: ""
+    }));
+    const patchConfig = vi.fn(async (_biz: string, patch: Record<string, unknown>) => {
+      if (typeof patch.memory_md === "string") tenant.memoryDoc = patch.memory_md;
+    });
+    const fetchFlow = vi.fn(async () => ({
+      id: FLOW_ID,
+      business_id: BIZ,
+      name: "KYP Leads",
+      enabled: true,
+      definition: tenant.flowDef,
+      created_by: null,
+      created_at: "2026-11-01T00:00:00Z",
+      updated_at: "2026-11-01T00:00:00Z"
+    }));
+    const persistFlow = vi.fn(async (input: Record<string, unknown>) => {
+      tenant.flowDef = JSON.parse(JSON.stringify(input.definition)) as Record<string, unknown>;
+      return { id: FLOW_ID, business_id: BIZ, name: "KYP Leads", enabled: true, definition: tenant.flowDef };
+    });
+    const markResolved = vi.fn(async (id: string, resolution: ConflictResolution) => {
+      const row = conflicts.find((c) => c.id === id) as KnowledgeConflictRow;
+      row.status = "resolved";
+      row.resolved_at = resolution.resolvedAt;
+      row.resolved_by = resolution.confirmedBy;
+      row.resolution = resolution;
+      return row;
+    });
+    const reopen = vi.fn(async (id: string) => {
+      const row = conflicts.find((c) => c.id === id) as KnowledgeConflictRow;
+      row.status = "open";
+      row.resolved_at = null;
+      row.resolved_by = null;
+      row.resolution = null;
+      return row;
+    });
+    const resolveDeps = {
+      getConflict: vi.fn(async (_biz: string, id: string) => conflicts.find((c) => c.id === id) ?? null),
+      readKnowledge,
+      updateKnowledge,
+      readConfig,
+      patchConfig,
+      fetchFlow,
+      persistFlow,
+      listFacts: vi.fn(async () => []),
+      replaceFact: vi.fn(async () => ({ factId: "f", retired: 0, inserted: false })),
+      markResolved,
+      reopen,
+      scheduleVault
+    };
+
+    const conflictId = conflicts[0]?.id as string;
+    const resolved = await resolveConflict(BIZ, conflictId, "$150/week", "owner-1", resolveDeps);
+
+    // ── Then: every live location says $150/week ─────────────────────
+    expect(resolved.ok).toBe(true);
+    expect(tenant.identityDoc).toContain("$150/week");
+    expect(tenant.identityDoc).not.toContain("$100/week");
+    expect(tenant.memoryDoc).toContain("$150/week");
+    const step = (tenant.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+    expect(step.body).toBe("Your first week is just $150/week.");
+    expect(tenant.sentEmail).toContain("$800/month");
+    expect(conflicts[0]?.status).toBe("resolved");
+    expect(formatHoldOffNote(conflicts.filter((c) => c.status === "open"))).toBeNull();
+
+    // ── When: the owner undoes the confirmation ──────────────────────
+    const undone = await revertConflictResolution(BIZ, conflictId, "owner-1", resolveDeps);
+
+    // ── Then: the prior values are back and the question is open again ─
+    expect(undone.ok).toBe(true);
+    expect(tenant.identityDoc).toContain("$100/week");
+    expect(tenant.memoryDoc).toContain("$100/week");
+    const stepAfterUndo = (tenant.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<
+      string,
+      unknown
+    >;
+    expect(stepAfterUndo.body).toBe("Your first week is just $200/week.");
+    expect(conflicts[0]?.status).toBe("open");
+  });
+});

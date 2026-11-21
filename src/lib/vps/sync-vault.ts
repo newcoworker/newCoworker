@@ -57,6 +57,11 @@ import {
 import { buildGraphProjectionFiles } from "@/lib/memory/graph-projection";
 import { packTar } from "@/lib/tar/pack";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
+import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
+import {
+  listOpenConflicts,
+  type KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
 import { logger } from "@/lib/logger";
 
 export type VaultSyncOk = {
@@ -113,6 +118,8 @@ export type VaultSyncDeps = {
   ) => Promise<{ entities: MemoryEntityRow[]; facts: MemoryFactRow[] }>;
   /** Override the graph-mode inheritance resolution (tests). */
   resolveGraphMode?: typeof resolveMemoryGraphMode;
+  /** Override the open-conflicts lookup (tests). */
+  fetchConflicts?: (businessId: string) => Promise<KnowledgeConflictRow[]>;
 };
 
 /**
@@ -147,7 +154,8 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
  */
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
-  documentsMd: string = ""
+  documentsMd: string = "",
+  openConflicts: KnowledgeConflictRow[] = []
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
   const identity = trim(config.identity_md);
@@ -161,6 +169,11 @@ export function buildAgentInstructions(
   const memory = memoryForPrompt(identity, trim(config.memory_md), soul).trim();
   const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
   if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
+  // Open contradictions hold off quoting the disputed fact until the owner
+  // settles it. The note lists the values and where each lives, so the
+  // model says it will confirm instead of guessing.
+  const holdOffNote = formatHoldOffNote(openConflicts);
+  if (holdOffNote) parts.push(holdOffNote);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
   return parts.join("\n\n");
 }
@@ -452,9 +465,10 @@ export async function syncVaultToVps(
       facts: await listActiveFactsForBusiness(bid)
     }));
   const resolveGraphMode = deps.resolveGraphMode ?? resolveMemoryGraphMode;
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   /* c8 ignore stop */
 
-  const [biz, config, key, documents] = await Promise.all([
+  const [biz, config, key, documents, openConflicts] = await Promise.all([
     fetchBusiness(businessId),
     fetchConfig(businessId),
     fetchSshKey(businessId),
@@ -466,6 +480,15 @@ export async function syncVaultToVps(
         error: err instanceof Error ? err.message : String(err)
       });
       return [] as BusinessDocumentRow[];
+    }),
+    // Same for open conflicts: a failed read syncs without the hold-off
+    // note, and the next sync picks it up.
+    fetchConflicts(businessId).catch((err: unknown) => {
+      logger.warn("syncVaultToVps: open conflicts read failed; syncing without hold-off note", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return [] as KnowledgeConflictRow[];
     })
   ]);
 
@@ -486,7 +509,7 @@ export async function syncVaultToVps(
   if (!publicIp) return { ok: false, reason: "no_public_ip" };
 
   const documentsMd = buildDocumentsDigestMd(documents, now);
-  const instructions = buildAgentInstructions(config, documentsMd);
+  const instructions = buildAgentInstructions(config, documentsMd, openConflicts);
 
   // On-box knowledge-graph projection (graph tenants only, mode off keeps
   // the command byte-identical). A graph read failure must never block the

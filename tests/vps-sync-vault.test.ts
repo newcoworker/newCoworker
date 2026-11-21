@@ -35,6 +35,7 @@ import {
   type VaultSyncDeps
 } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
+import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -118,6 +119,7 @@ function freshDeps(overrides: Partial<VaultSyncDeps> = {}): Required<VaultSyncDe
     resolveGraphMode: vi.fn(async (value: string | null | undefined) =>
       value === "shadow" || value === "active" || value === "off" ? value : "off"
     ),
+    fetchConflicts: vi.fn(async () => []),
     ...overrides
   } as Required<VaultSyncDeps>;
 }
@@ -865,6 +867,106 @@ describe("syncVaultToVpsAndLog", () => {
     expect(logger.warn).toHaveBeenCalledWith(
       "vault sync threw",
       expect.objectContaining({ businessId: BIZ })
+    );
+  });
+});
+
+describe("knowledge-contradiction hold-off in the vault", () => {
+  const CONFLICT_ROW: KnowledgeConflictRow = {
+    id: "conflict-1",
+    business_id: BIZ,
+    fact_key: "price",
+    fact_label: "price",
+    kind: "price" as const,
+    values: [
+      {
+        displayValue: "$100/week",
+        displayValues: ["$100/week"],
+        normalized: (100 * 52) / 12,
+        locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+      },
+      {
+        displayValue: "$200/week",
+        displayValues: ["$200/week"],
+        normalized: (200 * 52) / 12,
+        locations: [
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$200/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+          }
+        ]
+      }
+    ],
+    status: "open" as const,
+    detected_at: "2026-11-20T15:00:00Z",
+    resolved_at: null,
+    resolved_by: null,
+    resolution: null,
+    alerted_at: null,
+    created_at: "2026-11-20T15:00:00Z",
+    updated_at: "2026-11-20T15:00:00Z"
+  };
+
+  it("appends the hold-off note after the knowledge-wins line when conflicts are open", () => {
+    const out = buildAgentInstructions(FULL_CONFIG, "", [CONFLICT_ROW]);
+    expect(out).toContain("Do not quote the business's price");
+    expect(out).toContain("$100/week (identity.md)");
+    expect(out).toContain("say you will confirm it with the owner");
+    expect(out.indexOf(KNOWLEDGE_WINS_LINE)).toBeLessThan(out.indexOf("Do not quote"));
+  });
+
+  it("leaves the instructions byte-identical when no conflicts are open", () => {
+    expect(buildAgentInstructions(FULL_CONFIG, "", [])).toBe(buildAgentInstructions(FULL_CONFIG));
+  });
+
+  it("ships the hold-off note into the vault when conflicts are open", async () => {
+    const deps = freshDeps({ fetchConflicts: vi.fn(async () => [CONFLICT_ROW]) });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.fetchConflicts).toHaveBeenCalledWith(BIZ);
+    const call = (deps.exec as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    // The agent instructions ride base64-encoded in the stdin script, so
+    // decode every payload and look for the note in the decoded text.
+    const decoded = [...(call.stdin as string).matchAll(/'([A-Za-z0-9+/=]+)'/g)]
+      .map((m) => Buffer.from(m[1], "base64").toString("utf8"))
+      .join("\n");
+    expect(decoded).toContain("Do not quote the business's price");
+  });
+
+  it("syncs without the note when the conflicts read fails, and warns", async () => {
+    const deps = freshDeps({
+      fetchConflicts: vi.fn(async () => {
+        throw new Error("conflicts read failed");
+      })
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    const call = (deps.exec as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    const decoded = [...(call.stdin as string).matchAll(/'([A-Za-z0-9+/=]+)'/g)]
+      .map((m) => Buffer.from(m[1], "base64").toString("utf8"))
+      .join("\n");
+    // The knowledge-wins line also says "Do not quote", so check for the
+    // hold-off note's own opening instead.
+    expect(decoded).not.toContain("Do not quote the business's price");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "syncVaultToVps: open conflicts read failed; syncing without hold-off note",
+      expect.objectContaining({ businessId: BIZ })
+    );
+  });
+
+  it("syncs without the note when the conflicts read fails with a non-Error", async () => {
+    const deps = freshDeps({
+      fetchConflicts: vi.fn(async () => {
+        throw "conflicts read blew up";
+      })
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "syncVaultToVps: open conflicts read failed; syncing without hold-off note",
+      expect.objectContaining({ businessId: BIZ, error: "conflicts read blew up" })
     );
   });
 });
