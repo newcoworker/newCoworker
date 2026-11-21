@@ -65,10 +65,21 @@ describe("evaluateTriggerConditions", () => {
   it("also tests contains against alsoMatch strings", () => {
     // A calendar title is not in the window text: without alsoMatch the
     // condition cannot see it, with it the title alone satisfies contains.
-    const conds = [{ type: "contains", value: "Connect" }];
-    expect(evaluateTriggerConditions(conds, "title: Weekly sync", "a@b.c")).toBe(false);
     expect(
-      evaluateTriggerConditions(conds, "title: Weekly sync", "a@b.c", undefined, ["Connect"])
+      evaluateTriggerConditions(
+        [{ type: "contains", value: "Connect" }],
+        "title: Weekly sync",
+        "a@b.c"
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains", value: "Connect" }],
+        "title: Weekly sync",
+        "a@b.c",
+        undefined,
+        ["Connect"]
+      )
     ).toBe(true);
   });
   it("supports regex and case-sensitive contains", () => {
