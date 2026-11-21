@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  contestedSpellings,
   formatHoldOffNote,
   holdOffLineForConflict,
   isFactHeldOff,
-  openConflictFactKeys
+  openConflictFactKeys,
+  redactContestedValues
 } from "@/lib/knowledge-contradictions/holdoff";
 import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
@@ -60,15 +62,34 @@ function row(overrides: Partial<KnowledgeConflictRow> = {}): KnowledgeConflictRo
 }
 
 describe("knowledge-contradiction holdoff", () => {
-  it("names both values and where each lives, and says to confirm", () => {
+  it("names the fact and where it lives, never the contested values", () => {
     const line = holdOffLineForConflict(row());
     expect(line).toContain("Do not quote the business's price");
-    expect(line).toContain("$100/week (identity.md)");
-    expect(line).toContain(
-      "$200/week (flow KYP Leads, step send_sms (send_sms), sent email 2026-11-18)"
-    );
+    expect(line).toContain("identity.md");
+    expect(line).toContain("flow KYP Leads, step send_sms (send_sms)");
+    expect(line).toContain("sent email 2026-11-18");
+    expect(line).toContain("The values are unconfirmed, do not repeat them");
     expect(line).toContain("say you will confirm it with the owner");
+    expect(line).not.toContain("$100/week");
+    expect(line).not.toContain("$200/week");
+    expect(line).not.toContain("$800/month");
     expect(line).not.toContain("—");
+  });
+
+  it("marks every disputed spelling unconfirmed and leaves settled values alone", () => {
+    const open = row();
+    const resolved = row({ id: "conflict-2", status: "resolved" });
+    expect(contestedSpellings([open])).toEqual(["$800/month", "$100/week", "$200/week"]);
+    expect(redactContestedValues("Our rate is $100/week. Ad spend is $30/day.", [open])).toBe(
+      "Our rate is [unconfirmed]. Ad spend is $30/day."
+    );
+    expect(redactContestedValues("Membership is $800/month.", [open])).toBe(
+      "Membership is [unconfirmed]."
+    );
+    expect(redactContestedValues("Our rate is $100/week.", [resolved])).toBe(
+      "Our rate is $100/week."
+    );
+    expect(redactContestedValues("Nothing disputed here.", [open])).toBe("Nothing disputed here.");
   });
 
   it("formats the block for every open conflict, or null when none", () => {

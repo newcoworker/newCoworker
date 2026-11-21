@@ -57,7 +57,7 @@ import {
 import { buildGraphProjectionFiles } from "@/lib/memory/graph-projection";
 import { packTar } from "@/lib/tar/pack";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
-import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
+import { formatHoldOffNote, redactContestedValues } from "@/lib/knowledge-contradictions/holdoff";
 import {
   listOpenConflicts,
   type KnowledgeConflictRow
@@ -158,20 +158,26 @@ export function buildAgentInstructions(
   openConflicts: KnowledgeConflictRow[] = []
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const identity = trim(config.identity_md);
-  const profile = trim(config.profile_md);
-  const soul = trim(config.soul_md);
-  const website = trim(config.website_md);
-  const documents = trim(documentsMd);
+  // While a conflict is open, every disputed spelling reads
+  // [unconfirmed] in the instructions, so the customer-facing coworker
+  // never sees the number it must not quote. Resolved conflicts pass
+  // through untouched: their values are settled and quotable again.
+  const redact = (value: string): string => redactContestedValues(value, openConflicts);
+  const identity = redact(trim(config.identity_md));
+  const profile = redact(trim(config.profile_md));
+  const soul = redact(trim(config.soul_md));
+  const website = redact(trim(config.website_md));
+  const documents = redact(trim(documentsMd));
   // The stored memory.md file stays the owner's document. The instructions
   // string drops bullets that contradict the knowledge document or a
   // specific instruction in soul, which is what the coworker actually reads.
-  const memory = memoryForPrompt(identity, trim(config.memory_md), soul).trim();
+  const memory = redact(memoryForPrompt(identity, trim(config.memory_md), soul).trim());
   const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
   if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
   // Open contradictions hold off quoting the disputed fact until the owner
-  // settles it. The note lists the values and where each lives, so the
-  // model says it will confirm instead of guessing.
+  // settles it. The note names the fact and where the disagreement lives,
+  // never the values themselves, so the model says it will confirm
+  // instead of guessing.
   const holdOffNote = formatHoldOffNote(openConflicts);
   if (holdOffNote) parts.push(holdOffNote);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;

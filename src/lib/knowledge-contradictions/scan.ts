@@ -14,6 +14,10 @@
  * re-created for the same values. Per-tenant failures are collected and
  * the sweep continues, a dead tenant must not silence the fleet.
  *
+ * Only live tenants are scanned (businesses.status = 'online').
+ * Offline, high-load, and wiped businesses get no alerts and no vault
+ * sync.
+ *
  * Outbound messages are residency-moved tables (sms_outbound_log,
  * email_log): a vps tenant reads them from the box, everyone else from
  * central, the same branch getNotifications uses.
@@ -21,7 +25,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusinessConfig } from "@/lib/db/configs";
-import { listBusinesses } from "@/lib/db/businesses";
+import { listBusinesses, type BusinessRow } from "@/lib/db/businesses";
 import { listActiveFactsForBusiness } from "@/lib/memory/graph-db";
 import { listAiFlows, type AiFlowRow } from "@/lib/ai-flows/db";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
@@ -383,12 +387,18 @@ export type ScanAllResult = {
   errors: Array<{ businessId: string; message: string }>;
 };
 
-/** Scan every tenant. One tenant's failure is recorded, never fatal. */
+/** Only live tenants are scanned: offline, high-load, and wiped
+ * businesses get no alerts and no vault sync. */
+export function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
+  return business.status === "online";
+}
+
+/** Scan every live tenant. One tenant's failure is recorded, never fatal. */
 export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAllResult> {
   /* c8 ignore start -- production default; tests inject listBusinesses */
   const list = deps.listBusinesses ?? listBusinesses;
   /* c8 ignore stop */
-  const businesses = await list();
+  const businesses = (await list()).filter(isScannableBusiness);
   const result: ScanAllResult = {
     scanned: 0,
     newConflicts: 0,

@@ -909,12 +909,26 @@ describe("knowledge-contradiction hold-off in the vault", () => {
     updated_at: "2026-11-20T15:00:00Z"
   };
 
-  it("appends the hold-off note after the knowledge-wins line when conflicts are open", () => {
+  it("appends the hold-off note after the knowledge-wins line when conflicts are open, with no contested value verbatim", () => {
     const out = buildAgentInstructions(FULL_CONFIG, "", [CONFLICT_ROW]);
     expect(out).toContain("Do not quote the business's price");
-    expect(out).toContain("$100/week (identity.md)");
+    expect(out).toContain("identity.md");
+    expect(out).toContain("The values are unconfirmed, do not repeat them");
     expect(out).toContain("say you will confirm it with the owner");
+    expect(out).not.toContain("$100/week");
+    expect(out).not.toContain("$200/week");
     expect(out.indexOf(KNOWLEDGE_WINS_LINE)).toBeLessThan(out.indexOf("Do not quote"));
+  });
+
+  it("redacts contested values out of the identity text", () => {
+    const out = buildAgentInstructions(
+      { ...FULL_CONFIG, identity_md: "# identity\nOur rate is $100/week. Ad spend is $30/day." },
+      "",
+      [CONFLICT_ROW]
+    );
+    expect(out).toContain("Our rate is [unconfirmed]");
+    expect(out).toContain("Ad spend is $30/day");
+    expect(out).not.toContain("$100/week");
   });
 
   it("leaves the instructions byte-identical when no conflicts are open", () => {

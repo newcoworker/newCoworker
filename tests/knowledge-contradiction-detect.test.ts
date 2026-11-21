@@ -83,6 +83,45 @@ describe("knowledge-contradiction detect", () => {
     expect(conflicts).toHaveLength(0);
   });
 
+  it("still flags $100/week against $800/month", () => {
+    const conflicts = detectConflicts([
+      source("Our rate is $100/week."),
+      source("Billed at $800/month.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price");
+  });
+
+  it("does not flag a weekly fee next to daily ad spend (KYP regression)", () => {
+    // KYP's live identity: a $100/week management fee and $25-$30/day ad
+    // spend. The daily figure is a different fact, not a second price.
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week. Ad spend runs $30/day."),
+      source("Ad spend is $30/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("keeps the weekly conflict when daily ad spend sits alongside it", () => {
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week. Ad spend runs $30/day."),
+      source("Your first week is just $200/week.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price");
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$100/week", "$200/week"]);
+  });
+
+  it("flags two disagreeing daily rates against each other", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $30/day."),
+      source("Ad spend is capped at $50/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price:daily");
+    expect(conflicts[0]?.factLabel).toBe("daily price");
+  });
+
   it("finds no conflict when every source agrees", () => {
     const conflicts = detectConflicts([
       source("Our rate is $100/week."),

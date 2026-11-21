@@ -9,11 +9,15 @@
  * setup", "20% off first month") have no stable comparable form here;
  * they are a model-extraction extension point, not silently guessed at.
  *
- * Money normalization: a weekly, daily, monthly, or yearly rate converts
- * to its monthly equivalent, so "$200/week" and "$800/month" compare as
+ * Money normalization: a weekly, monthly, or yearly rate converts to
+ * its monthly equivalent, so "$200/week" and "$800/month" compare as
  * the same price (about 8% apart, inside the agreement tolerance) while
- * "$100/week" conflicts with both. Hourly and per-session rates keep
- * their own fact keys because no monthly equivalent is meaningful.
+ * "$100/week" conflicts with both. Daily rates keep their own fact key:
+ * a daily figure is a different fact from a weekly fee (KYP's live
+ * identity has a $100/week management fee and $25-$30/day ad spend),
+ * so the two are never compared and confirming one never rewrites the
+ * other. Hourly and per-session rates keep their own fact keys because
+ * no monthly equivalent is meaningful.
  */
 
 /** Where one extracted fact was found. */
@@ -130,8 +134,17 @@ export function monthlyEquivalent(amount: number, unit: MoneyUnit): number | nul
   }
 }
 
+/**
+ * Rate families. Weekly, monthly, and yearly rates are one recurring
+ * family, compared by monthly equivalent. A daily rate is its own
+ * family: "$100/week" (a management fee) and "$30/day" (ad spend) are
+ * different facts, not two spellings of one price, so they never
+ * conflict and confirming one never rewrites the other. Hourly,
+ * per-session, and bare amounts keep their own keys, as before.
+ */
 function priceFactKey(unit: MoneyUnit): string {
   if (unit === null) return "price:amount";
+  if (unit === "day") return "price:daily";
   if (unit === "hour") return "price:hourly";
   if (unit === "session" || unit === "visit" || unit === "each") return "price:session";
   return "price";
@@ -139,6 +152,7 @@ function priceFactKey(unit: MoneyUnit): string {
 
 function priceFactLabel(unit: MoneyUnit): string {
   if (unit === null) return "amount";
+  if (unit === "day") return "daily price";
   if (unit === "hour") return "hourly price";
   if (unit === "session" || unit === "visit" || unit === "each") return "price per session";
   return "price";

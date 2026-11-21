@@ -330,9 +330,12 @@ describe("buildBusinessContextBlock", () => {
     }
   });
 
-  it("appends the hold-off note when an open knowledge conflict exists", async () => {
+  it("puts the hold-off first, drops quote-freely, and redacts the contested values", async () => {
     const block = await buildBusinessContextBlock(BIZ, {
-      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConfig: vi.fn(async () => ({
+        identity_md: "Business: X. Our rate is $100/week. Ad spend is $30/day.",
+        memory_md: "The owner confirmed the price is $100/week."
+      })) as never,
       fetchConflicts: vi.fn(async () => [
         {
           id: "conflict-1",
@@ -373,8 +376,18 @@ describe("buildBusinessContextBlock", () => {
       ]) as never
     });
     expect(block).toContain("Do not quote the business's price");
-    expect(block).toContain("$100/week (identity.md)");
     expect(block).toContain("say you will confirm it with the owner");
+    // The hold-off overrides the quote-freely line and sits ahead of the
+    // identity and memory it constrains.
+    expect(block).not.toContain("quote from it freely");
+    const text = block ?? "";
+    expect(text.indexOf("UNCONFIRMED FACTS")).toBeLessThan(text.indexOf("# identity.md"));
+    // Neither contested value appears verbatim anywhere in the block,
+    // and the undisputed daily figure survives untouched.
+    expect(block).not.toContain("$100/week");
+    expect(block).not.toContain("$200/week");
+    expect(block).toContain("Our rate is [unconfirmed]");
+    expect(block).toContain("Ad spend is $30/day");
   });
 
   it("builds the block without the note when the conflicts read fails", async () => {
