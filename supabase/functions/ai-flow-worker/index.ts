@@ -3123,11 +3123,17 @@ function isOwnerAlertStep(step: FlowStep): boolean {
  * "Positively the lead" is the rule, mirroring the footer scope: when
  * the lead's number/email is unknown the gate cannot prove a send is
  * to them, and the planner's own skip is the backstop. The lead's number
- * is read from every place it can wear: the extracted lead_phone var,
- * the __customer_called_from stamp (the caller who phoned in, the only
+ * is read from the extracted lead_phone var and the
+ * __customer_called_from stamp (the caller who phoned in, the only
  * lead identity an SMS-triggered flow texting {{trigger.from}} ever
- * has), the trigger sender, and the number the run is waiting on.
- * A send matching ANY of them is lead-facing.
+ * has). The trigger sender counts only when the flow does not deal in
+ * lead phones: a partner-fed flow's trigger.from is the partner's line
+ * (the Danfar/HomeLight lesson, same rule as ownershipLeadPhone), and
+ * a send to it is not a send to the lead. The number the run is
+ * waiting on counts only when it is already a known lead number, so
+ * it is deliberately not added here: a wait parked on a partner's
+ * line must not make a send to that line lead-facing. A send matching
+ * ANY of the resulting numbers is lead-facing.
  */
 async function isLeadFacingStep(
   supabase: Supabase,
@@ -3136,16 +3142,22 @@ async function isLeadFacingStep(
   scope: Scope
 ): Promise<boolean> {
   const leadPhones = new Set<string>();
-  for (const raw of [
-    leadPhoneFromVars(scope.vars),
-    scope.vars[CUSTOMER_CALLED_FROM_VAR],
-    scope.trigger.from,
-    (run.context?.waiting_reply as { from?: unknown } | undefined)?.from
-  ]) {
-    if (typeof raw !== "string") continue;
+  const addLeadPhone = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
     const e164 = normalizeE164(raw);
     if (e164 !== null) leadPhones.add(e164);
-  }
+  };
+  addLeadPhone(leadPhoneFromVars(scope.vars));
+  addLeadPhone(scope.vars[CUSTOMER_CALLED_FROM_VAR]);
+  // trigger.from is the lead only when the flow does not deal in lead
+  // phones: a partner-fed flow's trigger.from is the partner's line,
+  // and a send to it is not a send to the lead.
+  if (scope.dealsInLeadPhone !== true) addLeadPhone(scope.trigger.from);
+  // The number the run is waiting on is deliberately not added: it
+  // counts only when it is already a known lead number (the extracted
+  // lead phone or the stamp), in which case it is already in the set.
+  // A wait parked on a partner's line must not make a send to that
+  // line lead-facing.
   const isLeadPhone = (to: string): boolean => {
     const toE164 = normalizeE164(to);
     return toE164 !== null && leadPhones.has(toE164);

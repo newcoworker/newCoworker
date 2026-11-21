@@ -122,13 +122,20 @@ describe("customer-called diversion: run-level gate", () => {
     // lead: an owner alert down the send_sms path must pass through.
     expect(fn).toContain("leadPhoneFromVars(scope.vars)");
     expect(fn).toContain("normalizeE164(to)");
-    // D1: the lead's number is read from every place it can wear, not
-    // just the extracted lead_phone var. An SMS-triggered flow texting
-    // {{trigger.from}} has no lead_phone at send time, so the stamp, the
-    // trigger sender, and the number the run is waiting on all count.
+    // D1: the lead's number is read from the extracted lead_phone var
+    // and the __customer_called_from stamp. The trigger sender counts
+    // only when the flow does not deal in lead phones: a partner-fed
+    // flow's trigger.from is the partner's line (the Danfar/HomeLight
+    // lesson, same rule as ownershipLeadPhone), and a send to it is not
+    // a send to the lead. The number the run is waiting on is
+    // deliberately not added: a wait parked on the lead is already
+    // covered by the extracted lead phone and the stamp, and a wait
+    // parked on a partner's line must not make a send to that line
+    // lead-facing.
     expect(fn).toContain("CUSTOMER_CALLED_FROM_VAR");
     expect(fn).toContain("scope.trigger.from");
-    expect(fn).toContain("waiting_reply");
+    expect(fn).toContain("scope.dealsInLeadPhone");
+    expect(fn).not.toContain("waiting_reply");
   });
 
   it("share_document is lead-facing on its own recipient (D3)", () => {

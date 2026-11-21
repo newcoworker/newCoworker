@@ -1,4 +1,7 @@
 import type { AiFlowDefinition, FlowStep } from "./types.ts";
+import { flowDealsInLeadPhone } from "./claim_owner_gate.ts";
+import { normalizeE164 } from "../normalize_e164.ts";
+import { leadPhoneFromVars } from "./offer_identity.ts";
 
 /**
  * "Customer Called" pause (Lead Management PRD Ch4 / Ch9 Scenario 3).
@@ -159,18 +162,12 @@ const OPERATIONAL_TRIGGER_CHANNELS = new Set(["calendar", "schedule", "birthday"
  *   1. The trigger channel: an operational trigger (see
  *      OPERATIONAL_TRIGGER_CHANNELS) is out of scope outright.
  *   2. The steps: does any step (trunk, branch arm, else) pursue the
- *      lead? The pursuit set mirrors the worker gate's lead-facing set
- *      (isLeadFacingStep): waits and calls (wait_for_reply,
- *      place_ai_call, warm_call, follow_up_cadence, reply_to_comment)
- *      are lead-directed by construction, and sends (send_sms,
- *      send_whatsapp, send_email, share_document) count unless they are
- *      positively directed away from the lead: a named teammate
- *      (toAgentName / toAgentNameVar), an employee ref, or an explicit
- *      ownerFacing send_sms. A plain send is presumed lead-directed:
- *      the run matched this caller, and the gate still verifies the
- *      recipient per step before diverting. outbound_call is in neither
- *      list: the gate does not treat it as lead-facing, so this
- *      classifier does not either.
+ *      lead? Only the four pursuit steps count (wait_for_reply,
+ *      place_ai_call, warm_call, follow_up_cadence): a flow that only
+ *      sends (a promo blast, a birthday gift, a booking confirmation)
+ *      is not a follow-up, even when the send goes to the lead. A
+ *      webhook booking or appointment confirmation keeps running when
+ *      the contact calls.
  *
  * The walk is recursive because the pursuit step can sit inside a branch
  * arm. Malformed input returns false; callers fail OPEN toward pausing
@@ -194,19 +191,7 @@ export function flowIsLeadFollowUp(def: AiFlowDefinition): boolean {
       case "place_ai_call":
       case "warm_call":
       case "follow_up_cadence":
-      case "reply_to_comment":
         return true;
-      case "send_sms":
-      case "send_whatsapp":
-      case "send_email":
-      case "share_document": {
-        if (typeof step.toAgentName === "string" && step.toAgentName.trim()) return false;
-        if (typeof step.toAgentNameVar === "string" && step.toAgentNameVar.trim()) return false;
-        const toRef = step.toRef as { source?: unknown } | undefined;
-        if (toRef && toRef.source === "employee") return false;
-        if (step.ownerFacing === true) return false;
-        return true;
-      }
       default:
         return false;
     }
@@ -256,6 +241,71 @@ export type CustomerCalledResult = {
 const NOOP: CustomerCalledResult = { resumedWaits: 0, deferredRuns: 0, tagged: false };
 
 /**
+ * Is this caller a routed-partner line for the tenant, not a lead?
+ * Two tables carry the partner numbers: voice_caller_transfer_rules
+ * (per-caller warm-transfer rules, e.g. Clever's +18332253837, seeded
+ * per tenant) and voice_handoff_chains (per-caller handoff chains,
+ * e.g. HomeLight's +14159157879, which rings Dave, then Amy, then
+ * AI). A partner who phones in must never pause the runs it started:
+ * one call would cancel every queued or parked run that partner fed,
+ * across all its leads, and page each lead's owner about a "called
+ * in" lead who never called. Returns true only on a positive row; a
+ * lookup error fails open toward pausing (the old behavior), because
+ * this module must never break call routing.
+ */
+async function isRoutedPartnerNumber(
+  supabase: AnyClient,
+  businessId: string,
+  callerE164: string
+): Promise<boolean> {
+  for (const table of ["voice_caller_transfer_rules", "voice_handoff_chains"] as const) {
+    try {
+      const { data, error } = await supabase
+        .from(table)
+        .select("from_e164")
+        .eq("business_id", businessId)
+        .eq("from_e164", callerE164)
+        .maybeSingle();
+      if (error) {
+        console.error("customer_called: routed-partner lookup", error);
+      } else if (data) {
+        return true;
+      }
+    } catch (e) {
+      console.error("customer_called: routed-partner lookup", e);
+    }
+  }
+  return false;
+}
+
+/**
+ * Is the caller this run's lead? For a flow that deals in lead phones
+ * (see flowDealsInLeadPhone), trigger.from is the partner's line when
+ * the flow is partner-fed, so the caller counts as the lead only when
+ * the run's extracted lead phone is the caller. When the lead phone
+ * is not yet known (not extracted, or extracted empty), the run
+ * matched on trigger.from and the caller is taken as the lead: the
+ * routed-partner denylist already excluded partner lines, and a
+ * missed pause here is a lead texted mid-call. A run whose lead
+ * phone is known and differs from the caller is a different lead's
+ * run (or a partner-fed run), and stays untouched.
+ */
+function isCallerTheRunsLead(
+  context: Record<string, unknown> | null,
+  caller: string
+): boolean {
+  const vars =
+    context?.vars && typeof context.vars === "object"
+      ? (context.vars as Record<string, unknown>)
+      : {};
+  const leadPhone = leadPhoneFromVars(vars);
+  if (!leadPhone) return true;
+  const leadE164 = normalizeE164(leadPhone);
+  if (leadE164 === null) return true;
+  return leadE164 === normalizeE164(caller);
+}
+
+/**
  * Pause a calling lead's SMS automation. Returns what changed so the caller
  * can decide whether to notify the owner. Never throws.
  */
@@ -267,6 +317,10 @@ export async function pauseLeadAutomationOnCall(
 ): Promise<CustomerCalledResult> {
   if (!callerE164) return NOOP;
   try {
+    // A routed-partner line never pauses: a partner who phones in is
+    // not a lead calling in, and pausing on its number would cancel
+    // every run that partner started, across all its leads.
+    if (await isRoutedPartnerNumber(supabase, businessId, callerE164)) return NOOP;
     // Defer FIRST, resume second: the resume flips a parked wait back to
     // "queued", and the defer scan matches queued runs by lead phone, so
     // resuming first would re-defer the run it just woke
@@ -301,7 +355,11 @@ export async function pauseLeadAutomationOnCall(
  * mirrors deferQueuedRuns (one ai_flows query for the distinct flow
  * ids); anything unknown fails open toward resolving (missing row,
  * malformed definition, lookup error, or no flow_id on the row),
- * because a missed resume is a lead texted mid-call.
+ * because a missed resume is a lead texted mid-call. For a flow that
+ * deals in lead phones, the wait resolves only when it is parked on
+ * the lead's number: a partner-fed flow's wait can be parked on the
+ * partner's line, and resolving it would cancel that partner's run
+ * for a lead who never called.
  */
 async function resumeWaitsWithSentinel(
   supabase: AnyClient,
@@ -337,6 +395,7 @@ async function resumeWaitsWithSentinel(
     )
   ];
   const followUpByFlow = new Map<string, boolean>();
+  const dealsInLeadPhoneByFlow = new Map<string, boolean>();
   if (flowIds.length > 0) {
     const { data: flows, error: flowsErr } = await supabase
       .from("ai_flows")
@@ -352,13 +411,22 @@ async function resumeWaitsWithSentinel(
         const steps = (row.definition as { steps?: unknown } | null)?.steps;
         if (Array.isArray(steps)) {
           followUpByFlow.set(row.id, flowIsLeadFollowUp(row.definition as AiFlowDefinition));
+          dealsInLeadPhoneByFlow.set(
+            row.id,
+            flowDealsInLeadPhone(row.definition as AiFlowDefinition)
+          );
         }
       }
     }
   }
   const inScope = rows.filter((r) => {
     if (typeof r.flow_id !== "string" || !r.flow_id) return true;
-    return followUpByFlow.get(r.flow_id) !== false;
+    if (followUpByFlow.get(r.flow_id) === false) return false;
+    if (dealsInLeadPhoneByFlow.get(r.flow_id) !== true) return true;
+    // The query matched waiting_reply.from to the caller, so the wait
+    // is parked on the lead only when the run's lead phone is the
+    // caller (or not yet known; see isCallerTheRunsLead).
+    return isCallerTheRunsLead(r.context, from);
   });
   let resumed = 0;
   for (const run of inScope) {
@@ -419,7 +487,10 @@ async function resumeWaitsWithSentinel(
 /**
  * Push out this lead's QUEUED runs (identified by the triggering sender or
  * the extracted lead phone) so sleeping follow-ups don't fire mid-call. Only
- * runs that would wake sooner than the defer window are touched.
+ * runs that would wake sooner than the defer window are touched. For a flow
+ * that deals in lead phones, only runs whose lead phone is the caller (or
+ * not yet known) are touched: a partner-fed run matched on the partner's
+ * trigger.from stays untouched.
  */
 async function deferQueuedRuns(
   supabase: AnyClient,
@@ -472,6 +543,7 @@ async function deferQueuedRuns(
     )
   ];
   const followUpByFlow = new Map<string, boolean>();
+  const dealsInLeadPhoneByFlow = new Map<string, boolean>();
   if (flowIds.length > 0) {
     const { data: flows, error: flowsErr } = await supabase
       .from("ai_flows")
@@ -487,13 +559,24 @@ async function deferQueuedRuns(
         const steps = (row.definition as { steps?: unknown } | null)?.steps;
         if (Array.isArray(steps)) {
           followUpByFlow.set(row.id, flowIsLeadFollowUp(row.definition as AiFlowDefinition));
+          dealsInLeadPhoneByFlow.set(
+            row.id,
+            flowDealsInLeadPhone(row.definition as AiFlowDefinition)
+          );
         }
       }
     }
   }
   const scoped = due.filter((r) => {
     if (typeof r.flow_id !== "string" || !r.flow_id) return true;
-    return followUpByFlow.get(r.flow_id) !== false;
+    if (followUpByFlow.get(r.flow_id) === false) return false;
+    if (dealsInLeadPhoneByFlow.get(r.flow_id) !== true) return true;
+    // The query matched trigger.from or lead_phone to the caller, so
+    // for a lead-phone flow the caller is the lead only when the
+    // run's lead phone is the caller (or not yet known; see
+    // isCallerTheRunsLead). A partner-fed run matched on the
+    // partner's trigger.from stays untouched.
+    return isCallerTheRunsLead(r.context, caller);
   });
   if (scoped.length === 0) return 0;
   // Per-run update, not one bulk `.in("id", ...)`: the stamp is a run-level

@@ -74,6 +74,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("resumes parked waits with the sentinel (default + custom saveAs, marker stamped)", async () => {
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // queued defer runs FIRST (see pauseLeadAutomationOnCall): none
       {
         data: [
@@ -124,6 +126,8 @@ describe("pauseLeadAutomationOnCall", () => {
   it("defers only the caller's queued runs that would wake sooner, then tags the contact", async () => {
     const resumeIso = new Date(NOW + CUSTOMER_CALLED_DEFER_MINUTES * 60_000).toISOString();
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         // Queued lookup runs FIRST: q1 (never deferred) and q2 (wakes sooner)
         // get pushed; q3 already sleeps PAST the window and must keep its
@@ -188,6 +192,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // claimable on the next tick.
     const resumeIso = new Date(NOW + CUSTOMER_CALLED_DEFER_MINUTES * 60_000).toISOString();
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [{ id: "q1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null }],
         error: null
@@ -240,6 +246,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // rows), the re-read returns the worker's newer context, and the
     // second update carries THAT context forward at the fresh revision.
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [
           {
@@ -329,6 +337,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // The run left queued between the scan and the update: no second
     // update, no defer counted, no tag (nothing was paused).
     const movedOn = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
         error: null
@@ -349,6 +359,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
     // The run already sleeps past the window on re-read: same give-up.
     const pastWindow = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [{ id: "q1", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 5 }],
         error: null
@@ -377,7 +389,7 @@ describe("pauseLeadAutomationOnCall", () => {
     ).toHaveLength(1);
   });
 
-  it("lead-follow-up scope: a calendar-triggered reminder run is left alone, a send-only lead cadence is stamped (P1)", async () => {
+  it("lead-follow-up scope: a calendar-triggered reminder and a send-only lead cadence are left alone, a wait-based cadence is stamped (P1, round 3)", async () => {
     const reminderFlow = {
       id: "f1",
       definition: {
@@ -389,28 +401,44 @@ describe("pauseLeadAutomationOnCall", () => {
         ]
       }
     };
-    const cadenceFlow = {
+    const promoFlow = {
       id: "f2",
       definition: {
         version: 1,
         trigger: { channel: "sms", conditions: [] },
-        steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
+        steps: [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Black Friday VIP Early Access" }
+        ]
       }
     };
-    // The reminder never chases the lead as a sale (calendar trigger):
-    // no defer, no stamp, no tag for it. The send-only cadence IS lead
-    // follow-up under P1 (no wait needed): it defers and carries the
-    // stamp into its wake.
+    const cadenceFlow = {
+      id: "f3",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          { id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" },
+          { id: "wait", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    // The reminder never chases the lead as a sale (calendar trigger)
+    // and the promo is a pure send, not a follow-up: neither defers,
+    // neither is stamped. Only the wait-based cadence defers and
+    // carries the stamp into its wake.
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [
           { id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 },
-          { id: "q2", flow_id: "f2", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }
+          { id: "q2", flow_id: "f2", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 },
+          { id: "q3", flow_id: "f3", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }
         ],
         error: null
       },
-      { data: [reminderFlow, cadenceFlow], error: null },
-      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
+      { data: [reminderFlow, promoFlow, cadenceFlow], error: null },
+      { data: [{ id: "q3" }], error: null }, // q3 defer update landed
       { data: [], error: null }, // no parked waits
       { data: { id: "c1", tags: [] }, error: null },
       { data: null, error: null } // tag update
@@ -419,9 +447,10 @@ describe("pauseLeadAutomationOnCall", () => {
     expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
     const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
     expect(updates).toHaveLength(1);
-    // Only the cadence was stamped: the reminder was never touched, so
-    // it keeps its resume time and its vars.
+    // Only the cadence was stamped: the reminder and the promo were
+    // never touched, so they keep their resume times and their vars.
     expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q1")).toBe(false);
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q2")).toBe(false);
     const ctx = (updates[0].args[0] as Record<string, unknown>).context as {
       vars: Record<string, unknown>;
     };
@@ -444,6 +473,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // The only queued run is a reminder: the scope filter empties the
     // defer list, so nothing is stamped and the contact is not tagged.
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [{ id: "q1", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }],
         error: null
@@ -459,6 +490,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("lead-follow-up scope: null flow data in the resume lookup fails open toward resolving (P1)", async () => {
     const { db } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // no queued runs to defer
       {
         data: [
@@ -502,6 +535,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // with the sentinel: the reminder wait stays parked on its own
     // timeout, so the confirmation flow still runs.
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // no queued runs to defer
       {
         data: [
@@ -531,6 +566,8 @@ describe("pauseLeadAutomationOnCall", () => {
   it("lead-follow-up scope: a resume scope lookup failure resolves the parked waits anyway (P1)", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const { db } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // no queued runs to defer
       {
         data: [
@@ -553,6 +590,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("lead-follow-up scope: a missing flow row or malformed definition in the resume lookup fails open toward resolving (P1)", async () => {
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // no queued runs to defer
       {
         data: [
@@ -587,6 +626,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // The ai_flows read itself errors: the run is paused anyway, the old
     // behavior, because a missed stamp is a lead texted mid-call.
     const lookupErr = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [queuedRow], error: null },
       { data: null, error: { message: "flows down" } },
       { data: [{ id: "q1" }], error: null },
@@ -602,6 +643,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
     // The flow row is gone (deleted after the run queued): same fail-open.
     const missingRow = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [queuedRow], error: null },
       { data: [], error: null },
       { data: [{ id: "q1" }], error: null },
@@ -617,6 +660,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
     // A row with no flow_id cannot be scoped either: fail open.
     const noFlowId = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [{ id: "q1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 }], error: null },
       { data: [{ id: "q1" }], error: null },
       { data: [], error: null },
@@ -642,6 +687,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // The ai_flows read returns null data with no error: the loop runs
     // over an empty list and the run is paused anyway.
     const nullData = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [queuedRow], error: null },
       { data: null, error: null },
       { data: [{ id: "q1" }], error: null },
@@ -658,6 +705,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // The flow row exists but its definition has no steps array: it
     // cannot be scoped, so the run is paused rather than skipped.
     const malformed = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [queuedRow], error: null },
       { data: [{ id: "f1", definition: { version: 1 } }], error: null },
       { data: [{ id: "q1" }], error: null },
@@ -675,6 +724,8 @@ describe("pauseLeadAutomationOnCall", () => {
   it("revision race: a re-read error gives up without a second update (D2)", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [
           {
@@ -715,6 +766,8 @@ describe("pauseLeadAutomationOnCall", () => {
     // without one): the stamp still lands, on empty vars, and the
     // second update does not resurrect the stale context.
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [
           {
@@ -765,6 +818,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("skips the defer update entirely when every queued run already sleeps past the window", async () => {
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       {
         data: [{ id: "q1", context: { vars: {} }, earliest_claim_at: new Date(NOW + 24 * 60 * 60_000).toISOString() }],
         error: null
@@ -778,6 +833,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("treats null data pages as empty (lookup, resume, defer)", async () => {
     const nullLookup = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: null, error: null }, // defer returns null
       { data: null, error: null } // waits lookup returns null
     ]);
@@ -788,6 +845,8 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const nullResume = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: null, error: null }, // defer returns null
       { data: [{ id: "r1", context: null, revision: 1 }], error: null },
       { data: null, error: null } // resume update returns null data
@@ -799,6 +858,8 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const nullDeferUpdate = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: null, error: null }, // defer update returns null data
       { data: [], error: null } // waits lookup: none
@@ -812,6 +873,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
   it("skips tagging entirely when the call touched no active automation", async () => {
     const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [], error: null }, // defer: none
       { data: [], error: null } // waits: none
     ]);
@@ -828,16 +891,25 @@ describe("pauseLeadAutomationOnCall", () => {
       { data: [{ id: "q1" }], error: null },
       { data: [], error: null }
     ];
-    const missing = makeDb([...queuedPrefix, { data: null, error: null }]); // no contact row
+    const missing = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
+      ...queuedPrefix,
+      { data: null, error: null } // no contact row
+    ]);
     expect((await pauseLeadAutomationOnCall(missing.db, BIZ, CALLER, NOW)).tagged).toBe(false);
 
     const already = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       ...queuedPrefix,
       { data: { id: "c1", tags: ["customer called"] }, error: null }
     ]);
     expect((await pauseLeadAutomationOnCall(already.db, BIZ, CALLER, NOW)).tagged).toBe(false);
 
     const full = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       ...queuedPrefix,
       { data: { id: "c1", tags: Array.from({ length: 25 }, (_, i) => `t${i}`) }, error: null }
     ]);
@@ -845,6 +917,8 @@ describe("pauseLeadAutomationOnCall", () => {
 
     // Null tags column treated as empty list.
     const nullTags = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       ...queuedPrefix,
       { data: { id: "c1", tags: null }, error: null },
       { data: null, error: null }
@@ -855,6 +929,8 @@ describe("pauseLeadAutomationOnCall", () => {
   it("swallows per-query errors (lookup, resume, defer select/update, contact, tag write)", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const lookupErr = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: null, error: { message: "defer lookup down" } },
       { data: null, error: { message: "waits down" } }
     ]);
@@ -865,6 +941,8 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const resumeErr = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: [{ id: "q1" }], error: null }, // defer update ok
       { data: [{ id: "r1", context: null, revision: 1 }], error: null },
@@ -878,6 +956,8 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const deferUpdateErr = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: null, error: { message: "defer update down" } },
       { data: [], error: null } // waits lookup: none
@@ -889,6 +969,8 @@ describe("pauseLeadAutomationOnCall", () => {
     });
 
     const tagErr = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
       { data: [{ id: "q1", earliest_claim_at: null }], error: null },
       { data: [{ id: "q1" }], error: null },
       { data: [], error: null }, // waits lookup: none
@@ -897,6 +979,136 @@ describe("pauseLeadAutomationOnCall", () => {
     ]);
     expect((await pauseLeadAutomationOnCall(tagErr.db, BIZ, CALLER, NOW)).tagged).toBe(false);
     err.mockRestore();
+  });
+
+  it("a routed-partner caller in voice_caller_transfer_rules pauses nothing (round 3: Clever)", async () => {
+    // Clever's +18332253837 calls Amy's line often; it is a partner
+    // line, not a lead. One call must not cancel the runs it started.
+    const { db, calls } = makeDb([
+      { data: { from_e164: CALLER }, error: null } // transfer rule matches: partner
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    // The pause stopped at the denylist: no run scan, no tag lookup.
+    expect(calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
+    expect(calls.some((c) => c.table === "contacts")).toBe(false);
+  });
+
+  it("a routed-partner caller in voice_handoff_chains pauses nothing (round 3: HomeLight)", async () => {
+    // HomeLight's +14159157879 rings Dave, then Amy, then AI; it is a
+    // partner line even though it has no transfer rule.
+    const { db, calls } = makeDb([
+      { data: null, error: null }, // no transfer rule for this caller
+      { data: { from_e164: CALLER }, error: null } // handoff chain matches: partner
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 0, tagged: false });
+    expect(calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
+    expect(calls.some((c) => c.table === "contacts")).toBe(false);
+  });
+
+  it("a routed-partner lookup error fails open toward pausing (round 3)", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db } = makeDb([
+      { data: null, error: { message: "rules down" } },
+      { data: null, error: { message: "chains down" } },
+      { data: [{ id: "q1", earliest_claim_at: null }], error: null },
+      { data: [{ id: "q1" }], error: null },
+      { data: [], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 1, tagged: true });
+    err.mockRestore();
+  });
+
+  it("a partner-fed run whose lead phone differs from the caller is left alone, while the lead's own run and a pre-extraction run defer (round 3)", async () => {
+    // HomeLight-shaped flow: it deals in lead phones (extract + wait),
+    // so trigger.from is the partner's line, not the lead's. q1's lead
+    // is a different number, so the partner's call leaves it alone;
+    // q2's lead IS the caller, so it defers; q3 has not extracted its
+    // lead phone yet, so it defers on the trigger.from match.
+    const LEAD = "+14802715202";
+    const partnerFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          { id: "x", type: "extract", outputVar: "lead_phone" },
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
+      {
+        data: [
+          { id: "q1", flow_id: "f1", context: { vars: { lead_phone: LEAD } }, earliest_claim_at: null, revision: 2 },
+          { id: "q2", flow_id: "f1", context: { vars: { lead_phone: CALLER } }, earliest_claim_at: null, revision: 2 },
+          { id: "q3", flow_id: "f1", context: { vars: {} }, earliest_claim_at: null, revision: 2 }
+        ],
+        error: null
+      },
+      { data: [partnerFlow], error: null },
+      { data: [{ id: "q2" }], error: null }, // q2 defer update landed
+      { data: [{ id: "q3" }], error: null }, // q3 defer update landed
+      { data: [], error: null }, // no parked waits
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 0, deferredRuns: 2, tagged: true });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(2);
+    // q1 was never touched: its lead is a different number.
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "q1")).toBe(false);
+  });
+
+  it("a wait parked on a partner's number stays parked, a wait parked on the lead's number resolves (round 3)", async () => {
+    const LEAD = "+14802715202";
+    const partnerFlow = {
+      id: "f1",
+      definition: {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          { id: "x", type: "extract", outputVar: "lead_phone" },
+          { id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }
+        ]
+      }
+    };
+    // Both waits watch the caller. r1's run is for a different lead
+    // (its lead phone is LEAD, so the wait is parked on the partner's
+    // line); r2's run is the caller's own, so it resolves.
+    const { db, calls } = makeDb([
+      { data: null, error: null }, // voice_caller_transfer_rules: caller not listed
+      { data: null, error: null }, // voice_handoff_chains: caller not listed
+      { data: [], error: null }, // no queued runs to defer
+      {
+        data: [
+          { id: "r1", flow_id: "f1", context: { vars: { lead_phone: LEAD }, waiting_reply: { from: CALLER } }, revision: 3 },
+          { id: "r2", flow_id: "f1", context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } }, revision: 1 }
+        ],
+        error: null
+      },
+      { data: [partnerFlow], error: null }, // resume scope lookup
+      { data: [{ id: "r2" }], error: null }, // r2 resume landed
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null } // tag update
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 1, deferredRuns: 0, tagged: true });
+    const updates = calls.filter((c) => c.name === "update" && c.table === "ai_flow_runs");
+    expect(updates).toHaveLength(1);
+    expect(calls.some((c) => c.name === "eq" && c.args[0] === "id" && c.args[1] === "r1")).toBe(false);
+    const ctx = (updates[0].args[0] as Record<string, unknown>).context as {
+      vars: Record<string, unknown>;
+    };
+    expect(ctx.vars.reply_text).toBe(CUSTOMER_CALLED_SENTINEL);
+    expect(ctx.vars[CUSTOMER_CALLED_FROM_VAR]).toBe(CALLER);
   });
 });
 
@@ -1215,12 +1427,12 @@ describe("flowIsLeadFollowUp", () => {
       steps
     }) as AiFlowDefinition;
 
-  it("is true for a send-only lead flow (P1: a pure-send cadence stops)", () => {
+  it("is false for a send-only lead flow (P1 round 3: a pure-send cadence keeps running)", () => {
     expect(
       flowIsLeadFollowUp(
         def([{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }])
       )
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("is true for a top-level wait_for_reply or place_ai_call", () => {
@@ -1236,7 +1448,7 @@ describe("flowIsLeadFollowUp", () => {
     ).toBe(true);
   });
 
-  it("is true for the other lead-directed steps: warm_call, follow_up_cadence, reply_to_comment, send_email, share_document", () => {
+  it("is true for warm_call and follow_up_cadence, and false for reply_to_comment, send_email and share_document (P1 round 3: only the four pursuit steps count)", () => {
     expect(
       flowIsLeadFollowUp(def([{ id: "w", type: "warm_call", phoneVar: "lead_phone" }]))
     ).toBe(true);
@@ -1247,28 +1459,41 @@ describe("flowIsLeadFollowUp", () => {
       flowIsLeadFollowUp(
         def([{ id: "r", type: "reply_to_comment", replyMode: "private", body: "Hi" }])
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       flowIsLeadFollowUp(
         def([{ id: "e", type: "send_email", to: "{{vars.lead_email}}", body: "Hi" }])
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       flowIsLeadFollowUp(
         def([{ id: "d", type: "share_document", documentId: "doc1", to: "{{vars.lead_phone}}" }])
       )
-    ).toBe(true);
+    ).toBe(false);
   });
 
-  it("is true for webhook and manual lead flows, and for a contact-ref send", () => {
+  it("is true for a webhook flow with a wait, and false for send-only webhook, manual and contact-ref flows (P1 round 3)", () => {
     expect(
       flowIsLeadFollowUp(
         def(
-          [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }],
+          [{ id: "w", type: "wait_for_reply", phoneVar: "lead_phone", saveAs: "reply_1" }],
           "webhook"
         )
       )
     ).toBe(true);
+    // KYP's webhook "Booking confirmation (SMS + email)": sends only, so
+    // it keeps running when the contact calls.
+    expect(
+      flowIsLeadFollowUp(
+        def(
+          [
+            { id: "confirm_sms", type: "send_sms", to: "{{vars.lead_phone}}", body: "Booking confirmed" },
+            { id: "confirm_email", type: "send_email", to: "{{vars.lead_email}}", body: "Booking confirmed" }
+          ],
+          "webhook"
+        )
+      )
+    ).toBe(false);
     expect(
       flowIsLeadFollowUp(
         def(
@@ -1276,7 +1501,7 @@ describe("flowIsLeadFollowUp", () => {
           "manual"
         )
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       flowIsLeadFollowUp(
         def([
@@ -1288,7 +1513,7 @@ describe("flowIsLeadFollowUp", () => {
           }
         ])
       )
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("is false for an operational trigger even when the flow waits for a reply (P1)", () => {
@@ -1462,21 +1687,21 @@ describe("flowIsLeadFollowUp", () => {
       )
     ).toBe(false);
     // A non-string channel or a null trigger cannot be operational, so
-    // the step walk still decides: a send-only flow on either is lead
-    // follow-up.
+    // the step walk still decides: a send-only flow on either is NOT
+    // lead follow-up under the narrowed round-3 rule.
     expect(
       flowIsLeadFollowUp({
         version: 1,
         trigger: { channel: 123, conditions: [] },
         steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
       } as unknown as AiFlowDefinition)
-    ).toBe(true);
+    ).toBe(false);
     expect(
       flowIsLeadFollowUp({
         version: 1,
         trigger: null,
         steps: [{ id: "nudge", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi" }]
       } as unknown as AiFlowDefinition)
-    ).toBe(true);
+    ).toBe(false);
   });
 });
