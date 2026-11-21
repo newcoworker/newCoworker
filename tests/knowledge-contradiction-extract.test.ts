@@ -4,7 +4,6 @@ import {
   moneySpellings,
   moneyValuesAgree,
   monthlyEquivalent,
-  priceValuesAgree,
   stripTemplatePlaceholders,
   type ExtractInput
 } from "@/lib/knowledge-contradictions/extract";
@@ -255,11 +254,13 @@ describe("knowledge-contradiction extract", () => {
   });
 
   it("agrees within 10 percent and disagrees beyond it", () => {
-    expect(priceValuesAgree(800, (200 * 52) / 12)).toBe(true);
-    expect(priceValuesAgree(100, 100)).toBe(true);
-    expect(priceValuesAgree(0, 0)).toBe(true);
-    expect(priceValuesAgree((100 * 52) / 12, (200 * 52) / 12)).toBe(false);
-    expect(priceValuesAgree(100, 112)).toBe(false);
-    expect(priceValuesAgree(100, 110)).toBe(true);
+    expect(moneyValuesAgree({ normalized: 800 }, { normalized: (200 * 52) / 12 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 100 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 0 }, { normalized: 0 })).toBe(true);
+    expect(
+      moneyValuesAgree({ normalized: (100 * 52) / 12 }, { normalized: (200 * 52) / 12 })
+    ).toBe(false);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 112 })).toBe(false);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(true);
   });
 });
