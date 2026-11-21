@@ -146,10 +146,13 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   // core the inline path uses (pending edits, versioned save, undo), so the
   // worker fallback can no longer tell the owner it cannot edit flows.
   // Dashboard-only by design, same as the run pair: no bare names, no
-  // webchat twins. NOTE the worker path gates on the toggle ONLY. The inline
-  // path additionally requires the manage_aiflows role, but the Rowboat
-  // webhook carries no caller identity, so that bar cannot be enforced here
-  // (the run pair is not role-barred on either path, for the same reason).
+  // webchat twins. NOTE the worker path gates on the toggle AND the
+  // can_manage_aiflows bit persisted on the in-flight dashboard chat job
+  // at enqueue (computed from the initiating user's role). The Rowboat
+  // webhook carries no caller identity, so the role cannot be checked at
+  // call time; the job bit is how the role bar reaches the worker path,
+  // and a missing, NULL, or ambiguous bit fails closed (the run pair is
+  // not role-barred on either path, for the same reason).
   dashboard_edit_aiflow: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   dashboard_undo_aiflow_edit: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   // Custom tables (the owner's own Tables). Dashboard-only by design: a
