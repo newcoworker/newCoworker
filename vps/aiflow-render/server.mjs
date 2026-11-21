@@ -796,6 +796,7 @@ async function performForEach(page, forEachLink, actions, matchNames, listWait =
       remaining: 0,
       actionsCompleted: 0,
       listWait,
+      notes: [],
       errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
     };
   }
@@ -816,10 +817,13 @@ async function performForEach(page, forEachLink, actions, matchNames, listWait =
   // Record the wait outcome so a 0-card result is distinguishable from a
   // wait timeout in later debugging: a timed-out wait, or a snapshot that
   // found nothing at all, always leaves a note; a clean stable sweep stays
-  // quiet. The structured outcome rides along as `listWait` in the return
-  // (and the response) either way.
+  // quiet. The note goes in `notes`, never in `errors`: an empty list, or a
+  // filter matching 0 rows, must finish as list_drained, not fail_collect
+  // (Bugbot discussion_r4649856064). The structured outcome rides along as
+  // `listWait` in the return (and the response) either way.
+  const notes = [];
   if (listWait.timedOut || totalMatched === 0) {
-    errors.push(formatForEachWaitNote(listWait, forEachLink));
+    notes.push(formatForEachWaitNote(listWait, forEachLink));
   }
   for (const href of hrefs) {
     try {
@@ -846,6 +850,7 @@ async function performForEach(page, forEachLink, actions, matchNames, listWait =
     remaining: cap.remaining,
     actionsCompleted,
     listWait,
+    notes,
     errors: errors.slice(0, 20)
   };
 }
@@ -895,9 +900,9 @@ async function respondWithActions(
     // snapshot inside performForEach): every entry into this path waits for
     // the list to hydrate and stop growing, under one overall budget. The
     // outcome is threaded into performForEach so the wait runs once, and
-    // recorded on the run (see performForEach) so a 0-card result is
-    // distinguishable from a wait timeout. Best effort: a genuinely empty
-    // list still reports 0 items.
+    // recorded on the run (see performForEach) so a 0-card result carries
+    // its wait outcome (confirmed-empty vs timed-out) in notes and listWait.
+    // Best effort: a genuinely empty list still reports 0 items.
     const listWait = await waitForForEachListSettled(page, forEachLink);
     // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) can
     // sit over the list page: enumeration reads the DOM, so the rows are
@@ -939,6 +944,7 @@ async function respondWithActions(
         failed: fe.failed,
         remaining: fe.remaining,
         listWait: fe.listWait,
+        notes: fe.notes,
         errors: fe.errors
       },
       text: "",

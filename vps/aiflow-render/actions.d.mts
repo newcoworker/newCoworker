@@ -227,6 +227,8 @@ export interface ForEachListWaitOutcome {
   stable: boolean;
   timedOut: boolean;
   waitedMs: number;
+  /** True when the full budget passed with 0 rows: a confirmed-empty list. */
+  empty?: boolean;
 }
 export function waitForForEachListSettled(
   page: RenderPage,

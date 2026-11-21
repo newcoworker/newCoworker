@@ -896,12 +896,20 @@ describe("waitForForEachListSettled", () => {
     attached: boolean;
     counts: number[];
     countThrowsAt?: number;
+    failFast?: boolean;
   }) {
     let countCalls = 0;
     const locator = {
       first: () => locator,
       waitFor: async (w: { state: string; timeout: number }) => {
-        if (!opts.attached) throw new Error("waiting for locator to be attached");
+        if (!opts.attached) {
+          if (opts.failFast) throw new Error("waiting for locator to be attached");
+          // A real Playwright timeout consumes the whole budget before
+          // throwing, so an empty list is only confirmed empty after the
+          // budget passes; sleep it out instead of throwing at once.
+          await new Promise((resolve) => setTimeout(resolve, w.timeout));
+          throw new Error("waiting for locator to be attached");
+        }
       },
       count: async () => {
         const i = countCalls++;
@@ -932,10 +940,19 @@ describe("waitForForEachListSettled", () => {
     expect(Date.now() - startedAt).toBeLessThan(150 + 1000);
   });
 
-  it("reports a genuinely empty list as no-appear, not as settled", async () => {
+  it("reports a genuinely empty list as confirmed empty, not as a timeout", async () => {
+    // Bugbot discussion_r4649856064: a full budget with 0 rows confirms an
+    // empty list. timedOut is reserved for a list still growing at the
+    // deadline, so the sweep finishes as list_drained, not fail_collect.
     const { page } = settledStubPage({ attached: false, counts: [] });
     const out = await waitForForEachListSettled(page as never, SEL, 50, FAST);
-    expect(out).toMatchObject({ appeared: false, rows: 0, stable: false, timedOut: true });
+    expect(out).toMatchObject({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
+  });
+
+  it("a wait that ends early (page error) stays a timeout, not a confirmed empty list", async () => {
+    const { page } = settledStubPage({ attached: false, counts: [], failFast: true });
+    const out = await waitForForEachListSettled(page as never, SEL, 5000, FAST);
+    expect(out).toMatchObject({ appeared: false, rows: 0, stable: false, timedOut: true, empty: false });
   });
 
   it("never throws when the count read fails mid-wait", async () => {
@@ -965,14 +982,24 @@ describe("waitForForEachListSettled", () => {
 describe("formatForEachWaitNote", () => {
   const SEL = "a.clickable-card";
 
-  it("a no-appear timeout says so, instead of looking like an empty list", () => {
+  it("a confirmed-empty list says so, with no timeout wording", () => {
     const note = formatForEachWaitNote(
-      { appeared: false, rows: 0, stable: false, timedOut: true, waitedMs: 15000 },
+      { appeared: false, rows: 0, stable: true, timedOut: false, empty: true, waitedMs: 15000 },
+      SEL
+    );
+    expect(note).toContain("no rows appeared");
+    expect(note).toContain("confirmed empty");
+    expect(note).not.toContain("timed out");
+  });
+
+  it("a no-appear wait that ended early still says it timed out", () => {
+    const note = formatForEachWaitNote(
+      { appeared: false, rows: 0, stable: false, timedOut: true, waitedMs: 120 },
       SEL
     );
     expect(note).toContain("no rows appeared");
     expect(note).toContain("timed out");
-    expect(note).toContain("not a confirmed-empty list");
+    expect(note).not.toContain("confirmed empty");
   });
 
   it("a still-growing timeout says the snapshot may be partial", () => {

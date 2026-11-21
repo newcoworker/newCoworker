@@ -234,18 +234,20 @@ export const FOREACH_LIST_WAIT_REDEPLOY_NOTE =
  * Wait for a forEachLink list to hydrate AND stop growing, under a single
  * overall budget. Returns an outcome object, never throws:
  *
- *   { appeared, rows, stable, timedOut, waitedMs }
+ *   { appeared, rows, stable, timedOut, waitedMs, empty }
  *
  * - appeared: at least one matching row attached before the budget ran out.
  * - rows: the row count seen when the wait ended (0 when nothing appeared).
  * - stable: the count held still for FOREACH_LINK_STEADY_MS before the
- *   budget ran out. False when the list was still growing at the deadline,
- *   or when nothing appeared at all.
- * - timedOut: the budget ran out before the list settled. A genuinely empty
- *   list times out by design and the caller still snapshots to 0; the flag
- *   exists so the run can RECORD the timeout instead of silently reporting
- *   "0 items" as if the list were empty (see formatForEachWaitNote).
+ *   budget ran out. True for a confirmed-empty list too: 0 rows held still
+ *   for the whole budget. False when the list was still growing at the
+ *   deadline.
+ * - timedOut: the budget ran out while rows were still growing, so the
+ *   snapshot may be partial. False for a confirmed-empty list: when the
+ *   full budget passes with 0 rows, the list is empty, not timed out.
  * - waitedMs: wall-clock time the wait consumed.
+ * - empty: true when the full budget passed with 0 rows, a confirmed-empty
+ *   list. False otherwise.
  *
  * The two waits share ONE budget (FOREACH_LINK_APPEAR_MS, 15s by default):
  * the first-row wait consumes what it needs and the steady wait gets the
@@ -271,6 +273,7 @@ export async function waitForForEachListSettled(
     stable: false,
     timedOut: false,
     waitedMs: Date.now() - startedAt,
+    empty: false,
     ...partial
   });
   try {
@@ -282,7 +285,17 @@ export async function waitForForEachListSettled(
     // zero remaining budget must skip the wait instead of passing 0 through.
     const firstRow = await waitForForEachLinks(page, selector, remainingFirst);
     if (!firstRow) {
-      return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
+      // No row attached. Only a full budget with 0 rows confirms an empty
+      // list: when the page errored mid-wait the wait returns early, the
+      // list was never confirmed, and that stays a timeout. timedOut is
+      // reserved for a list still growing at the deadline (or an
+      // unconfirmed wait), so a genuinely empty sweep finishes as
+      // list_drained instead of failing as fail_collect
+      // (Bugbot discussion_r4649856064).
+      if (Date.now() - startedAt < remainingFirst) {
+        return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
+      }
+      return outcome({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
     }
     let lastCount = 0;
     try {
@@ -320,19 +333,29 @@ export async function waitForForEachListSettled(
 
 /**
  * One-line, human-readable record of a forEachLink list wait, for the run's
- * errors/notes. The point is diagnosability: a sweep that reports 0 items
- * because the list was genuinely empty and one that reports 0 because the
- * wait timed out look identical without it. Callers record the note when the
- * wait timed out or the snapshot found nothing; a clean, stable sweep stays
- * quiet so a weekly bulk update does not gain a noise line.
+ * notes. The point is diagnosability: a sweep that reports 0 items because
+ * the list was genuinely empty and one that reports 0 because the wait
+ * timed out look identical without it. The note is diagnostic only and must
+ * never land in `errors`: an empty list finishes as list_drained, not
+ * fail_collect (Bugbot discussion_r4649856064). Callers record the note in
+ * `notes` when the wait timed out or the snapshot found nothing; a clean,
+ * stable sweep stays quiet so a weekly bulk update does not gain a noise line.
  */
 export function formatForEachWaitNote(listWait, selector) {
   const waited = `${listWait?.waitedMs ?? 0}ms`;
   const rows = listWait?.rows ?? 0;
   if (!listWait?.appeared) {
+    if (listWait?.timedOut) {
+      // The wait ended before the budget ran out (zero budget, or the page
+      // errored mid-wait), so emptiness was never confirmed.
+      return (
+        `forEachLink "${selector}": no rows appeared within ${waited} ` +
+        `(list wait timed out before the list could be confirmed)`
+      );
+    }
     return (
-      `forEachLink "${selector}": no rows appeared within ${waited} ` +
-      `(list wait timed out) — 0 items is a wait timeout, not a confirmed-empty list`
+      `forEachLink "${selector}": no rows appeared within ${waited}, ` +
+      `list confirmed empty`
     );
   }
   if (listWait.timedOut) {

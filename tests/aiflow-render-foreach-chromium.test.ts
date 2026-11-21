@@ -161,7 +161,7 @@ describeChromium("forEachLink list wait in real Chromium", () => {
   );
 
   it(
-    "a list that stays empty reports 0 within budget instead of hanging",
+    "a list that stays empty reports confirmed-empty within budget instead of hanging",
     async () => {
       const page = await browser!.newPage();
       try {
@@ -169,7 +169,7 @@ describeChromium("forEachLink list wait in real Chromium", () => {
         const startedAt = Date.now();
         const out = await waitForForEachListSettled(page as never, SEL, 1500);
         const elapsed = Date.now() - startedAt;
-        expect(out).toMatchObject({ appeared: false, rows: 0, stable: false, timedOut: true });
+        expect(out).toMatchObject({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
         expect(elapsed).toBeGreaterThanOrEqual(1400);
         expect(elapsed).toBeLessThan(1500 + 5000);
         expect(await snapshotHrefs(page)).toHaveLength(0);
