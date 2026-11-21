@@ -219,11 +219,12 @@ export function detectMissedSmsTriggers(args: {
         .map((j) => ({ text: j.text, from: sender, atMs: j.atMs }));
       let matched = false;
       for (let i = 0; i < triggers.length; i++) {
-        if (refValues && refValues[i] === null) continue;
+        const ref = refValues?.[i];
+        if (ref === null) continue;
         const res = evaluateSmsTrigger(
           triggers[i],
           { messages, nowMs: candidate.atMs },
-          refValues?.[i]
+          ref
         );
         if (res.matched) {
           matched = true;
