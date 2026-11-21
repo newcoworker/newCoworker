@@ -383,6 +383,31 @@ describe("parseActionResponse", () => {
     });
   });
 
+  it("parses a listWait without the empty flag and leaves it absent", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: {
+            items: 25,
+            succeeded: 25,
+            failed: 0,
+            errors: [],
+            listWait: { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 }
+          }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({
+      items: 25,
+      succeeded: 25,
+      failed: 0,
+      remaining: 0,
+      errors: [],
+      listWait: { appeared: true, rows: 25, stable: true, timedOut: false, waitedMs: 2340 }
+    });
+  });
+
   it("drops a malformed listWait instead of passing it through", () => {
     expect(
       parseActionResponse(
