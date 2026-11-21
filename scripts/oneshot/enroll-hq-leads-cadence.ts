@@ -290,6 +290,7 @@ function factsAt(nowMs: number, leadName: string, hasEmail: boolean): CadenceFac
     connected: false,
     humanReplied: false,
     optedOut: false,
+    pausedUntilMs: 0,
     leadName
   };
 }

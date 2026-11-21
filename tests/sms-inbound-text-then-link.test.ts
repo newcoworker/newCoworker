@@ -61,6 +61,34 @@ describe("persist inbound before AiFlow trigger eval", () => {
     expect(smReturn).toBeGreaterThan(smEval);
   });
 
+  it("Safe Mode persists the inbound job BEFORE stop/pause on response", () => {
+    // The pause call passes the persisted row's id as the pause trigger,
+    // so the backstop can exclude exactly that message on wake. A
+    // sms_inbound_jobs row written AFTER the pause stamp would have no id
+    // to pass, and the opening reply would then look new on wake and the
+    // backstop would add a second window, one reply becomes a 10-day
+    // pause. The insert must land before the ai_flow_runs pause update, and
+    // the stop/pause must still happen before the enqueue below.
+    // Slice the Safe Mode block: from its forwarded telemetry (which precedes
+    // both the insert and the stop/pause in either order) to its forwarded
+    // return, and order the writes inside that slice.
+    const smStart = webhook.indexOf('"sms_inbound_safe_mode_forwarded"');
+    expect(smStart).toBeGreaterThan(-1);
+    const smEnd = webhook.indexOf('skip: "safe_mode_forwarded"', smStart);
+    expect(smEnd).toBeGreaterThan(smStart);
+    const block = webhook.slice(smStart, smEnd);
+    const smPersist = block.indexOf('status: "done"');
+    const smStopCall = block.indexOf("await stopRunsOnResponse");
+    const smPauseCall = block.indexOf("await pauseRunsOnResponse");
+    const smEval = block.indexOf("await evaluateAndEnqueueAiFlows");
+    expect(smPersist).toBeGreaterThan(-1);
+    expect(smStopCall).toBeGreaterThan(-1);
+    expect(smPauseCall).toBeGreaterThan(smStopCall);
+    expect(smPersist).toBeLessThan(smStopCall);
+    expect(smPersist).toBeLessThan(smPauseCall);
+    expect(smEval).toBeGreaterThan(smPauseCall);
+  });
+
   it("inserts pending jobs with suppress_reply true, then un-suppresses only when no flow owns the turn", () => {
     const persistComment = webhook.indexOf(
       "Persist the inbound job BEFORE wait-resume / trigger evaluation"

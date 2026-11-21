@@ -1196,6 +1196,12 @@ export function AiFlowView({
           instead of sending the remaining follow-ups.
         </p>
       )}
+      {definition.options?.pauseOnResponse && (
+        <p className="text-xs text-parchment/50">
+          Pauses for {definition.options.pauseOnResponse.days} days when a contact
+          replies, then resumes the remaining follow-ups where they left off.
+        </p>
+      )}
       {definition.options?.allowReentry === false && (
         <p className="text-xs text-parchment/50">
           Each contact goes through this flow at most once (re-entry is off).

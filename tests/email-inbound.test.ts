@@ -563,3 +563,70 @@ describe("processInboundTenantEmail", () => {
     await expect(processInboundTenantEmail(PAYLOAD)).resolves.toEqual({ matched: false });
   });
 });
+
+describe("inbound row is persisted before stop/pause on response", () => {
+  /**
+   * The pause start is inferred as the pause-write time (until minus days),
+   * so an email_log row written AFTER the pause stamp has a created_at after
+   * the pause start. On wake the opening reply then looks new and the
+   * backstop adds a second window, one reply becomes a 10-day pause. The
+   * log write must land before the ai_flow_runs pause update.
+   */
+  it("writes email_log before the ai_flow_runs pause update", async () => {
+    resolveBusinessByAddress.mockResolvedValue("biz-1");
+    const writes: string[] = [];
+    recordTenantMailboxInbound.mockImplementation(async () => {
+      writes.push("email_log");
+      return "log-1";
+    });
+    const run = {
+      id: "run-1",
+      flow_id: "flow-pause",
+      status: "queued",
+      context: {
+        vars: { lead_email: "jane@example.com" },
+        trigger: { from: "jane@example.com" }
+      },
+      revision: 5,
+      earliest_claim_at: null
+    };
+    const flow = {
+      id: "flow-pause",
+      definition: {
+        trigger: { channel: "tenant_email", conditions: [] },
+        options: { pauseOnResponse: { days: 5 } }
+      }
+    };
+    // One scripted result per terminal await, in call order: stop run
+    // lookup, stop flow lookup, pause run lookup, pause flow lookup, pause
+    // update, tenant-email flow load. The same script serves both orders,
+    // only the recorded write order differs.
+    const results = [
+      { data: [run], error: null },
+      { data: [flow], error: null },
+      { data: [run], error: null },
+      { data: [flow], error: null },
+      { data: [{ id: "run-1" }], error: null },
+      { data: [flow], error: null }
+    ];
+    let idx = 0;
+    const next = () => results[idx++] ?? { data: null, error: null };
+    const from = (table: string) => {
+      const builder: Record<string, unknown> = {};
+      for (const m of ["select", "update", "eq", "is", "or", "in", "limit", "filter"]) {
+        builder[m] = (...args: unknown[]) => {
+          if (m === "update" && table === "ai_flow_runs") writes.push("ai_flow_runs:pause");
+          return builder;
+        };
+      }
+      builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
+      return builder;
+    };
+    enqueueAiFlowRun.mockResolvedValueOnce({ id: "run-1" });
+
+    const res = await processInboundTenantEmail(PAYLOAD, { from } as never);
+
+    expect(res).toEqual({ matched: true, businessId: "biz-1", enqueued: 1 });
+    expect(writes).toEqual(["email_log", "ai_flow_runs:pause"]);
+  });
+});

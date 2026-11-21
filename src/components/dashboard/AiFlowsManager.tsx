@@ -214,6 +214,8 @@ type EditorState = {
   captureStepScreenshots: boolean;
   /** Cancel a contact's pending runs of this flow when they text back. */
   stopOnResponse: boolean;
+  /** Pause a contact's follow-up for N days when they reply, then resume (null = off). */
+  pauseOnResponseDays: number | null;
   /** Uncheck to enroll each contact at most once (GHL "allow re-entry"). */
   allowReentry: boolean;
   /** Let the texting coworker enroll the customer it's texting with. */
@@ -293,6 +295,7 @@ function emptyEditor(businessTimezone?: string | null): EditorState {
     startImmediately: false,
     captureStepScreenshots: false,
     stopOnResponse: false,
+    pauseOnResponseDays: null,
     allowReentry: true,
     agentInvocable: false,
     starAlerts: false,
@@ -500,6 +503,15 @@ function triggerToEditorFields(trigger: FlowTrigger, tz: FlowEditorTimezoneInput
   }
 }
 
+/** Pause days from a saved pauseOnResponse option, or null when unset/invalid. */
+function pauseOnResponseDaysOrNull(value: unknown): number | null {
+  if (!value || typeof value !== "object") return null;
+  const days = (value as { days?: unknown }).days;
+  return typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= 30
+    ? days
+    : null;
+}
+
 function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): EditorState {
   const def = row.definition;
   return {
@@ -510,6 +522,7 @@ function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): Editor
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
     stopOnResponse: def.options?.stopOnResponse ?? false,
+    pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
@@ -538,6 +551,7 @@ function editorFromDefinition(
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
     stopOnResponse: def.options?.stopOnResponse ?? false,
+    pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
@@ -1118,6 +1132,7 @@ function toDefinition(s: EditorState): AiFlowDefinition {
       startImmediately: s.startImmediately,
       captureStepScreenshots: s.captureStepScreenshots,
       stopOnResponse: s.stopOnResponse,
+      ...(s.pauseOnResponseDays ? { pauseOnResponse: { days: s.pauseOnResponseDays } } : {}),
       allowReentry: s.allowReentry,
       agentInvocable: s.agentInvocable,
       starAlerts: s.starAlerts,
@@ -1906,6 +1921,7 @@ export function AiFlowsManager({
         startImmediately: def.options?.startImmediately ?? false,
         captureStepScreenshots: e?.captureStepScreenshots ?? def.options?.captureStepScreenshots ?? false,
         stopOnResponse: def.options?.stopOnResponse ?? false,
+        pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
         allowReentry: def.options?.allowReentry ?? true,
         agentInvocable: def.options?.agentInvocable ?? false,
         starAlerts: def.options?.starAlerts ?? false,
@@ -3182,7 +3198,13 @@ export function AiFlowsManager({
               <input
                 type="checkbox"
                 checked={editor.stopOnResponse}
-                onChange={(ev) => setEditor({ ...editor, stopOnResponse: ev.target.checked })}
+                onChange={(ev) =>
+                  setEditor({
+                    ...editor,
+                    stopOnResponse: ev.target.checked,
+                    pauseOnResponseDays: ev.target.checked ? null : editor.pauseOnResponseDays
+                  })
+                }
               />
               Stop for a contact when they reply
             </label>
@@ -3190,6 +3212,52 @@ export function AiFlowsManager({
               When the contact texts back, their pending runs of this flow end so the
               remaining follow-ups don&apos;t fire at someone who already answered. A step
               that&apos;s explicitly waiting for their reply still handles it.
+            </p>
+          </div>
+          <div>
+            <label className="flex items-center gap-2 text-sm text-parchment/70">
+              <input
+                type="checkbox"
+                checked={editor.pauseOnResponseDays !== null}
+                disabled={editor.stopOnResponse}
+                onChange={(ev) =>
+                  setEditor({
+                    ...editor,
+                    pauseOnResponseDays: ev.target.checked ? 5 : null
+                  })
+                }
+              />
+              Pause the follow-up for a few days when they reply
+            </label>
+            {editor.pauseOnResponseDays !== null && (
+              <div className="mt-1 flex items-center gap-2 pl-6">
+                <label className="text-[11px] text-parchment/40">Pause for</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  className={inputClass}
+                  value={editor.pauseOnResponseDays}
+                  onChange={(ev) =>
+                    setEditor({
+                      ...editor,
+                      pauseOnResponseDays: Math.min(
+                        30,
+                        Math.max(1, Number(ev.target.value) || 5)
+                      )
+                    })
+                  }
+                />
+                <span className="text-[11px] text-parchment/40">
+                  days, then resume at the next step
+                </span>
+              </div>
+            )}
+            <p className="mt-1 pl-6 text-[11px] text-parchment/40">
+              When the contact texts back, the remaining follow-ups wait instead of
+              ending, then pick up where they left off. A reply during the pause
+              extends it. Only signing up (or STOP) ends the sequence. Cannot be
+              combined with stopping on reply above.
             </p>
           </div>
           <div>

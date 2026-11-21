@@ -27,8 +27,32 @@
  * Author-time contradiction (stopOnResponse + a "replied" goal) is rejected
  * by validateDefinitionSemantics, so the two reply reactions never compete
  * on one flow.
+ *
+ * Pause-on-response (`options.pauseOnResponse: { days }`) is the softer
+ * sibling, kept in this module because it shares the lookup shapes and the
+ * same guarantees: a lead reply PARKS their pending runs of the flow until
+ * the pause ends instead of canceling them, so the follow-up cadence
+ * resumes at the next pending step (no resends, no restart). A reply during
+ * the pause extends it. Only signup/conversion (a goal jump), STOP/opt-out,
+ * or DNC ends the sequence. The pause itself is one run var
+ * (`__fu_response_paused_until`, see follow_up_cadence.ts) plus
+ * `earliest_claim_at` pushed to the pause end, so the worker cannot wake
+ * the run early; the cadence step defers past quiet hours on resume and
+ * ignores replies from before the pause when deciding whether the lead
+ * answered. The inbound row that caused the pause is recorded alongside
+ * it (`__fu_response_pause_trigger`, one id per channel), so the backstop
+ * can exclude exactly that message even if its row was inserted after the
+ * pause was stamped. Never combined with stopOnResponse or a "replied" goal
+ * (rejected at save, like the stop contradiction).
  */
 import { emailIlikePattern } from "../contact_key.ts";
+import {
+  RESPONSE_PAUSE_VAR,
+  pauseOnResponseDays,
+  readResponsePauseMs,
+  responsePauseUntilMs,
+  writeResponsePauseTrigger
+} from "../follow_up_cadence.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
 
 /** `context.canceled.by` marker for a stop-on-response cancel. */
@@ -58,6 +82,7 @@ type CandidateRun = {
   status: string;
   context: Record<string, unknown> | null;
   revision: number;
+  earliest_claim_at?: string | null;
 };
 
 /** Is this run parked on a wait_for_reply watching exactly this sender? */
@@ -169,6 +194,250 @@ export async function stopRunsOnEmailResponse(
     console.error("stopRunsOnEmailResponse", e);
     return NOOP;
   }
+}
+
+export type ResponsePauseResult = {
+  /** Runs paused because their flow pauses on response. */
+  pausedRuns: number;
+};
+
+const PAUSE_NOOP: ResponsePauseResult = { pausedRuns: 0 };
+
+/** `context.response_pause` marker for a pause-on-response park. */
+export const PAUSE_ON_RESPONSE_PAUSED_BY = "pause_on_response";
+
+/**
+ * Pause every pending pause-on-response run for this lead until the reply
+ * plus the flow's pause days. Same candidate shape and guards as the stop
+ * path (machine-parked states only, wait-consuming runs exempt, test runs
+ * exempt, revision-gated writes, best-effort everywhere), but the run is
+ * PARKED, never canceled: the pause var is stamped on its vars and
+ * `earliest_claim_at` is pushed to the pause end so the worker cannot wake
+ * it early. A second reply during the pause extends it: the new end is the
+ * later of the recorded end and this reply plus the flow's days.
+ * `triggerSmsId` is the sms_inbound_jobs row that carried this reply; it is
+ * recorded on the run so the backstop never counts that message as a new
+ * reply, even if its row lands after the pause stamp. When the id is
+ * unknown (a retried webhook whose insert deduped) the existing trigger is
+ * kept, never cleared.
+ */
+export async function pauseRunsOnResponse(
+  supabase: AnyClient,
+  businessId: string,
+  leadE164: string,
+  excludeRunIds: string[] = [],
+  nowMs: number = Date.now(),
+  triggerSmsId?: string
+): Promise<ResponsePauseResult> {
+  if (!leadE164) return PAUSE_NOOP;
+  try {
+    const runs = await loadSmsResponseRuns(supabase, businessId, leadE164, excludeRunIds);
+    if (runs === null || runs.length === 0) return PAUSE_NOOP;
+    const pauseDays = await loadPauseOnResponseFlowDays(supabase, [
+      ...new Set(runs.map((r) => r.flow_id))
+    ]);
+    if (pauseDays.size === 0) return PAUSE_NOOP;
+    let paused = 0;
+    for (const run of runs) {
+      const days = pauseDays.get(run.flow_id);
+      if (days === undefined) continue;
+      if (
+        await pauseRun(
+          supabase,
+          run,
+          responsePauseUntilMs(nowMs, days),
+          days,
+          nowMs,
+          triggerSmsId ? { channel: "sms", id: triggerSmsId } : undefined
+        )
+      ) {
+        paused += 1;
+      }
+    }
+    return { pausedRuns: paused };
+  } catch (e) {
+    console.error("pauseRunsOnResponse", e);
+    return PAUSE_NOOP;
+  }
+}
+
+/**
+ * Pause pending pause-on-response runs for a person who emailed back.
+ * Same email match as the stop path (filter, never spliced into an or()
+ * string). `triggerEmailId` is the email_log row that carried this reply,
+ * recorded on the run for the same backstop exclusion as the SMS path.
+ * Never throws.
+ */
+export async function pauseRunsOnEmailResponse(
+  supabase: AnyClient,
+  businessId: string,
+  leadEmail: string,
+  nowMs: number = Date.now(),
+  triggerEmailId?: string
+): Promise<ResponsePauseResult> {
+  const email = leadEmail.trim().toLowerCase();
+  if (!email || !email.includes("@")) return PAUSE_NOOP;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, flow_id, status, context, revision, earliest_claim_at")
+      .eq("business_id", businessId)
+      .in("status", [...STOPPABLE_STATUSES])
+      .filter("context->vars->>lead_email", "ilike", emailIlikePattern(email))
+      .limit(MAX_RUNS_PER_EVENT);
+    if (error) {
+      console.error("response_pause: email run lookup", error);
+      return PAUSE_NOOP;
+    }
+    const runs = ((data ?? []) as CandidateRun[]).filter(
+      (r) => !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
+    );
+    if (runs.length === 0) return PAUSE_NOOP;
+    const pauseDays = await loadPauseOnResponseFlowDays(supabase, [
+      ...new Set(runs.map((r) => r.flow_id))
+    ]);
+    if (pauseDays.size === 0) return PAUSE_NOOP;
+    let paused = 0;
+    for (const run of runs) {
+      const days = pauseDays.get(run.flow_id);
+      if (days === undefined) continue;
+      if (
+        await pauseRun(
+          supabase,
+          run,
+          responsePauseUntilMs(nowMs, days),
+          days,
+          nowMs,
+          triggerEmailId ? { channel: "email", id: triggerEmailId } : undefined
+        )
+      ) {
+        paused += 1;
+      }
+    }
+    return { pausedRuns: paused };
+  } catch (e) {
+    console.error("pauseRunsOnEmailResponse", e);
+    return PAUSE_NOOP;
+  }
+}
+
+/**
+ * The lead's pending SMS runs, matched by the same identity keys the stop
+ * path uses. Returns null when the lookup itself failed (logged), so the
+ * caller can noop without trusting an empty page.
+ */
+async function loadSmsResponseRuns(
+  supabase: AnyClient,
+  businessId: string,
+  leadE164: string,
+  excludeRunIds: string[]
+): Promise<CandidateRun[] | null> {
+  const { data, error } = await supabase
+    .from("ai_flow_runs")
+    .select("id, flow_id, status, context, revision, earliest_claim_at")
+    .eq("business_id", businessId)
+    .in("status", [...STOPPABLE_STATUSES])
+    .or(
+      `context->trigger->>from.eq.${leadE164},context->vars->>lead_phone.eq.${leadE164},context->waiting_reply->>from.eq.${leadE164},context->waiting_call->>to.eq.${leadE164}`
+    )
+    .limit(MAX_RUNS_PER_EVENT);
+  if (error) {
+    console.error("response_pause: run lookup", error);
+    return null;
+  }
+  return ((data ?? []) as CandidateRun[]).filter(
+    (r) =>
+      !excludeRunIds.includes(r.id) &&
+      !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined) &&
+      // Same guard as the stop path: a run parked awaiting THIS sender's
+      // reply owns that reply, pushing its claim out would delay the
+      // authored branch logic that is about to process it.
+      !isAwaitingThisSendersReply(r, leadE164)
+  );
+}
+
+/** Pause days per flow id for flows whose options.pauseOnResponse is valid. */
+async function loadPauseOnResponseFlowDays(
+  supabase: AnyClient,
+  flowIds: string[]
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const { data, error } = await supabase
+    .from("ai_flows")
+    .select("id, definition")
+    .in("id", flowIds)
+    .eq("enabled", true)
+    .is("deleted_at", null);
+  if (error) {
+    console.error("response_pause: flow lookup", error);
+    return out;
+  }
+  for (const row of (data ?? []) as Array<{ id: string; definition?: unknown }>) {
+    const def = row.definition as { options?: unknown } | null;
+    const days = pauseOnResponseDays(def?.options);
+    if (days !== null) out.set(row.id, days);
+  }
+  return out;
+}
+
+/**
+ * Park one run until `untilMs`. The pause var is the later of the recorded
+ * end and this reply's end, so a reply during the pause extends it; the
+ * claim is pushed to the same instant (never pulled earlier than a later
+ * resume the run already holds). When `trigger` is given, the inbound row
+ * that caused this pause is recorded on the run so the backstop excludes
+ * exactly that message; without one the existing trigger is kept, never
+ * cleared. Returns whether the park landed (false = revision race lost or
+ * a write failure). Status is untouched: the run is still pending, it just
+ * cannot be claimed before the pause ends.
+ */
+async function pauseRun(
+  supabase: AnyClient,
+  run: CandidateRun,
+  untilMs: number,
+  days: number,
+  nowMs: number,
+  trigger?: { channel: "sms" | "email"; id: string }
+): Promise<boolean> {
+  const vars = { ...((run.context?.vars as Record<string, unknown> | undefined) ?? {}) };
+  const nextUntilMs = Math.max(readResponsePauseMs(vars), untilMs);
+  vars[RESPONSE_PAUSE_VAR] = String(nextUntilMs);
+  if (trigger) writeResponsePauseTrigger(vars, trigger.channel, trigger.id);
+  const nextContext = {
+    ...(run.context ?? {}),
+    vars,
+    response_pause: {
+      by: PAUSE_ON_RESPONSE_PAUSED_BY,
+      at: new Date(nowMs).toISOString(),
+      until: new Date(nextUntilMs).toISOString(),
+      days,
+      from_status: run.status,
+      ...(trigger ? { trigger: { channel: trigger.channel, id: trigger.id } } : {})
+    }
+  };
+  const existingClaim =
+    typeof run.earliest_claim_at === "string" ? Date.parse(run.earliest_claim_at) : NaN;
+  const resumeIso = new Date(
+    Number.isFinite(existingClaim) ? Math.max(existingClaim, nextUntilMs) : nextUntilMs
+  ).toISOString();
+  // Optimistic concurrency: gate on the revision we read (trigger-bumped on
+  // every update) so a concurrent claim/resume/timeout wins cleanly.
+  const { data: updated, error: updErr } = await supabase
+    .from("ai_flow_runs")
+    .update({
+      context: nextContext,
+      earliest_claim_at: resumeIso,
+      updated_at: new Date(nowMs).toISOString()
+    })
+    .eq("id", run.id)
+    .eq("revision", run.revision)
+    .in("status", [...STOPPABLE_STATUSES])
+    .select("id");
+  if (updErr) {
+    console.error("response_pause: run pause", updErr);
+    return false;
+  }
+  return ((updated ?? []) as unknown[]).length > 0;
 }
 
 /** Ids of the given flows whose options.stopOnResponse is true (enabled only). */
