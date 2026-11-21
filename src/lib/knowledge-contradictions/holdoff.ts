@@ -21,7 +21,7 @@
 import type { KnowledgeConflictRow } from "./store";
 
 /** Marker written over a contested value inside knowledge text. */
-export const UNCONFIRMED_MARKER = "[unconfirmed]";
+const UNCONFIRMED_MARKER = "[unconfirmed]";
 
 /**
  * Every spelling of every disputed value in the open conflicts,
@@ -29,7 +29,7 @@ export const UNCONFIRMED_MARKER = "[unconfirmed]";
  * shorter one it contains. Resolved conflicts are excluded: their
  * values are settled and quotable again.
  */
-export function contestedSpellings(conflicts: KnowledgeConflictRow[]): string[] {
+function contestedSpellings(conflicts: KnowledgeConflictRow[]): string[] {
   const spellings = new Set<string>();
   for (const conflict of conflicts) {
     if (conflict.status !== "open") continue;

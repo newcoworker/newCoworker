@@ -389,7 +389,7 @@ export type ScanAllResult = {
 
 /** Only live tenants are scanned: offline, high-load, and wiped
  * businesses get no alerts and no vault sync. */
-export function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
+function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
   return business.status === "online";
 }
 

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  contestedSpellings,
   formatHoldOffNote,
   holdOffLineForConflict,
   isFactHeldOff,
@@ -79,7 +78,6 @@ describe("knowledge-contradiction holdoff", () => {
   it("marks every disputed spelling unconfirmed and leaves settled values alone", () => {
     const open = row();
     const resolved = row({ id: "conflict-2", status: "resolved" });
-    expect(contestedSpellings([open])).toEqual(["$800/month", "$100/week", "$200/week"]);
     expect(redactContestedValues("Our rate is $100/week. Ad spend is $30/day.", [open])).toBe(
       "Our rate is [unconfirmed]. Ad spend is $30/day."
     );
