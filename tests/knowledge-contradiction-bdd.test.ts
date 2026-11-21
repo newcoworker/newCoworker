@@ -42,7 +42,7 @@ describe("KYP pricing contradiction, end to end", () => {
   it("detects once, asks once, holds off, rewrites on confirm, and undoes", async () => {
     // ── Given: the tenant's records disagree ──────────────────────────
     const tenant = {
-      identityDoc: "## Pricing\nOur weekly rate is $100/week.",
+      identityDoc: "## Pricing\nOur weekly rate is $100/week. Ad spend runs $30/day.",
       memoryDoc: "The owner confirmed the price is $100/week.",
       flowDef: {
         version: 1,
@@ -132,11 +132,15 @@ describe("KYP pricing contradiction, end to end", () => {
     expect(scheduleVault).toHaveBeenCalledWith(BIZ);
 
     // ── Then: the AI holds off quoting the price ─────────────────────
+    // The daily ad spend is a different fact, so the scan still finds
+    // exactly one conflict: the weekly rate.
     const openBefore = conflicts.filter((c) => c.status === "open");
     const note = formatHoldOffNote(openBefore);
     expect(note).toContain("Do not quote the business's price");
-    expect(note).toContain("$100/week");
-    expect(note).toContain("$200/week");
+    expect(note).toContain("The values are unconfirmed, do not repeat them");
+    expect(note).not.toContain("$100/week");
+    expect(note).not.toContain("$200/week");
+    expect(note).not.toContain("$800/month");
 
     // ── When: the scan runs again ────────────────────────────────────
     const second = await scanBusiness(BIZ, scanDeps);
@@ -245,9 +249,11 @@ describe("KYP pricing contradiction, end to end", () => {
     const resolved = await resolveConflict(BIZ, conflictId, "$150/week", "owner-1", resolveDeps);
 
     // ── Then: every live location says $150/week ─────────────────────
+    // Confirming the weekly rate leaves the daily ad-spend line alone.
     expect(resolved.ok).toBe(true);
     expect(tenant.identityDoc).toContain("$150/week");
     expect(tenant.identityDoc).not.toContain("$100/week");
+    expect(tenant.identityDoc).toContain("Ad spend runs $30/day.");
     expect(tenant.memoryDoc).toContain("$150/week");
     const step = (tenant.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
     expect(step.body).toBe("Your first week is just $150/week.");
@@ -261,6 +267,7 @@ describe("KYP pricing contradiction, end to end", () => {
     // ── Then: the prior values are back and the question is open again ─
     expect(undone.ok).toBe(true);
     expect(tenant.identityDoc).toContain("$100/week");
+    expect(tenant.identityDoc).toContain("Ad spend runs $30/day.");
     expect(tenant.memoryDoc).toContain("$100/week");
     const stepAfterUndo = (tenant.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<
       string,

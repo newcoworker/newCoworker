@@ -235,9 +235,14 @@ describe("knowledge-contradiction scan", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it("scans every tenant and records a failed tenant without stopping", async () => {
+  it("scans every live tenant and records a failed tenant without stopping", async () => {
     const { deps } = kypDeps();
-    const listBusinesses = vi.fn().mockResolvedValue([{ id: BIZ }, { id: "biz-2" }]);
+    const listBusinesses = vi
+      .fn()
+      .mockResolvedValue([
+        { id: BIZ, status: "online" },
+        { id: "biz-2", status: "online" }
+      ]);
     const failingFetchConfig = vi
       .fn()
       .mockResolvedValueOnce(deps.fetchConfig())
@@ -252,9 +257,32 @@ describe("knowledge-contradiction scan", () => {
     expect(result.errors).toEqual([{ businessId: "biz-2", message: "config read failed" }]);
   });
 
+  it("skips offline, high-load, and wiped tenants: no scan, no alert, no vault sync", async () => {
+    const { deps, dispatch } = kypDeps();
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: BIZ, status: "online" },
+      { id: "biz-offline", status: "offline" },
+      { id: "biz-high-load", status: "high_load" },
+      { id: "biz-wiped", status: "wiped" }
+    ]);
+    const result = await scanAllBusinesses({ ...deps, listBusinesses });
+    expect(result.scanned).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(result.errors).toEqual([]);
+    expect(deps.fetchConfig).toHaveBeenCalledTimes(1);
+    expect(deps.fetchConfig).toHaveBeenCalledWith(BIZ);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
   it("records a non-Error tenant failure by its string form", async () => {
     const { deps } = kypDeps();
-    const listBusinesses = vi.fn().mockResolvedValue([{ id: BIZ }, { id: "biz-2" }]);
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: BIZ, status: "online" },
+      { id: "biz-2", status: "online" }
+    ]);
     const failingFetchConfig = vi
       .fn()
       .mockResolvedValueOnce(deps.fetchConfig())

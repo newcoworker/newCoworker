@@ -33,11 +33,15 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe(800);
   });
 
-  it("extracts daily and yearly rates onto the monthly key", () => {
-    const daily = extractFacts(input("Day pass is $50/day."));
+  it("keeps a daily rate on its own family key, apart from the weekly fee", () => {
+    const daily = extractFacts(input("Ad spend runs $25-$30/day."));
     expect(daily).toHaveLength(1);
-    expect(daily[0]?.factKey).toBe("price");
-    expect(daily[0]?.normalized).toBe(1500);
+    expect(daily[0]?.factKey).toBe("price:daily");
+    expect(daily[0]?.factLabel).toBe("daily price");
+    expect(daily[0]?.normalized).toBe(750);
+  });
+
+  it("extracts a yearly rate onto the monthly key", () => {
     const yearly = extractFacts(input("Annual plan is $1200/year."));
     expect(yearly).toHaveLength(1);
     expect(yearly[0]?.factKey).toBe("price");
