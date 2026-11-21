@@ -654,7 +654,11 @@ describe("nurture pause on reply", () => {
 });
 
 describe("classifyCadenceReply", () => {
-  it.each([
+  // One table-driven corpus, English plus Spanish: each future case is
+  // one row. The classifier is ordered: (1) opt-out, (2) permanent
+  // refusal, (3) time-qualified refusal, which keeps going, (4) plain
+  // refusal, (5) everything else.
+  const CORPUS: Array<[string, "not_interested" | "other"]> = [
     ["not interested", "not_interested"],
     ["Not interested.", "not_interested"],
     ["Hi, not interested", "not_interested"],
@@ -697,12 +701,24 @@ describe("classifyCadenceReply", () => {
     ["Pass", "not_interested"],
     ["nope", "not_interested"],
     ["nah", "not_interested"],
-    ["nah.", "not_interested"]
-  ])("reads %p as not interested", (text, expected) => {
-    expect(classifyCadenceReply(text)).toBe(expected);
-  });
-
-  it.each([
+    ["nah.", "not_interested"],
+    // Opt-outs that use "never": the negation check cannot cancel these.
+    ["never text me again", "not_interested"],
+    ["Never contact me again", "not_interested"],
+    ["never call me again", "not_interested"],
+    ["Do not ever contact me", "not_interested"],
+    ["Nunca me llamen", "not_interested"],
+    // An opt-out wins over a time word: the opt-out check runs first.
+    ["stop texting me now", "not_interested"],
+    ["remove me now", "not_interested"],
+    // Negation counts only directly before the stop verb.
+    ["I dont care, stop texting me", "not_interested"],
+    ["Never, ever, do not contact me", "not_interested"],
+    // A permanent word anywhere in a refusal ends the series, and is
+    // checked before the keep-going time phrases.
+    ["not now or ever", "not_interested"],
+    ["Not interested now or ever", "not_interested"],
+    ["not interested, not now not ever", "not_interested"],
     ["not interested in the 2-bed but tell me about the 3-bed", "other"],
     ["not interested?", "other"],
     ["Not interested, when can we talk?", "other"],
@@ -731,7 +747,27 @@ describe("classifyCadenceReply", () => {
     ["nope, maybe in the summer", "other"],
     ["nah, call me in the winter", "other"],
     ["not interested in listing right now", "other"],
+    // Deliberate: a refusal with a time qualifier is a timing objection,
+    // so it keeps nurturing instead of ending the series.
     ["not interested right now", "other"],
+    // Keep-going time phrases, English and Spanish.
+    ["not interested at the moment", "other"],
+    ["not interested at this time", "other"],
+    ["not interested this year", "other"],
+    ["not interested for now", "other"],
+    ["not interested today", "other"],
+    ["not interested currently", "other"],
+    ["not interested maybe later", "other"],
+    ["not interested not yet", "other"],
+    ["No me interesa ahora", "other"],
+    // Deliberate: "no me interesa" moved from opt-out to refusal, so a
+    // time qualifier keeps it going instead of ending the series.
+    ["No me interesa por ahora", "other"],
+    ["No me interesan por ahora", "other"],
+    ["No me interesa todavia", "other"],
+    ["No me interesa despues", "other"],
+    ["No me interesa quizas", "other"],
+    ["No me interesa tal vez", "other"],
     ["Please dont stop texting me, this is helpful", "other"],
     ["Stop texting my wife, text me instead", "other"],
     ["Do not contact my tenant, contact me directly", "other"],
@@ -746,8 +782,15 @@ describe("classifyCadenceReply", () => {
     ["Do not stop texting me", "other"],
     ["Never stop texting me, I love the updates", "other"],
     ["sí, me interesa", "other"],
-    ["me interesa, cuéntame más", "other"]
-  ])("reads %p as something else", (text, expected) => {
+    ["me interesa, cuéntame más", "other"],
+    // "remove me from" counts only when its object is our list, texts,
+    // contacts or mailing, or "this". "unsubscribe" counts only bare or
+    // as "unsubscribe me".
+    ["remove me from the showing on Saturday", "other"],
+    ["unsubscribe from Zillow alerts", "other"]
+  ];
+
+  it.each(CORPUS)("reads %p as %p", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
   });
 });
@@ -768,6 +811,12 @@ describe("topReplyText for nurture email previews", () => {
     expect(topReplyText(flat)).toBe("Sounds great, let's talk Tuesday.");
   });
 
+  it("keeps a sentence that merely mentions wrote: with no date after on", () => {
+    expect(
+      topReplyText("I am on the fence about selling. My husband wrote: we want to sell")
+    ).toBe("I am on the fence about selling. My husband wrote: we want to sell");
+  });
+
   it("does not read a quoted unsubscribe footer as an opt-out", () => {
     const warmQuotingFooter = [
       "Sounds great, let's talk Tuesday.",
@@ -784,6 +833,24 @@ describe("topReplyText for nurture email previews", () => {
     expect(
       classifyCadenceReply(topReplyText("Please unsubscribe me.\n\n> You can unsubscribe here"))
     ).toBe("not_interested");
+  });
+});
+
+describe("email preview wiring in ai-flow-worker", () => {
+  it("pins topReplyText around the email preview before classifying", async () => {
+    // followUpLatestReplyNotInterested reads the latest inbound email as a
+    // ~500-char preview that quotes our own unsubscribe footer, so it must
+    // classify only what the lead typed above the quoted history. A warm
+    // reply quoting the footer must not end the series, and an opt-out
+    // written above it still must.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpLatestReplyNotInterested(");
+    expect(start).toBeGreaterThan(-1);
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("classifyCadenceReply(topReplyText(body))");
+    // The SMS branch has no quoted footer to strip.
+    expect(body).toContain("classifyCadenceReply(inboundSmsBody(inner))");
   });
 });
 
