@@ -135,8 +135,10 @@ export const RESPONSE_PAUSE_DAY_MS = 24 * 60 * 60 * 1000;
  * the run is parked on. Value is the UTC millis the pause ends; 0 or absent
  * means no pause. A later reply overwrites it with a later end, so a reply
  * during the pause extends it. Kept after expiry as the high-water mark:
- * replies before it are the ones that already caused a pause, so they must
- * not end the series as a human reply when the run resumes.
+ * replies before the pause started are the ones that already caused a
+ * pause, so they must not end the series as a human reply when the run
+ * resumes. A reply during the pause is new, so the run that wakes at the
+ * pause end re-reads from the pause start.
  */
 export const RESPONSE_PAUSE_VAR = "__fu_response_paused_until";
 
@@ -153,6 +155,22 @@ export function writeResponsePauseMs(vars: Record<string, unknown>, untilMs: num
 /** UTC millis a pause of `days` days starting at `nowMs` ends. */
 export function responsePauseUntilMs(nowMs: number, days: number): number {
   return nowMs + days * RESPONSE_PAUSE_DAY_MS;
+}
+
+/**
+ * UTC millis the recorded response pause started, 0 when no pause is
+ * recorded or the days are invalid. The pause end minus its length is the
+ * start: the inbound write stamps the end from the reply's arrival, so a
+ * reply that arrived during the pause falls after the start, while the
+ * reply that opened the pause (inserted just before the inbound write
+ * ran) falls before it.
+ */
+export function responsePauseStartedAtMs(
+  recordedPauseUntilMs: number,
+  pauseDays: number | null
+): number {
+  if (!recordedPauseUntilMs || pauseDays === null) return 0;
+  return recordedPauseUntilMs - pauseDays * RESPONSE_PAUSE_DAY_MS;
 }
 
 /**

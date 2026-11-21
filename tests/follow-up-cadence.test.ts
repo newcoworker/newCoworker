@@ -25,6 +25,7 @@ import {
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
+  responsePauseStartedAtMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
@@ -641,6 +642,89 @@ describe("pause on response", () => {
       facts: facts({ nowMs: pausedUntil + 60 * 60_000, pausedUntilMs: pausedUntil })
     });
     expect(decision.action).toBe("send_email");
+  });
+
+  it("a reply during the pause is seen at the pause end: it defers and extends from the wake, it does not send", () => {
+    // The opening reply pauses the series for 5 days; a second reply lands
+    // mid-pause, but the inbound extension misses, so the recorded pause
+    // var still ends at the original pause end. The worker wakes there.
+    const dayMs = 24 * 60 * 60_000;
+    const openingReplyAt = anchor + 3 * 60 * 60_000;
+    const recordedPauseUntilMs = openingReplyAt + 5 * dayMs;
+    const midPauseReplyAt = openingReplyAt + 2 * dayMs;
+    const wakeMs = recordedPauseUntilMs;
+    // followUpCadenceStep reads replies after the pause start, not the
+    // pause end: the mid-pause reply is after the start, so it counts.
+    const replySinceMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, 5)
+    );
+    expect(replySinceMs).toBe(openingReplyAt);
+    const humanReplied = midPauseReplyAt > replySinceMs;
+    expect(humanReplied).toBe(true);
+    // The old cutoff hid the reply: it falls before the pause end.
+    expect(midPauseReplyAt > Math.max(anchor, recordedPauseUntilMs)).toBe(false);
+    // The step extends the pause from this wake, and the decision defers
+    // on it instead of sending the next touch.
+    const pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(wakeMs, 5));
+    expect(pausedUntilMs).toBe(wakeMs + 5 * dayMs);
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: wakeMs, humanReplied, pausedUntilMs })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: wakeMs + 5 * dayMs
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+  });
+
+  it("only the reply that opened the pause exists: it resumes and sends the next touch, with no infinite pause", () => {
+    // The opening reply was inserted just before the inbound write stamped
+    // the pause end, so it falls before the pause start and stays excluded.
+    const dayMs = 24 * 60 * 60_000;
+    const openingReplyAt = anchor + 3 * 60 * 60_000;
+    const recordedPauseUntilMs = openingReplyAt + 60_000 + 5 * dayMs;
+    const replySinceMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, 5)
+    );
+    expect(replySinceMs).toBe(openingReplyAt + 60_000);
+    expect(openingReplyAt > replySinceMs).toBe(false);
+    const wakeMs = recordedPauseUntilMs + 60 * 60_000;
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: wakeMs, humanReplied: false, pausedUntilMs: recordedPauseUntilMs })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain(SIGNUP);
+    expect(resumed.state.index).toBe(2);
+    expect(cadenceIdempotencySuffix(sentOne(), resumed)).toBe("t1");
+    // The next wake reads the same recorded pause var, and the opening
+    // reply is still before the pause start, so the series never re-pauses
+    // on it.
+    const again = decideFollowUp({
+      cadence,
+      state: resumed.state,
+      facts: facts({
+        nowMs: wakeMs + 60 * 60_000,
+        humanReplied: false,
+        pausedUntilMs: recordedPauseUntilMs
+      })
+    });
+    expect(again).not.toMatchObject({ action: "defer", reason: "paused" });
+  });
+
+  it("derives the pause start from the pause end and the days", () => {
+    const dayMs = 24 * 60 * 60_000;
+    expect(responsePauseStartedAtMs(anchor + 5 * dayMs, 5)).toBe(anchor);
+    expect(responsePauseStartedAtMs(anchor + 5 * dayMs, null)).toBe(0);
+    expect(responsePauseStartedAtMs(0, 5)).toBe(0);
   });
 
   it("round-trips the pause var and validates the days", () => {

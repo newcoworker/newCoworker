@@ -294,6 +294,7 @@ import {
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
+  responsePauseStartedAtMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
@@ -3131,17 +3132,22 @@ async function followUpCadenceStep(
     }
   }
   let humanReplied = false;
-  // The pause recorded by an earlier reply. Replies from before it ends
-  // are the ones that already caused a pause, so they must not count as
-  // the lead answering when the run resumes.
+  // The pause recorded by an earlier reply. The reply cutoff is the start
+  // of the pause window, not its end: a reply that arrived during the pause
+  // is a new reply the inbound extension may have missed, so it must count
+  // when the run wakes. The reply that opened the pause stays excluded: it
+  // was inserted just before the inbound write stamped the pause end, so
+  // it falls before the window start.
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
+  const pauseDays = pauseOnResponseDays(scope.definition?.options);
+  const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
   if (!optedOut && prior.anchorMs > 0) {
     humanReplied = await followUpHumanReplied(
       supabase,
       run.business_id,
       dial,
       email,
-      Math.max(prior.anchorMs, recordedPauseUntilMs)
+      Math.max(prior.anchorMs, pauseStartedAtMs)
     );
   }
   // A reply the inbound pause write missed (the run was executing when it
@@ -3149,7 +3155,6 @@ async function followUpCadenceStep(
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
   // pushes the claim out); this is the backstop, measured from this wake.
-  const pauseDays = pauseOnResponseDays(scope.definition?.options);
   let pausedUntilMs = recordedPauseUntilMs;
   if (humanReplied && pauseDays !== null) {
     pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
