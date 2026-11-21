@@ -882,6 +882,8 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_document_request_signature",
         "dashboard_list_aiflows",
         "dashboard_run_aiflow",
+        "dashboard_edit_aiflow",
+        "dashboard_undo_aiflow_edit",
         "dashboard_custom_table_list",
         "dashboard_custom_table_find_rows",
         "dashboard_custom_table_history",
@@ -935,6 +937,8 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_document_request_signature",
         "dashboard_list_aiflows",
         "dashboard_run_aiflow",
+        "dashboard_edit_aiflow",
+        "dashboard_undo_aiflow_edit",
         "dashboard_custom_table_list",
         "dashboard_custom_table_find_rows",
         "dashboard_custom_table_history",
@@ -1814,7 +1818,10 @@ WORKFLOW_JSON=$(jq -nc \
     # Run-automations tools (dashboard surface only, customers must never
     # enumerate or start the owner automations). Same dispatcher cores as the
     # inline dashboard path; both names share the single run_aiflow Settings
-    # toggle.
+    # toggle. The edit pair below is the same pattern on the edit_aiflow
+    # toggle: the worker fallback stages and applies edits through the same
+    # edit-flow-tool.ts core, so it can no longer tell the owner it cannot
+    # edit flows.
     {
       name: "dashboard_list_aiflows",
       description: "List this business AiFlow automations (id, name, enabled, what starts them). Use it to check whether an automation already exists for what the owner is asking, when one matches, OFFER it as an option alongside doing the action directly, and let the owner choose.",
@@ -1839,6 +1846,48 @@ WORKFLOW_JSON=$(jq -nc \
           input: {
             type: "string",
             description: "Context text passed to the flow as its manual-run input, at most 4000 characters."
+          }
+        },
+        required: ["flow"]
+      }
+    },
+    {
+      name: "dashboard_edit_aiflow",
+      description: "Change one EXISTING AiFlow automation for this business: wording, timing, recipients, or larger restructuring, keeping its id, run history and enabled state. THIS TAKES TWO CALLS. Call it FIRST without confirmationToken: nothing is changed, and you get back a plain-English summary of exactly what the edit would do plus a confirmationToken. Read that summary back to the owner in your own words and wait for a clear yes. ONLY then call it again with the same flow and instructions plus that confirmationToken, which applies it. If the owner says no or anything ambiguous, do not call it again. flow is the flow id or its exact-enough name; instructions is the complete, specific change including any exact wording the owner gave. The platform validates the edit and refuses anything unsafe; when it refuses, the flow is unchanged, so relay the reason honestly and never claim a change was applied.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          flow: {
+            type: "string",
+            description: "Flow id (uuid) or name (case-insensitive match)."
+          },
+          instructions: {
+            type: "string",
+            description: "The complete requested change, plain English (what to change and the exact new wording/values)."
+          },
+          newName: {
+            type: "string",
+            description: "A new name for the automation, ONLY when the owner asked to rename it."
+          },
+          confirmationToken: {
+            type: "string",
+            description: "ONLY on the second call, after the owner said yes: the token the first call returned. Never invent one."
+          }
+        },
+        required: ["flow", "instructions"]
+      }
+    },
+    {
+      name: "dashboard_undo_aiflow_edit",
+      description: "Undo the LAST change made to an existing AiFlow automation, putting the exact previous version back. Use this when the owner says a recent edit was wrong, not what they asked for, or should be reverted (put that back, undo what you just changed, that broke it). Do NOT try to reverse an edit by calling dashboard_edit_aiflow with the opposite instruction: that generates a THIRD version rather than restoring the original. Takes effect immediately, and is itself reversible (the undo is recorded too). flow is the flow id or its exact-enough name. Restores the definition and the name; it deliberately does NOT switch the automation on or off.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          flow: {
+            type: "string",
+            description: "Flow id (uuid) or name (case-insensitive match)."
           }
         },
         required: ["flow"]

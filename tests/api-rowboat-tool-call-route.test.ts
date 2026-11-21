@@ -110,6 +110,26 @@ vi.mock("@/lib/ai-flows/agent-start-flow", async (importOriginal) => {
     startAiFlowForContactTool: vi.fn()
   };
 });
+
+// Edit-automations tools: the SHARED cores are mocked (their behavior is
+// pinned in tests/ai-flows-edit-flow-tool.test.ts and
+// tests/ai-flow-undo-flow-tool.test.ts, including the version snapshot on
+// apply and the restore on undo); the real zod schemas are kept so the
+// route's arg validation is exercised for real.
+vi.mock("@/lib/ai-flows/edit-flow-tool", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai-flows/edit-flow-tool")>();
+  return {
+    editAiflowToolArgsSchema: actual.editAiflowToolArgsSchema,
+    editAiFlowTool: vi.fn()
+  };
+});
+vi.mock("@/lib/ai-flows/undo-flow-tool", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai-flows/undo-flow-tool")>();
+  return {
+    undoAiflowToolArgsSchema: actual.undoAiflowToolArgsSchema,
+    undoAiFlowEditTool: vi.fn()
+  };
+});
 vi.mock("@/lib/sms/schedule-text", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/sms/schedule-text")>();
   return {
@@ -145,6 +165,8 @@ import { joinCalendarWaitlist } from "@/lib/calendar-tools/waitlist-join";
 import { insertCoworkerLog } from "@/lib/db/logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { listAiFlowsTool, runAiFlowTool } from "@/lib/ai-flows/manual-run-tool";
+import { editAiFlowTool } from "@/lib/ai-flows/edit-flow-tool";
+import { undoAiFlowEditTool } from "@/lib/ai-flows/undo-flow-tool";
 import { startAiFlowForContactTool } from "@/lib/ai-flows/agent-start-flow";
 import { scheduleTextTool } from "@/lib/sms/schedule-text";
 import { applyNotificationPreferenceToggles } from "@/lib/notifications/preferences-tool";
@@ -1297,6 +1319,155 @@ describe("POST /api/rowboat/tool-call run-automations tools", () => {
       const res = await POST(makeRequest(content));
       expect(await res.json(), name).toEqual({ ok: false, detail: "unknown_tool" });
     }
+  });
+});
+
+describe("POST /api/rowboat/tool-call edit-automations tools", () => {
+  it("dashboard_edit_aiflow: gated on the dashboard edit_aiflow toggle, stages through the shared core as the dashboard surface", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    vi.mocked(editAiFlowTool).mockResolvedValue({
+      ok: true,
+      staged: true,
+      confirmationToken: "tok-1",
+      flowId: "f1",
+      flowName: "Clever Update Leads",
+      risk: "wording",
+      summary: ["Change the update note wording"],
+      note: "NOTHING HAS CHANGED YET."
+    } as never);
+    const content = makeContent("dashboard_edit_aiflow", {
+      flow: "Clever Update Leads",
+      instructions: "Change the update note wording"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.confirmationToken).toBe("tok-1");
+    expect(body.summary).toEqual(["Change the update note wording"]);
+    expect(vi.mocked(isAgentToolEnabled)).toHaveBeenLastCalledWith(BIZ, "dashboard", "edit_aiflow");
+    // Same core as the inline path, as the dashboard-chat surface (which
+    // also selects the step-patch compile mode), with no caller identity:
+    // the Rowboat webhook carries none.
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalledWith(
+      BIZ,
+      { flow: "Clever Update Leads", instructions: "Change the update note wording" },
+      { editSource: "ai_edit_dashboard", editActor: null }
+    );
+  });
+
+  it("dashboard_edit_aiflow: applies on the second call (confirmationToken) through the same core, which is the step that writes a version", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    vi.mocked(editAiFlowTool).mockResolvedValue({
+      ok: true,
+      applied: true,
+      flowId: "f1",
+      flowName: "Clever Update Leads",
+      enabled: true,
+      stepCount: 6,
+      triggerChannel: "sms",
+      note: "The automation was updated and the change is live."
+    } as never);
+    const content = makeContent("dashboard_edit_aiflow", {
+      flow: "Clever Update Leads",
+      instructions: "Change the update note wording",
+      confirmationToken: "tok-1"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, applied: true, flowName: "Clever Update Leads" });
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalledWith(
+      BIZ,
+      {
+        flow: "Clever Update Leads",
+        instructions: "Change the update note wording",
+        confirmationToken: "tok-1"
+      },
+      { editSource: "ai_edit_dashboard", editActor: null }
+    );
+  });
+
+  it("dashboard_edit_aiflow: honest core failures pass through verbatim, the reply says nothing changed", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    vi.mocked(editAiFlowTool).mockResolvedValue({
+      ok: false,
+      message:
+        "That instruction produced no change to the automation, so nothing was staged and nothing was applied. Tell the owner it already works that way."
+    } as never);
+    const content = makeContent("dashboard_edit_aiflow", {
+      flow: "Clever Update Leads",
+      instructions: "Change nothing"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.ok).toBe(false);
+    expect(body.message).toContain("nothing was staged and nothing was applied");
+  });
+
+  it("dashboard_edit_aiflow: rejects invalid args before touching the core", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    const content = makeContent("dashboard_edit_aiflow", { flow: "", instructions: "" });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    expect((await res.json()).detail).toMatch(/^invalid_args:/);
+    expect(vi.mocked(editAiFlowTool)).not.toHaveBeenCalled();
+  });
+
+  it("dashboard_undo_aiflow_edit: gated on the same edit_aiflow toggle, restores the previous version through the shared core", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    vi.mocked(undoAiFlowEditTool).mockResolvedValue({
+      ok: true,
+      flowId: "f1",
+      flowName: "Clever Update Leads",
+      restoredFrom: "2026-11-18T19:00:00.000Z",
+      undoneSource: "ai_edit_dashboard",
+      note: "Reverted to the version that was live before the last change."
+    } as never);
+    const content = makeContent("dashboard_undo_aiflow_edit", { flow: "Clever Update Leads" });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.restoredFrom).toBe("2026-11-18T19:00:00.000Z");
+    expect(vi.mocked(isAgentToolEnabled)).toHaveBeenLastCalledWith(BIZ, "dashboard", "edit_aiflow");
+    expect(vi.mocked(undoAiFlowEditTool)).toHaveBeenCalledWith(
+      BIZ,
+      { flow: "Clever Update Leads" },
+      { editSource: "ai_edit_dashboard", editActor: null }
+    );
+  });
+
+  it("both names are gated off together by the single edit_aiflow toggle, and the refusal says the edit did not go through", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(false);
+    for (const [name, toolArgs] of [
+      ["dashboard_edit_aiflow", { flow: "x", instructions: "y" }],
+      ["dashboard_undo_aiflow_edit", { flow: "x" }]
+    ] as const) {
+      const content = makeContent(name, toolArgs);
+      vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+      const res = await POST(makeRequest(content));
+      const body = await res.json();
+      expect(body.detail, name).toBe("tool_disabled");
+      expect(body.message, name).toContain("did not go through and was not applied");
+      expect(body.message, name).toContain("/dashboard/aiflows");
+      expect(vi.mocked(isAgentToolEnabled)).toHaveBeenLastCalledWith(BIZ, "dashboard", "edit_aiflow");
+    }
+    expect(vi.mocked(editAiFlowTool)).not.toHaveBeenCalled();
+    expect(vi.mocked(undoAiFlowEditTool)).not.toHaveBeenCalled();
+  });
+
+  it("the BARE names stay unknown (customers must never reach these tools)", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(true);
+    for (const name of ["edit_aiflow", "undo_aiflow_edit"]) {
+      const content = makeContent(name, { flow: "x", instructions: "y" });
+      vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+      const res = await POST(makeRequest(content));
+      expect(await res.json(), name).toEqual({ ok: false, detail: "unknown_tool" });
+    }
+    expect(vi.mocked(editAiFlowTool)).not.toHaveBeenCalled();
+    expect(vi.mocked(undoAiFlowEditTool)).not.toHaveBeenCalled();
   });
 });
 

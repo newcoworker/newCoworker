@@ -84,6 +84,8 @@ import {
   runAiFlowTool,
   runAiflowToolArgsSchema
 } from "@/lib/ai-flows/manual-run-tool";
+import { editAiFlowTool, editAiflowToolArgsSchema } from "@/lib/ai-flows/edit-flow-tool";
+import { undoAiFlowEditTool, undoAiflowToolArgsSchema } from "@/lib/ai-flows/undo-flow-tool";
 import {
   startAiFlowForContactTool,
   startAiflowForContactArgsSchema
@@ -522,6 +524,37 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
       return await runAiFlowTool(businessId, parsed.data);
+    }
+    // Edit-automations tools (dashboard_ names only, see TOOL_GATES): the
+    // SAME cores as the inline dashboard path, so the Rowboat fallback path
+    // stages, confirms, applies, versions, and undoes edits byte-identically.
+    // editSource "ai_edit_dashboard" is the dashboard-chat surface, which
+    // also selects the step-patch compile mode in the shared core; the
+    // worker IS the dashboard chat fallback, so it edits as that surface.
+    // Actor is null: the Rowboat webhook carries no caller identity (same
+    // as the custom-table deps above). surfaceKind stays the "rich" default:
+    // the owner reads the reply in dashboard chat, where they can see the
+    // automation, so a wording change and a behavior change are both
+    // approvable here, unlike the text surfaces.
+    case "edit_aiflow": {
+      const parsed = editAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await editAiFlowTool(businessId, parsed.data, {
+        editSource: "ai_edit_dashboard",
+        editActor: null
+      });
+    }
+    case "undo_aiflow_edit": {
+      const parsed = undoAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await undoAiFlowEditTool(businessId, parsed.data, {
+        editSource: "ai_edit_dashboard",
+        editActor: null
+      });
     }
     // Custom tables (dashboard_ names only, see TOOL_GATES). Same cores as
     // the inline dashboard path, so the fallback resolves tables, refuses,
@@ -1091,6 +1124,19 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
   }
 }
 
+/**
+ * What the model is told when an edit/undo tool is disabled. The generic
+ * tool_disabled line says "tell them plainly", but an edit refusal needs
+ * the two facts in the reply itself: the edit did not go through and was
+ * not applied, and the next step (the dashboard editor, or the toggle).
+ * Never a "platform limitation": the toggle is the owner's own setting.
+ */
+const EDIT_TOOL_DISABLED_MESSAGE =
+  "The edit did not go through and was not applied: the owner turned off " +
+  "Settings → Coworker tools → Edit automations. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or turn " +
+  "the toggle back on.";
+
 export async function POST(request: Request) {
   const jwt = request.headers.get("x-signature-jwt") ?? "";
   const claims = await resolveRowboatWebhookClaims(jwt);
@@ -1154,7 +1200,9 @@ export async function POST(request: Request) {
       ok: false,
       detail: "tool_disabled",
       message:
-        "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
+        name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit"
+          ? EDIT_TOOL_DISABLED_MESSAGE
+          : "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
     });
   }
 

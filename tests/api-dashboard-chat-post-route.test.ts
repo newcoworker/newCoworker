@@ -72,7 +72,15 @@ const supabaseFlagsStub = {
   select: vi.fn(),
   eq: vi.fn(),
   update: vi.fn(),
-  maybeSingle: vi.fn()
+  maybeSingle: vi.fn(),
+  // emitInlineFallbackTelemetry records dashboard_chat_inline_fallback via
+  // this RPC; resolve it so the call is observable per test.
+  rpc: vi.fn(
+    async (_fnName: string, _args: { p_event_type?: string; p_payload?: unknown }) => ({
+      data: null,
+      error: null
+    })
+  )
 };
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => supabaseFlagsStub)
@@ -537,7 +545,7 @@ describe("POST /api/dashboard/chat, two input variants for the worker (stateless
     expect(fallback!.some((m) => m.content.includes("[Owner]: earlier user turn"))).toBe(true);
   });
 
-  it("on a fresh thread (no continuation), inputMessages already includes the tail AND statelessInputMessages is null, there's no fallback to escalate to", async () => {
+  it("on a fresh thread (no continuation), the worker still gets a full-thread stateless variant (it prefers it, and a first fallback turn used to see only the 8-message tail)", async () => {
     vi.mocked(getOrCreateActiveThread).mockResolvedValueOnce({
       ...ACTIVE_THREAD,
       rowboat_conversation_id: null
@@ -552,10 +560,48 @@ describe("POST /api/dashboard/chat, two input variants for the worker (stateless
     expect(
       callArgs.inputMessages.some((m) => m.content.includes("[Owner]: earlier"))
     ).toBe(true);
-    // Stateless variant explicitly null → worker won't retry on its
-    // own. A fresh-thread failure is a real error, not a stale-state
-    // recoverable one.
-    expect(callArgs.statelessInputMessages).toBeNull();
+    // Stateless variant is built ALWAYS now: the worker runs every owner
+    // turn stateless and prefers this variant, so a fresh-thread first
+    // fallback no longer sees only the bounded primary tail (Nov 18: the
+    // first fallback job had no stateless variant and missed the 11:32
+    // edit offer entirely).
+    expect(callArgs.statelessInputMessages).not.toBeNull();
+    expect(
+      callArgs.statelessInputMessages!.some((m) => m.content.includes("[Coworker]: earlier reply"))
+    ).toBe(true);
+  });
+
+  it("the worker stateless variant carries the FULL thread, so a prior assistant turn survives (Nov 18 thread a07561cc: the 11:32 edit offer sat in message 2)", async () => {
+    // Eleven turns: the early assistant turn offers the edit, then ten
+    // short turns follow, enough that the bounded 8-message primary tail
+    // (and the old 3500-char cap) would drop the offer entirely.
+    const history: Array<{ role: "user" | "assistant"; content: string }> = [
+      { role: "user", content: "why did the Clever flow post 0 of 25?" },
+      {
+        role: "assistant",
+        content:
+          "We can update the flow definition via edit_aiflow. Would you like me to stage an update to the step selector?"
+      }
+    ];
+    for (let i = 0; i < 10; i++) {
+      history.push({ role: "user", content: `follow-up ${i}` });
+      history.push({ role: "assistant", content: `answer ${i}` });
+    }
+    vi.mocked(listMessages).mockResolvedValueOnce(history as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "go ahead with the change" }));
+    const callArgs = vi.mocked(insertChatJob).mock.calls[0][0];
+    const stateless = callArgs.statelessInputMessages!;
+    expect(stateless).not.toBeNull();
+    expect(
+      stateless.some((m) => m.content.includes("We can update the flow definition via edit_aiflow"))
+    ).toBe(true);
+    // The bounded primary tail still drops the early turn: the split is
+    // deliberate (primary stays cheap, stateless carries the thread).
+    expect(
+      callArgs.inputMessages.some((m) =>
+        m.content.includes("We can update the flow definition via edit_aiflow")
+      )
+    ).toBe(false);
   });
 
   it("never sends a { role: 'assistant' } message to the worker, Rowboat's input validator rejects plain assistant rows", async () => {
@@ -765,6 +811,25 @@ describe("POST /api/dashboard/chat, OWNER_PREAMBLE persona pin", () => {
     // chat reply ("The text has been sent.") as the SMS body.
     expect(preamble).toContain("resend the SAME intended message");
     expect(preamble).toContain("state the EXACT body that was sent");
+  });
+});
+
+describe("POST /api/dashboard/chat, worker preamble names the tools the fallback actually has", () => {
+  it("the worker job preamble names dashboard_edit_aiflow / dashboard_undo_aiflow_edit, never the bare names it cannot call", async () => {
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const callArgs = vi.mocked(insertChatJob).mock.calls[0][0];
+    for (const variant of [callArgs.inputMessages, callArgs.statelessInputMessages!]) {
+      const preamble = variant[0].content;
+      expect(preamble).toContain("OWNER MODE");
+      expect(preamble).toContain("If you have the dashboard_edit_aiflow tool");
+      expect(preamble).toContain("use dashboard_undo_aiflow_edit");
+      expect(preamble).not.toContain("If you have the edit_aiflow tool");
+      expect(preamble).not.toContain("use undo_aiflow_edit");
+      // Honest-failure steering (Nov 18: the worker invented a
+      // "platform limitation" instead of editing).
+      expect(preamble).toContain("did not go through and was not applied");
+      expect(preamble).toContain("Never call it a platform limitation");
+    }
   });
 });
 
@@ -1114,6 +1179,15 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     );
     expect(inlineArgs.knowledgeToolEnabled).toBe(false);
     expect(inlineArgs.coworkerDid).toBeNull();
+  });
+
+  it("the inline system instruction keeps the bare edit_aiflow names (the dashboard_ variant is worker-only)", async () => {
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const inlineArgs = vi.mocked(runInlineChatTurn).mock.calls[0][0];
+    expect(inlineArgs.systemInstruction).toContain("If you have the edit_aiflow tool");
+    expect(inlineArgs.systemInstruction).toContain("use undo_aiflow_edit");
+    expect(inlineArgs.systemInstruction).not.toContain("dashboard_edit_aiflow");
+    expect(inlineArgs.systemInstruction).toContain("Never call it a platform limitation");
   });
 
   it("keeps the Gemini system-prompt prefix byte-identical when the clock, events, and history change", async () => {
@@ -1879,6 +1953,129 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
   });
 });
 
+describe("POST /api/dashboard/chat, inline-fallback telemetry (dashboard_chat_inline_fallback)", () => {
+  // The event is emitted once per real worker hand-off, at the enqueue
+  // point (or the held-job release for detached turns), never when the
+  // worker reply lands. Over-cap routing stays silent by design.
+  afterEach(() => {
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  const fallbackEvents = () =>
+    vi.mocked(supabaseFlagsStub.rpc).mock.calls.filter(
+      (call) =>
+        call[0] === "telemetry_record" &&
+        call[1]?.p_event_type === "dashboard_chat_inline_fallback"
+    );
+
+  it("logs no_api_key when the turn routes to the worker for a missing platform key", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
+    await new Promise((r) => setTimeout(r, 0));
+    const events = fallbackEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.[1].p_payload).toMatchObject({
+      business_id: BIZ,
+      reason: "no_api_key"
+    });
+  });
+
+  it("logs inline_failed when a sync inline turn fails and falls through to the worker", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    vi.mocked(runInlineChatTurn).mockResolvedValueOnce({
+      ok: false,
+      error: "model_failed",
+      detail: "gemini_http_500"
+    } as never);
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
+    await new Promise((r) => setTimeout(r, 0));
+    const events = fallbackEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.[1].p_payload).toMatchObject({
+      business_id: BIZ,
+      reason: "inline_failed",
+      detail: "gemini_http_500"
+    });
+  });
+
+  it("stays silent when the turn routes to the worker over the cap", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    vi.mocked(getChatSpendSnapshotForBusiness).mockResolvedValueOnce({
+      periodStart: "2026-07-01T00:00:00.000Z",
+      spendMicros: 10_000_000,
+      baseCapMicros: 10_000_000,
+      creditMicros: 0,
+      effectiveCapMicros: 10_000_000
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "worker" });
+    expect(runInlineChatTurn).not.toHaveBeenCalled();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fallbackEvents()).toHaveLength(0);
+  });
+
+  it("does not log when an attachment turn refuses instead of handing off (no job, no event)", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    const form = new FormData();
+    form.set("businessId", BIZ);
+    form.set("message", "summarize this");
+    form.set("file", new File(["text"], "notes.txt", { type: "text/plain" }));
+    const res = await POST(
+      new Request("http://localhost/api/dashboard/chat", { method: "POST", body: form })
+    );
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "inline" });
+    expect(insertChatJob).not.toHaveBeenCalled();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fallbackEvents()).toHaveLength(0);
+  });
+
+  it("logs inline_failed when a detached inline turn fails and releases the held job to the worker", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    let resolveTurn: (value: InlineTurnResult) => void = () => undefined;
+    vi.mocked(runInlineChatTurn).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveTurn = resolve;
+        })
+    );
+    vi.mocked(raceInlineTurn).mockResolvedValueOnce({ status: "background" });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).data).toMatchObject({
+      mode: "background",
+      jobId: FAKE_JOB_ID
+    });
+    // No event yet: the turn is still running inline, nothing handed off.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fallbackEvents()).toHaveLength(0);
+    resolveTurn({ ok: false, error: "model_failed", detail: "gemini_http_500" });
+    await afterCallbacks[0]();
+    expect(releaseHeldChatJob).toHaveBeenCalledWith(FAKE_JOB_ID);
+    await new Promise((r) => setTimeout(r, 0));
+    const events = fallbackEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.[1].p_payload).toMatchObject({
+      business_id: BIZ,
+      reason: "inline_failed",
+      detail: "gemini_http_500"
+    });
+  });
+
+  it("logs nothing when the inline turn succeeds (no hand-off at all)", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    vi.mocked(runInlineChatTurn).mockResolvedValue({
+      ok: true,
+      content: "Inline reply",
+      drafts: []
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "inline" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fallbackEvents()).toHaveLength(0);
+  });
+});
+
 describe("POST /api/dashboard/chat, one in-flight turn per thread", () => {
   it("keeps the lease longer than maxDuration so a live inline turn is not overtaken", () => {
     // Background completion is about 240s, inside maxDuration. The lease
@@ -2100,5 +2297,18 @@ describe("renderTailTranscript, bounds CPU-only prefill cost", () => {
       { role: "user", content: undefined as unknown as string }
     ]);
     expect(out).toBe("[Owner]: ");
+  });
+
+  it("accepts a larger total budget for the worker full-thread variant", () => {
+    // Same 10 x ~700-char tail as the budget test above: the default 3500
+    // drops the oldest, the worker 12k budget keeps the whole thread.
+    const tail = Array.from({ length: 10 }, (_, i) => ({
+      role: "assistant" as const,
+      content: `msg${i}-${"y".repeat(700)}`
+    }));
+    expect(renderTailTranscript(tail)).not.toContain("msg0-");
+    const full = renderTailTranscript(tail, 12_000);
+    expect(full).toContain("msg0-");
+    expect(full).toContain("msg9-");
   });
 });

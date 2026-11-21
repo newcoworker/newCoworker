@@ -53,14 +53,14 @@ export type DashboardChatJobRow = {
   assistant_message_id: number | null;
   input_messages: DashboardChatJobInputMessage[] | null;
   /**
-   * Stateless-retry fallback input. Non-null only when the first-attempt
-   * input was a continuation call (Rowboat's server-side state expected
-   * to fill in the conversation tail). On a STATELESS_RETRY_ERRORS-class
-   * failure the worker re-invokes Rowboat with THIS variant, which
-   * already includes the tail as a system message, and WITHOUT a
-   * conversationId, so the call succeeds entirely off our local prompt.
-   * Null on fresh-thread jobs where the first-attempt input is already
-   * stateless (no fallback escalation makes sense).
+   * Full-thread input variant. Always built by the route (not only on
+   * continuation threads): the worker prefers it whenever present, and it
+   * carries the whole thread history at the wider worker transcript
+   * budget, so the stateless worker turn never contradicts an earlier turn
+   * the bounded primary tail dropped (Nov 18 thread a07561cc). The worker
+   * runs every owner turn stateless with an explicit startAgent, so this
+   * is effectively the turn's input; `input_messages` is the fallback when
+   * this is null (only for rows written before this shape existed).
    */
   stateless_input_messages: DashboardChatJobInputMessage[] | null;
   rowboat_conversation_id: string | null;
@@ -112,10 +112,11 @@ export async function insertChatJob(
     userMessageId: number;
     inputMessages: DashboardChatJobInputMessage[];
     /**
-     * Stateless-retry fallback input. Pass null when the first-attempt
-     * input is ALREADY stateless (fresh thread, no continuation), the
-     * worker treats null as "no fallback path" and any error from the
-     * single attempt is final.
+     * Full-thread input variant. The route always builds it (never null
+     * for new rows): the worker prefers it whenever present. Pass null
+     * only for rows written before this shape existed, the worker then
+     * falls back to `inputMessages` and any error from the single
+     * attempt is final.
      */
     statelessInputMessages: DashboardChatJobInputMessage[] | null;
     rowboatConversationId: string | null;

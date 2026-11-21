@@ -228,16 +228,29 @@ const RESEND_TAIL_MESSAGES = 8;
 const TAIL_MESSAGE_MAX_CHARS = 700;
 const TAIL_TRANSCRIPT_MAX_CHARS = 3500;
 
+// Worker jobs carry the FULL thread, not the bounded recent tail above.
+// The worker is stateless (no conversationId replay), so the transcript is
+// its only memory of earlier turns. 12k chars (~3k tokens) keeps a normal
+// thread whole (the Nov 18 thread a07561cc renders to ~7k with the
+// per-message cap) while still bounding CPU prefill on the local model.
+// The Nov 18 post-mortem: the 11:32 edit_aiflow offer sat in the thread's
+// second message, outside both the 8-message primary tail and the 3500-char
+// stateless cap, so the worker contradicted it with "I do not have a
+// direct tool to modify". The per-message 700-char cap still applies.
+const WORKER_TAIL_TRANSCRIPT_MAX_CHARS = 12_000;
+
 /**
  * Render the recent-turn tail as a single transcript string, bounded by both
  * a per-message cap (TAIL_MESSAGE_MAX_CHARS) and a total cap
- * (TAIL_TRANSCRIPT_MAX_CHARS). Walks newest→oldest so the most recent turns
+ * (TAIL_TRANSCRIPT_MAX_CHARS by default, WORKER_TAIL_TRANSCRIPT_MAX_CHARS
+ * for the worker job's full-thread variant). Walks newest→oldest so the most recent turns
  * always survive the budget, then restores chronological order. The single
  * newest message is always included (already per-message capped) even if it
  * alone exceeds the total budget.
  */
 export function renderTailTranscript(
-  tail: { role: "user" | "assistant" | "system"; content: string }[]
+  tail: { role: "user" | "assistant" | "system"; content: string }[],
+  maxChars: number = TAIL_TRANSCRIPT_MAX_CHARS
 ): string {
   const labelFor = (role: "user" | "assistant" | "system"): string =>
     role === "user" ? "Owner" : role === "assistant" ? "Coworker" : "System";
@@ -250,7 +263,7 @@ export function renderTailTranscript(
       content = `${content.slice(0, TAIL_MESSAGE_MAX_CHARS)}… (truncated)`;
     }
     const line = `[${labelFor(m.role)}]: ${content}`;
-    if (picked.length > 0 && used + line.length > TAIL_TRANSCRIPT_MAX_CHARS) {
+    if (picked.length > 0 && used + line.length > maxChars) {
       break;
     }
     picked.push(line);
@@ -378,7 +391,8 @@ export {
 } from "@/lib/owner-surfaces/preambles";
 import {
   EMAIL_TOOL_DISABLED_PREAMBLE,
-  emailToolEnabledPreamble
+  emailToolEnabledPreamble,
+  OWNER_WORKER_PREAMBLE
 } from "@/lib/owner-surfaces/preambles";
 import { listCoworkerMailSenders } from "@/lib/email/coworker-send";
 
@@ -441,10 +455,11 @@ export const EMAIL_SEND_CLOSE = EMAIL_BLOCK_CLOSE;
  * (those live on the inline Gemini prompt only).
  */
 function historyTranscriptFrom(
-  tail: { role: "user" | "assistant" | "system"; content: string }[]
+  tail: { role: "user" | "assistant" | "system"; content: string }[],
+  maxChars: number = TAIL_TRANSCRIPT_MAX_CHARS
 ): string | null {
   if (tail.length === 0) return null;
-  return renderTailTranscript(tail);
+  return renderTailTranscript(tail, maxChars);
 }
 
 function buildRowboatChatMessages(
@@ -471,6 +486,13 @@ function buildRowboatChatMessages(
  * `gemini-3.1-flash`, which does not exist on the Gemini API) demoted every
  * dashboard turn to the worker for days with zero platform signal, wire
  * dashboards/alerts to `dashboard_chat_inline_fallback`. Best-effort.
+ *
+ * Emitted exactly once per real worker hand-off, at the enqueue point (or
+ * the held-job release for detached turns), never when the worker reply
+ * lands: the Nov 18 12:45 PM worker reply legitimately has no fallback
+ * event at its own timestamp, the hand-off was 12:38. Over-cap routing is
+ * silent by design (expected, not a failure) and stays that way: the
+ * caller passes no reason and nothing is emitted.
  */
 async function emitInlineFallbackTelemetry(
   businessId: string,
@@ -509,6 +531,14 @@ export async function handleDashboardChatPost(
   // work ends, or the lease expires at 360s if the holder dies.
   let turnLease: DashboardChatTurnLease | null = null;
   let turnLeaseHandoff = false;
+  // Why this turn is falling through to the worker, when it is one. Set at
+  // the route decision (no_api_key) or when an inline turn fails; over-cap
+  // stays null by design (expected, silent). Emitted once, after the
+  // fall-through job is actually queued, so the event means "a worker job
+  // exists": emitting earlier also fired for attachment turns that refuse
+  // (no job) and for enqueues that then threw.
+  let fallbackReason: "no_api_key" | "inline_failed" | null = null;
+  let fallbackDetail: string | undefined;
   try {
     const user = caller?.user ?? (await getAuthUser());
     if (!user) {
@@ -963,14 +993,12 @@ export async function handleDashboardChatPost(
     //     even on continuation turns where Rowboat would otherwise be
     //     the sole keeper of history. (See buildRowboatChatMessages
     //     doc for why we stopped trusting conversationId replay alone.)
-    //   * `statelessInputMessages`: fallback used by the worker on a
-    //     STATELESS_RETRY_ERRORS-class failure. Includes the FULL
-    //     HISTORY_TURNS tail because it's invoked WITHOUT a
-    //     conversationId and Rowboat needs the context entirely from
-    //     our prompt. Only built when we have a continuation to fall
-    //     back FROM; on a fresh thread the first attempt is already
-    //     stateless, so a second stateless call wouldn't help, we
-    //     pass null so the worker's "no fallback" path kicks in.
+    //   * `statelessInputMessages`: the variant the worker prefers
+    //     (every owner turn runs stateless, no conversationId), built
+    //     from the FULL thread history at the wider worker budget
+    //     because it is invoked WITHOUT a conversationId and Rowboat
+    //     needs the context entirely from our prompt. Built always,
+    //     not only on continuation threads.
     // The stored user message carries a visible attachment marker so the
     // history tail / summaries reflect what the turn was about (the actual
     // file content only ever feeds the inline Gemini call).
@@ -1042,17 +1070,31 @@ export async function handleDashboardChatPost(
       pageContextBlock
     };
 
+    // Both arrays are worker-bound, so both carry the worker preamble
+    // (OWNER_WORKER_PREAMBLE names the dashboard_ edit tools the Rowboat
+    // fallback actually declares; the bare names exist only on the inline
+    // path, and promising them to the worker is how the Nov 18 reply
+    // invented a "platform limitation" instead of editing). The stateless
+    // variant is built ALWAYS now, not only on continuation threads, and
+    // from the FULL thread history at the wider worker budget: the worker
+    // prefers it whenever present (it runs every owner turn stateless with
+    // an explicit startAgent), and on a fresh thread the first-attempt
+    // input is the only thing it would otherwise see. The Nov 18 first
+    // fallback job had no stateless variant at all, only the 8-message
+    // tail, so the 11:32 edit offer was invisible from the very first
+    // worker turn. The inline path keeps its own bounded tail; only the
+    // worker job carries the whole thread.
     const inputMessages = buildRowboatChatMessages({
       ...promptParts,
+      ownerPreamble: OWNER_WORKER_PREAMBLE,
       newUserMessage: storedUserMessage
     });
-    const statelessInputMessages = hasContinuation
-      ? buildRowboatChatMessages({
-          ...promptParts,
-          historyTranscript: historyTranscriptFrom(tail),
-          newUserMessage: storedUserMessage
-        })
-      : null;
+    const statelessInputMessages = buildRowboatChatMessages({
+      ...promptParts,
+      ownerPreamble: OWNER_WORKER_PREAMBLE,
+      historyTranscript: historyTranscriptFrom(history, WORKER_TAIL_TRANSCRIPT_MAX_CHARS),
+      newUserMessage: storedUserMessage
+    });
 
     // === Turn routing: inline (central Gemini) primary, worker fallback ===
     // The spend read fails OPEN to inline (quality over fuse on a transient
@@ -1074,10 +1116,13 @@ export async function handleDashboardChatPost(
       apiKeyPresent,
       spend
     });
-    // Non-cap worker routing means the PRIMARY path is unavailable, make
-    // that loud (over-cap worker routing is expected and stays silent).
+    // Non-cap worker routing means the PRIMARY path is unavailable. The
+    // event itself is emitted after the fall-through job is queued below
+    // (fallbackReason), so an attachment turn that refuses instead, or an
+    // enqueue that throws, never logs a hand-off that did not happen.
+    // Over-cap worker routing is expected and stays silent.
     if (route.kind === "worker" && !apiKeyPresent) {
-      void emitInlineFallbackTelemetry(body.businessId, "no_api_key");
+      fallbackReason = "no_api_key";
     }
 
     // Persist the user message BEFORE running/enqueueing the turn. If the
@@ -1269,22 +1314,23 @@ export async function handleDashboardChatPost(
       });
       // A dying primary path must be LOUD: the July 2026 dead-model id
       // (gemini-3.1-flash) demoted every text turn to the worker for weeks
-      // with zero signal. Emitted only for turns that actually fall through
-      // to the worker enqueue below (attachment turns store an inline
-      // failure reply instead, they never demote). Best-effort.
-      void emitInlineFallbackTelemetry(
-        body.businessId,
-        "inline_failed",
-        raced.result.ok ? undefined : (raced.result.detail ?? raced.result.error)
-      );
+      // with zero signal. Recorded here, emitted after the fall-through
+      // enqueue below, so the event fires only for turns that actually
+      // reach the worker (attachment turns store an inline failure reply
+      // instead, they never demote). Best-effort.
+      fallbackReason = "inline_failed";
+      fallbackDetail = raced.result.ok
+        ? undefined
+        : (raced.result.detail ?? raced.result.error);
     }
 
     // === Worker fallback: enqueue exactly as the pre-inline pipeline ===
     // Both convId and state are gated on hasContinuation rather than
     // blanket forwarded: if the stored convId is "" or whitespace,
-    // hasContinuation is already false and statelessInputMessages is null
-    // (no fallback). Forwarding "" anyway would have the worker call
-    // Rowboat with an invalid empty conversationId and fail permanently.
+    // hasContinuation is already false. Forwarding "" anyway would have
+    // the worker call Rowboat with an invalid empty conversationId and
+    // fail permanently. (statelessInputMessages is always built now, the
+    // worker prefers it; only the convId/state forwarding is gated.)
     // NOTE: the worker still decides its own Gemini-vs-local routing at
     // claim time from live period spend (vps/chat-worker/worker.mjs), the
     // route check above only decides inline vs worker, and over-cap turns
@@ -1306,6 +1352,14 @@ export async function handleDashboardChatPost(
       turnLeaseToken: heldLease.token
     });
     turnLeaseHandoff = true;
+
+    // The job exists now, so the hand-off is real: log it, unless this
+    // was the expected over-cap route (fallbackReason stays null there).
+    // Every non-cap worker hand-off lands here, which is what makes a
+    // hand-off never invisible.
+    if (fallbackReason) {
+      void emitInlineFallbackTelemetry(body.businessId, fallbackReason, fallbackDetail);
+    }
 
     // The summarizer runs on the worker side (after the assistant
     // message is persisted). We still need the post-user-message thread
@@ -1407,16 +1461,20 @@ async function finishDetachedInlineTurn(
         error: inline.ok ? undefined : inline.error,
         detail: inline.ok ? undefined : inline.detail
       });
-      void emitInlineFallbackTelemetry(
-        ctx.businessId,
-        "inline_failed",
-        inline.ok ? undefined : (inline.detail ?? inline.error)
-      );
       const released = await releaseHeldChatJob(ctx.jobId);
       if (!released) {
         logger.warn("dashboard chat: could not hand the held job to the worker", {
           jobId: ctx.jobId
         });
+      } else {
+        // The held job is now the worker's, so the hand-off is real: log
+        // it. (Emitting before the release would also fire when the
+        // release fails and no hand-off happens.)
+        void emitInlineFallbackTelemetry(
+          ctx.businessId,
+          "inline_failed",
+          inline.ok ? undefined : (inline.detail ?? inline.error)
+        );
       }
       return;
     }

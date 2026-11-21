@@ -140,6 +140,18 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   // fail closed.
   dashboard_list_aiflows: { agentKey: "dashboard", toolKey: "run_aiflow" },
   dashboard_run_aiflow: { agentKey: "dashboard", toolKey: "run_aiflow" },
+  // Edit-automations parity with the inline dashboard path (both names share
+  // the single `edit_aiflow` Settings toggle, same pattern as the run pair
+  // above). The dispatcher fulfils them through the SAME edit-flow-tool.ts
+  // core the inline path uses (pending edits, versioned save, undo), so the
+  // worker fallback can no longer tell the owner it cannot edit flows.
+  // Dashboard-only by design, same as the run pair: no bare names, no
+  // webchat twins. NOTE the worker path gates on the toggle ONLY. The inline
+  // path additionally requires the manage_aiflows role, but the Rowboat
+  // webhook carries no caller identity, so that bar cannot be enforced here
+  // (the run pair is not role-barred on either path, for the same reason).
+  dashboard_edit_aiflow: { agentKey: "dashboard", toolKey: "edit_aiflow" },
+  dashboard_undo_aiflow_edit: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   // Custom tables (the owner's own Tables). Dashboard-only by design: a
   // customer texting the business line must never be able to read a table
   // called "Vendor pricing" or "Staff wages", and the texting coworker
