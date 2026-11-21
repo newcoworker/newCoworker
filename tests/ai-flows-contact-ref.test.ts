@@ -544,12 +544,22 @@ describe("resolveContactRef timezone", () => {
   it("carries the contact's stored zone", async () => {
     const { db } = stubDb({
       contacts: {
-        data: { display_name: "Pat Lee", customer_e164: "+16025550000", timezone: "America/Chicago" },
+        data: {
+          display_name: "Pat Lee",
+          customer_e164: "+16025550000",
+          timezone: "America/Chicago",
+          timezone_source: "contact_said"
+        },
         error: null
       }
     });
     const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
-    expect(hit).toEqual({ name: "Pat Lee", phone: "+16025550000", timezone: "America/Chicago" });
+    expect(hit).toEqual({
+      name: "Pat Lee",
+      phone: "+16025550000",
+      timezone: "America/Chicago",
+      timezoneSource: "contact_said"
+    });
   });
 
   it("carries the teammate's stored zone", async () => {

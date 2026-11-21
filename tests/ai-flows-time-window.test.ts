@@ -79,9 +79,9 @@ describe("timeWindowDecision", () => {
     });
   });
 
-  it("fails open on bad config", () => {
+  it("fails closed on an unresolvable zone and open on a window it cannot read", () => {
     expect(timeWindowDecision(phx(3, 0), { timezone: "Not/AZone", start: "09:00", end: "17:00" }))
-      .toEqual({ allowed: true });
+      .toEqual({ allowed: false, resumeAtMs: phx(3, 0) + 60 * 60 * 1000 });
     expect(timeWindowDecision(phx(3, 0), { timezone: PHX, start: "nope", end: "17:00" })).toEqual({
       allowed: true
     });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   DEFAULT_OFFER_GRACE_MINUTES,
+  UNRESOLVED_ZONE_DEFER_MS,
   applyResumeJitter,
   calendarEventStartMs,
   calendarReminderHoldDecision,
@@ -12,6 +13,7 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
+  smsQuietDecisionMultiZone,
   zonedCalendarDate,
   zonedClock
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
@@ -126,14 +128,105 @@ describe("smsQuietDecision", () => {
   it("allows exactly at the resume boundary", () => {
     expect(smsQuietDecision(phx(8, 30), cfg)).toEqual({ allowed: true });
   });
-  it("fails open on bad config", () => {
+  it("fails open on a malformed clock and closed on an unresolvable zone", () => {
     expect(smsQuietDecision(phx(23, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, resumeAt: "early" })).toEqual({ allowed: true });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "Not/AZone" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+    expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+});
+
+describe("smsQuietDecisionMultiZone", () => {
+  // A split ET/CT area code (812) with a 20:00-08:00 window. November: EST
+  // is UTC-5, CST is UTC-6, so an instant is written in UTC and read in
+  // each candidate zone below.
+  const zones = ["America/New_York", "America/Chicago"];
+  const cfg = { timezones: zones, noSendAfter: "20:00", resumeAt: "08:00" };
+  /** Epoch ms for a UTC wall-clock time on 2026-11-17. */
+  const utc = (hour: number, minute: number): number => Date.UTC(2026, 10, 17, hour, minute);
+  /** Epoch ms for a UTC wall-clock time on 2026-11-18. */
+  const utcNext = (hour: number, minute: number): number => Date.UTC(2026, 10, 18, hour, minute);
+
+  it("defers at 8:30 PM ET, when the Eastern candidate is inside quiet hours", () => {
+    // 8:30 PM ET is 01:30 UTC next day; ET is inside 20:00-08:00, CT (7:30 PM) is not.
+    // ET resumes at 08:00 ET, when CT is 07:00 and still quiet, so the
+    // all-zones resume is 08:00 CT, 09:00 ET.
+    expect(smsQuietDecisionMultiZone(utcNext(1, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("defers at 7:30 AM CT, when the Central candidate is inside quiet hours", () => {
+    // 7:30 AM CT is 13:30 UTC; CT is inside 20:00-08:00, ET (8:30 AM) is not.
+    // CT resumes at 08:00 CT, 09:00 ET, when ET is already open.
+    expect(smsQuietDecisionMultiZone(utc(13, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("sends at midday, when no candidate zone is inside quiet hours", () => {
+    expect(smsQuietDecisionMultiZone(utc(17, 0), cfg)).toEqual({ allowed: true });
+  });
+
+  it("defers when both candidates are inside quiet hours", () => {
+    // 2:00 AM ET is 1:00 AM CT: both inside, both resume 08:00 local, so
+    // the all-zones resume is the later one, 08:00 CT (09:00 ET).
+    expect(smsQuietDecisionMultiZone(utc(7, 0), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("fails open on a malformed clock and closed on an unreadable zone", () => {
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
+    expect(
+      smsQuietDecisionMultiZone(utc(7, 0), {
+        ...cfg,
+        timezones: ["America/Chicago", "Not/AZone"]
+      })
+    ).toEqual({ allowed: false, resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS });
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, timezones: [] })).toEqual({
+      allowed: false,
+      resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+
+  it("routes through smsQuietDecision when candidateTimezones are present", () => {
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+    expect(
+      smsQuietDecision(utc(17, 0), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({ allowed: true });
   });
 });
 

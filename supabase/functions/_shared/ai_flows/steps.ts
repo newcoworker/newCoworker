@@ -80,16 +80,22 @@ export function stepOverridesFlowTimeWindow(step: FlowStep): boolean {
 /**
  * Resolve a step zone against the run scope (contact/location/business for a
  * recipient clock, team member/location/business for a staff clock). Returns
- * "" when nothing resolves: on main the quiet/time-window helpers fail OPEN
- * on an unreadable zone, so "" preserves that behavior exactly; #2261 flips
- * those helpers to defer-1h, and this empty string becomes the defer trigger.
- * A literal IANA zone on the step always wins; blank or "recipient" resolves.
+ * "" when nothing resolves: the quiet/time-window helpers fail closed on
+ * that empty zone and defer one hour. A step literal is the location-level
+ * default, below a known contact zone; blank or "recipient" resolves. An
+ * opt-in author lock (explicitLocked) restores the old literal-wins
+ * behavior for that step; default off, and no existing flow sets one.
  */
-export function resolveRecipientZone(scope: StepScope, explicit?: string | null): string {
+export function resolveRecipientZone(
+  scope: StepScope,
+  explicit?: string | null,
+  explicitLocked?: boolean
+): string {
   return (
     resolveTimezone({
       audience: "recipient",
       explicit: explicit ?? null,
+      explicitLocked: explicitLocked === true,
       contactTimezone: scope.contactTimezone,
       locationTimezone: scope.locationTimezone,
       businessTimezone: scope.businessTimezone
@@ -135,6 +141,14 @@ export type StepScope = {
    */
   contactTimezone?: string;
   /**
+   * Ambiguous candidate zones for the run contact (a multi-zone area code
+   * or a split-state address), set by the worker when inference finds no
+   * unique zone. A send_sms quiet-hours check uses these together and never
+   * falls through to the step literal, the location, or the business while
+   * they are set. Derived only; buildContext omits it.
+   */
+  contactTimezoneCandidates?: string[];
+  /**
    * IANA zone from the current step's business_locations row (step.locationId),
    * when the step names one. The worker loads it per step; absent means the
    * step has no location and resolution falls through to the business.
@@ -157,6 +171,12 @@ export type SendSmsQuietPlan = {
   timezone: string;
   noSendAfter: string;
   resumeAt: string;
+  /**
+   * Ambiguous candidate zones for the contact, when the worker inferred
+   * more than one. The worker decides quiet hours across all of them and
+   * ignores timezone (which is "" then); absent means a single zone.
+   */
+  candidateTimezones?: string[];
   /** Resolved lead email for the email-instead branch; "" → defer instead. */
   emailTo: string;
   emailSubject: string;
@@ -1295,11 +1315,24 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         // (or other prose) when the lead has no email, only an @-bearing value
         // may select the email-instead branch; anything else means defer.
         const emailTo = typeof emailRaw === "string" ? emailRaw.trim() : "";
+        const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+          (zone) => typeof zone === "string" && zone.trim()
+        );
+        // A known unique contact zone beats ambiguous candidates; the worker
+        // sets one or the other, never both, so this is only a guard.
+        const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
         quiet = {
-          // A literal zone stays literal; blank or "recipient" resolves
-          // against the run contact / step location / business, so a flow
-          // authored before contact zones existed texts on the lead's clock.
-          timezone: resolveRecipientZone(scope, q.timezone),
+          // With ambiguous candidate zones the quiet check decides across
+          // all of them and never falls through to the step literal, the
+          // location, or the business: a known-but-ambiguous contact must
+          // not text on the clinic clock. Otherwise a literal zone is the
+          // location-level default, below a known contact zone, unless the
+          // author locked it; blank or "recipient" resolves against the
+          // run contact / step location / business.
+          timezone: ambiguous
+            ? ""
+            : resolveRecipientZone(scope, q.timezone, q.lockTimezone === true),
+          ...(ambiguous ? { candidateTimezones: candidates } : {}),
           noSendAfter: q.noSendAfter,
           resumeAt: q.resumeAt,
           emailTo: emailTo.includes("@") ? emailTo : "",

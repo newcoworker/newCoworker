@@ -80,7 +80,8 @@ export function dripIntervalMs(intervalMinutes: unknown): number | null {
 /**
  * The earliest instant a new first send may use: now when the flow window
  * is open (or there is no window), otherwise the next time it opens.
- * A bad window fails open inside timeWindowDecision, same as the worker.
+ * An unresolvable zone fails closed inside timeWindowDecision, same as
+ * the worker, so the floor is an hour out and the run retries.
  */
 export function dripFloorMs(nowMs: number, window?: DripWindow | null): number {
   if (!window) return nowMs;
@@ -176,6 +177,9 @@ export function planDripEnrollment(args: {
  */
 function snapSendToWindow(ms: number, window?: DripWindow | null): number {
   if (!window) return ms;
+  // No local clock to snap into. The worker defers the send. The queue
+  // estimate keeps interval spacing, which is what the one-step walk checks.
+  if (zonedClock(0, window.timezone) === null) return ms;
   const decision = timeWindowDecision(ms, window);
   if (decision.allowed) return ms;
   // A 24h hop across the autumn clock change can land an hour before the
