@@ -1512,12 +1512,17 @@ describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () 
     expect(line).toContain("stay quiet until a real person speaks");
   });
 
-  it("please hold is a gatekeeper cue, and the gatekeeper discloses nothing medical", () => {
+  it("weak cues count only when the speaker is offering to fetch the lead", () => {
     const line = gatekeeperLine("BA Fitness");
     expect(line).toContain('"please hold"');
     expect(line).toContain("one moment");
     expect(line).toContain("stay on the line");
     expect(line).toContain("who's calling?");
+    expect(line).toContain(
+      "only mean the speaker is fetching someone else when they are offering to get the lead"
+    );
+    expect(line).toContain("if the person on the line is the lead themself");
+    expect(line).toContain("drop the wait and use your opening line");
     expect(line).toContain("ask for the lead by first name");
     expect(line).toContain("Say nothing about a clinic, a medical visit");
     expect(line).toContain("This platform rule overrides any conflicting line");
@@ -1557,6 +1562,18 @@ describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () 
     expect(line).toContain("Only if the gatekeeper clearly says");
     expect(line).toContain("not available");
     expect(line).toContain("will not come to the phone");
+    expect(line).toContain('"Thanks. I\'ll try them again another time."');
+  });
+
+  it("when the lead comes to the phone, greet them with the opening line and continue", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain("When the lead comes to the phone");
+    expect(line).toContain('"hello"');
+    expect(line).toContain('"speaking"');
+    expect(line).toContain("greet them naturally with your opening line");
+    expect(line).toContain("continue the conversation");
+    expect(line).toContain("Only if the gatekeeper clearly says");
+    expect(line).toContain("not available");
     expect(line).toContain('"Thanks. I\'ll try them again another time."');
   });
 

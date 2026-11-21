@@ -209,6 +209,12 @@ export function roboticScreenerLine(businessName: string, hasVoicemailTool = fal
  * never applies: never hang up, never call `voicemail_reached`, and never
  * use the someone-else close while they are still fetching the lead. Say
  * nothing about a clinic or a medical visit to anyone but the lead.
+ *
+ * The wait ends when the lead comes on: like the screening lines, this
+ * rule now says to greet them with the opening line and continue. The
+ * weaker cues ("please hold", "one moment", "who's calling?") count only
+ * when the speaker is offering to fetch someone else; ordinary callee
+ * speech is not a gatekeeper.
  */
 export function gatekeeperLine(businessName: string, hasVoicemailTool = false): string {
   // The tool name ships only when the tool exists: naming a tool the
@@ -218,9 +224,11 @@ export function gatekeeperLine(businessName: string, hasVoicemailTool = false): 
     ? "do NOT call `voicemail_reached`"
     : "do NOT report it as a recording";
   return (
-    "If a real person answers and offers to fetch the person you called (\"I'll see if this person is available.\", \"please hold\", \"one moment\", \"stay on the line\", \"who's calling?\"), that person is a gatekeeper, not a recording and not the lead. " +
+    "If a real person answers and offers to fetch the person you called (\"I'll see if this person is available.\", \"stay on the line\"), that person is a gatekeeper, not a recording and not the lead. " +
     `Do NOT hang up, ${report}, and do NOT close the call. ` +
     `Identify yourself in one short sentence as ${businessName}'s office, ask for the lead by first name (the name in your briefing for this call), then wait quietly for them to come to the phone. ` +
+    "Weaker phrases such as \"please hold\", \"one moment\", and \"who's calling?\" only mean the speaker is fetching someone else when they are offering to get the lead: if the person on the line is the lead themself, they are not a gatekeeper, so drop the wait and use your opening line. " +
+    "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or starts talking), greet them naturally with your opening line as if the call just began and continue the conversation. " +
     "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
     "Only if the gatekeeper clearly says the person is not available or will not come to the phone may you close with \"Thanks. I'll try them again another time.\" and end the call. " +
     "This platform rule overrides any conflicting line in the business persona or the call briefing."
