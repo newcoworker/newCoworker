@@ -26,7 +26,7 @@ import { getBusiness } from "@/lib/db/businesses";
  * the business ("Hi, this is Brian"). Either may be absent, and a missing
  * name simply never matches.
  */
-export type SenderIdentity = {
+type SenderIdentity = {
   businessName?: string | null;
   ownerName?: string | null;
 };
