@@ -153,8 +153,9 @@ const OWNER_START_AGENT_OPTS = OWNER_START_AGENT
 // (info + lead gen tools ONLY, no SMS/email/call/image); its Local twin is
 // the spend-cap fallback. Same empty-string escape hatch as the owner pair:
 // deploy-client.sh writes CHAT_WORKER_WEBCHAT_LOCAL_AGENT="" on kvm1 (no
-// local model), which makes the worker REFUSE over-cap webchat turns with an
-// honest visitor-facing reply instead of routing to an agent that can't run.
+// local model), which makes the worker send the local-mode handoff line
+// once per session per cap period and then nothing, instead of routing to
+// an agent that can't run.
 const WEBCHAT_START_AGENT = (process.env.CHAT_WORKER_WEBCHAT_START_AGENT ?? "WebchatCoworker").trim();
 const WEBCHAT_LOCAL_AGENT = (process.env.CHAT_WORKER_WEBCHAT_LOCAL_AGENT ?? "WebchatCoworkerLocal").trim();
 
@@ -670,7 +671,9 @@ async function resolveOwnerChatCap() {
 // a worker restart. On ANY read error it falls back to 'local' (Brian's
 // default), so a DB blip can never silently pause a tenant that never
 // chose pause. parseOverCapBehavior maps null (a pre-migration row) to
-// the migration default 'local' and any unknown string to 'pause'.
+// the migration default 'local' and any unknown string to 'local' too
+// (Brian's default), so a corrupt value can never silently pause a tenant
+// that never chose pause.
 async function resolveOverCapBehavior() {
   try {
     const { data, error } = await sb
@@ -1541,12 +1544,7 @@ async function processLoop() {
 //     capturing them as business rules would let any visitor write to the
 //     tenant's memory). Any EMAIL_SEND-style sentinel block a confused or
 //     prompt-injected model emits is STRIPPED before the reply persists.
-//   * The over-cap refusal is visitor-facing copy: a website visitor has
-//     no business seeing the tenant's billing details.
 // ===========================================================================
-
-const WEBCHAT_OVER_CAP_REFUSAL =
-  "Sorry, our chat assistant is temporarily unavailable. Please try again a bit later, or contact us directly and we'll be happy to help.";
 
 // Deterministic fallback when stripping sentinel blocks leaves an empty
 // reply (the whole generation was a hallucinated tool block).
@@ -1758,9 +1756,18 @@ async function processWebchatJob(job) {
       }
     }
 
+    // No local model on this host (kvm1): local mode still owes the visitor
+    // the handoff line once per session per cap period, then silence, never
+    // a refusal on every turn. Pause already returned above, and the
+    // claim-time cap alert already fired.
     if (overCap && !WEBCHAT_LOCAL_AGENT) {
-      log("warn", "webchat_turn_refused_over_cap", { jobId: job.id });
-      await finishWebchatJob(job, WEBCHAT_OVER_CAP_REFUSAL, null, undefined);
+      if (await webchatHandoffAlreadySent(job.session_id, periodStart)) {
+        log("warn", "webchat_turn_local_handoff_sent", { jobId: job.id });
+        await completeWebchatJobSilently(job);
+      } else {
+        log("warn", "webchat_turn_local_handoff", { jobId: job.id, reason: "no-local-model" });
+        await finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined);
+      }
       log("info", "webchat_process_done", { jobId: job.id, ms: Date.now() - t0, refused: true });
       return;
     }

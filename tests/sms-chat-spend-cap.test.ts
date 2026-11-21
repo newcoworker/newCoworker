@@ -499,14 +499,15 @@ describe("parseOverCapBehavior", () => {
     expect(parseOverCapBehavior("pause")).toBe("pause");
   });
 
-  it("fails closed to pause on anything else", () => {
-    // A corrupt value must never silently switch a tenant onto the local
-    // model; the flat refusal is today's behavior.
-    expect(parseOverCapBehavior("LOCAL")).toBe("pause");
-    expect(parseOverCapBehavior("")).toBe("pause");
-    expect(parseOverCapBehavior("banana")).toBe("pause");
-    expect(parseOverCapBehavior(42)).toBe("pause");
-    expect(parseOverCapBehavior({})).toBe("pause");
+  it("falls back to local on anything else", () => {
+    // A corrupt value must never silently pause a tenant that never chose
+    // pause; local mode sends the short handoff line once per conversation
+    // per cap period instead of a flat refusal.
+    expect(parseOverCapBehavior("LOCAL")).toBe("local");
+    expect(parseOverCapBehavior("")).toBe("local");
+    expect(parseOverCapBehavior("banana")).toBe("local");
+    expect(parseOverCapBehavior(42)).toBe("local");
+    expect(parseOverCapBehavior({})).toBe("local");
   });
 });
 
@@ -530,9 +531,9 @@ describe("resolveOverCapBehavior", () => {
     expect(await resolveOverCapBehavior(makeStub({}), "biz")).toBe("local");
   });
 
-  it("unknown stored value fails closed to pause", async () => {
+  it("unknown stored value falls back to local", async () => {
     expect(await resolveOverCapBehavior(makeStub({ overCapBehavior: "banana" }), "biz")).toBe(
-      "pause"
+      "local"
     );
   });
 

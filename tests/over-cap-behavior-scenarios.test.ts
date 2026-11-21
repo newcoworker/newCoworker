@@ -56,16 +56,16 @@ describe("over-cap behavior scenarios", () => {
     ).toEqual({ kind: "worker", local: true });
   });
 
-  it("an unknown stored value fails closed to pause, never to local", () => {
-    expect(parseOverCapBehavior("mystery")).toBe("pause");
+  it("an unknown stored value falls back to local, never to pause", () => {
+    expect(parseOverCapBehavior("mystery")).toBe("local");
     expect(
       resolveChatTurnRoute({
         hasAttachment: false,
         apiKeyPresent: true,
         spend: spend(CAP),
-        overCapBehavior: "pause"
+        overCapBehavior: "local"
       })
-    ).toEqual({ kind: "refuse", message: AI_BUDGET_EXHAUSTED_MESSAGE });
+    ).toEqual({ kind: "worker", local: true });
   });
 
   it("local mode: a simple greeting may be answered locally, and the honest message names the free model", () => {

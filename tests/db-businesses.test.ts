@@ -554,12 +554,12 @@ describe("db/businesses", () => {
     expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
   });
 
-  it("getOverCapBehavior fails closed to pause on unknown stored values", async () => {
+  it("getOverCapBehavior falls back to local on unknown stored values", async () => {
     const db = {
       ...mockDb(),
       maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: "mystery" }, error: null })
     };
-    await expect(getOverCapBehavior("uuid-biz-1", db as never)).resolves.toBe("pause");
+    await expect(getOverCapBehavior("uuid-biz-1", db as never)).resolves.toBe("local");
   });
 
   it("getOverCapBehavior throws on error", async () => {

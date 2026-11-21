@@ -81,7 +81,7 @@ describe("local-gate.mjs mirrors local-gate.ts", () => {
     expect(workerHandoff).toBe("Let me have someone get back to you.");
   });
 
-  it("parses over-cap behavior identically, including the fail-closed default", () => {
+  it("parses over-cap behavior identically, including the local fallback for unknown values", () => {
     for (const value of [null, undefined, "local", "pause", "banana", "", 42]) {
       expect(workerParse(value)).toBe(canonicalParse(value));
     }

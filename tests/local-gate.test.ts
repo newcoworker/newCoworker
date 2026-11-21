@@ -51,10 +51,10 @@ describe("parseOverCapBehavior", () => {
     expect(parseOverCapBehavior("pause")).toBe("pause");
   });
 
-  it("fails closed to pause on an unknown value", () => {
-    expect(parseOverCapBehavior("banana")).toBe("pause");
-    expect(parseOverCapBehavior("")).toBe("pause");
-    expect(parseOverCapBehavior(42)).toBe("pause");
+  it("falls back to local on an unknown value", () => {
+    expect(parseOverCapBehavior("banana")).toBe("local");
+    expect(parseOverCapBehavior("")).toBe("local");
+    expect(parseOverCapBehavior(42)).toBe("local");
   });
 });
 

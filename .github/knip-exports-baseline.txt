@@ -1710,7 +1710,6 @@ src/lib/webchat/engine-tools.ts :: WEBCHAT_TOOL_DISABLED_MESSAGE
 src/lib/webchat/engine-tools.ts :: webchatBookFailureGuidance
 src/lib/webchat/gemini-engine.ts :: WEBCHAT_ENGINE_DEFAULT_MODEL
 src/lib/webchat/gemini-engine.ts :: WEBCHAT_ENGINE_MAX_TOOL_ROUNDS
-src/lib/webchat/gemini-engine.ts :: WEBCHAT_ENGINE_OVER_CAP_REFUSAL
 src/lib/webchat/gemini-engine.ts :: WEBCHAT_ENGINE_TURN_TIMEOUT_MS
 src/lib/webchat/gemini-engine.ts :: WebchatJobInputMessage
 src/lib/webchat/gemini-engine.ts :: splitWebchatJobInput

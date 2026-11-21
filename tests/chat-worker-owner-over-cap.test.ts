@@ -162,9 +162,16 @@ describe("chat-worker webchat turns over the AI budget", () => {
     );
   });
 
-  it("still refuses with the visitor-facing line only on no-local-model hosts", () => {
+  it("local behavior with no local model sends the handoff line once per period, then nothing, never the refusal every turn", () => {
     expect(WORKER).toContain("if (overCap && !WEBCHAT_LOCAL_AGENT) {");
-    expect(WORKER).toContain("WEBCHAT_OVER_CAP_REFUSAL");
+    const noLocalBlock = webchatOverCapBlock.slice(
+      webchatOverCapBlock.indexOf("if (overCap && !WEBCHAT_LOCAL_AGENT) {")
+    );
+    expect(noLocalBlock).toContain("webchatHandoffAlreadySent(job.session_id, periodStart)");
+    expect(noLocalBlock).toContain("finishWebchatJob(job, LOCAL_HANDOFF_LINE, null, undefined)");
+    expect(noLocalBlock).toContain("completeWebchatJobSilently(job)");
+    expect(noLocalBlock).not.toContain("WEBCHAT_OVER_CAP_REFUSAL");
+    expect(WORKER).not.toContain("WEBCHAT_OVER_CAP_REFUSAL");
   });
 
   it("local behavior gates complex webchat turns before any model call, sending the handoff line once per period", () => {

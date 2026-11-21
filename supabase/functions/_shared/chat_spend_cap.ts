@@ -316,9 +316,10 @@ export type OverCapBehavior = "local" | "pause";
 
 /**
  * Parse a stored over_cap_behavior value. Null (a pre-migration row) means
- * the migration default, 'local'. An unknown string fails CLOSED to
- * 'pause': the flat refusal is today's behavior, so a corrupt value can
- * never silently switch a tenant onto the local model. Mirrors
+ * the migration default, 'local'. An unknown string falls back to 'local'
+ * (Brian's default): local mode sends the short handoff line once per
+ * conversation per cap period instead of a flat refusal, so a corrupt
+ * value must never silently pause a tenant that never chose pause. Mirrors
  * parseOverCapBehavior in src/lib/dashboard-chat/local-gate.ts and
  * supabase/functions/_shared/local_gate.ts.
  */
@@ -326,7 +327,7 @@ export function parseOverCapBehavior(value: unknown): OverCapBehavior {
   if (value === null || value === undefined) return "local";
   if (value === "local") return "local";
   if (value === "pause") return "pause";
-  return "pause";
+  return "local";
 }
 
 /**

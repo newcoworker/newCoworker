@@ -34,6 +34,7 @@ import {
   appendWebchatMessage,
   claimWebchatJobForPlatform,
   completeWebchatJobFromPlatform,
+  completeWebchatJobSilentlyFromPlatform,
   countWebchatUserMessagesSince,
   createWebchatSession,
   deleteWebchatMessage,
@@ -616,5 +617,56 @@ describe("platform-engine job lifecycle", () => {
     await expect(
       failWebchatJobFromPlatform(JOB, "code", "detail", "2026-07-14T17:00:00Z", injected)
     ).rejects.toThrow("failWebchatJobFromPlatform: x");
+  });
+
+  it("completeWebchatJobSilentlyFromPlatform flips the job done with no message row, guarding to THIS claim generation", async () => {
+    const sessionBuilder = makeBuilder({ data: null, error: null });
+    const jobBuilder = makeBuilder({ data: null, error: null });
+    supabaseStub.from
+      .mockReturnValueOnce(sessionBuilder)
+      .mockReturnValueOnce(jobBuilder);
+    await completeWebchatJobSilentlyFromPlatform(
+      { id: JOB, session_id: SESSION },
+      "2026-07-14T17:00:00Z",
+      injected
+    );
+    // No webchat_messages write anywhere: the session bump and the job
+    // flip are the only writes.
+    expect(supabaseStub.from).toHaveBeenNthCalledWith(1, "webchat_sessions");
+    expect(supabaseStub.from).toHaveBeenNthCalledWith(2, "webchat_jobs");
+    expect(sessionBuilder.eq).toHaveBeenCalledWith("id", SESSION);
+    const patch = (jobBuilder.update as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(patch.status).toBe("done");
+    expect(patch.completed_at).toBeTruthy();
+    // Never flips a committed reply or a fresh reclaim.
+    expect(jobBuilder.eq).toHaveBeenCalledWith("id", JOB);
+    expect(jobBuilder.eq).toHaveBeenCalledWith("status", "processing");
+    expect(jobBuilder.eq).toHaveBeenCalledWith("claimed_by", WEBCHAT_PLATFORM_WORKER_ID);
+    expect(jobBuilder.eq).toHaveBeenCalledWith("claimed_at", "2026-07-14T17:00:00Z");
+  });
+
+  it("completeWebchatJobSilentlyFromPlatform tolerates a failed session bump but throws on a failed job flip", async () => {
+    const sessionBuilder = makeBuilder({ data: null, error: { message: "bump failed" } });
+    const jobBuilder = makeBuilder({ data: null, error: null });
+    supabaseStub.from
+      .mockReturnValueOnce(sessionBuilder)
+      .mockReturnValueOnce(jobBuilder);
+    await expect(
+      completeWebchatJobSilentlyFromPlatform(
+        { id: JOB, session_id: SESSION },
+        "2026-07-14T17:00:00Z"
+      )
+    ).resolves.toBeUndefined();
+
+    supabaseStub.from
+      .mockReturnValueOnce(makeBuilder({ data: null, error: null }))
+      .mockReturnValueOnce(makeBuilder({ data: null, error: { message: "x" } }));
+    await expect(
+      completeWebchatJobSilentlyFromPlatform(
+        { id: JOB, session_id: SESSION },
+        "2026-07-14T17:00:00Z",
+        injected
+      )
+    ).rejects.toThrow("completeWebchatJobSilentlyFromPlatform: x");
   });
 });

@@ -5,11 +5,11 @@ import {
   webchatEngineModel,
   WEBCHAT_ENGINE_DEFAULT_MODEL,
   WEBCHAT_ENGINE_MAX_TOOL_ROUNDS,
-  WEBCHAT_ENGINE_OVER_CAP_REFUSAL,
   WEBCHAT_ENGINE_TURN_TIMEOUT_MS,
   type WebchatGeminiTurnDeps,
   type WebchatJobInputMessage
 } from "@/lib/webchat/gemini-engine";
+import { LOCAL_HANDOFF_LINE } from "@/lib/dashboard-chat/local-gate";
 import { buildAgentInstructions } from "@/lib/vps/sync-vault";
 import { customerLanguageLine } from "@/lib/i18n/customer-language";
 import {
@@ -73,6 +73,9 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
     | "env"
     | "now"
     | "getCustomerLanguages"
+    | "getOverCapBehavior"
+    | "fireCapAlert"
+    | "hasSentLocalHandoff"
   >
 > {
   return {
@@ -88,6 +91,9 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
       defaultLanguage: "en" as const,
       supported: ["en" as const, "es" as const]
     })),
+    getOverCapBehavior: vi.fn(async () => "local" as const),
+    fireCapAlert: vi.fn(async () => undefined),
+    hasSentLocalHandoff: vi.fn(async () => false),
     ...overrides
   };
 }
@@ -161,17 +167,18 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
   });
 
-  it("refuses over-cap turns with the worker's copy, without calling Google or metering", async () => {
+  it("sends the handoff line on the first over-cap local turn, without calling Google or metering, and fires the cap alert", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
         spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
       }))
     });
-    const res = await runWebchatGeminiTurn(ARGS, deps);
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
     expect(res).toEqual({
-      reply: WEBCHAT_ENGINE_OVER_CAP_REFUSAL,
+      reply: LOCAL_HANDOFF_LINE,
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: null,
@@ -180,6 +187,93 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
     expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.getSpendSnapshot).toHaveBeenCalledWith(BIZ, "enterprise");
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      sessionId: "sess-1",
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("sends nothing on the second over-cap local turn in the same session and period, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      hasSentLocalHandoff: vi.fn(async () => true)
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      toolRounds: 0,
+      model: WEBCHAT_ENGINE_DEFAULT_MODEL,
+      usage: null,
+      costMicros: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("suppresses over-cap turns in pause mode: no reply at all, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => "pause" as const)
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      toolRounds: 0,
+      model: WEBCHAT_ENGINE_DEFAULT_MODEL,
+      usage: null,
+      costMicros: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.hasSentLocalHandoff).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "pause",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("a failed over-cap behavior read falls back to local, Brian's default", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => {
+        throw new Error("db down");
+      })
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(res.reply).toBe(LOCAL_HANDOFF_LINE);
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
   });
 
   it("grounds the system instruction with the vault instructions then the job's system blocks", async () => {
@@ -188,6 +282,7 @@ describe("runWebchatGeminiTurn", () => {
     expect(res).toEqual({
       reply: "The Standard plan is $99/mo on a 24-month contract.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: { promptTokens: 100, outputTokens: 20 },
@@ -285,6 +380,7 @@ describe("runWebchatGeminiTurn", () => {
     expect(res).toEqual({
       reply: "It is $99/mo.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 1,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: { promptTokens: 250, outputTokens: 40 },
@@ -547,9 +643,5 @@ describe("runWebchatGeminiTurn", () => {
       chatStep: vi.fn(async () => textStep("Still here."))
     });
     expect((await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-2" }, other)).reply).toBe("Still here.");
-  });
-
-  it("exports the worker-parity visitor copy", () => {
-    expect(WEBCHAT_ENGINE_OVER_CAP_REFUSAL).toContain("temporarily unavailable");
   });
 });

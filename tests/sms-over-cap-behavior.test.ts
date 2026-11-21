@@ -29,12 +29,12 @@ describe("Deno local gate mirrors the Next.js original", () => {
     expect(DENO_HONEST_MESSAGE).not.toContain("–");
   });
 
-  it("parses the over-cap choice the same way (null is local, unknown fails closed to pause)", () => {
+  it("parses the over-cap choice the same way (null is local, unknown falls back to local)", () => {
     expect(parseOverCapBehavior(null)).toBe("local");
     expect(parseOverCapBehavior(undefined)).toBe("local");
     expect(parseOverCapBehavior("local")).toBe("local");
     expect(parseOverCapBehavior("pause")).toBe("pause");
-    expect(parseOverCapBehavior("banana")).toBe("pause");
+    expect(parseOverCapBehavior("banana")).toBe("local");
   });
 });
 
