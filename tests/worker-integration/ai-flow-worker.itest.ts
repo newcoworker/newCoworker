@@ -437,4 +437,147 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
       .eq("business_id", biz);
     expect(outbound ?? []).toHaveLength(0);
   });
+
+  const FIRST = "+14165550124";
+  const OTHER = "+14165550125";
+  const BUSINESS_DID = "+16028053377";
+
+  async function seedTelnyx(biz: string): Promise<void> {
+    const { error } = await db.from("business_telnyx_settings").insert({
+      business_id: biz,
+      telnyx_messaging_profile_id: "itest-profile",
+      telnyx_sms_from_e164: BUSINESS_DID
+    });
+    if (error) throw new Error(`telnyx settings: ${error.message}`);
+  }
+
+  async function settleRun(runId: string): Promise<void> {
+    for (let i = 0; i < 10; i++) {
+      await tickWorker();
+      const status = (await getRun(db, runId)).status;
+      if (status !== "queued" && status !== "running") break;
+    }
+  }
+
+  /** A 3h quiet window centred on the current Los Angeles hour (see the first test). */
+  function recipientQuietHours(): { timezone: string; noSendAfter: string; resumeAt: string } {
+    const laHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Los_Angeles",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    return { timezone: "recipient", noSendAfter: hh(laHour - 1), resumeAt: hh(laHour + 2) };
+  }
+
+  async function outboundTo(biz: string): Promise<string[]> {
+    const { data, error } = await db
+      .from("sms_outbound_log")
+      .select("to_e164")
+      .eq("business_id", biz);
+    if (error) throw new Error(`sms_outbound_log read: ${error.message}`);
+    return (data ?? []).map((r) => (r as { to_e164: string }).to_e164);
+  }
+
+  it("clears the first phone's zone when a later phone has no zone", async () => {
+    const biz = await seedBusiness(db, "IT late phone no zone");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    // The claim starts on the first phone's Los Angeles clock...
+    await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+    // ...and the lead phone extracted mid-run has no contact row at all.
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: recipientQuietHours()
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: FIRST,
+      windowText: `New integration lead. Phone: ${LEAD}. Please follow up.`
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD);
+    // The new phone has no stored zone, so quiet hours fall through to the
+    // business clock (New York, outside the window) instead of deferring on
+    // the first phone's Los Angeles clock.
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "done"]
+    ]);
+    expect(await outboundTo(biz)).toEqual([LEAD]);
+  });
+
+  it("does not borrow the clock of a send_sms toRef contact when a phone key exists", async () => {
+    const biz = await seedBusiness(db, "IT phone key beats toRef tz");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    // The phone key's own row has no zone...
+    await seedContact(db, biz, LEAD);
+    // ...while the send step points at a different saved contact who does.
+    await seedContact(db, biz, OTHER, { timezone: "America/Los_Angeles" });
+    const { data: otherRow, error: otherErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", OTHER)
+      .single();
+    expect(otherErr).toBeNull();
+    const otherId = (otherRow as { id: string }).id;
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: otherId },
+          body: "Hi, following up",
+          quietHours: recipientQuietHours()
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, {
+      ...TRIGGER,
+      windowText: `New integration lead. Phone: ${LEAD}. Please follow up.`
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD);
+    // The phone key names the recipient, so the toRef contact's Los Angeles
+    // clock must not decide quiet hours; the business clock does, and the
+    // send goes out to the toRef contact.
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "done"]
+    ]);
+    expect(await outboundTo(biz)).toEqual([OTHER]);
+  });
 });

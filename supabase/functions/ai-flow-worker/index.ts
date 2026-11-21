@@ -1178,24 +1178,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
 
-  // Contact-ref fallback for the recipient clock: when no phone key named
-  // the contact above, the first send_sms step pointing at a saved contact
-  // still identifies them. Best-effort, like the phone-key read.
-  if (!scope.contactTimezone) {
-    const refStep = flat.find(
-      (e) => e.step.type === "send_sms" && e.step.toRef?.source === "contact"
-    );
-    const ref = refStep?.step.type === "send_sms" ? refStep.step.toRef : undefined;
-    if (ref) {
-      try {
-        const hit = await resolveContactRef(supabase, run.business_id, ref);
-        if (hit?.timezone) scope.contactTimezone = hit.timezone;
-      } catch (e) {
-        console.error("executeRun contact-ref timezone", e);
-      }
-    }
-  }
-
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1242,6 +1224,34 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     });
   }
 
+  // Contact-ref fallback for the recipient clock: only when no phone key
+  // names the contact (no lead_phone, group_lead_phone or trigger.from). A
+  // phone key always wins over a ref, a ref is only a stand-in for a
+  // recipient the run knows by saved contact alone. Use the first send_sms
+  // step pointing at a saved contact at or after the resume index, on the
+  // active branch path: never an earlier step, and never a step in an
+  // untaken branch arm, which cannot name the recipient of the sends still
+  // to come. Best-effort, like the phone-key read: no such step leaves the
+  // zone unset, and the location, then the business clock decides.
+  if (!contactPhoneKey()) {
+    const refEntry = flat.find(
+      (e, i) =>
+        i >= resolvedIndex &&
+        e.step.type === "send_sms" &&
+        e.step.toRef?.source === "contact" &&
+        isOnActivePath(e.branchPath, scope.vars)
+    );
+    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    if (ref) {
+      try {
+        const hit = await resolveContactRef(supabase, run.business_id, ref);
+        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+      } catch (e) {
+        console.error("executeRun contact-ref timezone", e);
+      }
+    }
+  }
+
   /**
    * Stamp the step ID the given index points at into the run vars, so the
    * `current_step` write that follows carries its own remap anchor. Must be
@@ -1277,19 +1287,22 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     } catch (e) {
       console.error("executeRun cancel check", e);
     }
-    // Refresh the recipient clock when a phone key first appears mid-claim:
+    // Refresh the recipient clock when the phone key changes mid-claim:
     // an intake or webhook run extracts the lead phone in an earlier step,
-    // and the send after it must use the lead clock, not the location or
-    // business clock the claim started with. Best-effort like the
-    // claim-start read: a missing row or a read failure leaves the zone as
-    // it is, and the key is remembered so a settled phone costs no re-read.
+    // and the send after it must use the new lead clock, not the clock the
+    // claim started with. A missing row and a swallowed read error answer
+    // the same way, and the main mid-claim case is a new lead with no row
+    // yet, so a missing zone clears the old one instead of leaving the
+    // previous key's zone in place: the send then falls through to the
+    // location, then the business clock. The key is remembered so a settled
+    // phone costs no re-read.
     {
       const key = contactPhoneKey();
       if (key && key !== contactZonePhoneKey) {
         contactZonePhoneKey = key;
         try {
           const state = await readContactLanguageState(supabase, run.business_id, key);
-          if (state.timezone) scope.contactTimezone = state.timezone;
+          scope.contactTimezone = state.timezone || undefined;
         } catch (e) {
           console.error("executeRun contact timezone refresh", e);
         }
