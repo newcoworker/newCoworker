@@ -75,6 +75,62 @@ describe("knowledge-contradiction detect", () => {
     );
   });
 
+  it("reads $1,000 and $2,000 as full amounts, not a fake $1 vs $2 conflict", () => {
+    const conflicts = detectConflicts([
+      source("Membership is $1,000/month."),
+      source("Membership is $2,000/month.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$1,000/month", "$2,000/month"]);
+  });
+
+  it("does not flag unrelated bare amounts as a conflict (v1)", () => {
+    const conflicts = detectConflicts([
+      source("Setup fee is $500."),
+      source("Deposit is $200.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag weekday hours against Saturday hours", () => {
+    const conflicts = detectConflicts([
+      source("Open 9am-5pm weekdays."),
+      source("Open 10am-2pm Saturday.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags hours that share a day qualifier", () => {
+    const weekday = detectConflicts([
+      source("Open 9am-5pm weekdays."),
+      source("Open 8am-6pm weekdays.", "soul.md")
+    ]);
+    expect(weekday).toHaveLength(1);
+    expect(weekday[0]?.factKey).toBe("hours:weekday");
+    const saturday = detectConflicts([
+      source("Saturday hours are 10am-2pm."),
+      source("Saturday hours are 9am-3pm.", "soul.md")
+    ]);
+    expect(saturday).toHaveLength(1);
+    expect(saturday[0]?.factKey).toBe("hours:saturday");
+  });
+
+  it("does not flag a range against an amount inside it (KYP $25-$30/day vs $30/day)", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $25-$30/day."),
+      source("Ad spend is $30/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags a range against an amount outside it", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $25-$30/day."),
+      source("Ad spend is $40/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price:daily");
+  });
   it("treats $200/week and $800/month as agreement, not a conflict", () => {
     const conflicts = detectConflicts([
       source("The rate is $200/week."),

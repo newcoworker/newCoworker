@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   extractFacts,
+  moneySpellings,
+  moneyValuesAgree,
   monthlyEquivalent,
   priceValuesAgree,
   stripTemplatePlaceholders,
@@ -59,6 +61,74 @@ describe("knowledge-contradiction extract", () => {
     expect(each[0]?.normalized).toBe(40);
   });
 
+  it("parses thousands separators instead of reading $1,200 as $1", () => {
+    const facts = extractFacts(input("Membership is $1,200/month."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.displayValue).toBe("$1,200/month");
+    expect(facts[0]?.factKey).toBe("price");
+    expect(facts[0]?.normalized).toBe(1200);
+    const ranged = extractFacts(input("Plans run $1,000-$2,500/month."));
+    expect(ranged).toHaveLength(1);
+    expect(ranged[0]?.displayValue).toBe("$1,000-$2,500/month");
+    expect(ranged[0]?.normalized).toBe(1000);
+    expect(ranged[0]?.rangeHigh).toBe(2500);
+  });
+
+  it("does not swallow the next word after a bare amount", () => {
+    const up = extractFacts(input("Setup is $500 and up."));
+    expect(up).toHaveLength(1);
+    expect(up[0]?.displayValue).toBe("$500");
+    expect(up[0]?.factKey).toBe("price:amount");
+    const person = extractFacts(input("A session is $100 person."));
+    expect(person).toHaveLength(1);
+    expect(person[0]?.displayValue).toBe("$100");
+    expect(person[0]?.factKey).toBe("price:amount");
+  });
+
+  it("still reads a, per, and slash connectors only before a real unit", () => {
+    expect(extractFacts(input("Rate is $100 a week."))[0]?.displayValue).toBe("$100 a week");
+    expect(extractFacts(input("Rate is $100 per week."))[0]?.displayValue).toBe("$100 per week");
+    expect(extractFacts(input("Rate is $100/week."))[0]?.displayValue).toBe("$100/week");
+    expect(extractFacts(input("Rate is $100 an hour."))[0]?.displayValue).toBe("$100 an hour");
+    expect(extractFacts(input("Rate is $100 each."))[0]?.displayValue).toBe("$100 each");
+  });
+  it("finds every spelling of one money value", () => {
+    expect(
+      moneySpellings("Rate is $100/week ($100 per week), not $200/week.", "price", {
+        normalized: (100 * 52) / 12
+      })
+    ).toEqual(["$100/week", "$100 per week"]);
+    expect(
+      moneySpellings("$100/week and $100/week again.", "price", {
+        normalized: (100 * 52) / 12
+      })
+    ).toEqual(["$100/week"]);
+    expect(
+      moneySpellings("Plans run $100-$150/week.", "price", {
+        normalized: (100 * 52) / 12,
+        rangeHigh: (150 * 52) / 12
+      })
+    ).toEqual(["$100-$150/week"]);
+    expect(
+      moneySpellings("Drop-in is $50-$75/session.", "price:session", {
+        normalized: 50,
+        rangeHigh: 75
+      })
+    ).toEqual(["$50-$75/session"]);
+  });
+
+  it("skips unparseable amounts when finding spellings", () => {
+    expect(
+      moneySpellings(`Founders rate is $${"9".repeat(400)} and the rate is $100/week.`, "price", {
+        normalized: (100 * 52) / 12
+      })
+    ).toEqual(["$100/week"]);
+    expect(
+      moneySpellings(`Plans run $100-$${"9".repeat(400)}/week.`, "price", {
+        normalized: (100 * 52) / 12
+      })
+    ).toHaveLength(1);
+  });
   it("skips a money match too large to be finite", () => {
     const facts = extractFacts(input(`Founders rate is $${"9".repeat(400)}.`));
     expect(facts.filter((f) => f.kind === "price")).toHaveLength(0);
@@ -77,11 +147,30 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe(500);
   });
 
-  it("extracts a range by its low end", () => {
+  it("extracts a range by its low end and keeps the high end", () => {
     const facts = extractFacts(input("Plans run $100-$150/week."));
     expect(facts).toHaveLength(1);
     expect(facts[0]?.displayValue).toBe("$100-$150/week");
     expect(facts[0]?.normalized).toBeCloseTo((100 * 52) / 12, 5);
+    expect(facts[0]?.rangeHigh).toBeCloseTo((150 * 52) / 12, 5);
+    const daily = extractFacts(input("Ad spend runs $25-$30/day."));
+    expect(daily[0]?.normalized).toBe(750);
+    expect(daily[0]?.rangeHigh).toBe(900);
+    const session = extractFacts(input("Drop-in is $50-$75/session."));
+    expect(session[0]?.normalized).toBe(50);
+    expect(session[0]?.rangeHigh).toBe(75);
+    expect(extractFacts(input("Rate is $100/week."))[0]?.rangeHigh).toBeUndefined();
+  });
+
+  it("agrees a range with any amount inside it", () => {
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 900 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 750 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 825 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 1200 })).toBe(false);
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 750, rangeHigh: 900 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 750, rangeHigh: 900 }, { normalized: 870, rangeHigh: 1050 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 110 })).toBe(true);
+    expect(moneyValuesAgree({ normalized: 100 }, { normalized: 112 })).toBe(false);
   });
 
   it("dedupes the same value twice in one source", () => {
@@ -89,13 +178,41 @@ describe("knowledge-contradiction extract", () => {
     expect(facts).toHaveLength(1);
   });
 
-  it("extracts business hours as start and end minutes", () => {
+  it("extracts business hours as start and end minutes, qualified by weekday", () => {
     const facts = extractFacts(input("We are open 9am-5pm every weekday."));
     expect(facts).toHaveLength(1);
-    expect(facts[0]?.factKey).toBe("hours");
+    expect(facts[0]?.factKey).toBe("hours:weekday");
+    expect(facts[0]?.factLabel).toBe("business hours");
     expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
   });
 
+  it("keeps unqualified hours on the bare key and qualifies Saturday and Sunday", () => {
+    expect(extractFacts(input("Open 9am-5pm."))[0]?.factKey).toBe("hours");
+    expect(extractFacts(input("Saturday hours are 10am-2pm."))[0]?.factKey).toBe("hours:saturday");
+    expect(extractFacts(input("Open 10am-2pm Sunday."))[0]?.factKey).toBe("hours:sunday");
+    expect(extractFacts(input("Mon-Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
+    expect(extractFacts(input("Weekend hours are 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
+  });
+
+  it("qualifies hours by abbreviated and full day names", () => {
+    expect(extractFacts(input("Mon 9am-5pm."))[0]?.factKey).toBe("hours:monday");
+    expect(extractFacts(input("Tue 9am-5pm."))[0]?.factKey).toBe("hours:tuesday");
+    expect(extractFacts(input("Tues 9am-5pm."))[0]?.factKey).toBe("hours:tuesday");
+    expect(extractFacts(input("Wed 9am-5pm."))[0]?.factKey).toBe("hours:wednesday");
+    expect(extractFacts(input("Thu 9am-5pm."))[0]?.factKey).toBe("hours:thursday");
+    expect(extractFacts(input("Thur 9am-5pm."))[0]?.factKey).toBe("hours:thursday");
+    expect(extractFacts(input("Thurs 9am-5pm."))[0]?.factKey).toBe("hours:thursday");
+    expect(extractFacts(input("Fri 9am-5pm."))[0]?.factKey).toBe("hours:friday");
+    expect(extractFacts(input("Sat 10am-2pm."))[0]?.factKey).toBe("hours:saturday");
+    expect(extractFacts(input("Sun 10am-2pm."))[0]?.factKey).toBe("hours:sunday");
+    expect(extractFacts(input("Monday 9am-5pm."))[0]?.factKey).toBe("hours:monday");
+    expect(extractFacts(input("Tuesday 9am-5pm."))[0]?.factKey).toBe("hours:tuesday");
+    expect(extractFacts(input("Wednesday 9am-5pm."))[0]?.factKey).toBe("hours:wednesday");
+    expect(extractFacts(input("Thursday 9am-5pm."))[0]?.factKey).toBe("hours:thursday");
+    expect(extractFacts(input("Friday 9am-5pm."))[0]?.factKey).toBe("hours:friday");
+    expect(extractFacts(input("Weekends 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
+    expect(extractFacts(input("Open 9am-5pm"))[0]?.factKey).toBe("hours");
+  });
   it("extracts hours with minutes and a to separator", () => {
     const facts = extractFacts(input("Open 9:30 AM to 6:00 PM."));
     expect(facts).toHaveLength(1);

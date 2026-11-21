@@ -117,6 +117,27 @@ export async function getConflictById(
 }
 
 /**
+ * Every conflict this tenant already settled, newest first. The scan
+ * consults these before opening a new conflict: sent history still
+ * states the old value, so a later sweep must not re-ask a settled
+ * fact just because an old sent message disagrees with it.
+ */
+export async function listResolvedConflicts(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .select()
+    .eq("business_id", businessId)
+    .eq("status", "resolved")
+    .order("resolved_at", { ascending: false });
+  if (error) throw new Error(`listResolvedConflicts: ${error.message}`);
+  return (data ?? []) as KnowledgeConflictRow[];
+}
+
+/**
  * The open row for this disagreement, or a resolved row with the same
  * signature (already answered, do not re-ask). Null when this is new.
  */
