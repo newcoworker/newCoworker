@@ -664,20 +664,15 @@ describe("claimPendingPortalUpdates", () => {
     });
   });
 
-  it("returns the failed row when the reclaim update returns no page", async () => {
+  it("returns nothing when the exhausted reclaim update returns no rows", async () => {
     const stale = updateRow({
       status: "processing",
       attempts: PORTAL_MAX_ATTEMPTS - 1
     });
-    const { db } = makeDb([{ data: [stale] }, { data: [] }, { data: null }]);
-    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([
-      {
-        ...stale,
-        status: "failed",
-        attempts: PORTAL_MAX_ATTEMPTS,
-        last_error: "retry_exhausted: stuck_in_processing"
-      }
-    ]);
+    const emptyPage = makeDb([{ data: [stale] }, { data: [] }, { data: [] }]);
+    expect(await claimPendingPortalUpdates(emptyPage.db, 25, NOW)).toEqual([]);
+    const nullPage = makeDb([{ data: [stale] }, { data: [] }, { data: null }]);
+    expect(await claimPendingPortalUpdates(nullPage.db, 25, NOW)).toEqual([]);
   });
 
   it("claims nothing for an empty business set, without querying", async () => {

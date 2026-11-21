@@ -1099,23 +1099,13 @@ export async function claimPendingPortalUpdates(
           continue;
         }
         if (exhausted) {
-          // Return the failed row so the sweep reports it in result.failed;
-          // without it the row is failed in the database and silent in the
-          // sweep summary and the owner alert. Fall back to the candidate
-          // when the update returns no page.
+          // Report only rows the give-up write returned. When it returns
+          // no rows another sweep won the row, so inventing a failed row
+          // here would cause a phantom or duplicate owner alert.
           const failedRows = (Array.isArray(data) ? data : [])
             .map((r) => asPortalRow(r))
             .filter((r): r is PortalUpdateRow => r !== null);
-          if (failedRows.length > 0) {
-            for (const row of failedRows) exhaustedById.set(row.id, row);
-          } else {
-            exhaustedById.set(staleRow.id, {
-              ...staleRow,
-              status: "failed",
-              attempts,
-              last_error: "retry_exhausted: stuck_in_processing"
-            });
-          }
+          for (const row of failedRows) exhaustedById.set(row.id, row);
           continue;
         }
         for (const row of (Array.isArray(data) ? data : [])
