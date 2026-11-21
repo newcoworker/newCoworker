@@ -18,6 +18,8 @@
  * that heads the owner context block when no conflict is open.
  */
 
+import { extractFacts, replaceExactMoneySpellings } from "./extract";
+import type { ExtractedFact } from "./extract";
 import type { KnowledgeConflictRow } from "./store";
 
 /** Marker written over a contested value inside knowledge text. */
@@ -45,13 +47,39 @@ function contestedSpellings(conflicts: KnowledgeConflictRow[]): string[] {
 /**
  * Mark every contested value in a knowledge doc unconfirmed: each
  * disputed spelling is replaced with [unconfirmed], so the model never
- * sees the number it must not quote. Text with no open conflict
- * passes through untouched.
+ * sees the number it must not quote. Money spellings redact only
+ * whole money mentions that are exact spellings of the disputed
+ * value, so a range, decimal, or thousands-separated amount that
+ * merely contains the disputed digits stays readable. Anything else
+ * keeps the literal split/join. Text with no open conflict passes
+ * through untouched.
  */
 export function redactContestedValues(text: string, conflicts: KnowledgeConflictRow[]): string {
   let redacted = text;
   for (const spelling of contestedSpellings(conflicts)) {
-    redacted = redacted.split(spelling).join(UNCONFIRMED_MARKER);
+    const money = extractFacts({
+      source: "identity",
+      location: "contested spelling",
+      ref: { kind: "identity" },
+      text: spelling
+    }).find(
+      (fact): fact is ExtractedFact & { normalized: number } =>
+        fact.kind === "price" && typeof fact.normalized === "number"
+    );
+    if (money) {
+      redacted = replaceExactMoneySpellings(
+        redacted,
+        money.factKey,
+        {
+          normalized: money.normalized,
+          rangeHigh: money.rangeHigh,
+          unit: money.unit
+        },
+        UNCONFIRMED_MARKER
+      );
+    } else {
+      redacted = redacted.split(spelling).join(UNCONFIRMED_MARKER);
+    }
   }
   return redacted;
 }

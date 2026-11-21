@@ -101,6 +101,73 @@ describe("knowledge-contradiction holdoff", () => {
     );
   });
 
+  it("redacts only complete money mentions, never a range or a longer amount", () => {
+    const open = row();
+    // The contested $100/week sits next to a range that contains it:
+    // the range stays readable, only the standalone mention is marked.
+    expect(
+      redactContestedValues("Range plan is $50-$100/week, rate is $100/week.", [open])
+    ).toBe("Range plan is $50-$100/week, rate is [unconfirmed].");
+    // A contested range redacts only the whole range, never a point inside it.
+    const rangeRow = row({
+      values: [
+        {
+          displayValue: "$50-$100/week",
+          displayValues: ["$50-$100/week"],
+          normalized: (50 * 52) / 12,
+          rangeHigh: (100 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$50-$100/week", ref: { kind: "identity" } }
+          ]
+        },
+        row().values[1] as KnowledgeConflictRow["values"][number]
+      ]
+    });
+    expect(redactContestedValues("Range plan is $50-$100/week, rate is $100/week.", [rangeRow])).toBe(
+      "Range plan is [unconfirmed], rate is $100/week."
+    );
+    // A contested bare amount redacts only the whole mention, never the
+    // digits inside a decimal or a thousands-separated amount.
+    const amountRow = row({
+      values: [
+        {
+          displayValue: "$100",
+          displayValues: ["$100"],
+          normalized: 100,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$100", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(
+      redactContestedValues("Setup is $100.50, budget is $100,000, fee is $100.", [amountRow])
+    ).toBe("Setup is $100.50, budget is $100,000, fee is [unconfirmed].");
+  });
+
+  it("redacts a non-money contested spelling with the plain fallback", () => {
+    // An hours spelling parses to no price fact, so the redact keeps
+    // the literal split and join instead of the money-mention helper.
+    const hours = row({
+      fact_key: "hours",
+      fact_label: "business hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "9am-5pm",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Open 9am-5pm. Rate is $100/week.", [hours])).toBe(
+      "Open [unconfirmed]. Rate is $100/week."
+    );
+  });
+
   it("formats the block for every open conflict, or null when none", () => {
     const note = formatHoldOffNote([row(), row({ id: "conflict-2", fact_key: "hours", fact_label: "business hours", kind: "hours" })]);
     expect(note).toContain("UNCONFIRMED FACTS");

@@ -295,23 +295,72 @@ function hoursDayQualifier(text: string, start: number, end: number): string | n
  * spelling of the point, and a nearby price like $109/week is never a
  * spelling of $100/week.
  */
+/**
+ * One MONEY_RE match as a comparable value: the low end normalized to
+ * its monthly equivalent (or the raw amount when the unit has none),
+ * the high end for a range, and the fact key its unit belongs to.
+ * Null when the amount does not parse to a finite number.
+ */
+function parseMoneyMention(match: RegExpMatchArray): {
+  normalized: number;
+  rangeHigh?: number;
+  unit: MoneyUnit;
+  factKey: string;
+} | null {
+  const low = Number((match[1] as string).replace(/,/g, ""));
+  if (!Number.isFinite(low)) return null;
+  const unit = moneyUnit(match[3]);
+  const monthly = monthlyEquivalent(low, unit);
+  const normalized = monthly ?? low;
+  const highRaw =
+    match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
+  const highMonthly =
+    highRaw === undefined || !Number.isFinite(highRaw)
+      ? undefined
+      : monthlyEquivalent(highRaw, unit);
+  const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
+  return { normalized, rangeHigh, unit, factKey: priceFactKey(unit) };
+}
+
+/**
+ * Replace only complete money mentions that are exact spellings of the
+ * target: walk MONEY_RE and swap each whole match that parses to the
+ * target value, leaving a range, decimal, or thousands-separated
+ * amount that merely contains the target's digits untouched
+ * ("$50-$100/week", "$100.50", and "$100,000" are not spellings of
+ * "$100/week" or "$100"). Non-money text is never touched here; the
+ * caller handles it separately.
+ */
+export function replaceExactMoneySpellings(
+  text: string,
+  factKey: string,
+  target: MoneyValue,
+  replacement: string
+): string {
+  let next = "";
+  let cursor = 0;
+  for (const match of text.matchAll(MONEY_RE)) {
+    const parsed = parseMoneyMention(match);
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const start = match.index ?? 0;
+    if (!parsed || parsed.factKey !== factKey || !isExactSpelling(parsed, target)) continue;
+    // The regex's trailing \s* (before the optional unit) can swallow
+    // the space after a bare amount ("$500 and up" matches as "$500 "):
+    // only the mention itself is replaced, the space stays.
+    let end = start + match[0].length;
+    while (end > start && /\s/.test(text[end - 1] as string)) end -= 1;
+    next += text.slice(cursor, start) + replacement;
+    cursor = end;
+  }
+  return next + text.slice(cursor);
+}
+
 export function moneySpellings(text: string, factKey: string, target: MoneyValue): string[] {
   const spellings: string[] = [];
   for (const match of stripTemplatePlaceholders(text).matchAll(MONEY_RE)) {
-    const low = Number((match[1] as string).replace(/,/g, ""));
-    if (!Number.isFinite(low)) continue;
-    const unit = moneyUnit(match[3]);
-    if (priceFactKey(unit) !== factKey) continue;
-    const monthly = monthlyEquivalent(low, unit);
-    const normalized = monthly ?? low;
-    const highRaw =
-      match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
-    const highMonthly =
-      highRaw === undefined || !Number.isFinite(highRaw)
-        ? undefined
-        : monthlyEquivalent(highRaw, unit);
-    const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
-    if (!isExactSpelling({ normalized, rangeHigh, unit }, target)) continue;
+    const parsed = parseMoneyMention(match);
+    if (!parsed || parsed.factKey !== factKey) continue;
+    if (!isExactSpelling(parsed, target)) continue;
     const display = match[0].trim().replace(/\s+/g, " ");
     if (!spellings.includes(display)) spellings.push(display);
   }

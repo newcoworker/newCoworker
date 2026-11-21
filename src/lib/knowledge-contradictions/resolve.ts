@@ -43,6 +43,7 @@ import type { ConflictValue, DetectedConflict } from "./detect";
 import {
   extractFacts,
   moneySpellings,
+  replaceExactMoneySpellings,
   type ConflictLocation,
   type ConflictLocationRef,
   type ExtractedFact,
@@ -165,12 +166,32 @@ function staleSpellingsIn(
   return found.filter((spelling) => spelling !== confirmedValue);
 }
 
-/** Replace every stale spelling in `text` with the confirmed value. */
+/**
+ * Replace every stale spelling in `text` with the confirmed value.
+ * Money values replace only whole money mentions that are exact
+ * spellings of the stale value, so a range, decimal, or
+ * thousands-separated amount that merely contains the stale digits
+ * is left alone ("$50-$100/week", "$100.50", "$100,000"). Anything
+ * else keeps the literal split/join on the excerpt.
+ */
 function replaceStaleSpellings(
   text: string,
   location: ConflictLocation,
   confirmedValue: string
 ): string {
+  const fact = excerptFact(location);
+  if (fact && fact.kind === "price" && typeof fact.normalized === "number") {
+    return replaceExactMoneySpellings(
+      text,
+      fact.factKey,
+      {
+        normalized: fact.normalized,
+        rangeHigh: fact.rangeHigh,
+        unit: fact.unit
+      } satisfies MoneyValue,
+      confirmedValue
+    );
+  }
   let next = text;
   for (const spelling of staleSpellingsIn(text, location, confirmedValue)) {
     next = replaceAll(next, spelling, confirmedValue);
@@ -187,22 +208,25 @@ function hasStaleSpelling(
   return staleSpellingsIn(text, location, confirmedValue).length > 0;
 }
 
-/** A rewrite record for a spot that already says the confirmed value. */
+/**
+ * A rewrite record for a spot that already says the confirmed value.
+ * There is no prior edit record for this spot on the retry path, so
+ * inventing a before by swapping the confirmed value back to the
+ * excerpt would hand the undo a lie: it would overwrite occurrences
+ * the owner wrote themselves. Record it as skipped instead; the undo
+ * leaves the spot alone.
+ */
 function alreadyConfirmedEdit(
   location: ConflictLocation,
-  currentText: string,
-  confirmedValue: string
+  currentText: string
 ): ConflictEditRecord {
-  // A retry after a partial confirm: the spot was already rewritten, so
-  // there is nothing to do, but the record still carries the before
-  // text (the confirmed value swapped back to the excerpt) so an undo
-  // of this resolution can put the old value back.
   return {
     location: location.location,
     source: location.source,
-    before: replaceAll(currentText, confirmedValue, location.excerpt),
+    before: currentText,
     after: currentText,
-    status: "rewritten",
+    status: "skipped",
+    reason: "This spot already says the confirmed value, so there was nothing to rewrite.",
     ref: location.ref
   };
 }
@@ -249,7 +273,7 @@ async function rewriteIdentityLocation(
   );
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
-    if (already) return [alreadyConfirmedEdit(location, already.content, confirmedValue)];
+    if (already) return [alreadyConfirmedEdit(location, already.content)];
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
   // Plan every section first: a stale copy that survives the rewrite
@@ -317,7 +341,7 @@ async function rewriteDocLocation(
   if (targets.length === 0) {
     const already = sections.find((section) => sectionBody(section).includes(confirmedValue));
     if (already) {
-      return [alreadyConfirmedEdit(location, sectionBody(already), confirmedValue)];
+      return [alreadyConfirmedEdit(location, sectionBody(already))];
     }
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
@@ -387,7 +411,7 @@ async function rewriteFlowLocation(
   const before = step[ref.field] as string;
   if (staleSpellingsIn(before, location, confirmedValue).length === 0) {
     if (before.includes(confirmedValue)) {
-      return [alreadyConfirmedEdit(location, before, confirmedValue)];
+      return [alreadyConfirmedEdit(location, before)];
     }
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
@@ -578,7 +602,27 @@ export async function resolveConflict(
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already resolved." };
   }
   const edits: ConflictEditRecord[] = [];
+  // Two memory-fact locations can share one subject and predicate, and
+  // the first rewrite retires every fact for that predicate. Rewriting
+  // the second would record a second edit whose undo cannot find the
+  // confirmed value, and the whole undo would fail partway through.
+  // Rewrite each (subject, predicate) once; the extras have nothing
+  // separate left to rewrite.
+  const rewrittenMemoryFacts = new Set<string>();
   for (const location of allLocations(conflict)) {
+    if (location.ref.kind === "memory_fact") {
+      const key = `${location.ref.subjectEntityId}|${location.ref.predicate}`;
+      if (rewrittenMemoryFacts.has(key)) {
+        edits.push(
+          skippedEdit(
+            location,
+            "Another location for the same subject and predicate was already rewritten, so there is nothing separate to rewrite."
+          )
+        );
+        continue;
+      }
+      rewrittenMemoryFacts.add(key);
+    }
     edits.push(...(await rewriteLocation(businessId, location, confirmedValue, actor, resolved)));
   }
   const failed = edits.filter((edit) => edit.status === "failed");
