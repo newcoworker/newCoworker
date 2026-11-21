@@ -608,21 +608,31 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
  * street name must close with a street-type word (St, Ave, Rd, ...), so a
  * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
  * "1,800 sqft") can never match. Spanish street names open with the type
- * word instead ("4821 E Calle Ventura"), so those count too.
+ * word instead ("4821 E Calle Ventura"), so those count too. Via is also
+ * an English word ("2 via Zillow"), so it only counts capitalized; the
+ * other Spanish prefixes match in either case. The two branches live in
+ * separate patterns because the prefix branch must stay case-sensitive
+ * for Via while the suffix branch stays case-insensitive.
  * Returns the matched address, or "" when the text carries none.
  */
 const STREET_SUFFIX_WORD =
   "St|Street|Ave|Avenue|Blvd|Boulevard|Cir|Circle|Ct|Court|Dr|Drive|Hwy|Highway|Ln|Lane|Pl|Place|Pkwy|Parkway|Rd|Road|Sq|Square|Ter|Terrace|Trl|Trail|Way|Aly|Alley|Plz|Plaza";
-const STREET_TYPE_PREFIX_WORD = "Calle|Avenida|Camino|Via";
+const STREET_TYPE_PREFIX_WORD = "[Cc]alle|[Aa]venida|[Cc]amino|Via";
 
-const BRIEFING_STREET_RE = new RegExp(
-  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?(?:[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?|(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?)\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
+const BRIEFING_STREET_SUFFIX_RE = new RegExp(
+  `\\b\\d{1,6}\\s+(?:[NSEW]\\s+)?[A-Za-z0-9][A-Za-z0-9 .'-]*?\\b(?:${STREET_SUFFIX_WORD})\\.?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`,
   "i"
 );
 
+const BRIEFING_STREET_PREFIX_RE = new RegExp(
+  `\\b\\d{1,6}\\s+(?:[NnSsEeWw]\\s+)?(?:${STREET_TYPE_PREFIX_WORD})\\s+[A-Za-z0-9][A-Za-z0-9 .'-]*?\\s*,\\s*[A-Za-z][A-Za-z .'-]*,?\\s*[A-Za-z]{2}\\s+\\d{5}(?:-\\d{4})?\\b`
+);
+
 export function streetAddressInText(text: string): string {
-  const match = text.match(BRIEFING_STREET_RE);
-  return match ? match[0].trim() : "";
+  const matches = [text.match(BRIEFING_STREET_SUFFIX_RE), text.match(BRIEFING_STREET_PREFIX_RE)]
+    .filter((match): match is RegExpMatchArray => match !== null)
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  return matches.length > 0 ? matches[0][0].trim() : "";
 }
 
 /** Insert an Address line after the Lead type line, or after the first line when there is none. */

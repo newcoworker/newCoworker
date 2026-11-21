@@ -749,6 +749,20 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("2 bed 1 bath, 1,400 sq ft, Phoenix, AZ 85004.")).toBe("");
+    // The English word "via" is not a street prefix: only a capitalized
+    // Via opens a Spanish street name ("2 via Zillow" is not an address).
+    expect(streetAddressInText("2 via Zillow, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("123 Via Del Sol, Phoenix, AZ 85004.")).toBe(
+      "123 Via Del Sol, Phoenix, AZ 85004"
+    );
+    // A lowercase "via" earlier in the text does not hide a real street later.
+    expect(
+      streetAddressInText("2 via Zillow, Phoenix, AZ 85004. Call 123 Main St, Phoenix, AZ 85004.")
+    ).toBe("123 Main St, Phoenix, AZ 85004");
+    // The other Spanish prefixes still match in either case.
+    expect(streetAddressInText("4821 E calle Ventura, Phoenix, AZ 85018.")).toBe(
+      "4821 E calle Ventura, Phoenix, AZ 85018"
+    );
   });
 
   it("canonicalizes a garbled lead source on the Lead source line and in the briefing", () => {
