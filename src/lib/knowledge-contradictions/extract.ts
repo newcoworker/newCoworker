@@ -17,7 +17,7 @@
  */
 
 /** Where one extracted fact was found. */
-export type FactSourceKind =
+type FactSourceKind =
   | "identity"
   | "soul"
   | "memory"
@@ -82,7 +82,7 @@ export type ExtractedFact = {
 };
 
 /** Two monthly-equivalent prices agree when within 10% of each other. */
-export const PRICE_AGREEMENT_TOLERANCE = 0.1;
+const PRICE_AGREEMENT_TOLERANCE = 0.1;
 
 const MONEY_RE =
   /\$\s*(\d+(?:\.\d{1,2})?)(?:\s*-\s*\$?\s*(\d+(?:\.\d{1,2})?))?\s*(?:a|per|\/)?\s*(weeks?|days?|months?|years?|hours?|sessions?|visits?|each)?/gi;

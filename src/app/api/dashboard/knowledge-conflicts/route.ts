@@ -17,7 +17,8 @@
  */
 
 import { z } from "zod";
-import { getAuthUser } from "@/lib/auth";
+import type { NextResponse } from "next/server";
+import { getAuthUser, type AuthUser } from "@/lib/auth";
 import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
@@ -38,7 +39,13 @@ const postBodySchema = z.object({
   revert: z.boolean().optional()
 });
 
-async function authorize(request: Request) {
+/** Explicitly annotated so `"error" in auth` narrows cleanly (an inferred
+ * union would synthesize `error?: undefined` onto the success branch, and
+ * the `auth.error` return would widen the handlers to NextResponse |
+ * undefined). Same shape as the deals route's authorize. */
+async function authorize(
+  request: Request
+): Promise<{ error: NextResponse } | { user: AuthUser; businessId: string }> {
   const user = await getAuthUser();
   if (!user) return { error: errorResponse("UNAUTHORIZED", "Authentication required") };
   const ctx = await resolveActiveBusinessContext(user);
@@ -86,7 +93,9 @@ export async function POST(request: Request) {
       WRITE_RATE
     );
     if (!limiter.success) {
-      return errorResponse("RATE_LIMITED", "Too many confirmation attempts, try again shortly", 429);
+      // No RATE_LIMITED code exists in the shared ErrorCode union; the
+      // book routes use CONFLICT with an explicit 429 for the same shape.
+      return errorResponse("CONFLICT", "Too many confirmation attempts, try again shortly", 429);
     }
     const body = postBodySchema.parse(await request.json());
     if (body.revert === true) {

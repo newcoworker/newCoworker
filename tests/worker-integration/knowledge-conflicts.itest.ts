@@ -85,7 +85,7 @@ describe("knowledge_conflicts table", () => {
       .eq("status", "open");
     expect(readErr).toBeNull();
     expect(read).toHaveLength(1);
-    expect(read[0].id).toBe(data.id);
+    expect(read?.[0]?.id).toBe(data.id);
   });
 
   it("rejects an unknown kind through the check constraint", async () => {

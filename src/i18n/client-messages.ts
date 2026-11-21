@@ -92,6 +92,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.neverAutoFollowUp",
       "dashboard.employeeAvailability",
       "dashboard.fubImport",
+      "dashboard.home",
       "dashboard.humanHandoff",
       "dashboard.integrationsCalendly",
       "dashboard.integrationsGoogleMeet",
