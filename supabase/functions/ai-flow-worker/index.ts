@@ -332,6 +332,7 @@ import {
   readResponsePauseTrigger,
   responsePauseStartedAtMs,
   responsePauseUntilMs,
+  topReplyText,
   usableEmail,
   usablePhone,
   writeCadenceState,
@@ -4576,7 +4577,9 @@ async function followUpLatestReplyNotInterested(
   }
   if (email) {
     const body = await followUpLatestInboundEmailPreview(supabase, businessId, email, sinceIso);
-    if (body && classifyCadenceReply(body) === "not_interested") return true;
+    // The preview quotes our own footer ("You can unsubscribe here"), so
+    // classify only what the lead typed above the quoted history.
+    if (body && classifyCadenceReply(topReplyText(body)) === "not_interested") return true;
   }
   return false;
 }

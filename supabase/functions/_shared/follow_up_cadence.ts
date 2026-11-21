@@ -1026,20 +1026,54 @@ const REFUSAL_PHRASES = [
 ] as const;
 
 /**
- * Hard opt-out phrases that end the series wherever they appear in the
+ * Hard opt-out patterns that end the series wherever they appear in the
  * message. Checked before the keep-going words, so a deferral word
- * ("maybe", "until", "yet") cannot rescue an explicit opt-out.
+ * ("maybe", "until", "yet") cannot rescue an explicit opt-out. Whole words
+ * only, and the object must mean the lead themselves: "stop texting my
+ * wife" and "do not contact my tenant" are not opt-outs, and neither is
+ * "take me off the waitlist" (the list must be ours). A match preceded by
+ * dont, do not, never or nunca does not count: "please dont stop texting
+ * me" is asking us to continue.
  */
-const OPT_OUT_PHRASES = [
-  "stop texting",
-  "stop contacting",
-  "remove me",
-  "take me off",
-  "unsubscribe",
-  "do not contact",
-  "dont contact",
-  "leave me alone"
-] as const;
+const OPT_OUT_PATTERNS: readonly RegExp[] = [
+  /\bstop (texting|contacting|messaging|emailing|calling) (me|us|this number)\b/,
+  /\b(do not|dont) (contact|text|call) (me|us)\b/,
+  /\bremove me from\b/,
+  /\btake me off (your|this|the) list\b/,
+  /\bunsubscribe\b/,
+  /\bleave me alone\b/,
+  /\bno me interesan?\b/,
+  /\bno me contacte[ns]?\b/,
+  /\bno me escriba[ns]?\b/,
+  /\bno me llame[ns]?\b/,
+  /\bno me (manden|mandes|envien|envies) mensajes\b/,
+  /\bdej[ae]nme en paz\b/,
+  /\b(quitenme|saquenme) de (la|su|esta) lista\b/
+];
+
+/** True when an opt-out match is negated by the words just before it. */
+function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
+  const before = cleaned.slice(0, matchIndex).trim();
+  if (!before) return false;
+  const words = before.split(" ").slice(-3);
+  if (words.some((word) => word === "dont" || word === "never" || word === "nunca")) {
+    return true;
+  }
+  for (let i = 0; i + 1 < words.length; i++) {
+    if (words[i] === "do" && words[i + 1] === "not") return true;
+  }
+  return false;
+}
+
+/** True when a hard opt-out pattern matches somewhere in the cleaned text. */
+function hasOptOut(cleaned: string): boolean {
+  for (const pattern of OPT_OUT_PATTERNS) {
+    pattern.lastIndex = 0;
+    const match = pattern.exec(cleaned);
+    if (match && !isNegatedOptOut(cleaned, match.index)) return true;
+  }
+  return false;
+}
 
 /**
  * Short refusals that count only when they are the whole message. "Pass
@@ -1055,6 +1089,7 @@ const KEEP_GOING_WORDS = [
   "until",
   "yet",
   "maybe",
+  "now",
   "spring",
   "summer",
   "fall",
@@ -1084,14 +1119,18 @@ const REFUSAL_CONTINUATIONS = [
 
 /**
  * Does this reply read as an explicit not-interested? Pure and
- * deterministic: no model call on the send path. A question mark means
+ * deterministic: no model call on the send path. The hard opt-out check
+ * runs first, so a question that asks to be removed ("Can you remove me
+ * from your list?") still ends the series; any other question mark means
  * the lead is asking something, not refusing. Apostrophes are stripped
- * before cleanup so "I'm" and "Don't" read as "im" and "dont".
+ * and accents folded before cleanup so "I'm", "Don't" and "Déjenme" read
+ * as "im", "dont" and "dejenme".
  */
 export function classifyCadenceReply(text: string): "not_interested" | "other" {
   if (!text || !text.trim()) return "other";
-  if (text.includes("?")) return "other";
   const cleaned = text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/['\u2019]/g, "")
     .replace(/[^a-z0-9\s]/g, " ")
@@ -1099,12 +1138,12 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
     .trim();
   if (!cleaned) return "other";
   // A hard opt-out ends the series wherever it appears, even next to a
-  // deferral word: "unsubscribe until further notice" is an opt-out.
-  if (OPT_OUT_PHRASES.some((phrase) => cleaned.includes(phrase))) {
-    return "not_interested";
-  }
-  // A deferral is not a refusal: until, yet, maybe, and season words mean
-  // the lead is putting the conversation off, not ending it.
+  // deferral word ("unsubscribe until further notice") or a question
+  // mark ("Why do you keep texting? Stop texting me").
+  if (hasOptOut(cleaned)) return "not_interested";
+  if (text.includes("?")) return "other";
+  // A deferral is not a refusal: until, yet, maybe, now, and season words
+  // mean the lead is putting the conversation off, not ending it.
   const words = new Set(cleaned.split(" "));
   if (KEEP_GOING_WORDS.some((word) => words.has(word))) return "other";
   // A bare greeting in front ("hi, not interested") is not part of the
@@ -1117,16 +1156,65 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
       return "not_interested";
     }
     for (const phrase of REFUSAL_PHRASES) {
-      if (body === phrase) return "not_interested";
-      if (!body.startsWith(phrase)) continue;
-      const rest = body.slice(phrase.length).trim();
-      // "Stop by the office" is a visit, not a refusal.
-      if (phrase === "stop" && (rest.startsWith("by ") || rest.startsWith("in "))) continue;
+      if (body !== phrase && !body.startsWith(`${phrase} `)) continue;
+      const rest = body === phrase ? "" : body.slice(phrase.length + 1);
+      // A bare "stop" counts only as the whole message: "stop by the
+      // office" is a visit, and "stop texting my wife" is not about us.
+      if (phrase === "stop" && rest !== "") continue;
+      // "Take me off" counts only for our list, never a waitlist.
+      if (
+        phrase === "take me off" &&
+        rest !== "" &&
+        rest !== "your list" &&
+        rest !== "this list" &&
+        rest !== "the list" &&
+        !rest.startsWith("your list ") &&
+        !rest.startsWith("this list ") &&
+        !rest.startsWith("the list ")
+      ) {
+        continue;
+      }
       if (REFUSAL_CONTINUATIONS.some((word) => rest.includes(word))) continue;
       return "not_interested";
     }
   }
   return "other";
+}
+
+/** Quote markers the common clients insert above the history they append. */
+const QUOTE_MARKERS = [
+  /^>/,
+  /^-{2,}\s*original message/i,
+  /^on\b.*\bwrote:\s*$/i,
+  /^from:\s/i,
+  /^sent from my /i
+];
+
+/**
+ * What the person actually typed: everything above the quoted history.
+ * Lockstep mirror of topReplyText in src/lib/outreach/compliance.ts,
+ * which the Deno workers cannot import. The email preview is flattened
+ * to one line by some clients, so a quoted footer on the same line is
+ * also cut at an inline "On ... wrote:".
+ *
+ * This is load-bearing rather than tidy. Our own pitch footer says "You
+ * can unsubscribe here", so a reply that quotes the thread carries the
+ * word "unsubscribe" in its body. Matching the whole body would read a
+ * warm reply as an opt-out and end the nurture series by mistake.
+ */
+export function topReplyText(body: string): string {
+  const kept: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (QUOTE_MARKERS.some((re) => re.test(trimmed))) break;
+    kept.push(line);
+  }
+  const top = kept.join("\n");
+  const inlineQuote = top.match(/\bon\b.{0,200}?\bwrote:/i);
+  if (inlineQuote && inlineQuote.index !== undefined) {
+    return top.slice(0, inlineQuote.index).trimEnd();
+  }
+  return top.trimEnd();
 }
 
 function tagsContain(tags: readonly string[], tag: string): boolean {

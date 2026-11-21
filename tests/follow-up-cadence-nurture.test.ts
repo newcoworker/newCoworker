@@ -17,6 +17,7 @@ import {
   nurtureEnteredOnSend,
   parseLeadFollowUpCadence,
   readCadenceState,
+  topReplyText,
   writeCadenceState,
   type CadenceFacts,
   type CadenceRuntimeState,
@@ -658,7 +659,6 @@ describe("classifyCadenceReply", () => {
     ["Not interested.", "not_interested"],
     ["Hi, not interested", "not_interested"],
     ["not interested in selling", "not_interested"],
-    ["not interested in listing right now", "not_interested"],
     ["No thanks", "not_interested"],
     ["no thank you!", "not_interested"],
     ["please remove me", "not_interested"],
@@ -672,6 +672,27 @@ describe("classifyCadenceReply", () => {
     ["Remove me from your list, maybe someday", "not_interested"],
     ["Unsubscribe until further notice", "not_interested"],
     ["Please stop texting me, I'm not selling yet", "not_interested"],
+    ["stop texting me", "not_interested"],
+    ["stop contacting me", "not_interested"],
+    ["stop messaging us", "not_interested"],
+    ["stop texting this number", "not_interested"],
+    ["stop emailing me", "not_interested"],
+    ["stop calling me", "not_interested"],
+    ["do not text me", "not_interested"],
+    ["dont call us", "not_interested"],
+    ["remove me from your list", "not_interested"],
+    ["take me off your list", "not_interested"],
+    ["take me off the list", "not_interested"],
+    ["take me off this list", "not_interested"],
+    ["Can you remove me from your list?", "not_interested"],
+    ["Why do you keep texting? Stop texting me", "not_interested"],
+    ["no me interesa", "not_interested"],
+    ["No me contacten", "not_interested"],
+    ["no me escriban", "not_interested"],
+    ["Déjenme en paz", "not_interested"],
+    ["dejenme en paz", "not_interested"],
+    ["no me llamen", "not_interested"],
+    ["saquenme de la lista", "not_interested"],
     ["pass", "not_interested"],
     ["Pass", "not_interested"],
     ["nope", "not_interested"],
@@ -708,9 +729,61 @@ describe("classifyCadenceReply", () => {
     ["not interested, maybe", "other"],
     ["not interested, maybe in the fall", "other"],
     ["nope, maybe in the summer", "other"],
-    ["nah, call me in the winter", "other"]
+    ["nah, call me in the winter", "other"],
+    ["not interested in listing right now", "other"],
+    ["not interested right now", "other"],
+    ["Please dont stop texting me, this is helpful", "other"],
+    ["Stop texting my wife, text me instead", "other"],
+    ["Do not contact my tenant, contact me directly", "other"],
+    ["Don't contact the seller yet", "other"],
+    ["remove meeting from calendar", "other"],
+    ["Take me off the waitlist for the open house", "other"],
+    ["stop by Saturday", "other"],
+    ["please don't stop", "other"],
+    ["remove the old listing", "other"],
+    ["not interested in that house but show me others", "other"],
+    ["Please don't remove me from your list", "other"],
+    ["Do not stop texting me", "other"],
+    ["Never stop texting me, I love the updates", "other"],
+    ["sí, me interesa", "other"],
+    ["me interesa, cuéntame más", "other"]
   ])("reads %p as something else", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
+  });
+});
+
+describe("topReplyText for nurture email previews", () => {
+  it("keeps what the person typed and drops every common quote style", () => {
+    expect(topReplyText("Thanks!\n> old text")).toBe("Thanks!");
+    expect(topReplyText("Thanks!\n-----Original Message-----\nold")).toBe("Thanks!");
+    expect(topReplyText("Thanks!\nOn Mon, Jul 27 2026, Brian wrote:\nold")).toBe("Thanks!");
+    expect(topReplyText("Thanks!\nFrom: Brian\nold")).toBe("Thanks!");
+    expect(topReplyText("Thanks!\nSent from my iPhone")).toBe("Thanks!");
+    expect(topReplyText("No quote here")).toBe("No quote here");
+  });
+
+  it("cuts a flattened one-line preview at an inline On ... wrote:", () => {
+    const flat =
+      "Sounds great, let's talk Tuesday. On Mon, Jan 5, 2026 at 9:00 AM, Brian Lane wrote: You can unsubscribe here and I will not email you again.";
+    expect(topReplyText(flat)).toBe("Sounds great, let's talk Tuesday.");
+  });
+
+  it("does not read a quoted unsubscribe footer as an opt-out", () => {
+    const warmQuotingFooter = [
+      "Sounds great, let's talk Tuesday.",
+      "> You can unsubscribe here and I will not email you again: https://example.test/u",
+      "> 1 Example Plaza, Phoenix AZ"
+    ].join("\n");
+    expect(classifyCadenceReply(topReplyText(warmQuotingFooter))).toBe("other");
+    const flat =
+      "Sounds great, let's talk Tuesday. On Mon, Jan 5, 2026 at 9:00 AM, Brian Lane wrote: You can unsubscribe here and I will not email you again.";
+    expect(classifyCadenceReply(topReplyText(flat))).toBe("other");
+  });
+
+  it("still honors an opt-out written above the quoted history", () => {
+    expect(
+      classifyCadenceReply(topReplyText("Please unsubscribe me.\n\n> You can unsubscribe here"))
+    ).toBe("not_interested");
   });
 });
 
