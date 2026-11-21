@@ -793,13 +793,15 @@ describe("classifyCadenceReply", () => {
     // "remove me from" counts only when its object is our list, texts,
     // contacts or mailing, or "this". "unsubscribe" counts only bare or
     // as "unsubscribe me". A question about how to unsubscribe, or a
-    // past-tense mention of it, is not an instruction to stop.
+    // past-tense mention of it, is not an instruction to stop. Neither
+    // is a negated unsubscribe: "don't unsubscribe me" asks to stay.
     ["remove me from the showing on Saturday", "other"],
     ["unsubscribe from Zillow alerts", "other"],
     ["how do I unsubscribe?", "other"],
     ["How do I unsubscribe from your list?", "other"],
     ["I didn't unsubscribe", "other"],
-    ["I did not unsubscribe", "other"]
+    ["I did not unsubscribe", "other"],
+    ["Please don't unsubscribe me", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
