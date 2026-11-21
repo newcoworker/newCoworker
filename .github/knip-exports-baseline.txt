@@ -719,6 +719,7 @@ src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_MAX_TEXT_CHARS
 src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_PDF_MIME_TYPE
 src/lib/dashboard-chat/inline-turn.ts :: CHAT_ATTACHMENT_TEXT_MIME_TYPES
 src/lib/dashboard-chat/inline-turn.ts :: buildAttachmentParts
+src/lib/dashboard-chat/local-gate.ts :: LOCAL_HANDOFF_LINE
 src/lib/dashboard-chat/local-gate.ts :: LOCAL_TURN_HONEST_MESSAGE
 src/lib/dashboard-chat/local-gate.ts :: classifyLocalTurn
 src/lib/dashboard-chat/local-gate.ts :: localReplyPassesFilter
