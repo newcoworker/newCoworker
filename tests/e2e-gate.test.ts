@@ -179,3 +179,53 @@ describe("e2e-gate.sh Loupe fallback", () => {
     expect(res.out).toMatch(/lupe/);
   });
 });
+
+describe("e2e-gate.sh in_progress with a success conclusion", () => {
+  // PR #2298: the Vercel Deploy job timed out after 20 minutes on a
+  // Dependency Audit check whose GitHub-side status was stuck at
+  // in_progress even though its conclusion was already success. The
+  // conclusion is the verdict; the status flip can lag behind it.
+  const audit = (status: string, conclusion: string | null) => ({
+    name: "Dependency Audit",
+    status,
+    conclusion
+  });
+
+  it("opens when a check is in_progress with conclusion success", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), audit("in_progress", "success")]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+  });
+
+  it("keeps polling when a check is in_progress with no conclusion yet", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), audit("in_progress", null)]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/timed out/);
+    expect(res.out).toMatch(/Dependency Audit/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+  });
+
+  it("hard-fails immediately on a failure conclusion even while in_progress", () => {
+    for (const conclusion of ["failure", "cancelled", "timed_out", "skipped", "action_required"]) {
+      const sb = makeSandbox();
+      seed(sb.dir, [tests, bugbot("success"), audit("in_progress", conclusion)]);
+      const res = run(sb.dir, sb.bin);
+      expect(res.status, conclusion).toBe(1);
+      expect(res.out, conclusion).toMatch(/check\(s\) failed/);
+      expect(res.out, conclusion).toMatch(/Dependency Audit/);
+      expect(res.out, conclusion).not.toMatch(/timed out/);
+    }
+  });
+
+  it("lets an in_progress lupe with conclusion success cover a non-success Bugbot", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), lupe("success", "in_progress")]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+  });
+});
