@@ -1005,6 +1005,56 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(c2.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
   });
 
+  it("builds its own client when none is passed", async () => {
+    const c = historyChain([{ data: [], error: null }]);
+    defaultClientSpy.mockResolvedValueOnce(makeDb(c));
+    expect(await listPriorEmailLogForThreadAndSender("biz", ["t1"], [])).toEqual([]);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(1);
+    expect(c.select).toHaveBeenCalledTimes(1);
+  });
+
+  it("sorts a row with no created_at without crashing", async () => {
+    // A null date sorts as the empty string, so it lands last; the point
+    // is the sort itself must not throw on the missing value.
+    const c = historyChain([
+      {
+        data: [
+          threadRow("r1", "2026-11-19T10:00:00Z"),
+          threadRow("r2", "2026-11-18T10:00:00Z"),
+          { ...threadRow("r0", "2026-11-17T10:00:00Z"), created_at: null }
+        ],
+        error: null
+      }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      ["t1"],
+      [],
+      makeDb(c) as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["r1", "r2", "r0"]);
+
+    // Same rows, null first: the sort must also compare a null date on the
+    // left-hand side, not only as the value being inserted.
+    const c2 = historyChain([
+      {
+        data: [
+          { ...threadRow("r0", "2026-11-17T10:00:00Z"), created_at: null },
+          threadRow("r1", "2026-11-19T10:00:00Z"),
+          threadRow("r2", "2026-11-18T10:00:00Z")
+        ],
+        error: null
+      }
+    ]);
+    const rows2 = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      ["t1"],
+      [],
+      makeDb(c2) as never
+    );
+    expect(rows2.map((r) => r.id)).toEqual(["r1", "r2", "r0"]);
+  });
+
   it("does not query at all when both inputs are empty", async () => {
     const c = historyChain([{ data: [], error: null }]);
     expect(await listPriorEmailLogForThreadAndSender("biz", [" ", ""], [], makeDb(c) as never)).toEqual(
@@ -1017,6 +1067,16 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     const c = historyChain([
       { data: null, error: { message: "boom" } },
       { data: [], error: null }
+    ]);
+    expect(
+      await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)
+    ).toEqual([]);
+  });
+
+  it("degrades to no rows when the sender-axis read errors", async () => {
+    const c = historyChain([
+      { data: [], error: null },
+      { data: null, error: { message: "sender boom" } }
     ]);
     expect(
       await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)

@@ -225,7 +225,7 @@ export const EMAIL_THREAD_CONTEXT_MAX = 1200;
 export const EMAIL_THREAD_PRIOR_MAX = 4;
 
 /** Max chars kept of one prior message body in the context block. */
-export const EMAIL_THREAD_SNIPPET_MAX = 200;
+const EMAIL_THREAD_SNIPPET_MAX = 200;
 
 /**
  * Format compact prior-thread context for the trigger scope: an optional

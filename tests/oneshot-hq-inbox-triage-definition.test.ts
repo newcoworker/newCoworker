@@ -53,6 +53,10 @@ type StepJson = {
   when?: { var?: string; equals?: string };
   fields?: { name?: string; description?: string }[];
   categories?: { value?: string; description?: string }[];
+  /** classify: the question the model answers. */
+  question?: string;
+  /** classify/extract: the var the answer is saved as. */
+  saveAs?: string;
   addLabels?: string[];
   moveToFolder?: string;
   trash?: boolean;

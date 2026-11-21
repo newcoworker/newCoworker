@@ -241,8 +241,11 @@ src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_MAX_LIST_PAGES
 src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_MAX_MESSAGES
 src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_PAGE_SIZE
 src/lib/ai-flows/email-poll.ts :: EMAIL_SEEN_RETENTION_MINUTES
+src/lib/ai-flows/email-poll.ts :: EmailThreadHistory
+src/lib/ai-flows/email-poll.ts :: fetchEmailThreadHistory
 src/lib/ai-flows/email-poll.ts :: isOwnOutboundSender
 src/lib/ai-flows/email-poll.ts :: markGmailMessageHandled
+src/lib/ai-flows/email-poll.ts :: priorLogRowsAsThreadContext
 src/lib/ai-flows/email-poll.ts :: threadsWeHaveRepliedOn
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_BACKLOG_SOURCE
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_DRIP_INTERVAL_SECONDS
@@ -299,6 +302,9 @@ src/lib/ai-flows/templates.ts :: prospectOutreachTemplate
 src/lib/ai-flows/tree.ts :: isBranchStep
 src/lib/ai-flows/trigger-eval.ts :: EMAIL_ATTACHMENTS_MARKER
 src/lib/ai-flows/trigger-eval.ts :: EMAIL_ATTACHMENT_NAMES_MAX
+src/lib/ai-flows/trigger-eval.ts :: EMAIL_RELATIONSHIP_MARKER
+src/lib/ai-flows/trigger-eval.ts :: EMAIL_THREAD_CONTEXT_MAX
+src/lib/ai-flows/trigger-eval.ts :: EMAIL_THREAD_HISTORY_MARKER
 src/lib/ai-flows/trigger-eval.ts :: EMAIL_THREAD_REPLY_MARKER
 src/lib/ai-flows/trigger-eval.ts :: EMAIL_WINDOW_TEXT_MAX
 src/lib/ai-flows/trigger-eval.ts :: calendarEventText

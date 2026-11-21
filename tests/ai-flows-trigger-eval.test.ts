@@ -61,6 +61,16 @@ describe("evaluateTriggerConditions", () => {
       evaluateTriggerConditions([{ type: "contains", value: "nope" }, { type: "has_url" }], text, "")
     ).toBe(false);
   });
+
+  it("also tests contains against alsoMatch strings", () => {
+    // A calendar title is not in the window text: without alsoMatch the
+    // condition cannot see it, with it the title alone satisfies contains.
+    const conds = [{ type: "contains", value: "Connect" }];
+    expect(evaluateTriggerConditions(conds, "title: Weekly sync", "a@b.c")).toBe(false);
+    expect(
+      evaluateTriggerConditions(conds, "title: Weekly sync", "a@b.c", undefined, ["Connect"])
+    ).toBe(true);
+  });
   it("supports regex and case-sensitive contains", () => {
     expect(evaluateTriggerConditions([{ type: "regex", value: "rfrl\\.to/\\w+" }], text, "")).toBe(
       true
@@ -806,6 +816,28 @@ describe("buildEmailThreadContext", () => {
     expect(block).toContain("s3@x.com:");
   });
 
+  it("shifts history lines away one by one when the relationship line alone busts the budget", () => {
+    // Four snippets cap at 200 chars each, so history alone can never bust
+    // the 1200-char budget; only an over-long relationship line can. The
+    // loop must still drop history first, oldest first, and the hard slice
+    // is what finally caps the relationship line itself.
+    const rel = `A very well known sender: ${"detail ".repeat(300)}`;
+    const block = buildEmailThreadContext(
+      [prior("s0@x.com", "first turn"), prior("s1@x.com", "second turn")],
+      rel
+    );
+    expect(block.length).toBeLessThanOrEqual(EMAIL_THREAD_CONTEXT_MAX);
+    expect(block.startsWith(`${EMAIL_RELATIONSHIP_MARKER} `)).toBe(true);
+    expect(block).not.toContain("first turn");
+    expect(block).not.toContain("second turn");
+    expect(block).not.toContain(EMAIL_THREAD_HISTORY_MARKER);
+  });
+
+  it("reads a blank sender as unknown", () => {
+    const block = buildEmailThreadContext([prior("   ", "Hello there.")]);
+    expect(block).toBe("[thread history]\n(unknown): Hello there.");
+  });
+
   it("collapses whitespace and caps one snippet", () => {
     const block = buildEmailThreadContext([
       prior("a@b.c", "hello\n\n   world  ".concat(" y".repeat(300)))
@@ -856,6 +888,23 @@ describe("formatRelationshipHint", () => {
       })
     ).toBe(
       "We have exchanged 1 prior email with luis@agency.example.com, most recent 2026-11-19. This is a follow-up, not a first contact."
+    );
+  });
+
+  it("uses the singular when there is exactly one prior email", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: "Luis Casas",
+        priorCount: 1
+      })
+    ).toBe(
+      "Luis Casas (luis@agency.example.com) is an existing contact with 1 prior email. Treat this as a message from someone we already work with, not a first contact."
+    );
+    expect(
+      formatRelationshipHint({ senderEmail: "luis@agency.example.com", priorCount: 3 })
+    ).toBe(
+      "We have exchanged 3 prior emails with luis@agency.example.com. This is a follow-up, not a first contact."
     );
   });
 });

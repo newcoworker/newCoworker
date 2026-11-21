@@ -544,7 +544,7 @@ export const EMAIL_POLL_FLOW_PAGE = 100;
  * poll. One provider call per thread, so a burst cannot turn the poll into a
  * fan-out; threads past the cap keep the email_log signal only.
  */
-export const EMAIL_THREAD_HISTORY_MAX_THREADS = 25;
+const EMAIL_THREAD_HISTORY_MAX_THREADS = 25;
 
 /** Prior-thread history for one conversation, as the poller assembles it. */
 export type EmailThreadHistory = {
@@ -931,7 +931,10 @@ export async function pollEmailTriggers(
             businessId,
             link,
             tid,
-            currentIdsByThread.get(tid) ?? new Set<string>(),
+            // Every tid comes from an inbound message, and the map holds an
+            // entry for every inbound message with a thread id, so get()
+            // cannot miss here; no fallback to cover.
+            currentIdsByThread.get(tid)!, 
             accountEmail,
             tenantDomain,
             isGoogleMailbox
