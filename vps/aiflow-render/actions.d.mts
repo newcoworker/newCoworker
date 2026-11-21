@@ -54,6 +54,8 @@ export const CLICK_TEXT_APPEAR_MS: number;
 export const FOREACH_LINK_APPEAR_MS: number;
 export const FOREACH_LINK_STEADY_MS: number;
 export const FOREACH_LINK_STEADY_POLL_MS: number;
+/** Early-return slack for the first-row wait deadline classification. */
+export const FOREACH_LIST_WAIT_SLACK_MS: number;
 /** Redeploy marker: merging vps/aiflow-render does not ship the sidecar. */
 export const FOREACH_LIST_WAIT_REDEPLOY_NOTE: string;
 export const CHECK_TOTAL_APPEAR_MS: number;

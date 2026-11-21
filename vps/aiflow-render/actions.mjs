@@ -215,6 +215,23 @@ export const FOREACH_LINK_STEADY_POLL_MS = Number(
 );
 
 /**
+ * How far before the deadline a first-row wait may return early and still
+ * count as having consumed its budget.
+ *
+ * Why this exists: a Playwright waitFor can return a few ms before its
+ * timeout (timer granularity), and the old code compared elapsed time
+ * against the remaining budget, two different clocks, so a wait returning
+ * 1ms early on a 50ms budget labeled a truly empty list a timeout (main
+ * went red on CI run 44860525692 after #2281 merged). Classification is
+ * against the deadline: a wait that ends within this window of the
+ * deadline consumed its budget, so the list is confirmed empty; a wait
+ * that ends clearly before the deadline (fail-fast, page error) stays a
+ * timeout. 25ms is far above timer granularity and far below any real
+ * budget, so the two cases stay cleanly separated.
+ */
+export const FOREACH_LIST_WAIT_SLACK_MS = 25;
+
+/**
  * REDEPLOY MARKER — merging this file does NOT ship it.
  *
  * vps/aiflow-render runs as a per-tenant sidecar container built from a
@@ -245,6 +262,8 @@ export const FOREACH_LIST_WAIT_REDEPLOY_NOTE =
  * - timedOut: the budget ran out while rows were still growing, so the
  *   snapshot may be partial. False for a confirmed-empty list: when the
  *   full budget passes with 0 rows, the list is empty, not timed out.
+ *   Also true when the first-row wait ends clearly before the deadline
+ *   (fail-fast or page error), since the list was never confirmed.
  * - waitedMs: wall-clock time the wait consumed.
  * - empty: true when the full budget passed with 0 rows, a confirmed-empty
  *   list. False otherwise.
@@ -287,12 +306,17 @@ export async function waitForForEachListSettled(
     if (!firstRow) {
       // No row attached. Only a full budget with 0 rows confirms an empty
       // list: when the page errored mid-wait the wait returns early, the
-      // list was never confirmed, and that stays a timeout. timedOut is
-      // reserved for a list still growing at the deadline (or an
-      // unconfirmed wait), so a genuinely empty sweep finishes as
-      // list_drained instead of failing as fail_collect
-      // (Bugbot discussion_r4649856064).
-      if (Date.now() - startedAt < remainingFirst) {
+      // list was never confirmed, and that stays a timeout. Classify
+      // against the DEADLINE, not against the remaining budget: elapsed
+      // time and remaining budget are two different clocks, and comparing
+      // them mislabels a wait that returns a few ms early as a timeout
+      // (main went red on CI run 44860525692). A wait that ends within
+      // FOREACH_LIST_WAIT_SLACK_MS of the deadline consumed its budget,
+      // so the list is confirmed empty. timedOut is reserved for a list
+      // still growing at the deadline (or an unconfirmed wait), so a
+      // genuinely empty sweep finishes as list_drained instead of failing
+      // as fail_collect (Bugbot discussion_r4649856064).
+      if (deadline - Date.now() > FOREACH_LIST_WAIT_SLACK_MS) {
         return outcome({ appeared: false, rows: 0, stable: false, timedOut: true });
       }
       return outcome({ appeared: false, rows: 0, stable: true, timedOut: false, empty: true });
