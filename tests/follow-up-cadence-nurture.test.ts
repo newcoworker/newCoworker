@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AiFlowValidationError,
   aiFlowDefinitionSchema,
   parseAiFlowDefinition,
   validateDefinitionSemantics,
@@ -913,5 +914,46 @@ describe("nurture authoring", () => {
     const bad = nurtureCadence();
     bad.nurture!.messages[0] = { ...bad.nurture!.messages[0], smsBody: "Hi {{vars.never_set}}" };
     expect(() => parseAiFlowDefinition(flowWithCadence(bad))).toThrow();
+  });
+
+  it("scope-checks a nurture message with missing copy fields", () => {
+    const partial = nurtureCadence();
+    partial.nurture!.messages[0] = {
+      channel: "sms",
+      smsBody: undefined,
+      emailSubject: undefined,
+      emailBody: undefined
+    } as never;
+    let caught: unknown;
+    try {
+      parseAiFlowDefinition(flowWithCadence(partial));
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(AiFlowValidationError);
+    expect(
+      ((caught as AiFlowValidationError).issues ?? []).some((i) =>
+        i.includes("missing a channel or copy")
+      )
+    ).toBe(true);
+  });
+
+  it("does not flag a replied goal when the cadence step uses the stored schedule", () => {
+    const flow = flowWithCadence(nurtureCadence());
+    flow.steps[1] = {
+      id: "s_nurture",
+      type: "follow_up_cadence",
+      phoneVar: "lead_phone",
+      emailVar: "lead_email",
+      nameVar: "lead_name"
+    } as FlowStep;
+    flow.steps.push({
+      id: "s_goal",
+      type: "goal",
+      label: "Answered",
+      events: [{ kind: "replied" }]
+    } as FlowStep);
+    const issues = validateDefinitionSemantics(aiFlowDefinitionSchema.parse(flow));
+    expect(issues.some((i) => i.includes("nurture series"))).toBe(false);
   });
 });
