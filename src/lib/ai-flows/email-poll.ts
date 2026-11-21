@@ -638,12 +638,15 @@ export async function fetchEmailThreadHistory(
     // so a conversationId-only filter cannot order by receivedDateTime:
     // the request would 400 with InefficientFilter and the catch below
     // would return an empty history, silently dropping sent-reply
-    // detection and thread context for Outlook tenants. No $orderby:
-    // sort by receivedDateTime in code instead. $top 50 bounds the scan;
-    // the email_log signal still applies for anything older than that.
+    // detection and thread context for Outlook tenants. Leading the
+    // filter with a receivedDateTime range makes $orderby=receivedDateTime
+    // desc legal (the same query the inbox poller uses), so the newest 50
+    // come back first instead of an unordered oldest 50 on long threads.
+    // The in-code sort below stays as a backstop.
     const conv = threadId.trim().replace(/'/g, "''");
     const params =
-      `$filter=${encodeURIComponent(`conversationId eq '${conv}'`)}` +
+      `$filter=${encodeURIComponent(`receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq '${conv}'`)}` +
+      `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
       `&$top=50` +
       `&$select=id,subject,from,body,receivedDateTime,isDraft`;
     const res = await workspaceProxyForBusiness(businessId, link, {
@@ -676,10 +679,10 @@ export async function fetchEmailThreadHistory(
         ...(ours ? { ours: true } : {})
       });
     }
-    // No $orderby on the request, so the provider returns no guaranteed
-    // order: sort oldest first by receivedDateTime, so the newest prior
-    // turns survive the slice below. Messages with no date sort first;
-    // they are still context.
+    // The provider returns newest first; sort oldest first by
+    // receivedDateTime as a backstop, so the newest prior turns survive
+    // the slice below. Messages with no date sort first; they are still
+    // context.
     prior.sort((a, b) => (Date.parse(a.date ?? "") || 0) - (Date.parse(b.date ?? "") || 0));
     return { prior: prior.slice(-EMAIL_THREAD_PRIOR_MAX), hasOurSentReply };
   } catch (e) {

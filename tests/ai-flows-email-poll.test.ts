@@ -2154,14 +2154,62 @@ describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", (
     });
   });
 
-  it("never orders the Outlook thread read by a property outside the filter, and sorts in code", async () => {
+  it("requests the newest 50 Outlook turns with a legal receivedDateTime order", async () => {
+    // Graph returns no guaranteed order without a legal $orderby, so on a
+    // thread longer than 50 messages the old conversationId-only query
+    // could return the oldest 50 and lose recent context, including our
+    // recent mailbox-sent replies. Leading the $filter with a
+    // receivedDateTime range makes $orderby=receivedDateTime desc legal
+    // (the same query the inbox poller uses), so the newest 50 come back.
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        value: [
+          {
+            id: "g-old",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "luis@agency.example.com" } },
+            body: { contentType: "text", content: "First turn." },
+            receivedDateTime: "2026-11-18T10:00:00Z"
+          },
+          {
+            id: "g-current",
+            conversationId: "c-luis",
+            from: { emailAddress: { address: "luis@agency.example.com" } },
+            body: { contentType: "text", content: "Follow-up." },
+            receivedDateTime: "2026-11-20T10:00:00Z"
+          }
+        ]
+      }
+    } as never);
+    const out = await fetchEmailThreadHistory(
+      "biz",
+      LINK,
+      "c-luis",
+      new Set(["g-current"]),
+      ACCOUNT,
+      DOMAIN,
+      false
+    );
+    expect(out.prior.map((p) => p.snippet)).toEqual(["First turn."]);
+    const endpoint = String(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2].endpoint);
+    const query = new URLSearchParams(endpoint.split("?")[1] ?? "");
+    expect(query.get("$filter")).toMatch(
+      /^receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq /
+    );
+    expect(query.get("$orderby")).toBe("receivedDateTime desc");
+    expect(query.get("$top")).toBe("50");
+  });
+
+  it("orders the Outlook thread read by receivedDateTime, and sorts in code", async () => {
     // Microsoft Graph rejects $orderby on a property that is not in
     // $filter (400 InefficientFilter), and the catch would return an
     // empty history, so Outlook tenants would silently lose sent-reply
-    // detection and thread context. With no $orderby the provider
-    // returns no guaranteed order, so the code sorts by receivedDateTime.
-    // The undated message exercises the sort's no-date fallback: it
-    // sorts first, and the comparator must not crash on a missing date.
+    // detection and thread context. receivedDateTime leads the $filter
+    // here, so $orderby=receivedDateTime desc is legal and the newest 50
+    // come back first. The code still sorts by receivedDateTime as a
+    // backstop. The undated message exercises the sort's no-date
+    // fallback: it sorts first, and the comparator must not crash on a
+    // missing date.
     vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
       data: {
         value: [
@@ -2205,8 +2253,12 @@ describe("fetchEmailThreadHistory: a reply from the connected mailbox counts", (
       false
     );
     const endpoint = String(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2].endpoint);
+    const query = new URLSearchParams(endpoint.split("?")[1] ?? "");
+    // $orderby is legal only because receivedDateTime is the first
+    // $filter clause; assert both sides of that contract.
+    expect(query.get("$filter")).toMatch(/^receivedDateTime ge /);
+    expect(query.get("$orderby")).toBe("receivedDateTime desc");
     expect(endpoint).toContain("conversationId");
-    expect(endpoint).not.toContain("orderby");
     expect(endpoint).toContain("isDraft");
     expect(out.prior.map((p) => p.snippet)).toEqual(["Undated turn.", "First turn.", "Middle turn."]);
   });
