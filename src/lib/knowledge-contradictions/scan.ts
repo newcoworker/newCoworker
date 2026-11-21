@@ -9,10 +9,14 @@
  * for it, and the vault re-syncs so the customer-facing coworker holds
  * off quoting it until the owner settles it.
  *
- * Dedupe is by value signature (see store.findMatchingConflict): a
- * still-open conflict is never re-asked, and a settled one is never
- * re-created for the same values. Per-tenant failures are collected and
- * the sweep continues, a dead tenant must not silence the fleet.
+ * Dedupe is by pairwise value agreement (see store.findMatchingConflict):
+ * a still-open conflict is never re-asked, and a settled one is never
+ * re-created for the same values. An alert that never landed (the
+ * dispatch or the alert stamp threw) is retried on the next scan, and
+ * the vault re-syncs as soon as a conflict is stored, so a failure
+ * later in the run cannot leave the vault quoting a disputed value.
+ * Per-tenant failures are collected and the sweep continues, a dead
+ * tenant must not silence the fleet.
  *
  * Only live tenants are scanned (businesses.status = 'online').
  * Offline, high-load, and wiped businesses get no alerts and no vault
@@ -35,10 +39,12 @@ import { logger } from "@/lib/logger";
 import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type DetectedConflict } from "./detect";
 import { extractFacts } from "./extract";
 import {
+  conflictNeedsValueUpdate,
   findMatchingConflict,
   insertConflict,
   listResolvedConflicts,
   markConflictAlerted,
+  updateConflictValues,
   type KnowledgeConflictRow
 } from "./store";
 
@@ -204,6 +210,7 @@ type ScanBusinessDeps = {
   /** Resolved rows for the re-ask guard below; production reads the table. */
   listResolved?: typeof listResolvedConflicts;
   insert?: typeof insertConflict;
+  updateValues?: typeof updateConflictValues;
   markAlerted?: typeof markConflictAlerted;
   dispatch?: typeof dispatchUrgentNotification;
   scheduleVault?: typeof scheduleVaultSync;
@@ -239,6 +246,7 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     findMatching: deps.findMatching ?? findMatchingConflict,
     listResolved: deps.listResolved ?? listResolvedConflicts,
     insert: deps.insert ?? insertConflict,
+    updateValues: deps.updateValues ?? updateConflictValues,
     markAlerted: deps.markAlerted ?? markConflictAlerted,
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
@@ -392,8 +400,42 @@ function conflictRehashesResolved(
 }
 
 /**
+ * Alert the owner about one conflict, best-effort: a dispatch or
+ * stamp failure is logged, never thrown, so one tenant's alert
+ * problem cannot strand the vault sync or abort the rest of the scan.
+ * True when the alert landed and was stamped.
+ */
+async function alertForConflict(
+  businessId: string,
+  conflict: DetectedConflict,
+  rowId: string,
+  deps: ReturnType<typeof resolveScanDeps>
+): Promise<boolean> {
+  try {
+    await deps.dispatch({
+      businessId,
+      summary: conflictQuestion(conflict),
+      kind: "knowledge_conflict",
+      ctaPath: "/dashboard",
+      payload: { conflict_id: rowId, fact_key: conflict.factKey }
+    });
+    await deps.markAlerted(rowId);
+    return true;
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
  * Scan one tenant: gather, detect, store what is new, alert once per new
- * conflict. Returns the counts; throws only when gathering itself fails.
+ * conflict. Returns the counts; throws only when gathering itself fails
+ * or a later insert fails, after the conflicts already stored in this
+ * run have been vault-synced.
  */
 export async function scanBusiness(
   businessId: string,
@@ -410,6 +452,22 @@ export async function scanBusiness(
     const existing = await resolved.findMatching(businessId, conflict);
     if (existing) {
       deduped += 1;
+      if (existing.status === "open" && conflictNeedsValueUpdate(existing, conflict)) {
+        // A genuinely new value joined the disagreement: refresh the
+        // stored values and re-ask the owner, best-effort.
+        await resolved.updateValues(existing.id, conflict.values);
+        if (await alertForConflict(businessId, conflict, existing.id, resolved)) {
+          alertsSent += 1;
+        }
+        resolved.scheduleVault(businessId);
+      } else if (existing.status === "open" && !existing.alerted_at) {
+        // The first alert never landed (the dispatch or the stamp
+        // threw): retry it now and sync the vault, best-effort.
+        if (await alertForConflict(businessId, conflict, existing.id, resolved)) {
+          alertsSent += 1;
+        }
+        resolved.scheduleVault(businessId);
+      }
       continue;
     }
     if (conflictRehashesResolved(conflict, resolvedRows)) {
@@ -418,17 +476,14 @@ export async function scanBusiness(
     }
     const row: KnowledgeConflictRow = await resolved.insert(businessId, conflict);
     newConflicts += 1;
-    await resolved.dispatch({
-      businessId,
-      summary: conflictQuestion(conflict),
-      kind: "knowledge_conflict",
-      ctaPath: "/dashboard",
-      payload: { conflict_id: row.id, fact_key: conflict.factKey }
-    });
-    await resolved.markAlerted(row.id);
-    alertsSent += 1;
+    // The vault syncs as soon as the conflict is stored: a later alert
+    // failure, or a later insert failure in this run, must not leave
+    // the vault quoting the disputed value.
+    resolved.scheduleVault(businessId);
+    if (await alertForConflict(businessId, conflict, row.id, resolved)) {
+      alertsSent += 1;
+    }
   }
-  if (newConflicts > 0) resolved.scheduleVault(businessId);
   return {
     businessId,
     sourcesScanned: sources.length,

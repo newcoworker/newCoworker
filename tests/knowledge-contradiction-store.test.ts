@@ -5,6 +5,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
+  conflictNeedsValueUpdate,
   conflictSignature,
   findMatchingConflict,
   getConflictById,
@@ -14,7 +15,9 @@ import {
   listResolvedConflicts,
   markConflictAlerted,
   markConflictResolved,
+  matchConflictRow,
   reopenConflict,
+  updateConflictValues,
   type KnowledgeConflictRow
 } from "@/lib/knowledge-contradictions/store";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -203,6 +206,12 @@ describe("knowledge-contradiction store", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
     const inserted = await insertConflict(BIZ, detected());
     expect(inserted.status).toBe("open");
+    // The value update reads the same service client: the first await
+    // in updateConflictValues has to suspend for the lines after it to
+    // count, so this call also covers the update body itself.
+    const updated = await updateConflictValues(inserted.id, detected().values);
+    expect(updated.values).toHaveLength(2);
+    expect(updated.alerted_at).toBeNull();
     expect(await listOpenConflicts(BIZ)).toHaveLength(1);
     expect(await listConflicts(BIZ, {})).toHaveLength(1);
     expect(await getConflictById(BIZ, inserted.id)).not.toBeNull();
@@ -288,6 +297,155 @@ describe("knowledge-contradiction store", () => {
     expect(match?.id).toBe(row.id);
   });
 
+  it("still matches the open row when an agreeing spelling ages out of the window", async () => {
+    // First scan: $100/week against $200/week, with the $800/month sent
+    // email as a second spelling of the $200 cluster, so the cluster
+    // anchor is the $800/month spelling (normalized 800).
+    const db = new FakeDb();
+    const first = {
+      factKey: "price",
+      factLabel: "price",
+      kind: "price",
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          unit: "week" as const,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week", "$800/month"],
+          normalized: 800,
+          unit: "month" as const,
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads",
+              excerpt: "$200/week",
+              ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+            }
+          ]
+        }
+      ]
+    } as DetectedConflict;
+    const row = await insertConflict(BIZ, first, db as never);
+    // The email ages out: the same disagreement, now $100/week against
+    // $200/week alone. The anchor moved from $800/month to $200/week,
+    // so the old anchor-based signature changed, but the clusters still
+    // pairwise agree, so this is the same conflict, not a second row.
+    const agedOut = {
+      ...first,
+      values: [
+        first.values[0] as (typeof first.values)[number],
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          unit: "week" as const,
+          locations: (first.values[1] as (typeof first.values)[number]).locations
+        }
+      ]
+    } as DetectedConflict;
+    const match = await findMatchingConflict(BIZ, agedOut, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, agedOut)).toBe(false);
+  });
+
+  it("matches an open row with a new disagreeing value as an update, and clears the alert on update", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictAlerted(row.id, db as never);
+    const changed = detected();
+    changed.values = [
+      ...changed.values,
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: []
+      }
+    ];
+    const match = await findMatchingConflict(BIZ, changed, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, changed)).toBe(true);
+    const updated = await updateConflictValues(row.id, changed.values, db as never);
+    expect(updated.values).toHaveLength(3);
+    // The owner has not been told about the new value yet, so the
+    // alert stamp clears and the next alert attempt re-sends it.
+    expect(updated.alerted_at).toBeNull();
+    const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(stored.values).toHaveLength(3);
+    expect(stored.alerted_at).toBeNull();
+  });
+
+  it("does not match an open row that shares no agreeing value", async () => {
+    const db = new FakeDb();
+    await insertConflict(BIZ, detected(), db as never);
+    const other = detected();
+    other.values = [
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: []
+      },
+      {
+        displayValue: "$400/week",
+        displayValues: ["$400/week"],
+        normalized: (400 * 52) / 12,
+        locations: []
+      }
+    ];
+    expect(await findMatchingConflict(BIZ, other, db as never)).toBeNull();
+  });
+
+  it("does not match a row for a different fact key", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    // A detection of another fact key never matches the price row, even
+    // though findMatchingConflict filters by fact key before the matcher
+    // runs: call the matcher directly so the fact-key guard is covered.
+    const hours = { ...detected(), factKey: "hours" } as DetectedConflict;
+    expect(matchConflictRow(row, hours)).toBe("none");
+    expect(await findMatchingConflict(BIZ, hours, db as never)).toBeNull();
+  });
+
+  it("treats a row with no stored values as no match", async () => {
+    const db = new FakeDb();
+    await insertConflict(BIZ, detected(), db as never);
+    // A row whose values came back null still has to match nothing,
+    // not crash on the missing list.
+    db.rows[0].values = null;
+    expect(await findMatchingConflict(BIZ, detected(), db as never)).toBeNull();
+  });
+
+  it("matches a resolved row only on full agreement, so a new value after resolution is a new conflict", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    expect((await findMatchingConflict(BIZ, detected(), db as never))?.id).toBe(row.id);
+    const changed = detected();
+    changed.values = [
+      ...changed.values,
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: []
+      }
+    ];
+    expect(await findMatchingConflict(BIZ, changed, db as never)).toBeNull();
+    expect(conflictNeedsValueUpdate(row as KnowledgeConflictRow, changed)).toBe(false);
+  });
+
   it("matches a resolved conflict with the same signature, so it is never re-asked", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
@@ -301,9 +459,9 @@ describe("knowledge-contradiction store", () => {
     expect(match?.status).toBe("resolved");
   });
 
-  it("does not match when the values changed", async () => {
+  it("treats a changed value as an update to the open row, not a new conflict", async () => {
     const db = new FakeDb();
-    await insertConflict(BIZ, detected(), db as never);
+    const row = await insertConflict(BIZ, detected(), db as never);
     const changed = detected();
     changed.values[1] = {
       displayValue: "$300/week",
@@ -311,7 +469,9 @@ describe("knowledge-contradiction store", () => {
       normalized: (300 * 52) / 12,
       locations: changed.values[1]?.locations ?? []
     };
-    expect(await findMatchingConflict(BIZ, changed, db as never)).toBeNull();
+    const match = await findMatchingConflict(BIZ, changed, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, changed)).toBe(true);
   });
 
   it("stamps alerted_at, resolves with the record, and re-opens on undo", async () => {
@@ -368,5 +528,9 @@ describe("knowledge-contradiction store", () => {
     ).rejects.toThrow("markConflictResolved: boom");
     db.failNext = failing;
     await expect(reopenConflict("x", db as never)).rejects.toThrow("reopenConflict: boom");
+    db.failNext = failing;
+    await expect(updateConflictValues("x", detected().values, db as never)).rejects.toThrow(
+      "updateConflictValues: boom"
+    );
   });
 });

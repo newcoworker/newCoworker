@@ -4,6 +4,7 @@ import {
   moneySpellings,
   moneyValuesAgree,
   monthlyEquivalent,
+  replaceExactMoneySpellings,
   stripTemplatePlaceholders,
   type ExtractInput
 } from "@/lib/knowledge-contradictions/extract";
@@ -178,6 +179,59 @@ describe("knowledge-contradiction extract", () => {
   it("skips a money match too large to be finite", () => {
     const facts = extractFacts(input(`Founders rate is $${"9".repeat(400)}.`));
     expect(facts.filter((f) => f.kind === "price")).toHaveLength(0);
+  });
+
+  it("replaces only whole money mentions that are exact spellings of the target", () => {
+    const week100 = { normalized: (100 * 52) / 12, unit: "week" as const };
+    // A range that contains the target is a different value, not a spelling.
+    expect(
+      replaceExactMoneySpellings("Range plan is $50-$100/week.", "price", week100, "$200/week")
+    ).toBe("Range plan is $50-$100/week.");
+    // The whole range itself is replaced when it is the target.
+    expect(
+      replaceExactMoneySpellings(
+        "Range plan is $50-$100/week.",
+        "price",
+        { normalized: (50 * 52) / 12, rangeHigh: (100 * 52) / 12, unit: "week" as const },
+        "$60-$120/week"
+      )
+    ).toBe("Range plan is $60-$120/week.");
+    // A decimal amount that starts with the target's digits is untouched.
+    expect(
+      replaceExactMoneySpellings("Setup is $100.50, rate is $100/week.", "price", week100, "$200/week")
+    ).toBe("Setup is $100.50, rate is $200/week.");
+    // A thousands-separated amount that starts with the target's digits is untouched.
+    expect(
+      replaceExactMoneySpellings(
+        "Budget is $100,000, rate is $100/week.",
+        "price",
+        week100,
+        "$200/week"
+      )
+    ).toBe("Budget is $100,000, rate is $200/week.");
+    // Every spelling of the target is replaced, including the per form.
+    expect(
+      replaceExactMoneySpellings(
+        "Rate is $100/week ($100 per week).",
+        "price",
+        week100,
+        "$200/week"
+      )
+    ).toBe("Rate is $200/week ($200/week).");
+    // A bare amount is replaced only as a whole mention, never inside
+    // a decimal or a thousands-separated amount.
+    expect(
+      replaceExactMoneySpellings(
+        "Setup is $100.50, budget is $100,000, fee is $100.",
+        "price:amount",
+        { normalized: 100, unit: null },
+        "$200"
+      )
+    ).toBe("Setup is $100.50, budget is $100,000, fee is $200.");
+    // A nearby price is never a spelling of the target.
+    expect(
+      replaceExactMoneySpellings("Premium is $109/week.", "price", week100, "$200/week")
+    ).toBe("Premium is $109/week.");
   });
 
   it("keeps hourly and per-session rates on their own keys", () => {

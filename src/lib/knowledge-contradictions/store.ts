@@ -8,11 +8,14 @@
  * conflict the owner already settled with the same values is never
  * re-asked (its locations were rewritten to the confirmed value, so a
  * re-ask would mean a genuinely new disagreement, which carries new
- * values and therefore a new signature).
+ * values and therefore updates the open row instead of opening a
+ * second one). Matching is pairwise by value agreement, never by the
+ * anchor-based signature: when an agreeing spelling ages out of the
+ * scan window, the clusters still agree and the row still matches.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import type { DetectedConflict } from "./detect";
+import { factValuesAgree, type DetectedConflict } from "./detect";
 import type { ConflictLocationRef, FactKind } from "./extract";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -57,16 +60,82 @@ export type KnowledgeConflictRow = {
 
 /**
  * Dedupe signature: the fact key plus the sorted normalized values of
- * every disagreeing cluster. Two scans that find the same disagreement
- * sign identically; a genuinely new value changes the signature.
+ * every disagreeing cluster. Kept for callers that need a stable
+ * string form of a disagreement; findMatchingConflict no longer uses
+ * it, because a cluster's anchor (its lowest member) shifts when an
+ * agreeing spelling ages out of the scan window.
  */
 export function conflictSignature(factKey: string, values: DetectedConflict["values"]): string {
   const parts = values.map((v) => String(v.normalized)).sort();
   return `${factKey}|${parts.join(",")}`;
 }
 
-function rowSignature(row: KnowledgeConflictRow): string {
-  return conflictSignature(row.fact_key, row.values);
+export type ConflictMatchKind = "exact" | "update" | "none";
+
+/**
+ * How one stored row relates to a new detection of the same fact key.
+ * Clusters match one-to-one by value agreement (factValuesAgree):
+ * clusters inside a conflict mutually disagree, so each detected
+ * cluster agrees with at most one stored cluster and greedy matching
+ * is exact.
+ *   exact  - every cluster on both sides agrees with one on the other:
+ *            the same disagreement, dedupe it.
+ *   update - an open row that shares at least one agreeing pair but
+ *            carries an extra disagreeing value on either side: the
+ *            disagreement moved, refresh the row instead of opening a
+ *            second one.
+ *   none   - no agreeing pair, or a resolved row that is not an exact
+ *            match: a new value after resolution is a new conflict.
+ */
+export function matchConflictRow(
+  row: KnowledgeConflictRow,
+  detected: DetectedConflict
+): ConflictMatchKind {
+  if (row.fact_key !== detected.factKey) return "none";
+  const rowValues = row.values ?? [];
+  const detectedValues = detected.values;
+  const used = new Set<number>();
+  let agreeingPairs = 0;
+  for (const value of detectedValues) {
+    const index = rowValues.findIndex(
+      (candidate, i) =>
+        !used.has(i) &&
+        factValuesAgree(
+          {
+            kind: detected.kind,
+            normalized: value.normalized,
+            rangeHigh: value.rangeHigh,
+            unit: value.unit
+          },
+          {
+            kind: row.kind,
+            normalized: candidate.normalized,
+            rangeHigh: candidate.rangeHigh,
+            unit: candidate.unit
+          }
+        )
+    );
+    if (index !== -1) {
+      used.add(index);
+      agreeingPairs += 1;
+    }
+  }
+  if (
+    agreeingPairs === detectedValues.length &&
+    detectedValues.length === rowValues.length
+  ) {
+    return "exact";
+  }
+  if (row.status === "open" && agreeingPairs > 0) return "update";
+  return "none";
+}
+
+/** Whether the matched open row's values need refreshing for this detection. */
+export function conflictNeedsValueUpdate(
+  row: KnowledgeConflictRow,
+  detected: DetectedConflict
+): boolean {
+  return matchConflictRow(row, detected) === "update";
 }
 
 export async function listOpenConflicts(
@@ -138,8 +207,10 @@ export async function listResolvedConflicts(
 }
 
 /**
- * The open row for this disagreement, or a resolved row with the same
- * signature (already answered, do not re-ask). Null when this is new.
+ * The open row for this disagreement, an open row the disagreement
+ * moved on from (update candidate), or a resolved row with the same
+ * values (already answered, do not re-ask). Null when this is new.
+ * Matching is pairwise by value agreement, never by anchor signature.
  */
 export async function findMatchingConflict(
   businessId: string,
@@ -147,7 +218,6 @@ export async function findMatchingConflict(
   client?: SupabaseClient
 ): Promise<KnowledgeConflictRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
-  const signature = conflictSignature(detected.factKey, detected.values);
   const { data, error } = await db
     .from("knowledge_conflicts")
     .select()
@@ -157,7 +227,31 @@ export async function findMatchingConflict(
     .order("detected_at", { ascending: false });
   if (error) throw new Error(`findMatchingConflict: ${error.message}`);
   const rows = (data ?? []) as KnowledgeConflictRow[];
-  return rows.find((row) => rowSignature(row) === signature) ?? null;
+  return rows.find((row) => matchConflictRow(row, detected) !== "none") ?? null;
+}
+
+/**
+ * Refresh an open row's values to the latest detection and clear its
+ * alert stamp: the owner has not been told about the new value yet,
+ * so the next alert attempt re-sends it. The caller re-alerts
+ * best-effort and re-syncs the vault.
+ */
+export async function updateConflictValues(
+  conflictId: string,
+  values: DetectedConflict["values"],
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({ values, alerted_at: null, updated_at: now })
+    .eq("id", conflictId)
+    .eq("status", "open")
+    .select()
+    .single();
+  if (error) throw new Error(`updateConflictValues: ${error.message}`);
+  return data as KnowledgeConflictRow;
 }
 
 export async function insertConflict(

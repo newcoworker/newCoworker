@@ -26,6 +26,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     status: "open",
     values: (detected as { values: unknown }).values
   }));
+  const updateValues = vi.fn().mockResolvedValue(undefined);
   const deps = {
     fetchConfig: vi.fn().mockResolvedValue({
       identity_md: "## Pricing\nOur weekly rate is $100/week.",
@@ -58,13 +59,42 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     findMatching: vi.fn().mockResolvedValue(null),
     listResolved: vi.fn().mockResolvedValue([]),
     insert,
+    updateValues,
     markAlerted: vi.fn().mockResolvedValue(undefined),
     dispatch,
     scheduleVault: vi.fn(),
     now: () => new Date("2026-11-20T15:00:00Z"),
     ...overrides
   };
-  return { deps, dispatch, insert };
+  return { deps, dispatch, insert, updateValues };
+}
+
+/** The KYP open row as the store holds it: the $200 cluster is anchored on $800/month. */
+function kypOpenRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "conflict-1",
+    business_id: BIZ,
+    fact_key: "price",
+    status: "open",
+    values: [
+      {
+        displayValue: "$100/week",
+        displayValues: ["$100/week"],
+        normalized: (100 * 52) / 12,
+        unit: "week",
+        locations: []
+      },
+      {
+        displayValue: "$200/week",
+        displayValues: ["$200/week", "$800/month"],
+        normalized: 800,
+        unit: "month",
+        locations: []
+      }
+    ],
+    alerted_at: "2026-11-20T15:05:00Z",
+    ...overrides
+  };
 }
 
 describe("knowledge-contradiction scan", () => {
@@ -361,15 +391,176 @@ describe("knowledge-contradiction scan", () => {
   });
 
   it("does not re-ask an open conflict and does not re-sync the vault", async () => {
-    const existing = { id: "conflict-1", status: "open" };
-    const { deps, dispatch, insert } = kypDeps({ findMatching: vi.fn().mockResolvedValue(existing) });
+    const existing = kypOpenRow();
+    const { deps, dispatch, insert, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
     const result = await scanBusiness(BIZ, deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
     expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("still schedules the vault when the owner alert dispatch throws", async () => {
+    const { deps, insert } = kypDeps({
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still schedules the vault when marking the alert throws", async () => {
+    const { deps, dispatch } = kypDeps({
+      markAlerted: vi.fn().mockRejectedValue(new Error("mark down"))
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still schedules the vault for earlier conflicts when a later insert throws", async () => {
+    const { deps } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week. Open 9am-5pm.",
+        soul_md: "Open 8am-6pm.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      insert: vi
+        .fn()
+        .mockImplementationOnce(async (_biz: string, detected: unknown) => ({
+          id: "conflict-1",
+          business_id: BIZ,
+          fact_key: "hours",
+          status: "open",
+          values: (detected as { values: unknown }).values
+        }))
+        .mockRejectedValueOnce(new Error("second insert down"))
+    });
+    await expect(scanBusiness(BIZ, deps)).rejects.toThrow("second insert down");
+    // The hours conflict was stored and its vault sync ran before the
+    // price insert threw, so the hold-off reaches the vault anyway.
+    expect(deps.scheduleVault).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("retries the alert and re-syncs the vault for an open row whose alert never landed", async () => {
+    const existing = kypOpenRow({ alerted_at: null });
+    const { deps, dispatch, insert, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("does not retry the alert for an open row that was already alerted", async () => {
+    const existing = kypOpenRow({ alerted_at: "2026-11-20T15:05:00Z" });
+    const { deps, dispatch } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("updates the open row and re-alerts when a genuinely new value appears", async () => {
+    const existing = kypOpenRow();
+    const { deps, dispatch, insert, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "Our weekly rate is $300/week.",
+        memory_md: "The owner confirmed the price is $100/week.",
+        website_md: "",
+        profile_md: ""
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).toHaveBeenCalledTimes(1);
+    const updated = updateValues.mock.calls[0]?.[1] as Array<{ displayValue: string }>;
+    expect(updated).toHaveLength(3);
+    expect(updated.map((v) => v.displayValue)).toContain("$300/week");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still schedules the vault when the owner alert throws a non-Error", async () => {
+    // A string rejection still lands in the alert catch: the error is
+    // logged by its string form and the scan finishes with no alert.
+    const { deps, insert } = kypDeps({
+      dispatch: vi.fn().mockRejectedValue("dispatch blew up")
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still schedules the vault when the re-alert throws on a value update", async () => {
+    const existing = kypOpenRow();
+    const { deps, insert, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "Our weekly rate is $300/week.",
+        memory_md: "The owner confirmed the price is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).toHaveBeenCalledTimes(1);
+    // kypDeps returns its own default dispatch, so assert on the
+    // override the scan actually called.
+    expect(deps.dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still schedules the vault when the retried alert throws", async () => {
+    const existing = kypOpenRow({ alerted_at: null });
+    const { deps, insert, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).not.toHaveBeenCalled();
+    expect(deps.dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
   it("finds nothing when every source agrees", async () => {
