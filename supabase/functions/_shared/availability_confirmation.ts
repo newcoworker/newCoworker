@@ -71,6 +71,22 @@ const BOOKING_URL_RE =
 const DENIAL_RE =
   /\b(?:can(?:not|'t)|could(?:n't| not)|is(?:n't| not)|are(?:n't| not)|not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|can(?:not|'t) confirm|unable to confirm|i(?:'ll| will) confirm|we(?:'ll| will) confirm|let me check|i(?:'ll| will) (?:check|ask))\b/i;
 const HEDGE_RE = /\b(?:around|about|roughly|approximately|sometime)\b|\bish\b/i;
+/**
+ * A time the sentence itself identifies: "the/that/this/your time". A bare
+ * "a time" ("pick a time that works for you") names no specific time, so an
+ * invitation to choose one is not a confirmation of one.
+ */
+const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
+/**
+ * Invitation wording: asking the lead to pick a time names no specific
+ * time, even when the definite article makes DEFINITE_TIME_RE match
+ * ("pick the time that works for you"). The verbs cover the handover
+ * phrasings, and the bare phrase covers an ask with no invitation verb
+ * ("let me know the time that works for you").
+ * (cursor/bugbot invitation-copy-still-counts-as-confirmation)
+ */
+const INVITATION_RE =
+  /\b(?:pick|choose|select|grab)\b[^.?!]{0,40}\btime\b|\bthe time that works for you\b/i;
 
 export function isValidTimeZone(tz: string): boolean {
   return isValidIanaTimezone(tz);
@@ -307,9 +323,13 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   const trimmed = sentence.trim();
   if (trimmed.endsWith("?")) return false;
   if (/\bif\b/i.test(trimmed) && /\bworks\b/i.test(trimmed)) return false;
+  // Invitation wording is never a confirmation, even when it names
+  // "the time": "pick the time that works for you" invites the lead to
+  // choose, it confirms no specific time.
+  if (INVITATION_RE.test(trimmed)) return false;
   if (/\b(?:that|this) time works\b/i.test(trimmed)) return true;
   if (/\bthat works\b/i.test(trimmed) && namedClock) return true;
-  if (/\bworks for\b/i.test(trimmed) && (namedClock || /\btime\b/i.test(trimmed))) return true;
+  if (/\bworks for\b/i.test(trimmed) && (namedClock || DEFINITE_TIME_RE.test(trimmed))) return true;
   if (/\byou(?:'re| are) (?:all )?set\b/i.test(trimmed) && namedClock) return true;
   if (/\bsee you (?:then|at)\b/i.test(trimmed) && namedClock) return true;
   if (
@@ -322,7 +342,7 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   if (/\b(?:locked in|you(?:'re| are) booked)\b/i.test(trimmed) && namedClock) return true;
   if (
     /\b(?:is|it's|it is) (?:open|free|available)\b/i.test(trimmed) &&
-    (namedClock || /\btime\b/i.test(trimmed))
+    (namedClock || DEFINITE_TIME_RE.test(trimmed))
   ) {
     return true;
   }
@@ -410,6 +430,18 @@ const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will
 /** True when this turn asks for the calendar by email, not for a slot. */
 export function customerTurnRequestsCalendarEmail(text: string): boolean {
   return CALENDAR_EMAIL_REQUEST_RE.test(text);
+}
+
+/**
+ * True when this turn asks to move an existing booking to a new time
+ * ("I will reschedule", "move my appointment", "change my booking").
+ * Moving a booking is not naming a time: the lead still has to pick the
+ * new one, so a history clock must not name the slot for this turn.
+ */
+const RESCHEDULE_RE =
+  /\breschedule\b|\bre-?book\b|\bmove\s+(?:my|the|our)\s+(?:appointment|booking|meeting|call|session|visit)\b|\bchange\s+(?:my|the)\s+(?:appointment|booking|meeting|time)\b/i;
+export function customerTurnRequestsReschedule(text: string): boolean {
+  return RESCHEDULE_RE.test(text);
 }
 
 /** True when this turn says the customer already holds a booking. A bare
@@ -518,10 +550,14 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   // has the link with no problem reported ("I already got the link"):
   // a history clock must not name the slot for them
   // (lupe/correctness/follow-up-regex-defeats-ack-exemption,
-  // cursor/bugbot link-ack-retriggers-history-clock-guard).
+  // cursor/bugbot link-ack-retriggers-history-clock-guard). A reschedule
+  // intent is not a follow-up either: the lead is abandoning the earlier
+  // ask for a new time, so the old clock must not name the slot (Duane,
+  // "I will reschedule", Nov 2026).
   const followUp =
     BOOKING_FOLLOW_UP_RE.test(current) &&
     !customerTurnRequestsCalendarEmail(current) &&
+    !customerTurnRequestsReschedule(current) &&
     !customerTurnSoftBookingAck(current) &&
     !customerTurnClaimsExistingBooking(current) &&
     !customerTurnAlreadyHasLink(current);
@@ -533,9 +569,10 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   // The reply affirms only because a history clock named the slot, and
   // this turn is still pursuing that booking (a link that will not book,
   // a booking that failed). A history clock never names the slot for a
-  // calendar-email request, an existing-booking claim, or a soft "I will
-  // book later" ack: historyNamed is false for those turns, so the
-  // !affirms(historyNamed) check above already returned false.
+  // calendar-email request, a reschedule intent, an existing-booking
+  // claim, or a soft "I will book later" ack: historyNamed is false for
+  // those turns, so the !affirms(historyNamed) check above already
+  // returned false.
   return followUp;
 }
 

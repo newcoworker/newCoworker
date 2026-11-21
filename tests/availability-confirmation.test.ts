@@ -9,6 +9,7 @@ import {
   customerTurnAlreadyHasLink,
   customerTurnClaimsExistingBooking,
   customerTurnRequestsCalendarEmail,
+  customerTurnRequestsReschedule,
   customerTurnSoftBookingAck,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
@@ -23,6 +24,7 @@ import {
 import {
   customerContextFromMessages,
   mightConfirmTime,
+  ownerTurnPastesSchedule,
   UNVERIFIED_TIME_REPLY as workerReply
 } from "../vps/chat-worker/availability-guard.mjs";
 import {
@@ -1546,5 +1548,258 @@ describe("availability guard scoping (audit stack A)", () => {
     }
     expect(UNVERIFIED_TIME_REPLY).toContain("booking page");
     expect(OWNER_TIME_HANDOFF_REPLY).toContain("booking page");
+  });
+});
+
+describe("calendar-check regression: calendar requests, reschedule intents, owner schedule pastes", () => {
+  const biz = "11111111-1111-4111-8111-111111111111";
+  const LINK = "https://calendly.com/kypads/30min";
+  const OPEN_EVIDENCE = {
+    status: "open" as const,
+    provider: "calendly",
+    timezone: "America/Phoenix",
+    slots: [{ startIso: "2026-11-21T15:00:00-07:00" }]
+  };
+
+  it("hands a calendar request the booking link instead of a denial", () => {
+    // KYP A and A, Nov 2026: "Send me the calendar please" got "I can't
+    // confirm that time" instead of the link. "Pick a time that works
+    // for you" invites the lead to choose; it confirms no specific time.
+    const handover = `Here is the calendar, pick a time that works for you: ${LINK}`;
+    expect(replyNeedsAvailabilityCheck(handover, "Send me the calendar please")).toBe(false);
+    expect(mightConfirmTime(handover, "Send me the calendar please")).toBe(false);
+    expect(
+      confirmationViolates(handover, "Send me the calendar please", [], "America/Phoenix", NOW)
+    ).toBe(false);
+    const applied = applyAvailabilityEvidence({
+      reply: handover,
+      customerText: "Send me the calendar please",
+      evidence: OPEN_EVIDENCE,
+      businessTimezone: "America/Phoenix",
+      now: NOW
+    });
+    expect(applied.rewritten).toBe(false);
+    expect(applied.reply).toBe(handover);
+  });
+
+  it("excludes invitation wording even when it names 'the time'", () => {
+    // NCPO review, Nov 20 2026: "pick the time that works for you"
+    // still counted as a confirmation, because DEFINITE_TIME_RE matches
+    // "the time" and the "works for" branch fires. An invitation to
+    // choose a time names no specific time, in all three copies (edge,
+    // voice-bridge, chat worker). The earlier tests only covered "a time".
+    const handovers = [
+      `Here is the calendar, pick the time that works for you: ${LINK}`,
+      `Choose the time that works for you: ${LINK}`,
+      `Select the time that works for you: ${LINK}`,
+      `You can grab the time that works for you: ${LINK}`,
+      `Let me know the time that works for you: ${LINK}`
+    ];
+    for (const reply of handovers) {
+      expect(replyNeedsAvailabilityCheck(reply, "Send me the calendar please")).toBe(false);
+      expect(replyNeedsAvailabilityCheck(reply, "Hi")).toBe(false);
+      expect(mightConfirmTime(reply, "Send me the calendar please")).toBe(false);
+      expect(mightConfirmTime(reply, "Hi")).toBe(false);
+      expect(
+        confirmationViolates(reply, "Send me the calendar please", [], "America/Phoenix", NOW)
+      ).toBe(false);
+      const applied = applyAvailabilityEvidence({
+        reply,
+        customerText: "Send me the calendar please",
+        evidence: OPEN_EVIDENCE,
+        businessTimezone: "America/Phoenix",
+        now: NOW
+      });
+      expect(applied.rewritten).toBe(false);
+      expect(applied.reply).toBe(reply);
+    }
+    // A definite time subject that is not an invitation still affirms,
+    // and a clock still names the slot even when the reply says "for you".
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for you.", "Send me the calendar for 5pm PST")
+    ).toBe(true);
+    expect(mightConfirmTime("The time works for James.", "hello")).toBe(true);
+    expect(mightConfirmTime("5pm PST works for you.", "Send me the calendar for 5pm PST")).toBe(
+      true
+    );
+  });
+
+  it("runs no calendar lookup for a 'the time' invitation handover", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const handover = `Here is the calendar, pick the time that works for you: ${LINK}`;
+    const calendar = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: handover,
+        customerText: "Send me the calendar please",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(calendar.rewritten).toBe(false);
+    expect(calendar.reply).toBe(handover);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
+  it("lets link-handover phrasings through even with no calendar intent in the turn", () => {
+    // Layer 1 on its own: the bare word "time" is not a named clock.
+    // A definite time subject ("The time works for James") still affirms.
+    const handovers = [
+      `Let me know what time works for you: ${LINK}`,
+      `Book a time that works for you here: ${LINK}`,
+      `Choose a time that works for you: ${LINK}`,
+      `You can grab a time that works for you: ${LINK}`
+    ];
+    for (const reply of handovers) {
+      expect(replyNeedsAvailabilityCheck(reply, "Hi")).toBe(false);
+      expect(mightConfirmTime(reply, "Hi")).toBe(false);
+    }
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm works for James.", "yes")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm PST is available.", "yes")).toBe(true);
+  });
+
+  it("hands a reschedule intent the booking link instead of a denial", () => {
+    // Duane, Nov 2026: "I will reschedule" got "I can't confirm that
+    // time" instead of the link. A reschedule with no clock names no
+    // specific time, so there is nothing to check.
+    const handover = `No problem, here is the link to reschedule. Pick a time that works for you: ${LINK}`;
+    expect(replyNeedsAvailabilityCheck(handover, "I will reschedule")).toBe(false);
+    expect(mightConfirmTime(handover, "I will reschedule")).toBe(false);
+    const applied = applyAvailabilityEvidence({
+      reply: handover,
+      customerText: "I will reschedule",
+      evidence: OPEN_EVIDENCE,
+      businessTimezone: "America/Phoenix",
+      now: NOW
+    });
+    expect(applied.rewritten).toBe(false);
+    expect(applied.reply).toBe(handover);
+  });
+
+  it("still checks a calendar request or reschedule that names a specific time", () => {
+    expect(customerTurnRequestsReschedule("I will reschedule")).toBe(true);
+    expect(customerTurnRequestsReschedule("I need to reschedule")).toBe(true);
+    expect(customerTurnRequestsReschedule("Can we move my appointment?")).toBe(true);
+    expect(customerTurnRequestsReschedule("I want to change my booking")).toBe(true);
+    expect(customerTurnRequestsReschedule("Can I rebook for next week?")).toBe(true);
+    expect(customerTurnRequestsReschedule("I will book")).toBe(false);
+    expect(customerTurnRequestsReschedule("Send me the calendar please")).toBe(false);
+    expect(customerTurnRequestsReschedule("That link will not book.")).toBe(false);
+    // An explicit affirmation still triggers, even in a calendar or
+    // reschedule turn: "That time works" is a real confirmation claim,
+    // and the exemption is about history clocks, not about letting one
+    // through unchecked (audit stack A). The link handover is what
+    // passes through, never the denial.
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works, here is the calendar: https://calendly.com/kypads/30min",
+        "Send me the calendar please"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works, here is the link to reschedule: https://calendly.com/kypads/30min",
+        "I will reschedule"
+      )
+    ).toBe(true);
+    expect(
+      mightConfirmTime(
+        "That time works, here is the calendar: https://calendly.com/kypads/30min",
+        "Send me the calendar please"
+      )
+    ).toBe(true);
+    // A reschedule is not a follow-up: the old clock must not name the
+    // slot for a turn that abandons the earlier ask for a new time.
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/kypads/30min",
+        "Perhaps 5pm PST?\nI need to reschedule, the link didn't work"
+      )
+    ).toBe(false);
+    expect(
+      mightConfirmTime(
+        "Try this direct link instead: https://calendly.com/kypads/30min",
+        "Perhaps 5pm PST?\nI need to reschedule, the link didn't work"
+      )
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Thursday 5pm PST works for you.",
+        "I need to reschedule to Thursday 5pm PST"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for you.", "Send me the calendar for 5pm PST")
+    ).toBe(true);
+  });
+
+  it("runs no calendar lookup for a calendar request or a reschedule intent", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const handover = `Here is the calendar, pick a time that works for you: ${LINK}`;
+    const calendar = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: handover,
+        customerText: "Send me the calendar please",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(calendar.rewritten).toBe(false);
+    expect(calendar.reply).toBe(handover);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+
+    const reschedule = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: `No problem, here is the link to reschedule. Pick a time that works for you: ${LINK}`,
+        customerText: "I will reschedule",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(reschedule.rewritten).toBe(false);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+});
+
+describe("box worker owner paste detector (outage fallback)", () => {
+  // Mirror of the canonical guard's ownerTurnPastesSchedule: the worker
+  // applies it only when the platform cannot answer, so a pasted
+  // schedule is never denied as an unverified time during an outage.
+  // A single window is one specific time, not a paste.
+  it.each([
+    ["a single window", "2-3pm works for Dave", false],
+    ["a single clock", "Tell Dave that 5pm works for him", false],
+    ["a day label naming one time", "Monday 5pm works for Dave", false],
+    ["no clocks at all", "Tell Dave that works for him", false],
+    ["two ranges", "2-3pm and 4-5pm work for Dave", true],
+    ["a range plus another clock", "Ana 2-3pm, Ben 5pm", true],
+    ["a range next to a day label", "Mon: 2-3pm works for Dave", true],
+    ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?", true],
+    [
+      "a multi-line paste",
+      "Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?",
+      true
+    ],
+    [
+      "a multi-line list",
+      "Staff this week:\nMon: Ana 9am, Ben 10am\nTue: Ana 9am, Ben 10am\nAre we covered?",
+      true
+    ]
+  ])("%s", (_label, text, expected) => {
+    expect(ownerTurnPastesSchedule(text)).toBe(expected);
   });
 });

@@ -97,6 +97,7 @@ import { extractEmailSendRequests, fulfillEmailSends } from "./email-tool.mjs";
 import {
   customerContextFromMessages,
   mightConfirmTime,
+  ownerTurnPastesSchedule,
   UNVERIFIED_TIME_REPLY
 } from "./availability-guard.mjs";
 import { maybeBuildGraphDb } from "./graph-db-build.mjs";
@@ -637,12 +638,25 @@ async function resolveOwnerChatCap() {
 /**
  * Ask the platform whether a reply may say a specific time works. Replies
  * that do not agree to a time skip the network. A miss rewrites the reply.
+ * Dashboard owner-chat jobs pass audience "owner": owner chat never fires
+ * the "lead accepted a time" alert, and a pasted staff schedule never
+ * runs the check (JBB Healthcare, Nov 2026). currentTurn is the owner's
+ * current message on its own: the paste detector runs on it, never on
+ * history, and it is also sent to the platform so the canonical guard
+ * does the same. When the platform cannot answer (unconfigured, a
+ * non-2xx, or a fetch failure), an owner paste passes through untouched
+ * instead of being denied as an unverified time.
  */
-async function guardWorkerReply(reply, customerText) {
+async function guardWorkerReply(reply, customerText, audience, currentTurn) {
   if (!mightConfirmTime(reply, customerText)) return reply;
+  const ownerPasteSkip =
+    audience === "owner" &&
+    typeof currentTurn === "string" &&
+    currentTurn.trim().length > 0 &&
+    ownerTurnPastesSchedule(currentTurn);
   if (!VERCEL_BASE_URL || !VERCEL_BEARER) {
     log("warn", "availability_guard_unconfigured", {});
-    return UNVERIFIED_TIME_REPLY;
+    return ownerPasteSkip ? reply : UNVERIFIED_TIME_REPLY;
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), AVAILABILITY_GUARD_TIMEOUT_MS);
@@ -656,7 +670,9 @@ async function guardWorkerReply(reply, customerText) {
       body: JSON.stringify({
         businessId: BUSINESS_ID,
         reply,
-        customerText: customerText || ""
+        customerText: customerText || "",
+        ...(currentTurn ? { currentTurnText: currentTurn } : {}),
+        ...(audience ? { audience } : {})
       }),
       signal: ctl.signal
     });
@@ -667,14 +683,15 @@ async function guardWorkerReply(reply, customerText) {
       } catch {
         /* the body is unused */
       }
-      return UNVERIFIED_TIME_REPLY;
+      return ownerPasteSkip ? reply : UNVERIFIED_TIME_REPLY;
     }
     const payload = await res.json();
     const next = payload?.data?.reply;
-    return typeof next === "string" ? next : UNVERIFIED_TIME_REPLY;
+    if (typeof next === "string") return next;
+    return ownerPasteSkip ? reply : UNVERIFIED_TIME_REPLY;
   } catch (err) {
     log("warn", "availability_guard_failed", { error: err?.message || String(err) });
-    return UNVERIFIED_TIME_REPLY;
+    return ownerPasteSkip ? reply : UNVERIFIED_TIME_REPLY;
   } finally {
     clearTimeout(timer);
   }
@@ -1127,7 +1144,9 @@ async function processJob(job) {
     });
     const finalContent = await guardWorkerReply(
       emailOutcome.content,
-      customerContextFromMessages(job.input_messages)
+      customerContextFromMessages(job.input_messages),
+      "owner",
+      extractLatestOwnerMessage(job.input_messages)
     );
 
     // Insert the assistant reply FIRST. Owner-rule persistence happens only
