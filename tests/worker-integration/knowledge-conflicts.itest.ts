@@ -114,11 +114,13 @@ describe("knowledge_conflicts table", () => {
     });
     expect(insErr).toBeNull();
 
+    // RLS is on with no policy for anon, so the Data API returns 42501
+    // (permission denied), not an empty result. That is the proof.
     const { data, error } = await anonClient()
       .from("knowledge_conflicts")
       .select("id")
       .eq("business_id", biz);
-    expect(error).toBeNull();
-    expect(data).toHaveLength(0);
+    expect(error?.code).toBe("42501");
+    expect(data).toBeNull();
   });
 });
