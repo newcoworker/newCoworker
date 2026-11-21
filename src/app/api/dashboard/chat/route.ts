@@ -1246,6 +1246,14 @@ export async function handleDashboardChatPost(
           rowboatConversationId: hasContinuation ? thread.rowboat_conversation_id : null,
           rowboatState: hasContinuation ? thread.rowboat_state ?? null : null,
           holdForPlatform: true,
+          // Fail-closed role snapshot for the worker fallback: if this
+          // held job is later released to the VPS worker, the Rowboat
+          // tool webhook re-checks this bit before allowing a dashboard
+          // edit/undo (PR #2302 rework round 1). The bit is the inline
+          // path's own manage_aiflows bar, computed from callerRole
+          // above, so a staff-initiated turn can never edit through the
+          // fallback what inline would refuse.
+          canManageAiflows,
           // A later worker handoff keeps this token. The finish trigger
           // releases it when that job reaches done or error. Success, a
           // budget miss, and a thrown turn release from the detached runner.
@@ -1345,6 +1353,10 @@ export async function handleDashboardChatPost(
         ? thread.rowboat_conversation_id
         : null,
       rowboatState: hasContinuation ? thread.rowboat_state ?? null : null,
+      // Same fail-closed role snapshot as the held-job enqueue above:
+      // the Rowboat tool webhook re-checks this bit before allowing a
+      // dashboard edit/undo on this turn.
+      canManageAiflows,
       // The worker still owns this turn after the HTTP response. The
       // job-finish trigger releases the lease when status becomes done or
       // error. The finally below must not release, or a second send could

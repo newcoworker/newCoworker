@@ -5,6 +5,7 @@ import { NextResponse } from "next/server";
 import { resolveRowboatWebhookClaims } from "@/lib/rowboat/webhook-jwt";
 import { resolveBusinessIdForRowboatProject } from "@/lib/db/vps-gateway-tokens";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
+import { inFlightChatJobAllowsFlowEdits } from "@/lib/db/dashboard-chat-jobs";
 import {
   createSignupPaymentLink,
   findUnpaidSignupByContact
@@ -1137,6 +1138,23 @@ const EDIT_TOOL_DISABLED_MESSAGE =
   "and that they can make the change directly at /dashboard/aiflows or turn " +
   "the toggle back on.";
 
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * turn's initiator may not use it. Same honest shape as the toggle-off
+ * refusal (the edit did not go through, was not applied, next step),
+ * with the real reason instead: the inline path offers these tools only
+ * when editAiflowEnabled && canManageAiflows, and the dashboard chat
+ * job for this turn was started by a teammate without the
+ * manage_aiflows role. Never a "platform limitation": the role bar is
+ * the same one /api/aiflows/[id] enforces.
+ */
+const EDIT_TOOL_ROLE_MESSAGE =
+  "The edit did not go through and was not applied: editing automations " +
+  "from dashboard chat needs a manager or owner role, and this chat was " +
+  "started by a teammate without that access. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or " +
+  "ask a manager or the owner to make it.";
+
 export async function POST(request: Request) {
   const jwt = request.headers.get("x-signature-jwt") ?? "";
   const claims = await resolveRowboatWebhookClaims(jwt);
@@ -1204,6 +1222,31 @@ export async function POST(request: Request) {
           ? EDIT_TOOL_DISABLED_MESSAGE
           : "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
     });
+  }
+
+  // Role bar for the two dashboard edit tools (PR #2302 rework round 1):
+  // the toggle above is only half the inline gate. Inline offers
+  // edit_aiflow / undo_aiflow_edit only when editAiflowEnabled &&
+  // canManageAiflows, so the worker path must refuse a turn whose
+  // initiating caller lacks manage_aiflows, even with the toggle on.
+  // The bit lives on the in-flight dashboard chat job (snapshotted at
+  // enqueue from callerRole); the webhook carries no caller identity and
+  // no job id, so the lookup resolves the live job by business. Fail
+  // closed: no job, a NULL bit, or an ambiguous lookup all refuse.
+  // Toggle-off still refuses above, before this check runs.
+  if (name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit") {
+    const allowed = await inFlightChatJobAllowsFlowEdits(businessId);
+    if (!allowed) {
+      logger.info("rowboat/tool-call: edit tool refused, initiator lacks manage_aiflows", {
+        businessId,
+        tool: name
+      });
+      return NextResponse.json({
+        ok: false,
+        detail: "tool_disabled",
+        message: EDIT_TOOL_ROLE_MESSAGE
+      });
+    }
   }
 
   try {

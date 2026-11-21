@@ -15,6 +15,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { logger } from "@/lib/logger";
 import type { DashboardChatRole } from "@/lib/db/dashboard-chat";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -63,6 +64,16 @@ export type DashboardChatJobRow = {
    * this is null (only for rows written before this shape existed).
    */
   stateless_input_messages: DashboardChatJobInputMessage[] | null;
+  /**
+   * Fail-closed snapshot of the initiating caller's manage_aiflows role
+   * bar, computed at enqueue from callerRole (PR #2302 rework round 1).
+   * /api/rowboat/tool-call allows dashboard_edit_aiflow and
+   * dashboard_undo_aiflow_edit only when the in-flight job for the
+   * business carries true. NULL (rows written before the migration, or
+   * an insert that omits it) means not permitted. Deliberately NOT
+   * exposed to the browser in serializeChatJobStatus.
+   */
+  can_manage_aiflows: boolean | null;
   rowboat_conversation_id: string | null;
   /**
    * Rowboat client-carried state for the first attempt. Null on fresh
@@ -138,6 +149,15 @@ export async function insertChatJob(
      * holds a lease. The column is left out of the insert otherwise.
      */
     turnLeaseToken?: string | null;
+    /**
+     * Fail-closed snapshot of the initiating caller's manage_aiflows
+     * role bar, computed at enqueue from callerRole. Omitted from the
+     * insert unless the caller passes it, so a database that does not
+     * have the column yet still accepts the row (same pattern as
+     * turnLeaseToken). A row without it reads NULL, which the
+     * /api/rowboat/tool-call gate treats as not permitted.
+     */
+    canManageAiflows?: boolean;
   },
   client?: SupabaseClient
 ): Promise<DashboardChatJobRow> {
@@ -164,7 +184,12 @@ export async function insertChatJob(
         : {}),
       // Only when the caller holds a lease. Sending the column before that
       // migration is applied makes the insert fail.
-      ...(args.turnLeaseToken ? { turn_lease_token: args.turnLeaseToken } : {})
+      ...(args.turnLeaseToken ? { turn_lease_token: args.turnLeaseToken } : {}),
+      // Only when the caller computed the role bar. Sending the column
+      // before that migration is applied makes the insert fail.
+      ...(args.canManageAiflows !== undefined
+        ? { can_manage_aiflows: args.canManageAiflows }
+        : {})
     })
     .select("*")
     .single();
@@ -232,6 +257,67 @@ export async function getInFlightChatJobForThread(
     .maybeSingle();
   if (error) throw new Error(`getInFlightChatJobForThread: ${error.message}`);
   return (data as DashboardChatJobRow | null) ?? null;
+}
+
+/**
+ * Fail-closed role gate for the Rowboat worker path (PR #2302 rework
+ * round 1). The Rowboat tool webhook carries no caller identity and no
+ * job id, so the only way /api/rowboat/tool-call can know who started
+ * the turn is the in-flight job row: the worker claims it (status
+ * processing, claimed_at = now) before it calls Rowboat, and the tool
+ * call lands while that claim is live.
+ *
+ * Returns true ONLY when exactly one fresh processing job for the
+ * business exists and it carries can_manage_aiflows = true. Everything
+ * else fails closed:
+ *   - no in-flight job (a tool call with no turn behind it),
+ *   - a NULL bit (pre-migration row, or an insert that omitted it),
+ *   - a false bit (staff-initiated turn),
+ *   - more than one worker-claimed job (two threads in flight: the
+ *     caller cannot be attributed to one of them),
+ *   - a stale claim (the worker is gone; a live turn re-claims),
+ *   - a read error (a DB blip must not open the gate).
+ *
+ * Platform-held inline jobs (claimed_by "vercel-inline") never produce
+ * a webhook tool call, the inline path edits through the core directly,
+ * so they are excluded from the count instead of making a worker turn
+ * ambiguous.
+ */
+export async function inFlightChatJobAllowsFlowEdits(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const freshSince = new Date(Date.now() - IN_FLIGHT_CHAT_JOB_MAX_AGE_MS).toISOString();
+  let rows: Array<{ can_manage_aiflows: boolean | null }> | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("can_manage_aiflows")
+      .eq("business_id", businessId)
+      .eq("status", "processing")
+      // Platform-held inline jobs never produce a webhook tool call, so
+      // they are excluded here rather than in code: with the limit(2)
+      // below, an inline row must not crowd out a second worker row and
+      // hide the ambiguity. Processing rows always carry a claimed_by
+      // (claim_chat_job sets it, the inline hold sets it), so the neq
+      // drops no worker row.
+      .neq("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY)
+      .gte("claimed_at", freshSince)
+      .order("claimed_at", { ascending: false })
+      .limit(2);
+    if (error) throw new Error(error.message);
+    rows = (data as Array<{ can_manage_aiflows: boolean | null }> | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate lookup failed, refusing (fail closed)", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+  const workerJobs = rows ?? [];
+  if (workerJobs.length !== 1) return false;
+  return workerJobs[0].can_manage_aiflows === true;
 }
 
 /**

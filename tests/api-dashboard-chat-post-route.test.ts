@@ -614,6 +614,67 @@ describe("POST /api/dashboard/chat, two input variants for the worker (stateless
     expect(inputMessages.some((m) => m.role === "assistant")).toBe(false);
     expect((statelessInputMessages ?? []).some((m) => m.role === "assistant")).toBe(false);
   });
+
+  it("snapshots the caller's manage_aiflows bar onto the job, so the worker fallback enforces the same bar as inline", async () => {
+    // Default role is owner: the job carries true, and the Rowboat tool
+    // webhook will allow a dashboard edit/undo on this turn.
+    await POST(jsonRequest({ businessId: BIZ, message: "change my lead alert wording" }));
+    expect(vi.mocked(insertChatJob).mock.calls[0][0].canManageAiflows).toBe(true);
+
+    // Staff (operate_messages only): the job carries false, so the
+    // webhook refuses an edit/undo even with the toggle on.
+    vi.mocked(getBusinessRoleForEmail).mockResolvedValueOnce("staff" as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "change my lead alert wording" }));
+    expect(vi.mocked(insertChatJob).mock.calls[1][0].canManageAiflows).toBe(false);
+
+    // Manager: same bar as the owner on this capability.
+    vi.mocked(getBusinessRoleForEmail).mockResolvedValueOnce("manager" as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "change my lead alert wording" }));
+    expect(vi.mocked(insertChatJob).mock.calls[2][0].canManageAiflows).toBe(true);
+
+    // Unresolved role (stranger, or an admin with no view-as pin): fails
+    // closed, the turn can never edit through the fallback.
+    vi.mocked(getBusinessRoleForEmail).mockResolvedValueOnce(null as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "change my lead alert wording" }));
+    expect(vi.mocked(insertChatJob).mock.calls[3][0].canManageAiflows).toBe(false);
+
+    // A role lookup failure fails CLOSED, never the turn.
+    vi.mocked(getBusinessRoleForEmail).mockRejectedValueOnce(new Error("db down"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hello" }));
+    expect(res.status).toBe(200);
+    expect(vi.mocked(insertChatJob).mock.calls[4][0].canManageAiflows).toBe(false);
+  });
+
+  it("caps a transcript over 12k characters on the worker stateless variant, oldest turns drop first", async () => {
+    // 30 turns of ~700 chars each: ~21k raw, far over the 12k worker
+    // budget. The stateless variant must keep the newest turns and drop
+    // the oldest, never balloon CPU prefill on the local model.
+    const history: Array<{ role: "user" | "assistant"; content: string }> = [];
+    for (let i = 0; i < 30; i++) {
+      history.push({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `msg${i}-${"y".repeat(695)}`
+      });
+    }
+    vi.mocked(listMessages).mockResolvedValueOnce(history as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "go ahead with the change" }));
+    const callArgs = vi.mocked(insertChatJob).mock.calls[0][0];
+    const statelessBlock = (callArgs.statelessInputMessages ?? []).find(
+      (m) => m.role === "system" && m.content.includes("Recent conversation context")
+    );
+    expect(statelessBlock).toBeDefined();
+    // 12k budget plus the fixed header and one final-line slack.
+    expect(statelessBlock!.content.length).toBeLessThanOrEqual(13_000);
+    expect(statelessBlock!.content).toContain("msg29-");
+    expect(statelessBlock!.content).not.toContain("msg0-");
+    // The bounded primary variant still carries only the last 8.
+    const primaryBlock = callArgs.inputMessages.find(
+      (m) => m.role === "system" && m.content.includes("Recent conversation context")
+    );
+    expect(primaryBlock).toBeDefined();
+    expect(primaryBlock!.content).toContain("msg29-");
+    expect(primaryBlock!.content).not.toContain("msg21-");
+  });
 });
 
 describe("POST /api/dashboard/chat, email tool preamble (Settings → Coworker tools)", () => {
@@ -830,6 +891,21 @@ describe("POST /api/dashboard/chat, worker preamble names the tools the fallback
       expect(preamble).toContain("did not go through and was not applied");
       expect(preamble).toContain("Never call it a platform limitation");
     }
+  });
+
+  it("the worker preamble never offers create_aiflow: the seed declares no create tool on this path", async () => {
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const callArgs = vi.mocked(insertChatJob).mock.calls[0][0];
+    for (const variant of [callArgs.inputMessages, callArgs.statelessInputMessages!]) {
+      const preamble = variant[0].content;
+      expect(preamble).not.toContain("create_aiflow");
+      // The automations paragraph still points at the dashboard editor.
+      expect(preamble).toContain("point them to /dashboard/aiflows");
+    }
+    // The inline preamble keeps offering it: the inline path DOES declare
+    // the draft-first create_aiflow tool.
+    const { OWNER_PREAMBLE } = await import("@/lib/owner-surfaces/preambles");
+    expect(OWNER_PREAMBLE).toContain("if you have the create_aiflow tool");
   });
 });
 
