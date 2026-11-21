@@ -200,6 +200,27 @@ describe("runWebchatGeminiTurn", () => {
     });
   });
 
+  it("sends the handoff line on an over-cap local turn with no session: fail open, no dedupe possible", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      }))
+    });
+    const res = await runWebchatGeminiTurn(ARGS, deps);
+    expect(res.reply).toBe(LOCAL_HANDOFF_LINE);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      sessionId: "",
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
+  });
+
   it("sends nothing on the second over-cap local turn in the same session and period, alert still fires", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
