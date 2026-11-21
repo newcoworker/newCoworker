@@ -291,6 +291,27 @@ describe("processMessengerJobs", () => {
     );
   });
 
+  it("defaults to the pause reason when the engine suppresses without naming a reason", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_paused",
+      "over_cap_behavior_pause",
+      "2026-07-15T20:05:00Z"
+    );
+  });
+
   it("does not generate or send a reply when Messenger auto-reply is off", async () => {
     const deps = makeDeps({
       resolveSendAccount: vi.fn(async () => ({ token: "page-tok", dmAutoReplyEnabled: false }))
