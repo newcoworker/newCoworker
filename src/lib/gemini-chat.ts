@@ -30,17 +30,7 @@ import {
 export type GeminiFunctionDeclaration = {
   name: string;
   description: string;
-  /**
-   * Omitted for tools that take no arguments. An empty
-   * `parameters: { type: "object", properties: {} }` must never be sent:
-   * Gemini's backend compiles the empty object into an internal
-   * `__schema0` definition, and the follow-up request echoing the
-   * functionResponse then 400s ("The referenced name `#/$defs/__schema0`
-   * in function_response.response does not match to a display_name in the
-   * function_response.parts"), failing the whole inline turn. Zero-arg
-   * tools omit this field entirely.
-   */
-  parameters?: {
+  parameters: {
     type: "object";
     properties: Record<string, unknown>;
     required?: string[];

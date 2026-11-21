@@ -540,9 +540,7 @@ const LIST_AIFLOWS_DECLARATION: GeminiFunctionDeclaration = {
   name: "list_aiflows",
   description:
     "List this business's AiFlow automations (id, name, enabled, what starts them). Use it to check whether an automation already exists for what the owner is asking, when one matches, OFFER it as an option alongside doing the action directly, and let the owner choose.",
-  // No `parameters`: this tool takes no arguments, and an empty
-  // `properties: {}` object makes Gemini 400 the follow-up turn (see
-  // GeminiFunctionDeclaration in gemini-chat.ts).
+  parameters: { type: "object", properties: {}, required: [] }
 };
 
 const RUN_AIFLOW_DECLARATION: GeminiFunctionDeclaration = {
@@ -800,9 +798,7 @@ const CT_LIST_DECLARATION: GeminiFunctionDeclaration = {
   name: "custom_table_list",
   description:
     "List the tables the owner built themselves (the Tables page), with each table's columns, what kind of value each column holds, its choices when it is a choice column, and how many rows it has. Call this FIRST, before any other custom_table tool, so you use real table and column names instead of guessing at them.",
-  // No `parameters`: this tool takes no arguments, and an empty
-  // `properties: {}` object makes Gemini 400 the follow-up turn (see
-  // GeminiFunctionDeclaration in gemini-chat.ts).
+  parameters: { type: "object", properties: {}, required: [] }
 };
 
 const CT_FIND_ROWS_DECLARATION: GeminiFunctionDeclaration = {
