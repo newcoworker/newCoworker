@@ -653,8 +653,13 @@ How it works, platform-level (not per-flow steps):
 - **Sweep.** `portal-update-sweep` runs every 15 minutes (pg_cron -> Edge
   bridge -> `POST /api/internal/portal-update-sweep`), claims due rows for
   flag-enabled businesses only, and posts through the tenant's render
-  sidecar with the same `browse_action` path intake uses. Flag-off rows
-  stay pending until the flag flips on.
+  sidecar with the same `browse_action` path intake uses. Flag-off
+  businesses queue nothing at all. Rows stuck in processing for 15
+  minutes or more are reclaimed by the next pass, and each pass has a
+  120-second budget (a render may take 90 seconds, so the pass stops
+  before the 150-second route ceiling). When several pending updates
+  exist for the same contact and partner, only the latest posts and the
+  older ones are marked superseded.
 - **Tags in the same transition.** Entering nurture adds "Nurture" and
   removes "Needs Follow Up"; ended/converted removes "Needs Follow Up".
   Lifecycle stage tags are platform-owned and never touched. The removal
@@ -678,11 +683,21 @@ following up" after ended or nurture:
 | active / paused | yes | We are in contact -> is open to working with me | Following up by call and text. |
 | nurture | no | No interaction yet -> I am still trying to contact | Not reached yet. Moving to a monthly check-in; next one about <date>. |
 | nurture | yes | We are in contact -> is open to working with me | Moving to a monthly check-in; next one about <date>. |
-| ended | yes | We are in contact -> does not want to work with me | The client asked us to stop following up. |
-| ended | no | No longer working this referral | Our follow-up sequence ended without reaching the client. |
+| ended, not interested or opted out | - | We are in contact -> does not want to work with me | The client asked us to stop following up. |
+| ended, owner-stopped (tag removed or never auto) | - | no write | Skipped as owner_stopped. |
+| ended, no channel | - | No longer working this referral | No phone or email on file, so there was no way to reach the client. |
+| ended, other reason | yes | We are in contact -> does not want to work with me | The client asked us to stop following up. |
+| ended, other reason | no | No longer working this referral | Our follow-up sequence ended without reaching the client. |
 | converted, booked | yes | We are in contact -> I have an appointment with | Booked an appointment with the client. |
 | converted, listed | - | Listing / showing properties | The client listed a property. |
 | converted, claimed | yes | We are in contact -> is open to working with me | The referral was claimed by the team and we are following up directly. |
+| converted, custom stop tag | yes | We are in contact -> is open to working with me | The lead was tagged "<tag>" and we are following up directly. |
+
+A ReferralExchange row only posts to referralexchange.com or
+realestateagents.com; any other host (for example a Clever URL saved
+under the RE label) skips as host_mismatch. Reached is a sticky flag on
+the run: any reply, any answered or transferred call, or any real reply
+in the lead's reply var sets it, and it stays set.
 
 Nurture rows also set the RE reminder to the next touch date (9:00 AM).
 HomeLight and Clever have no adapter yet; their rows plan as
@@ -693,7 +708,7 @@ Change" fallback) when its adapter lands.
   default. Enabling Amy is a manual post-merge step, not part of the PR
   that ships this.
 - **Digest.** `/dashboard/aiflows/portal-updates` lists pending, failed,
-  skipped, and dry-run rows for the active business, with the flag state
+  skipped, superseded, and dry-run rows for the active business, with the flag state
   and per-status counts. Dry-run rows record the planned actions without
   submitting or tagging.
 - **Code.** `supabase/functions/_shared/portal_updates.ts` (plan, enqueue,

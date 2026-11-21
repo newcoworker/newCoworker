@@ -105,6 +105,60 @@ describe("portal status write-back tables", () => {
     expect(other.error).toBeNull();
   });
 
+  it("stores a custom stop tag and a superseded status", async () => {
+    const biz = await seedBusiness(db, "Portal stop tag");
+    const runId = randomUUID();
+    const tagged = await db.from("portal_updates").insert({
+      business_id: biz,
+      run_id: runId,
+      flow_id: randomUUID(),
+      partner: "referral_exchange",
+      state: "converted",
+      reason: "converted",
+      conversion_kind: "claimed",
+      reached: true,
+      first_name: "Jim",
+      lead_phone: "+14805551234",
+      lead_email: "jim@example.com",
+      idempotency_key: `${runId}:converted:referral_exchange`,
+      status: "pending",
+      attempts: 0,
+      dry_run: false,
+      stop_tag: "Sold"
+    });
+    expect(tagged.error).toBeNull();
+
+    const superseded = await db.from("portal_updates").insert({
+      business_id: biz,
+      run_id: runId,
+      flow_id: randomUUID(),
+      partner: "referral_exchange",
+      state: "nurture",
+      reason: "paused",
+      reached: false,
+      first_name: "Jim",
+      lead_phone: "+14805551234",
+      lead_email: "jim@example.com",
+      idempotency_key: `${runId}:nurture:referral_exchange`,
+      status: "superseded",
+      last_error: "superseded",
+      attempts: 0,
+      dry_run: false
+    });
+    expect(superseded.error).toBeNull();
+
+    const { data, error } = await db
+      .from("portal_updates")
+      .select("stop_tag, status")
+      .eq("business_id", biz)
+      .order("created_at", { ascending: true });
+    expect(error).toBeNull();
+    expect(data).toEqual([
+      { stop_tag: "Sold", status: "pending" },
+      { stop_tag: null, status: "superseded" }
+    ]);
+  });
+
   it("defaults the write-back flag off for a new business", async () => {
     const biz = await seedBusiness(db, "Portal flag");
     const { error: insErr } = await db.from("business_configs").insert({

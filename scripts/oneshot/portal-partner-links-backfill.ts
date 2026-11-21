@@ -27,6 +27,12 @@
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --since 2026-08-22
  *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --business-id <uuid>
+ *   npx tsx scripts/oneshot/portal-partner-links-backfill.ts --apply --limit 100
+ *
+ * The phone list is capped (default 500, --limit overrides): the Nov 20
+ * audit counted 71 seller/both leads, so 500 bounds a bad run while
+ * leaving headroom. Rows past the cap are reported as over_limit and
+ * nothing past it is written.
  *
  * Exit codes: 0 done / dry-run, 1 Supabase error, 2 bad env or shape.
  */
@@ -46,6 +52,8 @@ const FLOW_NAME = "ReferralExchange Lead";
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 1000;
+/** Cap on the phone list this run writes; the audit counted 71. */
+const DEFAULT_PHONE_LIMIT = 500;
 
 function requireEnv(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback ?? "";
@@ -114,6 +122,12 @@ async function main(): Promise<void> {
   const businessId = argValue("business-id", DEFAULT_BUSINESS_ID);
   const since =
     argValue("since", "") || new Date(Date.now() - NINETY_DAYS_MS).toISOString();
+  const phoneLimitRaw = argValue("limit", String(DEFAULT_PHONE_LIMIT));
+  const phoneLimit = Number(phoneLimitRaw);
+  if (!Number.isInteger(phoneLimit) || phoneLimit < 1) {
+    console.error(`--limit must be a positive integer, got "${phoneLimitRaw}"`);
+    process.exit(2);
+  }
 
   const db = createClient(
     requireEnv("NEXT_PUBLIC_SUPABASE_URL", process.env.SUPABASE_URL),
@@ -144,7 +158,7 @@ async function main(): Promise<void> {
     page += 1;
   }
 
-  const plan = planPartnerLinkBackfill(rows);
+  const plan = planPartnerLinkBackfill(rows, { limit: phoneLimit });
   const skippedByReason = new Map<string, number>();
   for (const s of plan.skipped) {
     skippedByReason.set(s.reason, (skippedByReason.get(s.reason) ?? 0) + 1);
@@ -153,7 +167,10 @@ async function main(): Promise<void> {
   console.log(
     `\n"${FLOW_NAME}" runs since ${since}: ${rows.length} read, ` +
       `${plan.links.length} links to write, ${plan.skipped.length} skipped ` +
-      `(${[...skippedByReason.entries()].map(([r, n]) => `${r}: ${n}`).join(", ") || "none"}).`
+      `(${[...skippedByReason.entries()].map(([r, n]) => `${r}: ${n}`).join(", ") || "none"}).` +
+      (phoneLimit < Number.POSITIVE_INFINITY && plan.links.length >= phoneLimit
+        ? ` Phone-list limit ${phoneLimit} reached; the rest are over_limit.`
+        : "")
   );
   for (const link of plan.links) {
     console.log(`  ${link.contactKey} -> ${link.leadUrl}`);
@@ -195,6 +212,7 @@ async function main(): Promise<void> {
     details: {
       flow_id: flowId,
       since,
+      phone_limit: phoneLimit,
       runs_read: rows.length,
       links_planned: plan.links.length,
       links_written: written,

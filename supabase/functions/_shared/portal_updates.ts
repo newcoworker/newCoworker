@@ -47,6 +47,7 @@ import {
   renderErrorKind
 } from "./ai_flows/browse.ts";
 import type { BrowseActionItem } from "./ai_flows/types.ts";
+import { NO_REPLY_SENTINEL } from "./ai_flows/steps.ts";
 import { applyGoalEvent } from "./ai_flows/goal_events.ts";
 import {
   contactEventTriggerMatches,
@@ -77,7 +78,21 @@ export type PortalUpdateStatus =
   | "posted"
   | "skipped"
   | "failed"
-  | "dry_run";
+  | "dry_run"
+  | "superseded";
+
+/** Run var holding the sticky reached flag, once any wake sees the lead. */
+export const PORTAL_REACHED_VAR = "__portal_reached";
+/** Minutes a row may sit in processing before the next sweep reclaims it. */
+export const PORTAL_PROCESSING_STALE_MS = 15 * 60_000;
+/**
+ * Wall-clock budget for one sweep pass. The Next.js route caps at 150s
+ * (maxDuration) under the 280s cron limit, so 120s leaves room for the
+ * route overhead and the owner alerts after the last row.
+ */
+export const PORTAL_SWEEP_BUDGET_MS = 120_000;
+/** Hosts a ReferralExchange lead page may live on (RE + its consumer brand). */
+export const RE_ALLOWED_HOSTS = ["referralexchange.com", "realestateagents.com"] as const;
 
 /** The cadence tag that enrolls a lead, and the one it replaces in nurture. */
 export const NEEDS_FOLLOW_UP_TAG = "Needs Follow Up";
@@ -161,6 +176,63 @@ export function portalRetryDelayMs(attempts: number): number {
   return Math.min(5 * 60_000 * Math.max(1, attempts), 60 * 60_000);
 }
 
+/** Whether a run already stamped the sticky reached flag. */
+export function readPortalReachedFlag(vars: Record<string, unknown>): boolean {
+  return vars[PORTAL_REACHED_VAR] === "1";
+}
+
+/** Stamp the sticky reached flag on the run's vars; it rides every persist. */
+export function stampPortalReachedFlag(vars: Record<string, unknown>): void {
+  vars[PORTAL_REACHED_VAR] = "1";
+}
+
+/**
+ * Whether this wake sees the lead as reached: any reply, any answered or
+ * transferred call, or any wait_for_reply saveAs var holding a real reply
+ * (anything but the "no_reply" sentinel). Read alongside the persisted
+ * flag, never instead of it: the flag is what survives the anchor moving
+ * or a later call overwriting call_outcome.
+ */
+export function portalReachedEvidence(input: {
+  humanReplied: boolean;
+  booked: boolean;
+  callOutcome: string | null | undefined;
+  vars: Record<string, unknown>;
+  replyVarNames: string[];
+}): boolean {
+  if (input.humanReplied || input.booked) return true;
+  if (input.callOutcome === "answered" || input.callOutcome === "transferred") {
+    return true;
+  }
+  for (const name of input.replyVarNames) {
+    const value = input.vars[name];
+    if (typeof value !== "string") continue;
+    const text = value.trim();
+    if (text && text !== NO_REPLY_SENTINEL) return true;
+  }
+  return false;
+}
+
+/**
+ * wait_for_reply saveAs vars to check for a lead reply, from the flow's
+ * flattened steps. Always includes the two conventional names: the
+ * cadence flow saves its reply as "lead_reply", and a wait step without
+ * an explicit saveAs writes "reply_text" (steps.ts default).
+ */
+export function portalReplyVarNames(
+  flatSteps: Array<{ step: { type?: unknown; saveAs?: unknown } }>
+): string[] {
+  const names = new Set<string>(["lead_reply", "reply_text"]);
+  for (const entry of flatSteps) {
+    if (entry.step.type !== "wait_for_reply") continue;
+    const saveAs = entry.step.saveAs;
+    names.add(
+      typeof saveAs === "string" && saveAs.trim() ? saveAs.trim() : "reply_text"
+    );
+  }
+  return [...names];
+}
+
 /** What the adapter planned, or why it refused to plan. */
 export type PortalPlan =
   | {
@@ -190,7 +262,24 @@ export type PortalPlanInput = {
   /** ISO timestamp of the next touch, for the nurture note and reminder. */
   nextTouchAt: string | null;
   conversionKind?: PortalConversionKind;
+  /**
+   * Nurture stop tag that converted the run, when it is not Booked or
+   * Listed (a custom goal tag such as "Sold"). Named in the note so the
+   * portal never reads "claimed by the team" for a tag conversion.
+   */
+  stopTag?: string;
 };
+
+/** True when a lead URL is a ReferralExchange page we may post to. */
+export function isReferralExchangeLeadUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return RE_ALLOWED_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+}
 
 /** Dispatch to the per-partner adapter. Only RE is built; the rest refuse. */
 export function planPortalUpdate(input: PortalPlanInput): PortalPlan {
@@ -232,12 +321,37 @@ export function planReferralExchangeUpdate(input: PortalPlanInput): PortalPlan {
     } else if (input.conversionKind === "claimed") {
       parentLabel = RE_PARENT_IN_CONTACT;
       subFragment = RE_SUB_OPEN;
-      note = "The referral was claimed by the team and we are following up directly.";
+      // A custom stop tag converted the run, not a team claim: name the
+      // tag so the portal does not read "claimed by the team" for it.
+      const stopTag = (input.stopTag ?? "").trim();
+      note = stopTag
+        ? `The lead was tagged "${stopTag}" and we are following up directly.`
+        : "The referral was claimed by the team and we are following up directly.";
     } else {
       return { supported: false, reason: "conversion_kind_missing" };
     }
   } else if (input.state === "ended") {
-    if (input.reached) {
+    // Ended maps by reason, not by reached alone: a refusal or an opt-out
+    // is a "does not want" even when the reach evidence is thin, an
+    // owner stop writes nothing, and no channel means no way to reach
+    // them at all. Any other ended reason keeps the reached-based map.
+    if (input.reason === "not_interested" || input.reason === "opted_out") {
+      parentLabel = RE_PARENT_IN_CONTACT;
+      subFragment = RE_SUB_DOES_NOT_WANT;
+      note = "The client asked us to stop following up.";
+    } else if (
+      input.reason === "never_auto_follow_up" ||
+      input.reason === "nurture_tag_removed"
+    ) {
+      // Owner-stopped: the owner ended nurture (tag removed, or the
+      // contact was never auto-followed). No portal write, and the skip
+      // reason says so; the row's own reason keeps which one it was.
+      return { supported: false, reason: "owner_stopped" };
+    } else if (input.reason === "no_channel") {
+      parentLabel = RE_PARENT_NO_LONGER;
+      subFragment = null;
+      note = "No phone or email on file, so there was no way to reach the client.";
+    } else if (input.reached) {
       parentLabel = RE_PARENT_IN_CONTACT;
       subFragment = RE_SUB_DOES_NOT_WANT;
       note = "The client asked us to stop following up.";
@@ -437,6 +551,8 @@ export type PortalUpdateRow = {
   state: PortalState;
   reason: string | null;
   conversion_kind: PortalConversionKind | null;
+  /** Nurture stop tag that converted the run, when it is not Booked/Listed. */
+  stop_tag: string | null;
   reached: boolean;
   first_name: string | null;
   next_touch_at: string | null;
@@ -491,6 +607,7 @@ function asPortalRow(raw: unknown): PortalUpdateRow | null {
       r.conversion_kind === "claimed"
         ? r.conversion_kind
         : null,
+    stop_tag: typeof r.stop_tag === "string" ? r.stop_tag : null,
     reached: r.reached === true,
     first_name: typeof r.first_name === "string" ? r.first_name : null,
     next_touch_at: typeof r.next_touch_at === "string" ? r.next_touch_at : null,
@@ -504,7 +621,8 @@ function asPortalRow(raw: unknown): PortalUpdateRow | null {
       r.status === "posted" ||
       r.status === "skipped" ||
       r.status === "failed" ||
-      r.status === "dry_run"
+      r.status === "dry_run" ||
+      r.status === "superseded"
         ? r.status
         : "pending",
     attempts: typeof r.attempts === "number" ? r.attempts : 0,
@@ -569,6 +687,31 @@ export async function portalWritebackEnabled(
   } catch (e) {
     console.error("portal_writeback_enabled threw", e);
     return false;
+  }
+}
+
+/** The businesses with the write-back flag on; a read error means none. */
+export async function portalWritebackEnabledBusinessIds(
+  supabase: AnyClient
+): Promise<Set<string>> {
+  try {
+    const { data, error } = await supabase
+      .from("business_configs")
+      .select("business_id")
+      .eq("portal_status_writeback_enabled", true);
+    if (error) {
+      console.error("portal_writeback_enabled_businesses read", error);
+      return new Set();
+    }
+    const ids = new Set<string>();
+    for (const row of Array.isArray(data) ? data : []) {
+      const id = (row as { business_id?: unknown }).business_id;
+      if (typeof id === "string" && id) ids.add(id);
+    }
+    return ids;
+  } catch (e) {
+    console.error("portal_writeback_enabled_businesses threw", e);
+    return new Set();
   }
 }
 
@@ -715,6 +858,8 @@ export type PortalTransitionInput = {
   leadPhone: string;
   leadEmail: string;
   conversionKind?: PortalConversionKind;
+  /** Nurture stop tag that converted the run, when it is not Booked/Listed. */
+  stopTag?: string;
   dryRun?: boolean;
   links: Array<{ partner: PortalPartner; leadUrl: string }>;
 };
@@ -745,6 +890,7 @@ export async function enqueuePortalUpdate(
       state: input.state,
       reason: input.reason,
       conversion_kind: input.conversionKind ?? null,
+      stop_tag: input.stopTag?.trim() ? input.stopTag.trim() : null,
       reached: input.reached,
       first_name: input.firstName,
       next_touch_at: input.nextTouchAt,
@@ -778,9 +924,12 @@ function transitionToState(transition: NurtureTransitionName): PortalState {
 }
 
 /**
- * Enqueue a nurture transition for the write-back. Resolves the lead's
- * partner links first so each portal gets its own row. Never throws: the
- * cadence step that emitted the transition must never fail on this.
+ * Enqueue a nurture transition for the write-back. Flag-off businesses
+ * queue nothing: the transition is dropped here, so the sweep never sees
+ * it and no row waits for a flag that may never flip on. Resolves the
+ * lead's partner links first so each portal gets its own row. Never
+ * throws: the cadence step that emitted the transition must never fail
+ * on this.
  */
 export async function enqueuePortalUpdateForTransition(
   supabase: AnyClient,
@@ -796,9 +945,13 @@ export async function enqueuePortalUpdateForTransition(
     leadPhone: string;
     leadEmail: string;
     conversionKind?: PortalConversionKind;
+    stopTag?: string;
   }
 ): Promise<{ enqueued: number; duplicates: number }> {
   try {
+    if (!(await portalWritebackEnabled(supabase, input.businessId))) {
+      return { enqueued: 0, duplicates: 0 };
+    }
     const { links } = await findContactPartnerLinks(
       supabase,
       input.businessId,
@@ -817,6 +970,7 @@ export async function enqueuePortalUpdateForTransition(
       leadPhone: input.leadPhone,
       leadEmail: input.leadEmail,
       conversionKind: input.conversionKind,
+      stopTag: input.stopTag,
       links: links.map((l) => ({ partner: l.partner, leadUrl: l.leadUrl }))
     });
   } catch (e) {
@@ -834,49 +988,110 @@ export async function enqueuePortalUpdateForTransition(
 }
 
 /**
- * Claim the oldest due pending rows, atomically: the select finds
- * candidates, the conditional update is the claim, and only rows this
- * caller actually moved to processing are returned. A concurrent sweep
- * claiming the same rows wins none of them twice.
+ * Claim the oldest due pending rows, atomically, plus rows stuck in
+ * processing for 15 minutes or more (a sweep that died mid-pass left
+ * them claimed). When businessIds is given, only flag-on businesses are
+ * claimed; an empty set claims nothing. The select finds candidates, the
+ * conditional update is the claim, and only rows this caller actually
+ * moved to processing are returned. A concurrent sweep claiming the same
+ * rows wins none of them twice: the pending update is guarded by the
+ * status flip, and the stale update is guarded by updated_at, which the
+ * update itself bumps past the cutoff.
  */
 export async function claimPendingPortalUpdates(
   supabase: AnyClient,
   limit: number,
-  nowMs: number
+  nowMs: number,
+  businessIds?: Set<string>
 ): Promise<PortalUpdateRow[]> {
+  if (businessIds !== undefined && businessIds.size === 0) return [];
   const nowIso = isoNow(nowMs);
+  const staleCutoffIso = new Date(nowMs - PORTAL_PROCESSING_STALE_MS).toISOString();
   try {
-    const { data, error } = await supabase
+    const staleSelect = supabase
+      .from("portal_updates")
+      .select("*")
+      .eq("status", "processing")
+      .lte("updated_at", staleCutoffIso);
+    const pendingSelect = supabase
       .from("portal_updates")
       .select("*")
       .eq("status", "pending")
-      .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
+      .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`);
+    if (businessIds !== undefined) {
+      const ids = [...businessIds];
+      staleSelect.in("business_id", ids);
+      pendingSelect.in("business_id", ids);
+    }
+    const { data: staleData, error: staleErr } = await staleSelect
+      .order("updated_at", { ascending: true })
+      .limit(limit);
+    if (staleErr) {
+      console.error("portal updates stale claim read", staleErr);
+      return [];
+    }
+    const { data: pendingData, error: pendingErr } = await pendingSelect
       .order("created_at", { ascending: true })
       .limit(limit);
-    if (error) {
-      console.error("portal updates claim read", error);
+    if (pendingErr) {
+      console.error("portal updates claim read", pendingErr);
       return [];
     }
-    const candidates = (Array.isArray(data) ? data : [])
+    const staleRows = (Array.isArray(staleData) ? staleData : [])
       .map((r) => asPortalRow(r))
       .filter((r): r is PortalUpdateRow => r !== null);
+    const pendingRows = (Array.isArray(pendingData) ? pendingData : [])
+      .map((r) => asPortalRow(r))
+      .filter((r): r is PortalUpdateRow => r !== null);
+    // Stale rows first: they have waited longest.
+    const candidates = [...staleRows, ...pendingRows].slice(0, limit);
     if (candidates.length === 0) return [];
-    const { data: claimed, error: claimErr } = await supabase
-      .from("portal_updates")
-      .update({ status: "processing", updated_at: nowIso })
-      .in(
-        "id",
-        candidates.map((r) => r.id)
-      )
-      .eq("status", "pending")
-      .select("*");
-    if (claimErr) {
-      console.error("portal updates claim write", claimErr);
-      return [];
+    const claimedById = new Map<string, PortalUpdateRow>();
+    const staleIds = candidates
+      .filter((r) => r.status === "processing")
+      .map((r) => r.id);
+    const pendingIds = candidates
+      .filter((r) => r.status === "pending")
+      .map((r) => r.id);
+    if (pendingIds.length > 0) {
+      const { data, error } = await supabase
+        .from("portal_updates")
+        .update({ status: "processing", updated_at: nowIso })
+        .in("id", pendingIds)
+        .eq("status", "pending")
+        .select("*");
+      if (error) {
+        console.error("portal updates claim write", error);
+        return [];
+      }
+      for (const row of (Array.isArray(data) ? data : [])
+        .map((r) => asPortalRow(r))
+        .filter((r): r is PortalUpdateRow => r !== null)) {
+        claimedById.set(row.id, row);
+      }
     }
-    return (Array.isArray(claimed) ? claimed : [])
-      .map((r) => asPortalRow(r))
-      .filter((r): r is PortalUpdateRow => r !== null);
+    if (staleIds.length > 0) {
+      const { data, error } = await supabase
+        .from("portal_updates")
+        .update({ status: "processing", updated_at: nowIso })
+        .in("id", staleIds)
+        .eq("status", "processing")
+        .lte("updated_at", staleCutoffIso)
+        .select("*");
+      if (error) {
+        console.error("portal updates stale claim write", error);
+      } else {
+        for (const row of (Array.isArray(data) ? data : [])
+          .map((r) => asPortalRow(r))
+          .filter((r): r is PortalUpdateRow => r !== null)) {
+          claimedById.set(row.id, row);
+        }
+      }
+    }
+    // Keep candidate order (stale first), not update order.
+    return candidates
+      .filter((r) => claimedById.has(r.id))
+      .map((r) => claimedById.get(r.id) as PortalUpdateRow);
   } catch (e) {
     console.error("portal updates claim threw", e);
     return [];
@@ -931,6 +1146,10 @@ export type PortalSweepDeps = {
   renderToken: string;
   fetchImpl?: typeof fetch;
   limit?: number;
+  /** Wall-clock budget for this pass; default PORTAL_SWEEP_BUDGET_MS. */
+  budgetMs?: number;
+  /** Clock the budget reads; default Date.now. Tests inject a fake clock. */
+  nowImpl?: () => number;
 };
 
 /** One render-service call, classified the way browse_action classifies it. */
@@ -1289,6 +1508,13 @@ export async function processPortalUpdate(
   if ("skipReason" in resolved) return skip(resolved.skipReason);
   const { contact, link } = resolved;
 
+  // A ReferralExchange row must point at a ReferralExchange page. A
+  // Clever URL saved under the RE label (mislabeled intake step) would
+  // otherwise get RE actions posted to the wrong portal.
+  if (link.partner === "referral_exchange" && !isReferralExchangeLeadUrl(link.leadUrl)) {
+    return skip("host_mismatch");
+  }
+
   const plan = planPortalUpdate({
     partner: link.partner,
     state: row.state,
@@ -1296,7 +1522,8 @@ export async function processPortalUpdate(
     reached: row.reached,
     firstName: row.first_name ?? "",
     nextTouchAt: row.next_touch_at,
-    conversionKind: row.conversion_kind ?? undefined
+    conversionKind: row.conversion_kind ?? undefined,
+    stopTag: row.stop_tag ?? undefined
   });
   if (!plan.supported) return skip(plan.reason);
 
@@ -1416,6 +1643,10 @@ export type PortalSweepResult = {
   posted: number;
   dryRun: number;
   flagSkipped: number;
+  /** Older rows for a contact and partner a newer row superseded. */
+  superseded: number;
+  /** True when the time budget stopped the pass with rows still claimed. */
+  budgetStopped: boolean;
   skipped: Array<{ rowId: string; businessId: string; reason: string }>;
   failed: Array<{
     rowId: string;
@@ -1429,10 +1660,88 @@ export type PortalSweepResult = {
   tagErrors: Array<{ rowId: string; businessId: string; reason: string }>;
 };
 
+/** The contact key several pending rows share: id, normalized phone, email. */
+export function portalUpdateContactKey(row: PortalUpdateRow): string | null {
+  if (row.contact_id) return `id:${row.contact_id}`;
+  const phone =
+    row.lead_phone && row.lead_phone.trim()
+      ? coerceDialableE164(row.lead_phone.trim(), {})
+      : null;
+  if (phone) return `phone:${phone}`;
+  const email = row.lead_email?.trim().toLowerCase();
+  if (email) return `email:${email}`;
+  return null;
+}
+
 /**
- * One sweep pass: claim due rows, hold the flag-off businesses' rows
- * pending (they process once the flag flips on), and process the rest.
- * Never throws; a row that throws mid-process is failed, not retried blind.
+ * Of several claimed rows for the same contact and partner, keep only the
+ * latest (by created_at) and mark the older ones superseded, so one post
+ * per contact and partner goes out. Rows with no contact key cannot be
+ * grouped and always process. A failed supersede write keeps every row:
+ * the pass falls back to the old behavior rather than dropping work.
+ */
+export async function supersedeOlderPortalUpdates(
+  supabase: AnyClient,
+  rows: PortalUpdateRow[],
+  nowMs: number
+): Promise<{ kept: PortalUpdateRow[]; superseded: PortalUpdateRow[] }> {
+  const groups = new Map<string, PortalUpdateRow[]>();
+  const ungrouped: PortalUpdateRow[] = [];
+  for (const row of rows) {
+    const key = portalUpdateContactKey(row);
+    if (!key) {
+      ungrouped.push(row);
+      continue;
+    }
+    const groupKey = `${row.business_id}:${row.partner ?? "none"}:${key}`;
+    const list = groups.get(groupKey) ?? [];
+    list.push(row);
+    groups.set(groupKey, list);
+  }
+  const kept: PortalUpdateRow[] = [...ungrouped];
+  const superseded: PortalUpdateRow[] = [];
+  for (const list of groups.values()) {
+    if (list.length === 1) {
+      kept.push(list[0]);
+      continue;
+    }
+    const sorted = [...list].sort((a, b) => {
+      if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
+      return a.id < b.id ? 1 : -1;
+    });
+    kept.push(sorted[0]);
+    superseded.push(...sorted.slice(1));
+  }
+  if (superseded.length === 0) return { kept, superseded };
+  try {
+    const { error } = await supabase
+      .from("portal_updates")
+      .update({
+        status: "superseded",
+        last_error: "superseded",
+        updated_at: isoNow(nowMs)
+      })
+      .in(
+        "id",
+        superseded.map((r) => r.id)
+      );
+    if (error) {
+      console.error("portal_updates supersede write", error);
+      return { kept: rows, superseded: [] };
+    }
+  } catch (e) {
+    console.error("portal_updates supersede write threw", e);
+    return { kept: rows, superseded: [] };
+  }
+  return { kept, superseded };
+}
+
+/**
+ * One sweep pass: claim due rows for flag-on businesses, supersede the
+ * older rows for a contact and partner, and process the rest within the
+ * time budget. Rows the budget leaves unprocessed go back to pending so
+ * the next pass picks them up. Never throws; a row that throws
+ * mid-process is failed, not retried blind.
  */
 export async function runPortalUpdateSweep(
   supabase: AnyClient,
@@ -1444,36 +1753,68 @@ export async function runPortalUpdateSweep(
     posted: 0,
     dryRun: 0,
     flagSkipped: 0,
+    superseded: 0,
+    budgetStopped: false,
     skipped: [],
     failed: [],
     tagErrors: []
   };
+  const startedRealMs = Date.now();
+  // The budget clock is anchored to the sweep's start instant, not to the
+  // wall clock: deps.nowMs is the start, and the default clock advances
+  // from it in real time, so a test that starts the sweep at a fixed
+  // timestamp does not read as already over budget.
+  const now = deps.nowImpl ?? (() => deps.nowMs + (Date.now() - startedRealMs));
+  const budgetMs = deps.budgetMs ?? PORTAL_SWEEP_BUDGET_MS;
+  const deadlineMs = deps.nowMs + budgetMs;
+  // Claim only flag-on businesses: the flag read happens once, up front,
+  // and the same set guards the per-business check below, so a flag that
+  // flips off mid-pass still holds its rows pending.
+  const enabledBusinessIds = await portalWritebackEnabledBusinessIds(supabase);
   const rows = await claimPendingPortalUpdates(
     supabase,
     deps.limit ?? PORTAL_SWEEP_LIMIT,
-    deps.nowMs
+    deps.nowMs,
+    enabledBusinessIds
   );
   result.claimed = rows.length;
   if (rows.length === 0) return result;
 
+  const { kept, superseded } = await supersedeOlderPortalUpdates(
+    supabase,
+    rows,
+    deps.nowMs
+  );
+  result.superseded = superseded.length;
+
   const byBusiness = new Map<string, PortalUpdateRow[]>();
-  for (const row of rows) {
+  for (const row of kept) {
     const list = byBusiness.get(row.business_id) ?? [];
     list.push(row);
     byBusiness.set(row.business_id, list);
   }
+  const processedIds = new Set<string>();
+  const releasedIds = new Set<string>();
   for (const [businessId, businessRows] of byBusiness) {
-    if (!(await portalWritebackEnabled(supabase, businessId))) {
+    if (!enabledBusinessIds.has(businessId)) {
       result.flagSkipped += businessRows.length;
       await releasePortalRows(
         supabase,
         businessRows.map((r) => r.id),
         deps.nowMs
       );
+      for (const row of businessRows) releasedIds.add(row.id);
       continue;
     }
     for (const row of businessRows) {
+      // A render may take the full 90s timeout, so only start a row the
+      // budget can still finish; the rest go back to pending below.
+      if (now() + PORTAL_RENDER_TIMEOUT_MS > deadlineMs) {
+        result.budgetStopped = true;
+        break;
+      }
       result.processed += 1;
+      processedIds.add(row.id);
       try {
         const outcome = await processPortalUpdate(supabase, row, deps);
         if (outcome.outcome === "posted") {
@@ -1521,6 +1862,20 @@ export async function runPortalUpdateSweep(
         });
       }
     }
+    if (result.budgetStopped) break;
+  }
+  if (result.budgetStopped) {
+    // Release every claimed row the budget left unprocessed, so none sits
+    // in processing until the 15-minute reclaim. The row that trips the
+    // budget check is always unprocessed, so this list is never empty.
+    const unprocessed = kept.filter(
+      (r) => !processedIds.has(r.id) && !releasedIds.has(r.id)
+    );
+    await releasePortalRows(
+      supabase,
+      unprocessed.map((r) => r.id),
+      deps.nowMs
+    );
   }
   return result;
 }
@@ -1554,12 +1909,18 @@ export type BackfillPlan = {
  * seller/both leads whose final text went out with no portal update; buyer
  * leads are out of that scope and skipped here. A run with no lead URL or
  * no contact key cannot name a link. First run wins per contact key so a
- * lead referred twice keeps its earliest page.
+ * lead referred twice keeps its earliest page. `limit` caps the phone
+ * list the script will write; rows past it are skipped as over_limit.
  */
-export function planPartnerLinkBackfill(rows: BackfillRunRow[]): BackfillPlan {
+export function planPartnerLinkBackfill(
+  rows: BackfillRunRow[],
+  opts?: { limit?: number }
+): BackfillPlan {
   const links: BackfillPlan["links"] = [];
   const skipped: BackfillPlan["skipped"] = [];
-  const seen = new Set<string>();
+  const limit = opts?.limit ?? Number.POSITIVE_INFINITY;
+  const seenPhones = new Set<string>();
+  const seenEmails = new Set<string>();
   for (const row of rows) {
     const type = (row.leadType ?? "").trim().toLowerCase();
     if (type === "buyer") {
@@ -1576,19 +1937,34 @@ export function planPartnerLinkBackfill(rows: BackfillRunRow[]): BackfillPlan {
         : null;
     const email =
       typeof row.leadEmail === "string" && row.leadEmail.trim()
-        ? row.leadEmail.trim()
+        ? row.leadEmail.trim().toLowerCase()
         : "";
-    const contactKey = phone ?? (email ? `email:${email.toLowerCase()}` : "");
+    const contactKey = phone ?? (email ? `email:${email}` : "");
     if (!contactKey) {
       skipped.push({ runId: row.runId, reason: "no_contact_key" });
       continue;
     }
-    const key = `${row.businessId}:${contactKey}`;
-    if (seen.has(key)) {
+    // Dedupe on the normalized phone when there is one: every formatting
+    // of the same number coerces to one E.164, so "(480) 555-1234" and
+    // "+14805551234" are the same contact. A phone run also records its
+    // email, so a later email-only run for the same lead is the same
+    // contact, not a second link. The phone decides when present, so two
+    // leads who share an email address keep their own links.
+    const phoneKey = phone ? `${row.businessId}:phone:${phone}` : null;
+    const emailKey = email ? `${row.businessId}:email:${email}` : null;
+    if (
+      (phoneKey && seenPhones.has(phoneKey)) ||
+      (!phone && emailKey && seenEmails.has(emailKey))
+    ) {
       skipped.push({ runId: row.runId, reason: "duplicate_contact" });
       continue;
     }
-    seen.add(key);
+    if (links.length >= limit) {
+      skipped.push({ runId: row.runId, reason: "over_limit" });
+      continue;
+    }
+    if (phoneKey) seenPhones.add(phoneKey);
+    if (emailKey) seenEmails.add(emailKey);
     links.push({
       runId: row.runId,
       businessId: row.businessId,

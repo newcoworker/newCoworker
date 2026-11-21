@@ -75,7 +75,11 @@ import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
   enqueuePortalUpdateForTransition,
   partnerFromIntegrationLabel,
+  portalReachedEvidence,
+  portalReplyVarNames,
+  readPortalReachedFlag,
   recordPartnerLink,
+  stampPortalReachedFlag,
   type PortalConversionKind
 } from "../_shared/portal_updates.ts";
 import {
@@ -343,6 +347,8 @@ import {
   followUpHumanReplied,
   followUpLatestReplyNotInterested,
   isNurtureCadence,
+  matchedNurtureStopTag,
+  NURTURE_DEFAULT_PAUSE_DAYS,
   nurtureEnteredOnSend,
   nurturePauseDays,
   orderNurtureContactRows,
@@ -4355,12 +4361,24 @@ async function followUpCadenceStep(
     )
   };
   // Portal write-back facts, shared by every transition below. A lead
-  // counts as reached when they replied, booked, or answered a call.
+  // counts as reached when they replied, booked, or answered a call, and
+  // the flag is sticky on the run: once any wake sees reach evidence it
+  // is stamped into scope.vars (which persist with the run), so a later
+  // wake cannot lose it when the anchor moves, a reply pauses, or a later
+  // call overwrites call_outcome.
   const portalReached =
-    humanReplied ||
-    booked ||
-    scope.vars.call_outcome === "answered" ||
-    scope.vars.call_outcome === "transferred";
+    readPortalReachedFlag(scope.vars) ||
+    portalReachedEvidence({
+      humanReplied,
+      booked,
+      callOutcome:
+        typeof scope.vars.call_outcome === "string" ? scope.vars.call_outcome : null,
+      vars: scope.vars,
+      replyVarNames: portalReplyVarNames(
+        flattenSteps(Array.isArray(scope.definition?.steps) ? scope.definition.steps : [])
+      )
+    });
+  if (portalReached) stampPortalReachedFlag(scope.vars);
   const portalConversionKind: PortalConversionKind | undefined = booked
     ? "booked"
     : contactTagsContain(contactTags, "Listed")
@@ -4368,6 +4386,12 @@ async function followUpCadenceStep(
       : contactTagsContain(contactTags, "Booked")
         ? "booked"
         : undefined;
+  // A custom stop tag converts the run without a booking or a listing:
+  // the portal note names the tag instead of claiming a team claim.
+  const portalStopTag: string | undefined =
+    portalConversionKind === undefined
+      ? (matchedNurtureStopTag(cadence, contactTags) ?? undefined)
+      : undefined;
   /**
    * One nurture transition for the portal write-back: the same payload
    * goes into the transition telemetry and the portal_updates enqueue, so
@@ -4390,7 +4414,11 @@ async function followUpCadenceStep(
       nextTouchAt,
       leadPhone: dial ?? "",
       leadEmail: email,
-      conversionKind
+      conversionKind,
+      stopTag:
+        transition === "converted" && conversionKind === "claimed"
+          ? portalStopTag
+          : undefined
     };
   };
   const enqueuePortal = async (

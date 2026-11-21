@@ -49,6 +49,9 @@ create table if not exists public.portal_updates (
   state text not null check (state in ('active', 'paused', 'nurture', 'ended', 'converted')),
   reason text,
   conversion_kind text check (conversion_kind in ('booked', 'listed', 'claimed')),
+  -- Nurture stop tag that converted the run, when it is not Booked or
+  -- Listed (a custom goal tag such as "Sold"); named in the portal note.
+  stop_tag text,
   reached boolean not null default false,
   first_name text,
   next_touch_at timestamptz,
@@ -57,7 +60,7 @@ create table if not exists public.portal_updates (
   lead_url text,
   idempotency_key text not null,
   status text not null default 'pending'
-    check (status in ('pending', 'processing', 'posted', 'skipped', 'failed', 'dry_run')),
+    check (status in ('pending', 'processing', 'posted', 'skipped', 'failed', 'dry_run', 'superseded')),
   attempts integer not null default 0,
   next_attempt_at timestamptz,
   planned_actions jsonb,

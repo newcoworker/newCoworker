@@ -35,11 +35,14 @@ import {
   executePortalBrowse,
   findContactPartnerLinks,
   findPortalContact,
+  portalUpdateContactKey,
   portalWritebackEnabled,
+  portalWritebackEnabledBusinessIds,
   processPortalUpdate,
   recordPartnerLink,
   runPortalUpdateSweep,
   storePortalScreenshot,
+  supersedeOlderPortalUpdates,
   type PortalUpdateRow
 } from "../supabase/functions/_shared/portal_updates";
 
@@ -51,7 +54,7 @@ const FLOW = "22222222-2222-2222-2222-222222222222";
 const CONTACT_ID = "33333333-3333-3333-3333-333333333333";
 const PHONE = "+14805551234";
 const EMAIL = "jim@example.com";
-const LEAD_URL = "https://referralexchange.example/leads/123";
+const LEAD_URL = "https://www.referralexchange.com/leads/123";
 
 type Scripted = { data?: unknown; error?: unknown } | { throw: unknown };
 
@@ -73,6 +76,7 @@ function makeDb(results: Scripted[]) {
       "order",
       "range",
       "limit",
+      "lte",
       "ilike",
       "maybeSingle"
     ]) {
@@ -144,6 +148,7 @@ const updateRow = (over: Record<string, unknown> = {}): PortalUpdateRow => ({
   last_error: null,
   screenshot_path: null,
   dry_run: false,
+  stop_tag: null,
   created_at: "2026-11-20T11:00:00.000Z",
   ...over
 });
@@ -374,6 +379,25 @@ describe("enqueuePortalUpdate", () => {
       "portal_updates enqueue: boom"
     );
   });
+
+  it("stores a custom stop tag on the enqueued row, and null for a blank one", async () => {
+    const { db, calls } = makeDb([{ data: null, error: null }]);
+    expect(await enqueuePortalUpdate(db, { ...input, stopTag: "Sold" })).toEqual({
+      enqueued: 1,
+      duplicates: 0
+    });
+    expect(calls.find((c) => c.name === "insert")?.args[0]).toMatchObject({
+      stop_tag: "Sold"
+    });
+    const blank = makeDb([{ data: null, error: null }]);
+    expect(await enqueuePortalUpdate(blank.db, { ...input, stopTag: "   " })).toEqual({
+      enqueued: 1,
+      duplicates: 0
+    });
+    expect(blank.calls.find((c) => c.name === "insert")?.args[0]).toMatchObject({
+      stop_tag: null
+    });
+  });
 });
 
 describe("enqueuePortalUpdateForTransition", () => {
@@ -393,6 +417,7 @@ describe("enqueuePortalUpdateForTransition", () => {
 
   it("maps entered to nurture and enqueues per link found", async () => {
     const { db } = makeDb([
+      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: [linkRow()] },
       { data: null, error: null }
@@ -405,8 +430,25 @@ describe("enqueuePortalUpdateForTransition", () => {
     expect(out).toEqual({ enqueued: 1, duplicates: 0 });
   });
 
+  it("queues nothing when the flag is off, without reading links", async () => {
+    const { db, calls } = makeDb([{ data: { portal_status_writeback_enabled: false } }]);
+    const out = await enqueuePortalUpdateForTransition(db, input);
+    expect(out).toEqual({ enqueued: 0, duplicates: 0 });
+    expect(calls.filter((c) => c.table !== "business_configs")).toEqual([]);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("queues nothing when the flag read fails", async () => {
+    const { db } = makeDb([{ data: null, error: { message: "boom" } }]);
+    expect(await enqueuePortalUpdateForTransition(db, input)).toEqual({
+      enqueued: 0,
+      duplicates: 0
+    });
+  });
+
   it("never throws: a failed enqueue is logged and swallowed", async () => {
     const { db } = makeDb([
+      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: [linkRow()] },
       { data: null, error: { code: "500", message: "boom" } }
@@ -422,27 +464,244 @@ describe("enqueuePortalUpdateForTransition", () => {
   });
 });
 
+describe("portalWritebackEnabledBusinessIds", () => {
+  it("returns the set of flag-on business ids, dropping malformed rows", async () => {
+    const { db } = makeDb([
+      {
+        data: [
+          { business_id: BIZ },
+          { business_id: BIZ_OFF },
+          { business_id: 42 },
+          { business_id: null },
+          {}
+        ]
+      }
+    ]);
+    expect(await portalWritebackEnabledBusinessIds(db)).toEqual(new Set([BIZ, BIZ_OFF]));
+  });
+
+  it("returns an empty set on an error, a throw, or a non-array page", async () => {
+    const err = makeDb([{ data: null, error: { message: "boom" } }]);
+    expect(await portalWritebackEnabledBusinessIds(err.db)).toEqual(new Set());
+    const throwing = makeDb([{ throw: new Error("down") }]);
+    expect(await portalWritebackEnabledBusinessIds(throwing.db)).toEqual(new Set());
+    const noPage = makeDb([{ data: null }]);
+    expect(await portalWritebackEnabledBusinessIds(noPage.db)).toEqual(new Set());
+  });
+});
+
+describe("portalUpdateContactKey", () => {
+  it("prefers the contact id, then the normalized phone, then the email", () => {
+    expect(portalUpdateContactKey(updateRow({ contact_id: CONTACT_ID }))).toBe(
+      `id:${CONTACT_ID}`
+    );
+    expect(portalUpdateContactKey(updateRow({ lead_phone: "(480) 555-1234" }))).toBe(
+      "phone:+14805551234"
+    );
+    expect(
+      portalUpdateContactKey(updateRow({ lead_phone: null, lead_email: "JIM@Example.com" }))
+    ).toBe("email:jim@example.com");
+    expect(
+      portalUpdateContactKey(updateRow({ lead_phone: "555-1234", lead_email: EMAIL }))
+    ).toBe("email:jim@example.com");
+    expect(portalUpdateContactKey(updateRow({ lead_phone: null, lead_email: null }))).toBeNull();
+  });
+});
+
+describe("supersedeOlderPortalUpdates", () => {
+  it("keeps only the latest update per contact and partner, superseding the rest", async () => {
+    const older = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      created_at: "2026-11-20T10:00:00.000Z"
+    });
+    const latest = updateRow({
+      id: "22222222-2222-2222-2222-222222222222",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const otherContact = updateRow({
+      id: "33333333-3333-3333-3333-333333333333",
+      lead_phone: "+14805551235"
+    });
+    const { db, calls } = makeDb([{ data: null, error: null }]);
+    const out = await supersedeOlderPortalUpdates(db, [older, latest, otherContact], NOW);
+    expect(out.kept).toEqual([latest, otherContact]);
+    expect(out.superseded).toEqual([older]);
+    const update = calls.find(
+      (c) => c.table === "portal_updates" && c.name === "update"
+    );
+    expect(update?.args[0]).toMatchObject({ status: "superseded", last_error: "superseded" });
+    expect(calls.find((c) => c.name === "in")?.args).toEqual(["id", [older.id]]);
+  });
+
+  it("breaks a created_at tie by id, and leaves ungrouped rows alone", async () => {
+    const first = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const second = updateRow({
+      id: "22222222-2222-2222-2222-222222222222",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const third = updateRow({
+      id: "33333333-3333-3333-3333-333333333333",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const noKey = updateRow({
+      id: "44444444-4444-4444-4444-444444444444",
+      lead_phone: null,
+      lead_email: null
+    });
+    const { db } = makeDb([{ data: null, error: null }]);
+    const out = await supersedeOlderPortalUpdates(db, [third, first, second, noKey], NOW);
+    expect(out.kept).toEqual([noKey, third]);
+    expect(out.superseded).toEqual([second, first]);
+  });
+
+  it("keeps the latest of three updates for the same contact", async () => {
+    const oldest = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      created_at: "2026-11-20T10:00:00.000Z"
+    });
+    const middle = updateRow({
+      id: "22222222-2222-2222-2222-222222222222",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const latest = updateRow({
+      id: "33333333-3333-3333-3333-333333333333",
+      created_at: "2026-11-20T12:00:00.000Z"
+    });
+    const { db } = makeDb([{ data: null, error: null }]);
+    const out = await supersedeOlderPortalUpdates(db, [latest, middle, oldest], NOW);
+    expect(out.kept).toEqual([latest]);
+    expect(out.superseded).toEqual([middle, oldest]);
+  });
+
+  it("keeps everything when the supersede write errors or throws", async () => {
+    const rows = [
+      updateRow({
+        id: "11111111-1111-1111-1111-111111111111",
+        created_at: "2026-11-20T10:00:00.000Z"
+      }),
+      updateRow({
+        id: "22222222-2222-2222-2222-222222222222",
+        created_at: "2026-11-20T11:00:00.000Z"
+      })
+    ];
+    const errDb = makeDb([{ data: null, error: { message: "boom" } }]);
+    expect(await supersedeOlderPortalUpdates(errDb.db, rows, NOW)).toEqual({
+      kept: rows,
+      superseded: []
+    });
+    const throwDb = makeDb([{ throw: new Error("down") }]);
+    expect(await supersedeOlderPortalUpdates(throwDb.db, rows, NOW)).toEqual({
+      kept: rows,
+      superseded: []
+    });
+  });
+});
+
 describe("claimPendingPortalUpdates", () => {
   it("claims only rows the conditional update actually moved", async () => {
     const row = updateRow();
-    const { db } = makeDb([{ data: [row] }, { data: [row] }]);
+    const { db } = makeDb([{ data: [] }, { data: [row] }, { data: [row] }]);
     expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([row]);
   });
 
+  it("reclaims a row stuck in processing for 15 minutes or more", async () => {
+    const stale = updateRow({ status: "processing" });
+    const { db, calls } = makeDb([
+      { data: [stale] },
+      { data: [] },
+      { data: [stale] }
+    ]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([stale]);
+    const lte = calls.filter((c) => c.name === "lte");
+    expect(lte).toHaveLength(2);
+    for (const call of lte) {
+      expect(call.args[0]).toBe("updated_at");
+      expect(call.args[1]).toBe(new Date(NOW - 15 * 60_000).toISOString());
+    }
+  });
+
+  it("claims nothing for an empty business set, without querying", async () => {
+    const { db, calls } = makeDb([]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW, new Set())).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("scopes the claim to the given businesses", async () => {
+    const row = updateRow();
+    const { db, calls } = makeDb([{ data: [] }, { data: [row] }, { data: [row] }]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW, new Set([BIZ]))).toEqual([row]);
+    const ins = calls.filter((c) => c.name === "in");
+    expect(ins).toHaveLength(3);
+    expect(ins[0].args).toEqual(["business_id", [BIZ]]);
+    expect(ins[1].args).toEqual(["business_id", [BIZ]]);
+    expect(ins[2].args).toEqual(["id", [row.id]]);
+  });
+
   it("returns nothing on a read error, an empty page, a claim error, or a throw", async () => {
-    const readErr = makeDb([{ data: null, error: { message: "boom" } }]);
-    expect(await claimPendingPortalUpdates(readErr.db, 25, NOW)).toEqual([]);
-    const empty = makeDb([{ data: [] }]);
+    const staleErr = makeDb([{ data: null, error: { message: "boom" } }]);
+    expect(await claimPendingPortalUpdates(staleErr.db, 25, NOW)).toEqual([]);
+    const pendingErr = makeDb([{ data: [] }, { data: null, error: { message: "boom" } }]);
+    expect(await claimPendingPortalUpdates(pendingErr.db, 25, NOW)).toEqual([]);
+    const empty = makeDb([{ data: [] }, { data: [] }]);
     expect(await claimPendingPortalUpdates(empty.db, 25, NOW)).toEqual([]);
-    const claimErr = makeDb([{ data: [updateRow()] }, { data: null, error: { message: "boom" } }]);
+    const claimErr = makeDb([
+      { data: [] },
+      { data: [updateRow()] },
+      { data: null, error: { message: "boom" } }
+    ]);
     expect(await claimPendingPortalUpdates(claimErr.db, 25, NOW)).toEqual([]);
     const throwing = makeDb([{ throw: new Error("down") }]);
     expect(await claimPendingPortalUpdates(throwing.db, 25, NOW)).toEqual([]);
   });
 
+  it("returns the pending rows when the stale reclaim write fails", async () => {
+    const stale = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      status: "processing"
+    });
+    const fresh = updateRow();
+    const { db } = makeDb([
+      { data: [stale] },
+      { data: [fresh] },
+      { data: [fresh] },
+      { data: null, error: { message: "boom" } }
+    ]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([fresh]);
+  });
+
+  it("returns only the pending rows when the stale reclaim write returns no page", async () => {
+    const stale = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      status: "processing"
+    });
+    const fresh = updateRow();
+    const { db } = makeDb([
+      { data: [stale] },
+      { data: [fresh] },
+      { data: [fresh] },
+      { data: null }
+    ]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([fresh]);
+  });
+
+  it("returns nothing when the claim page or the claim write is not an array", async () => {
+    const noPage = makeDb([{ data: null, error: null }, { data: null, error: null }]);
+    expect(await claimPendingPortalUpdates(noPage.db, 25, NOW)).toEqual([]);
+    const noClaim = makeDb([
+      { data: [] },
+      { data: [updateRow()] },
+      { data: null }
+    ]);
+    expect(await claimPendingPortalUpdates(noClaim.db, 25, NOW)).toEqual([]);
+  });
+
   it("drops malformed rows", async () => {
     const row = updateRow();
     const { db } = makeDb([
+      { data: [] },
       { data: [row, { id: 1, business_id: BIZ, state: "bogus" }] },
       { data: [row] }
     ]);
@@ -897,6 +1156,52 @@ describe("processPortalUpdate", () => {
     });
   });
 
+  it("skips a Clever URL saved under the ReferralExchange label as host_mismatch", async () => {
+    const { db } = makeDb([
+      { data: contactRow() },
+      { data: linkRow({ lead_url: "https://www.clever.com/leads/9", external_id: "9" }) },
+      { data: null, error: null }
+    ]);
+    const row = updateRow({ partner: "referral_exchange" });
+    const out = await processPortalUpdate(db, row, deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: row.id,
+      businessId: BIZ,
+      reason: "host_mismatch"
+    });
+  });
+
+  it("names the custom stop tag in the posted note", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const row = updateRow({
+      state: "converted",
+      reason: "converted",
+      conversion_kind: "claimed",
+      reached: true,
+      stop_tag: "Sold"
+    });
+    const out = await processPortalUpdate(db, row, deps);
+    expect(out).toEqual({
+      outcome: "posted",
+      rowId: row.id,
+      businessId: BIZ,
+      partner: "referral_exchange"
+    });
+    const rowUpdate = calls.filter((c) => c.table === "portal_updates" && c.name === "update");
+    const actions = (rowUpdate[0].args[0] as Record<string, unknown>)
+      .planned_actions as Array<Record<string, unknown>>;
+    const note = actions.find((a) => a.kind === "fill_selector");
+    expect(note?.valueTemplate).toBe('The lead was tagged "Sold" and we are following up directly.');
+  });
+
   it("records a dry run without posting or tagging", async () => {
     const { db, calls } = makeDb([
       { data: contactRow() },
@@ -1052,13 +1357,19 @@ describe("runPortalUpdateSweep", () => {
   };
 
   it("does nothing with no due rows", async () => {
-    const { db } = makeDb([{ data: [] }]);
+    const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
+      { data: [] }
+    ]);
     expect(await runPortalUpdateSweep(db, deps)).toEqual({
       claimed: 0,
       processed: 0,
       posted: 0,
       dryRun: 0,
       flagSkipped: 0,
+      superseded: 0,
+      budgetStopped: false,
       skipped: [],
       failed: [],
       tagErrors: []
@@ -1072,16 +1383,16 @@ describe("runPortalUpdateSweep", () => {
       business_id: BIZ_OFF
     });
     const { db, calls } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [rowOn, rowOff] },
       { data: [rowOn, rowOff] },
-      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow()] },
       { data: { tags: ["Needs Follow Up"] } },
       { data: null, error: null },
       { data: null, error: null },
-      { data: { portal_status_writeback_enabled: false } },
       { data: null, error: null }
     ]);
     const out = await runPortalUpdateSweep(db, deps);
@@ -1089,6 +1400,8 @@ describe("runPortalUpdateSweep", () => {
     expect(out.processed).toBe(1);
     expect(out.posted).toBe(1);
     expect(out.flagSkipped).toBe(1);
+    expect(out.superseded).toBe(0);
+    expect(out.budgetStopped).toBe(false);
     expect(out.skipped).toEqual([]);
     expect(out.failed).toEqual([]);
     const release = calls.filter(
@@ -1104,18 +1417,22 @@ describe("runPortalUpdateSweep", () => {
     const postedRow = updateRow();
     const dryRow = updateRow({
       id: "66666666-6666-6666-6666-666666666666",
+      lead_phone: "+14805551235",
       dry_run: true
     });
     const skippedRow = updateRow({
-      id: "77777777-7777-7777-7777-777777777777"
+      id: "77777777-7777-7777-7777-777777777777",
+      lead_phone: "+14805551236"
     });
     const failedRow = updateRow({
-      id: "88888888-8888-8888-8888-888888888888"
+      id: "88888888-8888-8888-8888-888888888888",
+      lead_phone: "+14805551237"
     });
     const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [postedRow, dryRow, skippedRow, failedRow] },
       { data: [postedRow, dryRow, skippedRow, failedRow] },
-      { data: { portal_status_writeback_enabled: true } },
       // postedRow: contact, contact, links, reread, tag update, row update
       { data: contactRow() },
       { data: contactRow() },
@@ -1164,6 +1481,8 @@ describe("runPortalUpdateSweep", () => {
     expect(out.processed).toBe(4);
     expect(out.posted).toBe(1);
     expect(out.dryRun).toBe(1);
+    expect(out.superseded).toBe(0);
+    expect(out.budgetStopped).toBe(false);
     expect(out.skipped).toEqual([
       { rowId: skippedRow.id, businessId: BIZ, reason: "missing_contact" }
     ]);
@@ -1183,9 +1502,10 @@ describe("runPortalUpdateSweep", () => {
     // errors, so a throw there would read as a missing contact instead.
     const row = updateRow({ contact_id: CONTACT_ID });
     const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [row] },
       { data: [row] },
-      { data: { portal_status_writeback_enabled: true } },
       { throw: new Error("contacts down") },
       { data: null, error: null }
     ]);
@@ -1201,6 +1521,96 @@ describe("runPortalUpdateSweep", () => {
         permanent: false
       }
     ]);
+  });
+
+  it("posts only the latest update for a contact and supersedes the older ones", async () => {
+    const older = updateRow({
+      id: "11111111-1111-1111-1111-111111111111",
+      created_at: "2026-11-20T10:00:00.000Z"
+    });
+    const latest = updateRow({
+      id: "22222222-2222-2222-2222-222222222222",
+      created_at: "2026-11-20T11:00:00.000Z"
+    });
+    const { db, calls } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
+      { data: [older, latest] },
+      { data: [older, latest] },
+      { data: null, error: null },
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await runPortalUpdateSweep(db, deps);
+    expect(out.claimed).toBe(2);
+    expect(out.processed).toBe(1);
+    expect(out.posted).toBe(1);
+    expect(out.superseded).toBe(1);
+    expect(out.budgetStopped).toBe(false);
+    const supersede = calls.filter(
+      (c) =>
+        c.table === "portal_updates" &&
+        c.name === "update" &&
+        (c.args[0] as { status?: string } | undefined)?.status === "superseded"
+    );
+    expect(supersede).toHaveLength(1);
+    const supersedeIdx = calls.indexOf(supersede[0]);
+    const supersedeIn = calls.slice(supersedeIdx).find((c) => c.name === "in");
+    expect(supersedeIn?.args).toEqual(["id", [older.id]]);
+  });
+
+  it("stops at the sweep budget and releases the unprocessed rows", async () => {
+    const rows = [0, 1, 2].map((i) =>
+      updateRow({
+        id: `44444444-4444-4444-4444-44444444444${i}`,
+        lead_phone: `+1480555123${i}`
+      })
+    );
+    const { db, calls } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
+      { data: rows },
+      { data: rows },
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    let clock = NOW;
+    const out = await runPortalUpdateSweep(db, {
+      ...deps,
+      nowImpl: () => clock,
+      fetchImpl: (async () => {
+        clock += 100_000;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ actionsCompleted: 10, finalUrl: LEAD_URL })
+        };
+      }) as unknown as typeof fetch
+    });
+    expect(out.claimed).toBe(3);
+    expect(out.processed).toBe(1);
+    expect(out.posted).toBe(1);
+    expect(out.superseded).toBe(0);
+    expect(out.budgetStopped).toBe(true);
+    const release = calls.filter(
+      (c) =>
+        c.table === "portal_updates" &&
+        c.name === "update" &&
+        (c.args[0] as { status?: string } | undefined)?.status === "pending"
+    );
+    expect(release).toHaveLength(1);
+    const releaseIdx = calls.indexOf(release[0]);
+    const releaseIn = calls.slice(releaseIdx).find((c) => c.name === "in");
+    expect(releaseIn?.args).toEqual(["id", [rows[1].id, rows[2].id]]);
   });
 });
 
@@ -1312,9 +1722,10 @@ describe("portal updates coverage", () => {
       "skipped",
       "failed",
       "dry_run",
+      "superseded",
       "bogus"
     ] as const;
-    const kinds = ["booked", "listed", "claimed", null, null, null, null] as const;
+    const kinds = ["booked", "listed", "claimed", null, null, null, null, null] as const;
     const rows = statuses.map((status, i) =>
       updateRow({
         id: `44444444-4444-4444-4444-44444444444${i}`,
@@ -1329,7 +1740,8 @@ describe("portal updates coverage", () => {
         lead_url: LEAD_URL,
         next_attempt_at: "2026-11-20T13:00:00.000Z",
         last_error: "boom",
-        screenshot_path: "portal-updates/biz-a/row.jpg"
+        screenshot_path: "portal-updates/biz-a/row.jpg",
+        stop_tag: "Sold"
       })
     );
     const mistyped = {
@@ -1356,11 +1768,12 @@ describe("portal updates coverage", () => {
       last_error: 12,
       screenshot_path: 13,
       dry_run: "yes",
+      stop_tag: 5,
       created_at: 14
     };
     const raw = [...rows, mistyped, null, "junk", { id: 1, business_id: BIZ, state: "bogus" }];
-    const { db } = makeDb([{ data: raw }, { data: raw }]);
-    const expected = rows.map((r, i) => (i === 6 ? { ...r, status: "pending" } : r));
+    const { db } = makeDb([{ data: [] }, { data: raw }, { data: raw }, { data: raw }]);
+    const expected = rows.map((r, i) => (i === 7 ? { ...r, status: "pending" } : r));
     expected.push({
       id: mistyped.id,
       business_id: BIZ,
@@ -1385,16 +1798,10 @@ describe("portal updates coverage", () => {
       last_error: null,
       screenshot_path: null,
       dry_run: false,
+      stop_tag: null,
       created_at: ""
     } as unknown as PortalUpdateRow);
     expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual(expected);
-  });
-
-  it("returns nothing when the claim page or the claim write is not an array", async () => {
-    const noPage = makeDb([{ data: null, error: null }]);
-    expect(await claimPendingPortalUpdates(noPage.db, 25, NOW)).toEqual([]);
-    const noClaim = makeDb([{ data: [updateRow()] }, { data: null }]);
-    expect(await claimPendingPortalUpdates(noClaim.db, 25, NOW)).toEqual([]);
   });
 
   it("coerces a malformed contact row and drops a row without a string id", async () => {
@@ -1453,7 +1860,12 @@ describe("portal updates coverage", () => {
   });
 
   it("logs a non-Error enqueue throw with its string value", async () => {
-    const { db } = makeDb([{ data: contactRow() }, { data: [linkRow()] }, { throw: "boom" }]);
+    const { db } = makeDb([
+      { data: { portal_status_writeback_enabled: true } },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { throw: "boom" }
+    ]);
     expect(
       await enqueuePortalUpdateForTransition(db, {
         businessId: BIZ,
@@ -1500,18 +1912,20 @@ describe("portal updates coverage", () => {
       business_id: BIZ_OFF
     });
     const errDb = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [rowOff] },
       { data: [rowOff] },
-      { data: { portal_status_writeback_enabled: false } },
       { data: null, error: { message: "boom" } }
     ]);
     const errOut = await runPortalUpdateSweep(errDb.db, processDeps);
     expect(errOut.flagSkipped).toBe(1);
     expect(errOut.processed).toBe(0);
     const throwDb = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [rowOff] },
       { data: [rowOff] },
-      { data: { portal_status_writeback_enabled: false } },
       { throw: new Error("down") }
     ]);
     const throwOut = await runPortalUpdateSweep(throwDb.db, processDeps);
@@ -1553,9 +1967,10 @@ describe("portal updates coverage", () => {
   it("reports a failed row with a screenshot in the sweep summary", async () => {
     const row = updateRow();
     const { db, storageUpload } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [row] },
       { data: [row] },
-      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow()] },
@@ -1695,9 +2110,10 @@ describe("portal updates coverage", () => {
     staffNumberCheck.mockResolvedValueOnce({ staff: true, readFailed: false });
     const row = updateRow({ state: "ended", reason: "not_interested", reached: true });
     const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [row] },
       { data: [row] },
-      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow()] },
@@ -1713,9 +2129,10 @@ describe("portal updates coverage", () => {
   it("reports a failed row with no screenshot or first name", async () => {
     const row = updateRow({ first_name: null });
     const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [row] },
       { data: [row] },
-      { data: { portal_status_writeback_enabled: true } },
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow()] },
@@ -1741,9 +2158,10 @@ describe("portal updates coverage", () => {
   it("reports a non-Error sweep throw", async () => {
     const row = updateRow({ contact_id: CONTACT_ID });
     const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
       { data: [row] },
       { data: [row] },
-      { data: { portal_status_writeback_enabled: true } },
       { throw: "boom" },
       { data: null, error: null }
     ]);

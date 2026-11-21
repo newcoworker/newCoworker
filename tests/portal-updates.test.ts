@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   NURTURE_TAG,
   NEEDS_FOLLOW_UP_TAG,
+  PORTAL_REACHED_VAR,
   RE_MESSAGE_SELECTOR,
   RE_PARENT_IN_CONTACT,
   RE_PARENT_LISTING,
@@ -19,14 +20,19 @@ import {
   RE_SUBMIT_SELECTOR,
   applyPortalTagPlan,
   formatPortalDate,
+  isReferralExchangeLeadUrl,
   partnerFromIntegrationLabel,
   planPartnerLinkBackfill,
   planPortalTagChange,
   planPortalUpdate,
   planReferralExchangeUpdate,
   portalIdempotencyKey,
+  portalReachedEvidence,
+  portalReplyVarNames,
   portalRetryDelayMs,
   portalTagEventRetriggersCadence,
+  readPortalReachedFlag,
+  stampPortalReachedFlag,
   type PortalPlanInput
 } from "../supabase/functions/_shared/portal_updates";
 
@@ -38,6 +44,92 @@ const BASE: PortalPlanInput = {
   firstName: "Jim",
   nextTouchAt: null
 };
+
+describe("isReferralExchangeLeadUrl", () => {
+  it("allows the RE host and its consumer brand, with subdomains", () => {
+    expect(isReferralExchangeLeadUrl("https://referralexchange.com/leads/1")).toBe(true);
+    expect(isReferralExchangeLeadUrl("https://www.referralexchange.com/leads/1")).toBe(true);
+    expect(isReferralExchangeLeadUrl("https://realestateagents.com/leads/1")).toBe(true);
+    expect(isReferralExchangeLeadUrl("https://app.realestateagents.com/leads/1")).toBe(true);
+    expect(isReferralExchangeLeadUrl("https://WWW.REFERRALEXCHANGE.COM/leads/1")).toBe(true);
+  });
+
+  it("refuses other hosts, lookalikes, and unparseable URLs", () => {
+    expect(isReferralExchangeLeadUrl("https://www.clever.com/leads/1")).toBe(false);
+    expect(isReferralExchangeLeadUrl("https://referralexchange.example/leads/1")).toBe(false);
+    expect(isReferralExchangeLeadUrl("https://referralexchange.com.evil.com/leads/1")).toBe(false);
+    expect(isReferralExchangeLeadUrl("https://evilreferralexchange.com/leads/1")).toBe(false);
+    expect(isReferralExchangeLeadUrl("not a url")).toBe(false);
+    expect(isReferralExchangeLeadUrl("")).toBe(false);
+  });
+});
+
+describe("portalReachedFlag", () => {
+  it("reads and stamps the sticky flag on the run vars", () => {
+    const vars: Record<string, unknown> = {};
+    expect(readPortalReachedFlag(vars)).toBe(false);
+    stampPortalReachedFlag(vars);
+    expect(vars[PORTAL_REACHED_VAR]).toBe("1");
+    expect(readPortalReachedFlag(vars)).toBe(true);
+    expect(readPortalReachedFlag({ [PORTAL_REACHED_VAR]: "0" })).toBe(false);
+    expect(readPortalReachedFlag({ [PORTAL_REACHED_VAR]: 1 })).toBe(false);
+  });
+});
+
+describe("portalReachedEvidence", () => {
+  const base = {
+    humanReplied: false,
+    booked: false,
+    callOutcome: null as string | null,
+    vars: {} as Record<string, unknown>,
+    replyVarNames: ["lead_reply", "reply_text"]
+  };
+
+  it("counts any reply, any booking, and any answered or transferred call", () => {
+    expect(portalReachedEvidence({ ...base, humanReplied: true })).toBe(true);
+    expect(portalReachedEvidence({ ...base, booked: true })).toBe(true);
+    expect(portalReachedEvidence({ ...base, callOutcome: "answered" })).toBe(true);
+    expect(portalReachedEvidence({ ...base, callOutcome: "transferred" })).toBe(true);
+  });
+
+  it("counts a real reply in the lead reply var, but not the no_reply sentinel", () => {
+    expect(
+      portalReachedEvidence({
+        ...base,
+        vars: { lead_reply: "Sounds good, call me Monday" }
+      })
+    ).toBe(true);
+    expect(
+      portalReachedEvidence({ ...base, vars: { reply_text: "Yes, I am interested" } })
+    ).toBe(true);
+    expect(portalReachedEvidence({ ...base, vars: { lead_reply: "no_reply" } })).toBe(false);
+    expect(portalReachedEvidence({ ...base, vars: { lead_reply: "  " } })).toBe(false);
+    expect(portalReachedEvidence({ ...base, vars: { lead_reply: 42 } })).toBe(false);
+    expect(portalReachedEvidence({ ...base, vars: {} })).toBe(false);
+  });
+
+  it("ignores calls that did not connect the lead", () => {
+    expect(portalReachedEvidence({ ...base, callOutcome: "no_answer" })).toBe(false);
+    expect(portalReachedEvidence({ ...base, callOutcome: "voicemail" })).toBe(false);
+    expect(portalReachedEvidence({ ...base, callOutcome: undefined })).toBe(false);
+  });
+});
+
+describe("portalReplyVarNames", () => {
+  it("collects wait_for_reply saveAs vars plus the two conventional names", () => {
+    expect(
+      portalReplyVarNames([
+        { step: { type: "wait_for_reply", saveAs: "lead_reply" } },
+        { step: { type: "wait_for_reply", saveAs: "custom_reply" } },
+        { step: { type: "wait_for_reply" } },
+        { step: { type: "wait_for_reply", saveAs: "   " } },
+        { step: { type: "wait_for_reply", saveAs: 7 } },
+        { step: { type: "send_sms", saveAs: "sms_body" } }
+      ])
+    ).toEqual(["lead_reply", "reply_text", "custom_reply"]);
+    expect(portalReplyVarNames([])).toEqual(["lead_reply", "reply_text"]);
+  });
+});
 
 describe("partnerFromIntegrationLabel", () => {
   it("maps the labels the intake steps carry", () => {
@@ -251,6 +343,69 @@ describe("planReferralExchangeUpdate", () => {
     ]);
   });
 
+  it("maps ended by reason: not interested or opted out is does not want even unreached", () => {
+    for (const reason of ["not_interested", "opted_out"]) {
+      const plan = planReferralExchangeUpdate({
+        ...BASE,
+        state: "ended",
+        reason,
+        reached: false
+      });
+      expect(plan.supported).toBe(true);
+      if (!plan.supported) continue;
+      expect(plan.parentLabel).toBe(RE_PARENT_IN_CONTACT);
+      expect(plan.subFragment).toBe("does not want to work with me");
+      expect(plan.note).toBe("The client asked us to stop following up.");
+    }
+  });
+
+  it("refuses an owner-stopped ended run: no write, skip reason owner_stopped", () => {
+    for (const reason of ["never_auto_follow_up", "nurture_tag_removed"]) {
+      expect(
+        planReferralExchangeUpdate({ ...BASE, state: "ended", reason, reached: true })
+      ).toEqual({ supported: false, reason: "owner_stopped" });
+    }
+  });
+
+  it("maps ended with no channel to no longer working with an accurate note", () => {
+    const plan = planReferralExchangeUpdate({
+      ...BASE,
+      state: "ended",
+      reason: "no_channel",
+      reached: false
+    });
+    expect(plan.supported).toBe(true);
+    if (!plan.supported) return;
+    expect(plan.parentLabel).toBe(RE_PARENT_NO_LONGER);
+    expect(plan.subFragment).toBeNull();
+    expect(plan.note).toBe(
+      "No phone or email on file, so there was no way to reach the client."
+    );
+  });
+
+  it("keeps the reached-based map for other ended reasons", () => {
+    const reached = planReferralExchangeUpdate({
+      ...BASE,
+      state: "ended",
+      reason: "human_replied",
+      reached: true
+    });
+    expect(reached.supported).toBe(true);
+    if (reached.supported) {
+      expect(reached.subFragment).toBe("does not want to work with me");
+    }
+    const unreached = planReferralExchangeUpdate({
+      ...BASE,
+      state: "ended",
+      reason: "human_replied",
+      reached: false
+    });
+    expect(unreached.supported).toBe(true);
+    if (unreached.supported) {
+      expect(unreached.parentLabel).toBe(RE_PARENT_NO_LONGER);
+    }
+  });
+
   it("maps converted booked to an appointment", () => {
     const plan = planReferralExchangeUpdate({
       ...BASE,
@@ -294,6 +449,37 @@ describe("planReferralExchangeUpdate", () => {
     if (!plan.supported) return;
     expect(plan.parentLabel).toBe(RE_PARENT_IN_CONTACT);
     expect(plan.subFragment).toBe("is open to working with me");
+    expect(plan.note).toBe("The referral was claimed by the team and we are following up directly.");
+  });
+
+  it("names a custom stop tag in the note instead of claimed by the team", () => {
+    const plan = planReferralExchangeUpdate({
+      ...BASE,
+      state: "converted",
+      reason: "converted",
+      reached: true,
+      conversionKind: "claimed",
+      stopTag: "Sold"
+    });
+    expect(plan.supported).toBe(true);
+    if (!plan.supported) return;
+    expect(plan.parentLabel).toBe(RE_PARENT_IN_CONTACT);
+    expect(plan.subFragment).toBe("is open to working with me");
+    expect(plan.note).toBe('The lead was tagged "Sold" and we are following up directly.');
+    expect(plan.note).not.toContain("claimed by the team");
+  });
+
+  it("falls back to the claimed note when the stop tag is blank", () => {
+    const plan = planReferralExchangeUpdate({
+      ...BASE,
+      state: "converted",
+      reason: "converted",
+      reached: true,
+      conversionKind: "claimed",
+      stopTag: "   "
+    });
+    expect(plan.supported).toBe(true);
+    if (!plan.supported) return;
     expect(plan.note).toBe("The referral was claimed by the team and we are following up directly.");
   });
 
@@ -536,5 +722,72 @@ describe("planPartnerLinkBackfill", () => {
     ]);
     expect(plan.links[0].leadUrl).toBe("https://referralexchange.example/leads/123");
     expect(plan.links[0].externalId).toBeNull();
+  });
+
+  it("plans a phone-only run with no email on file", () => {
+    const plan = planPartnerLinkBackfill([
+      row({ runId: "run-a", leadPhone: "+14805551234", leadEmail: null })
+    ]);
+    expect(plan.links).toHaveLength(1);
+    expect(plan.links[0].contactKey).toBe("+14805551234");
+    expect(plan.skipped).toEqual([]);
+  });
+
+  it("dedupes on the normalized phone across formats", () => {
+    const plan = planPartnerLinkBackfill([
+      row({ runId: "run-a", leadPhone: "(480) 555-1234" }),
+      row({ runId: "run-b", leadPhone: "480-555-1234", leadEmail: "other@example.com" }),
+      row({ runId: "run-c", leadPhone: "480.555.1234" })
+    ]);
+    expect(plan.links).toHaveLength(1);
+    expect(plan.links[0].contactKey).toBe("+14805551234");
+    expect(plan.skipped).toEqual([
+      { runId: "run-b", reason: "duplicate_contact" },
+      { runId: "run-c", reason: "duplicate_contact" }
+    ]);
+  });
+
+  it("dedupes an email-only run against an earlier phone run for the same lead", () => {
+    const plan = planPartnerLinkBackfill([
+      row({ runId: "run-a", leadPhone: "+14805551234", leadEmail: "jim@example.com" }),
+      row({ runId: "run-b", leadPhone: null, leadEmail: "jim@example.com" })
+    ]);
+    expect(plan.links).toHaveLength(1);
+    expect(plan.skipped).toEqual([{ runId: "run-b", reason: "duplicate_contact" }]);
+  });
+
+  it("keeps two leads who share an email address when their phones differ", () => {
+    const plan = planPartnerLinkBackfill([
+      row({ runId: "run-a", leadPhone: "+14805551234", leadEmail: "shared@example.com" }),
+      row({ runId: "run-b", leadPhone: "+14805551235", leadEmail: "shared@example.com" })
+    ]);
+    expect(plan.links).toHaveLength(2);
+    expect(plan.skipped).toEqual([]);
+  });
+
+  it("caps the phone list at the limit and reports the rest as over_limit", () => {
+    const plan = planPartnerLinkBackfill(
+      [
+        row({ runId: "run-1" }),
+        row({ runId: "run-2", leadPhone: "+14805551235" }),
+        row({ runId: "run-3", leadPhone: "+14805551236" })
+      ],
+      { limit: 2 }
+    );
+    expect(plan.links).toHaveLength(2);
+    expect(plan.skipped).toEqual([{ runId: "run-3", reason: "over_limit" }]);
+  });
+
+  it("does not let a duplicate consume the limit", () => {
+    const plan = planPartnerLinkBackfill(
+      [
+        row({ runId: "run-1" }),
+        row({ runId: "run-dup", leadPhone: "+14805551234" }),
+        row({ runId: "run-2", leadPhone: "+14805551235" })
+      ],
+      { limit: 2 }
+    );
+    expect(plan.links).toHaveLength(2);
+    expect(plan.skipped).toEqual([{ runId: "run-dup", reason: "duplicate_contact" }]);
   });
 });

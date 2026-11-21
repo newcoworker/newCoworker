@@ -83,7 +83,8 @@ export default async function PortalUpdatesPage() {
     pending: rows.filter((r) => r.status === "pending" || r.status === "processing").length,
     skipped: rows.filter((r) => r.status === "skipped").length,
     failed: rows.filter((r) => r.status === "failed").length,
-    dryRun: rows.filter((r) => r.status === "dry_run").length
+    dryRun: rows.filter((r) => r.status === "dry_run").length,
+    superseded: rows.filter((r) => r.status === "superseded").length
   };
 
   return (
@@ -111,7 +112,8 @@ export default async function PortalUpdatesPage() {
             pending: counts.pending,
             skipped: counts.skipped,
             failed: counts.failed,
-            dryRun: counts.dryRun
+            dryRun: counts.dryRun,
+            superseded: counts.superseded
           })}
         </p>
       </Card>
