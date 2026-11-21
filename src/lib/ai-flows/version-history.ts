@@ -12,6 +12,10 @@
  * Pure: no IO, no model call. The component renders these entries verbatim.
  */
 import { diffFlowDefinitions } from "@/lib/ai-flows/edit-diff";
+import {
+  UNKNOWN_ACTOR_LABEL,
+  isUserIdActor
+} from "@/lib/ai-flows/actor-display";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import type { AiFlowVersionRow } from "@/lib/ai-flows/versions";
 import { ownerSurfaceByFlowEditSource } from "@/lib/owner-surfaces/registry";
@@ -80,7 +84,10 @@ export function describeEditSource(source: string | null): string {
  * Build the History panel's rows from newest-first snapshots plus the live
  * state. `versions` must be in the order `listFlowVersions` returns.
  * `opts.actorLabels` maps a stamped user id to its display label (see
- * `resolveActorDisplayLabels`); actors with no label render as stamped.
+ * `resolveActorDisplayLabels`); a stamped user id with no label renders as
+ * "a team member", while phones and labels render as stamped. The fallback
+ * matters for any caller that builds history without labels: a raw uuid
+ * must never reach the panel.
  */
 export function buildFlowHistory(
   versions: AiFlowVersionRow[],
@@ -114,7 +121,10 @@ export function buildFlowHistory(
       replacedAt: row.replaced_at,
       by: describeEditSource(row.source),
       actor:
-        row.actor === null ? null : (opts.actorLabels?.get(row.actor) ?? row.actor),
+        row.actor === null
+          ? null
+          : (opts.actorLabels?.get(row.actor) ??
+            (isUserIdActor(row.actor) ? UNKNOWN_ACTOR_LABEL : row.actor)),
       changeSummary: unchanged ? [] : diff.summary,
       isMostRecent: index === 0
     };
