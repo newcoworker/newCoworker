@@ -1395,9 +1395,10 @@ export async function handleDashboardChatPost(
     // === Worker fallback: enqueue exactly as the pre-inline pipeline ===
     // Both convId and state are gated on hasContinuation rather than
     // blanket forwarded: if the stored convId is "" or whitespace,
-    // hasContinuation is already false and statelessInputMessages is null
-    // (no fallback). Forwarding "" anyway would have the worker call
-    // Rowboat with an invalid empty conversationId and fail permanently.
+    // hasContinuation is already false. Forwarding "" anyway would have
+    // the worker call Rowboat with an invalid empty conversationId and
+    // fail permanently. (statelessInputMessages is always built now, the
+    // worker prefers it; only the convId/state forwarding is gated.)
     // NOTE: the worker still re-checks the spend cap at claim time from
     // live period spend (vps/chat-worker/worker.mjs) and applies the
     // tenant's over_cap_behavior there: local turns run the local model
