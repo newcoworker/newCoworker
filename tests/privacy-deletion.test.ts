@@ -267,10 +267,12 @@ describe("deleteEndUserData, central-only tenants", () => {
       "sms_rowboat_threads",
       "sms_outbound_log",
       "unowned_lead_alerts",
+      "portal_updates",
       "scheduled_sms",
       "sms_owner_reply_prompts",
       "voice_call_transcripts",
       "email_log",
+      "portal_updates",
       "business_document_shares",
       "document_signature_requests",
       "ai_reply_reasoning",
@@ -466,6 +468,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["sms_rowboat_threads", /sms_rowboat_threads: boom/, { e164: E164 }],
     ["sms_outbound_log", /sms_outbound_log: boom/, { e164: E164 }],
     ["unowned_lead_alerts", /unowned_lead_alerts: boom/, { e164: E164 }],
+    ["portal_updates", /portal_updates: boom/, { e164: E164 }],
+    ["portal_updates#2", /portal_updates \(email\): boom/, { e164: E164, email: EMAIL }],
     ["scheduled_sms", /scheduled_sms: boom/, { e164: E164 }],
     ["ai_reply_reasoning", /ai_reply_reasoning: boom/, { e164: E164 }],
     ["business_document_shares", /business_document_shares: boom/, { e164: E164 }],
@@ -1342,6 +1346,41 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
         expect.arrayContaining([E164, ALIAS])
       );
     }
+  });
+
+  it("erases portal_updates rows keyed by the lead phone", async () => {
+    const { db, ins } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [ALIAS], email: null }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-1" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.portal_updates.central).toBe(1);
+    const call = ins.find((i) => i.table === "portal_updates");
+    expect(call?.column, "portal_updates must filter on lead_phone").toBe("lead_phone");
+    expect(call?.values, "portal_updates must span the alias").toEqual(
+      expect.arrayContaining([E164, ALIAS])
+    );
+  });
+
+  it("erases portal_updates rows keyed by email on an email-only request", async () => {
+    // The contact row carries a phone, so the phone section runs too; the
+    // email section is the second portal_updates entry, and fromEntries
+    // keeps the last one.
+    const { db } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [], email: EMAIL }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { email: EMAIL }, { client: db as never });
+    const entries = res.tables.filter((t) => t.table === "portal_updates");
+    expect(entries).toHaveLength(2);
+    expect(entries[1].central).toBe(1);
   });
 
   it("still skips the section when no number is linked at all", async () => {

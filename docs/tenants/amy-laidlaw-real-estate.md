@@ -627,6 +627,85 @@ These are mistakes already made on this account. Do not remake them.
   runs disturbed (none were parked at the time, and any that had been would
   resume by id).
 
+## Partner-portal status write-back (Nov 2026)
+
+The intake flows post a status to the partner portal once, then the
+nurture cadence keeps texting for weeks. Nothing updated the portal when
+the cadence moved on, so ReferralExchange kept promising "Will keep
+following up" for leads the cadence had already ended on. Jim Deluca
+(lead 7b135e58) was the one that surfaced it: the portal still said that
+days after the cadence sent "this is our last message" and ended (Nov
+16/19). In the past 90 days 80 leads got that final text from flow
+9c1dbf7f (71 seller or both) and none had the portal updated. RE scores
+referral quality from these updates, so stale promises cost referrals.
+
+How it works, platform-level (not per-flow steps):
+
+- **Link capture.** Every intake `browse_action` records the partner lead
+  page it opened into `contact_partner_links` (business, contact, partner,
+  lead URL, external id), keyed off the auth integration label. Past runs
+  are backfilled by `scripts/oneshot/portal-partner-links-backfill.ts`
+  (dry-run default, `--apply` writes, ledgered in `applied_oneshots`).
+- **Transitions.** The nurture cadence emits one transition per run and
+  state: entered (nurture), paused (reply, 5 days), ended, converted. The
+  worker enqueues one `portal_updates` row per partner link, idempotent on
+  (run, state, partner); a repeat is a duplicate, never a second row.
+- **Sweep.** `portal-update-sweep` runs every 15 minutes (pg_cron -> Edge
+  bridge -> `POST /api/internal/portal-update-sweep`), claims due rows for
+  flag-enabled businesses only, and posts through the tenant's render
+  sidecar with the same `browse_action` path intake uses. Flag-off rows
+  stay pending until the flag flips on.
+- **Tags in the same transition.** Entering nurture adds "Nurture" and
+  removes "Needs Follow Up"; ended/converted removes "Needs Follow Up".
+  Lifecycle stage tags are platform-owned and never touched. The removal
+  fires `change: "removed"`, which never matches the cadence flow's
+  "added" trigger, and the `sourceFlowId` loop guard plus the
+  `allowReentry: false` gate both still hold, so the tag write cannot
+  retrigger the cadence.
+- **Failures.** Transient render failures retry with backoff (5 min per
+  attempt, max 5, then failed). Permanent failures (login, dead action)
+  fail immediately, store the failure screenshot in `aiflow-screenshots`
+  under `portal-updates/<businessId>/<rowId>.jpg`, and dispatch an owner
+  alert. A missing link is a logged skip, never a failure, and shows on
+  the digest page. Nothing here ever blocks or fails the cadence run.
+
+RE mapping, honest by construction. No path ever writes "will keep
+following up" after ended or nurture:
+
+| Cadence state | Reached | RE status | Note |
+| --- | --- | --- | --- |
+| active | no | No interaction yet -> I am still trying to contact | Following up by call and text. |
+| active / paused | yes | We are in contact -> is open to working with me | Following up by call and text. |
+| nurture | no | No interaction yet -> I am still trying to contact | Not reached yet. Moving to a monthly check-in; next one about <date>. |
+| nurture | yes | We are in contact -> is open to working with me | Moving to a monthly check-in; next one about <date>. |
+| ended | yes | We are in contact -> does not want to work with me | The client asked us to stop following up. |
+| ended | no | No longer working this referral | Our follow-up sequence ended without reaching the client. |
+| converted, booked | yes | We are in contact -> I have an appointment with | Booked an appointment with the client. |
+| converted, listed | - | Listing / showing properties | The client listed a property. |
+| converted, claimed | yes | We are in contact -> is open to working with me | The referral was claimed by the team and we are following up directly. |
+
+Nurture rows also set the RE reminder to the next touch date (9:00 AM).
+HomeLight and Clever have no adapter yet; their rows plan as
+`partner_not_supported` and skip. Clever stays forward-only ("No Status
+Change" fallback) when its adapter lands.
+
+- **Flag.** `business_configs.portal_status_writeback_enabled`, off by
+  default. Enabling Amy is a manual post-merge step, not part of the PR
+  that ships this.
+- **Digest.** `/dashboard/aiflows/portal-updates` lists pending, failed,
+  skipped, and dry-run rows for the active business, with the flag state
+  and per-status counts. Dry-run rows record the planned actions without
+  submitting or tagging.
+- **Code.** `supabase/functions/_shared/portal_updates.ts` (plan, enqueue,
+  sweep, tags), the worker wiring in `followUpCadenceStep` and
+  `browseActionStepAttempt`, Edge bridge
+  `supabase/functions/portal-update-sweep`, route
+  `src/app/api/internal/portal-update-sweep`, migration
+  `20261121023143_portal_status_writeback.sql`. Tests:
+  `tests/portal-updates.test.ts`, `tests/portal-updates-sweep.test.ts`
+  (100% coverage on the shared module),
+  `tests/worker-integration/portal-updates.itest.ts` (real tables, CI-only).
+
 ## Owner notification policy (Aug 17 2026)
 
 Amy's rule, in her words: "Notify owner on all appointments booked. Notify
