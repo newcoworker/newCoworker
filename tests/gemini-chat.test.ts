@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   buildFunctionResponseContent,
   geminiChatStep,
+  stripFunctionResponseRefs,
   type GeminiFunctionDeclaration
 } from "@/lib/gemini-chat";
+import { aiFlowDefinitionSchema } from "@/lib/ai-flows/schema";
 
 const TOOLS: GeminiFunctionDeclaration[] = [
   {
@@ -219,6 +222,68 @@ describe("buildFunctionResponseContent", () => {
         { functionResponse: { name: "b", response: { result: { ok: false, detail: "x" } } } }
       ]
     });
+  });
+
+  it("strips $ref pointers from a get_flow_schema-style result (Gemini __schema0 400)", () => {
+    // Regression: the Nov 18 inline-turn 400s (Amy Laidlaw, 12:14 / 12:15 /
+    // 12:34 / 12:37 PM MST). get_flow_schema returns json_schema from
+    // z.toJSONSchema(aiFlowDefinitionSchema), which carries
+    // $defs { __schema0 } and $ref "#/$defs/__schema0" nodes; echoed verbatim
+    // into function_response.response, Gemini 400s the follow-up turn.
+    const jsonSchema = z.toJSONSchema(aiFlowDefinitionSchema, {
+      io: "input",
+      unrepresentable: "any"
+    });
+    // Prove the fixture carries the failing shape before asserting the fix.
+    expect(JSON.stringify(jsonSchema)).toContain("#/$defs/__schema0");
+
+    const result = {
+      step_types: ["send_sms", "wait"],
+      json_schema: jsonSchema
+    };
+    const content = buildFunctionResponseContent([{ name: "get_flow_schema", response: result }]);
+    const serialized = JSON.stringify(content);
+    expect(serialized).not.toContain('"$ref"');
+    // The rest of the result survives: the $defs block stays (inert without
+    // a $ref pointing at it) and the vocabulary is intact.
+    const echoed = (
+      content.parts[0] as {
+        functionResponse: { response: { result: { step_types: string[]; json_schema: Record<string, unknown> } } };
+      }
+    ).functionResponse.response.result;
+    expect(echoed.step_types).toEqual(["send_sms", "wait"]);
+    expect(echoed.json_schema.$defs).toBeDefined();
+    // And the input was not mutated: the original still carries the $refs.
+    expect(JSON.stringify(jsonSchema)).toContain("#/$defs/__schema0");
+  });
+});
+
+describe("stripFunctionResponseRefs", () => {
+  it("drops $ref keys at any depth and leaves everything else untouched", () => {
+    const input = {
+      a: { $ref: "#/$defs/__schema0", type: "object" },
+      b: [{ $ref: "#/elsewhere", keep: 1 }, "plain", { nested: { $ref: "https://example.com/x" } }],
+      c: "$ref is only special as a key",
+      d: 0,
+      e: null
+    };
+    expect(stripFunctionResponseRefs(input)).toEqual({
+      a: { type: "object" },
+      b: [{ keep: 1 }, "plain", { nested: {} }],
+      c: "$ref is only special as a key",
+      d: 0,
+      e: null
+    });
+    // Input untouched.
+    expect((input.a as Record<string, unknown>).$ref).toBe("#/$defs/__schema0");
+  });
+
+  it("passes primitives through and degrades a cycle to a dropped node", () => {
+    expect(stripFunctionResponseRefs("x")).toBe("x");
+    expect(stripFunctionResponseRefs(null)).toBeNull();
+    const cyclic: Record<string, unknown> = { ok: true };
+    cyclic.self = cyclic;
+    expect(stripFunctionResponseRefs(cyclic)).toEqual({ ok: true });
   });
 });
 
