@@ -652,7 +652,9 @@ describe("claimPendingPortalUpdates", () => {
       { data: [] },
       { data: [{ ...stale, status: "failed", attempts: PORTAL_MAX_ATTEMPTS }] }
     ]);
-    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([
+      { ...stale, status: "failed", attempts: PORTAL_MAX_ATTEMPTS }
+    ]);
     const update = calls.find((c) => c.name === "update");
     expect(update?.args[0]).toEqual({
       status: "failed",
@@ -660,6 +662,23 @@ describe("claimPendingPortalUpdates", () => {
       last_error: "retry_exhausted: stuck_in_processing",
       updated_at: new Date(NOW).toISOString()
     });
+  });
+
+  it("returns the failed row when the reclaim update returns no page", async () => {
+    const stale = updateRow({
+      status: "processing",
+      attempts: PORTAL_MAX_ATTEMPTS - 1
+    });
+    const { db } = makeDb([{ data: [stale] }, { data: [] }, { data: null }]);
+    expect(await claimPendingPortalUpdates(db, 25, NOW)).toEqual([
+      {
+        ...stale,
+        status: "failed",
+        attempts: PORTAL_MAX_ATTEMPTS,
+        last_error: "retry_exhausted: stuck_in_processing",
+        updated_at: new Date(NOW).toISOString()
+      }
+    ]);
   });
 
   it("claims nothing for an empty business set, without querying", async () => {
@@ -1558,6 +1577,76 @@ describe("runPortalUpdateSweep", () => {
         partner: null,
         reason: "sweep_error: contacts down",
         permanent: false
+      }
+    ]);
+  });
+
+  it("reports a stuck row that exhausts retries instead of dropping it silently", async () => {
+    const stale = updateRow({
+      id: "99999999-9999-9999-9999-999999999999",
+      status: "processing",
+      attempts: PORTAL_MAX_ATTEMPTS - 1
+    });
+    const fresh = updateRow();
+    const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [stale] },
+      { data: [fresh] },
+      { data: [fresh] },
+      { data: [{ ...stale, status: "failed", attempts: PORTAL_MAX_ATTEMPTS }] },
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await runPortalUpdateSweep(db, deps);
+    expect(out.claimed).toBe(2);
+    expect(out.processed).toBe(1);
+    expect(out.posted).toBe(1);
+    expect(out.superseded).toBe(0);
+    expect(out.budgetStopped).toBe(false);
+    expect(out.failed).toEqual([
+      {
+        rowId: stale.id,
+        businessId: BIZ,
+        partner: null,
+        reason: "retry_exhausted: stuck_in_processing",
+        permanent: true,
+        firstName: "Jim"
+      }
+    ]);
+  });
+
+  it("reports an exhausted stuck row and stops when it is the only row", async () => {
+    const stale = updateRow({
+      id: "99999999-9999-9999-9999-999999999999",
+      status: "processing",
+      attempts: PORTAL_MAX_ATTEMPTS - 1,
+      first_name: null,
+      screenshot_path: "portal-updates/biz-a/row.jpg"
+    });
+    const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [stale] },
+      { data: [] },
+      { data: [{ ...stale, status: "failed", attempts: PORTAL_MAX_ATTEMPTS }] }
+    ]);
+    const out = await runPortalUpdateSweep(db, deps);
+    expect(out.claimed).toBe(1);
+    expect(out.processed).toBe(0);
+    expect(out.posted).toBe(0);
+    expect(out.superseded).toBe(0);
+    expect(out.budgetStopped).toBe(false);
+    expect(out.failed).toEqual([
+      {
+        rowId: stale.id,
+        businessId: BIZ,
+        partner: null,
+        reason: "retry_exhausted: stuck_in_processing",
+        permanent: true,
+        screenshotPath: "portal-updates/biz-a/row.jpg"
       }
     ]);
   });

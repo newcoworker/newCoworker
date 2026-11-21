@@ -996,7 +996,9 @@ export async function enqueuePortalUpdateForTransition(
  * moved to processing are returned. A concurrent sweep claiming the same
  * rows wins none of them twice: the pending update is guarded by the
  * status flip, and the stale update is guarded by updated_at, which the
- * update itself bumps past the cutoff.
+ * update itself bumps past the cutoff. A stale row that exhausts its
+ * retries is failed by the reclaim write and returned with it, so the
+ * sweep can report it instead of dropping it silently.
  */
 export async function claimPendingPortalUpdates(
   supabase: AnyClient,
@@ -1047,6 +1049,7 @@ export async function claimPendingPortalUpdates(
     const candidates = [...staleRows, ...pendingRows].slice(0, limit);
     if (candidates.length === 0) return [];
     const claimedById = new Map<string, PortalUpdateRow>();
+    const exhaustedById = new Map<string, PortalUpdateRow>();
     const staleCandidates = candidates.filter((r) => r.status === "processing");
     const pendingIds = candidates
       .filter((r) => r.status === "pending")
@@ -1095,7 +1098,27 @@ export async function claimPendingPortalUpdates(
           console.error("portal updates stale claim write", error);
           continue;
         }
-        if (exhausted) continue;
+        if (exhausted) {
+          // Return the failed row so the sweep reports it in result.failed;
+          // without it the row is failed in the database and silent in the
+          // sweep summary and the owner alert. Fall back to the candidate
+          // when the update returns no page.
+          const failedRows = (Array.isArray(data) ? data : [])
+            .map((r) => asPortalRow(r))
+            .filter((r): r is PortalUpdateRow => r !== null);
+          if (failedRows.length > 0) {
+            for (const row of failedRows) exhaustedById.set(row.id, row);
+          } else {
+            exhaustedById.set(staleRow.id, {
+              ...staleRow,
+              status: "failed",
+              attempts,
+              last_error: "retry_exhausted: stuck_in_processing",
+              updated_at: nowIso
+            });
+          }
+          continue;
+        }
         for (const row of (Array.isArray(data) ? data : [])
           .map((r) => asPortalRow(r))
           .filter((r): r is PortalUpdateRow => r !== null)) {
@@ -1105,8 +1128,11 @@ export async function claimPendingPortalUpdates(
     }
     // Keep candidate order (stale first), not update order.
     return candidates
-      .filter((r) => claimedById.has(r.id))
-      .map((r) => claimedById.get(r.id) as PortalUpdateRow);
+      .filter((r) => claimedById.has(r.id) || exhaustedById.has(r.id))
+      .map(
+        (r) =>
+          (claimedById.get(r.id) ?? exhaustedById.get(r.id)) as PortalUpdateRow
+      );
   } catch (e) {
     console.error("portal updates claim threw", e);
     return [];
@@ -1795,9 +1821,28 @@ export async function runPortalUpdateSweep(
   result.claimed = rows.length;
   if (rows.length === 0) return result;
 
+  // Rows the reclaim already failed (retry_exhausted: stuck_in_processing)
+  // come back with status failed. Report them and never process them:
+  // they are done, and processing one would post it again. Permanent, so
+  // the route sends the owner alert for them like any other permanent
+  // failure.
+  for (const row of rows.filter((r) => r.status === "failed")) {
+    result.failed.push({
+      rowId: row.id,
+      businessId: row.business_id,
+      partner: row.partner,
+      reason: "retry_exhausted: stuck_in_processing",
+      permanent: true,
+      ...(row.screenshot_path ? { screenshotPath: row.screenshot_path } : {}),
+      ...(row.first_name ? { firstName: row.first_name } : {})
+    });
+  }
+  const claimRows = rows.filter((r) => r.status !== "failed");
+  if (claimRows.length === 0) return result;
+
   const { kept, superseded } = await supersedeOlderPortalUpdates(
     supabase,
-    rows,
+    claimRows,
     deps.nowMs
   );
   result.superseded = superseded.length;
