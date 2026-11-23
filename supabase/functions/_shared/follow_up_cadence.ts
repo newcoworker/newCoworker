@@ -1066,7 +1066,10 @@ const REFUSAL_PHRASES = [
  * it needs its object checked, so hasRemoveMeOptOut handles it.
  */
 const OPT_OUT_PATTERNS: readonly RegExp[] = [
-  /\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)( (and|or) (texting|calling|messaging|contacting|emailing))? (me|us|this number)\b/g,
+  // A verb list is one refusal: "stop calling, texting and emailing
+  // me" refuses every channel listed, not just the first. The cleanup
+  // strips commas, so a comma between verbs is a bare space here.
+  /\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)(( and | or | )(texting|txting|txt|contacting|messaging|emailing|calling|sending))* (me|us|this number)\b/g,
   /\bstop sending (me |us )?(texts|messages|emails)\b/g,
   /\b(do not|dont) send (me |us )?(anymore |any more |no more )?(texts|messages|emails)\b/g,
   /\bquit (texting|calling|messaging|contacting) (me|us)\b/g,
@@ -1148,7 +1151,8 @@ function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
 function isOnlyPoliteWords(rest: string): boolean {
   const trimmed = rest.trim();
   if (!trimmed) return true;
-  return /^(please|pls|thanks|thank you|ok|now|already|it)( (please|pls|thanks|thank you|ok|now|already|it))*$/.test(trimmed);
+  // "por favor" is a polite word too ("no mas mensajes por favor").
+  return /^(please|pls|thanks|thank you|ok|now|already|it|por favor)( (please|pls|thanks|thank you|ok|now|already|it|por favor))*$/.test(trimmed);
 }
 
 /**
@@ -1175,7 +1179,15 @@ function isOnlyPoliteWords(rest: string): boolean {
  * already", and "ya te dije antes" are not redirects. The imperative
  * "escribeme" (write me) is a different word from the infinitive
  * "escribirme" (to write to me) in "deja de escribirme", so the stop
- * verb never trips the redirect.
+ * verb never trips the redirect. A channel request inside a negated
+ * span does not count, and a permanent word ("ever", "any day",
+ * "again", ...) makes the weekday, today, until and after-time forms
+ * part of the refusal instead of a redirect. "just / only / i prefer"
+ * count only with a redirect-only tail, "use" only with 7 or more
+ * digits, "mejor por" only with a channel and "mejor en" only with
+ * "la (manana|tarde|noche)" or "otro momento", and "after/before" a
+ * number only with a clock-time continuation. When "contact" or
+ * "message" is refused, every channel is refused.
  */
 /** Channel words a negated span can list: verbs and their -ing forms. */
 const NEGATED_CHANNEL_WORDS = new Set([
@@ -1243,17 +1255,107 @@ function negatedChannels(cleaned: string): Set<string> {
   return refused;
 }
 
+/**
+ * True when the rest after a redirect cue ("just text", "text only",
+ * "i prefer texts") is only "me", "instead", or polite words.
+ * "just text my wife", "my email only is for work" and "i prefer
+ * texts from humans" carry a different object, so they do not count.
+ */
+function isOnlyRedirectTail(rest: string): boolean {
+  const trimmed = rest.trim();
+  if (!trimmed) return true;
+  return /^(me|instead|please|pls|thanks|thank you|ok|now|already|it)( (me|instead|please|pls|thanks|thank you|ok|now|already|it))*$/.test(trimmed);
+}
+
+/** True when any match of the cue pattern has a redirect-only tail. */
+function hasCueWithRedirectTail(cleaned: string, pattern: RegExp): boolean {
+  for (const match of cleaned.matchAll(pattern)) {
+    if (isOnlyRedirectTail(cleaned.slice(match.index + match[0].length))) return true;
+  }
+  return false;
+}
+
+/**
+ * True when "use" is followed by a number of 7 or more digits
+ * (spaces and dashes allowed): "use 602-555-1234" is a redirect,
+ * "use 911" is not a phone number.
+ */
+function hasUseNumberRedirect(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\buse ((my|this) number )?([\d][\d -]*)/g)) {
+    const digits = match[3].replace(/[^0-9]/g, "");
+    if (digits.length >= 7) return true;
+  }
+  return false;
+}
+
+/**
+ * Words that cannot be a count noun after a clock-time number: a
+ * number followed by one of these ("call after 5 today", "after 5
+ * please") is still a clock time. Anything else after the number
+ * ("after 3 requests", "after 9 calls", "after 2 warnings") is a
+ * count noun, so the number is not a clock time.
+ */
+const NON_NOUN_AFTER_TIME = new Set([
+  "already", "please", "pls", "thanks", "today", "tomorrow", "tonight",
+  "later", "sharp", "ish", "onwards", "onward", "or", "and", "now",
+  "then", "again", "still", "yet", "just", "only", "even", "right",
+  "am", "pm"
+]);
+
+/**
+ * True when "after/before <number>" is a clock time: the number is
+ * followed by nothing, "am"/"pm", "o clock", or a non-noun. This is
+ * the allowlist that replaces the count-noun denylist: any noun after
+ * the number means the number counts something, not a time.
+ */
+function hasAfterBeforeClockTime(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\b(after|before) (\d+)\b/g)) {
+    const after = cleaned.slice(match.index + match[0].length);
+    // "o clock" has a space: the cleanup strips the apostrophe from
+    // "o'clock", so both read as "o clock" here.
+    if (/^ ?o'? ?clock\b/.test(after)) return true;
+    const trimmed = after.trim();
+    if (!trimmed) return true;
+    if (NON_NOUN_AFTER_TIME.has(trimmed.split(" ")[0])) return true;
+  }
+  return false;
+}
+
 function hasRedirect(cleaned: string): boolean {
   const padded = ` ${cleaned} `;
+  // The refused set is shared by the weekday / today checks and the
+  // final requested-channel check below. A permanent word makes the
+  // weekday, today, until and after-time forms part of the refusal
+  // instead of a redirect: "Never text me on Monday or any other
+  // day" ends the series, while "Text me on Saturday instead" pauses
+  // it. "never" itself is not in the list: the word boundary keeps
+  // "ever" from matching inside it.
+  const refused = negatedChannels(cleaned);
+  const hasPermanentWord = /\b(ever|any( other)? day|anytime|at all|forever|again|nunca|jamas)\b/.test(cleaned);
   if (/\binstead\b(?! of\b)/.test(cleaned)) return true;
   if (/\b(text|call|email) is better\b/.test(cleaned)) return true;
   if (/\bbetter to (text|call|email)\b/.test(cleaned)) return true;
-  if (/\bmejor\b[ ,]*(llamame|escribeme|en|por(?! favor)|manana|despues)\b/.test(cleaned)) return true;
+  // "mejor por" counts only with a channel, "mejor en" only with
+  // "la (manana|tarde|noche)" or "otro momento": "mejor por mi
+  // salud" and "mejor en otra vida" are refusals, not redirects.
+  if (/\bmejor\b[ ,]*(llamame|escribeme|manana|despues)\b/.test(cleaned)) return true;
+  if (/\bmejor por (whatsapp|correo|email|mensaje|texto|telefono)\b/.test(cleaned)) return true;
+  if (/\bmejor en (la (manana|tarde|noche)|otro momento)\b/.test(cleaned)) return true;
   if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never)\b)/.test(cleaned)) return true;
   if (padded.includes(" tan tarde ")) return true;
   if (/\bantes de la[s]? \d+\b/.test(cleaned)) return true;
-  if (/\b(after|before) (\d+(am|pm)|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
-  if (/\b(after|before) \d+(?!\s+(messages?|times?|texts?|days?|years?|weeks?|months?|hours?|minutes?|seconds?))\b/.test(cleaned)) return true;
+  // After/before a clock time counts, never a number followed by a
+  // count noun. A permanent word gates both forms: "Never text me
+  // again after 2 warnings" is a refusal, "call after 5" is a pause.
+  // "antes de las" above is not gated: "nunca me llamen antes de
+  // las 9" still pauses.
+  if (
+    !hasPermanentWord &&
+    /\b(after|before) (\d+(am|pm)|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)
+  ) {
+    return true;
+  }
+  if (!hasPermanentWord && hasAfterBeforeClockTime(cleaned)) return true;
   if (/\b(texting|text|calling|call|emailing|email|messaging|message|contacting|contact)( (me|us))? at work\b/.test(cleaned)) return true;
   const aboutMatch = /\babout\b/.exec(cleaned);
   if (aboutMatch) {
@@ -1264,18 +1366,37 @@ function hasRedirect(cleaned: string): boolean {
       if (/\b(i want|send me|show me|interested in)\b/.test(positive)) return true;
     }
   }
-  if (/\b(until|till|til) (after\b|january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|autumn|winter|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next (week|month|year)|later|\d+(am|pm))\b/.test(cleaned)) return true;
-  if (/\bjust (text|call|email)( me)?\b/.test(cleaned)) return true;
-  if (/\b(text|call|email) only\b/.test(cleaned)) return true;
-  if (/\bi prefer (texts|calls|emails)\b/.test(cleaned)) return true;
-  if (/\buse ((my|this) number )?\d{3,}( \d+)*\b/.test(cleaned)) return true;
-  if (/\b(text|call|email)( me)?( on)? (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
-  if (/\b(text|call|email)( me)? (later )?(today|tonight|this (morning|afternoon|evening))\b/.test(cleaned)) return true;
+  if (
+    !hasPermanentWord &&
+    /\b(until|till|til) (after\b|january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|autumn|winter|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next (week|month|year)|later|\d+(am|pm))\b/.test(cleaned)
+  ) {
+    return true;
+  }
+  // "hasta" plus a month, a time word, a weekday, or a week is a
+  // pause: "No me escribas hasta enero" keeps going.
+  if (/\bhasta (enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|manana|despues|el (lunes|martes|miercoles|jueves|viernes|sabado|domingo)|la semana|la proxima semana)\b/.test(cleaned)) return true;
+  if (hasCueWithRedirectTail(cleaned, /\bjust (text|call|email)\b/g)) return true;
+  if (hasCueWithRedirectTail(cleaned, /\b(text|call|email) only\b/g)) return true;
+  if (hasCueWithRedirectTail(cleaned, /\bi prefer (texts|calls|emails)\b/g)) return true;
+  if (hasUseNumberRedirect(cleaned)) return true;
+  // A weekday or today request counts only when its channel is not
+  // one of the refused channels and no permanent word is present:
+  // "Never text me on Monday" ends the series, while "Stop texting
+  // me, call me Monday" pauses it.
+  if (!hasPermanentWord) {
+    for (const match of cleaned.matchAll(/\b(text|call|email)( me)?( on)? (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g)) {
+      if (!refused.has(match[1])) return true;
+    }
+    for (const match of cleaned.matchAll(/\b(text|call|email)( me)? (later )?(today|tonight|this (morning|afternoon|evening))\b/g)) {
+      if (!refused.has(match[1])) return true;
+    }
+  }
   // A requested channel counts only when it is not one of the refused
   // channels: "dont email me, text me" redirects, "dont text me or
-  // call me" does not.
-  const refused = negatedChannels(cleaned);
-  if (refused.size > 0) {
+  // call me" does not. When "contact" or "message" is refused, every
+  // channel is refused: "Dont text me. Email me if you must, but
+  // honestly never contact me again" is an opt-out, not a redirect.
+  if (refused.size > 0 && !refused.has("contact") && !refused.has("message")) {
     for (const req of cleaned.matchAll(/\b(text|call|email) me\b/g)) {
       if (refused.has(req[1])) continue;
       return true;
@@ -1383,6 +1504,18 @@ function hasNoMoreOptOut(cleaned: string): boolean {
 }
 
 /**
+ * True when "no mas (mensajes|textos|llamadas)" is an opt-out: the
+ * whole message, or with only polite words after it. "no mas mensajes
+ * de Juan" is about Juan, not us.
+ */
+function hasNoMasOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\bno mas (mensajes|textos|llamadas)\b/g)) {
+    if (isOnlyPoliteWords(cleaned.slice(match.index + match[0].length))) return true;
+  }
+  return false;
+}
+
+/**
  * True when "unsubscribe" is an instruction to us: bare, "unsubscribe
  * me", or "unsubscribe from" our own list, texts, contacts or mailing.
  * A question about how to unsubscribe ("how do I unsubscribe?") asks
@@ -1457,6 +1590,7 @@ function hasHardOptOut(cleaned: string): boolean {
   if (hasRemoveMeOptOut(cleaned)) return true;
   if (hasRemoveNumberOptOut(cleaned)) return true;
   if (hasNoMoreOptOut(cleaned)) return true;
+  if (hasNoMasOptOut(cleaned)) return true;
   if (hasUnsubscribeOptOut(cleaned)) return true;
   if (hasOptOutOptOut(cleaned)) return true;
   // Every match counts, not just the first: a negated first opt-out

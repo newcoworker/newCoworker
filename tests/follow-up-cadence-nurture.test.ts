@@ -1062,7 +1062,69 @@ describe("classifyCadenceReply", () => {
     ["Stop texting this number, use 602-555-1234", "other"],
     ["Stop texting me, call me Monday", "other"],
     ["Stop emailing me, text me later today", "other"],
-    ["Don't call me, text me this evening", "other"]
+    ["Don't call me, text me this evening", "other"],
+    // Round 10, item 1: a channel request inside a negated span does
+    // not count, and a permanent word ("ever", "any day", "again",
+    // ...) makes the weekday, today, until and after-time forms part
+    // of the refusal instead of a redirect.
+    ["Never text me on Monday or any other day", "not_interested"],
+    ["Don't text me on Sunday or ever", "not_interested"],
+    ["Never call me today or any day", "not_interested"],
+    // Round 10, item 1: the negated-span rule on its own, with no
+    // permanent word: the requested channel is the refused one.
+    ["Never text me on Monday", "not_interested"],
+    ["Never call me today", "not_interested"],
+    // Round 10, item 1: the forms still pause when the channel is not
+    // refused and no permanent word is present.
+    ["Text me on Saturday instead", "other"],
+    ["Don't text me until after 5pm", "other"],
+    // Round 10, item 2: "just / only / i prefer" count only with a
+    // redirect-only tail (nothing, "me", polite words, "instead").
+    ["Stop texting me, just text my wife", "not_interested"],
+    ["Stop texting me, my email only is for work", "not_interested"],
+    ["Stop texting me, I prefer texts from humans", "not_interested"],
+    ["No calls, text only please", "other"],
+    // Round 10, item 3: "use" plus a number counts only for 7 or
+    // more digits. The spaced 602 number still redirects.
+    ["Stop texting me, use 911 if you need help lol", "not_interested"],
+    ["Stop texting me, use 602 555 1234", "other"],
+    // Round 10, item 4: the clock-time allowlist replaces the
+    // count-noun denylist. A bare number, "o clock", or a non-noun
+    // after it is still a clock time.
+    ["Stop texting me, I asked after 3 requests", "not_interested"],
+    ["Stop texting me after 9 calls", "not_interested"],
+    ["Never text me again after 2 warnings", "not_interested"],
+    ["call after 5", "other"],
+    ["call after 5 o clock", "other"],
+    ["call after 5 today", "other"],
+    // Round 10, item 4: the allowlist branches only run when a hard
+    // opt-out is present (hasRedirect runs after hasHardOptOut), so
+    // these two pin the "o clock" and non-noun branches through one.
+    ["Stop texting me, call after 5 o clock", "other"],
+    ["Stop texting me, call after 5 today", "other"],
+    // Round 10, item 5: "mejor por" counts only with a channel,
+    // "mejor en" only with "la (manana|tarde|noche)" or "otro
+    // momento".
+    ["No me escribas mas, mejor por mi salud", "not_interested"],
+    ["Ya no me manden mensajes, mejor en otra vida", "not_interested"],
+    ["mejor por whatsapp", "other"],
+    ["mejor en la manana", "other"],
+    // Round 10, item 5: the "mejor por" channel branch only runs
+    // when a hard opt-out is present, so this pins it through one.
+    ["No me llames, mejor por whatsapp", "other"],
+    // Round 10, item 6: when "contact" or "message" is refused,
+    // every channel is refused.
+    ["Dont text me. Email me if you must, but honestly never contact me again", "not_interested"],
+    // Round 10, item 7: a verb list is one refusal.
+    ["stop calling, texting and emailing me", "not_interested"],
+    // Round 10, item 8: "no mas (mensajes|textos|llamadas)" with
+    // only polite words after it. About someone else, it is not
+    // about us.
+    ["no mas mensajes", "not_interested"],
+    ["no mas mensajes por favor", "not_interested"],
+    ["no mas mensajes de Juan", "other"],
+    // Round 10, item 9 (optional): "hasta" plus a month is a pause.
+    ["No me escribas hasta enero", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
