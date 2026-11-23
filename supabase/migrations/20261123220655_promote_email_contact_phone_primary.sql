@@ -1,31 +1,38 @@
--- A usable phone attached to an email-keyed contact becomes the primary key.
+-- Re-stamp of 20261114223609_promote_email_contact_phone_primary.sql.
 --
--- contacts.customer_e164 is the contact key. An email-only person is keyed
--- email:<address>, and the address is also stored in contacts.email. When a
--- real E.164 number was later folded in, merge_customer_memories kept the
--- email key and parked the number in alias_e164s. Anything that dials or
--- texts the primary key then fails, and STOP handling that starts from that
--- key cannot reach the number the person actually uses.
+-- The original migration defined promote_email_contact_to_phone and
+-- record_customer_interaction before those functions landed on main via
+-- #2256 (20261115175946_promote_email_contact_to_phone.sql,
+-- 20261115184103_fold_email_contact_into_phone.sql, and
+-- 20261115203526_record_customer_interaction_phone_lock.sql). The old stamp
+-- sorts before the phone-lock migration, so applying it as-is would run
+-- before (on a fresh database) or be refused out of order (on production),
+-- and its older promote body would overwrite main's newer one.
 --
--- promote_email_contact_to_phone is the one write every path uses:
---   * in place, when nobody else owns the number: the same row's key becomes
---     the phone, the address stays in email, and the number leaves alias_e164s.
---     Other phone aliases and short codes stay aliases. The email key is not
---     written into alias_e164s (that array only holds numbers).
---   * a collision, when another contact is already keyed by the phone: the
---     email-keyed row is folded into that phone row. Memories, interaction
---     counters, tags, do-not-contact, and the stricter SMS reply mode move
---     with it. A customer STOP on sms_opt_outs is copied onto the phone and
---     is never downgraded to a reversible owner block.
+-- This file re-declares both functions with main's current bodies, verbatim:
+-- promote_email_contact_to_phone as of 20261115184103 (collision fold, the
+-- residency-journal delete-plus-insert thread move, manual name wins) and
+-- record_customer_interaction as of 20261115203526 (the phone advisory lock
+-- taken before the alias update, plus the promotion call). Applying this
+-- migration after main's three is a no-op: it keeps both behaviors (inbound
+-- promotion and the phone lock) and cannot regress either function.
 --
--- This migration does not update any contact. The backfill script
--- (debug/rekey-email-contacts-to-phone.ts) is the operator-run pass.
--- record_customer_interaction calls the function when an inbound text or
--- call arrives on a number that is only an alias of an email-keyed contact,
--- so a later message converges on the phone even before the backfill runs.
+-- grants: promote_email_contact_to_phone and record_customer_interaction are
+-- granted to service_role below, matching main.
+
+-- Fold an email-keyed contact into the contact that already owns the phone.
 --
--- grants: promote_email_contact_to_phone and the replaced
--- record_customer_interaction are granted to service_role below.
+-- The previous version raised on that collision and wrote nothing. This
+-- replaces the function so the phone row keeps tags, memories, interaction
+-- counts, do-not-contact, and STOP, then the email-keyed row is deleted
+-- after its links are re-pointed. A manual display_name wins over an auto
+-- one, and name_source matches the name that survives. The thread move
+-- stays a delete of the old key plus an insert of the new one.
+--
+-- This migration does not update any contact by itself.
+--
+-- grants: the replaced promote_email_contact_to_phone is granted to
+-- service_role below.
 
 create or replace function public.promote_email_contact_to_phone(
   p_business_id uuid,
@@ -45,6 +52,7 @@ declare
   v_source text[];
   v_aliases text[];
   v_alias text;
+  v_thread public.sms_rowboat_threads;
   v_tags text[];
   v_seen text[];
   v_tag text;
@@ -62,11 +70,11 @@ begin
   end if;
 
   -- Advisory locks before any row lock. '+' sorts before 'email:', so the
-  -- phone row is locked first below. record_customer_interaction takes the
-  -- same phone advisory lock before its alias update, which already holds
-  -- the email row. Without the shared advisory lock those two orders
-  -- deadlock: inbound waits on the phone row, and a promotion that already
-  -- owns the phone row waits on the email row.
+  -- phone row is locked first below. A caller that already holds the email
+  -- row, such as record_customer_interaction's alias update, has to take
+  -- this same phone advisory lock first. Otherwise that caller waits on the
+  -- phone row while a promotion that already owns the phone row waits on
+  -- the email row.
   perform pg_advisory_xact_lock(
     hashtext('promote_email_contact_to_phone'),
     hashtext(p_business_id::text || ':' || least(p_email_key, p_phone))
@@ -116,17 +124,30 @@ begin
   -- Conversation rows and a pending text stored under the email key follow
   -- the phone. A thread that already exists for the phone wins; the email-key
   -- thread is dropped rather than violating the primary key.
-  delete from public.sms_rowboat_threads as email_thread
-    using public.sms_rowboat_threads as phone_thread
-   where email_thread.business_id = p_business_id
-     and email_thread.customer_e164 = v_old_key
-     and phone_thread.business_id = p_business_id
-     and phone_thread.customer_e164 = p_phone;
-  update public.sms_rowboat_threads
-     set customer_e164 = p_phone,
-         updated_at = now()
+  --
+  -- customer_e164 is part of the primary key. The residency journal records
+  -- an UPDATE as an upsert of NEW only, so changing the key in place would
+  -- leave the email-keyed row on a tenant box and also insert the phone
+  -- copy. Delete the old key, then insert the new one, so the journal
+  -- records a delete and an upsert.
+  select * into v_thread
+    from public.sms_rowboat_threads
    where business_id = p_business_id
      and customer_e164 = v_old_key;
+  if found then
+    delete from public.sms_rowboat_threads
+     where business_id = p_business_id
+       and customer_e164 = v_old_key;
+    if not exists (
+      select 1 from public.sms_rowboat_threads
+       where business_id = p_business_id
+         and customer_e164 = p_phone
+    ) then
+      v_thread.customer_e164 := p_phone;
+      v_thread.updated_at := now();
+      insert into public.sms_rowboat_threads select (v_thread).*;
+    end if;
+  end if;
 
   update public.sms_inbound_jobs
      set customer_e164 = p_phone
@@ -232,10 +253,18 @@ begin
   end;
 
   update public.contacts
-     set display_name = coalesce(nullif(btrim(coalesce(v_phone.display_name, '')), ''), v_email.display_name),
+     -- Manual wins, and name_source matches the name that survives. An auto
+     -- phone label must not be frozen just because the email name was manual.
+     set display_name = case
+           when v_phone.name_source = 'manual' and nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then v_phone.display_name
+           when v_email.name_source = 'manual' and nullif(btrim(coalesce(v_email.display_name, '')), '') is not null then v_email.display_name
+           else coalesce(nullif(btrim(coalesce(v_phone.display_name, '')), ''), v_email.display_name)
+         end,
          name_source = case
-           when v_phone.name_source = 'manual' or v_email.name_source = 'manual' then 'manual'
-           else 'auto'
+           when v_phone.name_source = 'manual' and nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then 'manual'
+           when v_email.name_source = 'manual' and nullif(btrim(coalesce(v_email.display_name, '')), '') is not null then 'manual'
+           when nullif(btrim(coalesce(v_phone.display_name, '')), '') is not null then v_phone.name_source
+           else v_email.name_source
          end,
          summary_md = v_summary,
          pinned_md = v_pinned,
@@ -354,6 +383,18 @@ comment on function public.promote_email_contact_to_phone(uuid, text, text) is
 -- Inbound SMS and voice record the interaction alias-first. When that alias
 -- hit is an email-keyed contact and the caller is a real phone, promote
 -- before returning so the number does not stay secondary.
+--
+-- The alias update locks the email-keyed row, while
+-- promote_email_contact_to_phone locks the phone row first. A second
+-- promotion that already holds the phone row waits on the email row, and
+-- Postgres aborts one of them. Both sides now take the same transaction
+-- advisory lock on the phone before any of those row locks, so the two
+-- orders cannot deadlock. Only a dialable E.164 number takes the lock or
+-- promotes: a short code stays an alias and the email key is left in place.
+--
+-- grants: record_customer_interaction is granted to service_role below.
+-- No new object is created here; the function already exists.
+
 create or replace function public.record_customer_interaction(
   p_business_id uuid,
   p_customer_e164 text,

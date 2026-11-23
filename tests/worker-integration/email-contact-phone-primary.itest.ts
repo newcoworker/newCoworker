@@ -509,4 +509,108 @@ describe("email contact phone primary", () => {
     );
     expect(still.data).toMatchObject({ customer_e164: "email:short@example.com" });
   });
+
+  it("keeps the phone lock after the inbound path promotes an email contact", async () => {
+    const businessId = await seedBusiness(db, "Phone primary lock after promote");
+    const phone = "+15555550123";
+    const emailKey = "email:lockafter@example.com";
+    await seedContact(db, businessId, emailKey, {
+      email: "lockafter@example.com",
+      display_name: "Lock After",
+      alias_e164s: [phone],
+      interaction_count: 1,
+      total_interaction_count: 1
+    });
+    await must(
+      "thread",
+      db.from("sms_rowboat_threads").insert({
+        business_id: businessId,
+        customer_e164: emailKey,
+        rowboat_conversation_id: "conv-lockafter"
+      })
+    );
+    // Journal only the promote. The seed inserts above stay off the journal
+    // because the business is still in supabase mode.
+    await must(
+      "residency",
+      db.from("businesses").update({ data_residency_mode: "dual" }).eq("id", businessId)
+    );
+
+    // The inbound text on the alias promotes the contact to the phone.
+    const hit = await must(
+      "inbound",
+      db.rpc("record_customer_interaction", {
+        p_business_id: businessId,
+        p_customer_e164: phone,
+        p_channel: "sms",
+        p_display_name: null
+      })
+    );
+    const row = rowOf<{ id?: string; customer_e164?: string; email?: string }>(hit.data);
+    expect(row.customer_e164).toBe(phone);
+    expect(row.email).toBe("lockafter@example.com");
+
+    // The promotion moved the thread the residency-safe way (delete the old
+    // key, insert the new one). The pre-rebase promote updated the key in
+    // place, which journals only an upsert and leaves the email-keyed row on
+    // a tenant box.
+    const journal = await must(
+      "journal",
+      db
+        .from("residency_write_journal")
+        .select("op, payload")
+        .eq("business_id", businessId)
+        .eq("table_name", "sms_rowboat_threads")
+        .order("seq")
+    );
+    expect(
+      ((journal.data ?? []) as { op: string; payload: { customer_e164?: string } }[]).map(
+        (entry) => `${entry.op}:${entry.payload.customer_e164}`
+      )
+    ).toEqual([`delete:${emailKey}`, `upsert:${phone}`]);
+
+    // The phone lock still holds after the promotion: both functions still
+    // take the phone advisory lock before any row lock. A re-stamp that
+    // re-declared the pre-lock record_customer_interaction would fail here.
+    const client = new Client({ connectionString: dbUrl() });
+    await client.connect();
+    try {
+      const { rows } = await client.query<{ name: string; def: string }>(
+        `select p.proname as name, pg_get_functiondef(p.oid) as def
+           from pg_proc p
+           join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'public' and p.proname = any($1::text[])`,
+        [["record_customer_interaction", "promote_email_contact_to_phone"]]
+      );
+      const defOf = (name: string) => rows.find((r) => r.name === name)?.def ?? "";
+      const recordDef = defOf("record_customer_interaction");
+      const promoteDef = defOf("promote_email_contact_to_phone");
+      expect(recordDef).toContain("pg_advisory_xact_lock");
+      expect(recordDef.indexOf("pg_advisory_xact_lock")).toBeLessThan(recordDef.indexOf("alias_e164s @>"));
+      expect(promoteDef).toContain("pg_advisory_xact_lock");
+      expect(promoteDef.indexOf("pg_advisory_xact_lock")).toBeLessThan(promoteDef.indexOf("for update"));
+    } finally {
+      await client.end();
+    }
+
+    // A second inbound on the promoted phone still resolves to the same
+    // phone-keyed contact instead of recreating the email row.
+    const again = await must(
+      "again",
+      db.rpc("record_customer_interaction", {
+        p_business_id: businessId,
+        p_customer_e164: phone,
+        p_channel: "sms",
+        p_display_name: null
+      })
+    );
+    const againRow = rowOf<{ id?: string; customer_e164?: string }>(again.data);
+    expect(againRow.id).toBe(row.id);
+    expect(againRow.customer_e164).toBe(phone);
+    const count = await must(
+      "count",
+      db.from("contacts").select("id", { count: "exact", head: true }).eq("business_id", businessId)
+    );
+    expect(count.count).toBe(1);
+  });
 });
