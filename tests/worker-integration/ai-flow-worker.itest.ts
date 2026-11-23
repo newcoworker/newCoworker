@@ -953,6 +953,84 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(await outboundTo(biz)).toEqual([]);
   });
 
+  it("area-code inference overrides a weak stored zone for the recipient clock", async () => {
+    // #2307 follow-up (NCPO p193): the no-source test above seeds a 415 San
+    // Francisco number, where area-code inference (415 -> Los Angeles) agrees
+    // with the stored zone, so it cannot tell inference apart from the stored
+    // row. This test seeds a 416 Toronto number with a stored Los Angeles zone
+    // and no source, so only inference can move the clock: the send must wait
+    // on Toronto's clock. The business clock is Los Angeles, the same as the
+    // stored zone, so a deferral proves inference ran, not the stored row or
+    // the business clock. Toronto runs 3h ahead of Los Angeles year-round, so
+    // the current Los Angeles hour always sits outside the Toronto-centred
+    // window: without inference the send goes out and this test fails.
+    const biz = await seedBusiness(db, "IT inference overrides weak zone tz");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/Los_Angeles" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+    const { data: firstRow, error: firstErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", FIRST)
+      .single();
+    expect(firstErr).toBeNull();
+    const firstId = (firstRow as { id: string }).id;
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: firstId },
+          body: "Hi, following up",
+          quietHours: recipientQuietHoursIn("America/Toronto")
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "sms",
+        from: FIRST,
+        windowText: "Hi, I am interested in selling my home. Please call me back."
+      },
+      {}
+    );
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    // Inference (416 -> Toronto) overrides the weak stored Los Angeles zone,
+    // so the send defers on Toronto's clock instead of going out on the
+    // Los Angeles clock shared by the stored row and the business.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+    expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+    // And the inference was persisted onto the row for the next claim.
+    const { data: afterRow, error: afterErr } = await db
+      .from("contacts")
+      .select("timezone, timezone_source")
+      .eq("business_id", biz)
+      .eq("customer_e164", FIRST)
+      .single();
+    expect(afterErr).toBeNull();
+    expect(afterRow).toMatchObject({ timezone: "America/Toronto", timezone_source: "area_code" });
+  });
+
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
     // No business timezone and no contact timezone: quiet hours resolve
