@@ -1586,6 +1586,83 @@ describe("POST /api/rowboat/tool-call edit-automations tools", () => {
   });
 });
 
+describe("POST /api/rowboat/tool-call edit gate with a jobId", () => {
+  const JOB_ID = "55555555-5555-4555-8555-555555555555";
+  const OTHER_JOB_ID = "66666666-6666-4666-8666-666666666666";
+
+  function makeRequestWithJobId(content: string, jobId?: string): Request {
+    return new Request("http://localhost/api/rowboat/tool-call", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-signature-jwt": "jwt" },
+      body: JSON.stringify(
+        jobId ? { requestId: "req-1", content, jobId } : { requestId: "req-1", content }
+      )
+    });
+  }
+
+  function editContent(): string {
+    return makeContent("dashboard_edit_aiflow", {
+      flow: "Clever Update Leads",
+      instructions: "Change the update note wording"
+    });
+  }
+
+  beforeEach(() => {
+    vi.mocked(editAiFlowTool).mockResolvedValue({ ok: true } as never);
+  });
+
+  it("passes a JWT-verified jobId to the gate, so the edit resolves against that job", async () => {
+    const content = editContent();
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content, { jobId: JOB_ID }));
+    const res = await POST(makeRequestWithJobId(content, JOB_ID));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(checkInFlightChatJobEditGate)).toHaveBeenCalledWith(BIZ, undefined, {
+      jobId: JOB_ID
+    });
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalled();
+  });
+
+  it("ignores a body jobId the JWT does not carry, and gates exactly as today", async () => {
+    // Pre-fork sender, or a body value nobody signed: unverified means
+    // absent, the business-level lookup decides, no behavior change.
+    const content = editContent();
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequestWithJobId(content, JOB_ID));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(checkInFlightChatJobEditGate)).toHaveBeenCalledWith(BIZ);
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalled();
+  });
+
+  it("ignores a body jobId that mismatches the signed claim", async () => {
+    const content = editContent();
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(
+      claimsFor(content, { jobId: OTHER_JOB_ID })
+    );
+    const res = await POST(makeRequestWithJobId(content, JOB_ID));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(checkInFlightChatJobEditGate)).toHaveBeenCalledWith(BIZ);
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalled();
+  });
+
+  it("ignores a claims-only jobId when the body carries none", async () => {
+    const content = editContent();
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content, { jobId: JOB_ID }));
+    const res = await POST(makeRequestWithJobId(content));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(checkInFlightChatJobEditGate)).toHaveBeenCalledWith(BIZ);
+    expect(vi.mocked(editAiFlowTool)).toHaveBeenCalled();
+  });
+
+  it("a verified jobId on a non-edit tool never reaches the gate", async () => {
+    vi.mocked(lookupCustomerByPhone).mockResolvedValue({ ok: true } as never);
+    const content = makeContent("customer_lookup_by_phone", { phone: "+15551230000" });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content, { jobId: JOB_ID }));
+    const res = await POST(makeRequestWithJobId(content, JOB_ID));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(checkInFlightChatJobEditGate)).not.toHaveBeenCalled();
+  });
+});
+
 describe("POST /api/rowboat/tool-call schedule_text (texting coworker)", () => {
   it("gated on its own sms toggle and dispatched to the core with the parsed args", async () => {
     vi.mocked(isAgentToolEnabled).mockResolvedValue(true);

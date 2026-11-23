@@ -15,7 +15,8 @@ import {
   checkInFlightChatJobEditGate,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
   serializeChatJobStatus,
-  type DashboardChatJobRow
+  type DashboardChatJobRow,
+  type DashboardChatJobStatus
 } from "@/lib/db/dashboard-chat-jobs";
 
 type Chain = {
@@ -596,6 +597,137 @@ describe("checkInFlightChatJobEditGate", () => {
       allowed: true,
       reason: "allowed"
     });
+    expect(defaultClientSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkInFlightChatJobEditGate with a jobId", () => {
+  const JOB_A = "66666666-6666-4666-8666-666666666666";
+  const JOB_B = "77777777-7777-4777-8777-777777777777";
+  const WORKER = "worker-1";
+  const NOW = new Date().toISOString();
+  const STALE = "2020-01-01T00:00:00.000Z";
+
+  type ScopedRow = {
+    can_manage_aiflows: boolean | null;
+    status: DashboardChatJobStatus;
+    claimed_by: string | null;
+    claimed_at: string | null;
+  };
+
+  function scopedRow(overrides: Partial<ScopedRow> = {}): ScopedRow {
+    return {
+      can_manage_aiflows: true,
+      status: "processing",
+      claimed_by: WORKER,
+      claimed_at: NOW,
+      ...overrides
+    };
+  }
+
+  // The business-level rows the fallback lookup would see: two fresh
+  // worker jobs, so any fall-through answers multiple_jobs and any
+  // scoped verdict proves the gate resolved against the named job.
+  const TWO_BUSINESS_JOBS = [{ can_manage_aiflows: true }, { can_manage_aiflows: false }];
+
+  function scopedDb(
+    row: ScopedRow | null,
+    businessRows: Array<{ can_manage_aiflows: boolean | null }> = TWO_BUSINESS_JOBS
+  ) {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: row, error: null });
+    c.limit.mockResolvedValue({ data: businessRows, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    return c;
+  }
+
+  it("resolves an owner turn against its own job when two worker chats overlap (allowed, not multiple_jobs)", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: true }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.eq).toHaveBeenCalledWith("id", JOB_A);
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // The business-level lookup never ran: no multiple_jobs ambiguity.
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("resolves a staff turn against its own job when two worker chats overlap (role, not multiple_jobs)", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: false }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_B })
+    ).resolves.toEqual({ allowed: false, reason: "role" });
+    expect(c.eq).toHaveBeenCalledWith("id", JOB_B);
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("reports null_bit when the named job carries a NULL bit, even with another fresh job in flight", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: null }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "null_bit" });
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the business-level lookup when the job id names no row (behaves exactly as today)", async () => {
+    const c = scopedDb(null, [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job is not processing (a done job is not the in-flight turn)", async () => {
+    const c = scopedDb(scopedRow({ status: "done" }), [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job is held by the platform inline path (it never produces a webhook call)", async () => {
+    const c = scopedDb(scopedRow({ claimed_by: "vercel-inline" }), [
+      { can_manage_aiflows: true }
+    ]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job's claim is stale (its worker is gone)", async () => {
+    const c = scopedDb(scopedRow({ claimed_at: STALE }), [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("reports read_error when the scoped lookup fails, without falling back to the ambiguous business lookup", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "boom" } });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "read_error" });
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("reports read_error when the scoped lookup throws", async () => {
+    const c = chain();
+    c.maybeSingle.mockRejectedValue("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "read_error" });
+  });
+
+  it("uses the explicit client when one is passed (no default service client created)", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: scopedRow(), error: null });
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, makeDb(c) as never, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
     expect(defaultClientSpy).not.toHaveBeenCalled();
   });
 });

@@ -413,6 +413,15 @@ async function callRowboat(messages, conversationId, state, opts = {}) {
   const url = `${ROWBOAT_BASE_URL}/api/v1/${ROWBOAT_PROJECT_ID}/chat`;
   const body = { messages, stream: false };
   if (opts.startAgent) body.startAgent = opts.startAgent;
+  // The rowboat fork mirrors opts.jobId into the POST body AND the signed
+  // JWT claims, so the tool-call webhook can scope the dashboard flow-edit
+  // gate to this one in-flight job instead of the business (see
+  // src/app/api/rowboat/tool-call/route.ts). Only the owner path passes
+  // one: it is the only worker path whose agent (OwnerCoworker /
+  // OwnerCoworkerLocal) declares dashboard_edit_aiflow /
+  // dashboard_undo_aiflow_edit. Omit the key entirely when there is no
+  // job, so a sender without one behaves exactly as before.
+  if (opts.jobId) body.jobId = opts.jobId;
   if (conversationId) body.conversationId = conversationId;
   // `state` is Rowboat's client-carried per-conversation tool/agent
   // state from the previous turn. Forwarding it lets Rowboat resume
@@ -1078,7 +1087,13 @@ async function processJob(job) {
 
     const jobStartAgent =
       overCap && OWNER_CHAT_LOCAL_AGENT ? OWNER_CHAT_LOCAL_AGENT : OWNER_START_AGENT;
+    // Every owner turn carries its dashboard_chat_jobs id so the rowboat
+    // fork can sign it into the tool-call JWT: the webhook scopes the
+    // flow-edit gate to this job when two owner chats overlap for one
+    // business. Both callRowboat calls below (first attempt and retry)
+    // share these opts, so both carry the id.
     const jobStartAgentOpts = jobStartAgent ? { startAgent: jobStartAgent } : {};
+    jobStartAgentOpts.jobId = job.id;
 
     // Why every owner turn runs stateless with an EXPLICIT startAgent and NEVER
     // resumes a stored conversationId:
@@ -1512,6 +1527,11 @@ async function processWebchatJob(job) {
     }
 
     const startAgent = overCap && WEBCHAT_LOCAL_AGENT ? WEBCHAT_LOCAL_AGENT : WEBCHAT_START_AGENT;
+    // No jobId here, deliberately: WebchatCoworker / WebchatCoworkerLocal
+    // declare only webchat_* tools (see the deploy-client.sh seed), never
+    // dashboard_edit_aiflow / dashboard_undo_aiflow_edit, so a webchat
+    // turn can never reach the flow-edit gate. A webchat_jobs id would
+    // also name no dashboard_chat_jobs row for the gate to scope to.
     const startAgentOpts = startAgent ? { startAgent } : {};
 
     // Always stateless with an explicit startAgent, never resuming a stored
