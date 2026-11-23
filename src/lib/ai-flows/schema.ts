@@ -255,6 +255,11 @@ export const VAR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 export const TRIGGER_SCOPE_KEYS = [
   "url",
   "windowText",
+  // The newest email message only (subject plus body), without the
+  // prior-thread context block or the reply markers: the text trigger
+  // conditions test against, and the text a step should template when it
+  // must not see thread history.
+  "newestText",
   "from",
   "to",
   // Email channels (email / tenant_email). These were emitted by the trigger
@@ -281,6 +286,9 @@ export const TRIGGER_SCOPE_KEYS = [
   "cc",
   // "yes"/"no": have we already sent on this conversation.
   "thread_has_our_reply",
+  // Compact prior-thread context (relationship line plus recent messages on
+  // the same thread), emitted by emailTriggerScope when the poller found any.
+  "thread_context",
   // The prospect an introducer put on To/Cc, split so a send step can use
   // them: `to` takes one address, `cc` takes the rest.
   "others_to",
@@ -2116,7 +2124,7 @@ const nonBranchStepMembers = [
         })
       )
       .min(2)
-      .max(8),
+      .max(12),
     saveAs: varName,
     when: whenSchema.optional()
   }),

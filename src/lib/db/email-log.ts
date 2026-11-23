@@ -843,6 +843,12 @@ export async function recordInboundTriggerEmail(
     direction: "inbound",
     to_email: input.toRecipients?.trim() || null,
     cc_email: input.ccRecipients?.trim() || null,
+    // Stored exactly as the provider sent it, including 'Name <address>'
+    // display forms: lowercasing on write mangled display names on the
+    // Emails page and activity feed, and the prior-mail lookup compares
+    // case-insensitively in the database instead (see
+    // listPriorEmailLogForThreadAndSender), so no normalization is needed
+    // here.
     from_email: input.fromEmail,
     subject: input.subject,
     body_preview: input.bodyText.slice(0, 500),
@@ -910,6 +916,10 @@ export async function recordTenantMailboxInbound(
         business_id: input.businessId,
         direction: "inbound",
         to_email: input.toEmail,
+        // Stored exactly as the provider sent it, like
+        // recordInboundTriggerEmail: the prior-mail lookup compares
+        // case-insensitively in the database, and lowercasing here would
+        // mangle 'Name <address>' display names on the Emails page.
         from_email: input.fromEmail,
         subject: input.subject,
         body_preview: input.bodyText.slice(0, 500),
@@ -957,6 +967,114 @@ export async function linkTenantMailboxInboundRun(
     if (error) console.error("linkTenantMailboxInboundRun", error.message);
   } catch (err) {
     console.error("linkTenantMailboxInboundRun", err instanceof Error ? err.message : err);
+  }
+}
+
+export type PriorEmailLogRow = {
+  id: string;
+  thread_id: string | null;
+  direction: string | null;
+  from_email: string | null;
+  subject: string | null;
+  body_preview: string | null;
+  provider_message_id: string | null;
+  created_at: string | null;
+};
+
+/**
+ * Prior email_log rows for the threads and senders in hand, newest first.
+ *
+ * The email poller's classify context: recent messages on the same provider
+ * thread (both directions, so our own platform sends count) plus prior
+ * correspondence from the same sender on other threads (the relationship
+ * evidence). The thread axis is a plain `.in()` query; the sender axis is
+ * one `.or()` of escaped exact ilike patterns (case-insensitive in the
+ * database, so stored provider casing matches any query casing), because an
+ * interpolated OR predicate is one unescaped parenthesis away from a broken
+ * query.
+ *
+ * Best-effort by design, like threadsWeHaveRepliedOn: a read failure returns
+ * no rows, which degrades the triage to the context-free behaviour it had
+ * before, never a thrown poll. Bounded to recent rows (50 per axis, newest
+ * first), so a long thread cannot grow the run context.
+ */
+export async function listPriorEmailLogForThreadAndSender(
+  businessId: string,
+  threadIds: string[],
+  senderEmails: string[],
+  client?: SupabaseClient
+): Promise<PriorEmailLogRow[]> {
+  const threads = [...new Set(threadIds.map((t) => t.trim()).filter(Boolean))];
+  // Dedupe after trimming. No lowercasing: the comparison is
+  // case-insensitive in the database (escaped exact ilike below), and
+  // from_email is stored with its original casing.
+  const senders = [...new Set(senderEmails.map((s) => s.trim()).filter(Boolean))];
+  if (threads.length === 0 && senders.length === 0) return [];
+  const columns =
+    "id, thread_id, direction, from_email, subject, body_preview, provider_message_id, created_at";
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const [byThread, bySender] = await Promise.all([
+      threads.length > 0
+        ? db
+            .from("email_log")
+            .select(columns)
+            .eq("business_id", businessId)
+            .in("thread_id", threads)
+            .order("created_at", { ascending: false })
+            .limit(50)
+        : Promise.resolve({ data: [], error: null }),
+      senders.length > 0
+        ? db
+            .from("email_log")
+            .select(columns)
+            .eq("business_id", businessId)
+            // Case-insensitive in the database: one escaped exact ilike
+            // per sender, the same two layers listEmailLogForAddress uses
+            // (LIKE metacharacters first, then the filter-grammar quote),
+            // so a row stored as "Luis@Agency.example.com" matches a query
+            // for "luis@agency.example.com" without rewriting the stored
+            // value. Postgres text `=` is case-sensitive, so the previous
+            // `.in("from_email", senders)` never matched across casing.
+            .or(
+              senders
+                .map((s) => `from_email.ilike.${quoteFilterLiteral(escapeLikeLiteral(s))}`)
+                .join(",")
+            )
+            .order("created_at", { ascending: false })
+            .limit(50)
+        : Promise.resolve({ data: [], error: null })
+    ]);
+    if (byThread.error) throw new Error(byThread.error.message);
+    if (bySender.error) throw new Error(bySender.error.message);
+    // Belt-and-braces exact match (case-insensitive) on the sender axis
+    // only: the escaped ILIKE is already literal under the database's
+    // default backslash escape, but the relationship hint must never count
+    // someone else's mail if a server setting ever changes LIKE escape
+    // semantics, mirror listEmailLogForAddress's JS re-check. Thread-axis
+    // rows match on thread, any sender, so they pass through untouched.
+    const wantedSenders = new Set(senders.map((s) => s.toLowerCase()));
+    const senderRows = ((bySender.data ?? []) as PriorEmailLogRow[]).filter(
+      (row) => row.from_email != null && wantedSenders.has(row.from_email.toLowerCase())
+    );
+    const seen = new Set<string>();
+    const rows: PriorEmailLogRow[] = [];
+    for (const row of [
+      ...((byThread.data ?? []) as PriorEmailLogRow[]),
+      ...senderRows
+    ]) {
+      if (!row.id || seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+    rows.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+    return rows.slice(0, 50);
+  } catch (e) {
+    console.error(
+      "listPriorEmailLogForThreadAndSender",
+      e instanceof Error ? e.message : String(e)
+    );
+    return [];
   }
 }
 

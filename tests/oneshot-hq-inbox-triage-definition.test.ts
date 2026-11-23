@@ -22,6 +22,14 @@
  *      instead of an ask.
  *
  * These assertions are the tripwire for all four.
+ *
+ * Nov 20 2026, a fifth: Luis Casas's thread ("Re: [Contact form] Quick
+ * idea") ran 29 times and classified sales_lead 13 times, because a contact
+ * form subject read as a sales signal and the classifier never saw the
+ * thread. The live flow was reworked the same day into two stages (a
+ * sales/vendor/everything-else first pass, then the seven-way routine split
+ * on other_mail) with a notify-only vendor arm, and this file pins that
+ * shape too, so a future --apply cannot wipe it back to one stage.
  */
 import { describe, expect, it } from "vitest";
 
@@ -45,6 +53,10 @@ type StepJson = {
   when?: { var?: string; equals?: string };
   fields?: { name?: string; description?: string }[];
   categories?: { value?: string; description?: string }[];
+  /** classify: the question the model answers. */
+  question?: string;
+  /** classify/extract: the var the answer is saved as. */
+  saveAs?: string;
   addLabels?: string[];
   moveToFolder?: string;
   trash?: boolean;
@@ -70,6 +82,7 @@ const steps: StepJson[] = definition.steps.flatMap((s) =>
 const notifySteps = steps.filter((s) => s.type === "notify_owner");
 const NOTIFY_IDS = [
   "s_notify_sales",
+  "s_notify_partner",
   "s_notify_support",
   "s_notify_billing",
   "s_notify_automated"
@@ -142,8 +155,8 @@ describe("HQ inbox triage: the subject comes from the trigger, never a model", (
   });
 
   it("templates the verbatim trigger subject in every alert", () => {
-    // Sales, support, billing, and the automated mail that actually matters.
-    expect(notifySteps).toHaveLength(4);
+    // Sales, partner, support, billing, and the automated mail that actually matters.
+    expect(notifySteps).toHaveLength(5);
     for (const step of notifySteps) {
       expect(step.message, step.id).toContain("{{trigger.subject}}");
       expect(step.message, step.id).not.toContain("{{vars.email_subject}}");
@@ -170,7 +183,7 @@ describe("HQ inbox triage: one alert per conversation", () => {
     // The cooldown silences notify_owner only. If filing ever became
     // conditional on the alert, a quiet reply would sit unlabeled forever.
     const organize = steps.filter((s) => s.type === "email_organize");
-    expect(organize).toHaveLength(8);
+    expect(organize).toHaveLength(9);
     for (const step of organize) {
       expect(step.cooldown, step.id).toBeUndefined();
       expect(step.addLabels?.[0], step.id).toMatch(/^HQ\//);
@@ -229,6 +242,7 @@ describe("HQ inbox triage: the alert is actionable", () => {
     // only fires for mail with a real consequence if ignored.
     const openings: Record<string, string> = {
       s_notify_sales: "Sales email from ",
+      s_notify_partner: "Partner or vendor email from ",
       s_notify_support: "Support email from ",
       s_notify_billing: "Billing email from ",
       s_notify_automated: "Automated alert from "
@@ -253,19 +267,22 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
    * Zapier newsletter arrive from the same place and want opposite handling.
    */
   const category = (value: string) =>
-    steps.find((s) => s.id === "s_classify")?.categories?.find((c) => c.value === value);
+    steps.find((s) => s.id === "s_classify_detail")?.categories?.find((c) => c.value === value);
 
   it("offers both an important and a routine automated category", () => {
-    expect(category("automated_important")?.description).toMatch(
-      /outage|security|suspension|integration/i
-    );
-    expect(category("automated_notice")?.description).toMatch(/digest|receipt|calendar/i);
+    // The November 2026 wording says what each tier IS in the sender's own
+    // vocabulary, not what it is NOT: the August "asks nothing of us" and
+    // "verify / approve / respond" phrasings are gone from the live copy,
+    // and the pins below assert what the live copy actually says.
+    expect(category("automated_important")?.description).toMatch(/decide now/i);
+    expect(category("automated_important")?.description).toMatch(/outage|suspension/i);
+    expect(category("automated_notice")?.description).toMatch(/digest|receipt/i);
     // Judged by whether it asks anything of us, never by who sent it.
-    expect(category("automated_notice")?.description).toMatch(/asks nothing of us/i);
+    expect(category("automated_notice")?.description).toMatch(/no sms/i);
     // The third tier: the only one that is ever destroyed.
     expect(category("automated_bulk")?.description).toMatch(/marketing|newsletter|promotion/i);
     // "Action needed" mail belongs in the tier that texts and keeps.
-    expect(category("automated_important")?.description).toMatch(/verify|approve|respond/i);
+    expect(category("automated_important")?.description).toMatch(/failed payment we keep/i);
   });
 
   it("only labels the merely routine, leaving it in the inbox", () => {
@@ -297,7 +314,7 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
      * above it, and this one existing to NOT text is what makes the middle
      * case expressible at all.
      */
-    const cat = (steps.find((s) => s.id === "s_classify")?.categories ?? []).find(
+    const cat = (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find(
       (c) => c.value === "automated_review"
     );
     expect(cat?.description).toMatch(/app review|marketplace publication/i);
@@ -319,11 +336,13 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     // likely thing to swallow it: a renewal notice IS a platform telling us
     // about a service we run on. It must stay routine, because
     // src/lib/vps/billing-posture.ts owns fleet renewals and this classifier
-    // cannot tell a box we are losing from one we chose to let lapse.
+    // cannot tell a box we are losing from one we chose to let lapse. The
+    // November wording names the case "host plan-expired" rather than
+    // "hosting renewal".
     const cat = (v: string) =>
-      (steps.find((s) => s.id === "s_classify")?.categories ?? []).find((c) => c.value === v)
+      (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
-    expect(cat("automated_notice")).toMatch(/hosting renewal/i);
+    expect(cat("automated_notice")).toMatch(/host plan-expired/i);
     expect(cat("automated_review")).not.toMatch(/renewal/i);
   });
 
@@ -339,27 +358,24 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
    */
   it("keeps a hosting plan canceled for non-payment out of every paging tier", () => {
     const cat = (v: string) =>
-      (steps.find((s) => s.id === "s_classify")?.categories ?? []).find((c) => c.value === v)
+      (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
 
-    // The routine tier owns it in the sender's own vocabulary.
-    expect(cat("automated_notice")).toMatch(/canceled/i);
-    // ...and keeps owning it even though the mail DOES ask for something. The
-    // general "asks nothing of us" rule still opens the tier (it is the right
-    // test for everything else), so hosting has to be named as the exception
-    // rather than the rule being deleted.
-    expect(cat("automated_notice")).toMatch(/asks nothing of us/i);
-    expect(cat("automated_notice")).toMatch(/asking us to restore/i);
+    // The routine tier owns it in the sender's own vocabulary: the November
+    // wording names "host plan-expired" and "KVM ended" rather than the
+    // August "canceled" and "asking us to restore".
+    expect(cat("automated_notice")).toMatch(/host plan-expired/i);
+    expect(cat("automated_notice")).toMatch(/KVM ended/i);
 
     // Both tiers that TEXT disclaim it. Excluding only one moves the false
     // alarm to the other rather than ending it.
-    expect(cat("billing")).toMatch(/NOT any hosting or server notice/i);
-    expect(cat("automated_important")).toMatch(/NOT hosting notices/i);
+    expect(cat("billing")).toMatch(/NOT hosting notices/i);
+    expect(cat("automated_important")).toMatch(/NEVER host plan-expired/i);
 
     // The guard must not swallow real money problems: no cron owns a declined
     // card, a dispute or an invoice we owe, so billing still claims those.
     expect(cat("billing")).toMatch(/declined card/i);
-    expect(cat("billing")).toMatch(/dispute or chargeback/i);
+    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
     expect(cat("billing")).toMatch(/invoice we owe/i);
   });
 
@@ -380,11 +396,11 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
      * is silent cannot be told apart by anything else here.
      */
     const cat = (v: string) =>
-      (steps.find((s) => s.id === "s_classify")?.categories ?? []).find((c) => c.value === v)
+      (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
     expect(cat("automated_review")).toMatch(/done|finished|no reply|nothing further/i);
-    // And the tier that DOES page still owns anything asking for a response.
-    expect(cat("automated_important")).toMatch(/respond/i);
+    // And the tier that DOES page still owns what must be decided now.
+    expect(cat("automated_important")).toMatch(/decide now/i);
   });
 
   it("scores every filed message for the Emails page, and routes on none of it", () => {
@@ -409,7 +425,9 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
       (f) => f.name === "email_importance"
     );
     expect(field?.description).toMatch(/1-10/);
-    expect(field?.description).toMatch(/digits only/i);
+    // "1-10 only" is the live wording: the value is templated straight into
+    // importanceTemplate, so it must come back a bare number, not prose.
+    expect(field?.description).toMatch(/1-10 only/i);
 
     // No gate, anywhere, reads the score.
     for (const step of steps) {
@@ -482,12 +500,19 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
 
   it("teaches every tier that an ongoing conversation is not routine", () => {
     // The wording-independent half of the OAuth fix. A phrase match cannot
-    // reach a bland message; being in the thread can.
+    // reach a bland message; being in the thread can. Since the November 2026
+    // two-stage split, the signal lives in stage 1, not in the detail tiers:
+    // the s_classify question tells the model that quoted thread text or a
+    // [thread] marker showing an existing relationship is vendor_partner, and
+    // the poller attaches the thread context and the marker to windowText so
+    // the model can see it. The detail tier that still names it is bulk:
+    // mail we are already corresponding on is never bulk.
+    const stage1 = steps.find((s) => s.id === "s_classify");
+    expect(stage1?.question).toMatch(/\[thread\] marker/i);
+    expect(stage1?.question).toMatch(/vendor_partner, not sales_lead/i);
     const cat = (v: string) =>
-      (steps.find((s) => s.id === "s_classify")?.categories ?? []).find((c) => c.value === v)
+      (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
-    expect(cat("automated_important")).toMatch(/conversation we are in/i);
-    expect(cat("automated_notice")).toMatch(/not part of a conversation/i);
     expect(cat("automated_bulk")).toMatch(/not already corresponding/i);
   });
 
@@ -522,6 +547,92 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     // blanket rule above (nothing in this flow touches read state at all).
     expect(organize?.archive).toBeUndefined();
     expect(organize?.addLabels).toEqual(["HQ/Automated"]);
+  });
+});
+
+describe("HQ inbox triage: two-stage classify keeps partner mail out of sales", () => {
+  /**
+   * Nov 20 2026. Luis Casas's thread ("Re: [Contact form] Quick idea") ran
+   * 29 times and classified sales_lead 13 times: a [Contact form] subject
+   * read as a sales signal, and the classifier never saw the thread because
+   * Brian's Gmail replies left no platform row. The live flow was reworked
+   * the same day into two stages, and this file pins that shape so a future
+   * --apply cannot wipe it back to one stage.
+   */
+  const stage1 = steps.find((s) => s.id === "s_classify");
+  const stage2 = steps.find((s) => s.id === "s_classify_detail");
+
+  it("splits stage 1 into sales lead, vendor partner, or everything else", () => {
+    expect(stage1?.categories?.map((c) => c.value)).toEqual([
+      "sales_lead",
+      "vendor_partner",
+      "other_mail"
+    ]);
+    // A contact form subject alone is not a sales signal, and quoted thread
+    // text or a [thread] marker showing an existing relationship is a
+    // partner, not a lead.
+    expect(stage1?.question).toMatch(/\[Contact form\] subject is not by itself a sales signal/i);
+    expect(stage1?.question).toMatch(/quoted thread text or a \[thread\] marker/i);
+    expect(stage1?.question).toMatch(/pick vendor_partner, not sales_lead/i);
+    const sales = stage1?.categories?.find((c) => c.value === "sales_lead");
+    expect(sales?.description).toMatch(/Not a vendor, partner/i);
+  });
+
+  it("runs stage 2 only on other_mail and overwrites the same var", () => {
+    expect(stage2?.when).toEqual({ var: "email_kind", equals: "other_mail" });
+    // Same saveAs, so every branch arm and organize step below reads the
+    // fine tier without knowing there were two calls.
+    expect(stage2?.saveAs).toBe("email_kind");
+    expect(stage1?.saveAs).toBe("email_kind");
+    expect(stage2?.categories?.map((c) => c.value).sort()).toEqual([
+      "automated_bulk",
+      "automated_important",
+      "automated_notice",
+      "automated_review",
+      "billing",
+      "billing_receipt",
+      "support"
+    ]);
+  });
+
+  it("keeps automated_review, and keeps it silent", () => {
+    // The review tier is the one the split could most easily have dropped:
+    // it is not sales, not support, not billing, and its whole point is to
+    // NOT text. If it vanished, platform outcomes would land in the routine
+    // tier and read like wallpaper again.
+    const review = stage2?.categories?.find((c) => c.value === "automated_review");
+    expect(review?.description).toMatch(/DONE and needs no reply/i);
+    expect(notifySteps.some((n) => n.when?.equals === "automated_review")).toBe(false);
+    const step = steps.find((s) => s.id === "s_org_review");
+    expect(step?.when).toEqual({ var: "email_kind", equals: "automated_review" });
+    expect(step?.addLabels).toEqual(["HQ/Automated/Review"]);
+  });
+
+  it("answers vendor mail with a text only, never a draft or a send", () => {
+    const branch = definition.steps.find((s) => s.type === "branch") as {
+      branches?: {
+        id: string;
+        condition?: { var?: string; equals?: string };
+        steps: StepJson[];
+      }[];
+    };
+    const vendor = branch?.branches?.find((b) => b.id === "b_vendor");
+    expect(vendor?.condition).toEqual({ var: "email_kind", equals: "vendor_partner" });
+    expect(vendor?.steps.map((s) => s.id)).toEqual(["s_notify_partner"]);
+    expect(vendor?.steps[0]).toMatchObject({ type: "notify_owner", cooldown: THREAD_COOLDOWN });
+    // No drafter, no gate, no send anywhere on the arm.
+    expect(vendor?.steps.some((s) => s.type === "run_agent")).toBe(false);
+    expect(vendor?.steps.some((s) => s.type === "approval_gate")).toBe(false);
+    expect(vendor?.steps.some((s) => s.type === "send_email")).toBe(false);
+  });
+
+  it("files vendor mail under HQ/Partner", () => {
+    const step = steps.find((s) => s.id === "s_org_partner");
+    expect(step?.when).toEqual({ var: "email_kind", equals: "vendor_partner" });
+    expect(step?.addLabels).toEqual(["HQ/Partner"]);
+    expect(step?.importanceTemplate).toBe("{{vars.email_importance}}");
+    expect(step?.trash).toBeUndefined();
+    expect(step?.archive).toBeUndefined();
   });
 });
 

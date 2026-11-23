@@ -4,7 +4,11 @@ import {
   parseClassifyChoice
 } from "../../supabase/functions/_shared/ai_flows/engine";
 import { buildHqInboxTriageDefinition } from "../../scripts/oneshot/hq-inbox-triage-definition";
-import { emailTriggerScope } from "@/lib/ai-flows/trigger-eval";
+import {
+  buildEmailThreadContext,
+  EMAIL_THREAD_REPLY_MARKER,
+  emailTriggerScope
+} from "@/lib/ai-flows/trigger-eval";
 import { geminiJson } from "./gemini";
 
 /**
@@ -24,28 +28,53 @@ const AGENT_ID = "3f7a1c90-1111-4111-8111-2c4e8b1f6a37";
 const definition = buildHqInboxTriageDefinition(AGENT_ID) as {
   steps: { id?: string; question?: string; categories?: { value: string; description?: string }[] }[];
 };
-const classifyStep = definition.steps.find((s) => s.id === "s_classify");
-const CATEGORIES = classifyStep?.categories ?? [];
-const QUESTION = classifyStep?.question;
+/**
+ * Two stages, like the live flow since Nov 20 2026: stage 1 splits a new
+ * sales lead from a vendor/partner from everything else, and stage 2 runs
+ * only on other_mail, re-sorting it into the seven routine tiers. The live
+ * flow keeps the split even after the classify cap rose to 12, because one
+ * model call could not hold the sales/vendor split AND the seven-way
+ * routine split without the tiers bleeding into each other.
+ */
+const stage1Step = definition.steps.find((s) => s.id === "s_classify");
+const STAGE1_CATEGORIES = stage1Step?.categories ?? [];
+const STAGE1_QUESTION = stage1Step?.question;
+const stage2Step = definition.steps.find((s) => s.id === "s_classify_detail");
+const STAGE2_CATEGORIES = stage2Step?.categories ?? [];
+const STAGE2_QUESTION = stage2Step?.question;
 
 async function classify(text: string): Promise<string> {
-  const raw = await geminiJson(buildClassifyPrompt(CATEGORIES, text, QUESTION));
-  return parseClassifyChoice(raw, CATEGORIES);
+  const raw1 = await geminiJson(
+    buildClassifyPrompt(STAGE1_CATEGORIES, text, STAGE1_QUESTION)
+  );
+  const first = parseClassifyChoice(raw1, STAGE1_CATEGORIES);
+  if (first !== "other_mail") return first;
+  const raw2 = await geminiJson(
+    buildClassifyPrompt(STAGE2_CATEGORIES, text, STAGE2_QUESTION)
+  );
+  return parseClassifyChoice(raw2, STAGE2_CATEGORIES);
 }
 
 /** The flow renders the mail into windowText as subject + body. */
 const email = (subject: string, body: string) => `${subject}\n${body}`;
 
 describe("HQ inbox classify: the categories are wired to the live flow", () => {
-  it("reads its categories from the real definition, not a local copy", () => {
-    expect(CATEGORIES.map((c) => c.value).sort()).toEqual([
+  it("reads its stage-1 categories from the real definition, not a local copy", () => {
+    expect(STAGE1_CATEGORIES.map((c) => c.value).sort()).toEqual([
+      "other_mail",
+      "sales_lead",
+      "vendor_partner"
+    ]);
+  });
+
+  it("reads its stage-2 categories from the real definition, not a local copy", () => {
+    expect(STAGE2_CATEGORIES.map((c) => c.value).sort()).toEqual([
       "automated_bulk",
       "automated_important",
       "automated_notice",
       "automated_review",
       "billing",
       "billing_receipt",
-      "sales_lead",
       "support"
     ]);
   });
@@ -405,8 +434,12 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
       // No "Action Needed", nothing urgent in the body: the ONLY thing
       // separating this from the control below is the thread marker. This is
       // the case a phrase-matching rule can never reach.
+      //
+      // Either not-routine verdict counts: automated_important is the stage-2
+      // read of a live conversation, vendor_partner is the stage-1 read of
+      // the same marker as an existing relationship. Both mean "not routine".
       const kind = await classify(scoped("Developer account update", BLAND_BODY, true));
-      expect(kind).toBe("automated_important");
+      expect(["automated_important", "vendor_partner"]).toContain(kind);
     }
   );
 
@@ -417,7 +450,7 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
       // The control. If this also came back important the marker would be
       // proving nothing, and the test above would be measuring the wording.
       const kind = await classify(scoped("Developer account update", BLAND_BODY, false));
-      expect(kind).not.toBe("automated_important");
+      expect(["automated_important", "vendor_partner"]).not.toContain(kind);
     }
   );
 
@@ -456,5 +489,112 @@ describe("HQ inbox classify: receipts are their own tier", () => {
       email("Invoice 4021 due in 3 days", "Amount due 480.00 USD. Please pay by Friday to avoid interruption.")
     );
     expect(kind).toBe("billing");
+  });
+});
+
+describe("HQ inbox classify: a partner follow-up is not a sales lead", () => {
+  /**
+   * The Nov 20 2026 Luis Casas fix. His thread ("Re: [Contact form] Quick
+   * idea") ran 29 times and classified sales_lead 13 times, because a
+   * [Contact form] subject read as a sales signal and the classifier never
+   * saw the thread: Brian had replied from Gmail, so thread_has_our_reply
+   * was always no. The poller now attaches the prior thread and a
+   * relationship hint to the scope, and the stage-1 question says a contact
+   * form subject alone is not a sales signal. These cases go through the
+   * REAL scope, so if the scope stopped attaching the context the tests
+   * would fail the way production would.
+   */
+  const LUIS_THREAD_CONTEXT = buildEmailThreadContext(
+    [
+      {
+        from: "luis@agency.example.com",
+        date: "2026-11-12",
+        snippet: "Sending over the playbook for how we get New Coworker customers. Home services first, then we expand."
+      },
+      { from: "us", date: "2026-11-13", snippet: "Thanks for the playbook, Luis. Home services first sounds right." }
+    ],
+    "Existing contact Luis Casas; we have exchanged 12 prior emails, most recent 2026-11-19."
+  );
+
+  const luisFollowUp = () =>
+    String(
+      emailTriggerScope({
+        id: "m-luis",
+        fromEmail: "luis@agency.example.com",
+        subject: "Re: [Contact form] Quick idea",
+        bodyText: "Quick follow-up on the playbook. We sent 203 cold emails in two days and got zero replies. Should we pivot to cold calls?",
+        threadId: "t-luis",
+        weRepliedOnThread: true,
+        threadContext: LUIS_THREAD_CONTEXT
+      }).windowText
+    );
+
+  it(
+    "an existing partner's follow-up on a contact-form thread is vendor_partner, not sales_lead",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classify(luisFollowUp());
+      expect(kind).toBe("vendor_partner");
+    }
+  );
+
+  it(
+    "a first-time unknown prospect asking pricing still can be a sales lead",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      // The guard must not turn the sales tier into a dead letter: a
+      // stranger with a real buying ask is exactly what it is for.
+      const kind = await classify(
+        email(
+          "Quick question about pricing",
+          "Hi, I run a small home services agency and would like pricing for the AI receptionist. Can someone send me the plans and a demo time?"
+        )
+      );
+      expect(kind).toBe("sales_lead");
+    }
+  );
+
+  it(
+    "quoted thread text alone, with no marker, still reads as an existing relationship",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      // The poller attaches the context when it can, but a quoted thread in
+      // the body itself is the same signal, and the stage-1 question names
+      // it. This is the case where the provider thread read failed and only
+      // the quoted text survived.
+      const kind = await classify(
+        email(
+          "Re: [Contact form] Quick idea",
+          [
+            "Following up on my note below, the updated list is attached.",
+            "",
+            "On Nov 13, 2026, Brian Lane wrote:",
+            "> Thanks for the playbook, Luis. Home services first sounds right.",
+            "> Send over the updated list when you have it."
+          ].join("\n")
+        )
+      );
+      expect(kind).toBe("vendor_partner");
+    }
+  );
+
+  it("a mailbox-sent reply sets thread_has_our_reply yes on the scope", () => {
+    // Deterministic: no live model call. The regression was the scope
+    // itself, which only counted platform sends; a reply sent from the
+    // connected mailbox must set the key, or the marker never reaches the
+    // classifier at all.
+    const scope = emailTriggerScope({
+      id: "m-luis",
+      fromEmail: "luis@agency.example.com",
+      subject: "Re: [Contact form] Quick idea",
+      bodyText: "Quick follow-up on the playbook.",
+      threadId: "t-luis",
+      weRepliedOnThread: true,
+      threadContext: LUIS_THREAD_CONTEXT
+    });
+    expect(scope.thread_has_our_reply).toBe("yes");
+    expect(String(scope.windowText)).toContain(EMAIL_THREAD_REPLY_MARKER);
+    expect(String(scope.windowText)).toContain("playbook");
+    expect(String(scope.windowText)).toContain("Existing contact Luis Casas");
   });
 });

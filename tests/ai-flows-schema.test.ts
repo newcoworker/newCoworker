@@ -4279,6 +4279,13 @@ describe("TRIGGER_SCOPE_KEYS hygiene", () => {
     const dupes = TRIGGER_SCOPE_KEYS.filter((k, i) => TRIGGER_SCOPE_KEYS.indexOf(k) !== i);
     expect(dupes).toEqual([]);
   });
+
+  it("lists newestText so flows may template the newest message", () => {
+    // emailTriggerScope emits it; without the listing a flow that templates
+    // {{trigger.newestText}} is rejected at authoring for referencing an
+    // "unknown trigger field".
+    expect(TRIGGER_SCOPE_KEYS).toContain("newestText");
+  });
 });
 
 describe("options.hideFromDigest", () => {
