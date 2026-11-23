@@ -1550,6 +1550,7 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
           type: "place_ai_call",
           toVar: "lead_phone",
           personaTemplate: "Hi, is now a good time?",
+          notifyE164: BUSINESS_DID,
           callWindow: {
             timezone: "recipient",
             start: hh(laHour - 1),
