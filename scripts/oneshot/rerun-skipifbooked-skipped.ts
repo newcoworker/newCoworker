@@ -37,6 +37,34 @@
  * provider connection it goes out as and verifies that connection exists
  * for the business.
  *
+ * ONE STEP PER RUN PER APPLY. By default an apply replays at most ONE step
+ * of each original run: the worker claims each recovery run within a minute
+ * of its insert, so replaying several of one run's skipped sends in one
+ * apply would text the contact back to back. The refused steps are
+ * reported, and the admin replays the next one as a separate apply (the
+ * per-step dedupe key makes that safe), or passes --allow-multi-step to
+ * take the old behavior of planning every skipped step at once.
+ *
+ * PACING. --not-before <ISO> stamps earliest_claim_at on every created
+ * recovery run, so the worker cannot claim any of them before that time
+ * (claim_ai_flow_runs skips a queued run until its earliest_claim_at, and
+ * clears it on claim; the same mechanism drip pacing and quiet hours use).
+ * --spread-minutes N staggers the claim times evenly across the batch, so
+ * N recovery runs do not all become claimable at once. Neither flag means
+ * claimable immediately, as before. The script never sleeps: the database
+ * enforces the pacing.
+ *
+ * INBOUND-REPLY GUARD. Before replaying any step after the first one this
+ * apply replays for an original run, the script checks whether the contact
+ * replied (sms_inbound_jobs, their number or a merged alias, after the
+ * original run started). A contact who already replied is not replayed
+ * further: the first step still goes out (it is the send they missed), but
+ * later steps are held and reported, because a reply changes the picture
+ * and follow-ups that presume silence would be wrong. A failed reply
+ * lookup holds the step fail-closed, never a clean pass. Email replies
+ * have no queryable store, so the guard covers text replies only; the
+ * worker still enforces opt-out and DNC at send time.
+ *
  * RE-ENTRY. The insert goes straight into ai_flow_runs, never through an
  * enqueue function, so the re-entry block (options.allowReentry === false)
  * is never consulted. That bypass covers ONLY the named contacts, because
@@ -68,11 +96,12 @@
  *
  * SAFE BY REFUSAL: refuses when the flow id is missing or disabled, when
  * neither --contact nor --run-id is given, when a --step-index is not a
- * non-negative integer, and when a named run id belongs to another flow.
- * Only finished or parked runs are recovered, never a running run, and
- * never one the owner canceled. Dry-run is the default; --apply writes.
- * NEVER run against production; this is an admin-only recovery path for a
- * named flow and named contacts.
+ * non-negative integer, when --not-before is not an ISO date or
+ * --spread-minutes is not a non-negative number, and when a named run id
+ * belongs to another flow. Only finished or parked runs are recovered, never
+ * a running run, and never one the owner canceled. Dry-run is the default;
+ * --apply writes. NEVER run against production; this is an admin-only
+ * recovery path for a named flow and named contacts.
  *
  * Usage:
  *   set -a && source .env && set +a
@@ -80,10 +109,13 @@
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --run-id <uuid> --dry-run
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --run-id <uuid> --step-index 2 --step-index 4 --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --apply
+ *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --allow-multi-step --apply
+ *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --not-before 2026-11-27T09:00:00-07:00 --spread-minutes 30 --apply
  *
  * Exit codes: 0 planned / applied / dry-run, 1 Supabase error or a partial
  * apply failure, 2 refused (bad env, missing flow, disabled flow, no
- * selector, bad --step-index, or no recoverable run).
+ * selector, bad --step-index, bad --not-before, bad --spread-minutes, or no
+ * recoverable run).
  */
 import { pathToFileURL } from "node:url";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -107,6 +139,7 @@ import {
   recoveryDedupeKey,
   skipStepKey,
   type RecoveryPlan,
+  type RecoverySkipped,
   type RecoverySourceRun,
   type RecoveryStepRow
 } from "../../src/lib/ai-flows/skip-if-booked-recovery";
@@ -195,6 +228,180 @@ export function splitValidRunIds(runIds: string[]): { valid: string[]; invalid: 
     else invalid.push(id);
   }
   return { valid, invalid };
+}
+
+/**
+ * Parse the pacing flags. --not-before must be an ISO date the worker
+ * cannot claim before; --spread-minutes must be a non-negative number of
+ * minutes to stagger the batch across. Either flag may be given alone.
+ * Refuses (exit 2) on a bad value, like a bad --step-index.
+ */
+export function parsePacingArgs(argv: string[]): {
+  notBeforeMs?: number;
+  spreadMinutes?: number;
+} {
+  const notBeforeRaw = argValue(argv, "not-before", "");
+  const spreadRaw = argValue(argv, "spread-minutes", "");
+  let notBeforeMs: number | undefined;
+  if (notBeforeRaw) {
+    notBeforeMs = Date.parse(notBeforeRaw);
+    if (!Number.isFinite(notBeforeMs)) {
+      throw new CliExit(2, `--not-before must be an ISO date, got "${notBeforeRaw}".`);
+    }
+  }
+  let spreadMinutes: number | undefined;
+  if (spreadRaw) {
+    spreadMinutes = Number(spreadRaw);
+    if (!Number.isFinite(spreadMinutes) || spreadMinutes < 0) {
+      throw new CliExit(2, `--spread-minutes must be a non-negative number, got "${spreadRaw}".`);
+    }
+  }
+  return { notBeforeMs, spreadMinutes };
+}
+
+/**
+ * Claim times for one apply's recovery runs, in plan order. The claim RPC
+ * skips a queued run until its earliest_claim_at, so these times pace the
+ * sends without the script sleeping: the first run is claimable at the
+ * base time (the --not-before time, or now when it is past or absent) and
+ * the rest spread evenly across --spread-minutes. Null means no pacing:
+ * the run is claimable immediately, as before. A past --not-before behaves
+ * like now; a spread with a single plan has nothing to spread.
+ */
+export function recoveryClaimTimes(
+  count: number,
+  opts: { nowMs: number; notBeforeMs?: number; spreadMinutes?: number }
+): (string | null)[] {
+  if (count <= 0) return [];
+  const hasPacing =
+    opts.notBeforeMs !== undefined || (opts.spreadMinutes !== undefined && opts.spreadMinutes > 0);
+  if (!hasPacing) return Array.from({ length: count }, () => null);
+  const baseMs =
+    opts.notBeforeMs !== undefined ? Math.max(opts.notBeforeMs, opts.nowMs) : opts.nowMs;
+  const spreadMs = (opts.spreadMinutes ?? 0) * 60_000;
+  const stepMs = count > 1 ? spreadMs / (count - 1) : 0;
+  return Array.from({ length: count }, (_, i) => new Date(baseMs + i * stepMs).toISOString());
+}
+
+/**
+ * The latest inbound text reply from one phone after a moment, or null
+ * when there is none. The numbers checked are the plan phone plus any
+ * merged aliases on the contact row (the same fan-out the booking goal
+ * uses): a reply from an alias number is the same person's reply. Only
+ * sms_inbound_jobs is read: it is the central inbound store, and email
+ * replies have no queryable table. Owner-soft-deleted rows never count.
+ * Throws on a read failure so the caller can hold the step fail-closed.
+ */
+export async function fetchInboundReplyAt(
+  db: SupabaseClient,
+  businessId: string,
+  phone: string,
+  sinceIso: string
+): Promise<string | null> {
+  const numbers = new Set<string>([phone]);
+  const { data: contactData, error: contactsErr } = await db
+    .from("contacts")
+    .select("customer_e164,alias_e164s")
+    .eq("business_id", businessId)
+    .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+    .limit(3);
+  if (contactsErr) throw new Error(`Contact number read failed: ${contactsErr.message}`);
+  for (const row of (contactData ?? []) as Array<{
+    customer_e164?: string | null;
+    alias_e164s?: string[] | null;
+  }>) {
+    if (row.customer_e164) numbers.add(row.customer_e164);
+    for (const alias of row.alias_e164s ?? []) numbers.add(alias);
+  }
+  const { data, error } = await db
+    .from("sms_inbound_jobs")
+    .select("created_at")
+    .eq("business_id", businessId)
+    .in("customer_e164", [...numbers])
+    .gt("created_at", sinceIso)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  if (error) throw new Error(`Inbound reply read failed: ${error.message}`);
+  const row = (data ?? [])[0] as { created_at?: string | null } | undefined;
+  return typeof row?.created_at === "string" && row.created_at.length > 0 ? row.created_at : null;
+}
+
+export type InboundReplyHeld = {
+  plan: RecoveryPlan;
+  /** ISO time of the latest inbound reply after the run started, null when the lookup failed. */
+  replyAt: string | null;
+  /** True when the reply lookup itself failed; the step is held fail-closed. */
+  checkFailed: boolean;
+  error?: string;
+};
+
+/**
+ * The inbound-reply guard: after the first step this apply replays for an
+ * original run, a contact who replied to that run after it started is not
+ * replayed further. The first step still goes out (it is the send they
+ * missed); later steps are held, because a reply changes the picture and
+ * follow-ups that presume silence would be wrong. Plans keep their order;
+ * the first plan per original run always replays. A contact with no phone
+ * has no text-reply signal to check, so their later steps replay (email
+ * replies have no queryable store). A failed lookup holds the step
+ * fail-closed, never a clean pass. Memoized per phone and run start, so
+ * one contact's later steps cost one lookup.
+ */
+export async function applyInboundReplyGuard(
+  db: SupabaseClient,
+  businessId: string,
+  plans: RecoveryPlan[],
+  runCreatedAt: Map<string, string>
+): Promise<{ plans: RecoveryPlan[]; held: InboundReplyHeld[] }> {
+  const kept: RecoveryPlan[] = [];
+  const held: InboundReplyHeld[] = [];
+  const seenForRun = new Set<string>();
+  const replyCache = new Map<string, string | null>();
+  for (const plan of plans) {
+    if (!seenForRun.has(plan.originalRunId)) {
+      seenForRun.add(plan.originalRunId);
+      kept.push(plan);
+      continue;
+    }
+    if (!plan.contact.phone) {
+      kept.push(plan);
+      continue;
+    }
+    const since = runCreatedAt.get(plan.originalRunId);
+    if (!since) {
+      held.push({
+        plan,
+        replyAt: null,
+        checkFailed: true,
+        error: "original run has no recorded start time"
+      });
+      continue;
+    }
+    const cacheKey = `${plan.contact.phone}|${since}`;
+    try {
+      let replyAt: string | null;
+      if (replyCache.has(cacheKey)) {
+        replyAt = replyCache.get(cacheKey) ?? null;
+      } else {
+        replyAt = await fetchInboundReplyAt(db, businessId, plan.contact.phone, since);
+        replyCache.set(cacheKey, replyAt);
+      }
+      if (replyAt) {
+        held.push({ plan, replyAt, checkFailed: false });
+      } else {
+        kept.push(plan);
+      }
+    } catch (e) {
+      held.push({
+        plan,
+        replyAt: null,
+        checkFailed: true,
+        error: e instanceof Error ? e.message : String(e)
+      });
+    }
+  }
+  return { plans: kept, held };
 }
 
 /**
@@ -468,6 +675,8 @@ export async function main(argv: string[] = process.argv): Promise<number> {
 
 async function run(argv: string[]): Promise<number> {
   const apply = argv.includes("--apply");
+  const allowMultiStep = argv.includes("--allow-multi-step");
+  const pacing = parsePacingArgs(argv);
   const flowId = argValue(argv, "flow-id", "");
   const contacts = argValues(argv, "contact");
   const runIds = argValues(argv, "run-id");
@@ -567,7 +776,7 @@ async function run(argv: string[]): Promise<number> {
 
   const { data: runRows, error: runsErr } = await db
     .from("ai_flow_runs")
-    .select("id,flow_id,business_id,status,current_step,context,dedupe_key")
+    .select("id,flow_id,business_id,status,current_step,context,dedupe_key,created_at")
     .eq("flow_id", flowId)
     .order("created_at", { ascending: false })
     .limit(limit);
@@ -598,7 +807,7 @@ async function run(argv: string[]): Promise<number> {
   if (validRunIds.length > 0) {
     const { data: namedRows, error: namedErr } = await db
       .from("ai_flow_runs")
-      .select("id,flow_id,business_id,status,current_step,context,dedupe_key")
+      .select("id,flow_id,business_id,status,current_step,context,dedupe_key,created_at")
       .in("id", validRunIds);
     if (namedErr) {
       console.error(`Named run read failed: ${namedErr.message}`);
@@ -706,17 +915,52 @@ async function run(argv: string[]): Promise<number> {
     return 1;
   }
 
-  const { plans, skipped, unmatchedSelectors } = planSkipIfBookedRecovery({
-    flowId,
-    runs,
-    stepRowsByRunId,
-    runIds,
-    contacts,
-    alreadyRecoveredKeys,
-    stepIndexes,
-    currentSteps,
-    stepsAtSkipTime,
-    stepPreview
+  const { plans: plannedPlans, skipped: plannedSkipped, unmatchedSelectors } =
+    planSkipIfBookedRecovery({
+      flowId,
+      runs,
+      stepRowsByRunId,
+      runIds,
+      contacts,
+      alreadyRecoveredKeys,
+      stepIndexes,
+      allowMultiStep,
+      currentSteps,
+      stepsAtSkipTime,
+      stepPreview
+    });
+  let plans = plannedPlans;
+  const skipped: RecoverySkipped[] = [...plannedSkipped];
+
+  // Inbound-reply guard, before the pre-screen and the print: after the
+  // first step this apply replays for a run, a contact who replied to the
+  // original run after it started is not replayed further. Held steps are
+  // reported as skipped, with a detail line naming the reply time (or the
+  // lookup failure) below.
+  const runCreatedAt = new Map<string, string>();
+  for (const r of runs) {
+    if (typeof r.created_at === "string" && r.created_at.length > 0) {
+      runCreatedAt.set(r.id, r.created_at);
+    }
+  }
+  const guarded = await applyInboundReplyGuard(db, businessId, plans, runCreatedAt);
+  plans = guarded.plans;
+  const replyHeld = guarded.held;
+  for (const held of replyHeld) {
+    skipped.push({
+      runId: held.plan.originalRunId,
+      reason: held.checkFailed ? "reply_check_failed" : "inbound_reply_after_run_start",
+      stepIndex: held.plan.step.index
+    });
+  }
+
+  // Pacing: claim times in plan order, so the first recovery run is
+  // claimable at the base time and the rest spread evenly across
+  // --spread-minutes. Null means claimable immediately, as before.
+  const claimTimes = recoveryClaimTimes(plans.length, {
+    nowMs: Date.now(),
+    notBeforeMs: pacing.notBeforeMs,
+    spreadMinutes: pacing.spreadMinutes
   });
 
   // Pre-screen: SMS opt-out, DNC, phone-unreachable (SMS steps), and
@@ -788,8 +1032,10 @@ async function run(argv: string[]): Promise<number> {
   console.log("");
   if (stepIndexes.length > 0) {
     console.log(`Selected step indexes: ${stepIndexes.join(", ")} (only these steps are recovered, one recovery run per step).`);
-  } else {
+  } else if (allowMultiStep) {
     console.log("Recovering every already_booked step, one recovery run per step.");
+  } else {
+    console.log("Recovering the first already_booked step of each run (one step per run per apply; --allow-multi-step replays more).");
   }
 
   if (unmatchedSelectors.length > 0) {
@@ -798,14 +1044,34 @@ async function run(argv: string[]): Promise<number> {
   for (const s of skipped) {
     console.log(`Skipped run ${s.runId}${s.stepIndex !== undefined ? ` step ${s.stepIndex}` : ""}: ${s.reason}.`);
   }
+  for (const held of replyHeld) {
+    if (held.checkFailed) {
+      console.log(
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: the inbound-reply check failed (${held.error}); not replayed.`
+      );
+    } else {
+      console.log(
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: ${describeRecoveryContact(held.plan.contact)} replied at ${held.replyAt}; not replayed.`
+      );
+    }
+  }
+  if (skipped.some((s) => s.reason === "multi_step_refused")) {
+    console.log(
+      "One step per run per apply: re-run with --allow-multi-step to replay more than one step of the same run in one apply, or apply the next step separately."
+    );
+  }
   if (plans.length === 0) {
     console.log("Nothing to recover.");
     if (skipped.length === 0 && unmatchedSelectors.length === 0) return 2;
     return 0;
   }
-  for (const plan of plans) {
+  for (const [planIndex, plan] of plans.entries()) {
     console.log(`Contact ${describeRecoveryContact(plan.contact)} (original run ${plan.originalRunId}):`);
-    console.log(`  step ${plan.step.index} (${plan.stepId}): ${plan.step.preview}`);
+    const claimAt = claimTimes[planIndex];
+    console.log(
+      `  step ${plan.step.index} (${plan.stepId}): ${plan.step.preview}` +
+        (claimAt ? ` (claimable after ${claimAt})` : "")
+    );
     const blocked = blockedByPlanKey.get(recoveryDedupeKey(plan.originalRunId, plan.step.index));
     if (blocked) {
       console.log(`  HELD at send time by the worker: ${blocked.join("; ")}`);
@@ -822,10 +1088,15 @@ async function run(argv: string[]): Promise<number> {
   const alreadyRecovered: Array<{ original_run_id: string; step_index: number }> = [];
   let applyExit = 0;
   try {
-    for (const plan of plans) {
+    for (const [planIndex, plan] of plans.entries()) {
       const original = runs.find((r) => r.id === plan.originalRunId);
       if (!original) continue;
-      const insert = buildRecoveryRunInsert(plan, original);
+      const claimAt = claimTimes[planIndex];
+      const insert = buildRecoveryRunInsert(
+        plan,
+        original,
+        claimAt ? { earliestClaimAt: claimAt } : undefined
+      );
       const { data: createdRows, error: insErr } = await db
         .from("ai_flow_runs")
         .insert(insert)
@@ -867,7 +1138,8 @@ async function run(argv: string[]): Promise<number> {
       const recoveryRunId = (createdRows as Array<{ id: string }>)[0].id;
       created.push(recoveryRunId);
       console.log(
-        `Created recovery run ${recoveryRunId} for original run ${plan.originalRunId} step ${plan.step.index}.`
+        `Created recovery run ${recoveryRunId} for original run ${plan.originalRunId} step ${plan.step.index}.` +
+          (claimAt ? ` (claimable after ${claimAt})` : "")
       );
       await recordRecoverySystemLog(db, {
         businessId,

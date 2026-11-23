@@ -45,12 +45,16 @@ import {
   providerFromKey as nodeProviderFromKey
 } from "@/lib/voice-tools/connections";
 import {
+  applyInboundReplyGuard,
   buildStepsAtSkipTime,
   fetchAlreadyBookedStepRows,
   fetchDefinitionLiveAt,
+  fetchInboundReplyAt,
+  parsePacingArgs,
   RECOVERY_STEP_ROWS_CAP,
   RECOVERY_STEP_ROWS_PAGE_SIZE,
   RECOVERY_STEP_RUN_BATCH_SIZE,
+  recoveryClaimTimes,
   screenRecoveryPlan,
   splitValidRunIds
 } from "../scripts/oneshot/rerun-skipifbooked-skipped";
@@ -435,6 +439,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -454,6 +459,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       contacts: ["jane@example.com"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -486,6 +492,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "done"), recoveryRun],
       stepRowsByRunId: stepRows,
       contacts: ["jane@example.com"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -538,6 +545,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [noVarsRun],
       stepRowsByRunId: stepRows,
       contacts: ["+15551234567"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -553,6 +561,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "done"), otherFlow],
       stepRowsByRunId: stepRows,
       contacts: ["Jane"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -669,6 +678,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "failed")],
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -704,6 +714,7 @@ describe("planSkipIfBookedRecovery: parked and queued originals", () => {
         runs: [sourceRun(RUN_A, status, "+15551234567", "jane@example.com", 5)],
         stepRowsByRunId: parkedRows,
         runIds: [RUN_A],
+        allowMultiStep: true,
         alreadyRecoveredKeys: new Set(),
         currentSteps: CURRENT_STEPS,
         stepPreview: PREVIEW
@@ -842,6 +853,127 @@ describe("planSkipIfBookedRecovery: step selection and per-step idempotency", ()
   });
 });
 
+describe("planSkipIfBookedRecovery: one step per run per apply", () => {
+  const runs = [sourceRun(RUN_A, "done")];
+  const stepRows = new Map<string, RecoveryStepRow[]>([
+    [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]]
+  ]);
+
+  it("refuses the second step of a run by default, and reports it", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }]);
+  });
+
+  it("plans both steps when the caller opts into multi-step", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      allowMultiStep: true,
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(skipped).toEqual([]);
+  });
+
+  it("refuses the second explicitly selected step too, unless multi-step is allowed", () => {
+    const refused = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [2, 4],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(refused.plans.map((p) => p.step.index)).toEqual([2]);
+    expect(refused.skipped).toEqual([{ runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }]);
+    const allowed = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [2, 4],
+      allowMultiStep: true,
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(allowed.plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(allowed.skipped).toEqual([]);
+  });
+
+  it("a step refused for another reason never consumes the one slot", () => {
+    // Step 2 already has a recovery run, so step 3 is the first plannable
+    // step and step 4 is the refused second one.
+    const rows = new Map<string, RecoveryStepRow[]>([
+      [
+        RUN_A,
+        [
+          stepRow(RUN_A, 2, "already_booked"),
+          stepRow(RUN_A, 3, "already_booked"),
+          stepRow(RUN_A, 4, "already_booked")
+        ]
+      ]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: rows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set([recoveryDedupeKey(RUN_A, 2)]),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([3]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "already_recovered", stepIndex: 2 },
+      { runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }
+    ]);
+  });
+
+  it("the guard is per run, not per apply: two runs each plan their first step", () => {
+    const twoRuns = [
+      sourceRun(RUN_A, "done"),
+      sourceRun(RUN_B, "done", "+15559876543", "bob@example.com")
+    ];
+    const twoRows = new Map<string, RecoveryStepRow[]>([
+      [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]],
+      [RUN_B, [stepRow(RUN_B, 1, "already_booked"), stepRow(RUN_B, 3, "already_booked")]]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: twoRuns,
+      stepRowsByRunId: twoRows,
+      contacts: ["jane@example.com", "bob@example.com"],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => [p.originalRunId, p.step.index])).toEqual([
+      [RUN_A, 2],
+      [RUN_B, 1]
+    ]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 },
+      { runId: RUN_B, reason: "multi_step_refused", stepIndex: 3 }
+    ]);
+  });
+});
+
 describe("planSkipIfBookedRecovery: step definition check", () => {
   const runs = [sourceRun(RUN_A, "done")];
   const stepRows = new Map<string, RecoveryStepRow[]>([
@@ -923,6 +1055,7 @@ describe("planSkipIfBookedRecovery: step definition check", () => {
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepsAtSkipTime: atSkip,
@@ -1011,6 +1144,23 @@ describe("buildRecoveryRunInsert", () => {
     expect(vars.__resume_step_id).toBeUndefined();
     expect(vars.lead_phone).toBe("+15551234567");
     expect((insert.context.trigger as Record<string, unknown>).channel).toBe("sms");
+  });
+
+  it("stamps earliest_claim_at when a claim time is given, and omits it otherwise", () => {
+    const original = sourceRun(RUN_A, "done");
+    const plan = {
+      originalRunId: RUN_A,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone: "+15551234567", email: "jane@example.com" },
+      step: { index: 2, type: "send_sms", preview: "send_sms #2" },
+      stepId: "s_first"
+    };
+    expect(buildRecoveryRunInsert(plan, original).earliest_claim_at).toBeUndefined();
+    expect(
+      buildRecoveryRunInsert(plan, original, { earliestClaimAt: "2026-11-27T16:00:00.000Z" })
+        .earliest_claim_at
+    ).toBe("2026-11-27T16:00:00.000Z");
   });
 
   it("builds a traceable dedupe key per original run and step index", () => {
@@ -1341,6 +1491,10 @@ class FakeQuery {
   }
   gt(col: string, val: unknown): this {
     this.calls.push(["gt", col, val]);
+    return this;
+  }
+  is(col: string, val: unknown): this {
+    this.calls.push(["is", col, val]);
     return this;
   }
   or(cond: string): this {
@@ -1738,6 +1892,280 @@ describe("screenRecoveryPlan", () => {
       query: () => ({ data: [], error: null })
     });
     expect(await screenRecoveryPlan(clean.client, BIZ_ID, SMS_PLAN)).toEqual([]);
+  });
+});
+
+describe("parsePacingArgs", () => {
+  it("returns empty when neither flag is given", () => {
+    expect(parsePacingArgs([])).toEqual({});
+    expect(parsePacingArgs(["--flow-id", "x", "--apply"])).toEqual({});
+  });
+
+  it("parses --not-before as an ISO date and --spread-minutes as a number", () => {
+    expect(parsePacingArgs(["--not-before", "2026-11-27T16:00:00.000Z"])).toEqual({
+      notBeforeMs: Date.parse("2026-11-27T16:00:00.000Z")
+    });
+    expect(parsePacingArgs(["--spread-minutes", "30"])).toEqual({ spreadMinutes: 30 });
+    expect(
+      parsePacingArgs(["--not-before", "2026-11-27T16:00:00.000Z", "--spread-minutes", "30"])
+    ).toEqual({
+      notBeforeMs: Date.parse("2026-11-27T16:00:00.000Z"),
+      spreadMinutes: 30
+    });
+  });
+
+  it("refuses a bad --not-before and a bad --spread-minutes with exit 2", () => {
+    expect(() => parsePacingArgs(["--not-before", "next friday"])).toThrow(
+      '--not-before must be an ISO date, got "next friday".'
+    );
+    expect(() => parsePacingArgs(["--spread-minutes", "-5"])).toThrow(
+      '--spread-minutes must be a non-negative number, got "-5".'
+    );
+    expect(() => parsePacingArgs(["--spread-minutes", "soon"])).toThrow(
+      '--spread-minutes must be a non-negative number, got "soon".'
+    );
+    try {
+      parsePacingArgs(["--not-before", "junk"]);
+      expect.unreachable();
+    } catch (e) {
+      expect((e as { code?: number }).code).toBe(2);
+    }
+  });
+});
+
+describe("recoveryClaimTimes", () => {
+  const NOW = Date.parse("2026-11-23T17:00:00.000Z");
+  const NOT_BEFORE = Date.parse("2026-11-27T16:00:00.000Z");
+
+  it("returns nulls when nothing is paced, and empty for zero plans", () => {
+    expect(recoveryClaimTimes(3, { nowMs: NOW })).toEqual([null, null, null]);
+    expect(recoveryClaimTimes(0, { nowMs: NOW, notBeforeMs: NOT_BEFORE })).toEqual([]);
+  });
+
+  it("stamps every run at --not-before when it is in the future", () => {
+    expect(recoveryClaimTimes(2, { nowMs: NOW, notBeforeMs: NOT_BEFORE })).toEqual([
+      "2026-11-27T16:00:00.000Z",
+      "2026-11-27T16:00:00.000Z"
+    ]);
+  });
+
+  it("treats a past --not-before as now", () => {
+    expect(
+      recoveryClaimTimes(1, { nowMs: NOW, notBeforeMs: Date.parse("2026-11-23T16:00:00.000Z") })
+    ).toEqual(["2026-11-23T17:00:00.000Z"]);
+  });
+
+  it("spreads evenly from now across --spread-minutes", () => {
+    expect(recoveryClaimTimes(3, { nowMs: NOW, spreadMinutes: 30 })).toEqual([
+      "2026-11-23T17:00:00.000Z",
+      "2026-11-23T17:15:00.000Z",
+      "2026-11-23T17:30:00.000Z"
+    ]);
+  });
+
+  it("spreads from --not-before when both flags are given, and a single plan takes the base", () => {
+    expect(
+      recoveryClaimTimes(3, { nowMs: NOW, notBeforeMs: NOT_BEFORE, spreadMinutes: 30 })
+    ).toEqual([
+      "2026-11-27T16:00:00.000Z",
+      "2026-11-27T16:15:00.000Z",
+      "2026-11-27T16:30:00.000Z"
+    ]);
+    expect(recoveryClaimTimes(1, { nowMs: NOW, spreadMinutes: 30 })).toEqual([
+      "2026-11-23T17:00:00.000Z"
+    ]);
+  });
+});
+
+describe("fetchInboundReplyAt", () => {
+  const PHONE = "+15551234567";
+  const SINCE = "2026-11-23T10:00:00.000Z";
+
+  function replyDb(opts: {
+    contacts?: unknown[] | { message: string };
+    inbound?: unknown[] | { message: string };
+    onQuery?: (table: string) => void;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, _q) => {
+        opts.onQuery?.(table);
+        if (table === "contacts") {
+          if (opts.contacts && !Array.isArray(opts.contacts)) {
+            return { data: null, error: { message: opts.contacts.message } };
+          }
+          return { data: (opts.contacts as unknown[] | undefined) ?? [], error: null };
+        }
+        if (table === "sms_inbound_jobs") {
+          if (opts.inbound && !Array.isArray(opts.inbound)) {
+            return { data: null, error: { message: opts.inbound.message } };
+          }
+          return { data: (opts.inbound as unknown[] | undefined) ?? [], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest reply after the run started, checking the alias numbers too", async () => {
+    let inboundNumbers: unknown = null;
+    const stub = stubDb({
+      query: (table, q) => {
+        if (table === "contacts") {
+          return {
+            data: [{ customer_e164: PHONE, alias_e164s: ["+15550001111"] }],
+            error: null
+          };
+        }
+        if (table === "sms_inbound_jobs") {
+          const inCall = q.calls.find((c) => c[0] === "in");
+          inboundNumbers = inCall?.[2];
+          return { data: [{ created_at: "2026-11-23T12:00:00.000Z" }], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+    expect(await fetchInboundReplyAt(stub.client, BIZ_ID, PHONE, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+    expect(inboundNumbers).toEqual([PHONE, "+15550001111"]);
+  });
+
+  it("returns null when the contact never replied, and checks just the phone with no contact row", async () => {
+    const { client, queries } = replyDb({ contacts: [], inbound: [] });
+    expect(await fetchInboundReplyAt(client, BIZ_ID, PHONE, SINCE)).toBeNull();
+    const inboundQuery = queries.find((q) =>
+      q.calls.some((c) => c[0] === "in" && c[1] === "customer_e164")
+    );
+    expect(inboundQuery).toBeDefined();
+    expect(
+      (inboundQuery?.calls.find((c) => c[0] === "in")?.[2] as unknown[]) ?? []
+    ).toEqual([PHONE]);
+  });
+
+  it("throws when either read fails, so the caller holds fail-closed", async () => {
+    const contactsBoom = replyDb({ contacts: { message: "contacts boom" }, inbound: [] });
+    await expect(fetchInboundReplyAt(contactsBoom.client, BIZ_ID, PHONE, SINCE)).rejects.toThrow(
+      "Contact number read failed: contacts boom"
+    );
+    const inboundBoom = replyDb({ contacts: [], inbound: { message: "inbound boom" } });
+    await expect(fetchInboundReplyAt(inboundBoom.client, BIZ_ID, PHONE, SINCE)).rejects.toThrow(
+      "Inbound reply read failed: inbound boom"
+    );
+  });
+});
+
+describe("applyInboundReplyGuard", () => {
+  function recoveryPlan(runId: string, index: number, phone = "+15551234567"): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone, email: "jane@example.com" },
+      step: { index, type: "send_sms", preview: `send_sms #${index}` },
+      stepId: `s${index}`
+    };
+  }
+  const RUN_START = "2026-11-23T10:00:00.000Z";
+  const createdAt = new Map<string, string>([[RUN_A, RUN_START]]);
+
+  function guardDb(opts: {
+    replyAt?: string | null;
+    inboundError?: string;
+    onInboundQuery?: () => void;
+  }): { client: SupabaseClient } {
+    return stubDb({
+      query: (table, _q) => {
+        if (table === "contacts") return { data: [], error: null };
+        if (table === "sms_inbound_jobs") {
+          opts.onInboundQuery?.();
+          if (opts.inboundError) return { data: null, error: { message: opts.inboundError } };
+          return {
+            data: opts.replyAt ? [{ created_at: opts.replyAt }] : [],
+            error: null
+          };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("keeps the first step and holds later ones when the contact replied after the run started", async () => {
+    let inboundCalls = 0;
+    const { client } = guardDb({
+      replyAt: "2026-11-23T12:00:00.000Z",
+      onInboundQuery: () => {
+        inboundCalls += 1;
+      }
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+    // One lookup for the run, not one per later step.
+    expect(inboundCalls).toBe(1);
+  });
+
+  it("keeps every step when the contact never replied", async () => {
+    const { client } = guardDb({ replyAt: null });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+
+  it("holds later steps fail-closed when the reply lookup fails", async () => {
+    const { client } = guardDb({ inboundError: "inbound boom" });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].replyAt).toBeNull();
+    expect(held[0].error).toContain("inbound boom");
+  });
+
+  it("holds later steps when the original run has no recorded start time", async () => {
+    const { client } = guardDb({ replyAt: null });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      new Map()
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].error).toContain("no recorded start time");
+  });
+
+  it("replays later steps for a contact with no phone: no text-reply signal to check", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" }
+    });
+    const plans = [emailPlan(2), emailPlan(4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+
+  it("the guard is per run: the first step of each run always replays", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_B, 1), recoveryPlan(RUN_A, 4)];
+    const bothCreated = new Map<string, string>([
+      [RUN_A, RUN_START],
+      [RUN_B, RUN_START]
+    ]);
+    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, bothCreated);
+    expect(kept.map((p) => [p.originalRunId, p.step.index])).toEqual([
+      [RUN_A, 2],
+      [RUN_B, 1]
+    ]);
+    expect(held.map((h) => [h.plan.originalRunId, h.plan.step.index])).toEqual([[RUN_A, 4]]);
   });
 });
 

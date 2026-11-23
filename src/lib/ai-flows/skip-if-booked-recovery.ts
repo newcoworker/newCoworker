@@ -61,6 +61,8 @@ export type RecoverySourceRun = {
   context: Record<string, unknown>;
   /** The row's dedupe key, when the read selected it; a recovery run's is its recovery key. */
   dedupe_key?: string | null;
+  /** When the run started; the script reads it so the inbound-reply guard can bound the reply window. */
+  created_at?: string | null;
 };
 
 /** Minimal shape of an ai_flow_run_steps row the planner reads. */
@@ -102,7 +104,10 @@ export type RecoverySkipReason =
   | "step_definition_changed"
   | "step_not_already_booked"
   | "step_off_active_path"
-  | "recovery_run_skipped";
+  | "recovery_run_skipped"
+  | "multi_step_refused"
+  | "inbound_reply_after_run_start"
+  | "reply_check_failed";
 
 /** Finished runs are recovered; their step rows are final. */
 export const RECOVERABLE_RUN_STATUSES = ["done", "failed"];
@@ -225,6 +230,17 @@ export function skipStepKey(runId: string, stepIndex: number): string {
  * current definition no longer carries under the recorded type, and a step
  * at or past a parked original's current step, which the original has not
  * executed yet.
+ *
+ * One step per run per apply, unless allowMultiStep is set: replaying
+ * several skipped sends for one run in a single apply would put them back
+ * to back with none of the waits, branches, or pacing the original flow
+ * had between them (the worker claims each recovery run within a minute of
+ * its insert). The default plans only the lowest-index plannable step of a
+ * run and reports the rest as multi_step_refused; the admin replays the
+ * next step as a separate apply, or passes --allow-multi-step to take the
+ * old behavior. A step refused for another reason (already recovered, held
+ * by the definition check, off the active path) never consumes the one
+ * slot: only a step that would actually plan counts toward it.
  */
 export function planSkipIfBookedRecovery(args: {
   flowId: string;
@@ -236,6 +252,12 @@ export function planSkipIfBookedRecovery(args: {
   alreadyRecoveredKeys: Set<string>;
   /** When given, only these flat step indexes are recovered. */
   stepIndexes?: number[];
+  /**
+   * When true, a run may plan more than one already_booked step in a
+   * single apply (the pre-durable-fix behavior). Default false: one step
+   * per run per apply, further plannable steps report multi_step_refused.
+   */
+  allowMultiStep?: boolean;
   /** Flat definition steps (id and type per index) the recorded rows are checked against. */
   currentSteps: Array<{
     id: string;
@@ -336,6 +358,10 @@ export function planSkipIfBookedRecovery(args: {
       }
     }
     const selected = wanted ? booked.filter((row) => wanted.has(row.step_index)) : booked;
+    // One step per run per apply, unless the caller opted into multi-step:
+    // only the first step that would actually plan counts toward the slot,
+    // so a step refused for another reason never blocks the next one.
+    let plannedForRun = 0;
     for (const row of selected) {
       const index = row.step_index;
       if (args.alreadyRecoveredKeys.has(recoveryDedupeKey(run.id, index))) {
@@ -379,6 +405,11 @@ export function planSkipIfBookedRecovery(args: {
         skipped.push({ runId: run.id, reason: "step_off_active_path", stepIndex: index });
         continue;
       }
+      if (plannedForRun >= 1 && !args.allowMultiStep) {
+        skipped.push({ runId: run.id, reason: "multi_step_refused", stepIndex: index });
+        continue;
+      }
+      plannedForRun += 1;
       plans.push({
         originalRunId: run.id,
         businessId: run.business_id,
@@ -420,8 +451,17 @@ export function recoveryDedupeKey(originalRunId: string, stepIndex: number): str
  * current_step 0: the worker's recovery filter skips every step outside the
  * listed set, so the run starts at the top and sends only the listed step.
  * The original run row is never touched.
+ *
+ * opts.earliestClaimAt paces the run: claim_ai_flow_runs skips a queued
+ * run whose earliest_claim_at is in the future and clears it on claim, so
+ * the worker cannot pick this run up before the given ISO time. Omitted
+ * means claimable immediately, as before.
  */
-export function buildRecoveryRunInsert(plan: RecoveryPlan, originalRun: RecoverySourceRun): {
+export function buildRecoveryRunInsert(
+  plan: RecoveryPlan,
+  originalRun: RecoverySourceRun,
+  opts?: { earliestClaimAt?: string }
+): {
   business_id: string;
   flow_id: string;
   status: string;
@@ -429,6 +469,7 @@ export function buildRecoveryRunInsert(plan: RecoveryPlan, originalRun: Recovery
   attempt_count: number;
   context: Record<string, unknown>;
   dedupe_key: string;
+  earliest_claim_at?: string;
 } {
   const sourceContext =
     originalRun.context && typeof originalRun.context === "object" ? originalRun.context : {};
@@ -457,7 +498,8 @@ export function buildRecoveryRunInsert(plan: RecoveryPlan, originalRun: Recovery
     current_step: 0,
     attempt_count: 0,
     context: { trigger, vars },
-    dedupe_key: recoveryDedupeKey(plan.originalRunId, plan.step.index)
+    dedupe_key: recoveryDedupeKey(plan.originalRunId, plan.step.index),
+    ...(opts?.earliestClaimAt ? { earliest_claim_at: opts.earliestClaimAt } : {})
   };
 }
 
