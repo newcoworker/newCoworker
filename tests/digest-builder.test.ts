@@ -5,6 +5,7 @@ import {
   buildAiFlowRecapLine,
   buildDigestEmailModel,
   buildDigestEventLinks,
+  contactOptOutsFromRows,
   groupSmsThreads,
   hasCustomerFacingDigestActivity,
   hasDigestActivity,
@@ -310,6 +311,122 @@ describe("digest email model prospect opt-outs", () => {
     const section = model.sections.find((s) => s.heading === "Prospecting");
     expect(section?.lines).toHaveLength(11);
     expect(section?.lines.at(-1)).toBe("…and 2 more");
+  });
+});
+
+describe("digest email model contact opt-outs", () => {
+  const oneOptOut = {
+    name: "Test Person",
+    phone: "+15551234567",
+    at: "2026-11-23T10:00:00Z",
+    quote: "STOP",
+    stoppedFlows: ["Follow up"]
+  };
+  const unnamedOptOut = {
+    name: "+15559876543",
+    phone: "+15559876543",
+    at: "2026-11-23T11:00:00Z",
+    quote: "STOP",
+    stoppedFlows: []
+  };
+
+  it("(f) renders an Opt-outs section, counts it in the totals, and it alone makes the digest customer-facing", () => {
+    const activity: DigestActivity = {
+      ...emptyActivity(),
+      contactOptOuts: [oneOptOut, unnamedOptOut]
+    };
+    expect(totalDigestEvents(activity)).toBe(2);
+    expect(hasDigestActivity(activity)).toBe(true);
+    expect(hasCustomerFacingDigestActivity(activity)).toBe(true);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity
+    });
+    const section = model.sections.find((s) => s.heading === "Opt-outs (2)");
+    expect(section?.lines).toEqual([
+      'Test Person (+15551234567) texted "STOP". Stopped: Follow up',
+      '+15559876543 texted "STOP"'
+    ]);
+    // Alone, with no other activity, the opt-out still sends the summary.
+    const alone: DigestActivity = { ...emptyActivity(), contactOptOuts: [oneOptOut] };
+    expect(totalDigestEvents(alone)).toBe(1);
+    expect(hasCustomerFacingDigestActivity(alone)).toBe(true);
+    expect(buildDigestEmailModel({ window: "daily", businessName: "HQ", activity: alone }).subject).toContain(
+      "(1 event)"
+    );
+  });
+
+  it("(f) caps the opt-outs section and counts the rest", () => {
+    const contactOptOuts = Array.from({ length: 12 }, (_, i) => ({
+      name: `Person ${i}`,
+      phone: `+1555000000${i}`,
+      at: "2026-11-23T10:00:00Z",
+      quote: "STOP",
+      stoppedFlows: []
+    }));
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    const section = model.sections.find((s) => s.heading === "Opt-outs (12)");
+    expect(section?.lines).toHaveLength(11);
+    expect(section?.lines.at(-1)).toBe("…and 2 more");
+  });
+
+  it("(f) links each opt-out to the customer page", () => {
+    const links = buildDigestEventLinks({
+      ...emptyActivity(),
+      contactOptOuts: [oneOptOut]
+    });
+    expect(links).toContainEqual({
+      label: "Contact opted out: Test Person (+15551234567)",
+      href: "/dashboard/customers/%2B15551234567",
+      at: "2026-11-23T10:00:00Z"
+    });
+  });
+});
+
+describe("contactOptOutsFromRows", () => {
+  it("(g) keeps do_not_contact dashboard rows and drops the rest", () => {
+    expect(
+      contactOptOutsFromRows([
+        {
+          created_at: "2026-11-23T10:00:00Z",
+          payload: {
+            contact_name: " Test Person ",
+            contact_e164: " +15551234567 ",
+            quote: " STOP ",
+            stopped_flows: ["Follow up", "  ", 12]
+          }
+        },
+        {
+          created_at: "2026-11-23T11:00:00Z",
+          payload: { about_e164: "+15559876543" }
+        },
+        { created_at: "2026-11-23T12:00:00Z", payload: { contact_name: "No phone" } },
+        { created_at: "2026-11-23T12:00:00Z", payload: null },
+        null,
+        "junk"
+      ])
+    ).toEqual([
+      {
+        name: "Test Person",
+        phone: "+15551234567",
+        at: "2026-11-23T10:00:00Z",
+        quote: "STOP",
+        stoppedFlows: ["Follow up"]
+      },
+      {
+        name: "+15559876543",
+        phone: "+15559876543",
+        at: "2026-11-23T11:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+    expect(contactOptOutsFromRows(null)).toEqual([]);
+    expect(contactOptOutsFromRows({})).toEqual([]);
   });
 });
 

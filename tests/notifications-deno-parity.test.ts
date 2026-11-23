@@ -371,3 +371,35 @@ describe("the digest mails each address on its own", () => {
     expect(send).toContain("else if (emailBounced > 0) failed += 1;");
   });
 });
+
+describe("the digest lists contact opt-outs (STOP)", () => {
+  /**
+   * (g) Textual on purpose, like the rest of this file: the digest IO is
+   * Deno and cannot be imported here, so comparing the source is the only
+   * mechanism available. The mapper itself is unit tested in
+   * tests/digest-builder.test.ts; this pins the query and the wiring.
+   */
+  it("queries the do_not_contact dashboard notices in the window", () => {
+    expect(DENO_DIGEST).toContain('.from("notifications")');
+    expect(DENO_DIGEST).toContain('.eq("kind", "do_not_contact")');
+    expect(DENO_DIGEST).toContain('.eq("delivery_channel", "dashboard")');
+    expect(DENO_DIGEST).toContain('.eq("status", "sent")');
+    expect(DENO_DIGEST).toContain('.gte("created_at", sinceIso)');
+    expect(DENO_DIGEST).toContain(".limit(25)");
+    expect(DENO_DIGEST).toContain("contactOptOutsFromRows(");
+    // The mapped opt-outs reach the activity the email model renders.
+    expect(DENO_DIGEST).toMatch(/contactOptOuts[,\s]/);
+  });
+
+  it("treats a failed opt-out query like the failed prospect query: log it and keep sending", () => {
+    // The outreach block is the pattern: a try/catch whose catch logs and
+    // resets to []. The contact block must have the same shape, so a failed
+    // read never fails the digest.
+    const start = DENO_DIGEST.indexOf("contactOptOutsFromRows(");
+    expect(start, "no contact opt-out query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const block = DENO_DIGEST.slice(Math.max(0, start - 1200), start + 400);
+    expect(block).toContain("try {");
+    expect(block).toContain("catch (err)");
+    expect(block).toContain("contactOptOuts = []");
+  });
+});

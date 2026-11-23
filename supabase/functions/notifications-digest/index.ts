@@ -49,6 +49,7 @@ import { assertCronAuth } from "../_shared/cron_auth.ts";
 import {
   buildDigestEmailModel,
   buildDigestEventLinks,
+  contactOptOutsFromRows,
   groupSmsThreads,
   hasCustomerFacingDigestActivity,
   hasDigestActivity,
@@ -377,6 +378,32 @@ async function fetchActivity(
     outreachOptOuts = [];
   }
 
+  // Optional by design, same shape as the prospect block above: contacts who
+  // texted STOP in the window, read from the do_not_contact dashboard
+  // notices. The section renders whatever opt_out_sms_alerts is set to: the
+  // toggle silences the text leg only, never the summary.
+  let contactOptOuts: DigestActivity["contactOptOuts"] = [];
+  try {
+    const contactRes = await supa
+      .from("notifications")
+      .select("created_at, payload")
+      .eq("business_id", businessId)
+      .eq("kind", "do_not_contact")
+      .eq("delivery_channel", "dashboard")
+      .eq("status", "sent")
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(25);
+    if (contactRes.error) throw new Error(contactRes.error.message);
+    contactOptOuts = contactOptOutsFromRows(contactRes.data);
+  } catch (err) {
+    console.error(
+      "contact opt-out digest",
+      err instanceof Error ? err.message : String(err)
+    );
+    contactOptOuts = [];
+  }
+
   const activity: DigestActivity = {
     chatTurns: chatRes.count ?? 0,
     smsInbound,
@@ -388,7 +415,8 @@ async function fetchActivity(
     newCustomers: (custRes.data ?? []) as DigestCustomerRow[],
     urgentAlerts: logRes.count ?? 0,
     notificationsDelivered: notifRes.count ?? 0,
-    outreachOptOuts
+    outreachOptOuts,
+    contactOptOuts
   };
 
   return { activity, error: firstError };
