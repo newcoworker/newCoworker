@@ -57,6 +57,23 @@
  * next re-pace pulls it back to now, so the flags cannot pace a drip flow.
  * Apply a drip flow's steps without pacing flags, one apply at a time.
  *
+ * OUT-OF-BAND DUPLICATE GUARD. Before planning any step, including
+ * the run's first send, the script checks whether the contact was
+ * already messaged on the same channel since the original skip, from
+ * any source: texts read sms_outbound_log for the phone and its aliases,
+ * emails read outbound email_log rows to the address. The original
+ * run's own sends and any earlier recovery's sends are excluded, so a
+ * step-1 recovery send never holds a step-4 apply; a hand-sent text
+ * through the MCP (which logs with a null run_id) is always seen. A
+ * step whose contact was already messaged is held as
+ * already_sent_out_of_band unless --allow-duplicate is passed, and the
+ * dry run prints the send time, the source, and the first 40 characters
+ * of the message. A failed outbound read holds the step fail-closed.
+ * Calls and comments have no outbound message log and are never held
+ * by this guard. Note the central read only: once a tenant reaches VPS
+ * mode, sms_outbound_log rows are purged from central, so a hand-sent
+ * text to a VPS tenant would not be seen by this guard.
+ *
  * INBOUND-REPLY GUARD. A step is replayed unguarded only when it is the
  * run's first already-booked send: the first plan for that run in this
  * apply, with no earlier recovery run for the run, and its index equal to
@@ -71,11 +88,15 @@
  * pass. A contact who replied is not replayed further: the first send
  * still goes out (it is the send they missed), but later steps are held,
  * because a reply changes the picture and follow-ups that presume silence
- * would be wrong. Email steps that send as the owner (fromConnectionId)
- * are blind to email replies: the reply lands in the owner's mailbox and
- * is never logged, so when the business has no inbound mail logged at all
- * the dry run warns that email replies are not visible and later email
- * steps are held unless --allow-email-blind is passed. The worker still
+ * would be wrong. A step is blind when the original run, or an earlier
+ * recovery of it, sent an owner-mailbox email to the contact before
+ * this step, whatever type this step is: the reply lands in the owner's
+ * mailbox and is never logged, so the guard checks that mailbox on the
+ * step's own connection (the email-fetch Gmail and Outlook readers,
+ * filtered to the contact's address, after the run started). A reply
+ * there holds the step; a provider error holds it fail-closed; a missing
+ * connection holds it as email_reply_not_visible unless
+ * --allow-email-blind is passed. The worker still
  * enforces opt-out and DNC at send time.
  *
  * APPLY TIME. The reply guard and the pre-screen run fresh on every
@@ -136,6 +157,7 @@
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --allow-multi-step --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --not-before 2026-11-27T09:00:00-07:00 --spread-minutes 30 --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact jane@example.com --allow-email-blind --apply
+ *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --allow-duplicate --apply
  *
  * Exit codes: 0 planned / applied / dry-run, 1 Supabase error or a partial
  * apply failure, 2 refused (bad env, missing flow, disabled flow, no
@@ -146,6 +168,7 @@ import { pathToFileURL } from "node:url";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { flattenSteps } from "../../supabase/functions/_shared/ai_flows/branching";
 import type { FlowStep } from "../../supabase/functions/_shared/ai_flows/types";
+import { SKIP_IF_BOOKED_RECOVERY_FOR_VAR } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
   describeOwnerMailboxConnection,
   describeSmsSender,
@@ -385,24 +408,129 @@ export async function fetchInboundEmailAt(
 }
 
 /**
- * True when the business has any live inbound email_log row. A business
- * with none logs no inbound mail at all, so replies to its owner-mailbox
- * sends are invisible to the reply guard. Throws on a read failure so the
- * caller can hold fail-closed.
+ * The latest outbound text to one phone since a moment, or null when
+ * there is none. The numbers checked are the plan phone plus any merged
+ * aliases on the contact row (the same fan-out fetchInboundReplyAt uses):
+ * a hand-sent text to an alias number is the same contact's text. Only
+ * sms_outbound_log is read: it is the central outbound store for text,
+ * and the MCP send_sms tool logs there with source "mcp" and a null
+ * run_id, so hand-sent texts are visible. Rows from the runs in
+ * excludeRunIds (the original run and any earlier recovery of it) are
+ * excluded server-side: those are the run's own sends, not out-of-band
+ * ones. Rows with a null run_id are never excluded, so a manual text is
+ * always seen. Deleted rows never count. Throws on a read failure so the
+ * caller can hold the step fail-closed.
  */
-export async function businessHasInboundEmail(
+export async function fetchOutboundTextAt(
   db: SupabaseClient,
-  businessId: string
-): Promise<boolean> {
-  const { data, error } = await db
-    .from("email_log")
-    .select("id")
+  businessId: string,
+  phone: string,
+  sinceIso: string,
+  excludeRunIds: string[] = []
+): Promise<{ createdAt: string; source: string; body: string } | null> {
+  const numbers = new Set<string>([phone]);
+  const { data: contactData, error: contactsErr } = await db
+    .from("contacts")
+    .select("customer_e164,alias_e164s")
     .eq("business_id", businessId)
-    .eq("direction", "inbound")
-    .is("deleted_at", null)
-    .limit(1);
-  if (error) throw new Error(`Inbound email read failed: ${error.message}`);
-  return (data ?? []).length > 0;
+    .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+    .limit(3);
+  if (contactsErr) throw new Error(`Contact number read failed: ${contactsErr.message}`);
+  for (const row of (contactData ?? []) as Array<{
+    customer_e164?: string | null;
+    alias_e164s?: string[] | null;
+  }>) {
+    if (row.customer_e164) numbers.add(row.customer_e164);
+    for (const alias of row.alias_e164s ?? []) numbers.add(alias);
+  }
+  let query = db
+    .from("sms_outbound_log")
+    .select("created_at,source,body,run_id")
+    .eq("business_id", businessId)
+    .in("to_e164", [...numbers])
+    .gt("created_at", sinceIso)
+    .is("deleted_at", null);
+  if (excludeRunIds.length > 0) {
+    // A null run_id is a manual send, never the run's own: keep it.
+    query = query.or(`run_id.is.null,run_id.not.in.(${excludeRunIds.join(",")})`);
+  }
+  const { data, error } = await query.order("created_at", { ascending: false }).limit(1);
+  if (error) throw new Error(`Outbound text read failed: ${error.message}`);
+  const row = (data ?? [])[0] as
+    | { created_at?: string | null; source?: string | null; body?: string | null }
+    | undefined;
+  if (!row || typeof row.created_at !== "string" || row.created_at.length === 0) return null;
+  return { createdAt: row.created_at, source: row.source ?? "", body: row.body ?? "" };
+}
+
+/**
+ * The latest outbound email to one address since a moment, or null when
+ * there is none. The address match is a case-insensitive exact match
+ * (the same escaped-ILIKE-plus-JS-check pattern fetchInboundEmailAt
+ * uses). Rows from the runs in excludeRunIds are excluded the same way
+ * as fetchOutboundTextAt. The preview is the first 40 characters of the
+ * body preview, falling back to the subject. Deleted rows never count.
+ * Throws on a read failure so the caller can hold the step fail-closed.
+ */
+export async function fetchOutboundEmailAt(
+  db: SupabaseClient,
+  businessId: string,
+  email: string,
+  sinceIso: string,
+  excludeRunIds: string[] = []
+): Promise<{ createdAt: string; source: string; preview: string } | null> {
+  const wanted = email.trim().toLowerCase();
+  let query = db
+    .from("email_log")
+    .select("created_at,source,body_preview,subject,to_email")
+    .eq("business_id", businessId)
+    .eq("direction", "outbound")
+    .ilike("to_email", escapeLikeLiteral(email.trim()))
+    .gt("created_at", sinceIso)
+    .is("deleted_at", null);
+  if (excludeRunIds.length > 0) {
+    // A null run_id is a manual send, never the run's own: keep it.
+    query = query.or(`run_id.is.null,run_id.not.in.(${excludeRunIds.join(",")})`);
+  }
+  const { data, error } = await query.order("created_at", { ascending: false }).limit(1);
+  if (error) throw new Error(`Outbound email read failed: ${error.message}`);
+  const row = (data ?? [])[0] as
+    | {
+        created_at?: string | null;
+        source?: string | null;
+        body_preview?: string | null;
+        subject?: string | null;
+        to_email?: string | null;
+      }
+    | undefined;
+  if (!row || typeof row.created_at !== "string" || row.created_at.length === 0) return null;
+  // Belt-and-braces exact match: the escaped ILIKE is already literal,
+  // but an outbound mail to someone else's address must never hold a step.
+  if (typeof row.to_email !== "string" || row.to_email.toLowerCase() !== wanted) return null;
+  const text = (row.body_preview ?? "").length > 0 ? (row.body_preview ?? "") : (row.subject ?? "");
+  return { createdAt: row.created_at, source: row.source ?? "", preview: text.slice(0, 40) };
+}
+
+/**
+ * The step rows for the given runs and step indexes, with their status.
+ * Used to tell whether the original run already sent a step: a row with
+ * status done sent, and a pending row counts as sent too (fail-closed:
+ * a pending row may be a post-send deferral, and only a failed or
+ * skipped row certainly never sent). Throws on a read failure so the
+ * caller aborts instead of planning blind.
+ */
+export async function fetchSentStepRows(
+  db: SupabaseClient,
+  runIds: string[],
+  stepIndexes: number[]
+): Promise<Array<{ run_id: string; step_index: number; status: string }>> {
+  const { data, error } = await db
+    .from("ai_flow_run_steps")
+    .select("run_id,step_index,status")
+    .in("run_id", runIds)
+    .in("step_index", stepIndexes);
+  if (error) throw new Error(`Step read failed: ${error.message}`);
+  return (data ?? []) as Array<{ run_id: string; step_index: number; status: string }>;
 }
 
 /**
@@ -468,9 +596,237 @@ export type InboundReplyHeld = {
   /** True when the reply lookup itself failed; the step is held fail-closed. */
   checkFailed: boolean;
   error?: string;
-  /** True when the hold is because email replies cannot be seen at all (owner-mailbox send, no inbound mail logged). */
+  /** True when the hold is because email replies cannot be seen at all (owner-mailbox send, the owner's mailbox could not be read). */
   emailBlind?: boolean;
 };
+
+export type OutOfBandDuplicateHeld = {
+  plan: RecoveryPlan;
+  /** ISO time of the out-of-band send, null when the lookup failed. */
+  sentAt: string | null;
+  /** Source of the out-of-band send (the sms_outbound_log / email_log source), "" when the lookup failed. */
+  source: string;
+  /** First 40 characters of the out-of-band message, "" when the lookup failed. */
+  preview: string;
+  /** True when the outbound read itself failed; the step is held fail-closed. */
+  checkFailed: boolean;
+  error?: string;
+};
+
+/**
+ * The out-of-band duplicate guard: before planning any step, including
+ * the run's first send, check whether the contact was already messaged
+ * on the same channel since the original skip, from any source (a
+ * hand-sent MCP text, an owner text, another flow), excluding the
+ * original run's own sends and any earlier recovery's sends. Texts read
+ * sms_outbound_log for the phone and its aliases; emails read outbound
+ * email_log rows to the address. A step whose contact was already
+ * messaged is held as already_sent_out_of_band unless the admin passes
+ * --allow-duplicate. A failed outbound read holds the step fail-closed.
+ * Other step types (calls, comments) have no outbound message log, so
+ * they are never held by this guard. Memoized per run, channel, contact
+ * and skip time, so one contact's steps cost one lookup per channel.
+ */
+export async function applyOutOfBandDuplicateGuard(
+  db: SupabaseClient,
+  businessId: string,
+  plans: RecoveryPlan[],
+  opts: {
+    /** Skip-row created_at per plan key "<originalRunId>:<stepIndex>": the window starts at the original skip. */
+    skipCreatedAt: Map<string, string>;
+    /** Original run created_at per run id, the fallback window start when a skip row has no time. */
+    runCreatedAt: Map<string, string>;
+    /** Recovery run ids per original run id, from the scanned runs' marker vars. */
+    excludeRunIdsByOriginal: Map<string, Set<string>>;
+    /** Plan out-of-band duplicates anyway. */
+    allowDuplicate?: boolean;
+  }
+): Promise<{ plans: RecoveryPlan[]; held: OutOfBandDuplicateHeld[] }> {
+  if (opts.allowDuplicate) return { plans, held: [] };
+  const kept: RecoveryPlan[] = [];
+  const held: OutOfBandDuplicateHeld[] = [];
+  const textCache = new Map<string, { createdAt: string; source: string; body: string } | null>();
+  const emailCache = new Map<string, { createdAt: string; source: string; preview: string } | null>();
+  for (const plan of plans) {
+    const isText = SMS_STEP_TYPES.has(plan.step.type);
+    const isEmail = EMAIL_STEP_TYPES.has(plan.step.type);
+    if (!isText && !isEmail) {
+      kept.push(plan);
+      continue;
+    }
+    const key = inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index);
+    const since = opts.skipCreatedAt.get(key) ?? opts.runCreatedAt.get(plan.originalRunId);
+    if (!since) {
+      held.push({
+        plan,
+        sentAt: null,
+        source: "",
+        preview: "",
+        checkFailed: true,
+        error: "original run has no recorded start time"
+      });
+      continue;
+    }
+    const exclude = new Set<string>([plan.originalRunId]);
+    for (const id of opts.excludeRunIdsByOriginal.get(plan.originalRunId) ?? []) exclude.add(id);
+    const excludeList = [...exclude];
+    try {
+      if (isText && plan.contact.phone) {
+        const cacheKey = `${plan.originalRunId}|${plan.contact.phone}|${since}`;
+        let sent: { createdAt: string; source: string; body: string } | null;
+        if (textCache.has(cacheKey)) {
+          sent = textCache.get(cacheKey) ?? null;
+        } else {
+          sent = await fetchOutboundTextAt(db, businessId, plan.contact.phone, since, excludeList);
+          textCache.set(cacheKey, sent);
+        }
+        if (sent) {
+          held.push({
+            plan,
+            sentAt: sent.createdAt,
+            source: sent.source,
+            preview: sent.body.slice(0, 40),
+            checkFailed: false
+          });
+          continue;
+        }
+      }
+      if (isEmail && plan.contact.email) {
+        const cacheKey = `${plan.originalRunId}|${plan.contact.email.toLowerCase()}|${since}`;
+        let sent: { createdAt: string; source: string; preview: string } | null;
+        if (emailCache.has(cacheKey)) {
+          sent = emailCache.get(cacheKey) ?? null;
+        } else {
+          sent = await fetchOutboundEmailAt(db, businessId, plan.contact.email, since, excludeList);
+          emailCache.set(cacheKey, sent);
+        }
+        if (sent) {
+          held.push({
+            plan,
+            sentAt: sent.createdAt,
+            source: sent.source,
+            preview: sent.preview,
+            checkFailed: false
+          });
+          continue;
+        }
+      }
+      kept.push(plan);
+    } catch (e) {
+      held.push({
+        plan,
+        sentAt: null,
+        source: "",
+        preview: "",
+        checkFailed: true,
+        error: e instanceof Error ? e.message : String(e)
+      });
+    }
+  }
+  return { plans: kept, held };
+}
+
+/** Result of checking one owner's mailbox for a reply from one sender. */
+export type ConnectionReplyCheck =
+  | { found: true; receivedAt?: string }
+  | { found: false }
+  | { missing: true };
+
+/** Check one owner's mailbox for a reply from one sender after a moment. Throws on a provider read error. */
+export type FetchConnectionReply = (args: {
+  db: SupabaseClient;
+  businessId: string;
+  connectionId: string;
+  fromEmail: string;
+  sinceIso: string;
+}) => Promise<ConnectionReplyCheck>;
+
+/**
+ * The default per-connection reply check: reuse the email-fetch Gmail
+ * and Outlook readers on the step's own connection, filtered to the
+ * contact's address, after the run started. The import is dynamic so
+ * unit tests that inject a mock never load email-fetch and its Next.js
+ * graph. A missing or non-email connection maps to { missing: true };
+ * any other provider error is rethrown so the caller holds fail-closed.
+ * The reader scans at most 25 messages after the run started, so a
+ * reply buried under more than 25 newer messages in a busy mailbox can
+ * be missed; the text and email log checks still catch visible replies.
+ */
+export async function fetchConnectionReply(args: {
+  db: SupabaseClient;
+  businessId: string;
+  connectionId: string;
+  fromEmail: string;
+  sinceIso: string;
+}): Promise<ConnectionReplyCheck> {
+  const sinceMs = Date.parse(args.sinceIso);
+  const lookbackMinutes = Number.isFinite(sinceMs)
+    ? Math.max(1, Math.ceil((Date.now() - sinceMs) / 60_000))
+    : 60;
+  let result;
+  try {
+    const { findMatchingInboundEmail } = await import("../../src/lib/ai-flows/email-fetch");
+    result = await findMatchingInboundEmail(
+      {
+        businessId: args.businessId,
+        connectionId: args.connectionId,
+        fromContains: args.fromEmail,
+        bodyContains: [],
+        lookbackMinutes
+      },
+      args.db
+    );
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (
+      message === "connection_not_found" ||
+      message === "not_email_connection" ||
+      message === "email_not_connected"
+    ) {
+      return { missing: true };
+    }
+    throw e;
+  }
+  if (!result.found) return { found: false };
+  return { found: true, ...(result.receivedAt ? { receivedAt: result.receivedAt } : {}) };
+}
+
+/**
+ * Blind sources per plan, by run: a plan is blind when an earlier-index
+ * owner-mailbox email step already sent for its run, either in the
+ * original run (its step row is done, or pending, which counts as sent
+ * fail-closed) or in an earlier recovery (its dedupe key exists). The
+ * plan's own step type does not matter: a text step after an
+ * owner-mailbox email is blind too, because the reply to that email is
+ * invisible. A step planned in this same apply is not a source: it has
+ * not sent yet, so no reply to it can exist. Returns the plan key to
+ * the fromConnectionId(s) that make it blind.
+ */
+export function blindSourcesForPlans(
+  plans: RecoveryPlan[],
+  ownerEmailSteps: Array<{ index: number; connectionId: string }>,
+  sentKeys: Set<string>,
+  alreadyRecoveredKeys: Set<string>
+): Map<string, string[]> {
+  const blind = new Map<string, string[]>();
+  for (const plan of plans) {
+    const sources: string[] = [];
+    for (const { index, connectionId } of ownerEmailSteps) {
+      if (index >= plan.step.index) continue;
+      if (
+        alreadyRecoveredKeys.has(recoveryDedupeKey(plan.originalRunId, index)) ||
+        sentKeys.has(`${plan.originalRunId}:${index}`)
+      ) {
+        sources.push(connectionId);
+      }
+    }
+    const unique = [...new Set(sources)];
+    if (unique.length > 0) {
+      blind.set(inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index), unique);
+    }
+  }
+  return blind;
+}
 
 /**
  * Cross-apply state the guard needs so a step planned alone in a later
@@ -484,10 +840,12 @@ export type InboundReplyGuardOptions = {
   alreadyRecoveredKeys?: Set<string>;
   /** Lowest already-booked step index per original run. A plan is the run's first send only when its index equals this. */
   lowestBookedIndexByRun?: Map<string, number>;
-  /** Plan keys "<originalRunId>:<stepIndex>" whose step sends email as the owner (fromConnectionId). Replies to those sends never reach email_log. */
-  emailBlindPlanKeys?: Set<string>;
-  /** Apply blind owner-mailbox email steps anyway, accepting that replies are unseen. */
+  /** Plan keys "<originalRunId>:<stepIndex>" to the fromConnectionId(s) of the owner-mailbox emails that make the plan blind. A plan is blind when the original run, or an earlier recovery of it, sent an owner-mailbox email to the contact before this step. */
+  blindSourcesByPlanKey?: Map<string, string[]>;
+  /** Apply blind owner-mailbox email steps anyway, accepting that replies are unseen. A found reply still holds the step. */
   allowEmailBlind?: boolean;
+  /** Per-connection mailbox check; defaults to fetchConnectionReply (the email-fetch readers on the step's own connection). */
+  fetchConnectionReply?: FetchConnectionReply;
 };
 
 /** Plan key for the blind-email set: the original run and the step index. */
@@ -505,12 +863,17 @@ export function inboundReplyGuardPlanKey(originalRunId: string, stepIndex: numbe
  * The first send still goes out (it is the send they missed); later steps
  * are held, because a reply changes the picture and follow-ups that
  * presume silence would be wrong. A failed lookup holds the step
- * fail-closed, never a clean pass. Email steps that send as the owner are
- * blind to email replies, so when the business logs no inbound mail at
- * all those steps are held unless the override flag is passed. Memoized
- * per phone/email and run start, so one contact's later steps cost one
- * lookup per channel. Returns whether any plan is blind, so the caller
- * can warn even when nothing was held for it.
+ * fail-closed, never a clean pass. A blind step (the run, or an earlier
+ * recovery of it, sent an owner-mailbox email to the contact before this
+ * step) is checked against the owner's own mailbox on that connection:
+ * a reply there holds the step, a provider error holds it fail-closed,
+ * and a missing connection holds it as email_reply_not_visible unless
+ * --allow-email-blind is passed. A blind step whose contact has no email
+ * cannot be checked at all and is held the same way. When the mailbox
+ * check finds no reply, the step still goes through the text and email
+ * log checks. Memoized per phone/email and run start, so one contact's
+ * later steps cost one lookup per channel. Returns whether any plan's
+ * mailbox could not be read, so the caller can warn about it.
  */
 export async function applyInboundReplyGuard(
   db: SupabaseClient,
@@ -538,25 +901,16 @@ export async function applyInboundReplyGuard(
     if (runId) runsWithPriorRecovery.add(runId);
   }
 
-  // Owner-mailbox blindness, probed once when any plan sends email as the
-  // owner: replies to those sends land in the owner's mailbox, never in
-  // email_log, so the email check cannot see them. The probe runs even
-  // when every blind plan is a first send, so the caller can warn about
-  // the blindness before the next apply holds for it.
-  const blindKeys = opts.emailBlindPlanKeys ?? new Set<string>();
-  const hasBlindPlan = plans.some((p) =>
-    blindKeys.has(inboundReplyGuardPlanKey(p.originalRunId, p.step.index))
-  );
-  let probeHasInbound: boolean | null = null;
-  let probeError: string | null = null;
-  if (hasBlindPlan) {
-    try {
-      probeHasInbound = await businessHasInboundEmail(db, businessId);
-    } catch (e) {
-      probeError = e instanceof Error ? e.message : String(e);
-    }
-  }
-  const emailBlind = probeHasInbound === false;
+  // Owner-mailbox blindness, per plan: the blind sources are the
+  // fromConnectionId(s) of the owner-mailbox emails the run (or an
+  // earlier recovery of it) sent to the contact before this step. Each
+  // blind plan is checked against its owner's mailbox on those
+  // connections, memoized per connection, email and run start, so one
+  // contact's later steps cost one mailbox read per connection.
+  const blindSources = opts.blindSourcesByPlanKey ?? new Map<string, string[]>();
+  const fetchReply = opts.fetchConnectionReply ?? fetchConnectionReply;
+  const connectionReplyCache = new Map<string, ConnectionReplyCheck>();
+  let emailBlind = false;
 
   for (const plan of plans) {
     const isFirstInApply = !seenForRun.has(plan.originalRunId);
@@ -581,15 +935,60 @@ export async function applyInboundReplyGuard(
       continue;
     }
     try {
-      // Owner-mailbox email steps are blind to email replies: hold unless
-      // the admin explicitly accepts the blindness.
-      if (blindKeys.has(inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index))) {
-        if (probeError) {
-          throw new Error(`Inbound email visibility check failed: ${probeError}`);
-        }
-        if (probeHasInbound === false && !opts.allowEmailBlind) {
-          held.push({ plan, replyAt: null, checkFailed: false, emailBlind: true });
-          continue;
+      // Blind to email replies: the run (or an earlier recovery of it)
+      // sent an owner-mailbox email to the contact before this step, so
+      // a reply would land in the owner's mailbox, never in email_log.
+      // Check each blind source connection for a reply from the contact.
+      // A match holds the step; a provider error throws and is held
+      // fail-closed below; a missing connection (or no email to check)
+      // holds the step as email_reply_not_visible unless the override
+      // flag is passed.
+      const sources = blindSources.get(inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index));
+      if (sources && sources.length > 0) {
+        if (!plan.contact.email) {
+          emailBlind = true;
+          if (!opts.allowEmailBlind) {
+            held.push({ plan, replyAt: null, checkFailed: false, emailBlind: true });
+            continue;
+          }
+        } else {
+          let foundReplyAt: string | null = null;
+          let connectionMissing = false;
+          for (const connectionId of sources) {
+            const cacheKey = `${connectionId}|${plan.contact.email.toLowerCase()}|${since}`;
+            let check: ConnectionReplyCheck;
+            if (connectionReplyCache.has(cacheKey)) {
+              check = connectionReplyCache.get(cacheKey) as ConnectionReplyCheck;
+            } else {
+              check = await fetchReply({
+                db,
+                businessId,
+                connectionId,
+                fromEmail: plan.contact.email,
+                sinceIso: since
+              });
+              connectionReplyCache.set(cacheKey, check);
+            }
+            if ("missing" in check) {
+              connectionMissing = true;
+            } else if (check.found) {
+              // A found reply without a timestamp still holds the step;
+              // the run start is the earliest it could have arrived.
+              const at = check.receivedAt ?? since;
+              if (!foundReplyAt || at > foundReplyAt) foundReplyAt = at;
+            }
+          }
+          if (foundReplyAt) {
+            held.push({ plan, replyAt: foundReplyAt, checkFailed: false });
+            continue;
+          }
+          if (connectionMissing) {
+            emailBlind = true;
+            if (!opts.allowEmailBlind) {
+              held.push({ plan, replyAt: null, checkFailed: false, emailBlind: true });
+              continue;
+            }
+          }
         }
       }
       if (plan.contact.phone) {
@@ -906,6 +1305,7 @@ async function run(argv: string[]): Promise<number> {
   const apply = argv.includes("--apply");
   const allowMultiStep = argv.includes("--allow-multi-step");
   const allowEmailBlind = argv.includes("--allow-email-blind");
+  const allowDuplicate = argv.includes("--allow-duplicate");
   const pacing = parsePacingArgs(argv);
   const flowId = argValue(argv, "flow-id", "");
   const contacts = argValues(argv, "contact");
@@ -1182,30 +1582,87 @@ async function run(argv: string[]): Promise<number> {
   let plans = plannedPlans;
   const skipped: RecoverySkipped[] = [...plannedSkipped];
 
-  // Inbound-reply guard, before the pre-screen and the print: only the
-  // run's first already-booked send replays unguarded; every later step
-  // is guarded across applies, by text and by email. Held steps are
-  // reported as skipped, with a detail line naming the reply time (or the
-  // lookup failure, or the blindness) below.
+  // Out-of-band duplicate guard, then the inbound-reply guard, before
+  // the pre-screen and the print. The duplicate guard runs first: a
+  // contact already messaged on the same channel since the original skip
+  // is not messaged again, even for the run's first send. The reply
+  // guard then holds later steps when the contact replied after the
+  // original run started. Held steps are reported as skipped, with a
+  // detail line naming the send time, the reply time, the lookup
+  // failure, or the blindness below.
   const runCreatedAt = new Map<string, string>();
   for (const r of runs) {
     if (typeof r.created_at === "string" && r.created_at.length > 0) {
       runCreatedAt.set(r.id, r.created_at);
     }
   }
-  // Owner-mailbox email steps: replies to them never reach email_log, so
-  // the guard holds their later steps blind unless --allow-email-blind.
-  const emailBlindPlanKeys = new Set<string>();
-  for (const plan of plans) {
-    if (!EMAIL_STEP_TYPES.has(plan.step.type)) continue;
-    if (stepSendsAsOwner(flatSteps[plan.step.index]?.step)) {
-      emailBlindPlanKeys.add(inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index));
+  const skipCreatedAt = new Map<string, string>();
+  for (const row of stepRows) {
+    if (typeof row.created_at === "string" && row.created_at.length > 0) {
+      skipCreatedAt.set(inboundReplyGuardPlanKey(row.run_id, row.step_index), row.created_at);
     }
+  }
+  const excludeRunIdsByOriginal = new Map<string, Set<string>>();
+  for (const r of runs) {
+    const vars = (r.context as { vars?: Record<string, unknown> } | undefined)?.vars;
+    const originalId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+    if (typeof originalId === "string" && originalId.length > 0) {
+      const set = excludeRunIdsByOriginal.get(originalId) ?? new Set<string>();
+      set.add(r.id);
+      excludeRunIdsByOriginal.set(originalId, set);
+    }
+  }
+  // Blind by run: a plan is blind when an earlier-index owner-mailbox
+  // email step already sent for its run, in the original run or an
+  // earlier recovery, whatever type this step is.
+  const ownerEmailSteps = flatSteps
+    .map((f, index) => ({ index, step: f.step }))
+    .filter(({ step }) => step.type === "send_email" && stepSendsAsOwner(step))
+    .map(({ index, step }) => ({
+      index,
+      connectionId: (step as { fromConnectionId?: string }).fromConnectionId ?? ""
+    }))
+    .filter(({ connectionId }) => connectionId.length > 0);
+  let blindSourcesByPlanKey = new Map<string, string[]>();
+  if (ownerEmailSteps.length > 0 && plans.length > 0) {
+    let sentRows: Array<{ run_id: string; step_index: number; status: string }>;
+    try {
+      sentRows = await fetchSentStepRows(
+        db,
+        [...new Set(plans.map((p) => p.originalRunId))],
+        ownerEmailSteps.map((s) => s.index)
+      );
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      return 1;
+    }
+    const sentKeys = new Set<string>();
+    for (const row of sentRows) {
+      if (row.status === "done" || row.status === "pending") {
+        sentKeys.add(`${row.run_id}:${row.step_index}`);
+      }
+    }
+    blindSourcesByPlanKey = blindSourcesForPlans(plans, ownerEmailSteps, sentKeys, alreadyRecoveredKeys);
+  }
+  const duplicated = await applyOutOfBandDuplicateGuard(db, businessId, plans, {
+    skipCreatedAt,
+    runCreatedAt,
+    excludeRunIdsByOriginal,
+    allowDuplicate
+  });
+  plans = duplicated.plans;
+  const duplicateHeld = duplicated.held;
+  for (const held of duplicateHeld) {
+    skipped.push({
+      runId: held.plan.originalRunId,
+      reason: held.checkFailed ? "reply_check_failed" : "already_sent_out_of_band",
+      stepIndex: held.plan.step.index
+    });
   }
   const guarded = await applyInboundReplyGuard(db, businessId, plans, runCreatedAt, {
     alreadyRecoveredKeys,
     lowestBookedIndexByRun,
-    emailBlindPlanKeys,
+    blindSourcesByPlanKey,
     allowEmailBlind
   });
   plans = guarded.plans;
@@ -1311,10 +1768,21 @@ async function run(argv: string[]): Promise<number> {
   for (const s of skipped) {
     console.log(`Skipped run ${s.runId}${s.stepIndex !== undefined ? ` step ${s.stepIndex}` : ""}: ${s.reason}.`);
   }
+  for (const held of duplicateHeld) {
+    if (held.checkFailed) {
+      console.log(
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: the outbound-duplicate check failed (${held.error}); not replayed.`
+      );
+    } else {
+      console.log(
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: already sent out of band at ${held.sentAt} via ${held.source} ("${held.preview}"); not replayed unless --allow-duplicate is passed.`
+      );
+    }
+  }
   for (const held of replyHeld) {
     if (held.emailBlind) {
       console.log(
-        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: email replies are not visible (owner-mailbox send, no inbound mail logged); not replayed unless --allow-email-blind is passed.`
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: email replies are not visible (the owner's mailbox could not be read); not replayed unless --allow-email-blind is passed.`
       );
     } else if (held.checkFailed) {
       console.log(
@@ -1328,7 +1796,7 @@ async function run(argv: string[]): Promise<number> {
   }
   if (guarded.emailBlind) {
     console.log(
-      "WARNING: email replies are not visible for this business (owner-mailbox sends, no inbound mail logged); later email steps are held unless --allow-email-blind is passed."
+      "WARNING: email replies are not visible for this business (an owner-mailbox connection could not be read); later steps are held unless --allow-email-blind is passed."
     );
   }
   if (skipped.some((s) => s.reason === "multi_step_refused")) {

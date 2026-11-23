@@ -108,6 +108,7 @@ export type RecoverySkipReason =
   | "multi_step_refused"
   | "inbound_reply_after_run_start"
   | "email_reply_not_visible"
+  | "already_sent_out_of_band"
   | "reply_check_failed";
 
 /** Finished runs are recovered; their step rows are final. */

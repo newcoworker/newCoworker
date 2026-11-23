@@ -2138,6 +2138,69 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     ]);
   });
 
+  it("row 1d: a manual text after the skip holds the step, and the dry run inserts nothing", async () => {
+    const leadPhone = "+17805550138";
+    const { businessId, flowId, runId } = await seedBookedRun(
+      "SkipIfBooked Out Of Band Duplicate",
+      leadPhone
+    );
+    await seedTelnyx(businessId);
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // A hand-sent text through the MCP after the original run skipped:
+    // logged with source "mcp" and a null run_id, after the skip time.
+    const { data: skipRow, error: skipErr } = await db
+      .from("ai_flow_run_steps")
+      .select("created_at")
+      .eq("run_id", runId)
+      .eq("step_index", 0)
+      .single();
+    expect(skipErr).toBeNull();
+    const skipAt = (skipRow as { created_at: string }).created_at;
+    const manualAt = new Date(new Date(skipAt).getTime() + 60_000).toISOString();
+    const { error: manualErr } = await db.from("sms_outbound_log").insert({
+      business_id: businessId,
+      to_e164: leadPhone,
+      from_e164: BUSINESS_DID,
+      body: "Hi, the Black Friday deal is live now",
+      source: "mcp",
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: null,
+      channel: "sms",
+      created_at: manualAt
+    });
+    expect(manualErr).toBeNull();
+
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    let code: number;
+    try {
+      code = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(
+      logs.some((l) => l.includes(`Skipped run ${runId} step 0: already_sent_out_of_band.`))
+    ).toBe(true);
+    const heldLine = logs.find((l) => l.includes("already sent out of band at"));
+    expect(heldLine).toBeDefined();
+    expect(heldLine).toContain("mcp");
+    expect(heldLine).toContain("Hi, the Black Friday deal is live now");
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect(recoveryRows).toHaveLength(0);
+  });
+
   it("F3: an email-only contact's later step is held when an inbound email arrived after the run started", async () => {
     const leadEmail = "emailguard@example.com";
     const businessId = await seedBusiness(db, "SkipIfBooked Email Guard");
