@@ -170,6 +170,18 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(result).toEqual({ ok: false, error: "generation_failed" });
   });
 
+  it("fails closed when the model call throws a non-Error", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockRejectedValue("plain string failure");
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate }
+    );
+    expect(result).toEqual({ ok: false, error: "generation_failed" });
+    expect(meterGeminiSpendForBusiness).not.toHaveBeenCalled();
+  });
+
   it("meters an empty model reply before failing closed", async () => {
     process.env.GOOGLE_API_KEY = "test";
     const generate = vi.fn().mockRejectedValue(new GeminiEmptyError(null));
@@ -276,6 +288,66 @@ describe("knowledge-contradiction policy detection", () => {
       })
     ]);
     expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag a specific claim beside its vague form when the specific one comes first", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+      policyFact({
+        kind: "refund",
+        statement: "full refund",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("never agrees an empty claim with a real claim", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "no refunds" }),
+      policyFact({
+        kind: "refund",
+        statement: "",
+        normalized: "",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["no refunds", ""]);
+  });
+
+  it("lists a repeated claim once in the conflict values", () => {    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+      policyFact({
+        kind: "refund",
+        statement: "full refund within 30 days",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      }),
+      policyFact({
+        kind: "refund",
+        statement: "no refunds",
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        ref: {
+          kind: "flow",
+          flowId: "b8cf86d6-0000-4000-8000-000000000000",
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const conflict = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    expect(conflict.values).toHaveLength(2);
+    expect(conflict.values[0]?.displayValues).toEqual(["full refund within 30 days"]);
+    expect(conflict.values[0]?.locations).toHaveLength(2);
   });
 
   it("a low-confidence detection is flagged but never alertable", () => {

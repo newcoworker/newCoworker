@@ -5,6 +5,11 @@
  * Every test here fails on the pre-fix code: the module does not exist.
  */
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn()
+}));
+
 import {
   ACTION_TOOL_NAMES,
   actionToolDeclarations,
@@ -26,6 +31,7 @@ import {
   sectionBody,
   splitIdentitySections
 } from "@/lib/knowledge-tools/identity-sections";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const BIZ = "biz-chat-resolve-1";
 const RATE_BIZ = "biz-chat-resolve-rate";
@@ -239,6 +245,36 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
       { resolve: resolve as never, listConflicts: listConflicts as never }
     );
     expect(listConflicts).toHaveBeenCalledWith(BIZ);
+    expect(resolve).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$150/week", ACTOR, undefined);
+    expect(result.ok).toBe(true);
+  });
+
+  it("reads the open conflicts from the store when no list is injected", async () => {
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const chain = {
+      select: () => chain,
+      eq: () => chain,
+      order: async () => ({ data: [openRow()], error: null })
+    };
+    const db = { from: vi.fn(() => chain) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "weekly price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolve: resolve as never }
+    );
+    expect(db.from).toHaveBeenCalledWith("knowledge_conflicts");
     expect(resolve).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$150/week", ACTOR, undefined);
     expect(result.ok).toBe(true);
   });
