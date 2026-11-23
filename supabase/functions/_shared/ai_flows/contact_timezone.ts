@@ -47,6 +47,7 @@ type AnyClient = any;
 
 import { normalizeIanaTimezone } from "../timezone.ts";
 import { contactKeyEmail } from "../contact_key.ts";
+import { EMPTYISH_RECIPIENTS } from "./steps.ts";
 
 /** Provenance values the contacts_timezone_source_check constraint allows. */
 export type ContactTimezoneSource =
@@ -754,7 +755,18 @@ export function zonesForAddress(address: string | null | undefined): string[] {
     .trim();
   if (!text) return [];
   const upper = text.toUpperCase();
-  const zipAnchored = /\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b/.exec(upper);
+  // The ZIP-anchored state comes only from the last address segment: a
+  // two-letter token plus five digits earlier in the string is a street
+  // number ("12 OR 97201 Way"), not the state.
+  const trailingSegment =
+    text
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .pop() ?? "";
+  const zipAnchored = /\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b/.exec(
+    trailingSegment.toUpperCase()
+  );
   if (zipAnchored && US_STATE_TIMEZONES[zipAnchored[1]]) {
     return [...US_STATE_TIMEZONES[zipAnchored[1]]];
   }
@@ -762,7 +774,6 @@ export function zonesForAddress(address: string | null | undefined): string[] {
   if (trailing && US_STATE_TIMEZONES[trailing[1]]) {
     return [...US_STATE_TIMEZONES[trailing[1]]];
   }
-  const trailingSegment = text.split(",").pop()!.trim();
   const names = Object.keys(US_STATE_NAMES).sort((a, b) => b.length - a.length);
   for (const name of names) {
     const pattern = new RegExp(
@@ -772,13 +783,14 @@ export function zonesForAddress(address: string | null | undefined): string[] {
     if (pattern.test(trailingSegment)) {
       // A bare state name with no city names either the state or a city
       // of the same name: "Washington" alone is the state (Pacific) or
-      // the District (Eastern), so both zones. Any other bare name falls
-      // through to its state zones below (no other spelled-out state name
-      // is also a different-zone US city).
+      // the District (Eastern), so both zones. A street address ending in
+      // the bare name ("1600 Pennsylvania Ave NW, Washington") is the
+      // same: no city disambiguates it. With a city before it ("Seattle,
+      // Washington") the state read stands.
       if (
-        !text.includes(",") &&
         trailingSegment.toLowerCase() === name &&
-        BARE_STATE_NAME_AMBIGUOUS[name]
+        BARE_STATE_NAME_AMBIGUOUS[name] &&
+        (!text.includes(",") || /\d/.test(text.slice(0, text.lastIndexOf(","))))
       ) {
         return [...BARE_STATE_NAME_AMBIGUOUS[name]];
       }
@@ -796,7 +808,19 @@ export function zonesForAddress(address: string | null | undefined): string[] {
  */
 export function zonesForNanpPhone(phone: string | null | undefined): string[] {
   if (typeof phone !== "string" || !phone.trim()) return [];
-  const digits = phone.replace(/\D/g, "");
+  const trimmed = phone.trim();
+  // An "email:" key is not a phone number at all: a local part holding
+  // digits would otherwise map onto an area code.
+  if (trimmed.toLowerCase().startsWith("email:")) return [];
+  if (trimmed.startsWith("+")) {
+    // A leading "+" is only NANP as "+1" plus 10 digits: "+47 ..." is
+    // Norway, not Arkansas, and "+65 ..." is Singapore, not Jamaica.
+    const compact = `+${trimmed.slice(1).replace(/\D/g, "")}`;
+    if (!/^\+1\d{10}$/.test(compact)) return [];
+    const area = compact.slice(2, 5);
+    return NANP_AREA_CODE_TIMEZONES[area] ? [...NANP_AREA_CODE_TIMEZONES[area]] : [];
+  }
+  const digits = trimmed.replace(/\D/g, "");
   let national = "";
   if (digits.length === 11 && digits.startsWith("1")) national = digits.slice(1);
   else if (digits.length === 10) national = digits;
@@ -805,12 +829,14 @@ export function zonesForNanpPhone(phone: string | null | undefined): string[] {
   return NANP_AREA_CODE_TIMEZONES[area] ? [...NANP_AREA_CODE_TIMEZONES[area]] : [];
 }
 
-/** The lead address the flow knows, from the usual var names, or null. */
+/** The lead address the flow knows, from the usual var names, or null. An extractor sentinel ("none", "n/a", ...) in an earlier key never hides a real address in a later one. */
 export function leadAddressFromVars(vars: Record<string, unknown> | undefined): string | null {
   if (!vars) return null;
   for (const key of ["lead_address", "property_address", "full_address", "address"]) {
     const value = vars[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed && !EMPTYISH_RECIPIENTS.includes(trimmed.toLowerCase())) return trimmed;
   }
   return null;
 }
@@ -933,7 +959,20 @@ export function inferContactTimezone(input: {
 export type ContactTimezonePersistContext = {
   exists: boolean;
   primaryE164: string | null;
+  /**
+   * The contact read failed, so `exists` is a guess, not a fact: the row
+   * may really hold an owner or contact_said zone. A failed read skips the
+   * write entirely rather than risking an overwrite on a stale read.
+   */
+  readError?: boolean;
 };
+
+/**
+ * The write guard: a zone write never touches a row whose zone came from
+ * the owner or the contact, even if that zone was set between the read and
+ * the write. A null source (no zone stored yet) still allows the write.
+ */
+const SOURCE_GUARD = "timezone_source.is.null,timezone_source.not.in.(owner,contact_said)";
 
 /**
  * Persist a unique inferred zone onto the contacts row, without clobbering
@@ -951,6 +990,7 @@ export async function persistInferredContactTimezone(
   patch: { zone: string; source: "address" | "area_code" },
   context: ContactTimezonePersistContext
 ): Promise<void> {
+  if (context.readError === true) return;
   const row = { timezone: patch.zone, timezone_source: patch.source };
   try {
     if (context.exists) {
@@ -958,7 +998,8 @@ export async function persistInferredContactTimezone(
         .from("contacts")
         .update(row)
         .eq("business_id", businessId)
-        .eq("customer_e164", context.primaryE164 ?? customerE164);
+        .eq("customer_e164", context.primaryE164 ?? customerE164)
+        .or(SOURCE_GUARD);
       return;
     }
     const keyEmail = contactKeyEmail(customerE164);
@@ -973,7 +1014,8 @@ export async function persistInferredContactTimezone(
         .from("contacts")
         .update(row)
         .eq("business_id", businessId)
-        .eq("customer_e164", customerE164);
+        .eq("customer_e164", customerE164)
+        .or(SOURCE_GUARD);
     }
   } catch (e) {
     console.error("persistInferredContactTimezone", e);

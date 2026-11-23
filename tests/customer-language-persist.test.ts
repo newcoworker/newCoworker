@@ -173,8 +173,21 @@ describe("readContactLanguageState", () => {
       primaryE164: null,
       timezone: null,
       timezoneSource: null,
-      exists: false
+      exists: false,
+      readError: true
     });
+    errSpy.mockRestore();
+  });
+
+  it("flags a failed read so the timezone persist can skip the write", async () => {
+    // A read error answers NO_STATE, which looks exactly like first contact;
+    // without the flag the timezone persist would treat a real owner or
+    // contact_said zone as absent and overwrite it on the fallback update.
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db } = makeDb({ readError: true });
+    const state = await readContactLanguageState(db, "biz", "+1555");
+    expect(state.exists).toBe(false);
+    expect(state.readError).toBe(true);
     errSpy.mockRestore();
   });
 });

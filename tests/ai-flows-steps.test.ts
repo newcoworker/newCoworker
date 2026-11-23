@@ -3691,6 +3691,31 @@ describe("planStep: send_sms quietHours resolve the recipient zone", () => {
     expect(quietZone(r)).toBe("America/Denver");
   });
 
+  it("lets a locked literal beat ambiguous candidate zones", () => {
+    // A 701 lead with a locked Denver window: the ambiguous-candidates
+    // branch must not run first and drag the Chicago/Denver intersection
+    // in front of the lock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, {
+      vars: {},
+      contactTimezoneCandidates: ["America/Chicago", "America/Denver"],
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Denver");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toBeUndefined();
+  });
+
   it("carries ambiguous candidate zones and leaves the single zone empty", () => {
     const r = planStep(base, {
       vars: {},

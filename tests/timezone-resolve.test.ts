@@ -237,8 +237,29 @@ describe("zonesForNanpPhone", () => {
     expect(zonesForNanpPhone("+18005550100")).toEqual([]);
     expect(zonesForNanpPhone("+442071234567")).toEqual([]);
     expect(zonesForNanpPhone("5550100")).toEqual([]);
+    // An 11-digit number not starting with 1 is not NANP dialing.
+    expect(zonesForNanpPhone("44207123456")).toEqual([]);
+    // A 10-digit number whose area code is not in the table (toll-free 800).
+    expect(zonesForNanpPhone("8005550100")).toEqual([]);
     expect(zonesForNanpPhone("")).toEqual([]);
     expect(zonesForNanpPhone(null)).toEqual([]);
+  });
+
+  it("accepts '+' only as '+1' plus 10 digits, and ignores 'email:' keys", () => {
+    // A non-NANP country code behind '+' must never map onto a US area code:
+    // Norway +47 looks like Arkansas, Singapore +65 like Jamaica, Denmark
+    // +45 like Oregon.
+    expect(zonesForNanpPhone("+4791234567")).toEqual([]);
+    expect(zonesForNanpPhone("+6581234567")).toEqual([]);
+    expect(zonesForNanpPhone("+4581234567")).toEqual([]);
+    // An email key whose local part holds digits is not a phone number.
+    expect(zonesForNanpPhone("email:4155550100@example.com")).toEqual([]);
+    // Pins: a real +1 number still resolves, separators included.
+    expect(zonesForNanpPhone("+14155551234")).toEqual(["America/Los_Angeles"]);
+    expect(zonesForNanpPhone("+1 (701) 555-0100")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
   });
 });
 
@@ -387,6 +408,24 @@ describe("zonesForAddress", () => {
     ]);
   });
 
+  it("reads the ZIP-anchored state only from the last address segment", () => {
+    // A two-letter token plus five digits earlier in the address (a street
+    // number like "OR 97201" or "NE 12345") must not beat the real trailing
+    // state.
+    expect(zonesForAddress("12 OR 97201 Way, Columbus, OH 43215")).toEqual([
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("500 NE 12345 St, Miami, FL 33101")).toEqual([
+      "America/New_York",
+      "America/Chicago"
+    ]);
+    // Pin: the trailing segment is the whole address here.
+    expect(zonesForAddress("Fargo, ND 58102")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+  });
+
   it("returns [] when no state is present, and never reads a street suffix as a state", () => {
     expect(zonesForAddress("100 Center Ct")).toEqual([]);
     expect(zonesForAddress("123 Main St")).toEqual([]);
@@ -395,6 +434,7 @@ describe("zonesForAddress", () => {
     // Degenerate inputs that are only a suffix: nothing left to match.
     expect(zonesForAddress(".")).toEqual([]);
     expect(zonesForAddress(", USA")).toEqual([]);
+    expect(zonesForAddress(",")).toEqual([]);
   });
 
   it("never reads a state name in the street part; only the trailing city/state position counts", () => {
@@ -465,6 +505,17 @@ describe("zonesForAddress", () => {
     expect(zonesForAddress("Seattle, Washington, USA")).toEqual([
       "America/Los_Angeles"
     ]);
+  });
+
+  it("a street address ending in a bare 'Washington' is ambiguous", () => {
+    // With a street address before it there is no city to disambiguate:
+    // "Washington" is the state or the District, so both zones.
+    expect(zonesForAddress("1600 Pennsylvania Ave NW, Washington")).toEqual([
+      "America/Los_Angeles",
+      "America/New_York"
+    ]);
+    // Pin: a city before the bare name still reads as the state.
+    expect(zonesForAddress("Seattle, Washington")).toEqual(["America/Los_Angeles"]);
   });
 
   it("strips US, U.S.A. and United States of America as a trailing country", () => {
@@ -697,6 +748,23 @@ describe("leadAddressFromVars", () => {
     expect(leadAddressFromVars(undefined)).toBeNull();
     expect(leadAddressFromVars({ lead_address: "   " })).toBeNull();
   });
+
+  it("skips extractor sentinels and reads the next real address", () => {
+    expect(
+      leadAddressFromVars({ lead_address: "none", property_address: "Seattle, WA" })
+    ).toBe("Seattle, WA");
+    expect(
+      leadAddressFromVars({
+        lead_address: "n/a",
+        property_address: "na",
+        full_address: "null",
+        address: "unknown"
+      })
+    ).toBeNull();
+    expect(
+      leadAddressFromVars({ lead_address: "NONE", property_address: "9 Elm St, Austin, TX" })
+    ).toBe("9 Elm St, Austin, TX");
+  });
 });
 
 describe("persistInferredContactTimezone", () => {
@@ -705,7 +773,10 @@ describe("persistInferredContactTimezone", () => {
     row?: Record<string, unknown>;
     obj?: Record<string, unknown>;
     eqs?: Array<[string, unknown]>;
+    or?: string;
   };
+  /** The write guard: a zone write never touches a row whose zone came from the owner or the contact. */
+  const SOURCE_GUARD = "timezone_source.is.null,timezone_source.not.in.(owner,contact_said)";
   function fakeSupabase(opts: { insertError?: { message: string } | null; throwFrom?: boolean } = {}) {
     const calls: Call[] = [];
     return {
@@ -715,11 +786,22 @@ describe("persistInferredContactTimezone", () => {
         return {
           update: (row: Record<string, unknown>) => {
             const eqs: Array<[string, unknown]> = [];
+            // The guard filter is chained after the key eqs, so the promise
+            // the last eq returns carries .or(); the recorded call is the
+            // same object, so the filter lands on it before the test reads it.
+            const call: Call = { op: "update", row, eqs };
             const second = {
               eq: (col: string, val: unknown) => {
                 eqs.push([col, val]);
-                calls.push({ op: "update", row, eqs });
-                return Promise.resolve({});
+                calls.push(call);
+                const done = Promise.resolve({}) as Promise<Record<string, unknown>> & {
+                  or: (filter: string) => Promise<Record<string, unknown>>;
+                };
+                done.or = (filter: string) => {
+                  call.or = filter;
+                  return done;
+                };
+                return done;
               }
             };
             return {
@@ -754,7 +836,8 @@ describe("persistInferredContactTimezone", () => {
         eqs: [
           ["business_id", "biz-1"],
           ["customer_e164", "+17015550101"]
-        ]
+        ],
+        or: SOURCE_GUARD
       }
     ]);
   });
@@ -772,7 +855,8 @@ describe("persistInferredContactTimezone", () => {
         eqs: [
           ["business_id", "biz-1"],
           ["customer_e164", "+17015550100"]
-        ]
+        ],
+        or: SOURCE_GUARD
       }
     ]);
   });
@@ -841,9 +925,44 @@ describe("persistInferredContactTimezone", () => {
         eqs: [
           ["business_id", "biz-1"],
           ["customer_e164", "+17015550100"]
-        ]
+        ],
+        or: SOURCE_GUARD
       }
     ]);
+  });
+
+  it("guards both zone writes so they never touch an owner or contact_said row", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: true,
+      primaryE164: null
+    });
+    expect(db.calls).toHaveLength(1);
+    expect(db.calls[0].or).toBe(SOURCE_GUARD);
+    // The insert-fallback update carries the same guard.
+    const raced = fakeSupabase({ insertError: { message: "boom" } });
+    await persistInferredContactTimezone(raced, "biz-1", "+17015550100", PATCH, {
+      exists: false,
+      primaryE164: null
+    });
+    expect(raced.calls).toHaveLength(2);
+    expect(raced.calls[1].or).toBe(SOURCE_GUARD);
+  });
+
+  it("sends no write at all when the contact read failed", async () => {
+    const db = fakeSupabase();
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: true,
+      primaryE164: null,
+      readError: true
+    });
+    expect(db.calls).toEqual([]);
+    await persistInferredContactTimezone(db, "biz-1", "+17015550100", PATCH, {
+      exists: false,
+      primaryE164: null,
+      readError: true
+    });
+    expect(db.calls).toEqual([]);
   });
 
   it("never throws when the client fails", async () => {

@@ -1106,7 +1106,11 @@ async function applyContactTimezoneInference(
     scope.contactTimezone = undefined;
     scope.contactTimezoneCandidates = undefined;
   }
-  if (inference.persist) {
+  if (inference.persist && persistContext.readError !== true) {
+    // A failed contact read leaves exists as a guess: the row may really
+    // hold an owner or contact_said zone, so no write goes out on it. The
+    // scope fields above still apply (the inference itself is sound), only
+    // the persist is skipped.
     await persistInferredContactTimezone(
       supabase,
       businessId,
@@ -1426,7 +1430,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         state.timezone,
         state.timezoneSource,
         contactKey,
-        { exists: state.exists, primaryE164: state.primaryE164 }
+        { exists: state.exists, primaryE164: state.primaryE164, readError: state.readError }
       );
     }
   }
@@ -1819,7 +1823,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             state.timezone,
             state.timezoneSource,
             key,
-            { exists: state.exists, primaryE164: state.primaryE164 }
+            { exists: state.exists, primaryE164: state.primaryE164, readError: state.readError }
           );
         } catch (e) {
           console.error("executeRun contact timezone refresh", e);
@@ -2475,7 +2479,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
                 ),
                 noSendAfter: s.quietHours.noSendAfter,
                 resumeAt: s.quietHours.resumeAt,
-                candidateTimezones: scope.contactTimezoneCandidates
+                // A locked literal decides alone: the ambiguous-candidates
+                // branch would offer the bypass whenever ANY candidate zone
+                // is inside quiet hours, even when the locked clock is not.
+                candidateTimezones:
+                  s.quietHours.lockTimezone === true
+                    ? undefined
+                    : scope.contactTimezoneCandidates
               }).allowed
           )
       });
@@ -12960,7 +12970,28 @@ async function placeAiCallStep(
   // the intro text, the owner email, and the team offer must still go out on
   // time for a lead that arrives at 22:40, even though the call cannot.
   if (action.callWindow) {
-    const decision = timeWindowDecision(Date.now(), action.callWindow);
+    // The step's own window resolves like the flow window: a blank or
+    // "recipient" zone reads the run contact / step location / business,
+    // and ambiguous candidate zones decide across all of them. A raw
+    // "recipient" never resolves, so outside: "skip" used to drop the call
+    // and the default defer path retried every hour indefinitely.
+    const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+      (zone) => typeof zone === "string" && zone.trim()
+    );
+    // A known unique contact zone beats ambiguous candidates; the worker
+    // sets one or the other, never both, so this is only a guard.
+    const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
+    const windowZone = ambiguous
+      ? ""
+      : resolveRecipientZone(scope, action.callWindow.timezone);
+    const decision = ambiguous
+      ? timeWindowDecisionMultiZone(Date.now(), {
+          timezones: candidates,
+          start: action.callWindow.start,
+          end: action.callWindow.end,
+          daysOfWeek: action.callWindow.daysOfWeek
+        })
+      : timeWindowDecision(Date.now(), { ...action.callWindow, timezone: windowZone });
     if (!decision.allowed) {
       if (action.callWindow.outside === "skip") {
         return skipNotPlaced(CALL_REASON.OUTSIDE_CALL_WINDOW);

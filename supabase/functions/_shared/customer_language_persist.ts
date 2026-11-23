@@ -48,6 +48,12 @@ export type ContactLanguageState = {
   /** Provenance of the stored zone (owner, contact_said, address, area_code, location, import). */
   timezoneSource: string | null;
   exists: boolean;
+  /**
+   * The contacts read failed, so `exists: false` is a guess, not a fact.
+   * Only ever set by readContactLanguageState; callers that must not act
+   * on a stale read (the timezone persist) check it and skip the write.
+   */
+  readError?: boolean;
 };
 
 const NO_STATE: ContactLanguageState = {
@@ -85,7 +91,10 @@ export async function readContactLanguageState(
     return contactLanguageStateFromRow(data);
   } catch (e) {
     console.error("readContactLanguageState", e);
-    return NO_STATE;
+    // Flag the failure: NO_STATE alone looks exactly like first contact,
+    // and a caller that writes on that guess could overwrite a real owner
+    // or contact_said zone it never saw.
+    return { ...NO_STATE, readError: true };
   }
 }
 

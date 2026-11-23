@@ -1044,7 +1044,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  * Kept in one place because every recipient-taking step has to treat them the
  * same way, and a step that missed one used to fail whole runs.
  */
-const EMPTYISH_RECIPIENTS = ["none", "n/a", "na", "null", "unknown"];
+export const EMPTYISH_RECIPIENTS = ["none", "n/a", "na", "null", "unknown"];
 
 /**
  * True when a rendered recipient carries no usable value: blank, or one of the
@@ -1319,8 +1319,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           (zone) => typeof zone === "string" && zone.trim()
         );
         // A known unique contact zone beats ambiguous candidates; the worker
-        // sets one or the other, never both, so this is only a guard.
-        const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
+        // sets one or the other, never both, so this is only a guard. An
+        // author lock beats them too: the locked literal decides alone and
+        // the ambiguous branch never runs.
+        const ambiguous =
+          candidates.length >= 2 && !scope.contactTimezone && q.lockTimezone !== true;
         quiet = {
           // With ambiguous candidate zones the quiet check decides across
           // all of them and never falls through to the step literal, the

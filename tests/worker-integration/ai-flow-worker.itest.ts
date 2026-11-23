@@ -1509,6 +1509,156 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect((steps[1].result as { reason?: string }).reason).toBe("flow_time_window");
   });
 
+  it("a call step with a 'recipient' callWindow dials on the LA contact clock", async () => {
+    // Round 15: place_ai_call fed callWindow through raw, so a documented
+    // "recipient" timezone never resolved and outside: "skip" dropped the
+    // call. After the fix the step resolves the window the way the flow
+    // window does: the 213 contact's Los Angeles clock, with the multi-zone
+    // check when the contact is ambiguous.
+    const LEAD_213 = "+12135550100";
+    const biz = await seedBusiness(db, "IT recipient callWindow");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_213);
+    // A 3h window centred on the current Los Angeles hour: open on the LA
+    // clock right now.
+    const laHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Los_Angeles",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) =>
+      `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "call",
+          type: "place_ai_call",
+          toVar: "lead_phone",
+          personaTemplate: "Hi, is now a good time?",
+          callWindow: {
+            timezone: "recipient",
+            start: hh(laHour - 1),
+            end: hh(laHour + 2),
+            outside: "skip"
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_213,
+      windowText: `New integration lead. Phone: ${LEAD_213}. Please follow up.`
+    });
+
+    await settleRun(runId);
+
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => s.step_type)).toEqual(["extract_text", "place_ai_call"]);
+    expect(steps[0].status).toBe("done");
+    // The call was not dropped by its own window: no outside_call_window
+    // skip, and the dial ledger proves the dial was attempted.
+    expect(steps[1].status).not.toBe("skipped");
+    const callResult = steps[1].result as { skipped?: string } | null;
+    expect(callResult?.skipped).toBeUndefined();
+    const { data: dials, error: dialErr } = await db
+      .from("voice_outbound_dial_log")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("to_e164", LEAD_213);
+    expect(dialErr).toBeNull();
+    expect(dials ?? []).toHaveLength(1);
+  });
+
+  it("a locked quiet-hours window keeps the approval gate from offering the bypass", async () => {
+    // Round 15: the approval-gate bypass passed candidateTimezones even
+    // when the later send_sms step locked its zone, so a locked Denver
+    // window on a 701 lead offered "bypass quiet hours" whenever EITHER
+    // Chicago or Denver was inside quiet hours. After the fix the lock
+    // wins: the bypass is offered only when the locked Denver clock is
+    // inside quiet hours. Here Chicago is inside the 1h window and Denver
+    // (an hour behind) is outside, so no bypass is offered.
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT locked gate bypass");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_701);
+    const chiHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) =>
+      `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "gate",
+          type: "approval_gate",
+          prompt: "Approve sending the follow-up text?"
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "America/Denver",
+            lockTimezone: true,
+            noSendAfter: hh(chiHour),
+            resumeAt: hh(chiHour + 1)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_701,
+      windowText: `New integration lead. Phone: ${LEAD_701}. Please follow up.`
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_approval");
+    const options = (run.context as { approval?: { options?: unknown } }).approval
+      ?.options as string[] | undefined;
+    expect(options).toBeDefined();
+    expect(options).not.toContain("bypass_quiet_hours");
+  });
+
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
     // No business timezone and no contact timezone: quiet hours resolve
