@@ -27,6 +27,12 @@ import {
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
+  describeSmsSender,
+  describeTenantMailbox,
+  resolveSmsSender,
+  resolveTenantMailboxAddress
+} from "../supabase/functions/_shared/ai_flows/sender_identity";
+import {
   aiFlowDefinitionSchema,
   salvageFlowDefinition
 } from "@/lib/ai-flows/schema";
@@ -909,5 +915,129 @@ describe("describeRecoveryContact", () => {
   it("joins the identity parts it has", () => {
     expect(describeRecoveryContact({ name: "Jane", phone: "+15551234567", email: "" })).toBe("Jane +15551234567");
     expect(describeRecoveryContact({ name: "", phone: "", email: "" })).toBe("(unnamed contact)");
+  });
+});
+
+// Round 3 (NCPO review of #2310): the recovery script printed
+// businesses.phone as the "sender number for recovered sends", a number the
+// worker never sends from. These tests fail on the round-2 code: the shared
+// resolver does not exist there, and the old display read businesses.phone.
+describe("resolveSmsSender", () => {
+  it("returns the tenant Telnyx number, never businesses.phone", () => {
+    // BA Fitness: businesses.phone is the gym's main line; the tenant
+    // Telnyx number is what replayed SMS actually send from.
+    const resolved = resolveSmsSender({
+      tenantFromE164: "+15550002222",
+      envFromE164: "+15550003333"
+    });
+    expect(resolved.from).toBe("+15550002222");
+    expect(resolved.source).toBe("tenant_settings");
+  });
+
+  it("falls back to the platform env number when the tenant has none", () => {
+    expect(
+      resolveSmsSender({ tenantFromE164: null, envFromE164: "+15550003333" })
+    ).toEqual({ from: "+15550003333", source: "env_fallback" });
+    expect(resolveSmsSender({ tenantFromE164: "", envFromE164: "+15550003333" })).toEqual({
+      from: "+15550003333",
+      source: "env_fallback"
+    });
+  });
+
+  it("reports none when neither the tenant nor the env has a number", () => {
+    expect(resolveSmsSender({ tenantFromE164: null, envFromE164: null })).toEqual({
+      from: null,
+      source: "none"
+    });
+    expect(resolveSmsSender({ tenantFromE164: "", envFromE164: "" })).toEqual({
+      from: null,
+      source: "none"
+    });
+  });
+});
+
+describe("describeSmsSender", () => {
+  it("names the number and where it came from", () => {
+    expect(
+      describeSmsSender({ from: "+15550002222", source: "tenant_settings" })
+    ).toBe(
+      "Sender number for recovered sends: +15550002222 (from tenant Telnyx settings (business_telnyx_settings.telnyx_sms_from_e164))"
+    );
+    expect(describeSmsSender({ from: "+15550003333", source: "env_fallback" })).toBe(
+      "Sender number for recovered sends: +15550003333 (from platform env fallback (TELNYX_SMS_FROM_E164))"
+    );
+  });
+
+  it("warns loudly when no sender exists", () => {
+    const line = describeSmsSender({ from: null, source: "none" });
+    expect(line.startsWith("WARNING:")).toBe(true);
+    expect(line).toContain("business_telnyx_settings.telnyx_sms_from_e164");
+    expect(line).toContain("TELNYX_SMS_FROM_E164");
+  });
+});
+
+describe("resolveTenantMailboxAddress", () => {
+  const businessId = "11111111-2222-3333-4444-555555555555";
+
+  it("uses the stored local part, domain, and business name", () => {
+    expect(
+      resolveTenantMailboxAddress({
+        localPart: "coach",
+        businessId,
+        businessName: "BA Fitness",
+        domain: "newcoworker.com"
+      })
+    ).toEqual({
+      from: "BA Fitness <coach@newcoworker.com>",
+      address: "coach@newcoworker.com",
+      source: "tenant_mailbox"
+    });
+  });
+
+  it("defaults the local part to the business UUID when no mailbox row exists", () => {
+    const resolved = resolveTenantMailboxAddress({
+      localPart: null,
+      businessId,
+      businessName: "BA Fitness",
+      domain: "newcoworker.com"
+    });
+    expect(resolved.address).toBe("11111111-2222-3333-4444-555555555555@newcoworker.com");
+    expect(resolved.source).toBe("default");
+  });
+
+  it("defaults the domain and drops the display name when absent", () => {
+    expect(
+      resolveTenantMailboxAddress({ localPart: "coach", businessId, domain: "" })
+    ).toEqual({
+      from: "coach@newcoworker.com",
+      address: "coach@newcoworker.com",
+      source: "tenant_mailbox"
+    });
+    expect(resolveTenantMailboxAddress({ localPart: "coach", businessId })).toEqual({
+      from: "coach@newcoworker.com",
+      address: "coach@newcoworker.com",
+      source: "tenant_mailbox"
+    });
+  });
+});
+
+describe("describeTenantMailbox", () => {
+  it("names the address and its source", () => {
+    expect(
+      describeTenantMailbox({
+        from: "BA Fitness <coach@newcoworker.com>",
+        address: "coach@newcoworker.com",
+        source: "tenant_mailbox"
+      })
+    ).toBe(
+      "Email from-address for recovered sends: BA Fitness <coach@newcoworker.com> (from tenant mailbox (tenant_mailboxes.local_part))"
+    );
+    expect(
+      describeTenantMailbox({
+        from: "11111111-2222-3333-4444-555555555555@newcoworker.com",
+        address: "11111111-2222-3333-4444-555555555555@newcoworker.com",
+        source: "default"
+      })
+    ).toContain("default (business UUID; the worker creates the mailbox row on first send)");
   });
 });

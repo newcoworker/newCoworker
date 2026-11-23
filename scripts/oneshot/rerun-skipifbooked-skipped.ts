@@ -28,7 +28,11 @@
  * RPC), DNC (contacts.do_not_contact), phone-unreachable (SMS steps,
  * contacts.phone_unreachable_at), and marketing-unsubscribe (email steps,
  * contacts.marketing_unsubscribed_at) and prints who would be held, so the
- * admin sees it before anything is created.
+ * admin sees it before anything is created. It also prints the actual
+ * resolved sender identity (the tenant Telnyx number or the platform env
+ * fallback, and the tenant mailbox from-address for email steps), resolved
+ * with the same shared logic the worker uses, so the admin sees the number
+ * and address the sends will actually come from.
  *
  * RE-ENTRY. The insert goes straight into ai_flow_runs, never through an
  * enqueue function, so the re-entry block (options.allowReentry === false)
@@ -87,6 +91,12 @@ import {
   SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
+import {
+  describeSmsSender,
+  describeTenantMailbox,
+  resolveSmsSender,
+  resolveTenantMailboxAddress
+} from "../../supabase/functions/_shared/ai_flows/sender_identity";
 import {
   buildRecoveryRunInsert,
   describeRecoveryContact,
@@ -254,13 +264,42 @@ async function run(argv: string[]): Promise<number> {
   }
   const businessId = flow.business_id;
 
+  // Sender identity, resolved with the same logic the worker uses (shared
+  // resolver, so the dry run can never print a number the sends will not
+  // come from): the tenant's Telnyx number wins, then the platform env
+  // fallback. businesses.phone is NOT a sender; the worker never sends
+  // from it, so it is not read here at all.
+  const { data: telnyxRow } = await db
+    .from("business_telnyx_settings")
+    .select("telnyx_sms_from_e164")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const smsSender = resolveSmsSender({
+    tenantFromE164:
+      (telnyxRow as { telnyx_sms_from_e164?: string | null } | null)?.telnyx_sms_from_e164 ??
+      null,
+    envFromE164: process.env.TELNYX_SMS_FROM_E164 ?? ""
+  });
+  // Email from-address, resolved the same way the worker resolves it (the
+  // tenant's own AI mailbox; read-only here, the worker creates the default
+  // mailbox row on first send, the script never inserts).
   const { data: bizRow } = await db
     .from("businesses")
-    .select("phone")
+    .select("name")
     .eq("id", businessId)
     .maybeSingle();
-  const senderNumber =
-    (bizRow as { phone?: string | null } | null)?.phone ?? "(business sender number unreadable)";
+  const { data: mailboxRow } = await db
+    .from("tenant_mailboxes")
+    .select("local_part")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const emailFrom = resolveTenantMailboxAddress({
+    localPart:
+      (mailboxRow as { local_part?: string | null } | null)?.local_part ?? null,
+    businessId,
+    businessName: (bizRow as { name?: string | null } | null)?.name ?? null,
+    domain: process.env.TENANT_EMAIL_DOMAIN ?? ""
+  });
 
   const { data: runRows, error: runsErr } = await db
     .from("ai_flow_runs")
@@ -413,7 +452,10 @@ async function run(argv: string[]): Promise<number> {
   }
 
   console.log(`Flow "${flow.name}" (${flow.id}), business ${businessId}`);
-  console.log(`Sender number for recovered sends: ${senderNumber} (the flow's usual sender; unchanged)`);
+  console.log(describeSmsSender(smsSender));
+  if (plans.some((p) => EMAIL_STEP_TYPES.has(p.step.type))) {
+    console.log(describeTenantMailbox(emailFrom));
+  }
   const timeWindow = flow.definition?.timeWindow;
   if (timeWindow) {
     console.log(`Send window on the flow: ${JSON.stringify(timeWindow)}; the worker defers recovered sends outside it.`);

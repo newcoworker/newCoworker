@@ -33,6 +33,7 @@ import {
   parseRecoveryStepIndexes,
   RECOVERY_NOT_INCLUDED_SKIP
 } from "../_shared/ai_flows/skip_if_booked.ts";
+import { resolveSmsSender } from "../_shared/ai_flows/sender_identity.ts";
 import {
   applyBookingPrecheckHoldVars,
   bookingPrecheckHoldState,
@@ -16787,7 +16788,6 @@ type Messaging = { apiKey: string; profile: string; from?: string };
 async function messagingConfig(supabase: Supabase, businessId: string): Promise<Messaging | null> {
   const apiKey = Deno.env.get("TELNYX_API_KEY") ?? "";
   let profile = Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "";
-  let from = Deno.env.get("TELNYX_SMS_FROM_E164") ?? "";
   const { data } = await supabase
     .from("business_telnyx_settings")
     .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
@@ -16797,7 +16797,13 @@ async function messagingConfig(supabase: Supabase, businessId: string): Promise<
     | { telnyx_messaging_profile_id?: string | null; telnyx_sms_from_e164?: string | null }
     | null;
   if (row?.telnyx_messaging_profile_id) profile = row.telnyx_messaging_profile_id;
-  if (row?.telnyx_sms_from_e164) from = row.telnyx_sms_from_e164;
+  // Same shared resolver the recovery script prints from, so the number the
+  // admin sees and the number the worker sends from cannot drift apart.
+  const sender = resolveSmsSender({
+    tenantFromE164: row?.telnyx_sms_from_e164 ?? null,
+    envFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? ""
+  });
+  const from = sender.from ?? "";
   if (!apiKey || !profile) return null;
   return { apiKey, profile, from };
 }
