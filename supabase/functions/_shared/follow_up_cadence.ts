@@ -1068,6 +1068,7 @@ const REFUSAL_PHRASES = [
 const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)( (and|or) (texting|calling|messaging|contacting|emailing))? (me|us|this number)\b/g,
   /\bstop sending (me |us )?(texts|messages|emails)\b/g,
+  /\b(do not|dont) send (me |us )?(anymore |any more |no more )?(texts|messages|emails)\b/g,
   /\bquit (texting|calling|messaging|contacting) (me|us)\b/g,
   /\bdej(a|en) de (escribirme|llamarme|contactarme|mandarme mensajes)\b/g,
   /\b(do not|dont) (contact|text|call|message|email) (me|us)\b/g,
@@ -1076,10 +1077,11 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bno me contacte[ns]?\b/g,
   /\bno me escriba[ns]?\b/g,
   /\bno me llame[ns]?\b/g,
-  /\bno me (manden|mandes|envien|envies) mensajes\b/g,
+  /\bno me (manden|mandes|envien|envies) (mas )?mensajes\b/g,
   /\bdej[ae]nme en paz\b/g,
   /\b(quitame|borrame|sacame|quitenme|saquenme|borrenme) de (la|su|esta|tu) lista\b/g,
-  /\bno quiero (mas )?mensajes\b/g
+  /\bno quiero (mas )?(recibir )?mensajes\b/g,
+  /\bno quiero que me (contacten|escriban|llamen)\b/g
 ];
 
 /**
@@ -1143,23 +1145,43 @@ function isOnlyPoliteWords(rest: string): boolean {
 /**
  * True when the reply redirects instead of opting out: another channel,
  * another time, another topic, or another person. A redirect pauses the
- * series; it never ends it, so this check runs first in hasOptOut and
- * beats every opt-out pattern, including the never patterns. Bare
- * "text me" / "call me" / "email me" are deliberately not cues here:
- * "dont text me" would break. The cues need a redirect word ("instead",
- * "better", "mejor", "escribeme", "tan tarde", "antes") or a time or
- * topic after the channel ("call after 5", "about condos").
+ * series; it never ends it. A redirect counts only on a positive ask:
+ * "instead", "(text|call|email) is better" or "better to (text|call|
+ * email)", "mejor" with a channel/time/place word after it, "escribeme /
+ * llamame / mandame" (optionally with a message or email), "tan tarde",
+ * "antes de las <time>", "after/before <time>", "at work", "about
+ * <topic>" followed by an ask (i want, send me, show me, interested in,
+ * only), or a negated channel plus a different requested channel
+ * ("dont email me, text me"). Bare cue words never count: "about
+ * houses", "I feel better already", and "ya te dije antes" are not
+ * redirects. The imperative "escribeme" (write me) is a different word
+ * from the infinitive "escribirme" (to write to me) in "deja de
+ * escribirme", so the stop verb never trips the redirect.
  */
 function hasRedirect(cleaned: string): boolean {
   const padded = ` ${cleaned} `;
   if (padded.includes(" instead ")) return true;
-  if (padded.includes(" better ")) return true;
-  if (padded.includes(" mejor ")) return true;
-  if (padded.includes(" escribeme ")) return true;
+  if (/\b(text|call|email) is better\b/.test(cleaned)) return true;
+  if (/\bbetter to (text|call|email)\b/.test(cleaned)) return true;
+  if (/\bmejor\b[ ,]*(llamame|escribeme|en|por|manana|despues)\b/.test(cleaned)) return true;
+  if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b/.test(cleaned)) return true;
   if (padded.includes(" tan tarde ")) return true;
-  if (padded.includes(" antes ")) return true;
-  if (/\b(after|before) (\d|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
-  if (padded.includes(" about ")) return true;
+  if (/\bantes de la[s]? \d+\b/.test(cleaned)) return true;
+  if (/\b(after|before) (\d+(am|pm)?|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
+  if (padded.includes(" at work ")) return true;
+  const aboutMatch = /\babout\b/.exec(cleaned);
+  if (aboutMatch) {
+    const afterAbout = cleaned.slice(aboutMatch.index + "about".length);
+    const positive = afterAbout.replace(/\b(not|no) interested in\b/g, "");
+    if (/\b(i want|send me|show me|interested in|only)\b/.test(positive)) return true;
+  }
+  for (const neg of cleaned.matchAll(/\b(do not|dont|never) (text|call|email) me\b/g)) {
+    for (const req of cleaned.matchAll(/\b(text|call|email) me\b/g)) {
+      if (req[1] === neg[2]) continue;
+      if (isNegatedOptOut(cleaned, req.index)) continue;
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1188,7 +1210,7 @@ function hasRemoveMeOptOut(cleaned: string): boolean {
  * with "stop" or a listed leading word.
  */
 function hasBareStopOptOut(cleaned: string): boolean {
-  return /^(?:(ok|enough|just|please|im done) )?stop(?: (all (messages|texts)|it|now|already|please|pls|thanks|thank you|ok))*$/.test(cleaned);
+  return /^(?:(ok|enough|just|please|im done) )?stop(?: (all( (messages|texts))?|it|now|already|please|pls|thanks|thank you|ok))*$/.test(cleaned);
 }
 
 /**
@@ -1201,6 +1223,23 @@ function hasBareStopOptOut(cleaned: string): boolean {
  */
 function hasBareStopVerbOptOut(cleaned: string): boolean {
   for (const match of cleaned.matchAll(/\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)\b/g)) {
+    if (isNegatedOptOut(cleaned, match.index)) continue;
+    let rest = cleaned.slice(match.index + match[0].length);
+    // "stop texting and calling" is the same refusal as "stop texting":
+    // a chain of verbs joined by and/or is still about us.
+    rest = rest.replace(/^( (and|or) (texting|txting|txt|contacting|messaging|emailing|calling|sending))+/, "");
+    if (isOnlyPoliteWords(rest)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when "stop (sending) these/the texts/messages" has only polite
+ * words after it: "stop these texts", "stop sending the messages
+ * please". "stop the messages from John" is about John, not us.
+ */
+function hasStopMessagesOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\bstop (sending )?(these|the) (texts|messages)\b/g)) {
     if (isNegatedOptOut(cleaned, match.index)) continue;
     if (isOnlyPoliteWords(cleaned.slice(match.index + match[0].length))) return true;
   }
@@ -1291,17 +1330,30 @@ function hasOptOutOptOut(cleaned: string): boolean {
   return isOnlyPoliteWords(after);
 }
 
-/** True when a hard opt-out pattern matches somewhere in the cleaned text. */
+/**
+ * True when a hard opt-out pattern matches somewhere in the cleaned
+ * text. Errors are not symmetric: reading an opt-out as other keeps
+ * texting someone who said stop, while reading a redirect as
+ * not_interested only ends a nurture series. So an opt-out wins over a
+ * redirect, unless the reply also carries an explicit positive request
+ * for a different channel or time (hasRedirect), which makes it a
+ * redirect instead.
+ */
 function hasOptOut(cleaned: string): boolean {
-  // A redirect pauses the series; it never ends it, so it beats every
-  // opt-out pattern, including the never patterns.
+  if (!hasHardOptOut(cleaned)) return false;
   if (hasRedirect(cleaned)) return false;
+  return true;
+}
+
+/** The opt-out checks, without the redirect rule: see hasOptOut. */
+function hasHardOptOut(cleaned: string): boolean {
   for (const pattern of NEVER_OPT_OUT_PATTERNS) {
     pattern.lastIndex = 0;
     if (pattern.exec(cleaned)) return true;
   }
   if (hasBareStopOptOut(cleaned)) return true;
   if (hasBareStopVerbOptOut(cleaned)) return true;
+  if (hasStopMessagesOptOut(cleaned)) return true;
   if (hasRemoveMeOptOut(cleaned)) return true;
   if (hasRemoveNumberOptOut(cleaned)) return true;
   if (hasNoMoreOptOut(cleaned)) return true;
@@ -1409,9 +1461,10 @@ function findRefusal(body: string): { phrase: string; rest: string } | null {
     return { phrase: body, rest: "" };
   }
   // A bare "stop" counts when the rest is only polite/closing words:
-  // "stop please", "please stop", "stop it", "stop now". "stop by the
-  // office" is a visit, and "stop texting my wife" is not about us.
-  if (/^(please )?stop( (it|now|already|please|pls|thanks|thank you|ok))*$/.test(body)) {
+  // "stop please", "please stop", "stop it", "stop now", "stop all
+  // messages". "stop by the office" is a visit, and "stop texting my
+  // wife" is not about us.
+  if (/^(please )?stop( (all( (messages|texts))?|it|now|already|please|pls|thanks|thank you|ok))*$/.test(body)) {
     return { phrase: "stop", rest: "" };
   }
   for (const phrase of REFUSAL_PHRASES) {
@@ -1503,6 +1556,10 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
     // (2) A permanent word or phrase anywhere in a refusal ends the
     // series, and is checked before the keep-going time phrases.
     if (hasPermanentWord(body) || hasPermanentPhrase(body)) return "not_interested";
+    // A bare "stop" on the greeting-stripped body is an opt-out, not a
+    // deferral: "Hello, stop now" ends the series even though "now" is
+    // a keep-going word. hasOptOut already catches the ungreeted form.
+    if (hasBareStopOptOut(body)) return "not_interested";
     // (3) A refusal with a time qualifier is a timing objection: the
     // series keeps going. Deliberate: "not interested right now" pauses
     // instead of ending, while bare "not interested" ends it.

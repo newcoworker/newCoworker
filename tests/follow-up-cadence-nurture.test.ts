@@ -941,7 +941,74 @@ describe("classifyCadenceReply", () => {
     // Round 7 guards: these stay other.
     ["don't stop", "other"],
     ["I can't stop thinking about the house", "other"],
-    ["never mind, call me", "other"]
+    ["never mind, call me", "other"],
+    // Round 8, item 1: an opt-out wins over a bare cue word. Bare
+    // "about" / "better" / "antes" no longer redirect, so a stop next
+    // to one ends the series instead of pausing it.
+    ["Stop texting me about houses", "not_interested"],
+    ["STOP TEXTING ME ABOUT LISTINGS", "not_interested"],
+    ["Quit texting me about homes", "not_interested"],
+    ["Stop texting me about this, not interested", "not_interested"],
+    ["Stop texting me about selling, never contact me again", "not_interested"],
+    ["Never text me again, I feel better already", "not_interested"],
+    ["Stop texting me! Better yet lose my number", "not_interested"],
+    ["Deja de escribirme, ya te dije antes", "not_interested"],
+    ["No me contacten antes ni despues", "not_interested"],
+    // Round 8, item 1: "about <topic>" still redirects when the reply
+    // then asks for more, and "not interested in" is a refusal, not a
+    // redirect cue, so it does not rescue the opt-out.
+    ["Stop texting me about houses, I'm not interested in selling", "not_interested"],
+    // Round 8, item 2: a negated channel plus a different requested
+    // channel is a redirect, not an opt-out. A negated channel with a
+    // time or place qualifier is one too.
+    ["Don't email me, text me", "other"],
+    ["dont text me, email me", "other"],
+    ["Do not text me after 8pm", "other"],
+    ["dont call me at work", "other"],
+    // Round 8, item 2: refusing both channels, with no positive
+    // request, is still an opt-out.
+    ["dont text me, dont email me", "not_interested"],
+    // Round 8, item 3: a greeting in front of a bare stop still ends
+    // the series, and bare "STOP ALL" counts.
+    ["Hello, stop now", "not_interested"],
+    ["Hi, stop all messages", "not_interested"],
+    ["STOP ALL", "not_interested"],
+    // Round 8, item 4: "stop <verb> and <verb>" is the same refusal as
+    // "stop <verb>", and "stop (sending) these/the texts/messages" with
+    // only polite words after it is an opt-out.
+    ["stop texting and calling", "not_interested"],
+    ["stop these texts", "not_interested"],
+    ["stop the messages", "not_interested"],
+    ["stop sending these texts", "not_interested"],
+    ["stop sending the messages please", "not_interested"],
+    // Round 8, item 4: "stop the messages from <someone else>" is
+    // about them, not us, and a negated "stop these texts" asks us to
+    // continue.
+    ["stop the messages from John", "other"],
+    ["dont stop these texts", "other"],
+    // Round 8, item 4: "(do not|dont) send ..." with an optional
+    // object and an optional "anymore / any more / no more".
+    ["dont send no more texts", "not_interested"],
+    ["do not send me any more texts", "not_interested"],
+    ["dont send us emails", "not_interested"],
+    ["do not send anymore messages", "not_interested"],
+    // Round 8, item 4: Spanish "no me (manden|mandes|envien|envies)
+    // (mas )?mensajes", "ya no quiero recibir mensajes", and "no
+    // quiero que me (contacten|escriban|llamen)". The base "no me
+    // manden mensajes" (no "mas") still counts too.
+    ["no me manden mensajes", "not_interested"],
+    ["no me manden mas mensajes", "not_interested"],
+    ["no me envien mas mensajes", "not_interested"],
+    ["ya no quiero recibir mensajes", "not_interested"],
+    ["no quiero que me contacten", "not_interested"],
+    ["no quiero que me escriban", "not_interested"],
+    ["no quiero que me llamen", "not_interested"],
+    // Round 8, item 1 pins: the new positive-ask redirect forms still
+    // pause the series.
+    ["Stop texting me, better to call me", "other"],
+    ["No me llames, mejor manana", "other"],
+    ["No me llames, escribeme un mensaje", "other"],
+    ["Call me after 8pm", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
