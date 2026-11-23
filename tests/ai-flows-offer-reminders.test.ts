@@ -256,6 +256,39 @@ describe("mergeFreshOfferRouting", () => {
     expect(snapshot.tried).toEqual(["+16025245719"]);
     expect(snapshot.reminder_rounds).toBe(1);
   });
+
+  it("leaves a sweep-stamped timeout in place for a claimed_by-only dashboard claim", () => {
+    // The trap the remindOrOwnerFallback call sites must repair: a dashboard
+    // claim stamps claimed_by / claimed_name / claimed_at_ms and NO
+    // last_event, while the escalation sweep stamped last_event "timeout"
+    // onto the fresh row when it re-queued the run. The snapshot's own
+    // last_event was already consumed (deleted) on the timeout resume, so
+    // the merge copies the fresh "timeout" straight through and the merged
+    // routing still reads "timeout" even though a claim landed. The call
+    // sites must stamp the detected event onto the merged routing after the
+    // merge, or the defer loses the claim and the next tick sends another
+    // "still unclaimed" reminder.
+    const snapshot: OfferRouting = {
+      offered_all: ["+14807202013", "+16025245719"],
+      offer_deadline_ms: 1000,
+      tried: ["+16025245719"],
+      reminder_rounds: 1
+    };
+    mergeFreshOfferRouting(snapshot, {
+      offered_all: ["+14807202013", "+16025245719"],
+      offer_deadline_ms: 1000,
+      last_event: "timeout",
+      claimed_by: "+14807202013",
+      claimed_name: "Amy Laidlaw",
+      claimed_at_ms: 1793894524817
+    });
+    expect(snapshot.last_event).toBe("timeout");
+    expect(snapshot.claimed_by).toBe("+14807202013");
+    expect(snapshot.claimed_name).toBe("Amy Laidlaw");
+    // Snapshot-only fields survive, as in the webhook-claim case above.
+    expect(snapshot.tried).toEqual(["+16025245719"]);
+    expect(snapshot.reminder_rounds).toBe(1);
+  });
 });
 
 describe("remindOrOwnerFallback: roster load precedes the pre-park re-read", () => {
@@ -281,5 +314,35 @@ describe("remindOrOwnerFallback: roster load precedes the pre-park re-read", () 
       fn.indexOf("stampOfferPark(", afterFreshLine)
     );
     expect(between).not.toMatch(/\bawait\b/);
+  });
+});
+
+describe("remindOrOwnerFallback: a detected claim survives the merge", () => {
+  it("stamps the detected event onto the merged routing at both claim checks", () => {
+    // The worker entry is Deno code the vitest suite cannot import, so the
+    // stamp is pinned structurally. mergeFreshOfferRouting copies the fresh
+    // row as-is, and a dashboard claim stamps claimed_by without last_event
+    // while the fresh row still carries the sweep's "timeout": without a
+    // stamp after the merge, the defer persists last_event "timeout" and
+    // the next tick sends another "still unclaimed" reminder after the
+    // claim. Both claim checks (entry and pre-park) must stamp the event
+    // they detected before deferring. For an "unclaim" the stamp is a
+    // no-op, the fresh row already carries last_event "unclaim".
+    const src = readFileSync(
+      join(__dirname, "..", "supabase/functions/ai-flow-worker/index.ts"),
+      "utf8"
+    );
+    const fn = src.slice(src.indexOf("async function remindOrOwnerFallback"));
+    for (const [fresh, event] of [
+      ["freshAtEntry", "eventAtEntry"],
+      ["freshBeforePark", "eventBeforePark"]
+    ]) {
+      const mergeAt = fn.indexOf(`mergeFreshOfferRouting(routing, ${fresh})`);
+      expect(mergeAt).toBeGreaterThan(-1);
+      const returnAt = fn.indexOf("return claimMidReminderDefer(", mergeAt);
+      expect(returnAt).toBeGreaterThan(-1);
+      const between = fn.slice(mergeAt, returnAt);
+      expect(between).toContain(`routing.last_event = ${event};`);
+    }
   });
 });
