@@ -100,9 +100,13 @@ function freshProcessingCustomers(
   customers: ProcessingCustomer[],
   now: Date
 ): ProcessingCustomer[] {
+  // processing_started_at is only ever set to SQL now() at claim, so a
+  // stamp ahead of the app clock is cross-host skew, not a job that has
+  // not started. There is no lower (future) bound on purpose: only the
+  // freshness window matters.
   return customers.filter((row) => {
     const started = Date.parse(row.startedAt ?? "");
-    return Number.isFinite(started) && now.getTime() - started >= 0 && now.getTime() - started <= BOOKING_SLOT_FRESH_MS;
+    return Number.isFinite(started) && now.getTime() - started <= BOOKING_SLOT_FRESH_MS;
   });
 }
 
