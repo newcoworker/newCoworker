@@ -1922,6 +1922,15 @@ export type AiFlowOptions = {
    */
   allowReentry?: boolean;
   /**
+   * Booking precheck opt-out: when EXPLICITLY false, the worker skips the
+   * pre-send booking check for this flow entirely, no precheck call, no
+   * jump to the appointment_booked goal, no already_booked skip. Default
+   * (undefined/true) = the check runs, today's behavior. For flows whose
+   * audience is already booked on purpose, a Black Friday send to current
+   * clients, where the booking is the reason they are in the flow.
+   */
+  skipIfBooked?: boolean;
+  /**
    * Post-extraction lead dedupe: when true, the worker cancels a run before
    * its FIRST communication step if the extracted lead identity
    * (vars.lead_phone / vars.lead_email, contact-expanded), plus the

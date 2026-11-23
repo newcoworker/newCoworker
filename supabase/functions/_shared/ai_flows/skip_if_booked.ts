@@ -1,0 +1,103 @@
+/**
+ * The `options.skipIfBooked` flow option and the recovery-run markers.
+ *
+ * Default behavior is UNCHANGED: before an outward touch, the ai-flow-worker
+ * runs the booking precheck, and a lead who already has an upcoming booking
+ * either jumps to the flow's appointment_booked goal or has the lead-facing
+ * step skipped with `already_booked`. A flow that sets
+ * `options.skipIfBooked: false` opts OUT of that gate entirely: no precheck
+ * call, no jump to the booked goal, no already_booked skip. The option exists
+ * for flows whose audience is ALREADY booked on purpose, a Black Friday send
+ * to current clients, for example, where the booking is the reason they are
+ * in the flow, not a reason to skip them.
+ *
+ * Recovery runs (scripts/oneshot/rerun-skipifbooked-skipped.ts) carry two
+ * run-context vars so the worker sends ONLY the steps that were skipped with
+ * already_booked, and nothing else from the original run:
+ *   - SKIP_IF_BOOKED_RECOVERY_VAR ("1"): this run is a recovery run. The
+ *     booking precheck and the lead-dedupe gate are both skipped for it, so
+ *     a contact the original run already handled is not re-suppressed or
+ *     re-canceled as a duplicate.
+ *   - SKIP_IF_BOOKED_RECOVERY_STEPS_VAR: comma-separated flat step indexes
+ *     (the same indexes ai_flow_run_steps.step_index records) that this run
+ *     may send. Every other step is recorded skipped as
+ *     RECOVERY_NOT_INCLUDED_SKIP and never runs, so a notify_owner or
+ *     post-goal step the original run already fired is not replayed.
+ */
+
+export const SKIP_IF_BOOKED_RECOVERY_VAR = "__skip_if_booked_recovery";
+export const SKIP_IF_BOOKED_RECOVERY_STEPS_VAR = "__skip_if_booked_recovery_steps";
+/** Run-context var naming the original run a recovery run replays. */
+export const SKIP_IF_BOOKED_RECOVERY_FOR_VAR = "__skip_if_booked_recovery_for";
+/** Skip reason recorded for steps a recovery run deliberately does not send. */
+export const RECOVERY_NOT_INCLUDED_SKIP = "recovery_not_included";
+/** Skip reason the booking precheck records, the marker recovery replays. */
+export const ALREADY_BOOKED_SKIP = "already_booked";
+
+/** Minimal shape of a flow definition's options, shared by both sides. */
+export type SkipIfBookedOptions = {
+  options?: { skipIfBooked?: unknown } | null;
+};
+
+/**
+ * True unless the flow EXPLICITLY opts out with skipIfBooked: false.
+ * Omitted, true, and any non-boolean value all mean "skip if booked", the
+ * behavior every existing flow already has.
+ */
+export function flowSkipsIfBooked(def: SkipIfBookedOptions | null | undefined): boolean {
+  return def?.options?.skipIfBooked !== false;
+}
+
+/** True when this run's context vars carry the recovery marker. */
+export function isSkipIfBookedRecoveryRun(
+  vars: Record<string, unknown> | null | undefined
+): boolean {
+  return vars?.[SKIP_IF_BOOKED_RECOVERY_VAR] === "1";
+}
+
+/**
+ * Whether the booking precheck gate applies to this run at all: the flow
+ * must not have opted out with skipIfBooked: false, and the run must not be
+ * a recovery run (which replays already-skipped sends, so re-checking would
+ * re-skip the very sends it exists to deliver). Default (no option) is true.
+ */
+export function bookingPrecheckAppliesForRun(
+  def: SkipIfBookedOptions | null | undefined,
+  vars: Record<string, unknown> | null | undefined
+): boolean {
+  return flowSkipsIfBooked(def) && !isSkipIfBookedRecoveryRun(vars);
+}
+
+/**
+ * The flat step indexes a recovery run may send, parsed from the recovery
+ * steps var. Returns null when the run is not a recovery run or the var is
+ * missing/unparseable, so callers treat that as "no recovery steps".
+ */
+export function parseRecoveryStepIndexes(
+  vars: Record<string, unknown> | null | undefined
+): Set<number> | null {
+  if (!isSkipIfBookedRecoveryRun(vars)) return null;
+  const raw = vars?.[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR];
+  if (typeof raw !== "string") return null;
+  const out = new Set<number>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const n = Number(trimmed);
+    if (Number.isInteger(n) && n >= 0) out.add(n);
+  }
+  return out;
+}
+
+/**
+ * Whether flat step `index` may send on this run: any step on a normal run,
+ * only the listed steps on a recovery run.
+ */
+export function recoveryStepIncluded(
+  vars: Record<string, unknown> | null | undefined,
+  index: number
+): boolean {
+  const steps = parseRecoveryStepIndexes(vars);
+  if (steps === null) return true;
+  return steps.has(index);
+}

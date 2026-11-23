@@ -27,6 +27,12 @@ import {
   BOOKING_PRECHECK_STAMP_VAR
 } from "../_shared/ai_flows/calendar_check.ts";
 import {
+  ALREADY_BOOKED_SKIP,
+  bookingPrecheckAppliesForRun,
+  parseRecoveryStepIndexes,
+  RECOVERY_NOT_INCLUDED_SKIP
+} from "../_shared/ai_flows/skip_if_booked.ts";
+import {
   applyBookingPrecheckHoldVars,
   bookingPrecheckHoldState,
   bookingPrecheckReadFromFetch,
@@ -1190,6 +1196,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
 
+  // The booking precheck gate (options.skipIfBooked, default true). A flow
+  // that opts out never runs the check and never jumps or suppresses on a
+  // booking. A recovery run (skip_if_booked.ts) is exempt too: it replays
+  // only steps the original run already skipped, so re-checking would
+  // re-skip the very sends it exists to deliver.
+  const bookingPrecheckApplies = bookingPrecheckAppliesForRun(def, scope.vars);
+  // Flat step indexes this run may send. Null on a normal run (every step
+  // may send); on a recovery run, only the listed already_booked steps.
+  const recoverySteps = parseRecoveryStepIndexes(scope.vars);
+
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1353,6 +1369,22 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       });
       continue;
     }
+    // Recovery run (options.skipIfBooked recovery): only the listed
+    // already_booked steps send. Every other step is recorded skipped and
+    // never runs, so a notify_owner or post-goal step the original run
+    // already fired is not replayed.
+    if (recoverySteps !== null && !recoverySteps.has(index)) {
+      await recordStep(supabase, run, index, step, "skipped", {
+        skipped: RECOVERY_NOT_INCLUDED_SKIP
+      });
+      index += 1;
+      stampResumeMarker(index);
+      await updateRun(supabase, run.id, {
+        current_step: index,
+        context: buildContext(scope, approval, routing)
+      });
+      continue;
+    }
     // Post-extraction lead-dedupe gate (options.dedupeLeadRuns, once per run,
     // before the FIRST outward touch): if an EARLIER non-failed run of this
     // flow already handled the same person (extracted lead_phone/lead_email,
@@ -1365,6 +1397,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     if (
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
+      recoverySteps === null &&
       scope.vars[LEAD_DEDUPE_VAR] !== "1" &&
       (flowDedupesLeadRuns(def) || referralOpts.fields.length > 0) &&
       // A step whose `when` guard is unmet skips inside runStep anyway,
@@ -1467,6 +1500,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       Date.now() - precheckStampMs < BOOKING_PRECHECK_FRESH_MS;
     const calendarTriggered = scope.trigger.channel === "calendar";
     if (
+      bookingPrecheckApplies &&
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
       !calendarTriggered &&
@@ -1549,6 +1583,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     }
     if (
+      bookingPrecheckApplies &&
       scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1" &&
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
@@ -1585,7 +1620,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         continue;
       }
       if (LEAD_FACING_PRECHECK_STEPS.has(step.type)) {
-        await recordStep(supabase, run, index, step, "skipped", { skipped: "already_booked" });
+        await recordStep(supabase, run, index, step, "skipped", { skipped: ALREADY_BOOKED_SKIP });
         index += 1;
         stampResumeMarker(index);
         await updateRun(supabase, run.id, {
