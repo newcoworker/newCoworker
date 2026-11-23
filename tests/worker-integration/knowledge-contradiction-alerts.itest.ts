@@ -202,6 +202,9 @@ async function sweepBusiness(
   const vaultSyncs: string[] = [];
   const result = await scanAllBusinesses({
     listBusinesses: async () => [bizRow as BusinessRow],
+    // Policy extraction is model-backed; the itest pins the
+    // deterministic alert fan-out, so it contributes no policy facts.
+    extractPolicies: async () => ({ ok: true, facts: [] }),
     scheduleVault: (businessId: string) => {
       vaultSyncs.push(businessId);
     }

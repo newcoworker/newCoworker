@@ -12,9 +12,14 @@
  * Dedupe is by pairwise value agreement (see store.findMatchingConflict):
  * a still-open conflict is never re-asked, and a settled one is never
  * re-created for the same values. An alert that never landed (the
- * dispatch or the alert stamp threw) is retried on the next scan, and
- * the vault re-syncs as soon as a conflict is stored, so a failure
+ * dispatch or the alert stamp threw) is retried on the next scan
+ * inside a 7-day re-dispatch window (see shouldRetryAlert), and the
+ * vault re-syncs as soon as a conflict is stored, so a failure
  * later in the run cannot leave the vault quoting a disputed value.
+ * Policy and offer disagreements (refunds, cancellation, guarantees,
+ * promos) are extracted by the model (see policy.ts) and only reach
+ * an owner at high confidence; lower-confidence detections are
+ * dropped, never stored or alerted.
  * Per-tenant failures are collected and the sweep continues, a dead
  * tenant must not silence the fleet.
  *
@@ -39,6 +44,13 @@ import { logger } from "@/lib/logger";
 import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type DetectedConflict } from "./detect";
 import { extractFacts } from "./extract";
 import {
+  detectPolicyConflicts,
+  extractPolicyFacts,
+  type PolicyConflict,
+  type PolicyExtractResult,
+  type PolicySource
+} from "./policy";
+import {
   conflictNeedsValueUpdate,
   findMatchingConflict,
   insertConflict,
@@ -52,6 +64,35 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 /** Outbound window: only recent sends can still mislead the next customer. */
 const OUTBOUND_WINDOW_DAYS = 14;
+
+/**
+ * Re-dispatch cap (round 5): an open conflict whose owner alert never
+ * landed (dispatch or stamp failed, so alerted_at stayed null) is
+ * re-dispatched for at most this many days after it was first
+ * detected. Past the window the scan stops alerting it: the row stays
+ * open and visible on the dashboard, and the vault hold-off still
+ * applies, but a stuck conflict must not alert forever. A value
+ * update is not a re-dispatch (it carries a new value the owner has
+ * not seen), so the cap does not apply to it.
+ */
+export const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
+
+/**
+ * Whether an open, never-alerted row is still inside its re-dispatch
+ * window. Pure, so tests can pin the boundary without a scan.
+ */
+export function shouldRetryAlert(
+  row: Pick<KnowledgeConflictRow, "alerted_at" | "detected_at">,
+  now: Date
+): boolean {
+  if (row.alerted_at !== null) return false;
+  const detectedMs = Date.parse(row.detected_at);
+  // An undated row cannot be shown stale, so it retries: real rows
+  // always carry detected_at (not null in the table), this only covers
+  // callers that hand the helper a partial row.
+  if (!Number.isFinite(detectedMs)) return true;
+  return now.getTime() - detectedMs <= CONFLICT_ALERT_RETRY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+}
 
 /** Per-table page cap: the window is short, this is a guard, not a filter. */
 const OUTBOUND_LIMIT = 200;
@@ -214,6 +255,8 @@ type ScanBusinessDeps = {
   markAlerted?: typeof markConflictAlerted;
   dispatch?: typeof dispatchUrgentNotification;
   scheduleVault?: typeof scheduleVaultSync;
+  /** Injectable policy extraction (tests); production runs the model. */
+  extractPolicies?: (businessId: string, sources: PolicySource[]) => Promise<PolicyExtractResult>;
   now?: () => Date;
 };
 
@@ -250,6 +293,7 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     markAlerted: deps.markAlerted ?? markConflictAlerted,
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
+    extractPolicies: deps.extractPolicies ?? extractPolicyFacts,
     now: deps.now ?? (() => new Date())
   };
   /* c8 ignore stop */
@@ -400,35 +444,82 @@ function conflictRehashesResolved(
 }
 
 /**
- * Alert the owner about one conflict, best-effort: a dispatch or
- * stamp failure is logged, never thrown, so one tenant's alert
- * problem cannot strand the vault sync or abort the rest of the scan.
- * True when the alert landed and was stamped.
+ * Dispatch and stamp are separate steps (round 5), with exact
+ * semantics the old combined helper hid:
+ *
+ *   - A failed dispatch never marks alerted. The stamp runs only
+ *     after a dispatch that returned, so a dispatch failure leaves
+ *     alerted_at null and the next scan retries it (inside the
+ *     re-dispatch window; see shouldRetryAlert).
+ *   - A failed stamp never drops the notification. The dispatch
+ *     already landed, so the alert counts as sent even when the
+ *     stamp throws; alerted_at stays null, so the next scan
+ *     re-dispatches it (inside the window) rather than assuming
+ *     the owner was told.
+ *
+ * Each step logs its own failure and never throws, so one tenant's
+ * alert problem cannot strand the vault sync or abort the rest of
+ * the scan. True means that step landed.
  */
-async function alertForConflict(
+export type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean };
+
+export async function dispatchConflictAlert(
   businessId: string,
   conflict: DetectedConflict,
   rowId: string,
-  deps: ReturnType<typeof resolveScanDeps>
+  dispatch: ReturnType<typeof resolveScanDeps>["dispatch"]
 ): Promise<boolean> {
   try {
-    await deps.dispatch({
+    await dispatch({
       businessId,
       summary: conflictQuestion(conflict),
       kind: "knowledge_conflict",
       ctaPath: "/dashboard",
       payload: { conflict_id: rowId, fact_key: conflict.factKey }
     });
-    await deps.markAlerted(rowId);
     return true;
   } catch (err) {
-    logger.error("knowledge-contradiction-sweep: owner alert failed", {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch failed", {
       businessId,
       conflictId: rowId,
       error: err instanceof Error ? err.message : String(err)
     });
     return false;
   }
+}
+
+export async function stampConflictAlerted(
+  businessId: string,
+  rowId: string,
+  markAlerted: ReturnType<typeof resolveScanDeps>["markAlerted"]
+): Promise<boolean> {
+  try {
+    await markAlerted(rowId);
+    return true;
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert stamp failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
+ * Alert the owner about one conflict: dispatch first, stamp only
+ * after a dispatch that landed. See the semantics note above.
+ */
+export async function alertConflict(
+  businessId: string,
+  conflict: DetectedConflict,
+  rowId: string,
+  deps: ReturnType<typeof resolveScanDeps>
+): Promise<ConflictAlertOutcome> {
+  const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
+  if (!dispatched) return { dispatched: false, stamped: false };
+  const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
+  return { dispatched: true, stamped };
 }
 
 /**
@@ -443,7 +534,30 @@ export async function scanBusiness(
 ): Promise<ScanBusinessResult> {
   const resolved = resolveScanDeps(deps);
   const sources = await gatherSources(businessId, resolved);
-  const conflicts = detectConflicts(sources);
+  const deterministic = detectConflicts(sources);
+  // Policy/offer facts come from the model (gap (c)); a failed or
+  // unconfigured extraction contributes nothing and never blocks the
+  // deterministic scan. Lower-confidence policy detections are
+  // dropped here, never stored: the retry path below re-alerts any
+  // open unalerted row, so storing one would alert it anyway.
+  const policySources: PolicySource[] = sources.map((source) => ({
+    source: source.source,
+    location: source.location,
+    ref: source.ref,
+    text: source.text
+  }));
+  const policyExtracted = await resolved.extractPolicies(businessId, policySources);
+  const policyConflicts: PolicyConflict[] = policyExtracted.ok
+    ? detectPolicyConflicts(policyExtracted.facts)
+    : [];
+  const alertablePolicy = policyConflicts.filter((conflict) => conflict.alertable);
+  if (policyConflicts.length > alertablePolicy.length) {
+    logger.warn("knowledge-contradiction-sweep: low-confidence policy conflict dropped, not alerted", {
+      businessId,
+      dropped: policyConflicts.length - alertablePolicy.length
+    });
+  }
+  const conflicts: DetectedConflict[] = [...deterministic, ...alertablePolicy];
   const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
   let newConflicts = 0;
   let deduped = 0;
@@ -456,17 +570,27 @@ export async function scanBusiness(
         // A genuinely new value joined the disagreement: refresh the
         // stored values and re-ask the owner, best-effort.
         await resolved.updateValues(existing.id, conflict.values);
-        if (await alertForConflict(businessId, conflict, existing.id, resolved)) {
+        if ((await alertConflict(businessId, conflict, existing.id, resolved)).dispatched) {
           alertsSent += 1;
         }
         resolved.scheduleVault(businessId);
       } else if (existing.status === "open" && !existing.alerted_at) {
         // The first alert never landed (the dispatch or the stamp
-        // threw): retry it now and sync the vault, best-effort.
-        if (await alertForConflict(businessId, conflict, existing.id, resolved)) {
-          alertsSent += 1;
+        // threw): retry it now, inside the re-dispatch window, and
+        // sync the vault, best-effort. Past the window the row stays
+        // open but silent; see shouldRetryAlert.
+        if (shouldRetryAlert(existing, resolved.now())) {
+          if ((await alertConflict(businessId, conflict, existing.id, resolved)).dispatched) {
+            alertsSent += 1;
+          }
+          resolved.scheduleVault(businessId);
+        } else {
+          logger.warn("knowledge-contradiction-sweep: re-dispatch cap reached, not re-alerting", {
+            businessId,
+            conflictId: existing.id,
+            factKey: conflict.factKey
+          });
         }
-        resolved.scheduleVault(businessId);
       }
       continue;
     }
@@ -480,7 +604,7 @@ export async function scanBusiness(
     // failure, or a later insert failure in this run, must not leave
     // the vault quoting the disputed value.
     resolved.scheduleVault(businessId);
-    if (await alertForConflict(businessId, conflict, row.id, resolved)) {
+    if ((await alertConflict(businessId, conflict, row.id, resolved)).dispatched) {
       alertsSent += 1;
     }
   }

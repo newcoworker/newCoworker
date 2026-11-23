@@ -5,10 +5,13 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
+  alertConflict,
   collectFlowStepTexts,
+  CONFLICT_ALERT_RETRY_WINDOW_DAYS,
   listRecentOutboundMessages,
   scanAllBusinesses,
   scanBusiness,
+  shouldRetryAlert,
   type RecentOutbound
 } from "@/lib/knowledge-contradictions/scan";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -63,6 +66,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     markAlerted: vi.fn().mockResolvedValue(undefined),
     dispatch,
     scheduleVault: vi.fn(),
+    extractPolicies: vi.fn().mockResolvedValue({ ok: true, facts: [] }),
     now: () => new Date("2026-11-20T15:00:00Z"),
     ...overrides
   };
@@ -416,14 +420,19 @@ describe("knowledge-contradiction scan", () => {
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
-  it("still schedules the vault when marking the alert throws", async () => {
+  it("still schedules the vault when marking the alert throws, and still counts the landed dispatch", async () => {
+    // Round 5: dispatch and stamp are separate steps. The dispatch
+    // landed, so the notification is not dropped (alertsSent counts
+    // it) even though the stamp threw and alerted_at stays null, so
+    // the next scan retries it.
     const { deps, dispatch } = kypDeps({
       markAlerted: vi.fn().mockRejectedValue(new Error("mark down"))
     });
     const result = await scanBusiness(BIZ, deps);
     expect(result.newConflicts).toBe(1);
-    expect(result.alertsSent).toBe(0);
+    expect(result.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
@@ -561,6 +570,125 @@ describe("knowledge-contradiction scan", () => {
     expect(updateValues).not.toHaveBeenCalled();
     expect(deps.dispatch).toHaveBeenCalledTimes(1);
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("round 5: a failed dispatch never marks alerted, so the next scan retries", async () => {
+    const { deps } = kypDeps({
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    // kypDeps returns its own default dispatch, so assert on the
+    // override the scan actually called.
+    expect(deps.dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.markAlerted).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("round 5: a failed stamp does not drop the notification, and the retry re-dispatches it", async () => {
+    const { deps, dispatch } = kypDeps({
+      markAlerted: vi.fn().mockRejectedValue(new Error("mark down"))
+    });
+    const first = await scanBusiness(BIZ, deps);
+    expect(first.alertsSent).toBe(1);
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+
+    // The stamp failed, so alerted_at stayed null: the next scan
+    // re-dispatches the same open row instead of assuming the owner
+    // was told. The insert is deduped, the dispatch runs again.
+    const existing = kypOpenRow({ alerted_at: null, detected_at: "2026-11-20T15:00:00Z" });
+    const secondDeps = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      markAlerted: vi.fn().mockResolvedValue(undefined)
+    });
+    const second = await scanBusiness(BIZ, secondDeps.deps);
+    expect(second.deduped).toBe(1);
+    expect(second.alertsSent).toBe(1);
+    expect(secondDeps.dispatch).toHaveBeenCalledTimes(1);
+    expect(secondDeps.deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("round 5: dispatch and stamp are separate steps with their own outcomes", async () => {
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockRejectedValue(new Error("mark down"));
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted } as never
+    );
+    expect(outcome).toEqual({ dispatched: true, stamped: false });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markAlerted).toHaveBeenCalledTimes(1);
+
+    const failingDispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
+    const neverStamped = vi.fn();
+    const failed = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch: failingDispatch, markAlerted: neverStamped } as never
+    );
+    expect(failed).toEqual({ dispatched: false, stamped: false });
+    expect(neverStamped).not.toHaveBeenCalled();
+  });
+
+  it("round 5: re-dispatch stops after the cap window", async () => {
+    // An open row detected 8 days ago whose alert never landed is
+    // past the 7-day window: no re-dispatch, no vault sync.
+    const stale = kypOpenRow({
+      alerted_at: null,
+      detected_at: "2026-11-12T15:00:00Z"
+    });
+    const { deps, dispatch } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(stale),
+      now: () => new Date("2026-11-20T15:00:00Z")
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("round 5: re-dispatch still runs inside the cap window", async () => {
+    const recent = kypOpenRow({
+      alerted_at: null,
+      detected_at: "2026-11-14T15:00:00Z"
+    });
+    const { deps, dispatch } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(recent),
+      now: () => new Date("2026-11-20T15:00:00Z")
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("round 5: shouldRetryAlert pins the cap boundary", () => {
+    const window = CONFLICT_ALERT_RETRY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    const now = new Date("2026-11-20T15:00:00Z");
+    expect(
+      shouldRetryAlert({ alerted_at: null, detected_at: "2026-11-20T15:00:00Z" }, now)
+    ).toBe(true);
+    expect(
+      shouldRetryAlert(
+        { alerted_at: null, detected_at: new Date(now.getTime() - window).toISOString() },
+        now
+      )
+    ).toBe(true);
+    expect(
+      shouldRetryAlert(
+        { alerted_at: null, detected_at: new Date(now.getTime() - window - 1000).toISOString() },
+        now
+      )
+    ).toBe(false);
+    expect(
+      shouldRetryAlert({ alerted_at: "2026-11-20T15:05:00Z", detected_at: "2026-11-20T15:00:00Z" }, now)
+    ).toBe(false);
   });
 
   it("finds nothing when every source agrees", async () => {

@@ -1,0 +1,399 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn()
+}));
+
+vi.mock("@/lib/billing/ai-spend-meter", () => ({
+  meterGeminiSpendForBusiness: vi.fn().mockResolvedValue(undefined)
+}));
+
+import {
+  detectPolicyConflicts,
+  extractPolicyFacts,
+  type PolicyFact
+} from "@/lib/knowledge-contradictions/policy";
+import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
+
+const BIZ = "biz-1";
+
+function normalize(statement: string): string {
+  return statement.toLowerCase().replace(/\s+/g, " ").replace(/[.?!]+$/g, "").trim();
+}
+
+function policyFact(overrides: Partial<PolicyFact> & { kind: PolicyFact["kind"] }): PolicyFact {
+  const statement = overrides.statement ?? "full refund within 30 days";
+  return {
+    factKey: `policy:${overrides.kind}`,
+    factLabel: `${overrides.kind} policy`,
+    normalized: overrides.normalized ?? normalize(statement),
+    confidence: "high",
+    source: "identity",
+    location: "identity.md",
+    excerpt: statement,
+    ref: { kind: "identity" },
+    ...overrides,
+    statement
+  };
+}
+
+describe("knowledge-contradiction policy extraction", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+  });
+
+  it("extracts structured policy facts from the model reply and clamps bad ones", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "Full refund within 30 days", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 1 },
+          { kind: "shipping", statement: "Free shipping", confidence: "high", sourceIndex: 0 },
+          { kind: "promo", statement: "20% off first month", confidence: "maybe", sourceIndex: 0 },
+          { kind: "promo", statement: "   ", confidence: "high", sourceIndex: 0 },
+          { kind: "guarantee", statement: "Satisfaction guaranteed", confidence: "low", sourceIndex: 9 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days."
+        },
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "No refunds, ever."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Unknown kind, unknown confidence, empty statement, out-of-range
+    // source, and the duplicate canonical spelling are all dropped.
+    expect(result.facts).toHaveLength(2);
+    expect(result.facts[0]?.kind).toBe("refund");
+    expect(result.facts[0]?.statement).toBe("Full refund within 30 days");
+    expect(result.facts[0]?.normalized).toBe("full refund within 30 days");
+    expect(result.facts[1]?.statement).toBe("No refunds");
+    expect(result.facts[1]?.source).toBe("soul");
+    expect(generate).toHaveBeenCalledTimes(1);
+    const call = generate.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(call.responseMimeType).toBe("application/json");
+    expect(call.temperature).toBe(0);
+    expect(call.thinkingLevel).toBe("low");
+  });
+
+  it("fails closed with no API key", async () => {
+    const generate = vi.fn();
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate }
+    );
+    expect(result).toEqual({ ok: false, error: "not_configured" });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the model reply is unparseable", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({ text: "not json at all", usage: null });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate }
+    );
+    expect(result).toEqual({ ok: false, error: "generation_failed" });
+  });
+
+  it("fails closed when the model call throws", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockRejectedValue(new Error("gemini_http_503: overloaded"));
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate }
+    );
+    expect(result).toEqual({ ok: false, error: "generation_failed" });
+  });
+
+  it("returns no facts when there are no sources", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn();
+    const result = await extractPolicyFacts(BIZ, [], { generate });
+    expect(result).toEqual({ ok: true, facts: [] });
+    expect(generate).not.toHaveBeenCalled();
+  });
+});
+
+describe("knowledge-contradiction policy detection", () => {
+  it("flags a clear high-confidence refund disagreement", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+      policyFact({
+        kind: "refund",
+        statement: "no refunds",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const conflict = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    expect(conflict.factKey).toBe("policy:refund");
+    expect(conflict.kind).toBe("policy");
+    expect(conflict.factLabel).toBe("refund policy");
+    expect(conflict.values).toHaveLength(2);
+    expect(conflict.values.map((v) => v.displayValue)).toEqual([
+      "full refund within 30 days",
+      "no refunds"
+    ]);
+    expect(conflict.confidence).toBe("high");
+    expect(conflict.alertable).toBe(true);
+  });
+
+  it("flags a clear promo disagreement", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "promo", statement: "20% off first month" }),
+      policyFact({
+        kind: "promo",
+        statement: "no discounts",
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        ref: {
+          kind: "flow",
+          flowId: "b8cf86d6-0000-4000-8000-000000000000",
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("policy:promo");
+    expect(conflicts[0]?.alertable).toBe(true);
+  });
+
+  it("does not flag a KYP-style non-conflict: different fact families never compare", () => {
+    // $100/week beside $30/day are different price families in the
+    // deterministic extractor; the policy parallel is a refund beside
+    // a promo: different kinds, never a conflict.
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "no refunds" }),
+      policyFact({ kind: "promo", statement: "20% off first month", source: "soul", location: "soul.md", ref: { kind: "soul" } })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag the same claim spelled twice", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+      policyFact({
+        kind: "refund",
+        statement: "Full refund within 30 days.",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag a vague claim beside its specific form", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund" }),
+      policyFact({
+        kind: "refund",
+        statement: "full refund within 30 days",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("a low-confidence detection is flagged but never alertable", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "cancellation", statement: "free cancellation up to 24 hours before", confidence: "high" }),
+      policyFact({
+        kind: "cancellation",
+        statement: "no cancellations",
+        confidence: "low",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.confidence).toBe("low");
+    expect(conflicts[0]?.alertable).toBe(false);
+  });
+
+  it("a medium-confidence detection is flagged but never alertable", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "guarantee", statement: "satisfaction guaranteed", confidence: "medium" }),
+      policyFact({
+        kind: "guarantee",
+        statement: "no guarantee",
+        confidence: "high",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.confidence).toBe("medium");
+    expect(conflicts[0]?.alertable).toBe(false);
+  });
+});
+
+describe("knowledge-contradiction policy scan gate", () => {
+  function baseDeps(overrides: Record<string, unknown> = {}) {
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const insert = vi.fn().mockImplementation(async (_biz: string, detected: unknown) => ({
+      id: "conflict-1",
+      business_id: BIZ,
+      fact_key: (detected as { factKey: string }).factKey,
+      status: "open",
+      values: (detected as { values: unknown }).values
+    }));
+    const deps = {
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "We offer a full refund within 30 days.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      findMatching: vi.fn().mockResolvedValue(null),
+      listResolved: vi.fn().mockResolvedValue([]),
+      insert,
+      updateValues: vi.fn().mockResolvedValue(undefined),
+      markAlerted: vi.fn().mockResolvedValue(undefined),
+      dispatch,
+      scheduleVault: vi.fn(),
+      extractPolicies: vi.fn().mockResolvedValue({ ok: true, facts: [] }),
+      now: () => new Date("2026-11-20T15:00:00Z"),
+      ...overrides
+    };
+    return { deps, dispatch, insert };
+  }
+
+  it("stores and alerts a high-confidence policy disagreement", async () => {
+    const { deps, dispatch, insert } = baseDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "We offer a full refund within 30 days.",
+        soul_md: "No refunds, ever.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true,
+        facts: [
+          policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+          policyFact({
+            kind: "refund",
+            statement: "no refunds",
+            source: "soul",
+            location: "soul.md",
+            ref: { kind: "soul" }
+          })
+        ]
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    const detected = insert.mock.calls[0]?.[1] as { factKey: string; kind: string };
+    expect(detected.factKey).toBe("policy:refund");
+    expect(detected.kind).toBe("policy");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("drops a low-confidence policy detection: no store, no alert", async () => {
+    const { deps, dispatch, insert } = baseDeps({
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true,
+        facts: [
+          policyFact({ kind: "refund", statement: "full refund within 30 days", confidence: "high" }),
+          policyFact({
+            kind: "refund",
+            statement: "no refunds",
+            confidence: "low",
+            source: "soul",
+            location: "soul.md",
+            ref: { kind: "soul" }
+          })
+        ]
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(0);
+    expect(result.newConflicts).toBe(0);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("does not flag a KYP-style policy non-conflict in the scan", async () => {
+    const { deps, dispatch, insert } = baseDeps({
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true,
+        facts: [
+          policyFact({ kind: "refund", statement: "no refunds" }),
+          policyFact({
+            kind: "promo",
+            statement: "20% off first month",
+            source: "soul",
+            location: "soul.md",
+            ref: { kind: "soul" }
+          })
+        ]
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(0);
+    expect(result.newConflicts).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("a failed policy extraction never blocks the deterministic scan", async () => {
+    const { deps, dispatch, insert } = baseDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "Our weekly rate is $200/week.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      extractPolicies: vi.fn().mockResolvedValue({ ok: false, error: "generation_failed" })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+});

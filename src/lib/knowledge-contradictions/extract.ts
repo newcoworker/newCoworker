@@ -33,7 +33,7 @@ type FactSourceKind =
   | "sms_outbound"
   | "email_outbound";
 
-export type FactKind = "price" | "hours" | "phone" | "address";
+export type FactKind = "price" | "hours" | "phone" | "address" | "policy";
 
 /**
  * Structured write-back address for one location. The detector records

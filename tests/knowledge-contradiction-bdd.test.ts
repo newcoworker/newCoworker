@@ -121,6 +121,7 @@ describe("KYP pricing contradiction, end to end", () => {
       }),
       dispatch,
       scheduleVault,
+      extractPolicies: vi.fn(async () => ({ ok: true, facts: [] })),
       now: () => new Date("2026-11-20T15:00:00Z")
     };
 
