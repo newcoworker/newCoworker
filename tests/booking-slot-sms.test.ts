@@ -150,8 +150,8 @@ describe("guardCustomerSmsBooking", () => {
         await guardCustomerSmsBooking(
           memoryStore({
             customers: [
-              { customerE164: PHONE, startedAt: new Date().toISOString() },
-              { customerE164: "+15559990000", startedAt: new Date().toISOString() }
+              { customerE164: PHONE, startedAt: NOW.toISOString() },
+              { customerE164: "+15559990000", startedAt: NOW.toISOString() }
             ]
           }),
           { businessId: BIZ, startIso: TEN, attendeePhone: "123" }
@@ -495,7 +495,10 @@ describe("fresh customers and retention", () => {
       events: offers,
       texts
     });
-    expect(await smsSlotEventsForBooking(future, { businessId: BIZ, now: NOW })).toBeNull();
+    // A stamp 60s in the future is cross-host skew, not a job that has
+    // not started: processing_started_at is only ever SQL now() at claim.
+    const futureEvents = await smsSlotEventsForBooking(future, { businessId: BIZ, now: NOW });
+    expect(futureEvents?.some((event) => event.kind === "caller")).toBe(true);
     const mixed = memoryStore({
       customers: [
         { customerE164: PHONE, startedAt: stale },
@@ -529,12 +532,11 @@ describe("fresh customers and retention", () => {
 
   it("saves the offer when the processing job started a millisecond after now (clock skew)", async () => {
     // Reproducer for the tests/api-rowboat-tool-call-route.test.ts:806 flake:
-    // the route captures now, then the store stamps processing_started_at
-    // with new Date() when the query resolves. If the clock ticks between
-    // the two, the stamp lands 1ms in the future and the old freshness
-    // check (now - started >= 0) filtered the texter out, so the offer
-    // was stamped but never saved. A 1ms future stamp is clock skew, not
-    // a job that has not started yet.
+    // the fake DB stamps processing_started_at when the query resolves,
+    // after the route captured its own now. If the clock ticks between
+    // the two, the stamp lands 1ms in the future. A future stamp is
+    // cross-host skew, not a job that has not started yet, so the offer
+    // must still be saved.
     const store = memoryStore({
       customers: [{ customerE164: PHONE, startedAt: new Date(NOW.getTime() + 1).toISOString() }],
       events: []
