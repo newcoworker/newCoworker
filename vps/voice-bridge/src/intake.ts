@@ -197,6 +197,63 @@ export function roboticScreenerLine(businessName: string, hasVoicemailTool = fal
 }
 
 /**
+ * The single explicit exception to the say-your-opening-line-only-once
+ * rule (greetOnce below, and the coordinator opener cues in
+ * gemini-telnyx-bridge.ts). The opener is spent on whoever answers
+ * first, including a gatekeeper, so without this the model gets two
+ * conflicting instructions when the lead comes to the phone: greetOnce
+ * says never restart the opener, gatekeeperLine says greet the lead as
+ * if the call just began. This sentence resolves it: the lead gets ONE
+ * short introduction, even if the opener was already said to the
+ * gatekeeper, and never a third greeting. (Bugbot, PR #2296:
+ * "Opener-once blocks lead re-greeting".)
+ */
+export const GATEKEEPER_OPENER_EXCEPTION =
+  "When the lead comes to the phone after a gatekeeper, introduce yourself to the lead once in a short line (who is calling and why), even if the opener was already said to the gatekeeper, and never a third time.";
+
+/**
+ * Coordinator cue for the ivr-gated path, sent once the accept digit is
+ * in and the seller's line is being dialled. The seller's line can be
+ * answered by a gatekeeper offering to fetch the seller, so it carries
+ * the same handoff exception as the say-once rule in the system prompt.
+ */
+export function coordinatorPostAcceptCue(opener: string): string {
+  return (
+    "[Coordinator, do NOT speak yet] The referral is accepted. Stay completely silent while the line connects. " +
+    `The moment you hear a real person speak, say your opening line ONCE ("${opener}"), never repeat it, ` +
+    "and then begin the intake. If the automated recording is still asking you to press a key, call press_digits again. " +
+    GATEKEEPER_OPENER_EXCEPTION
+  );
+}
+
+/**
+ * Coordinator greeting cue for a call that was just answered. The
+ * transfer and outbound variants can reach a gatekeeper (someone else
+ * answers a call WE placed), so they carry the handoff exception. The
+ * inbound variant cannot: the seller lead was just connected to us
+ * directly, there is no outbound dial for a gatekeeper to answer, so
+ * the say-once rule stands there without the exception.
+ */
+export function coordinatorGreetingCue(
+  opener: string,
+  kind: "transfer" | "outbound" | "inbound"
+): string {
+  if (kind === "transfer") {
+    return (
+      `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and follow your call script. ` +
+      GATEKEEPER_OPENER_EXCEPTION
+    );
+  }
+  if (kind === "outbound") {
+    return (
+      `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and continue per your instructions, calling capture_lead as you learn details. Never ask for their phone number. ` +
+      GATEKEEPER_OPENER_EXCEPTION
+    );
+  }
+  return `[Coordinator, speak aloud now] A seller lead has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, and begin the short intake, get their name, callback number, property address, and timeframe, calling capture_lead as you go.`;
+}
+
+/**
  * What to do when a real person answers and offers to fetch the lead.
  *
  * BA Fitness, call 10f2aa1d (2026-11-17): the person who answered said
@@ -239,7 +296,7 @@ export function gatekeeperLine(businessName: string, hasVoicemailTool = false): 
     "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or opens the conversation as the lead themself), greet them naturally with your opening line as if the call just began and continue the conversation. If the same person who offered to fetch the lead comes back with another hold, a question, or a refusal, they are still the gatekeeper, not the lead: keep waiting, and close only after a clear not-available. " +
     "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
     "Only if the gatekeeper clearly says the person is not available or will not come to the phone may you close with \"Thanks. I'll try them again another time.\" and end the call. " +
-    "This platform rule overrides any conflicting line in the business persona or the call briefing."
+    "This platform rule overrides any conflicting line in the business persona, the call briefing, or the say-your-opening-line-only-once rule."
   );
 }
 
@@ -385,7 +442,8 @@ export function intakeSystemInstruction(
   // callee's "Hello?" lands mid-greeting (or right after), which callers hear
   // as being greeted twice (first live test, Jul 15 2026).
   const greetOnce =
-    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is.";
+    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is. " +
+    GATEKEEPER_OPENER_EXCEPTION;
   // On a call WE placed, the number is by definition reachable, asking for
   // it reads as a bot non-sequitur.
   const noNumberAsk =

@@ -16,6 +16,8 @@ import {
 import { decodeTelnyxMediaPayload } from "./rtp-frame.js";
 import { type VaultSnapshot } from "./vault-loader.js";
 import {
+  coordinatorGreetingCue,
+  coordinatorPostAcceptCue,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   intakeOpener,
   intakeSystemInstruction,
@@ -1541,10 +1543,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     diag.greetingTriggered = true;
     try {
       session.sendRealtimeInput({
-        text:
-          "[Coordinator, do NOT speak yet] The referral is accepted. Stay completely silent while the line connects. " +
-          `The moment you hear a real person speak, say your opening line ONCE ("${intakeOpenerText()}"), never repeat it, ` +
-          "and then begin the intake. If the automated recording is still asking you to press a key, call press_digits again."
+        text: coordinatorPostAcceptCue(intakeOpenerText())
       });
       emitDiag("voice_bridge_ivr_gate_accepted");
     } catch (err) {
@@ -1666,11 +1665,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // follows its call script; a plain outbound call runs its capture
         // checklist WITHOUT the callback-number ask (we just dialed their
         // number); the inbound seller intake keeps the full checklist.
+        // The transfer and outbound variants can reach a gatekeeper, so
+        // they carry the gatekeeper handoff exception; the inbound
+        // variant cannot (the lead is connected directly), so it does not.
         greetingText = intake.allowTransfer
-          ? `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and follow your call script.`
+          ? coordinatorGreetingCue(opener, "transfer")
           : opts.direction === "outbound"
-            ? `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and continue per your instructions, calling capture_lead as you learn details. Never ask for their phone number.`
-            : `[Coordinator, speak aloud now] A seller lead has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, and begin the short intake, get their name, callback number, property address, and timeframe, calling capture_lead as you go.`;
+            ? coordinatorGreetingCue(opener, "outbound")
+            : coordinatorGreetingCue(opener, "inbound");
       } else if (greetIsStaff) {
         // Owner vs team wording, and handle staff WITHOUT a stored name
         // (otherwise they'd get the customer receptionist greeting that

@@ -1,9 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
   composeIntakeLeadSms,
+  coordinatorGreetingCue,
+  coordinatorPostAcceptCue,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
   gatekeeperLine,
+  GATEKEEPER_OPENER_EXCEPTION,
   HOME_VALUE_LINE,
   INBOUND_VOICEMAIL_RECOGNITION_LINE,
   inboundVoicemailMessageLine,
@@ -2629,5 +2632,65 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
       voicemail: { detected: true, messageLeft: true, messageBeingLeft: true }
     });
     expect(text).toContain("Outcome: reached voicemail, left the scripted message");
+  });
+});
+
+/**
+ * #2296 Bugbot thread fix (NCPO brief, Nov 23): "Opener-once blocks lead
+ * re-greeting". The say-the-opener-once rule (greetOnce) spends the opener
+ * on whoever answers first, including a gatekeeper. gatekeeperLine then
+ * says to greet the lead with the opening line as if the call just began,
+ * but its override sentence only covers persona and briefing lines. The
+ * model gets two conflicting instructions and may never introduce itself
+ * to the real lead. The fix makes the gatekeeper handoff a single
+ * explicit exception everywhere the say-once rule appears.
+ */
+describe("intakeSystemInstruction: #2296 opener-once exception for the gatekeeper handoff", () => {
+  const exception = GATEKEEPER_OPENER_EXCEPTION;
+
+  it("the assembled outbound prompt carries the exception after the say-once rule", () => {
+    const instr = assemblePaths().outbound;
+    expect(instr).toContain(exception);
+    expect(instr.indexOf(exception)).toBeGreaterThan(
+      instr.indexOf("Say your opening line only ONCE")
+    );
+  });
+
+  it("the assembled ivr-gated prompt carries the exception after the say-once rule", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(exception);
+    expect(instr.indexOf(exception)).toBeGreaterThan(
+      instr.indexOf("Say your opening line only ONCE")
+    );
+  });
+
+  it("the gatekeeper override names the say-it-once rule as well as persona and briefing", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("This platform rule overrides any conflicting line");
+    expect(line).toContain("say-your-opening-line-only-once rule");
+  });
+
+  it("the coordinator post-accept cue carries the exception", () => {
+    const cue = coordinatorPostAcceptCue("Hi, this is BA Fitness calling about your home.");
+    expect(cue).toContain("say your opening line ONCE");
+    expect(cue).toContain(exception);
+  });
+
+  it("the coordinator greeting cues that can reach a gatekeeper carry the exception", () => {
+    const opener = "Hi, this is BA Fitness calling about your home.";
+    for (const kind of ["transfer", "outbound"] as const) {
+      const cue = coordinatorGreetingCue(opener, kind);
+      expect(cue).toContain("Say your opening line ONCE");
+      expect(cue).toContain(exception);
+    }
+  });
+
+  it("the coordinator greeting cue for a directly connected lead needs no gatekeeper exception", () => {
+    // Inbound: the seller lead was just connected to us, there is no
+    // outbound dial for a gatekeeper to answer, so the say-once rule
+    // stands without the handoff exception.
+    const cue = coordinatorGreetingCue("Hi, this is BA Fitness calling about your home.", "inbound");
+    expect(cue).toContain("say it only once");
+    expect(cue).not.toContain(exception);
   });
 });
