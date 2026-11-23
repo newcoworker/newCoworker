@@ -13,8 +13,32 @@
  * list fails open, and no step id is recorded anywhere.
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
+
+/** The script's live email-fetch import is mocked per test: only
+ * findMatchingInboundEmail is replaced; the rest of the module is real. */
+const mockFindMatchingInboundEmail = vi.hoisted(() => vi.fn());
+vi.mock("../src/lib/ai-flows/email-fetch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/lib/ai-flows/email-fetch")>();
+  return {
+    ...actual,
+    findMatchingInboundEmail: (...args: unknown[]) => mockFindMatchingInboundEmail(...args)
+  };
+});
+
+/** The script's Supabase client is mocked per test for the main() VPS
+ * refusal: the holder carries the bespoke stub chain for that test. */
+const mockSupabaseClientHolder = vi.hoisted(() => ({ client: null as unknown }));
+vi.mock("@supabase/supabase-js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@supabase/supabase-js")>();
+  return {
+    ...actual,
+    createClient: (...args: Parameters<typeof actual.createClient>) =>
+      (mockSupabaseClientHolder.client as ReturnType<typeof actual.createClient> | null) ??
+      actual.createClient(...args)
+  };
+});
 import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
@@ -51,17 +75,22 @@ import {
   buildStepsAtSkipTime,
   dripPacingRefusal,
   fetchAlreadyBookedStepRows,
+  fetchConnectionReply,
   fetchDefinitionLiveAt,
   fetchInboundEmailAt,
   fetchInboundReplyAt,
   fetchOutboundEmailAt,
   fetchOutboundTextAt,
   fetchSentStepRows,
+  fetchSiblingContactPhones,
+  main,
+  parseAllowDuplicateFor,
   parsePacingArgs,
   RECOVERY_STEP_ROWS_CAP,
   RECOVERY_STEP_ROWS_PAGE_SIZE,
   RECOVERY_STEP_RUN_BATCH_SIZE,
   recoveryClaimTimes,
+  refuseVpsBusiness,
   screenRecoveryPlan,
   splitValidRunIds,
   type ConnectionReplyCheck,
@@ -1526,6 +1555,11 @@ class FakeQuery {
     this.calls.push(["order", col]);
     return this;
   }
+  async maybeSingle(): Promise<FakeQueryResult> {
+    const res = this.respond(this);
+    const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
+    return { data, error: res.error };
+  }
   then(onF: (v: FakeQueryResult) => unknown, onR?: (e: unknown) => unknown): Promise<unknown> {
     return Promise.resolve(this.respond(this)).then(onF, onR);
   }
@@ -1946,6 +1980,42 @@ describe("parsePacingArgs", () => {
   });
 });
 
+describe("parseAllowDuplicateFor", () => {
+  it("returns an empty set when no flag is given", () => {
+    expect(parseAllowDuplicateFor([])).toEqual(new Set());
+    expect(parseAllowDuplicateFor(["--flow-id", "x", "--apply"])).toEqual(new Set());
+  });
+
+  it("parses repeatable --allow-duplicate-for <runId>:<stepIndex> values", () => {
+    expect(
+      parseAllowDuplicateFor([
+        "--allow-duplicate-for",
+        `${RUN_A}:4`,
+        "--allow-duplicate-for",
+        `${RUN_A}:7`
+      ])
+    ).toEqual(new Set([`${RUN_A}:4`, `${RUN_A}:7`]));
+  });
+
+  it("refuses a malformed value with exit 2", () => {
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", "no-colon"])).toThrow(
+      '--allow-duplicate-for must be <runId>:<stepIndex>, got "no-colon".'
+    );
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", ":4"])).toThrow(
+      '--allow-duplicate-for must be <runId>:<stepIndex>, got ":4".'
+    );
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", `${RUN_A}:soon`])).toThrow(
+      `--allow-duplicate-for must be <runId>:<stepIndex>, got "${RUN_A}:soon".`
+    );
+    try {
+      parseAllowDuplicateFor(["--allow-duplicate-for", "junk"]);
+      expect.unreachable();
+    } catch (e) {
+      expect((e as { code?: number }).code).toBe(2);
+    }
+  });
+});
+
 describe("recoveryClaimTimes", () => {
   const NOW = Date.parse("2026-11-23T17:00:00.000Z");
   const NOT_BEFORE = Date.parse("2026-11-27T16:00:00.000Z");
@@ -2187,13 +2257,31 @@ describe("applyInboundReplyGuard", () => {
     emailAt?: string | null;
     emailFrom?: string;
     emailError?: string;
+    /** Contacts sharing the target's email, served to the sibling lookup (the .ilike("email") read). */
+    siblingRows?: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>;
+    /** Inbound replies, served to fetchInboundReplyAt and filtered by the queried number. */
+    inboundRows?: Array<{ created_at: string; customer_e164: string }>;
   }): { client: SupabaseClient } {
     return stubDb({
       query: (table, q) => {
-        if (table === "contacts") return { data: [], error: null };
+        if (table === "contacts") {
+          if (q.calls.some((c) => c[0] === "ilike")) {
+            return { data: opts.siblingRows ?? [], error: null };
+          }
+          return { data: [], error: null };
+        }
         if (table === "sms_inbound_jobs") {
           opts.onInboundQuery?.();
           if (opts.inboundError) return { data: null, error: { message: opts.inboundError } };
+          if (opts.inboundRows) {
+            let rows = opts.inboundRows;
+            const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "customer_e164");
+            if (inCall) {
+              const numbers = new Set(inCall[2] as string[]);
+              rows = rows.filter((r) => numbers.has(r.customer_e164));
+            }
+            return { data: rows, error: null };
+          }
           return {
             data: opts.replyAt ? [{ created_at: opts.replyAt }] : [],
             error: null
@@ -2664,6 +2752,114 @@ describe("applyInboundReplyGuard", () => {
     ]);
     expect(held.map((h) => [h.plan.originalRunId, h.plan.step.index])).toEqual([[RUN_A, 4]]);
   });
+
+  it("holds a later step when the reply came from a sibling number with the same email", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const { client } = guardDb({
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("keeps a later step when the sibling contact has a different email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = guardDb({
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "other@example.com" }],
+      inboundRows: [{ created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }]
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+});
+
+describe("fetchConnectionReply", () => {
+  const CONN_ID = "5d9f38d5-1111-4111-8111-111111111111";
+  const { client } = stubDb({});
+
+  beforeEach(() => {
+    mockFindMatchingInboundEmail.mockReset();
+  });
+
+  function checkArgs(overrides?: Partial<Parameters<typeof fetchConnectionReply>[0]>) {
+    return {
+      db: client,
+      businessId: BIZ_ID,
+      connectionId: CONN_ID,
+      fromEmail: "jane@example.com",
+      sinceIso: "2026-11-23T10:00:00.000Z",
+      ...overrides
+    };
+  }
+
+  it("maps a missing connection to missing, never to a throw", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("connection_not_found"));
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ missing: true });
+  });
+
+  it("maps a non-email connection to missing, never to a throw", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("not_email_connection"));
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ missing: true });
+  });
+
+  it("throws on a token or proxy failure (email_not_connected), even though the step is blind", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("email_not_connected"));
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow("email_not_connected");
+  });
+
+  it("rethrows any other provider error", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("mailbox boom"));
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow("mailbox boom");
+  });
+
+  it("returns found with receivedAt, filtered to the contact's address", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({
+      found: true,
+      subject: "Re: Black Friday",
+      from: "jane@example.com",
+      bodyText: "Yes, book me",
+      receivedAt: "2026-11-23T12:00:00.000Z"
+    });
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({
+      found: true,
+      receivedAt: "2026-11-23T12:00:00.000Z"
+    });
+    expect(mockFindMatchingInboundEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ fromContains: "jane@example.com" }),
+      client
+    );
+  });
+
+  it("returns not found when the mailbox holds no reply", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({ found: false });
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ found: false });
+  });
+
+  it("throws when the scan hit its cap with no match: the reply status is unknown, never a clean miss", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({ found: false, unknown: true });
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow(/inconclusive/);
+  });
 });
 
 describe("fetchOutboundTextAt", () => {
@@ -2939,14 +3135,25 @@ describe("applyOutOfBandDuplicateGuard", () => {
   }
 
   function dupDb(opts: {
-    smsRows?: Array<{ created_at: string; source: string; body: string; run_id: string | null }>;
+    smsRows?: Array<{ created_at: string; source: string; body: string; run_id: string | null; to_e164?: string }>;
     smsError?: string;
     emailRows?: Array<{ created_at: string; source: string; body_preview: string | null; subject: string | null; to_email: string; run_id: string | null }>;
     emailError?: string;
+    /** Contacts sharing the target's email, served to the sibling lookup (the .ilike("email") read). */
+    siblingRows?: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>;
+    /** Inbound replies, served to fetchInboundReplyAt and filtered by the queried number. */
+    inboundRows?: Array<{ created_at: string; customer_e164: string }>;
   }): { client: SupabaseClient; queries: FakeQuery[] } {
     return stubDb({
       query: (table, q) => {
-        if (table === "contacts") return { data: [], error: null };
+        if (table === "contacts") {
+          // The sibling lookup reads by .ilike("email"); the phone lookup
+          // reads by .or(customer_e164/alias) and serves no rows here.
+          if (q.calls.some((c) => c[0] === "ilike")) {
+            return { data: opts.siblingRows ?? [], error: null };
+          }
+          return { data: [], error: null };
+        }
         if (table === "sms_outbound_log") {
           if (opts.smsError) return { data: null, error: { message: opts.smsError } };
           let rows = opts.smsRows ?? [];
@@ -2957,6 +3164,22 @@ describe("applyOutOfBandDuplicateGuard", () => {
             : [];
           if (excluded.length > 0) {
             rows = rows.filter((r) => r.run_id === null || !excluded.includes(r.run_id));
+          }
+          const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "to_e164");
+          if (inCall) {
+            const numbers = new Set(inCall[2] as string[]);
+            // Rows without a to_e164 are legacy fixtures: they pass
+            // through, the way the unfiltered stub used to serve them.
+            rows = rows.filter((r) => !r.to_e164 || numbers.has(r.to_e164));
+          }
+          return { data: rows, error: null };
+        }
+        if (table === "sms_inbound_jobs") {
+          let rows = opts.inboundRows ?? [];
+          const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "customer_e164");
+          if (inCall) {
+            const numbers = new Set(inCall[2] as string[]);
+            rows = rows.filter((r) => numbers.has(r.customer_e164));
           }
           return { data: rows, error: null };
         }
@@ -2981,21 +3204,27 @@ describe("applyOutOfBandDuplicateGuard", () => {
   function dupOpts(overrides?: {
     skipTimes?: [string, string][];
     runAt?: string;
+    runTimes?: [string, string][];
     recoveries?: [string, string[]][];
     allowDuplicate?: boolean;
+    allowDuplicateFor?: Set<string>;
   }): {
     skipCreatedAt: Map<string, string>;
     runCreatedAt: Map<string, string>;
     excludeRunIdsByOriginal: Map<string, Set<string>>;
     allowDuplicate: boolean;
+    allowDuplicateFor: Set<string>;
   } {
     return {
       skipCreatedAt: new Map(overrides?.skipTimes ?? [[`${RUN_A}:1`, SKIP_AT]]),
-      runCreatedAt: new Map([[RUN_A, overrides?.runAt ?? "2026-11-20T18:00:00.000Z"]]),
+      runCreatedAt: new Map(
+        overrides?.runTimes ?? [[RUN_A, overrides?.runAt ?? "2026-11-20T18:00:00.000Z"]]
+      ),
       excludeRunIdsByOriginal: new Map(
         (overrides?.recoveries ?? []).map(([runId, ids]) => [runId, new Set(ids)])
       ),
-      allowDuplicate: overrides?.allowDuplicate ?? false
+      allowDuplicate: overrides?.allowDuplicate ?? false,
+      allowDuplicateFor: overrides?.allowDuplicateFor ?? new Set()
     };
   }
 
@@ -3133,7 +3362,7 @@ describe("applyOutOfBandDuplicateGuard", () => {
     expect(held).toEqual([]);
   });
 
-  it("two steps for one contact cost one outbound lookup per channel", async () => {
+  it("two steps for one contact cost one outbound lookup per channel plus one shared sibling read", async () => {
     const { client, queries } = dupDb({ smsRows: [] });
     const { plans, held } = await applyOutOfBandDuplicateGuard(
       client,
@@ -3149,8 +3378,234 @@ describe("applyOutOfBandDuplicateGuard", () => {
     expect(plans).toHaveLength(2);
     expect(held).toEqual([]);
     // One contacts read plus one sms_outbound_log read, shared by both
-    // plans: the guard memoizes per run, phone and skip time.
-    expect(queries).toHaveLength(2);
+    // plans, plus one sibling-contacts read shared by both plans: the
+    // guard memoizes per run, phone and skip time, and per email.
+    expect(queries).toHaveLength(3);
+  });
+
+  it("row 1a (sibling): a step is held when the MCP text went to a sibling contact with the same email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: SIBLING
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].sentAt).toBe(MANUAL_AT);
+    expect(held[0].source).toBe("mcp");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].reason).toBeUndefined();
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 1b (sibling): a step plans when the sibling contact has a different email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: SIBLING
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "other@example.com" }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("row 1c: a step is held as possible_wrong_number when the plan's number has no history but the sibling replied", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].reason).toBe("possible_wrong_number");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].sentAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("keeps the plan when the plan's own number replied, even though a sibling also replied", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [
+        { created_at: "2026-11-23T12:00:00.000Z", customer_e164: PHONE },
+        { created_at: "2026-11-23T12:05:00.000Z", customer_e164: SIBLING }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    // The duplicate guard keeps it: the inbound-reply guard holds it
+    // later, as a reply, not as a possible wrong number.
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("the targeted override releases only the named plans and others stay held", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    // A payment-flow contact's steps 4 and 7 are released; a VIP target
+    // on another run stays held.
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 4), dupPlan(RUN_A, 7), dupPlan(RUN_B, 1)],
+      dupOpts({
+        skipTimes: [
+          [`${RUN_A}:4`, SKIP_AT],
+          [`${RUN_A}:7`, SKIP_AT],
+          [`${RUN_B}:1`, SKIP_AT]
+        ],
+        runTimes: [
+          [RUN_A, "2026-11-20T18:00:00.000Z"],
+          [RUN_B, "2026-11-20T18:00:00.000Z"]
+        ],
+        allowDuplicateFor: new Set([`${RUN_A}:4`, `${RUN_A}:7`])
+      })
+    );
+    expect(plans.map((p) => `${p.originalRunId}:${p.step.index}`).sort()).toEqual([
+      `${RUN_A}:4`,
+      `${RUN_A}:7`
+    ]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.originalRunId).toBe(RUN_B);
+    expect(held[0].plan.step.index).toBe(1);
+  });
+
+  it("the global flag still releases everything even when a targeted set is also given", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 4), dupPlan(RUN_B, 1)],
+      dupOpts({
+        skipTimes: [
+          [`${RUN_A}:4`, SKIP_AT],
+          [`${RUN_B}:1`, SKIP_AT]
+        ],
+        runTimes: [
+          [RUN_A, "2026-11-20T18:00:00.000Z"],
+          [RUN_B, "2026-11-20T18:00:00.000Z"]
+        ],
+        allowDuplicate: true,
+        allowDuplicateFor: new Set([`${RUN_A}:4`])
+      })
+    );
+    expect(plans.map((p) => p.step.index).sort()).toEqual([1, 4]);
+    expect(held).toEqual([]);
+  });
+});
+
+describe("fetchSiblingContactPhones", () => {
+  function siblingDb(
+    rows: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>,
+    error?: string
+  ): { client: SupabaseClient } {
+    return stubDb({
+      query: (table) => {
+        if (table === "contacts") {
+          if (error) return { data: null, error: { message: error } };
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the numbers of every contact sharing the email, excluding the plan's own phone", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "+15551234568", alias_e164s: ["+15551234569"], email: "jane@example.com" },
+      { customer_e164: "+15551234570", alias_e164s: [], email: "JANE@example.com" },
+      { customer_e164: "+15551234567", alias_e164s: [], email: "jane@example.com" }
+    ]);
+    const phones = await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com", "+15551234567");
+    expect(phones.sort()).toEqual(["+15551234568", "+15551234569", "+15551234570"]);
+  });
+
+  it("matches the email case-insensitively and ignores a contact with another email", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "+15551234568", alias_e164s: [], email: "Jane@Example.com" },
+      { customer_e164: "+15551234570", alias_e164s: [], email: "other@example.com" }
+    ]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com")).toEqual([
+      "+15551234568"
+    ]);
+  });
+
+  it("ignores email:<addr> placeholder contacts and other non-E.164 values", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "email:jane@example.com", alias_e164s: [], email: "jane@example.com" },
+      { customer_e164: "+15551234568", alias_e164s: ["not-a-number"], email: "jane@example.com" }
+    ]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com")).toEqual([
+      "+15551234568"
+    ]);
+  });
+
+  it("returns an empty list for a blank email and throws when the read fails", async () => {
+    const { client } = siblingDb([]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "   ")).toEqual([]);
+    const { client: failing } = siblingDb([], "contacts boom");
+    await expect(fetchSiblingContactPhones(failing, BIZ_ID, "jane@example.com")).rejects.toThrow(
+      "contacts boom"
+    );
   });
 });
 
@@ -3367,5 +3822,150 @@ describe("email provider key parity (sender_identity vs connections)", () => {
       expect(nodeProviderFromKey(key)).toBe(denoProviderFromKey(key));
       expect(nodeIsEmailProviderConfigKey(key)).toBe(denoIsEmailProviderConfigKey(key));
     }
+  });
+});
+
+describe("refuseVpsBusiness", () => {
+  function vpsDb(mode: string | null | undefined, error?: string): { client: SupabaseClient } {
+    return stubDb({
+      query: (table) => {
+        if (table === "businesses") {
+          if (error) return { data: null, error: { message: error } };
+          if (mode === undefined) return { data: [], error: null };
+          return { data: [{ data_residency_mode: mode }], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("refuses a VPS business with a message naming the mode", async () => {
+    const { client } = vpsDb("vps");
+    const refusal = await refuseVpsBusiness(client, BIZ_ID);
+    expect(refusal).toContain("data_residency_mode = 'vps'");
+    expect(refusal).toContain(BIZ_ID);
+  });
+
+  it("returns null for a supabase business, an unset mode, and a missing row", async () => {
+    const { client: supabase } = vpsDb("supabase");
+    await expect(refuseVpsBusiness(supabase, BIZ_ID)).resolves.toBeNull();
+    const { client: unset } = vpsDb(null);
+    await expect(refuseVpsBusiness(unset, BIZ_ID)).resolves.toBeNull();
+    const { client: missing } = vpsDb(undefined);
+    await expect(refuseVpsBusiness(missing, BIZ_ID)).resolves.toBeNull();
+  });
+
+  it("throws when the business read fails, so the caller aborts instead of planning blind", async () => {
+    const { client } = vpsDb("vps", "business boom");
+    await expect(refuseVpsBusiness(client, BIZ_ID)).rejects.toThrow("business boom");
+  });
+});
+
+describe("main: VPS refusal before any read", () => {
+  const savedEnv = {
+    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY
+  };
+
+  beforeEach(() => {
+    // Fake keys only: setup-env.ts deletes the live ones, and the suite
+    // contract allows tests to fake keys in their own beforeEach.
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://fake.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "fake-service-role-key";
+  });
+
+  afterEach(() => {
+    mockSupabaseClientHolder.client = null;
+    if (savedEnv.NEXT_PUBLIC_SUPABASE_URL === undefined) {
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    } else {
+      process.env.NEXT_PUBLIC_SUPABASE_URL = savedEnv.NEXT_PUBLIC_SUPABASE_URL;
+    }
+    if (savedEnv.SUPABASE_URL === undefined) {
+      delete process.env.SUPABASE_URL;
+    } else {
+      process.env.SUPABASE_URL = savedEnv.SUPABASE_URL;
+    }
+    if (savedEnv.SUPABASE_SERVICE_ROLE_KEY === undefined) {
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    } else {
+      process.env.SUPABASE_SERVICE_ROLE_KEY = savedEnv.SUPABASE_SERVICE_ROLE_KEY;
+    }
+  });
+
+  /**
+   * A bespoke stub chain: the shared FakeQuery has no .maybeSingle(), and
+   * main() reads ai_flows then businesses before anything else. The
+   * supabase-mode control throws on the Telnyx read to prove it happens.
+   */
+  function vpsClient(mode: string | null): { client: SupabaseClient; tables: string[] } {
+    const tables: string[] = [];
+    const chain = {
+      select: (_cols: string) => chain,
+      eq: (_col: string, _val: unknown) => chain,
+      maybeSingle: async () => {
+        const table = tables[tables.length - 1];
+        if (table === "ai_flows") {
+          return {
+            data: {
+              id: FLOW_ID,
+              business_id: BIZ_ID,
+              name: "Test flow",
+              enabled: true,
+              definition: { version: 1, trigger: { channel: "manual" }, steps: [] }
+            },
+            error: null
+          };
+        }
+        if (table === "businesses") {
+          return { data: { data_residency_mode: mode }, error: null };
+        }
+        if (table === "business_telnyx_settings") {
+          throw new Error("telnyx read reached");
+        }
+        return { data: null, error: null };
+      }
+    };
+    const client = {
+      from: (table: string) => {
+        tables.push(table);
+        return chain;
+      },
+      rpc: async () => ({ data: null, error: null })
+    };
+    return { client: client as unknown as SupabaseClient, tables };
+  }
+
+  it("refuses a VPS business with exit 2 after reading only ai_flows then businesses", async () => {
+    const { client, tables } = vpsClient("vps");
+    mockSupabaseClientHolder.client = client;
+    const code = await main([
+      "node",
+      "rerun-skipifbooked-skipped.ts",
+      "--flow-id",
+      FLOW_ID,
+      "--contact",
+      "+15551234567"
+    ]);
+    expect(code).toBe(2);
+    expect(tables).toEqual(["ai_flows", "businesses"]);
+  });
+
+  it("reads the Telnyx settings for a supabase business: the refusal is VPS-only", async () => {
+    const { client, tables } = vpsClient("supabase");
+    mockSupabaseClientHolder.client = client;
+    const code = await main([
+      "node",
+      "rerun-skipifbooked-skipped.ts",
+      "--flow-id",
+      FLOW_ID,
+      "--contact",
+      "+15551234567"
+    ]);
+    // The Telnyx read throws, so main() returns 1; the point is the read
+    // happened at all, which the VPS path never reaches.
+    expect(code).toBe(1);
+    expect(tables).toEqual(["ai_flows", "businesses", "business_telnyx_settings"]);
   });
 });

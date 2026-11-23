@@ -64,13 +64,21 @@
  * emails read outbound email_log rows to the address. The original
  * run's own sends and any earlier recovery's sends are excluded, so a
  * step-1 recovery send never holds a step-4 apply; a hand-sent text
- * through the MCP (which logs with a null run_id) is always seen. A
- * step whose contact was already messaged is held as
- * already_sent_out_of_band unless --allow-duplicate is passed, and the
- * dry run prints the send time, the source, and the first 40 characters
- * of the message. A failed outbound read holds the step fail-closed.
- * Calls and comments have no outbound message log and are never held
- * by this guard. Note the central read only: once a tenant reaches VPS
+ * through the MCP (which logs with a null run_id) is always seen. The
+ * check is by contact, not just by phone: it also covers the numbers of
+ * every contact in the business that shares the target's email
+ * (case-insensitive, including email:<addr> placeholder contacts), so a
+ * hand-sent text to a sibling number holds the step as
+ * already_sent_out_of_band. Separately, when the plan's number has no
+ * send or receive history at all but a sibling contact with the same
+ * email does, the step is held as possible_wrong_number: the number may
+ * be a mistyped import. A step whose contact was already messaged is
+ * held as already_sent_out_of_band unless --allow-duplicate is passed,
+ * or the plan is named by a repeatable --allow-duplicate-for
+ * <runId>:<stepIndex>, which releases only that plan. A failed outbound
+ * read holds the step fail-closed. Calls and comments have no outbound
+ * message log and are never held by this guard. A VPS business is
+ * refused outright (exit 2) before any read: once a tenant reaches VPS
  * mode, sms_outbound_log rows are purged from central, so a hand-sent
  * text to a VPS tenant would not be seen by this guard.
  *
@@ -82,7 +90,8 @@
  * is guarded when an earlier apply already recovered another step of the
  * same run, or when its index sits above the run's lowest already-booked
  * send. A guarded step is held when the contact replied after the original
- * run started, by text (sms_inbound_jobs, their number or a merged alias)
+ * run started, by text (sms_inbound_jobs, their number or a merged alias,
+ * or the number of another contact in the business with the same email)
  * or by email (email_log, direction inbound, their address, after the run
  * started). A failed reply lookup holds the step fail-closed, never a clean
  * pass. A contact who replied is not replayed further: the first send
@@ -142,8 +151,12 @@
  * neither --contact nor --run-id is given, when a --step-index is not a
  * non-negative integer, when --not-before is not an ISO date or
  * --spread-minutes is not a non-negative number, when --not-before or
- * --spread-minutes is given on a drip flow, and when a named run id
- * belongs to another flow. Only finished or parked runs are recovered, never
+ * --spread-minutes is given on a drip flow, when a named run id
+ * belongs to another flow, and when the business stores its data on its
+ * VPS (data_residency_mode = 'vps'): the central reads this script makes
+ * (ai_flows, contacts, email_log, sms_outbound_log) do not see VPS data,
+ * so the script refuses with exit 2 before any read rather than
+ * planning blind. Only finished or parked runs are recovered, never
  * a running run, and never one the owner canceled. Dry-run is the default;
  * --apply writes. NEVER run against production; this is an admin-only
  * recovery path for a named flow and named contacts.
@@ -158,11 +171,12 @@
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --not-before 2026-11-27T09:00:00-07:00 --spread-minutes 30 --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact jane@example.com --allow-email-blind --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --allow-duplicate --apply
+ *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --run-id <uuid> --allow-duplicate-for <runId>:<stepIndex> --allow-duplicate-for <runId>:<stepIndex> --apply
  *
  * Exit codes: 0 planned / applied / dry-run, 1 Supabase error or a partial
  * apply failure, 2 refused (bad env, missing flow, disabled flow, no
- * selector, bad --step-index, bad --not-before, bad --spread-minutes, or no
- * recoverable run).
+ * selector, bad --step-index, bad --not-before, bad --spread-minutes, bad
+ * --allow-duplicate-for, VPS business, or no recoverable run).
  */
 import { pathToFileURL } from "node:url";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -308,6 +322,29 @@ export function parsePacingArgs(argv: string[]): {
 }
 
 /**
+ * Parse the targeted duplicate override: --allow-duplicate-for
+ * <runId>:<stepIndex>, repeatable. Each value names exactly one plan;
+ * the guard releases only those plans, everything else stays held. A
+ * malformed value refuses with exit 2, like a bad --step-index.
+ */
+export function parseAllowDuplicateFor(argv: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of argValues(argv, "allow-duplicate-for")) {
+    const colon = raw.lastIndexOf(":");
+    const runId = colon > 0 ? raw.slice(0, colon) : "";
+    const step = colon > 0 ? raw.slice(colon + 1) : "";
+    if (!runId || !/^\d+$/.test(step)) {
+      throw new CliExit(
+        2,
+        `--allow-duplicate-for must be <runId>:<stepIndex>, got "${raw}".`
+      );
+    }
+    out.add(`${runId}:${Number(step)}`);
+  }
+  return out;
+}
+
+/**
  * Claim times for one apply's recovery runs, in plan order. The claim RPC
  * skips a queued run until its earliest_claim_at, so these times pace the
  * sends without the script sleeping: the first run is claimable at the
@@ -355,6 +392,34 @@ export function dripPacingRefusal(
     `Flow has drip pacing (${interval} minute interval); --not-before and --spread-minutes ` +
     `are refused on a drip flow: a future-stamped recovery run becomes the drip anchor and ` +
     `re-pace pulls it back to now. Apply without pacing flags, one apply at a time.`
+  );
+}
+
+/**
+ * Refuse a business that stores its data on its VPS: ai_flows, contacts,
+ * email_log and sms_outbound_log all live on the box, so the central reads
+ * this script makes would plan blind (a hand-sent text to a VPS tenant is
+ * invisible in central). Returns the refusal message, or null when the
+ * business is in supabase mode (or the mode is unset, which also means
+ * supabase). Throws on a read failure so the caller aborts instead of
+ * planning blind.
+ */
+export async function refuseVpsBusiness(
+  db: SupabaseClient,
+  businessId: string
+): Promise<string | null> {
+  const { data, error } = await db
+    .from("businesses")
+    .select("data_residency_mode")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(`Business read failed: ${error.message}`);
+  const mode = (data as { data_residency_mode?: string | null } | null)?.data_residency_mode ?? "supabase";
+  if (mode !== "vps") return null;
+  return (
+    `Business ${businessId} stores its data on its VPS (data_residency_mode = 'vps'); ` +
+    `the central reads this script makes (ai_flows, contacts, email_log, sms_outbound_log) ` +
+    `do not see VPS data, so this script refuses to run for it. Run the recovery on the VPS instead.`
   );
 }
 
@@ -427,7 +492,7 @@ export async function fetchOutboundTextAt(
   phone: string,
   sinceIso: string,
   excludeRunIds: string[] = []
-): Promise<{ createdAt: string; source: string; body: string } | null> {
+): Promise<{ createdAt: string; source: string; body: string; toE164?: string } | null> {
   const numbers = new Set<string>([phone]);
   const { data: contactData, error: contactsErr } = await db
     .from("contacts")
@@ -445,7 +510,7 @@ export async function fetchOutboundTextAt(
   }
   let query = db
     .from("sms_outbound_log")
-    .select("created_at,source,body,run_id")
+    .select("created_at,source,body,run_id,to_e164")
     .eq("business_id", businessId)
     .in("to_e164", [...numbers])
     .gt("created_at", sinceIso)
@@ -457,10 +522,61 @@ export async function fetchOutboundTextAt(
   const { data, error } = await query.order("created_at", { ascending: false }).limit(1);
   if (error) throw new Error(`Outbound text read failed: ${error.message}`);
   const row = (data ?? [])[0] as
-    | { created_at?: string | null; source?: string | null; body?: string | null }
+    | { created_at?: string | null; source?: string | null; body?: string | null; to_e164?: string | null }
     | undefined;
   if (!row || typeof row.created_at !== "string" || row.created_at.length === 0) return null;
-  return { createdAt: row.created_at, source: row.source ?? "", body: row.body ?? "" };
+  return {
+    createdAt: row.created_at,
+    source: row.source ?? "",
+    body: row.body ?? "",
+    ...(typeof row.to_e164 === "string" && row.to_e164.length > 0
+      ? { toE164: row.to_e164 }
+      : {})
+  };
+}
+
+/**
+ * The phone numbers of every other contact in the business that shares one
+ * email address, case-insensitively, including email:<addr> placeholder
+ * contacts (their customer_e164 is the placeholder, so only E.164 values
+ * are returned). The duplicate guard and the inbound SMS check use this to
+ * cover a contact's sibling numbers: a hand-sent text to the sibling's
+ * number, or a reply from it, is the same person's message. The caller's
+ * own number is the plan phone, so it is excluded here; aliases of the
+ * plan's own contact are found by the caller's phone lookup instead.
+ * Throws on a read failure so the caller can hold the step fail-closed.
+ */
+export async function fetchSiblingContactPhones(
+  db: SupabaseClient,
+  businessId: string,
+  email: string,
+  excludePhone?: string
+): Promise<string[]> {
+  const wanted = email.trim().toLowerCase();
+  if (!wanted) return [];
+  const { data, error } = await db
+    .from("contacts")
+    .select("customer_e164,alias_e164s,email")
+    .eq("business_id", businessId)
+    .ilike("email", escapeLikeLiteral(email.trim()))
+    .limit(10);
+  if (error) throw new Error(`Sibling contact read failed: ${error.message}`);
+  const phones = new Set<string>();
+  for (const row of (data ?? []) as Array<{
+    customer_e164?: string | null;
+    alias_e164s?: string[] | null;
+    email?: string | null;
+  }>) {
+    // Belt-and-braces exact match: the escaped ILIKE is already literal,
+    // but a row for another address must never contribute its numbers.
+    if (typeof row.email !== "string" || row.email.toLowerCase() !== wanted) continue;
+    for (const n of [row.customer_e164, ...(row.alias_e164s ?? [])]) {
+      if (typeof n !== "string" || !/^\+[0-9]{7,15}$/.test(n)) continue;
+      if (n === excludePhone) continue;
+      phones.add(n);
+    }
+  }
+  return [...phones];
 }
 
 /**
@@ -602,15 +718,19 @@ export type InboundReplyHeld = {
 
 export type OutOfBandDuplicateHeld = {
   plan: RecoveryPlan;
-  /** ISO time of the out-of-band send, null when the lookup failed. */
+  /** ISO time of the out-of-band send, null when the lookup failed. For a possible_wrong_number hold it is the sibling's reply time. */
   sentAt: string | null;
-  /** Source of the out-of-band send (the sms_outbound_log / email_log source), "" when the lookup failed. */
+  /** Source of the out-of-band send (the sms_outbound_log / email_log source), "" when the lookup failed or the hold is a wrong-number hold. */
   source: string;
-  /** First 40 characters of the out-of-band message, "" when the lookup failed. */
+  /** First 40 characters of the out-of-band message, "" when the lookup failed or the hold is a wrong-number hold. */
   preview: string;
   /** True when the outbound read itself failed; the step is held fail-closed. */
   checkFailed: boolean;
   error?: string;
+  /** "already_sent_out_of_band" (default) or "possible_wrong_number". */
+  reason?: "already_sent_out_of_band" | "possible_wrong_number";
+  /** The sibling number whose send or reply held the step, when the hold is about a sibling contact. */
+  siblingPhone?: string;
 };
 
 /**
@@ -620,12 +740,20 @@ export type OutOfBandDuplicateHeld = {
  * hand-sent MCP text, an owner text, another flow), excluding the
  * original run's own sends and any earlier recovery's sends. Texts read
  * sms_outbound_log for the phone and its aliases; emails read outbound
- * email_log rows to the address. A step whose contact was already
- * messaged is held as already_sent_out_of_band unless the admin passes
- * --allow-duplicate. A failed outbound read holds the step fail-closed.
- * Other step types (calls, comments) have no outbound message log, so
- * they are never held by this guard. Memoized per run, channel, contact
- * and skip time, so one contact's steps cost one lookup per channel.
+ * email_log rows to the address. The check is by contact, not just by
+ * phone: a text to any sibling number (another contact in the business
+ * with the same email) holds the step too. Separately, when the plan's
+ * number has no send or receive history at all but a sibling contact
+ * with the same email does, the step is held as possible_wrong_number.
+ * A step whose contact was already messaged is held as
+ * already_sent_out_of_band unless the admin passes --allow-duplicate, or
+ * names the plan with a repeatable --allow-duplicate-for
+ * <runId>:<stepIndex>, which releases only that plan. A failed outbound
+ * read holds the step fail-closed. Other step types (calls, comments)
+ * have no outbound message log, so they are never held by this guard.
+ * Memoized per run, channel, contact and skip time, so one contact's
+ * steps cost one lookup per channel; sibling numbers are memoized per
+ * email, and sibling inbound checks per phone and skip time.
  */
 export async function applyOutOfBandDuplicateGuard(
   db: SupabaseClient,
@@ -640,17 +768,28 @@ export async function applyOutOfBandDuplicateGuard(
     excludeRunIdsByOriginal: Map<string, Set<string>>;
     /** Plan out-of-band duplicates anyway. */
     allowDuplicate?: boolean;
+    /** Plan keys "<originalRunId>:<stepIndex>" released from the guard, one plan at a time; the global --allow-duplicate still releases everything. */
+    allowDuplicateFor?: Set<string>;
   }
 ): Promise<{ plans: RecoveryPlan[]; held: OutOfBandDuplicateHeld[] }> {
   if (opts.allowDuplicate) return { plans, held: [] };
   const kept: RecoveryPlan[] = [];
   const held: OutOfBandDuplicateHeld[] = [];
-  const textCache = new Map<string, { createdAt: string; source: string; body: string } | null>();
+  const textCache = new Map<string, { createdAt: string; source: string; body: string; toE164?: string } | null>();
   const emailCache = new Map<string, { createdAt: string; source: string; preview: string } | null>();
+  const siblingCache = new Map<string, string[]>();
+  const inboundCache = new Map<string, string | null>();
+  const allowDuplicateFor = opts.allowDuplicateFor ?? new Set<string>();
   for (const plan of plans) {
     const isText = SMS_STEP_TYPES.has(plan.step.type);
     const isEmail = EMAIL_STEP_TYPES.has(plan.step.type);
     if (!isText && !isEmail) {
+      kept.push(plan);
+      continue;
+    }
+    // A targeted override releases only this plan; every other plan is
+    // still guarded, and the global --allow-duplicate still releases all.
+    if (allowDuplicateFor.has(inboundReplyGuardPlanKey(plan.originalRunId, plan.step.index))) {
       kept.push(plan);
       continue;
     }
@@ -673,7 +812,7 @@ export async function applyOutOfBandDuplicateGuard(
     try {
       if (isText && plan.contact.phone) {
         const cacheKey = `${plan.originalRunId}|${plan.contact.phone}|${since}`;
-        let sent: { createdAt: string; source: string; body: string } | null;
+        let sent: { createdAt: string; source: string; body: string; toE164?: string } | null;
         if (textCache.has(cacheKey)) {
           sent = textCache.get(cacheKey) ?? null;
         } else {
@@ -689,6 +828,75 @@ export async function applyOutOfBandDuplicateGuard(
             checkFailed: false
           });
           continue;
+        }
+        // By contact, not just by phone: a text to a sibling number (any
+        // contact in the business with the same email) is the same
+        // contact already messaged. The sibling's number is named in the
+        // hold, so the admin can see which number got the text.
+        const siblings = await siblingPhonesForPlan(db, businessId, plan, siblingCache);
+        let siblingHeld = false;
+        for (const siblingPhone of siblings) {
+          const siblingCacheKey = `${plan.originalRunId}|${siblingPhone}|${since}`;
+          let siblingSent: { createdAt: string; source: string; body: string; toE164?: string } | null;
+          if (textCache.has(siblingCacheKey)) {
+            siblingSent = textCache.get(siblingCacheKey) ?? null;
+          } else {
+            siblingSent = await fetchOutboundTextAt(db, businessId, siblingPhone, since, excludeList);
+            textCache.set(siblingCacheKey, siblingSent);
+          }
+          if (siblingSent) {
+            held.push({
+              plan,
+              sentAt: siblingSent.createdAt,
+              source: siblingSent.source,
+              preview: siblingSent.body.slice(0, 40),
+              checkFailed: false,
+              siblingPhone: siblingSent.toE164 ?? siblingPhone
+            });
+            siblingHeld = true;
+            break;
+          }
+        }
+        if (siblingHeld) continue;
+        if (siblings.length > 0) {
+          // Possible wrong number: the plan's number has no send or
+          // receive history at all, but a sibling contact with the same
+          // email does. The number may be a mistyped import; hold it
+          // rather than texting a number nobody has ever used.
+          const planInboundKey = `${plan.contact.phone}|${since}`;
+          let planInbound: string | null;
+          if (inboundCache.has(planInboundKey)) {
+            planInbound = inboundCache.get(planInboundKey) ?? null;
+          } else {
+            planInbound = await fetchInboundReplyAt(db, businessId, plan.contact.phone, since);
+            inboundCache.set(planInboundKey, planInbound);
+          }
+          if (!planInbound) {
+            for (const siblingPhone of siblings) {
+              const siblingInboundKey = `${siblingPhone}|${since}`;
+              let siblingInbound: string | null;
+              if (inboundCache.has(siblingInboundKey)) {
+                siblingInbound = inboundCache.get(siblingInboundKey) ?? null;
+              } else {
+                siblingInbound = await fetchInboundReplyAt(db, businessId, siblingPhone, since);
+                inboundCache.set(siblingInboundKey, siblingInbound);
+              }
+              if (siblingInbound) {
+                held.push({
+                  plan,
+                  sentAt: siblingInbound,
+                  source: "",
+                  preview: "",
+                  checkFailed: false,
+                  reason: "possible_wrong_number",
+                  siblingPhone
+                });
+                siblingHeld = true;
+                break;
+              }
+            }
+            if (siblingHeld) continue;
+          }
         }
       }
       if (isEmail && plan.contact.email) {
@@ -726,6 +934,26 @@ export async function applyOutOfBandDuplicateGuard(
   return { plans: kept, held };
 }
 
+/**
+ * Sibling numbers for one plan's contact, memoized per email: the numbers
+ * of every other contact in the business with the same email. Empty when
+ * the plan has no email. The caller excludes the plan's own phone.
+ */
+async function siblingPhonesForPlan(
+  db: SupabaseClient,
+  businessId: string,
+  plan: RecoveryPlan,
+  cache: Map<string, string[]>
+): Promise<string[]> {
+  const email = plan.contact.email.trim().toLowerCase();
+  if (!email) return [];
+  const cached = cache.get(email);
+  if (cached !== undefined) return cached;
+  const phones = await fetchSiblingContactPhones(db, businessId, plan.contact.email, plan.contact.phone);
+  cache.set(email, phones);
+  return phones;
+}
+
 /** Result of checking one owner's mailbox for a reply from one sender. */
 export type ConnectionReplyCheck =
   | { found: true; receivedAt?: string }
@@ -746,11 +974,15 @@ export type FetchConnectionReply = (args: {
  * and Outlook readers on the step's own connection, filtered to the
  * contact's address, after the run started. The import is dynamic so
  * unit tests that inject a mock never load email-fetch and its Next.js
- * graph. A missing or non-email connection maps to { missing: true };
- * any other provider error is rethrown so the caller holds fail-closed.
- * The reader scans at most 25 messages after the run started, so a
- * reply buried under more than 25 newer messages in a busy mailbox can
- * be missed; the text and email log checks still catch visible replies.
+ * graph. Only a missing connection or a non-email connection maps to
+ * { missing: true }; a token or proxy failure (email_not_connected)
+ * throws and is held, even with --allow-email-blind, because the mailbox
+ * may hold a reply the script cannot see. An inconclusive scan (the
+ * 25-message cap was hit with no match) also throws: the reply status
+ * is unknown, never a clean miss. The reader scans at most 25 messages
+ * after the run started, so a reply buried under more than 25 newer
+ * messages in a busy mailbox can be missed; the text and email log
+ * checks still catch visible replies.
  */
 export async function fetchConnectionReply(args: {
   db: SupabaseClient;
@@ -778,16 +1010,19 @@ export async function fetchConnectionReply(args: {
     );
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (
-      message === "connection_not_found" ||
-      message === "not_email_connection" ||
-      message === "email_not_connected"
-    ) {
+    if (message === "connection_not_found" || message === "not_email_connection") {
       return { missing: true };
     }
     throw e;
   }
-  if (!result.found) return { found: false };
+  if (!result.found) {
+    if (result.unknown) {
+      throw new Error(
+        "mailbox reply check inconclusive: the 25-message scan reached its cap without a match, so a reply may be buried under newer mail"
+      );
+    }
+    return { found: false };
+  }
   return { found: true, ...(result.receivedAt ? { receivedAt: result.receivedAt } : {}) };
 }
 
@@ -911,6 +1146,10 @@ export async function applyInboundReplyGuard(
   const fetchReply = opts.fetchConnectionReply ?? fetchConnectionReply;
   const connectionReplyCache = new Map<string, ConnectionReplyCheck>();
   let emailBlind = false;
+  // Sibling numbers per email, memoized: a reply from a sibling number
+  // (another contact in the business with the same email) is the same
+  // contact replying, so it holds a guarded step too.
+  const siblingCache = new Map<string, string[]>();
 
   for (const plan of plans) {
     const isFirstInApply = !seenForRun.has(plan.originalRunId);
@@ -1004,6 +1243,26 @@ export async function applyInboundReplyGuard(
           held.push({ plan, replyAt, checkFailed: false });
           continue;
         }
+        // A reply from a sibling number is the same contact replying:
+        // check every contact in the business with the same email.
+        const siblings = await siblingPhonesForPlan(db, businessId, plan, siblingCache);
+        let siblingReplied = false;
+        for (const siblingPhone of siblings) {
+          const siblingCacheKey = `${siblingPhone}|${since}`;
+          let siblingReply: string | null;
+          if (replyCache.has(siblingCacheKey)) {
+            siblingReply = replyCache.get(siblingCacheKey) ?? null;
+          } else {
+            siblingReply = await fetchInboundReplyAt(db, businessId, siblingPhone, since);
+            replyCache.set(siblingCacheKey, siblingReply);
+          }
+          if (siblingReply) {
+            held.push({ plan, replyAt: siblingReply, checkFailed: false });
+            siblingReplied = true;
+            break;
+          }
+        }
+        if (siblingReplied) continue;
       }
       if (plan.contact.email) {
         const emailKey = `${plan.contact.email.toLowerCase()}|${since}`;
@@ -1306,6 +1565,7 @@ async function run(argv: string[]): Promise<number> {
   const allowMultiStep = argv.includes("--allow-multi-step");
   const allowEmailBlind = argv.includes("--allow-email-blind");
   const allowDuplicate = argv.includes("--allow-duplicate");
+  const allowDuplicateFor = parseAllowDuplicateFor(argv);
   const pacing = parsePacingArgs(argv);
   const flowId = argValue(argv, "flow-id", "");
   const contacts = argValues(argv, "contact");
@@ -1375,6 +1635,21 @@ async function run(argv: string[]): Promise<number> {
     return 2;
   }
   const businessId = flow.business_id;
+
+  // A VPS business is refused before any read: once a tenant reaches VPS
+  // mode, ai_flows, contacts, email_log and sms_outbound_log all move to
+  // the box, so the central reads below would plan blind.
+  let vpsRefusal: string | null;
+  try {
+    vpsRefusal = await refuseVpsBusiness(db, businessId);
+  } catch (e) {
+    console.error(`Business read failed: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+  if (vpsRefusal) {
+    console.error(vpsRefusal);
+    return 2;
+  }
 
   // Sender identity, resolved with the same logic the worker uses (shared
   // resolver, so the dry run can never print a number the sends will not
@@ -1648,14 +1923,19 @@ async function run(argv: string[]): Promise<number> {
     skipCreatedAt,
     runCreatedAt,
     excludeRunIdsByOriginal,
-    allowDuplicate
+    allowDuplicate,
+    allowDuplicateFor
   });
   plans = duplicated.plans;
   const duplicateHeld = duplicated.held;
   for (const held of duplicateHeld) {
     skipped.push({
       runId: held.plan.originalRunId,
-      reason: held.checkFailed ? "reply_check_failed" : "already_sent_out_of_band",
+      reason: held.checkFailed
+        ? "reply_check_failed"
+        : held.reason === "possible_wrong_number"
+          ? "possible_wrong_number"
+          : "already_sent_out_of_band",
       stepIndex: held.plan.step.index
     });
   }
@@ -1773,9 +2053,13 @@ async function run(argv: string[]): Promise<number> {
       console.log(
         `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: the outbound-duplicate check failed (${held.error}); not replayed.`
       );
+    } else if (held.reason === "possible_wrong_number") {
+      console.log(
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: possible wrong number: the plan's number has no send or receive history, but sibling contact ${held.siblingPhone} (same email) replied at ${held.sentAt}; not replayed.`
+      );
     } else {
       console.log(
-        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: already sent out of band at ${held.sentAt} via ${held.source} ("${held.preview}"); not replayed unless --allow-duplicate is passed.`
+        `Held run ${held.plan.originalRunId} step ${held.plan.step.index}: already sent out of band at ${held.sentAt} via ${held.source} ("${held.preview}")${held.siblingPhone ? ` to sibling ${held.siblingPhone}` : ""}; not replayed unless --allow-duplicate is passed.`
       );
     }
   }

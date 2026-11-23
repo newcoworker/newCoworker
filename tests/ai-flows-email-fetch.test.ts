@@ -130,7 +130,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
       const endpoint = req.endpoint;
       if (endpoint.includes("/messages?")) {
-        return { data: { messages: [{ id: "m1" }, { id: "m2" }, { id: "skip" }] } } as never;
+        return { data: { messages: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] } } as never;
       }
       if (endpoint.includes("/messages/m1")) {
         return {
@@ -160,7 +160,18 @@ describe("findMatchingInboundEmail: Gmail", () => {
           }
         } as never;
       }
-      return null as never; // "skip" id → res null → continue branch
+      // A valid non-matching message: a failed per-message fetch throws
+      // now, so a skipped id can no longer stand in for a non-match.
+      return {
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "other@zillow.com" }],
+            mimeType: "text/plain",
+            body: { data: b64url("unrelated") }
+          },
+          internalDate: "1719400000001"
+        }
+      } as never;
     }) as never);
 
     const r = await findMatchingInboundEmail(
@@ -236,6 +247,99 @@ describe("findMatchingInboundEmail: Gmail", () => {
       findMatchingInboundEmail({ businessId: BIZ, connectionId: CONN, lookbackMinutes: 30 }, DB)
     ).rejects.toThrow("email_not_connected");
   });
+
+  /** The Gmail list query, decoded: `from:<addr> after:<t>` with no in:inbox. */
+  function gmailQuery(endpoint: string): string {
+    return decodeURIComponent(endpoint.split("q=")[1] ?? "");
+  }
+
+  it("filters by sender on the provider side, with no in:inbox, so a reply outside the inbox is found", async () => {
+    let listEndpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      const endpoint = req.endpoint;
+      if (endpoint.includes("/messages?")) {
+        listEndpoint = endpoint;
+        return { data: { messages: [{ id: "m1" }] } } as never;
+      }
+      return {
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "platform-support@homelight.com" }],
+            mimeType: "text/plain",
+            body: { data: b64url("Javier details") }
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
+    expect(gmailQuery(listEndpoint)).toContain("from:platform-support@homelight.com");
+    expect(gmailQuery(listEndpoint)).not.toContain("in:inbox");
+  });
+
+  it("does not add a from: filter for a bare domain, which cannot be expressed provider-side", async () => {
+    let listEndpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      const endpoint = req.endpoint;
+      if (endpoint.includes("/messages?")) {
+        listEndpoint = endpoint;
+        return { data: { messages: [] } } as never;
+      }
+      return null as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toEqual({ found: false });
+    expect(gmailQuery(listEndpoint)).not.toContain("from:");
+    expect(gmailQuery(listEndpoint)).toContain("after:");
+  });
+
+  it("returns found:false with unknown:true when the 25-message cap is hit with no match", async () => {
+    const ids = Array.from({ length: 25 }, (_, i) => ({ id: `m${i}` }));
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      const endpoint = req.endpoint;
+      if (endpoint.includes("/messages?")) return { data: { messages: ids } } as never;
+      return {
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "other@zillow.com" }],
+            mimeType: "text/plain",
+            body: { data: b64url("unrelated") }
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toEqual({ found: false, unknown: true });
+  });
+
+  it("throws when a per-message fetch fails instead of skipping it", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      const endpoint = req.endpoint;
+      if (endpoint.includes("/messages?")) return { data: { messages: [{ id: "m1" }] } } as never;
+      return null as never;
+    }) as never);
+
+    await expect(
+      findMatchingInboundEmail(
+        { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+        DB
+      )
+    ).rejects.toThrow("email_not_connected");
+  });
 });
 
 describe("findMatchingInboundEmail: Microsoft", () => {
@@ -294,5 +398,81 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     await expect(
       findMatchingInboundEmail({ businessId: BIZ, connectionId: CONN, lookbackMinutes: 30 }, DB)
     ).rejects.toThrow("email_not_connected");
+  });
+
+  /** The Graph $filter, decoded from the endpoint. */
+  function graphFilter(endpoint: string): string {
+    return decodeURIComponent(endpoint.split("$filter=")[1]?.split("&$orderby")[0] ?? "");
+  }
+
+  it("reads /me/messages across all folders with a server-side sender filter, so a filed-away reply is found", async () => {
+    let endpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      endpoint = req.endpoint;
+      return {
+        data: {
+          value: [
+            {
+              id: "g1",
+              subject: "Re: Black Friday",
+              from: { emailAddress: { address: "platform-support@homelight.com" } },
+              body: { contentType: "text", content: "Javier details" },
+              receivedDateTime: "2026-06-26T11:00:00Z"
+            }
+          ]
+        }
+      } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toEqual({
+      found: true,
+      subject: "Re: Black Friday",
+      from: "platform-support@homelight.com",
+      bodyText: "Javier details",
+      receivedAt: "2026-06-26T11:00:00Z"
+    });
+    expect(endpoint.startsWith("/v1.0/me/messages?")).toBe(true);
+    expect(endpoint).not.toContain("mailFolders/inbox");
+    expect(graphFilter(endpoint)).toContain(
+      "from/emailAddress/address eq 'platform-support@homelight.com'"
+    );
+  });
+
+  it("does not add a sender filter for a bare domain, which cannot be expressed provider-side", async () => {
+    let endpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      endpoint = req.endpoint;
+      return { data: { value: [] } } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toEqual({ found: false });
+    expect(endpoint.startsWith("/v1.0/me/messages?")).toBe(true);
+    expect(graphFilter(endpoint)).not.toContain("from/emailAddress/address eq");
+    expect(graphFilter(endpoint)).toContain("receivedDateTime ge ");
+  });
+
+  it("returns found:false with unknown:true when the 25-message cap is hit with no match", async () => {
+    const value = Array.from({ length: 25 }, (_, i) => ({
+      id: `g${i}`,
+      subject: "unrelated",
+      from: { emailAddress: { address: "other@zillow.com" } },
+      body: { contentType: "text", content: "unrelated" },
+      receivedDateTime: "2026-06-26T11:00:00Z"
+    }));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      DB
+    );
+    expect(r).toEqual({ found: false, unknown: true });
   });
 });

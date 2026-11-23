@@ -43,7 +43,19 @@ export type EmailFetchQuery = {
 
 export type EmailFetchResult =
   | { found: true; subject: string; from: string; bodyText: string; receivedAt?: string }
-  | { found: false };
+  | { found: false; unknown?: boolean };
+
+/**
+ * A fromContains that is a full address filters on the provider side
+ * (Gmail `from:` / Graph `from/emailAddress/address eq`); a bare name or
+ * domain substring cannot be expressed as a provider filter, so it stays a
+ * client-side substring match in pickBestMatch. The reply check always
+ * passes a full address, so it always filters provider-side.
+ */
+function providerFromAddress(fromContains: string): string {
+  const from = fromContains.trim();
+  return from.includes("@") ? from : "";
+}
 
 type MailboxLink = { connectionId: string; providerConfigKey: string };
 
@@ -76,12 +88,26 @@ export function pickBestMatch(
   return best;
 }
 
+/**
+ * Read the most recent messages after a moment from one Gmail mailbox.
+ * The search is `from:<addr> after:<t>` when the caller filters by a full
+ * address, and just `after:<t>` otherwise; there is deliberately no
+ * `in:inbox`, so a reply the owner archived (or that landed outside the
+ * inbox) is still found. Returns whether the 25-message cap was hit: with
+ * the cap hit and no match, the caller cannot tell a miss from a reply
+ * buried under newer mail, so the result is unknown, not a clean miss.
+ * A failed per-message fetch throws instead of being skipped, so a
+ * half-read mailbox never reports a clean miss.
+ */
 async function readGmailInbox(
   businessId: string,
   link: MailboxLink,
-  sinceMs: number
-): Promise<InboundEmailMessage[]> {
-  const q = encodeURIComponent(`in:inbox after:${Math.floor(sinceMs / 1000)}`);
+  sinceMs: number,
+  fromContains: string
+): Promise<{ messages: InboundEmailMessage[]; capped: boolean }> {
+  const from = providerFromAddress(fromContains);
+  const query = `${from ? `from:${from} ` : ""}after:${Math.floor(sinceMs / 1000)}`;
+  const q = encodeURIComponent(query);
   const page = await workspaceProxyForBusiness(businessId, link, {
     endpoint: `/gmail/v1/users/me/messages?maxResults=${EMAIL_FETCH_MAX_MESSAGES}&q=${q}`,
     method: "GET"
@@ -98,7 +124,7 @@ async function readGmailInbox(
       endpoint: `/gmail/v1/users/me/messages/${id}?format=full`,
       method: "GET"
     });
-    if (!res) continue;
+    if (!res) throw new Error("email_not_connected");
     const msg = res.data as {
       payload?: (Parameters<typeof gmailBodyText>[0]) & { headers?: Array<{ name?: string; value?: string }> };
       internalDate?: string;
@@ -116,7 +142,7 @@ async function readGmailInbox(
           : undefined
     });
   }
-  return out;
+  return { messages: out, capped: ids.length >= EMAIL_FETCH_MAX_MESSAGES };
 }
 
 type GraphMessage = {
@@ -127,24 +153,37 @@ type GraphMessage = {
   receivedDateTime?: string;
 };
 
+/**
+ * Read the most recent messages after a moment from one Outlook mailbox.
+ * The read is across ALL folders (`/me/messages`, not the inbox folder),
+ * so a reply the owner filed away is still found, and the sender filter
+ * is server-side (`from/emailAddress/address eq`) when the caller filters
+ * by a full address. Returns whether the 25-message cap was hit: with the
+ * cap hit and no match, the result is unknown, not a clean miss.
+ */
 async function readMicrosoftInbox(
   businessId: string,
   link: MailboxLink,
-  sinceMs: number
-): Promise<InboundEmailMessage[]> {
+  sinceMs: number,
+  fromContains: string
+): Promise<{ messages: InboundEmailMessage[]; capped: boolean }> {
   const sinceIso = new Date(sinceMs).toISOString();
+  const from = providerFromAddress(fromContains);
+  const filter = from
+    ? `from/emailAddress/address eq '${from.replace(/'/g, "''")}' and receivedDateTime ge ${sinceIso}`
+    : `receivedDateTime ge ${sinceIso}`;
   const params =
-    `$filter=${encodeURIComponent(`receivedDateTime ge ${sinceIso}`)}` +
+    `$filter=${encodeURIComponent(filter)}` +
     `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
     `&$top=${EMAIL_FETCH_MAX_MESSAGES}` +
     `&$select=id,subject,from,body,receivedDateTime`;
   const res = await workspaceProxyForBusiness(businessId, link, {
-    endpoint: `/v1.0/me/mailFolders/inbox/messages?${params}`,
+    endpoint: `/v1.0/me/messages?${params}`,
     method: "GET"
   });
   if (!res) throw new Error("email_not_connected");
   const d = res.data as { value?: GraphMessage[] };
-  return (d?.value ?? [])
+  const messages = (d?.value ?? [])
     .filter((r): r is GraphMessage & { id: string } => typeof r.id === "string")
     .map((r) => ({
       id: r.id,
@@ -156,13 +195,17 @@ async function readMicrosoftInbox(
           : (r.body?.content ?? ""),
       receivedAt: r.receivedDateTime
     }));
+  return { messages, capped: messages.length >= EMAIL_FETCH_MAX_MESSAGES };
 }
 
 /**
  * Read the connected mailbox and return the best-matching recent inbound
- * message, or `{ found: false }` on no match. Throws when the connection is
- * missing / not an email connection (permanent: the worker maps to step fail)
- * or the provider read errors (transient: the worker retries).
+ * message, or `{ found: false }` on no match. When the 25-message cap was
+ * hit with no match, the result is `{ found: false, unknown: true }`: a
+ * reply may be buried under newer mail, so the caller must treat it as
+ * unknown, not a clean miss. Throws when the connection is missing / not
+ * an email connection (permanent: the worker maps to step fail) or the
+ * provider read errors (transient: the worker retries).
  */
 export async function findMatchingInboundEmail(
   query: EmailFetchQuery,
@@ -179,12 +222,13 @@ export async function findMatchingInboundEmail(
     providerConfigKey: conn.provider_config_key
   };
   const sinceMs = Date.now() - query.lookbackMinutes * 60_000;
-  const messages =
+  const fromContains = query.fromContains ?? "";
+  const { messages, capped } =
     providerFromKey(conn.provider_config_key) === "google"
-      ? await readGmailInbox(query.businessId, link, sinceMs)
-      : await readMicrosoftInbox(query.businessId, link, sinceMs);
-  const best = pickBestMatch(messages, query.fromContains ?? "", query.bodyContains ?? []);
-  if (!best) return { found: false };
+      ? await readGmailInbox(query.businessId, link, sinceMs, fromContains)
+      : await readMicrosoftInbox(query.businessId, link, sinceMs, fromContains);
+  const best = pickBestMatch(messages, fromContains, query.bodyContains ?? []);
+  if (!best) return capped ? { found: false, unknown: true } : { found: false };
   return {
     found: true,
     subject: best.subject,

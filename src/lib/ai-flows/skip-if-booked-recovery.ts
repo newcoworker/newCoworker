@@ -109,6 +109,7 @@ export type RecoverySkipReason =
   | "inbound_reply_after_run_start"
   | "email_reply_not_visible"
   | "already_sent_out_of_band"
+  | "possible_wrong_number"
   | "reply_check_failed";
 
 /** Finished runs are recovered; their step rows are final. */
