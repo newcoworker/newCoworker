@@ -170,6 +170,43 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(result).toEqual({ ok: false, error: "generation_failed" });
   });
 
+  it("round 6: passes the abort signal to the model call", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const controller = new AbortController();
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate, signal: controller.signal }
+    );
+    expect(result.ok).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.mock.calls[0]?.[0].signal).toBe(controller.signal);
+  });
+
+  it("round 6: an aborted model call fails closed as generation_failed", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const controller = new AbortController();
+    controller.abort();
+    const generate = vi
+      .fn()
+      .mockRejectedValue(new DOMException("The operation was aborted", "AbortError"));
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate, signal: controller.signal }
+    );
+    expect(result).toEqual({ ok: false, error: "generation_failed" });
+    expect(generate.mock.calls[0]?.[0].signal).toBe(controller.signal);
+  });
+
   it("fails closed when the model call throws a non-Error", async () => {
     process.env.GOOGLE_API_KEY = "test-key";
     const generate = vi.fn().mockRejectedValue("plain string failure");
@@ -356,6 +393,89 @@ describe("knowledge-contradiction policy detection", () => {
     expect(conflicts[0]?.alertable).toBe(true);
   });
 
+  it("round 6: flags 'non' as an unhyphenated prefix or a standalone word", () => {
+    for (const second of ["nonrefundable", "non refundable"] as const) {
+      const conflicts = detectPolicyConflicts([
+        policyFact({ kind: "refund", statement: "refundable" }),
+        policyFact({
+          kind: "refund",
+          statement: second,
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ]);
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.alertable).toBe(true);
+    }
+  });
+
+  it("round 6: flags an 'un' prefix flip only when the remainder matches", () => {
+    for (const [first, second] of [
+      ["refundable", "unrefundable"],
+      ["unrefundable", "refundable"],
+      ["limited", "unlimited"],
+      // The longer claim holds the shorter one: the flip is found on
+      // the second side of the substring check, not the first. The
+      // longer claim must come first, so it is the anchor and the
+      // shorter claim is compared against it.
+      ["unrefundable within 30 days", "refundable"]
+    ] as const) {
+      const conflicts = detectPolicyConflicts([
+        policyFact({ kind: "refund", statement: first }),
+        policyFact({
+          kind: "refund",
+          statement: second,
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ]);
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.alertable).toBe(true);
+    }
+  });
+
+  it("round 6: 'un' words that are not negations never flip a claim", () => {
+    for (const [first, second] of [
+      ["until Friday", "until Friday"],
+      ["under 18", "under 18"],
+      ["unlimited", "unlimited"],
+      ["unlimited visits", "unlimited visits"]
+    ] as const) {
+      const conflicts = detectPolicyConflicts([
+        policyFact({ kind: "refund", statement: first }),
+        policyFact({
+          kind: "refund",
+          statement: second,
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ]);
+      expect(conflicts).toHaveLength(0);
+    }
+  });
+
+  it("round 6: an 'un' word whose remainder does not match is a different claim, not a flip", () => {
+    // "unavailable" starts with "un" but its remainder "available"
+    // is not in the other claim, so it never flips. The two claims
+    // still disagree (they state different things), just not by
+    // polarity: neither is a substring of the other.
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "unavailable" }),
+      policyFact({
+        kind: "refund",
+        statement: "refundable",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.alertable).toBe(true);
+  });
+
   it("does not flag an added promo qualifier as a disagreement", () => {
     const conflicts = detectPolicyConflicts([
       policyFact({ kind: "promo", statement: "20% off" }),
@@ -505,6 +625,8 @@ describe("knowledge-contradiction policy scan gate", () => {
       insert,
       updateValues: vi.fn().mockResolvedValue(undefined),
       markAlerted: vi.fn().mockResolvedValue(undefined),
+      claimDispatched: vi.fn().mockResolvedValue(true),
+      releaseDispatched: vi.fn().mockResolvedValue(undefined),
       dispatch,
       scheduleVault: vi.fn(),
       extractPolicies: vi.fn().mockResolvedValue({ ok: true, facts: [] }),

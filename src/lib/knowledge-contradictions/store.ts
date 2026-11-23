@@ -298,22 +298,50 @@ export async function markConflictAlerted(
 }
 
 /**
- * Record that the owner alert dispatch returned for this conflict.
- * The sibling of markConflictAlerted: alerted_at says the stamp
- * landed, dispatched_at says the message left. The scan sets this as
- * soon as dispatch returns, so a later stamp failure cannot cause a
- * second dispatch of the same alert.
+ * Atomically claim the right to send this conflict's owner alert:
+ * set dispatched_at only when both stamps are still null, and
+ * report whether exactly one row was claimed. The scan sends only
+ * when this returns true, so a second run (or a second sweep
+ * overlapping the first) cannot send the same alert twice, even if
+ * the first run is killed between the claim and the send. A lost
+ * claim (false) means another run claimed it, or it already
+ * alerted: the caller sends nothing.
  */
-export async function markConflictDispatched(
+export async function claimConflictDispatch(
+  conflictId: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({ dispatched_at: now, updated_at: now })
+    .eq("id", conflictId)
+    .is("dispatched_at", null)
+    .is("alerted_at", null)
+    .select();
+  if (error) throw new Error(`claimConflictDispatch: ${error.message}`);
+  return (data ?? []).length === 1;
+}
+
+/**
+ * Release a claim taken by claimConflictDispatch after the send
+ * failed, so the next sweep retries the dispatch itself. Only
+ * releases when alerted_at is still null: a successful send stamps
+ * alerted_at right after, and a released claim must never clear a
+ * row that already alerted.
+ */
+export async function releaseConflictDispatch(
   conflictId: string,
   client?: SupabaseClient
 ): Promise<void> {
   const db = client ?? (await createSupabaseServiceClient());
   const { error } = await db
     .from("knowledge_conflicts")
-    .update({ dispatched_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-    .eq("id", conflictId);
-  if (error) throw new Error(`markConflictDispatched: ${error.message}`);
+    .update({ dispatched_at: null, updated_at: new Date().toISOString() })
+    .eq("id", conflictId)
+    .is("alerted_at", null);
+  if (error) throw new Error(`releaseConflictDispatch: ${error.message}`);
 }
 
 export async function markConflictResolved(

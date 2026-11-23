@@ -11,15 +11,20 @@
  *
  * Dedupe is by pairwise value agreement (see store.findMatchingConflict):
  * a still-open conflict is never re-asked, and a settled one is never
- * re-created for the same values. An alert whose dispatch never landed
- * is retried on the next scan inside a 7-day re-dispatch window (see
- * shouldRetryAlert); a dispatch that landed is never sent again, even
- * when its stamp threw, the retry only re-stamps it (see dispatched_at
- * in store.ts). The vault re-syncs as soon as a conflict is stored, so
- * a failure later in the run cannot leave the vault quoting a disputed
- * value. The fleet sweep runs in bounded-concurrency batches under a
- * time budget and resumes where it stopped instead of silently timing
- * out (see scanAllBusinesses).
+ * re-created for the same values. An alert is claimed before it is sent
+ * (see alertConflict): the scan atomically stamps dispatched_at only
+ * when both stamps are still null, sends only when exactly one row was
+ * claimed, and releases the claim when the send fails, so a second run
+ * (or a second sweep overlapping the first) cannot send the same alert
+ * twice, even if the first run is killed between the claim and the
+ * send. An alert whose dispatch landed is retried on the next scan
+ * inside a 7-day re-dispatch window (see shouldRetryAlert); a dispatch
+ * that landed is never sent again, the retry only re-stamps it (see
+ * dispatched_at in store.ts). The vault re-syncs as soon as a conflict
+ * is stored, so a failure later in the run cannot leave the vault
+ * quoting a disputed value. The fleet sweep runs in bounded-concurrency
+ * batches under a time budget and resumes where it stopped instead of
+ * silently timing out (see scanAllBusinesses).
  * Policy and offer disagreements (refunds, cancellation, guarantees,
  * promos) are extracted by the model (see policy.ts) and only reach
  * an owner at high confidence; lower-confidence detections are
@@ -55,12 +60,13 @@ import {
   type PolicySource
 } from "./policy";
 import {
+  claimConflictDispatch,
   conflictNeedsValueUpdate,
   findMatchingConflict,
   insertConflict,
   listResolvedConflicts,
   markConflictAlerted,
-  markConflictDispatched,
+  releaseConflictDispatch,
   updateConflictValues,
   type KnowledgeConflictRow
 } from "./store";
@@ -83,6 +89,28 @@ const OUTBOUND_WINDOW_DAYS = 14;
  * a new value the owner has not seen), so the cap does not apply to it.
  */
 export const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
+
+/**
+ * Per-tenant bound on the policy-extraction model call (fix 4). The
+ * model call had no timeout: one hung tenant could eat the whole
+ * sweep and the route would be killed at its 150s cap, writing no
+ * cron_sweep_runs row, so the next run rescanned the head and starved
+ * the tail. A tenant whose extraction aborts returns
+ * generation_failed and the deterministic scan still runs, so the
+ * abort costs one tenant's policy facts, never the sweep.
+ */
+export const POLICY_EXTRACT_TIMEOUT_MS = 30_000;
+
+/** The route's maxDuration (see the sweep route): the sweep must finish inside this. */
+export const SWEEP_ROUTE_CAP_MS = 150_000;
+
+/**
+ * Worst-case batch reserve (fix 4): one bounded model call plus the
+ * reads, the response, and the cron_sweep_runs row. A batch starts
+ * only when this much time still fits under the route cap, so a run
+ * that stops early still writes its resume row.
+ */
+export const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
 
 /**
  * Whether an open, never-alerted row still needs an alert attempt.
@@ -269,12 +297,23 @@ type ScanBusinessDeps = {
   insert?: typeof insertConflict;
   updateValues?: typeof updateConflictValues;
   markAlerted?: typeof markConflictAlerted;
-  /** Sibling dispatched stamp (tests); production stamps dispatched_at. */
-  markDispatched?: typeof markConflictDispatched;
+  /**
+   * The atomic dispatch claim (tests); production claims dispatched_at
+   * only when both stamps are still null. Replaces the old
+   * markDispatched stamp: the claim is the send gate, not a record
+   * written after the fact.
+   */
+  claimDispatched?: typeof claimConflictDispatch;
+  /** Releases a claim after a failed send (tests); production clears dispatched_at. */
+  releaseDispatched?: typeof releaseConflictDispatch;
   dispatch?: typeof dispatchUrgentNotification;
   scheduleVault?: typeof scheduleVaultSync;
   /** Injectable policy extraction (tests); production runs the model. */
-  extractPolicies?: (businessId: string, sources: PolicySource[]) => Promise<PolicyExtractResult>;
+  extractPolicies?: (
+    businessId: string,
+    sources: PolicySource[],
+    opts?: { signal?: AbortSignal }
+  ) => Promise<PolicyExtractResult>;
   now?: () => Date;
 };
 
@@ -309,7 +348,8 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     insert: deps.insert ?? insertConflict,
     updateValues: deps.updateValues ?? updateConflictValues,
     markAlerted: deps.markAlerted ?? markConflictAlerted,
-    markDispatched: deps.markDispatched ?? markConflictDispatched,
+    claimDispatched: deps.claimDispatched ?? claimConflictDispatch,
+    releaseDispatched: deps.releaseDispatched ?? releaseConflictDispatch,
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
     extractPolicies: deps.extractPolicies ?? extractPolicyFacts,
@@ -463,31 +503,33 @@ function conflictRehashesResolved(
 }
 
 /**
- * Dispatch and stamp are separate steps (round 5), with exact
- * semantics the old combined helper hid. Two stamps, one rule:
- * after a dispatch succeeds, never dispatch again.
+ * Claim, then send (round 6). The dispatch is gated by an atomic
+ * claim on the row, so two runs can never send the same alert:
  *
- *   - A failed dispatch never marks alerted or dispatched. Neither
- *     stamp runs, so both stay null and the next scan retries the
- *     dispatch itself (inside the re-dispatch window; see
- *     shouldRetryAlert).
- *   - A dispatch that returned records dispatched_at as soon as it
- *     returns, before the alert stamp runs. The next scan then sees
- *     dispatched_at set and retries ONLY the stamp (markAlerted), it
- *     never dispatches again. The owner gets one message per alert,
- *     even when the stamp keeps throwing.
- *   - A failed stamp never drops the notification. The dispatch
- *     already landed, so the alert counts as sent even when a stamp
- *     throws. Either stamp landing is enough to stop a re-dispatch:
- *     alerted_at set means done, dispatched_at set means stamp-only
- *     retry. Both stamps throwing is the only case that re-dispatches,
- *     and only a dispatch followed by two failed writes can reach it.
+ *   - Claim first: set dispatched_at only when both stamps are still
+ *     null. A lost claim (0 rows updated) means another run claimed
+ *     it, or it already alerted, so this run sends nothing and the
+ *     alert counts as not sent.
+ *   - Send only when the claim won. A failed send releases the claim
+ *     (dispatched_at back to null), so the next scan retries the
+ *     dispatch itself inside the re-dispatch window.
+ *   - On a successful send, stamp alerted_at best-effort. The claim
+ *     already recorded dispatched_at, so no separate dispatched stamp
+ *     runs. A failed alert stamp leaves dispatched_at set and
+ *     alerted_at null, so the next scan retries ONLY the stamp.
+ *   - A run killed between the claim and the send leaves dispatched_at
+ *     set with no message sent. That is the one hole a claim cannot
+ *     close, and it is why the alerted_at stamp matters: the next
+ *     scan sees dispatched_at set and retries only the stamp, so the
+ *     owner is never sent a second message for it.
  *
  * Each step logs its own failure and never throws, so one tenant's
  * alert problem cannot strand the vault sync or abort the rest of
- * the scan. True means that step landed.
+ * the scan. True means that step landed. `sent` is true only when a
+ * message actually left in this run: alertsSent counts sends, not
+ * stamp-only retries.
  */
-export type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean };
+export type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean; sent: boolean };
 
 export async function dispatchConflictAlert(
   businessId: string,
@@ -533,23 +575,27 @@ export async function stampConflictAlerted(
 }
 
 /**
- * Record that the dispatch returned, as soon as it returns. Best
- * effort like the alert stamp: a failed dispatched stamp is logged
- * and the alert stamp still runs, since either stamp landing stops a
- * re-dispatch. A missing recorder (callers that hand alertConflict a
- * partial deps object) counts as not landed, never as a crash.
+ * Claim the right to send this alert before sending anything. A
+ * missing claim recorder (callers that hand alertConflict a partial
+ * deps object) counts as a lost claim: the alert is not sent, never
+ * as a crash. A claim that throws is also lost, never sent.
  */
-async function stampConflictDispatched(
+async function claimAlertDispatch(
   businessId: string,
   rowId: string,
-  markDispatched: ReturnType<typeof resolveScanDeps>["markDispatched"] | undefined
+  claimDispatched: ReturnType<typeof resolveScanDeps>["claimDispatched"] | undefined
 ): Promise<boolean> {
-  if (!markDispatched) return false;
+  if (!claimDispatched) {
+    logger.error("knowledge-contradiction-sweep: no dispatch claim recorder, alert not sent", {
+      businessId,
+      conflictId: rowId
+    });
+    return false;
+  }
   try {
-    await markDispatched(rowId);
-    return true;
+    return await claimDispatched(rowId);
   } catch (err) {
-    logger.error("knowledge-contradiction-sweep: owner alert dispatched stamp failed", {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch claim failed", {
       businessId,
       conflictId: rowId,
       error: err instanceof Error ? err.message : String(err)
@@ -559,10 +605,41 @@ async function stampConflictDispatched(
 }
 
 /**
- * Alert the owner about one conflict: dispatch first (unless the
- * caller already knows it landed, see alreadyDispatched), record the
- * dispatch as soon as it returns, then stamp alerted. See the
- * semantics note above.
+ * Release a claim after a failed send, so the next scan retries the
+ * dispatch itself. Best effort: a failed release is logged and the
+ * alert still counts as not sent. The row keeps dispatched_at set,
+ * so the next scan treats it as stamp-only retry rather than
+ * re-sending, which is the safe direction.
+ */
+async function releaseAlertDispatch(
+  businessId: string,
+  rowId: string,
+  releaseDispatched: ReturnType<typeof resolveScanDeps>["releaseDispatched"] | undefined
+): Promise<void> {
+  if (!releaseDispatched) {
+    logger.error("knowledge-contradiction-sweep: no dispatch claim release, claim stays set", {
+      businessId,
+      conflictId: rowId
+    });
+    return;
+  }
+  try {
+    await releaseDispatched(rowId);
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch claim release failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Alert the owner about one conflict: claim the send, dispatch only
+ * when the claim won, release the claim when the send failed, then
+ * stamp alerted best-effort. When the caller already knows the
+ * dispatch landed (alreadyDispatched), the claim and the dispatch
+ * are skipped and only the stamp runs. See the semantics note above.
  */
 export async function alertConflict(
   businessId: string,
@@ -572,14 +649,20 @@ export async function alertConflict(
   opts: { alreadyDispatched?: boolean } = {}
 ): Promise<ConflictAlertOutcome> {
   if (!opts.alreadyDispatched) {
+    const claimed = await claimAlertDispatch(businessId, rowId, deps.claimDispatched);
+    if (!claimed) return { dispatched: false, stamped: false, sent: false };
     const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
-    if (!dispatched) return { dispatched: false, stamped: false };
-    // The dispatch landed: record it before the alert stamp runs, so
-    // a stamp failure can never cause a second dispatch.
-    await stampConflictDispatched(businessId, rowId, deps.markDispatched);
+    if (!dispatched) {
+      await releaseAlertDispatch(businessId, rowId, deps.releaseDispatched);
+      return { dispatched: false, stamped: false, sent: false };
+    }
+    // The dispatch landed and the claim already recorded
+    // dispatched_at, so no separate dispatched stamp runs.
+    const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
+    return { dispatched: true, stamped, sent: true };
   }
   const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
-  return { dispatched: true, stamped };
+  return { dispatched: true, stamped, sent: false };
 }
 
 /**
@@ -606,7 +689,20 @@ export async function scanBusiness(
     ref: source.ref,
     text: source.text
   }));
-  const policyExtracted = await resolved.extractPolicies(businessId, policySources);
+  // The policy extraction runs under a per-tenant timeout (fix 4):
+  // one hung model call must not eat the sweep. An aborted call
+  // returns generation_failed inside extractPolicyFacts and the
+  // deterministic scan still runs.
+  const policyController = new AbortController();
+  const policyTimeout = setTimeout(() => policyController.abort(), POLICY_EXTRACT_TIMEOUT_MS);
+  let policyExtracted: PolicyExtractResult;
+  try {
+    policyExtracted = await resolved.extractPolicies(businessId, policySources, {
+      signal: policyController.signal
+    });
+  } finally {
+    clearTimeout(policyTimeout);
+  }
   const policyConflicts: PolicyConflict[] = policyExtracted.ok
     ? detectPolicyConflicts(policyExtracted.facts)
     : [];
@@ -630,7 +726,7 @@ export async function scanBusiness(
         // A genuinely new value joined the disagreement: refresh the
         // stored values and re-ask the owner, best-effort.
         await resolved.updateValues(existing.id, conflict.values);
-        if ((await alertConflict(businessId, conflict, existing.id, resolved)).dispatched) {
+        if ((await alertConflict(businessId, conflict, existing.id, resolved)).sent) {
           alertsSent += 1;
         }
         resolved.scheduleVault(businessId);
@@ -647,7 +743,7 @@ export async function scanBusiness(
               await alertConflict(businessId, conflict, existing.id, resolved, {
                 alreadyDispatched: existing.dispatched_at != null
               })
-            ).dispatched
+            ).sent
           ) {
             alertsSent += 1;
           }
@@ -672,7 +768,7 @@ export async function scanBusiness(
     // failure, or a later insert failure in this run, must not leave
     // the vault quoting the disputed value.
     resolved.scheduleVault(businessId);
-    if ((await alertConflict(businessId, conflict, row.id, resolved)).dispatched) {
+    if ((await alertConflict(businessId, conflict, row.id, resolved)).sent) {
       alertsSent += 1;
     }
   }
@@ -784,6 +880,12 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     // tenants behind it mid-batch, and the stop point stays a clean
     // batch boundary the next run can resume from.
     if (nowMs() - startedAt >= timeBudgetMs) break;
+    // Route-cap guard (fix 4): do not start a batch unless a
+    // worst-case batch still fits under the route cap. A timeout kill
+    // writes no cron_sweep_runs row, so a batch that overruns would
+    // rescan the head and starve the tail on the next run; stopping
+    // early still writes the resume row for the unscanned tenants.
+    if (nowMs() - startedAt + SWEEP_BATCH_RESERVE_MS > SWEEP_ROUTE_CAP_MS) break;
     const batch = queue.slice(attempted, attempted + SWEEP_SCAN_CONCURRENCY);
     const settled = await Promise.allSettled(batch.map((business) => scanOne(business.id, deps)));
     for (let i = 0; i < batch.length; i += 1) {

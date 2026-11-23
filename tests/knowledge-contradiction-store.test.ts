@@ -5,6 +5,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
+  claimConflictDispatch,
   conflictNeedsValueUpdate,
   conflictSignature,
   findMatchingConflict,
@@ -14,9 +15,9 @@ import {
   listOpenConflicts,
   listResolvedConflicts,
   markConflictAlerted,
-  markConflictDispatched,
   markConflictResolved,
   matchConflictRow,
+  releaseConflictDispatch,
   reopenConflict,
   updateConflictValues,
   type KnowledgeConflictRow
@@ -65,6 +66,11 @@ class FakeQuery {
   }
 
   eq(col: string, value: unknown): this {
+    this.filters.push((row) => row[col] === value);
+    return this;
+  }
+
+  is(col: string, value: null): this {
     this.filters.push((row) => row[col] === value);
     return this;
   }
@@ -214,6 +220,12 @@ describe("knowledge-contradiction store", () => {
     const updated = await updateConflictValues(inserted.id, detected().values);
     expect(updated.values).toHaveLength(2);
     expect(updated.alerted_at).toBeNull();
+    // Round 6: the dispatch claim and release read the same service
+    // client, and their first await has to suspend the same way for
+    // the claim body to count.
+    expect(await claimConflictDispatch(inserted.id)).toBe(true);
+    await releaseConflictDispatch(inserted.id);
+    expect(await claimConflictDispatch(inserted.id)).toBe(true);
     expect(await listOpenConflicts(BIZ)).toHaveLength(1);
     expect(await listConflicts(BIZ, {})).toHaveLength(1);
     expect(await getConflictById(BIZ, inserted.id)).not.toBeNull();
@@ -360,8 +372,10 @@ describe("knowledge-contradiction store", () => {
   it("matches an open row with a new disagreeing value as an update, and clears both alert stamps on update", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Claim first (both stamps null, so it wins), then mark alerted:
+    // both stamps end up set, which is the state the update must clear.
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
     await markConflictAlerted(row.id, db as never);
-    await markConflictDispatched(row.id, db as never);
     const changed = detected();
     changed.values = [
       ...changed.values,
@@ -501,13 +515,66 @@ describe("knowledge-contradiction store", () => {
     expect(reopened.resolution).toBeNull();
   });
 
-  it("stamps dispatched_at without touching alerted_at", async () => {
+  it("round 6: claims a dispatch once, then refuses the second claim", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
-    await markConflictDispatched(row.id, db as never);
-    const stamped = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(stamped.dispatched_at).not.toBeNull();
-    expect(stamped.alerted_at).toBeNull();
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    const claimed = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(claimed.dispatched_at).not.toBeNull();
+    expect(claimed.alerted_at).toBeNull();
+    // A second claim on the same row loses: the row is already claimed.
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(false);
+  });
+
+  it("round 6: never claims a row that already alerted", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictAlerted(row.id, db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(false);
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.dispatched_at).toBeNull();
+  });
+
+  it("round 6: a released claim can be claimed again", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    await releaseConflictDispatch(row.id, db as never);
+    const released = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(released.dispatched_at).toBeNull();
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+  });
+
+  it("round 6: a release never clears a row that already alerted", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    await markConflictAlerted(row.id, db as never);
+    await releaseConflictDispatch(row.id, db as never);
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.dispatched_at).not.toBeNull();
+    expect(kept.alerted_at).not.toBeNull();
+  });
+
+  it("round 6: a claim with a null data page counts as lost, never sent", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    // A null data page is an empty update result: no row was claimed.
+    db.nullDataNext = true;
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(false);
+  });
+
+  it("round 6: a value update clears both stamps so the alert re-asks", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    await markConflictAlerted(row.id, db as never);
+    await updateConflictValues(row.id, detected().values, db as never);
+    const updated = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(updated.dispatched_at).toBeNull();
+    expect(updated.alerted_at).toBeNull();
+    // Both stamps cleared, so a fresh claim wins again.
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
   });
 
   it("builds the same signature for the same values in any order", () => {
@@ -536,8 +603,12 @@ describe("knowledge-contradiction store", () => {
     db.failNext = failing;
     await expect(markConflictAlerted("x", db as never)).rejects.toThrow("markConflictAlerted: boom");
     db.failNext = failing;
-    await expect(markConflictDispatched("x", db as never)).rejects.toThrow(
-      "markConflictDispatched: boom"
+    await expect(claimConflictDispatch("x", db as never)).rejects.toThrow(
+      "claimConflictDispatch: boom"
+    );
+    db.failNext = failing;
+    await expect(releaseConflictDispatch("x", db as never)).rejects.toThrow(
+      "releaseConflictDispatch: boom"
     );
     db.failNext = failing;
     await expect(

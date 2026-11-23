@@ -7,6 +7,11 @@
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { beforeAll, describe, expect, it } from "vitest";
+import {
+  claimConflictDispatch,
+  markConflictAlerted,
+  releaseConflictDispatch
+} from "@/lib/knowledge-contradictions/store";
 import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
 
 let db: SupabaseClient;
@@ -122,5 +127,54 @@ describe("knowledge_conflicts table", () => {
       .eq("business_id", biz);
     expect(error?.code).toBe("42501");
     expect(data).toBeNull();
+  });
+
+  it("round 6: the dispatch claim is atomic against real Postgres", async () => {
+    // The claim's truth is a PostgREST predicate (.is null) plus an
+    // update-returning row count, so only the real database can prove
+    // it: a mocked builder would happily return whatever it was told.
+    const biz = await seedBusiness(db, "Knowledge conflicts dispatch claim");
+    const { data: row, error: insErr } = await db
+      .from("knowledge_conflicts")
+      .insert({
+        business_id: biz,
+        fact_key: "price",
+        fact_label: "price",
+        kind: "price",
+        values: CONFLICT_VALUES,
+        status: "open"
+      })
+      .select()
+      .single();
+    expect(insErr).toBeNull();
+
+    const readRow = async () => {
+      const { data, error } = await db
+        .from("knowledge_conflicts")
+        .select("dispatched_at, alerted_at")
+        .eq("id", row.id)
+        .single();
+      expect(error).toBeNull();
+      return data as { dispatched_at: string | null; alerted_at: string | null };
+    };
+
+    // First claim wins and stamps dispatched_at.
+    expect(await claimConflictDispatch(row.id, db)).toBe(true);
+    expect((await readRow()).dispatched_at).not.toBeNull();
+    expect((await readRow()).alerted_at).toBeNull();
+    // Second claim loses: the row is already claimed.
+    expect(await claimConflictDispatch(row.id, db)).toBe(false);
+    // A release clears the claim, so a fresh claim wins again.
+    await releaseConflictDispatch(row.id, db);
+    expect((await readRow()).dispatched_at).toBeNull();
+    expect(await claimConflictDispatch(row.id, db)).toBe(true);
+    // Once alerted, the claim can never win again, and a release
+    // never clears a row that already alerted.
+    await markConflictAlerted(row.id, db);
+    expect(await claimConflictDispatch(row.id, db)).toBe(false);
+    await releaseConflictDispatch(row.id, db);
+    const kept = await readRow();
+    expect(kept.dispatched_at).not.toBeNull();
+    expect(kept.alerted_at).not.toBeNull();
   });
 });

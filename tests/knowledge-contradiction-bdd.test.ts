@@ -120,6 +120,19 @@ describe("KYP pricing contradiction, end to end", () => {
         const row = conflicts.find((c) => c.id === id);
         if (row) row.alerted_at = "2026-11-20T15:00:00Z";
       }),
+      // Round 6: the dispatch claim, modeled on the store: it wins
+      // only when both stamps are still null, and a failed send
+      // releases it, so the next scan retries the dispatch itself.
+      claimDispatched: vi.fn(async (id: string) => {
+        const row = conflicts.find((c) => c.id === id);
+        if (!row || row.dispatched_at != null || row.alerted_at != null) return false;
+        row.dispatched_at = "2026-11-20T15:00:00Z";
+        return true;
+      }),
+      releaseDispatched: vi.fn(async (id: string) => {
+        const row = conflicts.find((c) => c.id === id);
+        if (row && row.alerted_at == null) row.dispatched_at = null;
+      }),
       dispatch,
       scheduleVault,
       extractPolicies: vi.fn(async (): Promise<PolicyExtractResult> => ({ ok: true, facts: [] })),

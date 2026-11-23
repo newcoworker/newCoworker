@@ -9,11 +9,15 @@ import {
   collectFlowStepTexts,
   CONFLICT_ALERT_RETRY_WINDOW_DAYS,
   listRecentOutboundMessages,
+  POLICY_EXTRACT_TIMEOUT_MS,
   scanAllBusinesses,
   scanBusiness,
   shouldRetryAlert,
+  SWEEP_BATCH_RESERVE_MS,
+  SWEEP_ROUTE_CAP_MS,
   type RecentOutbound
 } from "@/lib/knowledge-contradictions/scan";
+import type { PolicySource } from "@/lib/knowledge-contradictions/policy";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
 
@@ -30,7 +34,8 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     values: (detected as { values: unknown }).values
   }));
   const updateValues = vi.fn().mockResolvedValue(undefined);
-  const markDispatched = vi.fn().mockResolvedValue(undefined);
+  const claimDispatched = vi.fn().mockResolvedValue(true);
+  const releaseDispatched = vi.fn().mockResolvedValue(undefined);
   const deps = {
     fetchConfig: vi.fn().mockResolvedValue({
       identity_md: "## Pricing\nOur weekly rate is $100/week.",
@@ -65,14 +70,15 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     insert,
     updateValues,
     markAlerted: vi.fn().mockResolvedValue(undefined),
-    markDispatched,
+    claimDispatched,
+    releaseDispatched,
     dispatch,
     scheduleVault: vi.fn(),
     extractPolicies: vi.fn().mockResolvedValue({ ok: true, facts: [] }),
     now: () => new Date("2026-11-20T15:00:00Z"),
     ...overrides
   };
-  return { deps, dispatch, insert, updateValues, markDispatched };
+  return { deps, dispatch, insert, updateValues, claimDispatched, releaseDispatched };
 }
 
 /** The KYP open row as the store holds it: the $200 cluster is anchored on $800/month. */
@@ -468,7 +474,7 @@ describe("knowledge-contradiction scan", () => {
 
   it("retries the alert and re-syncs the vault for an open row whose alert never landed", async () => {
     const existing = kypOpenRow({ alerted_at: null });
-    const { deps, dispatch, insert, updateValues, markDispatched } = kypDeps({
+    const { deps, dispatch, insert, updateValues, claimDispatched, releaseDispatched } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
     const result = await scanBusiness(BIZ, deps);
@@ -477,8 +483,9 @@ describe("knowledge-contradiction scan", () => {
     expect(result.alertsSent).toBe(1);
     expect(insert).not.toHaveBeenCalled();
     expect(updateValues).not.toHaveBeenCalled();
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(releaseDispatched).not.toHaveBeenCalled();
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
@@ -520,6 +527,32 @@ describe("knowledge-contradiction scan", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("round 6: a value update re-asks even when the old alert already landed", async () => {
+    // Both stamps are set from the old alert, but a genuinely new
+    // value appeared: the update clears both stamps, so the claim can
+    // win again and the owner is asked about the new value.
+    const existing = kypOpenRow({
+      alerted_at: "2026-11-20T15:05:00Z",
+      dispatched_at: "2026-11-20T15:05:00Z"
+    });
+    const { deps, dispatch, claimDispatched, updateValues } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "Our weekly rate is $300/week.",
+        memory_md: "The owner confirmed the price is $100/week.",
+        website_md: "",
+        profile_md: ""
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.alertsSent).toBe(1);
+    expect(updateValues).toHaveBeenCalledTimes(1);
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
   });
 
   it("still schedules the vault when the owner alert throws a non-Error", async () => {
@@ -576,8 +609,8 @@ describe("knowledge-contradiction scan", () => {
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
-  it("round 5: a failed dispatch never marks alerted, so the next scan retries", async () => {
-    const { deps } = kypDeps({
+  it("round 6: a failed dispatch releases the claim and never marks alerted, so the next scan retries", async () => {
+    const { deps, claimDispatched, releaseDispatched } = kypDeps({
       dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
     });
     const result = await scanBusiness(BIZ, deps);
@@ -586,31 +619,38 @@ describe("knowledge-contradiction scan", () => {
     // kypDeps returns its own default dispatch, so assert on the
     // override the scan actually called.
     expect(deps.dispatch).toHaveBeenCalledTimes(1);
+    // The claim was taken before the send, then released when the
+    // send failed, so the next scan retries the dispatch itself.
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(releaseDispatched).toHaveBeenCalledWith("conflict-1");
     expect(deps.markAlerted).not.toHaveBeenCalled();
-    expect(deps.markDispatched).not.toHaveBeenCalled();
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
-  it("round 5 fix: a failed stamp never re-dispatches, the retry only re-stamps", async () => {
-    // Scan 1: the dispatch lands and dispatched_at is recorded, but
-    // the alert stamp throws, so alerted_at stays null.
+  it("round 6: a failed stamp never re-dispatches, the retry only re-stamps and counts no send", async () => {
+    // Scan 1: the claim wins, the dispatch lands, but the alert stamp
+    // throws, so alerted_at stays null while dispatched_at is set.
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
-    const markDispatched = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const failingStamp = vi.fn().mockRejectedValue(new Error("mark down"));
     const { deps } = kypDeps({
       dispatch,
-      markDispatched,
+      claimDispatched,
+      releaseDispatched,
       markAlerted: failingStamp
     });
     const first = await scanBusiness(BIZ, deps);
     expect(first.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(releaseDispatched).not.toHaveBeenCalled();
     expect(failingStamp).toHaveBeenCalledWith("conflict-1");
 
     // Scan 2: the row still shows alerted_at null, but dispatched_at
     // proves the owner was already told. The retry only re-stamps:
-    // dispatch is never called again, across both scans it ran once.
+    // dispatch is never called again, across both scans it ran once,
+    // and the retry counts no send, so alertsSent is 0 this run.
     const landedStamp = vi.fn().mockResolvedValue(undefined);
     const existing = kypOpenRow({
       alerted_at: null,
@@ -619,128 +659,217 @@ describe("knowledge-contradiction scan", () => {
     });
     const secondDeps = kypDeps({
       dispatch,
-      markDispatched,
+      claimDispatched,
+      releaseDispatched,
       markAlerted: landedStamp,
       findMatching: vi.fn().mockResolvedValue(existing)
     });
     const second = await scanBusiness(BIZ, secondDeps.deps);
     expect(second.deduped).toBe(1);
-    expect(second.alertsSent).toBe(1);
+    expect(second.alertsSent).toBe(0);
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledTimes(1);
+    expect(claimDispatched).toHaveBeenCalledTimes(1);
     expect(landedStamp).toHaveBeenCalledWith("conflict-1");
   });
 
-  it("round 5: dispatch and stamp are separate steps with their own outcomes", async () => {
+  it("round 6: claim, send, and stamp are separate steps with their own outcomes", async () => {
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const markAlerted = vi.fn().mockRejectedValue(new Error("mark down"));
-    const markDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted, markDispatched } as never
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
     );
-    expect(outcome).toEqual({ dispatched: true, stamped: false });
+    expect(outcome).toEqual({ dispatched: true, stamped: false, sent: true });
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(releaseDispatched).not.toHaveBeenCalled();
     expect(markAlerted).toHaveBeenCalledTimes(1);
 
     const failingDispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
     const neverStamped = vi.fn();
-    const neverDispatched = vi.fn();
+    const releaseAfterFailure = vi.fn().mockResolvedValue(undefined);
     const failed = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch: failingDispatch, markAlerted: neverStamped, markDispatched: neverDispatched } as never
+      {
+        dispatch: failingDispatch,
+        markAlerted: neverStamped,
+        claimDispatched,
+        releaseDispatched: releaseAfterFailure
+      } as never
     );
-    expect(failed).toEqual({ dispatched: false, stamped: false });
+    expect(failed).toEqual({ dispatched: false, stamped: false, sent: false });
     expect(neverStamped).not.toHaveBeenCalled();
-    expect(neverDispatched).not.toHaveBeenCalled();
+    expect(releaseAfterFailure).toHaveBeenCalledWith("conflict-1");
 
     // A dispatch that already landed is never sent again: the retry
-    // only re-stamps, even with a working dispatch function.
+    // only re-stamps, even with a working dispatch function, and it
+    // counts no send.
     const landedStamp = vi.fn().mockResolvedValue(undefined);
     const retry = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted: landedStamp, markDispatched } as never,
+      { dispatch, markAlerted: landedStamp, claimDispatched, releaseDispatched } as never,
       { alreadyDispatched: true }
     );
-    expect(retry).toEqual({ dispatched: true, stamped: true });
+    expect(retry).toEqual({ dispatched: true, stamped: true, sent: false });
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(landedStamp).toHaveBeenCalledWith("conflict-1");
   });
 
-  it("round 5: a non-Error stamp failure still reports stamped false", async () => {
+  it("round 6: a non-Error stamp failure still reports stamped false", async () => {
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockRejectedValue("mark down");
-    const markDispatched = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted, markDispatched } as never
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
     );
-    expect(outcome).toEqual({ dispatched: true, stamped: false });
+    expect(outcome).toEqual({ dispatched: true, stamped: false, sent: true });
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(markAlerted).toHaveBeenCalledTimes(1);
   });
 
-  it("round 5 BLOCK: a failed dispatched stamp still stamps alerted, never re-dispatches", async () => {
-    // The dispatch lands and the dispatched stamp throws, but the
-    // alert stamp still runs: either stamp landing stops a re-dispatch.
+  it("round 6: a lost claim sends nothing, never a crash", async () => {
+    // The claim returned false: another run claimed the row, or it
+    // already alerted. No message leaves and no stamp runs.
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockResolvedValue(undefined);
-    const markDispatched = vi.fn().mockRejectedValue(new Error("dispatched stamp down"));
+    const claimDispatched = vi.fn().mockResolvedValue(false);
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted, markDispatched } as never
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
     );
-    expect(outcome).toEqual({ dispatched: true, stamped: true });
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
-    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(markAlerted).not.toHaveBeenCalled();
+    expect(releaseDispatched).not.toHaveBeenCalled();
   });
 
-  it("round 5 BLOCK: a non-Error dispatched stamp failure still stamps alerted", async () => {
-    // Same as above, but the dispatched stamp rejects with a plain
-    // string: the error is reported via String(err) and the alert
-    // stamp still runs.
+  it("round 6: a claim that throws sends nothing", async () => {
+    // The claim query itself failed: fail closed, never send.
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockResolvedValue(undefined);
-    const markDispatched = vi.fn().mockRejectedValue("dispatched stamp down");
+    const claimDispatched = vi.fn().mockRejectedValue(new Error("claim down"));
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted, markDispatched } as never
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
     );
-    expect(outcome).toEqual({ dispatched: true, stamped: true });
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
-    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(markAlerted).not.toHaveBeenCalled();
+    expect(releaseDispatched).not.toHaveBeenCalled();
   });
 
-  it("round 5 BLOCK: a missing dispatched recorder counts as not landed, never a crash", async () => {
+  it("round 6: a non-Error claim failure sends nothing", async () => {
+    // Same as above, but the claim rejects with a plain string: the
+    // error is reported via String(err) and nothing is sent.
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockRejectedValue("claim down");
+    const releaseDispatched = vi.fn().mockResolvedValue(undefined);
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
+    );
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(markAlerted).not.toHaveBeenCalled();
+  });
+
+  it("round 6: a missing claim recorder sends nothing, never a crash", async () => {
     // A caller that hands alertConflict a partial deps object with no
-    // dispatched recorder must not crash: the alert stamp still runs.
+    // claim recorder must not crash and must not send: without a
+    // claim there is no send gate.
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted, markDispatched: undefined } as never
+      { dispatch, markAlerted, claimDispatched: undefined, releaseDispatched: undefined } as never
     );
-    expect(outcome).toEqual({ dispatched: true, stamped: true });
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(markAlerted).not.toHaveBeenCalled();
+  });
+
+  it("round 6: a missing claim release after a failed send still counts as not sent, never a crash", async () => {
+    // The claim won and the send failed, but there is no release
+    // recorder to clear the claim. The alert still counts as not
+    // sent; the claim stays set, so the next scan treats the row as
+    // stamp-only retry rather than re-sending, which is the safe
+    // direction.
+    const dispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, claimDispatched, releaseDispatched: undefined } as never
+    );
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(markAlerted).not.toHaveBeenCalled();
+  });
+
+  it("round 6: a release that throws after a failed send still counts as not sent, never a crash", async () => {
+    // The claim won, the send failed, and the release itself threw.
+    // The failure is logged and the alert still counts as not sent.
+    const dispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const releaseDispatched = vi.fn().mockRejectedValue(new Error("release down"));
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
+    );
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(releaseDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(markAlerted).not.toHaveBeenCalled();
+  });
+
+  it("round 6: a non-Error release failure still counts as not sent", async () => {
+    // Same as above, but the release rejects with a plain string:
+    // the error is reported via String(err) and nothing is sent.
+    const dispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const claimDispatched = vi.fn().mockResolvedValue(true);
+    const releaseDispatched = vi.fn().mockRejectedValue("release blew up");
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
+    );
+    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    expect(releaseDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(markAlerted).not.toHaveBeenCalled();
   });
 
   it("round 5: re-dispatch stops after the cap window", async () => {
@@ -957,6 +1086,125 @@ describe("knowledge-contradiction scan", () => {
     expect(second.unscanned).toEqual([]);
     expect(second.resumeFrom).toBeNull();
     expect(second.errors).toEqual([]);
+  });
+
+  it("round 6: the policy extraction receives an abort signal", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const extractPolicies = vi.fn(
+      async (_biz: string, _sources: PolicySource[], opts?: { signal?: AbortSignal }) => {
+        seenSignal = opts?.signal;
+        return { ok: true, facts: [] };
+      }
+    );
+    const { deps } = kypDeps({ extractPolicies });
+    await scanBusiness(BIZ, deps);
+    expect(extractPolicies).toHaveBeenCalledTimes(1);
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(false);
+  });
+
+  it("round 6: a hung policy extraction aborts instead of hanging the scan", async () => {
+    vi.useFakeTimers();
+    try {
+      const extractPolicies = vi.fn(
+        async (_biz: string, _sources: PolicySource[], opts?: { signal?: AbortSignal }) => {
+          // Hang until the signal aborts, then fail like a real
+          // aborted fetch. The deterministic scan still runs.
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) return resolve();
+            opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { ok: false, error: "generation_failed" };
+        }
+      );
+      const { deps } = kypDeps({ extractPolicies });
+      const promise = scanBusiness(BIZ, deps);
+      await vi.advanceTimersByTimeAsync(POLICY_EXTRACT_TIMEOUT_MS + 1000);
+      const result = await promise;
+      expect(result.conflictsFound).toBe(1);
+      expect(result.newConflicts).toBe(1);
+      expect(extractPolicies).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("round 6: a batch starts when a worst-case batch still fits under the route cap", async () => {
+    const order: string[] = [];
+    let clock = 0;
+    // Each tenant takes just under a third of the time a worst-case
+    // batch may still fit in, so the second batch starts too.
+    const perTenantMs = Math.floor((SWEEP_ROUTE_CAP_MS - SWEEP_BATCH_RESERVE_MS) / 3) - 1000;
+    const scanOne = vi.fn(async (businessId: string) => {
+      order.push(businessId);
+      clock += perTenantMs;
+      return {
+        businessId,
+        sourcesScanned: 0,
+        conflictsFound: 0,
+        newConflicts: 0,
+        deduped: 0,
+        alertsSent: 0
+      };
+    });
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: "biz-a", status: "online" },
+      { id: "biz-b", status: "online" },
+      { id: "biz-c", status: "online" },
+      { id: "biz-d", status: "online" },
+      { id: "biz-e", status: "online" }
+    ]);
+    const result = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      timeBudgetMs: 1_000_000,
+      nowMs: () => clock
+    });
+    expect(order).toEqual(["biz-a", "biz-b", "biz-c", "biz-d", "biz-e"]);
+    expect(result.scanned).toBe(5);
+    expect(result.partial).toBe(false);
+    expect(result.resumeFrom).toBeNull();
+  });
+
+  it("round 6: a batch does not start when it cannot fit under the route cap", async () => {
+    const order: string[] = [];
+    let clock = 0;
+    // Each tenant takes just over a third of the time a worst-case
+    // batch may still fit in, so after the first batch the reserve no
+    // longer fits under the route cap, even though the sweep budget
+    // is far from exhausted. The run stops early and still writes
+    // its resume row for the unscanned tenants.
+    const perTenantMs = Math.floor((SWEEP_ROUTE_CAP_MS - SWEEP_BATCH_RESERVE_MS) / 3) + 1000;
+    const scanOne = vi.fn(async (businessId: string) => {
+      order.push(businessId);
+      clock += perTenantMs;
+      return {
+        businessId,
+        sourcesScanned: 0,
+        conflictsFound: 0,
+        newConflicts: 0,
+        deduped: 0,
+        alertsSent: 0
+      };
+    });
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: "biz-a", status: "online" },
+      { id: "biz-b", status: "online" },
+      { id: "biz-c", status: "online" },
+      { id: "biz-d", status: "online" },
+      { id: "biz-e", status: "online" }
+    ]);
+    const result = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      timeBudgetMs: 1_000_000,
+      nowMs: () => clock
+    });
+    expect(order).toEqual(["biz-a", "biz-b", "biz-c"]);
+    expect(result.scanned).toBe(3);
+    expect(result.partial).toBe(true);
+    expect(result.unscanned).toEqual(["biz-d", "biz-e"]);
+    expect(result.resumeFrom).toBe("biz-d");
   });
 
   it("round 5 fix: one tenant failing inside a batch does not stop the rest", async () => {

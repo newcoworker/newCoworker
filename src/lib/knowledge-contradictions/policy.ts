@@ -169,13 +169,20 @@ const NEGATION_WORDS: ReadonlySet<string> = new Set([
   "never",
   "without",
   "none",
+  "non",
   "cannot"
 ]);
 
-/** Whether one whitespace-separated token negates the claim. */
+/**
+ * Whether one whitespace-separated token negates the claim. "non"
+ * counts as a negation prefix (hyphenated or not) and as a standalone
+ * word, so "non-refundable", "nonrefundable", and "non refundable"
+ * all negate "refundable". Words that merely start with "no"
+ * ("normal", "north") are not negations.
+ */
 function isNegationToken(token: string): boolean {
   if (NEGATION_WORDS.has(token)) return true;
-  if (token.startsWith("no-") || token.startsWith("non-")) return true;
+  if (token.startsWith("no-") || token.startsWith("non")) return true;
   return token.includes("n't");
 }
 
@@ -188,14 +195,21 @@ function hasNegation(statement: string): boolean {
  * A claim with its negation markers removed, so two claims that
  * differ only by polarity compare equal. A "no-" or "non-" prefix
  * is stripped and the rest of the word kept ("non-refundable" to
- * "refundable"); other negation tokens are dropped.
+ * "refundable"); an unhyphenated "non" prefix is stripped the same
+ * way ("nonrefundable" to "refundable"); other negation tokens are
+ * dropped. A word that IS a negation token ("none", "non") is left
+ * for the filter to drop: slicing "none" would leave "e".
  */
 function stripNegation(statement: string): string {
   return statement
     .split(" ")
     .map((token) => {
+      if (NEGATION_WORDS.has(token)) return token;
       if (token.startsWith("no-") || token.startsWith("non-")) {
         return token.slice(token.indexOf("-") + 1);
+      }
+      if (token.startsWith("non") && token.length > 3) {
+        return token.slice(3);
       }
       return token;
     })
@@ -208,14 +222,52 @@ function stripNegation(statement: string): string {
  * other is not, and the claims match once the negation is removed
  * (equal, or one a substring of the other). "refunds" beside "no
  * refunds" flips; "no refunds" beside "no refunds within 30 days"
- * does not, because both are negated.
+ * does not, because both are negated. An "un" prefix also flips when
+ * its remainder matches the other claim ("unrefundable" beside
+ * "refundable").
  */
 function polarityFlipped(a: string, b: string): boolean {
-  if (hasNegation(a) === hasNegation(b)) return false;
-  const strippedA = stripNegation(a);
-  const strippedB = stripNegation(b);
-  if (strippedA.length === 0 || strippedB.length === 0) return false;
+  if (hasNegation(a) !== hasNegation(b)) {
+    const strippedA = stripNegation(a);
+    const strippedB = stripNegation(b);
+    if (
+      strippedA.length > 0 &&
+      strippedB.length > 0 &&
+      (strippedA.includes(strippedB) || strippedB.includes(strippedA))
+    ) {
+      return true;
+    }
+  }
+  return unPrefixFlipped(a, b);
+}
+
+/**
+ * Whether one claim negates the other with an "un" prefix
+ * ("unrefundable" beside "refundable"). "un" only flips when the
+ * remainder matches a token in the other claim, so "until", "under",
+ * and "unless" never flip, and a shared "un" word ("unlimited"
+ * beside "unlimited") never flips either.
+ */
+function unPrefixFlipped(a: string, b: string): boolean {
+  const strippedA = stripUnPrefix(a, b);
+  const strippedB = stripUnPrefix(b, a);
+  // Exactly one side changed: the "un" word is on one side only.
+  if ((strippedA !== a) === (strippedB !== b)) return false;
   return strippedA.includes(strippedB) || strippedB.includes(strippedA);
+}
+
+function stripUnPrefix(statement: string, other: string): string {
+  const otherTokens = new Set(other.split(" "));
+  return statement
+    .split(" ")
+    .map((token) => {
+      if (token.startsWith("un") && token.length > 2 && !otherTokens.has(token)) {
+        const remainder = token.slice(2);
+        if (otherTokens.has(remainder)) return remainder;
+      }
+      return token;
+    })
+    .join(" ");
 }
 
 function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
@@ -302,6 +354,13 @@ export type PolicyExtractResult =
 export type PolicyExtractDeps = {
   /** Injectable model call (tests). */
   generate?: typeof geminiGenerateTextDetailed;
+  /**
+   * Abort signal for the model call, from the scan's per-tenant
+   * timeout. An aborted call surfaces as generation_failed and the
+   * deterministic scan still runs, so a hung tenant cannot stall
+   * the fleet sweep.
+   */
+  signal?: AbortSignal;
 };
 
 /** Bounds on what rides into the prompt. */
@@ -405,7 +464,8 @@ export async function extractPolicyFacts(
       temperature: 0,
       maxOutputTokens: POLICY_EXTRACT_MAX_OUTPUT_TOKENS,
       responseMimeType: "application/json",
-      thinkingLevel: POLICY_EXTRACT_THINKING_LEVEL
+      thinkingLevel: POLICY_EXTRACT_THINKING_LEVEL,
+      signal: deps.signal
     }));
   } catch (err) {
     // Empty replies (thinking-only output) are still billed; meter them
