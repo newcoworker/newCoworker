@@ -157,29 +157,51 @@ const NAME_STOP_WORDS = new Set([
   "what",
   "where",
   "why",
-  "how"
+  "how",
+  // Legal and professional suffixes: "Inc." alone never identifies
+  // "Acme, Inc.", and neither does "LLC" for "Acme LLC".
+  "inc",
+  "llc",
+  "ltd",
+  "corp",
+  "pllc",
+  "company",
+  "dds",
+  "pc"
 ]);
+
+/**
+ * Shared tokenization for name matching: strip accents (NFKD plus drop the
+ * combining marks), lowercase, then split on anything that is not a letter
+ * or digit. Punctuation never blocks a match ("Acme, Inc." matches "this
+ * is Acme."), accents never block one ("Zoë" matches "Zoe"), and a
+ * hyphenated name matches across the hyphen ("Mary-Jane" matches
+ * "Mary Jane").
+ */
+function nameTokens(s: string): string[] {
+  return s
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
 
 function mentionsName(text: string, name: string | null | undefined): boolean {
   // Any distinctive word of the name counts: "Hi, this is Brian"
   // identifies the sender when the owner is Brian Lane, and "Hi from
-  // Acme" does when the business is Acme Dental. Matched on word
-  // boundaries, so "Lane" never matches inside "plane". A one- or
-  // two-letter word matches inside unrelated words ("Al" in "also"), so
-  // short words never count as identification. Stop words are dropped
-  // first, so "New" in "New Day Dental" never identifies a message that
-  // merely says "new".
-  const words = (name ?? "")
-    .trim()
-    .split(/\s+/)
-    .filter((word) => word.length >= 3)
-    .filter((word) => !NAME_STOP_WORDS.has(word.toLowerCase()));
+  // Acme" does when the business is Acme Dental. Matched on whole tokens,
+  // so "Lane" never matches inside "plane". A one- or two-letter word
+  // matches inside unrelated words ("Al" in "also"), so short words never
+  // count as identification. Stop words are dropped first, so "New" in
+  // "New Day Dental" never identifies a message that merely says "new",
+  // and "Inc." alone never identifies "Acme, Inc.".
+  const words = nameTokens(name ?? "").filter(
+    (word) => word.length >= 3 && !NAME_STOP_WORDS.has(word)
+  );
   if (words.length === 0) return false;
-  const lowered = text.toLowerCase();
-  return words.some((word) => {
-    const escaped = word.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`\\b${escaped}\\b`).test(lowered);
-  });
+  const textTokens = new Set(nameTokens(text));
+  return words.some((word) => textTokens.has(word));
 }
 
 function hasIdentityVar(text: string): boolean {

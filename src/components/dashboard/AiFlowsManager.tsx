@@ -194,6 +194,11 @@ const NON_VOICE_STEP_TYPES = FLOW_STEP_TYPES.filter(
 const VISUAL_BATCH_STEP_TYPES = FLOW_STEP_TYPES.filter((t) => !VOICE_STEP_TYPE_SET.has(t));
 /** localStorage key for the Visual | Classic editor preference. */
 const EDITOR_MODE_STORAGE_KEY = "aiflow-editor-mode";
+
+// Shown when a save landed but the list refresh failed: the flow saved,
+// the list on screen may be stale. Neutral copy, never an error.
+const SAVE_NOTICE_TEXT =
+  "Saved, but the list did not refresh. Reload the page to see the latest.";
 /** The review-request starter's flow name (the link arg is irrelevant here). */
 const REVIEW_STARTER_NAME = reviewRequestTemplate("https://example.invalid").name;
 /** The document-receipt starter's flow name. */
@@ -1239,6 +1244,11 @@ export function AiFlowsManager({
   // rather than an AI generate: the box heading says which. Cleared with
   // the warnings themselves on every editor open/close.
   const [aiWarningsFromSave, setAiWarningsFromSave] = useState(false);
+  // Neutral notice when a save landed but the list refresh failed: the flow
+  // saved, the list on screen may be stale. Never an error, never orange.
+  // Cleared on the next editor message reset, at the start of a save, and
+  // when a later refresh succeeds.
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   // One place to clear every editor message (error plus the sender-identity
   // banner): opening a new editor, cancelling, or loading an adapt draft
   // must never inherit the previous editor's outcome.
@@ -1246,6 +1256,7 @@ export function AiFlowsManager({
     setError(null);
     setAiWarnings([]);
     setAiWarningsFromSave(false);
+    setSaveNotice(null);
   };
   const [emailConns, setEmailConns] = useState<EmailConnectionOption[]>([]);
   const [calendarAccounts, setCalendarAccounts] = useState<CalendarAccountOption[]>([]);
@@ -1676,12 +1687,27 @@ export function AiFlowsManager({
     setSelectedNode((cur) => (cur === id ? null : cur));
   };
 
-  const reload = async () => {
-    const res = await fetch(`/api/aiflows?businessId=${encodeURIComponent(businessId)}`, {
-      cache: "no-store"
-    });
-    const json = (await res.json()) as { ok: boolean; data?: AiFlowRow[] };
-    if (json.ok && json.data) setFlows(json.data);
+  // The list refresh never throws: callers only need to know whether the
+  // list on screen is fresh. A failed refresh leaves the old list in place
+  // and reports false, so the caller can say so instead of failing the
+  // operation that triggered it (a save that already landed, for example).
+  // A successful refresh means the list is fresh again, so any stale-list
+  // notice goes away.
+  const reload = async (): Promise<boolean> => {
+    try {
+      const res = await fetch(`/api/aiflows?businessId=${encodeURIComponent(businessId)}`, {
+        cache: "no-store"
+      });
+      const json = (await res.json()) as { ok: boolean; data?: AiFlowRow[] };
+      if (json.ok && json.data) {
+        setFlows(json.data);
+        setSaveNotice(null);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   };
 
   /**
@@ -1717,25 +1743,56 @@ export function AiFlowsManager({
     // not survive into the next attempt).
     setAiWarnings([]);
     setAiWarningsFromSave(false);
+    // A new save starts: the stale-list notice belongs to the previous
+    // attempt, not this one.
+    setSaveNotice(null);
     try {
-      const definition = toDefinition(editor);
-      const payload = { businessId, name: editor.name, enabled: editor.enabled, definition };
-      const res = editor.id
-        ? await fetch(`/api/aiflows/${editor.id}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          })
-        : await fetch(`/api/aiflows`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-      const json = (await res.json()) as {
-        ok: boolean;
-        error?: { message: string };
-        data?: { id?: string; warnings?: string[] };
-      };
+      // Only the write is guarded: a failed list refresh after a successful
+      // write must never report "Save failed" (the flow already saved).
+      let writeRes: Response | undefined;
+      let writeJson:
+        | {
+            ok: boolean;
+            error?: { message: string };
+            data?: { id?: string; warnings?: string[] };
+          }
+        | undefined;
+      try {
+        const definition = toDefinition(editor);
+        const payload = { businessId, name: editor.name, enabled: editor.enabled, definition };
+        writeRes = editor.id
+          ? await fetch(`/api/aiflows/${editor.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            })
+          : await fetch(`/api/aiflows`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+        writeJson = (await writeRes.json()) as {
+          ok: boolean;
+          error?: { message: string };
+          data?: { id?: string; warnings?: string[] };
+        };
+      } catch {
+        // A thrown fetch (network failure) or a non-JSON error page must
+        // show an error instead of an unhandled rejection. A 2xx with an
+        // unparseable body may still have landed, so never call it a plain
+        // failure: ask for a refresh before saving again.
+        setError(
+          writeRes?.ok
+            ? "We could not confirm the save. Refresh the page before saving again."
+            : "Save failed"
+        );
+        return;
+      }
+      if (!writeJson) {
+        setError("Save failed");
+        return;
+      }
+      const json = writeJson;
       if (!json.ok) {
         // The save failed: clear the earlier sender-identity result/banner
         // so only the error shows (a stale "Saved, but..." heading must not
@@ -1759,7 +1816,8 @@ export function AiFlowsManager({
         setAiWarningsFromSave(true);
         setAiPrompt("");
         setSelectedNode(null);
-        await reload();
+        const refreshed = await reload();
+        if (!refreshed) setSaveNotice(SAVE_NOTICE_TEXT);
         return;
       }
       setEditor(null);
@@ -1768,11 +1826,8 @@ export function AiFlowsManager({
       setAiWarningsFromSave(false);
       setAiPrompt("");
       setSelectedNode(null);
-      await reload();
-    } catch {
-      // A thrown fetch (network failure) or a non-JSON error page must show
-      // an error instead of an unhandled rejection.
-      setError("Save failed");
+      const refreshed = await reload();
+      if (!refreshed) setSaveNotice(SAVE_NOTICE_TEXT);
     } finally {
       setBusy(false);
     }
@@ -2075,6 +2130,12 @@ export function AiFlowsManager({
         {error && (
           <p className="rounded-md border border-spark-orange/40 bg-spark-orange/5 px-3 py-2 text-sm text-spark-orange">
             {error}
+          </p>
+        )}
+
+        {saveNotice && (
+          <p className="rounded-md border border-signal-teal/40 bg-signal-teal/5 px-3 py-2 text-sm text-signal-teal">
+            {saveNotice}
           </p>
         )}
 
@@ -3411,6 +3472,11 @@ export function AiFlowsManager({
           {error}
         </p>
       )}
+      {saveNotice && (
+        <p className="rounded-md border border-signal-teal/40 bg-signal-teal/5 px-3 py-2 text-sm text-signal-teal">
+          {saveNotice}
+        </p>
+      )}
       <div className="flex items-center justify-between gap-3">
         {flows.length > 0 ? (
           <SortControl
@@ -3452,7 +3518,9 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.name === REVIEW_STARTER_NAME);
             return row ? { id: row.id, enabled: row.enabled } : null;
           })()}
-          onInstalled={reload}
+          onInstalled={async () => {
+            await reload();
+          }}
           onDismiss={() => dismissStarterCard("aiflows.review_request")}
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);
@@ -3471,7 +3539,9 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.name === DOC_RECEIPT_STARTER_NAME);
             return row ? { id: row.id, enabled: row.enabled } : null;
           })()}
-          onInstalled={reload}
+          onInstalled={async () => {
+            await reload();
+          }}
           onDismiss={() => dismissStarterCard("aiflows.document_receipt")}
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);
@@ -3490,7 +3560,9 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.name === NEW_LEAD_INTAKE_STARTER_NAME);
             return row ? { id: row.id, enabled: row.enabled } : null;
           })()}
-          onInstalled={reload}
+          onInstalled={async () => {
+            await reload();
+          }}
           onDismiss={() => dismissStarterCard("aiflows.new_lead_intake")}
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);

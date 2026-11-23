@@ -253,6 +253,76 @@ describe("findSenderIdentityWarnings", () => {
     ).toHaveLength(1);
   });
 
+  it("matches a business name with punctuation (Acme, Inc.)", () => {
+    // Bugbot c66yB4M, #2308 round 6: the whitespace split plus ASCII \b
+    // turned "Acme, Inc." into "Acme," and "Inc.", so "this is Acme."
+    // never matched.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, this is Acme.")]), {
+        businessName: "Acme, Inc."
+      })
+    ).toEqual([]);
+  });
+
+  it("matches accented names with or without the accent (Zoë / Zoe)", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, Zoë here.")]), {
+        businessName: "Zoë Spa"
+      })
+    ).toEqual([]);
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, Zoe here.")]), {
+        businessName: "Zoë Spa"
+      })
+    ).toEqual([]);
+  });
+
+  it("matches accented names with or without the accent (José / Jose)", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hola, soy José.")]), {
+        businessName: "José Ruiz"
+      })
+    ).toEqual([]);
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hola, soy Jose.")]), {
+        businessName: "José Ruiz"
+      })
+    ).toEqual([]);
+  });
+
+  it("matches a name with a curly apostrophe (O’Brien)", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, O’Brien here.")]), {
+        businessName: "O’Brien"
+      })
+    ).toEqual([]);
+  });
+
+  it("matches a hyphenated name across the hyphen (Mary-Jane)", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, Mary Jane here.")]), {
+        businessName: "Mary-Jane"
+      })
+    ).toEqual([]);
+  });
+
+  it("does not match Lane inside plane", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "We have a plane ticket for you.")]),
+        { businessName: "Brian Lane" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("does not count Inc. alone as identification for Acme, Inc.", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Inc. is the word.")]), {
+        businessName: "Acme, Inc."
+      })
+    ).toHaveLength(1);
+  });
+
   it("returns empty for a missing definition instead of crashing", () => {
     expect(findSenderIdentityWarnings(undefined as never)).toEqual([]);
     expect(findSenderIdentityWarnings({} as never)).toEqual([]);
