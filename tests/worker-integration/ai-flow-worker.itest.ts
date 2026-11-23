@@ -15,6 +15,7 @@ import {
   serviceDb,
   tickWorker
 } from "./harness";
+import { awaitSafeHourMargin } from "./safe-hour-margin";
 
 /**
  * The REAL ai-flow-worker against a REAL local Postgres: run claiming,
@@ -1600,13 +1601,21 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(bizErr).toBeNull();
     await seedTelnyx(biz);
     await seedContact(db, biz, LEAD_701);
-    const chiHour = Number(
-      new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/Chicago",
-        hour: "numeric",
-        hourCycle: "h23"
-      }).format(new Date())
-    );
+    // The 1h window is built from the current Chicago hour, so a rollover
+    // between building it and deciding it flips the locked Denver clock
+    // inside the window (NCPO reproduced it: built 23:59:55Z, decided
+    // 00:00:05Z). Wait out the last 2 minutes of the hour first, then
+    // re-read after the run settles and fail loudly if the hour moved.
+    await awaitSafeHourMargin("America/Chicago");
+    const chicagoHour = () =>
+      Number(
+        new Intl.DateTimeFormat("en-US", {
+          timeZone: "America/Chicago",
+          hour: "numeric",
+          hourCycle: "h23"
+        }).format(new Date())
+      );
+    const chiHour = chicagoHour();
     const hh = (h: number) =>
       `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
     const def = {
@@ -1648,6 +1657,9 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
 
     await settleRun(runId);
 
+    if (chicagoHour() !== chiHour) {
+      throw new Error("hour rolled over mid-test; window invalid");
+    }
     const run = await getRun(db, runId);
     expect(run.status).toBe("awaiting_approval");
     const options = (run.context as { approval?: { options?: unknown } }).approval
