@@ -39,6 +39,8 @@ import {
 } from "@/lib/db/business-language";
 import { getContactLanguage, type ContactLanguageRow } from "@/lib/db/contact-language";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
+import { getOverCapBehavior } from "@/lib/db/businesses";
+import type { OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import {
   getChatSpendSnapshotForBusiness,
   type ChatSpendSnapshot
@@ -75,14 +77,27 @@ import {
   US_SPELLING_PROMPT_LINE
 } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 
-/** Same honest copy as the webchat engine's over-cap refusal. */
-export const MESSENGER_ENGINE_OVER_CAP_REFUSAL = edgeEn.MESSENGER_OVER_CAP;
-
-/** Over-cap refusal in the thread's language (stored preferred_language). */
-export function messengerOverCapRefusal(language?: "en" | "es" | null): string {
-  return language === "es" ? edgeEs.MESSENGER_OVER_CAP : edgeEn.MESSENGER_OVER_CAP;
+/**
+ * Local-mode handoff line in the thread's language: the short promise a
+ * human will follow up, sent at most once per conversation per cap period
+ * when the free local model cannot answer the turn (Messenger has no
+ * local model, so every over-cap local turn qualifies). Same sentence as
+ * LOCAL_HANDOFF_LINE in the local gate; the Spanish copy lives beside
+ * MESSENGER_OVER_CAP in the edge strings.
+ */
+function messengerLocalHandoff(language?: "en" | "es" | null): string {
+  return language === "es" ? edgeEs.MESSENGER_LOCAL_HANDOFF : edgeEn.MESSENGER_LOCAL_HANDOFF;
 }
+
+/** Both language copies of the handoff line, for the once-per-period dedupe lookup. */
+const MESSENGER_LOCAL_HANDOFF_LINES = [
+  edgeEn.MESSENGER_LOCAL_HANDOFF,
+  edgeEs.MESSENGER_LOCAL_HANDOFF
+] as const;
 
 /**
  * Default history: 2.5-flash-lite → 2.5-flash (2026-07-16) after the Truly
@@ -313,12 +328,49 @@ export type MessengerGeminiTurnDeps = {
   checkScheduleTextEnabled?: (businessId: string) => Promise<boolean>;
   /** Injectable schedule-text core (tests). */
   scheduleText?: typeof scheduleTextTool;
+  /** Injectable over-cap choice read (tests). Defaults to the real read. */
+  getOverCapBehavior?: (businessId: string) => Promise<OverCapBehavior>;
+  /**
+   * Injectable cap-reached alert (tests). Defaults to the real
+   * sendCapAlertOnce call (kind chat_spend, once per period).
+   */
+  fireCapAlert?: (alert: {
+    businessId: string;
+    periodStart: string;
+    overCapBehavior: OverCapBehavior;
+    spendMicros: number;
+  }) => Promise<void>;
+  /**
+   * Injectable once-per-conversation-per-period handoff check (tests).
+   * Defaults to the real messenger_messages lookup: a handoff line
+   * already delivered to this conversation in this cap period. Never
+   * throws: a lookup blip sends the line again rather than silencing
+   * the lead.
+   */
+  hasSentLocalHandoff?: (check: {
+    businessId: string;
+    conversationId: string;
+    periodStart: string;
+  }) => Promise<boolean>;
 };
 
 export type MessengerGeminiTurnResult = {
   reply: string;
   /** True when the shared AI budget refused the turn (no Gemini call). */
   refusedOverCap: boolean;
+  /**
+   * True when the turn was suppressed entirely: the worker must send no
+   * outbound message. Only ever set alongside refusedOverCap; see
+   * suppressReason for why.
+   */
+  suppressedOverCap: boolean;
+  /**
+   * Why the turn was suppressed, when suppressedOverCap is set: "pause"
+   * when the tenant chose pause, "local_handoff_sent" when the local
+   * handoff already went out this period. The worker records it so the
+   * job's fail reason names the actual cause instead of always pause.
+   */
+  suppressReason?: "pause" | "local_handoff_sent";
   toolRounds: number;
 };
 
@@ -381,6 +433,76 @@ export async function runMessengerGeminiTurn(
     // every customer chat surface; there is no separate messenger agent card.
     ((businessId: string) => isAgentToolEnabled(businessId, "sms", "schedule_text"));
   const scheduleText = deps.scheduleText ?? scheduleTextTool;
+  // The raw behavior read; the use site below catches a failure and falls
+  // back to 'local', Brian's default (same as the dashboard route, the SMS
+  // worker, and the chat worker).
+  const readOverCapBehavior = deps.getOverCapBehavior ?? getOverCapBehavior;
+  // The cap-reached alert, fired at over-cap detection in either mode.
+  // Never throws: a failed alert must not fail the turn.
+  const fireCapAlert =
+    deps.fireCapAlert ??
+    (async (alert: {
+      businessId: string;
+      periodStart: string;
+      overCapBehavior: OverCapBehavior;
+      spendMicros: number;
+    }) => {
+      try {
+        const db = await createSupabaseServiceClient();
+        await sendCapAlertOnce(db, {
+          businessId: alert.businessId,
+          kind: "chat_spend",
+          periodKey: alert.periodStart,
+          notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
+          bearer: notificationsWebhookBearer(),
+          payload: {
+            surface: "messenger",
+            over_cap_behavior: alert.overCapBehavior,
+            spend_micros: alert.spendMicros
+          }
+        });
+      } catch (err) {
+        logger.warn("messenger engine: cap-reached alert failed", {
+          businessId: alert.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    });
+  // The handoff dedupe: a handoff line already delivered to this
+  // conversation in this cap period (either language copy). Fail open:
+  // a lookup blip sends the line again rather than silencing the lead.
+  const hasSentLocalHandoff =
+    deps.hasSentLocalHandoff ??
+    (async (check: { businessId: string; conversationId: string; periodStart: string }) => {
+      try {
+        const db = await createSupabaseServiceClient();
+        const { data, error } = await db
+          .from("messenger_messages")
+          .select("id")
+          .eq("business_id", check.businessId)
+          .eq("conversation_id", check.conversationId)
+          .eq("role", "assistant")
+          .in("content", [...MESSENGER_LOCAL_HANDOFF_LINES])
+          .gte("created_at", check.periodStart)
+          .limit(1);
+        if (error) {
+          logger.warn("messenger engine: handoff lookup failed; sending the line", {
+            businessId: check.businessId,
+            conversationId: check.conversationId,
+            error: error.message
+          });
+          return false;
+        }
+        return Array.isArray(data) && data.length > 0;
+      } catch (err) {
+        logger.warn("messenger engine: handoff lookup failed; sending the line", {
+          businessId: check.businessId,
+          conversationId: check.conversationId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return false;
+      }
+    });
   /* c8 ignore stop */
 
   const apiKey = env.GOOGLE_API_KEY ?? env.GEMINI_API_KEY ?? "";
@@ -488,9 +610,67 @@ export async function runMessengerGeminiTurn(
     (detected.persist ? detected.language : args.conversation.preferred_language ?? null);
 
   if (overCap) {
+    const overCapBehavior = await readOverCapBehavior(args.businessId).catch(
+      () => "local" as OverCapBehavior
+    );
+    // Messenger never fired the cap alert before: the meter's fuse only
+    // trips on a metered Gemini write, which never happens once turns
+    // refuse here. Fire at detection, in either mode; the once-per-period
+    // dedupe makes this safe on every over-cap turn.
+    await fireCapAlert({
+      businessId: args.businessId,
+      periodStart: snapshot.periodStart,
+      overCapBehavior,
+      spendMicros: snapshot.spendMicros
+    });
+    if (overCapBehavior === "pause") {
+      // Pause: no AI-generated reply on any channel, not even the
+      // visitor-facing refusal. The worker ends the job with no outbound
+      // message when suppressedOverCap is set.
+      logger.warn("messenger engine: over-cap turn suppressed in pause mode; no reply sent", {
+        businessId: args.businessId,
+        conversationId: args.conversation.id
+      });
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        suppressReason: "pause",
+        toolRounds: 0
+      };
+    }
+    // Local mode has no local model on this surface, so every over-cap
+    // turn is one the free model cannot answer: the first turn in a
+    // conversation per cap period gets the short handoff line, later
+    // turns get nothing (suppressed, same shape as pause, so the worker
+    // ends the job with no outbound message). The cap alert already
+    // fired above, in either mode.
+    if (
+      await hasSentLocalHandoff({
+        businessId: args.businessId,
+        conversationId: args.conversation.id,
+        periodStart: snapshot.periodStart
+      })
+    ) {
+      logger.warn(
+        "messenger engine: over-cap local turn suppressed; handoff already sent this period",
+        {
+          businessId: args.businessId,
+          conversationId: args.conversation.id
+        }
+      );
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        suppressReason: "local_handoff_sent",
+        toolRounds: 0
+      };
+    }
     return {
-      reply: messengerOverCapRefusal(threadLanguage ?? detected.language),
+      reply: messengerLocalHandoff(threadLanguage ?? detected.language),
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0
     };
   }
@@ -682,7 +862,7 @@ export async function runMessengerGeminiTurn(
           // see it. Null means no identity and no booking lookup.
           customerPhone: bookingPhone
         });
-        return { reply: guarded.reply, refusedOverCap: false, toolRounds };
+        return { reply: guarded.reply, refusedOverCap: false, suppressedOverCap: false, toolRounds };
       }
       // No text and no executable calls: an empty/thinking-only step.
       throw new Error("messenger_engine_no_reply");

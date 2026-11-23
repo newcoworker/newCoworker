@@ -15,5 +15,6 @@
   "SMS_NATURAL_STOP_REPLY": "Understood, you won't hear from us again.",
   "SMS_NATURAL_STOP_NEUTRAL": "Thanks for letting us know. I have passed your request to the team.",
   "SMS_STOP_SUFFIX": "Reply STOP to opt out.",
-  "MESSENGER_OVER_CAP": "Sorry, our chat assistant is temporarily unavailable. Please try again a bit later, or contact us directly and we'll be happy to help."
+  "MESSENGER_OVER_CAP": "Sorry, our chat assistant is temporarily unavailable. Please try again a bit later, or contact us directly and we'll be happy to help.",
+  "MESSENGER_LOCAL_HANDOFF": "Let me have someone get back to you."
 }

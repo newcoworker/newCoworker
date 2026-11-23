@@ -10,6 +10,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { logger } from "@/lib/logger";
 import { mintWidgetKey } from "@/lib/webchat/keys";
 import {
   DASHBOARD_PAGE_SIZE,
@@ -733,6 +734,44 @@ export async function completeWebchatJobFromPlatform(
     throw new Error(`completeWebchatJobFromPlatform: non-numeric message id ${String(data)}`);
   }
   return msgId;
+}
+
+/**
+ * End a platform-claimed job with NO outbound message and no reply
+ * persisted: the job flips to done without an assistant row, so the
+ * visitor's poll sees a done job and no new message. The platform
+ * equivalent of the box worker's completeWebchatJobSilently: pause-mode
+ * turns, and local-mode turns whose handoff line already went out this
+ * cap period. Guarded to rows still processing under THIS claim
+ * generation (same token as failWebchatJobFromPlatform), so a slow loser
+ * can never flip a job another request committed or reclaimed. The
+ * session's last_seen_at still advances (best-effort) so the session
+ * does not look abandoned.
+ */
+export async function completeWebchatJobSilentlyFromPlatform(
+  job: Pick<WebchatJobRow, "id" | "session_id">,
+  claimedAt: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error: sessionError } = await db
+    .from("webchat_sessions")
+    .update({ last_seen_at: new Date().toISOString() })
+    .eq("id", job.session_id);
+  if (sessionError) {
+    logger.warn("completeWebchatJobSilentlyFromPlatform: session bump failed", {
+      jobId: job.id,
+      error: sessionError.message
+    });
+  }
+  const { error } = await db
+    .from("webchat_jobs")
+    .update({ status: "done", completed_at: new Date().toISOString() })
+    .eq("id", job.id)
+    .eq("status", "processing")
+    .eq("claimed_by", WEBCHAT_PLATFORM_WORKER_ID)
+    .eq("claimed_at", claimedAt);
+  if (error) throw new Error(`completeWebchatJobSilentlyFromPlatform: ${error.message}`);
 }
 
 /**

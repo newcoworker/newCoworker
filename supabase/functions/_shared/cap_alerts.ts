@@ -65,6 +65,20 @@ export function smsCapPeriodKey(
 export type CapAlertResult = "sent" | "already_alerted" | "mark_failed" | "post_failed";
 
 /**
+ * Extra fields carried in the alert record's log_payload (alongside
+ * period_key). `surface` names the surface that detected the cap
+ * ("sms", "dashboard_chat", ...). `over_cap_behavior` is the tenant's
+ * over-cap choice at detection time; the notifications receiver branches
+ * its copy on it (paused vs local-model replies). The index signature
+ * keeps older callers' arbitrary fields working.
+ */
+export type CapAlertPayload = {
+  surface?: string;
+  over_cap_behavior?: "local" | "pause";
+  [key: string]: unknown;
+};
+
+/**
  * Stable Telnyx idempotency key for one window's cap-alert SMS, derived
  * from the same (business, period) the delivery claim keys on. A redelivery
  * after a timeout replays with this key, so Telnyx dedupes it even if the
@@ -174,7 +188,7 @@ export async function sendCapAlertOnce(
     /** `${SUPABASE_URL}/functions/v1/notifications` */
     notifyUrl: string;
     bearer: string;
-    payload?: Record<string, unknown>;
+    payload?: CapAlertPayload;
     fetchFn?: typeof fetch;
   }
 ): Promise<CapAlertResult> {

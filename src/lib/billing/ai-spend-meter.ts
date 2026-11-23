@@ -19,6 +19,7 @@ import { chatSpendBaseCapMicrosForTier } from "@/lib/db/chat-usage";
 import type { PlanTier } from "@/lib/plans/tier";
 import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
+import { parseOverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import { deriveMonthlyQuotaWindow } from "../../../supabase/functions/_shared/billing_period_window";
 import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 
@@ -266,10 +267,16 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
     // so this platform-side meter agrees with the chat-worker and SMS surfaces.
     const { data: bizRow } = await db
       .from("businesses")
-      .select("tier")
+      .select("tier, over_cap_behavior")
       .eq("id", args.businessId)
       .maybeSingle();
     const tier = (bizRow as { tier?: PlanTier | null } | null)?.tier ?? null;
+    // The tenant's over-cap choice rides on the fuse-trip alert so the
+    // owner hears paused vs local-model replies, not just "budget reached".
+    // Read here, on the metered write only, never per turn.
+    const overCapBehavior = parseOverCapBehavior(
+      (bizRow as { over_cap_behavior?: unknown } | null)?.over_cap_behavior ?? null
+    );
 
     let creditMicros = 0;
     const { data: creditRaw, error: creditErr } = await db.rpc("chat_active_credit_micros", {
@@ -327,7 +334,11 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
     const spendMicros = Number(row?.spend_micros);
     const notifyUrl = `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`;
     const bearer = notificationsWebhookBearer();
-    const alertPayload = { surface: args.surface, spend_micros: spendMicros || null };
+    const alertPayload = {
+      surface: args.surface,
+      spend_micros: spendMicros || null,
+      over_cap_behavior: overCapBehavior
+    };
     // Hard-cap alert wins when one write crosses both 80% and the cap.
     // The warning uses its own cap_kind, so claiming one does not consume
     // the other.

@@ -20,6 +20,8 @@ import {
 import { staffModeEnabled } from "@/lib/owner-surfaces/staff-mode";
 import { CoworkerProvisioningProgress } from "@/components/dashboard/CoworkerProvisioningProgress";
 import { PhoneNumberCard } from "@/components/dashboard/PhoneNumberCard";
+import { isChatOverCap, OverCapBehaviorCard } from "@/components/dashboard/OverCapBehaviorCard";
+import { parseOverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import { UnverifiedEmailBanner } from "@/components/dashboard/UnverifiedEmailBanner";
 import { getCustomerProfileByEmail } from "@/lib/db/customer-profiles";
 import { Card } from "@/components/ui/Card";
@@ -60,7 +62,7 @@ export default async function DashboardPage() {
   const { data: businesses } = await db
     .from("businesses")
     .select(
-      "id, name, owner_email, status, tier, enterprise_limits, is_paused, customer_channels_enabled, created_at, phone, timezone"
+      "id, name, owner_email, status, tier, enterprise_limits, is_paused, customer_channels_enabled, over_cap_behavior, created_at, phone, timezone"
     )
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false });
@@ -211,6 +213,12 @@ export default async function DashboardPage() {
               smsCampaignStatus={telnyxSettings?.telnyx_messaging_campaign_status ?? null}
             />
           </Card>
+
+          <OverCapBehaviorCard
+            businessId={business.id}
+            initialBehavior={parseOverCapBehavior(business.over_cap_behavior)}
+            isOverCap={isChatOverCap(chatAllowance)}
+          />
 
           {/* Status Card */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

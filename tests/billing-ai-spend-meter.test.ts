@@ -456,6 +456,60 @@ describe("meterGeminiSpendForBusiness", () => {
     );
   });
 
+  it("carries the tenant over-cap choice in the fuse-trip alert payload", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://sb.example";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "svc-key";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      businessRow: { tier: "standard", over_cap_behavior: "pause" },
+      recordResult: { data: [{ spend_micros: 10_000_050, fuse_newly_tripped: true }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      usage: { promptTokens: 100, outputTokens: 10 },
+      client: db as never
+    });
+
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      record: { log_payload: { over_cap_behavior: string } };
+    };
+    expect(body.record.log_payload.over_cap_behavior).toBe("pause");
+  });
+
+  it("defaults the fuse-trip alert payload to local when the business row is missing", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://sb.example";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "svc-key";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      businessRow: null,
+      recordResult: { data: [{ spend_micros: 10_000_050, fuse_newly_tripped: true }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      usage: { promptTokens: 100, outputTokens: 10 },
+      client: db as never
+    });
+
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      record: { log_payload: { over_cap_behavior: string } };
+    };
+    expect(body.record.log_payload.over_cap_behavior).toBe("local");
+  });
+
   it("sends the cap alert with the webhook token when that secret is set", async () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = "https://sb.example";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "svc-key";
