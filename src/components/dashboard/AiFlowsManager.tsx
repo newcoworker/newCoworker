@@ -218,6 +218,8 @@ type EditorState = {
   pauseOnResponseDays: number | null;
   /** Uncheck to enroll each contact at most once (GHL "allow re-entry"). */
   allowReentry: boolean;
+  /** Uncheck to still message contacts who already have an appointment booked. */
+  skipIfBooked: boolean;
   /** Let the texting coworker enroll the customer it's texting with. */
   agentInvocable: boolean;
   /** Voice call routing: frame this flow's alert texts in a row of asterisks. */
@@ -297,6 +299,7 @@ function emptyEditor(businessTimezone?: string | null): EditorState {
     stopOnResponse: false,
     pauseOnResponseDays: null,
     allowReentry: true,
+    skipIfBooked: true,
     agentInvocable: false,
     starAlerts: false,
     hideFromDigest: false,
@@ -524,6 +527,7 @@ function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): Editor
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
+    skipIfBooked: def.options?.skipIfBooked ?? true,
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
     hideFromDigest: def.options?.hideFromDigest ?? false,
@@ -553,6 +557,7 @@ function editorFromDefinition(
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
+    skipIfBooked: def.options?.skipIfBooked ?? true,
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
     hideFromDigest: def.options?.hideFromDigest ?? false,
@@ -1134,6 +1139,7 @@ function toDefinition(s: EditorState): AiFlowDefinition {
       stopOnResponse: s.stopOnResponse,
       ...(s.pauseOnResponseDays ? { pauseOnResponse: { days: s.pauseOnResponseDays } } : {}),
       allowReentry: s.allowReentry,
+      skipIfBooked: s.skipIfBooked,
       agentInvocable: s.agentInvocable,
       starAlerts: s.starAlerts,
       hideFromDigest: s.hideFromDigest
@@ -1923,6 +1929,7 @@ export function AiFlowsManager({
         stopOnResponse: def.options?.stopOnResponse ?? false,
         pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
         allowReentry: def.options?.allowReentry ?? true,
+        skipIfBooked: def.options?.skipIfBooked ?? true,
         agentInvocable: def.options?.agentInvocable ?? false,
         starAlerts: def.options?.starAlerts ?? false,
         hideFromDigest: def.options?.hideFromDigest ?? false,
@@ -3273,6 +3280,22 @@ export function AiFlowsManager({
               Uncheck to enroll each contact at most once, a lead who already ran this
               flow won&apos;t be re-enrolled when it triggers for them again. Test runs
               never count.
+            </p>
+          </div>
+          <div>
+            <label className="flex items-center gap-2 text-sm text-parchment/70">
+              <input
+                type="checkbox"
+                checked={editor.skipIfBooked}
+                onChange={(ev) => setEditor({ ...editor, skipIfBooked: ev.target.checked })}
+              />
+              Skip sends to contacts who already have an appointment booked
+            </label>
+            <p className="mt-1 pl-6 text-[11px] text-parchment/40">
+              Uncheck to still message people who already have an upcoming booking,
+              for example a Black Friday send to current clients. Checked, a booked
+              contact&apos;s lead-facing sends are skipped, or the run jumps to the
+              appointment_booked goal when the flow has one.
             </p>
           </div>
           {editor.channel === "voice" && (

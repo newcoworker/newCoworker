@@ -2406,6 +2406,16 @@ export const aiFlowDefinitionSchema = z.object({
       // GHL "allow re-entry": explicitly false blocks enrolling a contact
       // who already has a run of this flow. Default (undefined) = allowed.
       allowReentry: z.boolean().optional(),
+      /**
+       * Booking precheck opt-out: when EXPLICITLY false, the worker skips
+       * the pre-send booking check entirely for this flow, no precheck
+       * call, no jump to the appointment_booked goal, no already_booked
+       * skip. Default (undefined/true) = the check runs, today's behavior.
+       * Set false for flows whose audience is already booked on purpose,
+       * a Black Friday send to current clients, where the booking is the
+       * reason they are in the flow, not a reason to skip them.
+       */
+      skipIfBooked: z.boolean().optional(),
       // Post-extraction lead dedupe: when true, a run whose extracted lead
       // identity (vars.lead_phone / vars.lead_email, contact-expanded) plus
       // property (vars.lead_address, when both runs have one) matches an
@@ -4108,6 +4118,10 @@ export function salvageFlowDefinition(candidate: unknown): SalvagedFlow | null {
             (raw.options as Record<string, unknown>).captureStepScreenshots === true || undefined,
           starAlerts:
             (raw.options as Record<string, unknown>).starAlerts === true || undefined,
+          skipIfBooked:
+            (raw.options as Record<string, unknown>).skipIfBooked === false
+              ? false
+              : undefined,
           // An owner's digest preference has to survive a repair. Salvage runs
           // on an EDIT of a live flow too, so dropping it here would silently
           // un-mute a flow the owner muted, and the next daily summary would be
