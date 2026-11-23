@@ -1066,16 +1066,21 @@ const REFUSAL_PHRASES = [
  * it needs its object checked, so hasRemoveMeOptOut handles it.
  */
 const OPT_OUT_PATTERNS: readonly RegExp[] = [
-  /\bstop (texting|contacting|messaging|emailing|calling) (me|us|this number)\b/,
-  /\b(do not|dont) (contact|text|call) (me|us)\b/,
-  /\btake me off (your|this|the) list\b/,
-  /\bleave me alone\b/,
-  /\bno me contacte[ns]?\b/,
-  /\bno me escriba[ns]?\b/,
-  /\bno me llame[ns]?\b/,
-  /\bno me (manden|mandes|envien|envies) mensajes\b/,
-  /\bdej[ae]nme en paz\b/,
-  /\b(quitenme|saquenme) de (la|su|esta) lista\b/
+  /\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)( (and|or) (texting|calling|messaging|contacting|emailing))? (me|us|this number)\b/g,
+  /\bstop sending (me |us )?(texts|messages|emails)\b/g,
+  /\bquit (texting|calling|messaging|contacting) (me|us)\b/g,
+  /\bno more (texts|messages|calls|emails)\b/g,
+  /\b(lose|delete|remove) (my|this) number\b/g,
+  /\bdej(a|en) de (escribirme|llamarme|contactarme|mandarme mensajes)\b/g,
+  /\b(do not|dont) (contact|text|call) (me|us)\b/g,
+  /\btake me off (your|this|the) list\b/g,
+  /\bleave me alone\b/g,
+  /\bno me contacte[ns]?\b/g,
+  /\bno me escriba[ns]?\b/g,
+  /\bno me llame[ns]?\b/g,
+  /\bno me (manden|mandes|envien|envies) mensajes\b/g,
+  /\bdej[ae]nme en paz\b/g,
+  /\b(quitenme|saquenme) de (la|su|esta) lista\b/g
 ];
 
 /**
@@ -1084,7 +1089,7 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
  * opt-out even though "never" sits just before it.
  */
 const NEVER_OPT_OUT_PATTERNS: readonly RegExp[] = [
-  /\b(never|dont ever|do not ever) (text|contact|call|message|email) (me|us)( again)?\b/,
+  /\b(never( ever)?|dont ever|do not ever) (text|contact|call|message|email) (me|us)( again)?\b/,
   /\bnunca me (llamen|escriban|contacten)\b/
 ];
 
@@ -1162,6 +1167,25 @@ function hasUnsubscribeOptOut(cleaned: string): boolean {
   return true;
 }
 
+/**
+ * True when "opt out" or "optout" is an instruction to us. Mirrors
+ * hasUnsubscribeOptOut: a question about how to opt out ("how do I opt
+ * out?") asks how; it does not tell us to stop. A past-tense mention
+ * ("I didn't opt out") reports the past; it does not tell us to stop
+ * either. "I opted out" never matches: the past tense is its own word.
+ */
+function hasOptOutOptOut(cleaned: string): boolean {
+  const match = /\bopt ?out\b/.exec(cleaned);
+  if (!match) return false;
+  if (isNegatedOptOut(cleaned, match.index)) return false;
+  const before = cleaned.slice(0, match.index).trim();
+  // "how do I opt out?" asks how; "how to opt out?" the same.
+  if (/how (to|(do|can|could|would) (i|we|you))$/.test(before)) return false;
+  // "I didn't opt out" / "I did not opt out" mention the past.
+  if (/(didnt|did not)$/.test(before)) return false;
+  return true;
+}
+
 /** True when a hard opt-out pattern matches somewhere in the cleaned text. */
 function hasOptOut(cleaned: string): boolean {
   for (const pattern of NEVER_OPT_OUT_PATTERNS) {
@@ -1170,10 +1194,14 @@ function hasOptOut(cleaned: string): boolean {
   }
   if (hasRemoveMeOptOut(cleaned)) return true;
   if (hasUnsubscribeOptOut(cleaned)) return true;
+  if (hasOptOutOptOut(cleaned)) return true;
+  // Every match counts, not just the first: a negated first opt-out
+  // ("dont ever stop texting me") must not hide a later real one
+  // ("actually stop texting me").
   for (const pattern of OPT_OUT_PATTERNS) {
-    pattern.lastIndex = 0;
-    const match = pattern.exec(cleaned);
-    if (match && !isNegatedOptOut(cleaned, match.index)) return true;
+    for (const match of cleaned.matchAll(pattern)) {
+      if (!isNegatedOptOut(cleaned, match.index)) return true;
+    }
   }
   return false;
 }
@@ -1257,21 +1285,36 @@ const REFUSAL_CONTINUATIONS = [
 /**
  * The refusal phrase at the start of the message, if any, with the words
  * after it. The guards keep over-matches out: a bare "stop" counts only
- * as the whole message, "take me off" only for our list, "remove me
- * from" only for our list, texts, contacts or mailing, or "this", and
- * "unsubscribe from" never matches here at all: our-list cases end the
- * series through the opt-out check, and other lists are not about us.
+ * as the whole message, with only polite/closing words after it, or
+ * followed by a refusal ("stop, not interested"); "take me off" only for
+ * our list, "remove me from" only for our list, texts, contacts or
+ * mailing, or "this", and "unsubscribe from" never matches here at all:
+ * our-list cases end the series through the opt-out check, and other
+ * lists are not about us.
  */
 function findRefusal(body: string): { phrase: string; rest: string } | null {
   if ((WHOLE_MESSAGE_REFUSALS as readonly string[]).includes(body)) {
     return { phrase: body, rest: "" };
   }
+  // A bare "stop" counts when the rest is only polite/closing words:
+  // "stop please", "please stop", "stop it", "stop now". "stop by the
+  // office" is a visit, and "stop texting my wife" is not about us.
+  if (/^(please )?stop( (it|now|already|please|pls|thanks|thank you|ok))*$/.test(body)) {
+    return { phrase: "stop", rest: "" };
+  }
   for (const phrase of REFUSAL_PHRASES) {
     if (body !== phrase && !body.startsWith(`${phrase} `)) continue;
     const rest = body === phrase ? "" : body.slice(phrase.length + 1);
-    // A bare "stop" counts only as the whole message: "stop by the
-    // office" is a visit, and "stop texting my wife" is not about us.
-    if (phrase === "stop" && rest !== "") continue;
+    // A bare "stop" counts only as the whole message or the polite
+    // pattern above, unless a refusal follows it: "stop, not interested"
+    // is a refusal, while "stop by the office" is a visit and "stop
+    // texting my wife" is not about us.
+    if (phrase === "stop" && rest !== "") {
+      const followedByRefusal = REFUSAL_PHRASES.some(
+        (p) => p !== "stop" && (rest === p || rest.startsWith(`${p} `))
+      );
+      if (!followedByRefusal) continue;
+    }
     // "Take me off" counts only for our list, never a waitlist.
     if (phrase === "take me off" && rest !== "" && !isOurListRest(rest)) continue;
     // "Remove me from" counts only when the object is ours.

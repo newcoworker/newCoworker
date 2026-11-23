@@ -652,6 +652,19 @@ describe("nurture pause on reply", () => {
       resumeAtMs: ANCHOR + 60_000 + 5 * 24 * 60 * 60_000
     });
   });
+
+  it("defers a nurture reply 10 days from the cadence pauseDays when the flow sets none", () => {
+    const decision = decideFollowUp({
+      cadence: nurtureCadence({}, { pauseDays: 10 }),
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 60_000, humanReplied: true, pauseDays: null })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: ANCHOR + 60_000 + 10 * 24 * 60 * 60_000
+    });
+  });
 });
 
 describe("classifyCadenceReply", () => {
@@ -718,6 +731,27 @@ describe("classifyCadenceReply", () => {
     // Negation counts only directly before the stop verb.
     ["I dont care, stop texting me", "not_interested"],
     ["Never, ever, do not contact me", "not_interested"],
+    // Round 6: bare "stop" counts when the rest is only polite/closing
+    // words, or a refusal; the opt-out list covers the verb forms.
+    ["Stop please", "not_interested"],
+    ["please stop", "not_interested"],
+    ["Stop it", "not_interested"],
+    ["Stop, not interested", "not_interested"],
+    ["stop sending me texts", "not_interested"],
+    ["Stop calling and texting me", "not_interested"],
+    ["stop texting and calling me", "not_interested"],
+    ["quit texting me", "not_interested"],
+    ["stop txting me", "not_interested"],
+    ["opt out", "not_interested"],
+    ["No more texts", "not_interested"],
+    ["never ever text me again", "not_interested"],
+    ["Lose my number", "not_interested"],
+    ["remove my number", "not_interested"],
+    ["delete my number", "not_interested"],
+    ["Deja de escribirme", "not_interested"],
+    // First-match bug: a negated first opt-out does not hide a later
+    // real one.
+    ["dont ever stop texting me, actually stop texting me", "not_interested"],
     // A permanent word anywhere in a refusal ends the series, and is
     // checked before the keep-going time phrases.
     ["not now or ever", "not_interested"],
