@@ -73,6 +73,7 @@ import { EnterpriseModelsEditor } from "@/components/admin/EnterpriseModelsEdito
 import { parseEnterpriseModels } from "@/lib/plans/enterprise-models";
 import { ComplianceModuleEditor } from "@/components/admin/ComplianceModuleEditor";
 import { parseComplianceModule } from "@/lib/compliance/module";
+import { checkTenantFairHousingFlag } from "@/lib/compliance/fha";
 import { listEnterpriseDeals, enterpriseDealPayUrl } from "@/lib/db/enterprise-deals";
 import { resolveDeployedVpsSize, resolveVpsSize } from "@/lib/vps/size";
 import { entitlementBillingMismatch } from "@/lib/billing/plan-change-copy";
@@ -277,6 +278,19 @@ export default async function BusinessDetailPage({
   }));
 
   if (!business) notFound();
+
+  // Fair Housing / real-estate compliance language in a tenant whose
+  // industry is not housing or real estate. The soul and knowledge are the
+  // texts the agent actually answers from, so a housing guardrail here
+  // usually means the vault was copied from a housing tenant, or the
+  // industry on file is wrong. Housing tenants never flag.
+  const fairHousingFlag = config
+    ? checkTenantFairHousingFlag({
+        businessType: business.business_type,
+        soulMd: config.soul_md,
+        knowledgeMd: [config.memory_md, config.website_md].filter(Boolean).join("\n")
+      })
+    : null;
 
   // This tenant's economics from the margin engine (same numbers as
   // /admin/costs and /admin/usage). Best effort, the page renders without
@@ -1216,6 +1230,14 @@ export default async function BusinessDetailPage({
           <h2 className="text-xs font-semibold text-parchment/40 uppercase tracking-wider mb-4">
             Agent Configuration
           </h2>
+          {fairHousingFlag && (
+            <p className="mb-4 rounded-md border border-amber-300/40 bg-amber-300/5 px-3 py-2 text-sm text-amber-200">
+              Fair Housing language found in this tenant&apos;s{" "}
+              {fairHousingFlag.sources.join(" and ")} ({fairHousingFlag.matchedPhrases.join(", ")}
+              ), but the industry is not housing or real estate. This usually means the soul or
+              knowledge was copied from a housing tenant, or the industry on file is wrong.
+            </p>
+          )}
           <SoulEditor
             businessId={businessId}
             initialSoul={config.soul_md}

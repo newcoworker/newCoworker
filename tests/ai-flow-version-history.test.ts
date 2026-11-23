@@ -142,4 +142,33 @@ describe("buildFlowHistory", () => {
     expect(entries[0].name).toBe("Old name");
     expect(entries[0].replacedAt).toBe("2026-08-18T04:00:00Z");
   });
+
+  it("shows the resolved label for a stamped user id, and a team member without one", () => {
+    const userId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const labelled = buildFlowHistory([version({ id: 9, actor: userId })], {
+      name: "Lead follow-up",
+      definition: def("reworded")
+    }, { actorLabels: new Map([[userId, "teammate@example.com"]]) });
+    expect(labelled[0].actor).toBe("teammate@example.com");
+
+    const unlabelled = buildFlowHistory([version({ id: 9, actor: userId })], {
+      name: "Lead follow-up",
+      definition: def("reworded")
+    });
+    expect(unlabelled[0].actor).toBe("a team member");
+
+    const phone = buildFlowHistory([version({ id: 9, actor: "+15551234567" })], {
+      name: "Lead follow-up",
+      definition: def("reworded")
+    });
+    expect(phone[0].actor).toBe("+15551234567");
+  });
+
+  it("keeps a null actor null even when labels are supplied", () => {
+    const entries = buildFlowHistory([version({ id: 9, actor: null })], {
+      name: "Lead follow-up",
+      definition: def("reworded")
+    }, { actorLabels: new Map([["aaaaaaaa-1111-4111-8111-111111111111", "teammate@example.com"]]) });
+    expect(entries[0].actor).toBeNull();
+  });
 });

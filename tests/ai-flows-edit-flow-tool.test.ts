@@ -20,7 +20,7 @@ import {
   editAiflowToolArgsSchema,
   type EditFlowToolDeps
 } from "@/lib/ai-flows/edit-flow-tool";
-import type { AiFlowRow } from "@/lib/ai-flows/db";
+import type { AiFlowRow, UpdateAiFlowInput } from "@/lib/ai-flows/db";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import type { PendingEditRow } from "@/lib/ai-flows/pending-edits";
 
@@ -588,20 +588,25 @@ describe("editAiFlowTool: applying (second call)", () => {
     expect(deps.consumeEdit).not.toHaveBeenCalled();
   });
 
-  it("a persist failure degrades to an honest 'not changed' (Error and non-Error throws)", async () => {
+  it("a persist failure restores the confirmation so the same token can retry (Error and non-Error throws)", async () => {
+    // A failed write used to burn the single-use token on a change that
+    // never landed, so the owner had to describe the whole edit again.
+    // The claim is now released on failure, and the message says so.
+    const restoreEdit = vi.fn(async () => true);
     const deps = happyDeps({
       persistUpdate: vi.fn(async () => {
         throw new Error("db down");
-      })
+      }),
+      restoreEdit
     });
     const res = await editAiFlowTool(BIZ, CONFIRM, deps);
     expect(res).toMatchObject({ ok: false });
     if (!res.ok) {
       expect(res.message).toContain("NOT changed");
-      // Honest about the spent token rather than inviting a retry that would
-      // come back "already applied".
-      expect(res.message).toContain("used up");
+      expect(res.message).toContain("still valid");
+      expect(res.message).not.toContain("used up");
     }
+    expect(restoreEdit).toHaveBeenCalledWith(BIZ, TOKEN);
     expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
       "edit_aiflow: persist failed",
       expect.objectContaining({ error: "db down" })
@@ -610,9 +615,74 @@ describe("editAiFlowTool: applying (second call)", () => {
     const deps2 = happyDeps({
       persistUpdate: vi.fn(async () => {
         throw "string failure";
-      })
+      }),
+      restoreEdit: vi.fn(async () => true)
     });
     expect(await editAiFlowTool(BIZ, CONFIRM, deps2)).toMatchObject({ ok: false });
+  });
+
+  it("a persist failure whose restore also fails stays honest about the spent token", async () => {
+    const restoreEdit = vi.fn(async () => {
+      throw new Error("db down");
+    });
+    const deps = happyDeps({
+      persistUpdate: vi.fn(async () => {
+        throw new Error("db down");
+      }),
+      restoreEdit
+    });
+    const res = await editAiFlowTool(BIZ, CONFIRM, deps);
+    expect(res).toMatchObject({ ok: false });
+    if (!res.ok) {
+      expect(res.message).toContain("NOT changed");
+      expect(res.message).toContain("used up");
+    }
+
+    // A non-Error restore throw degrades the same way, not with a crash.
+    const deps2 = happyDeps({
+      persistUpdate: vi.fn(async () => {
+        throw new Error("db down");
+      }),
+      restoreEdit: vi.fn(async () => {
+        throw "string failure";
+      })
+    });
+    const res2 = await editAiFlowTool(BIZ, CONFIRM, deps2);
+    expect(res2).toMatchObject({ ok: false });
+    if (!res2.ok) expect(res2.message).toContain("used up");
+  });
+
+  it("a Rowboat confirm passes the fail-closed actor check", async () => {
+    // updateAiFlow refuses a stamped source with a null actor. The Rowboat
+    // webhook carries no caller identity, so its confirms stamp the
+    // dashboard_chat system label instead of null.
+    const failClosedPersist = vi.fn(async (input: UpdateAiFlowInput) => {
+      if (
+        input.editSource !== undefined &&
+        input.editSource.trim().length > 0 &&
+        (input.editActor === undefined ||
+          input.editActor === null ||
+          input.editActor.trim().length === 0)
+      ) {
+        throw new Error(
+          `updateAiFlow: editSource "${input.editSource}" requires an editActor`
+        );
+      }
+      return flowRow({ definition: EDITED });
+    });
+    const deps = happyDeps({
+      editSource: "ai_edit_dashboard",
+      editActor: "dashboard_chat",
+      persistUpdate: failClosedPersist
+    });
+    const res = await editAiFlowTool(BIZ, CONFIRM, deps);
+    expect(res).toMatchObject({ ok: true, applied: true });
+    expect(failClosedPersist).toHaveBeenCalledWith(
+      expect.objectContaining({
+        editSource: "ai_edit_dashboard",
+        editActor: "dashboard_chat"
+      })
+    );
   });
 
   it("announces the applied change out of band, with the diff the owner approved", async () => {
@@ -635,7 +705,8 @@ describe("editAiFlowTool: applying (second call)", () => {
     const deps = happyDeps({
       persistUpdate: vi.fn(async () => {
         throw new Error("db down");
-      })
+      }),
+      restoreEdit: vi.fn(async () => true)
     });
     await editAiFlowTool(BIZ, CONFIRM, deps);
     expect(deps.announce).not.toHaveBeenCalled();

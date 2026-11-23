@@ -9,6 +9,7 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { createAiFlow, listAiFlows } from "@/lib/ai-flows/db";
+import { senderIdentityWarningsForBusiness } from "@/lib/ai-flows/sender-identity";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
@@ -66,7 +67,9 @@ export async function POST(request: Request) {
       definition: body.definition,
       createdBy: user.userId ?? null
     });
-    return successResponse(row, 201);
+    // Advisory only, same as the PATCH route: the flow saves either way.
+    const warnings = await senderIdentityWarningsForBusiness(body.businessId, row.definition);
+    return successResponse({ ...row, warnings }, 201);
   } catch (err) {
     if (err instanceof AiFlowValidationError) {
       return errorResponse("VALIDATION_ERROR", `${err.message}: ${err.issues.join("; ")}`);

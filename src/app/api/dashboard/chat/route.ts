@@ -1273,7 +1273,7 @@ export async function handleDashboardChatPost(
         // answer") need headroom beyond the default 4 steps.
         maxToolSteps: 6,
         flowEditSource: "ai_edit_dashboard",
-        flowEditActor: user.email ?? user.userId,
+        flowEditActor: user.userId,
         claimCaller: callerRole
           ? {
               role: callerRole,
