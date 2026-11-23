@@ -1700,11 +1700,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         console.error("save lead on first sight", e);
       }
     }
-    // A step under an untaken (or not-yet-evaluated) branch arm never runs,
-    // recorded "skipped" like a when_unmet skip, so run history shows every
-    // path with the untaken ones greyed.
-    if (branchPath.length > 0 && !isOnActivePath(branchPath, scope.vars)) {
-      await recordStep(supabase, run, index, step, "skipped", { skipped: "branch_not_taken" });
+    // Recovery run (options.skipIfBooked recovery): only the listed
+    // already_booked steps send. Every other step is recorded skipped and
+    // never runs, so a notify_owner or post-goal step the original run
+    // already fired is not replayed. This check runs before the branch
+    // check, so on a recovery run every step outside the recovery list is
+    // recorded recovery_not_included regardless of branch state.
+    if (recoverySteps !== null && !recoverySteps.has(index)) {
+      await recordStep(supabase, run, index, step, "skipped", {
+        skipped: RECOVERY_NOT_INCLUDED_SKIP
+      });
       index += 1;
       stampResumeMarker(index);
       await updateRun(supabase, run.id, {
@@ -1713,14 +1718,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       });
       continue;
     }
-    // Recovery run (options.skipIfBooked recovery): only the listed
-    // already_booked steps send. Every other step is recorded skipped and
-    // never runs, so a notify_owner or post-goal step the original run
-    // already fired is not replayed.
-    if (recoverySteps !== null && !recoverySteps.has(index)) {
-      await recordStep(supabase, run, index, step, "skipped", {
-        skipped: RECOVERY_NOT_INCLUDED_SKIP
-      });
+    // A step under an untaken (or not-yet-evaluated) branch arm never runs,
+    // recorded "skipped" like a when_unmet skip, so run history shows every
+    // path with the untaken ones greyed.
+    if (branchPath.length > 0 && !isOnActivePath(branchPath, scope.vars)) {
+      await recordStep(supabase, run, index, step, "skipped", { skipped: "branch_not_taken" });
       index += 1;
       stampResumeMarker(index);
       await updateRun(supabase, run.id, {

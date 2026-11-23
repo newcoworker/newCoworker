@@ -1504,10 +1504,23 @@ describe("named --run-id selectors resolve outside the --limit window", () => {
       { lead_phone: leadPhone, lead_email: "new@example.com", lead_name: "New Lead" },
       { created_at: new Date(Date.now() - 3600_000).toISOString() }
     );
+    // One booked answer per original run: the precheck is a FIFO queue
+    // and each run consumes one call, so a single queued answer would
+    // leave the second run to send its steps instead of skipping them.
+    fakeApp.scriptPrecheck(true);
     fakeApp.scriptPrecheck(true);
     await tickWorker();
     expect((await getRun(db, runOldId)).status).toBe("done");
     expect((await getRun(db, runNewId)).status).toBe("done");
+    // Both originals skipped both steps as already_booked; that is the
+    // precondition the script plans from, so assert it before invoking it.
+    for (const originalId of [runOldId, runNewId]) {
+      const originalSteps = await getSteps(db, originalId);
+      expect(originalSteps).toHaveLength(2);
+      for (const step of originalSteps) {
+        expect((step.result as { skipped?: string })?.skipped).toBe("already_booked");
+      }
+    }
 
     // --limit 1 sees only the newest run, but the named older run resolves
     // by direct lookup and still plans.
@@ -1530,10 +1543,10 @@ describe("named --run-id selectors resolve outside the --limit window", () => {
       .neq("id", runOldId)
       .neq("id", runNewId);
     expect(recErr).toBeNull();
-    expect(recoveryRows).toHaveLength(1);
-    expect((recoveryRows as Array<{ dedupe_key: string }>)[0].dedupe_key).toBe(
-      `skipifbooked-recovery:${runOldId}:0`
-    );
+    expect(
+      (recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key),
+      `expected exactly one recovery run for ${runOldId} step 0`
+    ).toEqual([`skipifbooked-recovery:${runOldId}:0`]);
     const recoveryRunId = (recoveryRows as Array<{ id: string }>)[0].id;
 
     await tickWorker();
