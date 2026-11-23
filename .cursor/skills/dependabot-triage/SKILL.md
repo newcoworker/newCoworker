@@ -40,9 +40,9 @@ often flips to success minutes after the last workflow finishes.
 ## Cloud Agent auto-merge (sibling)
 
 Cloud Agent PRs are not Dependabot PRs. They are opened as the human who
-started the run, on a head branch in `AUTOMERGE_BRANCH_PREFIXES`
-(`cursor/` and `muse/` today), so this Dependabot author + label
-gate cannot see them. `.github/workflows/cursor-automerge.yml` is the
+started the run, on a head branch in this same repo (any branch name; the
+same-repo gate in `.github/scripts/cursor-automerge.sh`), so this
+Dependabot author + label gate cannot see them. `.github/workflows/cursor-automerge.yml` is the
 sibling: same squash-merge path, plus Loupe (`lupe`) must conclude SUCCESS
 (Bugbot SUCCESS is not a substitute) and `mergeStateStatus` must be CLEAN
 on two reads. A pull request whose base is not the default branch is

@@ -2,10 +2,9 @@
 # Squash-merge a Cloud Agent PR only when the repo merge policy is satisfied.
 #
 # Cloud Agent PRs are opened as the human who started the run (not cursor[bot]),
-# on a branch whose name starts with a prefix in AUTOMERGE_BRANCH_PREFIXES
-# (cursor/ and muse/ today). Dependabot's automerge keys on the bot author
-# and a label; that cannot see these PRs. This script is the same strict gate
-# plus two extras Dependabot does not need:
+# on a head branch in this same repo (any branch name). Dependabot's automerge
+# keys on the bot author and a label; that cannot see these PRs. This script
+# is the same strict gate plus two extras Dependabot does not need:
 #   - Loupe (the lupe check) must have concluded SUCCESS. That Anthropic
 #     review is the auto-merge reviewer. Bugbot SUCCESS is not a substitute,
 #     including when Bugbot already passed. A non-success Bugbot (NEUTRAL,
@@ -38,9 +37,10 @@
 # state still takes a single read. UNKNOWN_POLL_SLEEPS is the backoff
 # schedule in seconds (default "2 4 8 16 32"); the last value repeats
 # until the budget is spent.
-# AUTOMERGE_BRANCH_PREFIXES is the only prefix allowlist. An unset value
-# defaults to "cursor/ muse/". An explicit empty value matches nothing.
-# Each entry must end with / so muse/ does not match museum/.
+# The gate is same-repo, not a branch prefix allowlist: the head must live in
+# this repo (never a fork) and the base must be the default branch.
+# Dependabot heads (dependabot/ branches) and the Dependabot author are
+# excluded so dependabot-automerge.yml stays their only path.
 set -euo pipefail
 
 POLL_SECONDS="${POLL_SECONDS:-30}"
@@ -49,44 +49,7 @@ UNKNOWN_POLL_SLEEPS="${UNKNOWN_POLL_SLEEPS:-2 4 8 16 32}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
-# ${var-default} keeps an explicit empty string empty. ${var:-default} would
-# silently restore the default and merge branches the operator meant to stop.
-AUTOMERGE_BRANCH_PREFIXES="${AUTOMERGE_BRANCH_PREFIXES-cursor/ muse/}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
-
-# Fail closed before any merge decision. An entry without a trailing slash
-# would match a longer name (muse matching museum).
-validate_automerge_prefixes() {
-  local prefix
-  local saw=0
-  for prefix in $AUTOMERGE_BRANCH_PREFIXES; do
-    saw=1
-    case "$prefix" in
-      */) ;;
-      *)
-        echo "AUTOMERGE_BRANCH_PREFIXES entry '$prefix' must end with / so it cannot match a longer branch name."
-        exit 1
-        ;;
-    esac
-  done
-  if [ "$saw" -eq 0 ]; then
-    echo "AUTOMERGE_BRANCH_PREFIXES is empty; refusing to match any branch."
-    exit 1
-  fi
-}
-
-# True when head_ref starts with one allowlisted prefix.
-head_matches_automerge_prefix() {
-  local head_ref="$1"
-  local prefix
-  [ -n "$head_ref" ] || return 1
-  for prefix in $AUTOMERGE_BRANCH_PREFIXES; do
-    case "$head_ref" in
-      "$prefix"*) return 0 ;;
-    esac
-  done
-  return 1
-}
 
 # True when the pull request is already merged. A GITHUB_TOKEN merge does
 # not emit a push, so the caller must still dispatch CI on main.
@@ -267,7 +230,7 @@ dispatch_main_ci() {
 refresh_pr_view() {
   local pr="$1"
   pr_json=$(gh pr view "$pr" --repo "$REPO" \
-    --json headRefOid,headRefName,baseRefName,state,isDraft,mergeStateStatus,mergeable,isCrossRepository)
+    --json headRefOid,headRefName,baseRefName,state,isDraft,mergeStateStatus,mergeable,isCrossRepository,headRepository,author)
   cur_sha=$(echo "$pr_json" | jq -r '.headRefOid')
   state=$(echo "$pr_json" | jq -r '.state')
   is_draft=$(echo "$pr_json" | jq -r '.isDraft')
@@ -279,6 +242,8 @@ refresh_pr_view() {
   # gh's GraphQL field uses UNKNOWN for the same pause.
   mergeable=$(echo "$pr_json" | jq -r 'if has("mergeable") then (if .mergeable == null then "null" else (.mergeable | tostring) end) else "ABSENT" end')
   is_cross=$(echo "$pr_json" | jq -r '.isCrossRepository')
+  head_repo=$(echo "$pr_json" | jq -r '.headRepository.nameWithOwner // empty')
+  author=$(echo "$pr_json" | jq -r '.author.login // empty')
 }
 
 # True when GitHub has not finished computing mergeability. A known
@@ -301,10 +266,27 @@ pr_identity_block() {
   [ "$state" = "OPEN" ] || { echo "PR #$pr is $state"; return 1; }
   [ "$is_draft" = "false" ] || { echo "PR #$pr is a draft"; return 1; }
   [ "$is_cross" = "false" ] || { echo "PR #$pr is from a fork (isCrossRepository=$is_cross)"; return 1; }
-  if ! head_matches_automerge_prefix "$head_ref"; then
-    echo "PR #$pr head is $head_ref, not an automerge branch (prefixes: ${AUTOMERGE_BRANCH_PREFIXES})"
+  # Same-repo gate: the head must live in this repo. A fork is already
+  # caught above; this is the explicit check the gate is named for.
+  if [ "$head_repo" != "$REPO" ]; then
+    echo "PR #$pr head is in ${head_repo:-<unknown>}, not $REPO"
     return 1
   fi
+  # Dependabot stays on dependabot-automerge.yml. Match both the branch
+  # prefix and the author login: gh reports the bot as "app/dependabot"
+  # via `gh pr view --json author` and "dependabot[bot]" in payloads.
+  case "$head_ref" in
+    dependabot/*)
+      echo "PR #$pr head is $head_ref, a Dependabot branch; dependabot-automerge.yml is its only path"
+      return 1
+      ;;
+  esac
+  case "$author" in
+    "dependabot[bot]"|"app/dependabot")
+      echo "PR #$pr author is $author, a Dependabot author; dependabot-automerge.yml is its only path"
+      return 1
+      ;;
+  esac
   # Stacked PRs target another pull request, not the default branch. Merging
   # one from here would land work that has not passed this gate on its own,
   # or would land it before its base exists on the default branch. After the
@@ -514,8 +496,6 @@ evaluate_pr() {
   dispatch_main_ci
 }
 
-validate_automerge_prefixes
-
 PR_NUMBERS=""
 case "$EVENT_NAME" in
   schedule|workflow_dispatch)
@@ -525,9 +505,13 @@ case "$EVENT_NAME" in
     while IFS=$'\t' read -r number head_ref is_draft; do
       [ -n "$number" ] || continue
       [ "$is_draft" = "false" ] || continue
-      if head_matches_automerge_prefix "$head_ref"; then
-        PR_NUMBERS="${PR_NUMBERS}${PR_NUMBERS:+ }${number}"
-      fi
+      # Dependabot heads are not this script's to merge; the gate in
+      # pr_identity_block is the backstop, this keeps them out of the
+      # sweep list. Every other same-repo head is a candidate.
+      case "$head_ref" in
+        dependabot/*) continue ;;
+      esac
+      PR_NUMBERS="${PR_NUMBERS}${PR_NUMBERS:+ }${number}"
     done < <(printf '%s\n' "$list_json" | jq -r '.[] | [.number, .headRefName, (.isDraft | tostring)] | @tsv')
     echo "Sweep: considering PR(s): ${PR_NUMBERS:-<none>}"
     ;;
