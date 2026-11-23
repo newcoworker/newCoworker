@@ -4537,6 +4537,10 @@ function StepFields({
             </div>
           )}
         </div>
+        <LocationIdField
+          value={step.locationId ?? ""}
+          onChange={(v) => patchStep(index, { locationId: v.trim() ? v.trim() : undefined })}
+        />
       </div>
     );
   }
@@ -5425,6 +5429,10 @@ function StepFields({
             </div>
           )}
         </div>
+        <LocationIdField
+          value={step.locationId ?? ""}
+          onChange={(v) => patchStep(index, { locationId: v.trim() ? v.trim() : undefined })}
+        />
         <div className="rounded-md border border-parchment/10 bg-deep-ink/30 px-3 py-2 space-y-2">
           <label className="flex items-center gap-2 text-xs text-parchment/70">
             <input
@@ -6800,6 +6808,10 @@ function StepFields({
           timezoneInput={timezoneInput}
           onChange={(cw) => patchStep(index, { callWindow: cw ?? undefined })}
         />
+        <LocationIdField
+          value={step.locationId ?? ""}
+          onChange={(v) => patchStep(index, { locationId: v.trim() ? v.trim() : undefined })}
+        />
         <Field
           label="Give up waiting for the outcome after (minutes, optional)"
           value={step.waitMinutes === undefined ? "" : String(step.waitMinutes)}
@@ -8113,5 +8125,29 @@ function Field({
       )}
       {help && <p className="mt-1 text-[11px] text-parchment/40">{help}</p>}
     </div>
+  );
+}
+
+/**
+ * Location clock for send_sms, place_ai_call and route_to_team. The value is
+ * a business_locations row id; there is no locations picker in the dashboard
+ * yet, so the id is pasted in and the save validator rejects a non-UUID.
+ * At run time the location time zone sits between the contact and the
+ * business when quiet hours or the call/offer window resolve.
+ */
+function LocationIdField({
+  value,
+  onChange
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <Field
+      label="Location id (optional)"
+      value={value}
+      onChange={onChange}
+      help="The clinic or office this step belongs to, as a business_locations id. Its time zone sits between the contact and the business when quiet hours or the call/offer window resolve. Leave blank for no location clock."
+    />
   );
 }

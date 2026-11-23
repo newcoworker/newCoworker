@@ -62,7 +62,8 @@ import {
   contactAliasOrFilter,
   contactKeyEmail,
   emailIlikePattern,
-  isEmailContactKey
+  isEmailContactKey,
+  isEmptyPhoneValue
 } from "../_shared/contact_key.ts";
 import {
   acceptSelfNameRetryValue,
@@ -170,6 +171,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
 } from "../_shared/ai_flows/steps.ts";
@@ -734,6 +736,26 @@ type Scope = {
    * business row has no zone. Never fall back to UTC for that check.
    */
   businessTimezone?: string;
+  /**
+   * IANA zone from the run contact's contacts row, loaded once per claim
+   * (trigger sender / lead phone / contact ref). The recipient clock: quiet
+   * hours, call windows, and flow windows resolve contact first, then the
+   * step location, then the business. Unset when the contact has no zone.
+   * Derived only; buildContext omits it.
+   */
+  contactTimezone?: string;
+  /**
+   * IANA zone from the CURRENT step's business_locations row (step.locationId),
+   * loaded per step in runStep and cached below. Cleared for steps without a
+   * location so one step's clock never leaks into the next. Derived only;
+   * buildContext omits it.
+   */
+  locationTimezone?: string;
+  /**
+   * Per-claim memo for business_locations timezone reads, keyed by location
+   * id. Never persisted (buildContext keeps vars/trigger only).
+   */
+  locationTimezoneCache?: Map<string, string | null>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1088,6 +1110,45 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       ? await readContactLanguageValue(supabase, run.business_id, languageE164)
       : "";
   }
+  // Recipient clock for the whole run: the contact's stored zone, read at
+  // claim start from the same contacts row the language comes from, then
+  // refreshed at every step boundary when a phone key first appears (an
+  // intake or webhook run often extracts the lead phone only mid-claim).
+  // Keys in order: the lead phone already in vars (a resumed run), the
+  // group-lead phone, then the trigger sender. A flow whose recipient is
+  // only named by a contact ref (no phone anywhere yet) falls back to that
+  // ref's row once the flattened steps are computed below. A read failure
+  // leaves the zone unset and the business zone decides; it never fails the
+  // claim.
+  // An extract that finds no number publishes a no-value spelling (see
+  // sanitizeExtractedPhone and the shared EMPTY_PHONE_VALUES set) into
+  // lead_phone; it names no contact, so it must not count as a phone key.
+  // Otherwise the mid-claim refresh looks "n/a" up, finds no row, and
+  // clears a zone already loaded from trigger.from or a toRef contact.
+  // The same shared set gates every phone-value read, so the worker and
+  // the extractor can never disagree about what "no value" means again.
+  const phoneKeyValue = (v: unknown): string => {
+    if (typeof v !== "string") return "";
+    const t = v.trim();
+    return isEmptyPhoneValue(t) ? "" : t;
+  };
+  const contactPhoneKey = (): string => {
+    const leadPhone = phoneKeyValue(scope.vars.lead_phone);
+    const groupLead = phoneKeyValue(scope.vars.group_lead_phone);
+    const triggerFrom = phoneKeyValue(scope.trigger.from);
+    return leadPhone || groupLead || triggerFrom;
+  };
+  // The phone key the recipient clock was loaded for, so the step loop can
+  // tell a newly appeared phone from the one the claim started with.
+  let contactZonePhoneKey = "";
+  {
+    const contactKey = contactPhoneKey();
+    if (contactKey) {
+      contactZonePhoneKey = contactKey;
+      const state = await readContactLanguageState(supabase, run.business_id, contactKey);
+      if (state.timezone) scope.contactTimezone = state.timezone;
+    }
+  }
   // Resolve (and self-heal) the business's dedicated AI mailbox up front so every
   // outbound email sends AS the coworker, never the platform identity, and so
   // flows can reference {{coworker.email}} in templates.
@@ -1175,6 +1236,34 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     });
   }
 
+  // Contact-ref fallback for the recipient clock: only when no phone key
+  // names the contact (no lead_phone, group_lead_phone or trigger.from). A
+  // phone key always wins over a ref, a ref is only a stand-in for a
+  // recipient the run knows by saved contact alone. Use the first send_sms
+  // step pointing at a saved contact at or after the resume index, on the
+  // active branch path: never an earlier step, and never a step in an
+  // untaken branch arm, which cannot name the recipient of the sends still
+  // to come. Best-effort, like the phone-key read: no such step leaves the
+  // zone unset, and the location, then the business clock decides.
+  if (!contactPhoneKey()) {
+    const refEntry = flat.find(
+      (e, i) =>
+        i >= resolvedIndex &&
+        e.step.type === "send_sms" &&
+        e.step.toRef?.source === "contact" &&
+        isOnActivePath(e.branchPath, scope.vars)
+    );
+    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    if (ref) {
+      try {
+        const hit = await resolveContactRef(supabase, run.business_id, ref);
+        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+      } catch (e) {
+        console.error("executeRun contact-ref timezone", e);
+      }
+    }
+  }
+
   /**
    * Stamp the step ID the given index points at into the run vars, so the
    * `current_step` write that follows carries its own remap anchor. Must be
@@ -1209,6 +1298,27 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     } catch (e) {
       console.error("executeRun cancel check", e);
+    }
+    // Refresh the recipient clock when the phone key changes mid-claim:
+    // an intake or webhook run extracts the lead phone in an earlier step,
+    // and the send after it must use the new lead clock, not the clock the
+    // claim started with. A missing row and a swallowed read error answer
+    // the same way, and the main mid-claim case is a new lead with no row
+    // yet, so a missing zone clears the old one instead of leaving the
+    // previous key's zone in place: the send then falls through to the
+    // location, then the business clock. The key is remembered so a settled
+    // phone costs no re-read.
+    {
+      const key = contactPhoneKey();
+      if (key && key !== contactZonePhoneKey) {
+        contactZonePhoneKey = key;
+        try {
+          const state = await readContactLanguageState(supabase, run.business_id, key);
+          scope.contactTimezone = state.timezone || undefined;
+        } catch (e) {
+          console.error("executeRun contact timezone refresh", e);
+        }
+      }
     }
     // File the lead as soon as the run knows a name and a phone or email.
     // The flow's own upsert step is often hours later, and a follow-up
@@ -1824,8 +1934,15 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             (s) =>
               s.type === "send_sms" &&
               s.quietHours != null &&
+              // Later steps may carry their own locationId, which this gate
+              // cannot know without a query per step, so only the run contact
+              // and the business resolve here; the step's own send still
+              // resolves its full clock when it runs.
               !smsQuietDecision(nowMs, {
-                timezone: s.quietHours.timezone,
+                timezone: resolveRecipientZone(
+                  { ...scope, locationTimezone: undefined },
+                  s.quietHours.timezone
+                ),
                 noSendAfter: s.quietHours.noSendAfter,
                 resumeAt: s.quietHours.resumeAt
               }).allowed
@@ -3775,6 +3892,10 @@ async function runStep(
   if (step.when && !jumpedToGoal && !evaluateStepCondition(step.when, scope)) {
     return { kind: "ok", skipped: true, result: { skipped: "when_unmet", when: step.when } };
   }
+  // The step's own location clock, loaded (and memoized per claim) before any
+  // window below reads it. Cleared for steps without a location so one step's
+  // clock never leaks into the next step's windows.
+  scope.locationTimezone = await stepLocationTimezone(supabase, run, scope, step);
   // Flow-level time window (definition.timeWindow): a communication step
   // outside the window defers the whole run to the next open slot, the same
   // earliest_claim_at mechanics as send_sms quiet hours, which still apply on
@@ -3791,14 +3912,18 @@ async function runStep(
     !stepOverridesFlowTimeWindow(step) &&
     COMM_STEP_TYPES.has(step.type)
   ) {
-    const decision = timeWindowDecision(Date.now(), scope.timeWindow);
+    // The window's own zone is a literal or the "recipient" sentinel: resolve
+    // it against the run contact / step location / business, so a flow
+    // authored in the business zone still defers on the lead's clock.
+    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
+    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
     if (!decision.allowed) {
       const nowMs = Date.now();
       const held = calendarReminderHoldDecision({
         nowMs,
         heldSendMs: decision.resumeAtMs,
         eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: scope.timeWindow.timezone
+        timeZone: windowZone
       });
       // A held 9 AM that is already at or after the event goes out now,
       // while the event is still ahead, instead of after it has started.
@@ -4013,11 +4138,48 @@ async function runStep(
 /**
  * Zone a "today" reminder is dated in: the step's clock, else the flow
  * window, else the business zone. Undefined when none of those is set, so
- * the day check does not invent UTC.
+ * the day check does not invent UTC. An empty step clock (quiet hours that
+ * resolved to "") falls through to the flow window instead of stopping the
+ * chain: ?? would keep the empty string and skip the window entirely.
  */
 function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
-  const zone = (explicit || scope.timeWindow?.timezone || scope.businessTimezone || "").trim();
+  const zone = resolveRecipientZone(scope, explicit || scope.timeWindow?.timezone || null);
   return zone || undefined;
+}
+
+/**
+ * The current step's business_locations zone, when the step names a location.
+ * One read per location id per claim (memoized on the scope); a missing row,
+ * a blank zone, or a read failure all answer undefined so resolution falls
+ * through to the business zone instead of failing the step.
+ */
+async function stepLocationTimezone(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  step: FlowStep
+): Promise<string | undefined> {
+  const locationId =
+    "locationId" in step && typeof step.locationId === "string" ? step.locationId.trim() : "";
+  if (!locationId) return undefined;
+  const cache = (scope.locationTimezoneCache ??= new Map<string, string | null>());
+  if (!cache.has(locationId)) {
+    try {
+      const { data, error } = await supabase
+        .from("business_locations")
+        .select("timezone")
+        .eq("business_id", run.business_id)
+        .eq("id", locationId)
+        .maybeSingle();
+      if (error) console.error("runStep location timezone", error);
+      const zone = (data as { timezone?: string | null } | null)?.timezone?.trim();
+      cache.set(locationId, zone || null);
+    } catch (e) {
+      console.error("runStep location timezone", e);
+      cache.set(locationId, null);
+    }
+  }
+  return cache.get(locationId) ?? undefined;
 }
 
 /**
@@ -5750,11 +5912,11 @@ async function extractTextStep(
  * Treat an absent/blank/"none"-class value as empty, so the email_extract
  * backfill (fillOnlyEmpty) only overwrites vars a prior step couldn't fill.
  * Mirrors how the lead-email branches read "none" from extraction as "no value".
+ * The set is the shared EMPTY_PHONE_VALUES: one spelling list for every
+ * "no value" read in the worker and the engine.
  */
 function isEmptyVarValue(v: unknown): boolean {
-  if (typeof v !== "string") return true;
-  const t = v.trim().toLowerCase();
-  return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
+  return isEmptyPhoneValue(v);
 }
 
 /**

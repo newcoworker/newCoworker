@@ -43,6 +43,8 @@ export type ContactLanguageState = {
   source: string | null;
   /** The surviving profile's primary number (alias-aware), when a row exists. */
   primaryE164: string | null;
+  /** The row's stored IANA zone, when set; null means unknown. */
+  timezone: string | null;
   exists: boolean;
 };
 
@@ -50,6 +52,7 @@ const NO_STATE: ContactLanguageState = {
   preferred: null,
   source: null,
   primaryE164: null,
+  timezone: null,
   exists: false
 };
 
@@ -69,7 +72,7 @@ export async function readContactLanguageState(
   try {
     const base = supabase
       .from("contacts")
-      .select("customer_e164, preferred_language, language_source")
+      .select("customer_e164, preferred_language, language_source, timezone")
       .eq("business_id", businessId);
     const filter = contactMatchFilter(customerE164);
     const { data } = await (filter
@@ -94,14 +97,17 @@ export function contactLanguageStateFromRow(row: unknown): ContactLanguageState 
         customer_e164?: string | null;
         preferred_language?: CustomerLanguage | null;
         language_source?: string | null;
+        timezone?: string | null;
       }
     | null
     | undefined;
   if (!r) return NO_STATE;
+  const zone = typeof r.timezone === "string" ? r.timezone.trim() : "";
   return {
     preferred: r.preferred_language ?? null,
     source: r.language_source ?? null,
     primaryE164: typeof r.customer_e164 === "string" ? r.customer_e164 : null,
+    timezone: zone || null,
     exists: true
   };
 }

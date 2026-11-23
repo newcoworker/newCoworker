@@ -5,6 +5,8 @@ import {
   computeMath,
   emailExtractTransportOutcome,
   planStep,
+  resolveRecipientZone,
+  resolveStaffZone,
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
@@ -3622,5 +3624,129 @@ describe("followUpCadenceStep: the reply cutoff is the pause start, not the paus
     expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
     expect(body).toContain("Math.max(prior.anchorMs, pauseStartedAtMs)");
     expect(body).not.toContain("Math.max(prior.anchorMs, recordedPauseUntilMs)");
+  });
+});
+
+describe("planStep: send_sms quietHours resolve the recipient zone", () => {
+  const base: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+16025550100",
+    body: "hi",
+    quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+  };
+  const quietZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+  });
+
+  it("falls through to the location zone when the contact has none", () => {
+    const r = planStep(base, {
+      vars: {},
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Los_Angeles");
+  });
+
+  it("falls through to the business zone when neither contact nor location has one", () => {
+    const r = planStep(base, { vars: {}, businessTimezone: "America/New_York" });
+    expect(quietZone(r)).toBe("America/New_York");
+  });
+
+  it("lets an explicit IANA zone win over the contact zone", () => {
+    const explicit: FlowStep = {
+      ...base,
+      quietHours: { timezone: "America/Denver", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(explicit, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(quietZone(r)).toBe("America/Denver");
+  });
+
+  it("keeps a literal zone unchanged when the scope carries no zones", () => {
+    const literal: FlowStep = {
+      ...base,
+      quietHours: { timezone: "America/Phoenix", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(literal, { vars: {} });
+    expect(quietZone(r)).toBe("America/Phoenix");
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    const r = planStep(base, { vars: {} });
+    expect(quietZone(r)).toBe("");
+  });
+});
+
+describe("resolveRecipientZone", () => {
+  it("resolves contact, then location, then business when no explicit zone is passed", () => {
+    expect(
+      resolveRecipientZone({
+        vars: {},
+        contactTimezone: "America/Chicago",
+        locationTimezone: "America/Los_Angeles",
+        businessTimezone: "America/New_York"
+      })
+    ).toBe("America/Chicago");
+    expect(
+      resolveRecipientZone({
+        vars: {},
+        locationTimezone: "America/Los_Angeles",
+        businessTimezone: "America/New_York"
+      })
+    ).toBe("America/Los_Angeles");
+    expect(resolveRecipientZone({ vars: {}, businessTimezone: "America/New_York" })).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    expect(resolveRecipientZone({ vars: {} })).toBe("");
+  });
+});
+
+describe("resolveStaffZone", () => {
+  it("lets an explicit IANA zone win over the team member zone", () => {
+    expect(
+      resolveStaffZone(
+        { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" },
+        "America/Denver",
+        "America/Phoenix"
+      )
+    ).toBe("America/Denver");
+  });
+
+  it("prefers the team member, then the location, then the business", () => {
+    const scope = { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" };
+    expect(resolveStaffZone(scope, "recipient", "America/Phoenix")).toBe("America/Phoenix");
+    expect(resolveStaffZone(scope, "recipient")).toBe("America/Los_Angeles");
+    expect(resolveStaffZone({ vars: {}, businessTimezone: "America/New_York" }, "recipient")).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves the scope clock when no explicit zone is passed", () => {
+    expect(
+      resolveStaffZone(
+        { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" },
+        undefined,
+        "America/Phoenix"
+      )
+    ).toBe("America/Phoenix");
+    expect(resolveStaffZone({ vars: {}, businessTimezone: "America/New_York" })).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    expect(resolveStaffZone({ vars: {} }, "recipient")).toBe("");
   });
 });
