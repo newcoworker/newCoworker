@@ -706,31 +706,51 @@ export function zonesForUsState(state: string | null | undefined): string[] {
 }
 
 /**
- * Candidate zones for a free-text US address. Reads a state abbreviation
+ * Zones for a spelled-out state name that IS the whole address: the word
+ * alone names either the state or a city of the same name, so the union
+ * is ambiguous. Only Washington qualifies: the state is Pacific and the
+ * District is Eastern. Every other spelled-out state name has no
+ * different-zone US city of the same name, so a bare one still reads as
+ * its state zones.
+ */
+const BARE_STATE_NAME_AMBIGUOUS: Readonly<Record<string, readonly string[]>> = {
+  washington: ["America/Los_Angeles", "America/New_York"]
+};
+
+/** Candidate zones for a free-text US address. Reads a state abbreviation
  * anchored to a ZIP code ("Fargo, ND 58102") or trailing after a comma
  * ("Fargo, ND"), or a spelled-out state name in the trailing city/state
  * position ("Fargo, North Dakota", "Austin, Texas 78701"). A trailing
- * country (", USA", ", United States") or period is ignored before
- * matching, so "Fargo, North Dakota, USA" reads the same as the bare
- * form. A bare trailing two-letter token with no comma is NOT read: a
- * street suffix like "Ct" would misread as Connecticut. A spelled-out
- * name is likewise only read in the trailing segment (after the last
- * comma, or the whole string when there is no comma) as its final
- * word(s), optionally followed by a ZIP: a street name is also a state
- * name ("Washington Blvd", "Indiana Ave", "Georgia Ave"), so scanning
- * the whole address would persist the wrong zone. [] when no state is
- * found.
+ * country (", USA", ", US", ", U.S.A.", ", United States", ", United
+ * States of America") or period is ignored before matching, so "Fargo,
+ * North Dakota, USA" reads the same as the bare form. A bare trailing
+ * two-letter token with no comma is NOT read: a street suffix like "Ct"
+ * would misread as Connecticut. A spelled-out name is likewise only read
+ * in the trailing segment (after the last comma, or the whole string when
+ * there is no comma) as its final word(s), optionally followed by a ZIP:
+ * a street name is also a state name ("Washington Blvd", "Indiana Ave",
+ * "Georgia Ave"), so scanning the whole address would persist the wrong
+ * zone. [] when no state is found.
+ *
+ * One bare-name exception: a spelled-out state name that IS the whole
+ * address names either the state or a city of the same name, so it is
+ * ambiguous when the two sit in different zones. "Washington" alone is
+ * the state (Pacific) or the District (Eastern); with a city before it
+ * ("Seattle, Washington") the state read stands. Washington is the only
+ * spelled-out state name that is also a different-zone US city.
  */
 export function zonesForAddress(address: string | null | undefined): string[] {
   if (typeof address !== "string" || !address.trim()) return [];
   // A trailing country or period carries no state: "Fargo, North Dakota,
   // USA" and "Fargo, North Dakota." name the same state as the bare form,
   // so strip the suffix before matching. The strip runs once, after the
-  // period, so "Fargo, North Dakota, USA." loses both.
+  // period, so "Fargo, North Dakota, USA." loses both. The country form
+  // is any of US, USA, U.S.A. (with or without dots) or United States
+  // (optionally "of America"), case-insensitive.
   const text = address
     .trim()
     .replace(/\.\s*$/, "")
-    .replace(/,\s*(USA|United States)\s*$/i, "")
+    .replace(/,\s*(U\.?S\.?A?\.?|United States(?: of America)?)\s*$/i, "")
     .trim();
   if (!text) return [];
   const upper = text.toUpperCase();
@@ -750,6 +770,18 @@ export function zonesForAddress(address: string | null | undefined): string[] {
       "i"
     );
     if (pattern.test(trailingSegment)) {
+      // A bare state name with no city names either the state or a city
+      // of the same name: "Washington" alone is the state (Pacific) or
+      // the District (Eastern), so both zones. Any other bare name falls
+      // through to its state zones below (no other spelled-out state name
+      // is also a different-zone US city).
+      if (
+        !text.includes(",") &&
+        trailingSegment.toLowerCase() === name &&
+        BARE_STATE_NAME_AMBIGUOUS[name]
+      ) {
+        return [...BARE_STATE_NAME_AMBIGUOUS[name]];
+      }
       return [...US_STATE_TIMEZONES[US_STATE_NAMES[name]]];
     }
   }
@@ -824,10 +856,15 @@ function dedupe(zones: string[]): string[] {
  * the phone. A stored owner/contact_said zone always wins and is never
  * overwritten. Otherwise the address is tried first, then the area code;
  * a unique result carries what to persist (null when the row already
- * says the same thing). An ambiguous result carries every candidate zone
- * and persists nothing: the caller must defer when any candidate is in
- * quiet hours instead of picking one. When nothing can be inferred, a
- * stored zone of any other source still stands; otherwise unknown.
+ * says the same thing). A unique area-code zone wins over a multi-zone
+ * address only when it is one of the address zones: a code that
+ * contradicts the address (a 212 number on a Fargo, ND lead) returns
+ * the union as ambiguous and persists nothing, the same
+ * contradictory-signals rule the both-ambiguous branch already applies.
+ * An ambiguous result carries every candidate zone and persists nothing:
+ * the caller must defer when any candidate is in quiet hours instead of
+ * picking one. When nothing can be inferred, a stored zone of any other
+ * source still stands; otherwise unknown.
  */
 export function inferContactTimezone(input: {
   storedZone?: string | null;
@@ -845,6 +882,21 @@ export function inferContactTimezone(input: {
     return unique(addressZones[0], "address", stored, storedSource);
   }
   const areaZones = zonesForNanpPhone(input.phone ?? null);
+  if (addressZones.length > 1 && areaZones.length === 1) {
+    // A unique area code against a multi-zone address: it wins only when
+    // it is one of the address zones (Portland, Oregon plus a 503 number
+    // is Los Angeles). Otherwise the signals contradict and the union is
+    // the conservative set, with nothing persisted.
+    if (addressZones.includes(areaZones[0])) {
+      return unique(areaZones[0], "area_code", stored, storedSource);
+    }
+    return {
+      kind: "ambiguous",
+      zones: dedupe([...addressZones, ...areaZones]),
+      source: "area_code",
+      persist: null
+    };
+  }
   if (areaZones.length === 1) {
     return unique(areaZones[0], "area_code", stored, storedSource);
   }

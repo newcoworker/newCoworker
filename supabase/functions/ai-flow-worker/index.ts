@@ -362,7 +362,8 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
-  timeWindowDecision
+  timeWindowDecision,
+  timeWindowDecisionMultiZone
 } from "../_shared/ai_flows/quiet_hours.ts";
 import {
   capacityRetryCountVar,
@@ -1429,6 +1430,10 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       );
     }
   }
+  // The lead address the recipient clock was inferred for, alongside the
+  // phone key above: an extract mid-claim can set or change the address,
+  // and the step loop must re-run the inference when either one changes.
+  let contactZoneAddressKey = leadAddressFromVars(scope.vars) ?? "";
   // Resolve (and self-heal) the business's dedicated AI mailbox up front so every
   // outbound email sends AS the coworker, never the platform identity, and so
   // flows can reference {{coworker.email}} in templates.
@@ -1778,27 +1783,30 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     } catch (e) {
       console.error("executeRun cancel check", e);
     }
-    // Refresh the recipient clock when the phone key changes mid-claim:
-    // an intake or webhook run extracts the lead phone in an earlier step,
-    // and the send after it must use the new lead clock, not the clock the
-    // claim started with. A missing row and a swallowed read error answer
-    // the same way, and the main mid-claim case is a new lead with no row
-    // yet, so a missing zone clears the old one instead of leaving the
-    // previous key's zone in place. The refresh always runs the same
-    // inference the claim start runs on the new key's stored zone: a weak
-    // stored zone (area_code, address, location, import, or none) is
-    // overridden by a unique address or area-code inference, an owner or
-    // contact_said zone always wins, and an ambiguous inference sets
-    // candidate zones, so a split area code defers on the multi-zone
+    // Refresh the recipient clock when the phone key or the lead address
+    // changes mid-claim: an intake or webhook run extracts the lead phone
+    // in an earlier step, and a later extract can set or change the lead
+    // address, and the send after it must use the new lead clock, not the
+    // clock the claim started with. A missing row and a swallowed read
+    // error answer the same way, and the main mid-claim case is a new lead
+    // with no row yet, so a missing zone clears the old one instead of
+    // leaving the previous key's zone in place. The refresh always runs
+    // the same inference the claim start runs on the new key's stored
+    // zone: a weak stored zone (area_code, address, location, import, or
+    // none) is overridden by a unique address or area-code inference, an
+    // owner or contact_said zone always wins, and an ambiguous inference
+    // sets candidate zones, so a split area code defers on the multi-zone
     // intersection; only when inference finds nothing does the send fall
     // through to the location, then the business clock. Copying the stored
     // zone straight through would clock the send on a zone the claim start
-    // would have replaced. The key is remembered so a settled phone costs
-    // no re-read.
+    // would have replaced. The keys are remembered so a settled phone and
+    // address cost no re-read.
     {
       const key = contactPhoneKey();
-      if (key && key !== contactZonePhoneKey) {
+      const address = leadAddressFromVars(scope.vars) ?? "";
+      if (key && (key !== contactZonePhoneKey || address !== contactZoneAddressKey)) {
         contactZonePhoneKey = key;
+        contactZoneAddressKey = address;
         try {
           const state = await readContactLanguageState(supabase, run.business_id, key);
           // The helper owns both scope fields: whichever it does not set,
@@ -4438,15 +4446,45 @@ async function runStep(
     // The window's own zone is a literal or the "recipient" sentinel: resolve
     // it against the run contact / step location / business, so a flow
     // authored in the business zone still defers on the lead's clock.
-    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
-    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
+    // With ambiguous candidate zones the window decides across all of them
+    // and never falls through to the step literal, the location, or the
+    // business: a known-but-ambiguous contact must not call on the clinic
+    // clock. Allow only when every candidate zone is inside the window,
+    // and resume at the latest candidate's resume time.
+    //
+    // No weak-stored-zone fallback is kept for this check: when inference
+    // is ambiguous the helper clears scope.contactTimezone by design, and
+    // keeping the weak stored zone would let this single-zone resolution
+    // clock the run on a zone inference already found ambiguous. The
+    // gates that can send (quiet hours, calendar reminders, this flow
+    // window, the approval-gate bypass) are all candidate-aware; the only
+    // single-zone paths left are the callWindow step literal (held for a
+    // Product Owner decision, do not change) and the calendar-reminder
+    // zone (whose caller already checks candidates first).
+    const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+      (zone) => typeof zone === "string" && zone.trim()
+    );
+    // A known unique contact zone beats ambiguous candidates; the worker
+    // sets one or the other, never both, so this is only a guard.
+    const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
+    const windowZone = ambiguous
+      ? ""
+      : resolveRecipientZone(scope, scope.timeWindow.timezone);
+    const decision = ambiguous
+      ? timeWindowDecisionMultiZone(Date.now(), {
+          timezones: candidates,
+          start: scope.timeWindow.start,
+          end: scope.timeWindow.end,
+          daysOfWeek: scope.timeWindow.daysOfWeek
+        })
+      : timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
     if (!decision.allowed) {
       const nowMs = Date.now();
       const held = calendarReminderHoldDecision({
         nowMs,
         heldSendMs: decision.resumeAtMs,
         eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: windowZone
+        timeZone: decision.resumeTimeZone ?? windowZone
       });
       // A held 9 AM that is already at or after the event goes out now,
       // while the event is still ahead, instead of after it has started.

@@ -449,6 +449,33 @@ describe("zonesForAddress", () => {
       "America/Denver"
     ]);
   });
+
+  it("a bare state name with no city is ambiguous: Washington alone is the state or the District", () => {
+    // After the country is stripped, "Washington" alone names either the
+    // state (Pacific) or the District (Eastern); with no city to
+    // disambiguate, both zones. With a city before it the state read stands.
+    expect(zonesForAddress("Washington, USA")).toEqual([
+      "America/Los_Angeles",
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("Washington")).toEqual([
+      "America/Los_Angeles",
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("Seattle, Washington, USA")).toEqual([
+      "America/Los_Angeles"
+    ]);
+  });
+
+  it("strips US, U.S.A. and United States of America as a trailing country", () => {
+    expect(zonesForAddress("Chicago, IL, US")).toEqual(["America/Chicago"]);
+    expect(zonesForAddress("Chicago, IL, U.S.A.")).toEqual(["America/Chicago"]);
+    expect(zonesForAddress("Chicago, Illinois, US")).toEqual(["America/Chicago"]);
+    expect(zonesForAddress("Fargo, ND, United States of America")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+  });
 });
 
 describe("inferContactTimezone", () => {
@@ -589,6 +616,29 @@ describe("inferContactTimezone", () => {
       ],
       source: "area_code",
       persist: null
+    });
+  });
+
+  it("a unique area code wins over a multi-zone address only when it is one of the address zones", () => {
+    // Fargo, ND spans Chicago/Denver; a 212 New York code contradicts it,
+    // so the union is ambiguous and nothing is saved.
+    expect(
+      inferContactTimezone({ address: "Fargo, ND", phone: "+12125550100" })
+    ).toEqual({
+      kind: "ambiguous",
+      zones: ["America/Chicago", "America/Denver", "America/New_York"],
+      source: "area_code",
+      persist: null
+    });
+    // Portland, Oregon spans Los Angeles/Denver; a 503 Los Angeles code is
+    // one of the address zones, so it wins and is saved.
+    expect(
+      inferContactTimezone({ address: "Portland, Oregon", phone: "+15035550100" })
+    ).toEqual({
+      kind: "unique",
+      zone: "America/Los_Angeles",
+      source: "area_code",
+      persist: { zone: "America/Los_Angeles", source: "area_code" }
     });
   });
 

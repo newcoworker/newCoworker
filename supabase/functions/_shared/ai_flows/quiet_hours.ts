@@ -271,7 +271,9 @@ export type FlowTimeWindowConfig = {
   daysOfWeek?: number[];
 };
 
-export type TimeWindowDecision = { allowed: true } | { allowed: false; resumeAtMs: number };
+export type TimeWindowDecision =
+  | { allowed: true }
+  | { allowed: false; resumeAtMs: number; resumeTimeZone?: string };
 
 /**
  * Flow-level time window: may a communication step execute right now? Allowed
@@ -318,6 +320,62 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
   }
   /* c8 ignore next 2 -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
   return { allowed: true };
+}
+
+/**
+ * The multi-zone flow-level time window: allowed only when EVERY candidate
+ * zone is inside [start, end) on an allowed day. When any candidate is
+ * outside, the resume is the next instant allowed in ALL zones: hop to the
+ * latest resume among the blocking zones, then re-check, so a zone that
+ * was open when the check started cannot have gone quiet by the time the
+ * last blocker resumes. Bounded, like the quiet-hours scan above. A
+ * malformed clock fails open (no window); a zone that cannot be read fails
+ * closed with the one-hour deferral, and an empty candidate list does the
+ * same. resumeTimeZone names the zone whose resume set the deferred
+ * instant, for the calendar-reminder hold that dates the resume.
+ */
+export function timeWindowDecisionMultiZone(
+  nowMs: number,
+  cfg: { timezones: string[]; start: string; end: string; daysOfWeek?: number[] }
+): TimeWindowDecision {
+  const start = parseHHMM(cfg.start);
+  const end = parseHHMM(cfg.end);
+  if (start === null || end === null || start === end) return { allowed: true };
+  const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
+  if (zones.length === 0) {
+    return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+  }
+  for (const zone of zones) {
+    if (zonedClock(nowMs, zone) === null || zonedWeekday(nowMs, zone) === null) {
+      return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+    }
+  }
+  let atMs = nowMs;
+  let resumeZone: string | undefined;
+  for (let hop = 0; hop < 8; hop++) {
+    let blocked: { zone: string; resumeAtMs: number } | null = null;
+    for (const zone of zones) {
+      const decision = timeWindowDecision(atMs, {
+        timezone: zone,
+        start: cfg.start,
+        end: cfg.end,
+        daysOfWeek: cfg.daysOfWeek
+      });
+      if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
+        blocked = { zone, resumeAtMs: decision.resumeAtMs };
+      }
+    }
+    if (blocked === null) {
+      if (hop === 0) return { allowed: true };
+      // resumeZone is always set by a prior blocking hop: reaching a later
+      // hop means an earlier hop found a blocker and recorded its zone.
+      return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
+    }
+    atMs = blocked.resumeAtMs;
+    resumeZone = blocked.zone;
+  }
+  // Same: eight blocking hops ran, so resumeZone was set on the first one.
+  return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
 }
 
 /**
