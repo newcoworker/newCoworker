@@ -111,7 +111,7 @@ import {
   detectAndPersistCustomerLanguage
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
-import { capSmsBody, gsmSafeSmsText } from "../_shared/ai_flows/compliance.ts";
+import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_flows/compliance.ts";
 import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
@@ -980,6 +980,14 @@ async function clearJobReplyCache(
  * counts. Fail open: a lookup blip sends the line again rather than
  * leaving the customer silent; the worst case is a duplicate handoff,
  * never a lost one.
+ *
+ * The comparison strips a trailing opt-out footer first: the send tail
+ * runs guardLeadOutboundSms before persisting, and on a first outbound
+ * in the thread the guard appends "Reply STOP to opt out." (or the
+ * Spanish line) to the handoff, so the persisted text is the line plus
+ * the footer. An exact match would miss it and send the handoff again
+ * on every later filtered turn. The LIKE prefix narrows the lookup to
+ * rows starting with the line; the footer strip decides.
  */
 async function localHandoffAlreadySent(
   supabase: SupabaseClient<any, any, any>,
@@ -991,17 +999,23 @@ async function localHandoffAlreadySent(
   try {
     const { data, error } = await supabase
       .from("sms_inbound_jobs")
-      .select("id")
+      .select("assistant_reply_text")
       .eq("business_id", businessId)
       .eq("customer_e164", customerE164)
-      .eq("assistant_reply_text", LOCAL_HANDOFF_LINE)
+      .like("assistant_reply_text", `${LOCAL_HANDOFF_LINE}%`)
       .gte("created_at", periodStart)
-      .limit(1);
+      .limit(10);
     if (error) {
       console.error("local handoff lookup", error);
       return false;
     }
-    return Array.isArray(data) && data.length > 0;
+    if (!Array.isArray(data)) return false;
+    return data.some((row) => {
+      const text = (row as { assistant_reply_text?: unknown } | null)?.assistant_reply_text;
+      if (typeof text !== "string") return false;
+      const stripped = splitTrailingOptOut(text)?.content ?? text;
+      return stripped.trim() === LOCAL_HANDOFF_LINE;
+    });
   } catch (e) {
     console.error("local handoff lookup", e);
     return false;
@@ -3322,6 +3336,27 @@ serve(async (req: Request) => {
               p_last_error: "suppressed_over_ai_budget_local_filter"
             });
             await clearJobReplyCache(supabase, job.id);
+            // A suppressed turn is still a real inbound from a contact:
+            // stamp the sender and bump the interaction counters like the
+            // other over-cap suppression path, or the message is omitted
+            // from per-customer SMS history and interaction tracking.
+            const { error: filteredStampErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({ customer_e164: fromE164 })
+              .eq("id", job.id)
+              .is("customer_e164", null);
+            if (filteredStampErr) {
+              console.error("local filtered customer_e164 stamp", filteredStampErr);
+            }
+            const { error: filteredMemErr } = await supabase.rpc("record_customer_interaction", {
+              p_business_id: job.business_id,
+              p_customer_e164: fromE164,
+              p_channel: "sms",
+              p_display_name: null
+            });
+            if (filteredMemErr) {
+              console.error("record_customer_interaction (local filtered sms)", filteredMemErr);
+            }
             await telemetryRecord(supabase, "sms_chat_spend_over_cap_local_filtered", {
               job_id: job.id,
               business_id: job.business_id

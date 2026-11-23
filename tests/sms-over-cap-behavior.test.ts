@@ -8,6 +8,7 @@ import {
   parseOverCapBehavior
 } from "../supabase/functions/_shared/local_gate";
 import { LOCAL_HANDOFF_LINE, LOCAL_TURN_HONEST_MESSAGE } from "../src/lib/dashboard-chat/local-gate";
+import { splitTrailingOptOut } from "../supabase/functions/_shared/ai_flows/compliance";
 
 // The Deno mirror (supabase/functions/_shared/local_gate.ts) is the copy the
 // SMS worker imports: same exports, same behavior as the Next.js original,
@@ -130,7 +131,10 @@ describe("sms-inbound-worker over-cap wiring", () => {
     expect(src).toContain("skipRowboatReply = LOCAL_HANDOFF_LINE;");
     expect(src).toContain("sms_chat_spend_over_cap_local_handoff");
     expect(src).toContain("localHandoffAlreadySent");
-    expect(src).toContain('.eq("assistant_reply_text", LOCAL_HANDOFF_LINE)');
+    // The dedupe no longer exact-matches assistant_reply_text: the outbound
+    // guard appends an opt-out footer before the line is persisted, so the
+    // footer-tolerant comparison lives in localHandoffAlreadySent (pinned
+    // below) instead of an .eq on the raw line.
     expect(src).toContain('.gte("created_at", periodStart)');
   });
 
@@ -181,5 +185,45 @@ describe("notifications receiver over-cap copy", () => {
     expect(src).toContain(
       "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore. You can change this choice below Your Phone on your dashboard."
     );
+  });
+});
+
+// Bugbot #2291 review threads (Nov 21, 2026): the filtered-reply
+// suppression path skipped customer history logging, and the handoff
+// dedupe exact-matched a reply the outbound guard had footered.
+
+describe("filtered local reply suppression still logs the customer", () => {
+  const src = readFileSync("supabase/functions/sms-inbound-worker/index.ts", "utf8");
+
+  it("stamps customer_e164 and records the interaction when a filtered local reply is suppressed", () => {
+    const start = src.indexOf('p_last_error: "suppressed_over_ai_budget_local_filter"');
+    expect(start).toBeGreaterThan(-1);
+    const branch = src.slice(start, start + 1500);
+    expect(branch).toContain("customer_e164: fromE164");
+    expect(branch).toContain('"record_customer_interaction"');
+  });
+});
+
+describe("local handoff dedupe tolerates the appended opt-out footer", () => {
+  const src = readFileSync("supabase/functions/sms-inbound-worker/index.ts", "utf8");
+
+  it("strips the English and Spanish opt-out footers back to the handoff line", () => {
+    for (const footer of ["Reply STOP to opt out.", "Responde ALTO para cancelar."]) {
+      const persisted = `${LOCAL_HANDOFF_LINE} ${footer}`;
+      expect(splitTrailingOptOut(persisted)?.content).toBe(LOCAL_HANDOFF_LINE);
+    }
+    expect(splitTrailingOptOut(LOCAL_HANDOFF_LINE)?.content ?? LOCAL_HANDOFF_LINE).toBe(
+      LOCAL_HANDOFF_LINE
+    );
+    expect(splitTrailingOptOut("We open at 9 AM on weekdays.")).toBeNull();
+  });
+
+  it("the worker dedupe strips the footer before comparing instead of exact-matching", () => {
+    const start = src.indexOf("async function localHandoffAlreadySent");
+    expect(start).toBeGreaterThan(-1);
+    const fn = src.slice(start, src.indexOf("async function finalizeDeliveredReply", start));
+    expect(fn).not.toContain('.eq("assistant_reply_text", LOCAL_HANDOFF_LINE)');
+    expect(fn).toContain("splitTrailingOptOut");
+    expect(fn).toContain("LOCAL_HANDOFF_LINE");
   });
 });
