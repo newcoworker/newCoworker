@@ -1312,6 +1312,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       );
     });
     if (offPath !== undefined) {
+      // The recovery markers are stripped from the run below, so read the
+      // original run id and the step id first: without them the cancel is
+      // untraceable (the run no longer says which original run or step it
+      // was recovering). Both are recorded on the telemetry and system_logs
+      // payloads for the same reason.
+      const originalRunId =
+        typeof scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+          ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+          : null;
+      const stepId = stepIds?.get(offPath) ?? null;
       const freedContext = JSON.parse(JSON.stringify(run.context ?? { trigger: {}, vars: {} })) as {
         vars?: Record<string, unknown>;
       };
@@ -1330,7 +1340,9 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_off_path", {
         run_id: run.id,
         business_id: run.business_id,
-        step_index: offPath
+        step_index: offPath,
+        original_run_id: originalRunId,
+        step_id: stepId
       });
       await systemLog(supabase, {
         businessId: run.business_id,
@@ -1338,7 +1350,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         level: "warn",
         event: "ai_flow_run_canceled_recovery_step_off_path",
         message: `Recovery run stopped: step ${offPath} is not on the active branch path`,
-        payload: { run_id: run.id, flow_id: run.flow_id, step_index: offPath }
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: offPath,
+          original_run_id: originalRunId,
+          step_id: stepId
+        }
       });
       return;
     }

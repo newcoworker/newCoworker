@@ -836,7 +836,10 @@ describe("already_booked recovery from a parked original, via the script", () =>
 
   it("fails loudly when the branch choice is missing, frees the dedupe key, and a re-apply retries", async () => {
     const leadPhone = "+17805550122";
-    const { flowId, runId } = await seedYesArmRun(leadPhone, "SkipIfBooked Branch Choice Missing");
+    const { businessId, flowId, runId } = await seedYesArmRun(
+      leadPhone,
+      "SkipIfBooked Branch Choice Missing"
+    );
     const recoveryRunId = await recoveryRunFor(flowId, runId, 3);
     // Strip the branch choice from the recovery run's cloned vars.
     const { data: recRow, error: recErr } = await db
@@ -871,6 +874,23 @@ describe("already_booked recovery from a parked original, via the script", () =>
       (freedRow as { context: Record<string, unknown> }).context.vars as Record<string, unknown>
     );
     expect(freedVars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBeUndefined();
+
+    // The cancel stays traceable after the markers are stripped: the
+    // system_logs payload names the original run and the step id.
+    const { data: cancelLogs, error: cancelLogErr } = await db
+      .from("system_logs")
+      .select("payload")
+      .eq("business_id", businessId)
+      .eq("event", "ai_flow_run_canceled_recovery_step_off_path");
+    expect(cancelLogErr).toBeNull();
+    expect(cancelLogs).toHaveLength(1);
+    expect((cancelLogs as Array<{ payload: Record<string, unknown> }>)[0].payload).toEqual({
+      run_id: recoveryRunId,
+      flow_id: flowId,
+      step_index: 3,
+      original_run_id: runId,
+      step_id: "s_yes"
+    });
 
     // Re-apply creates a fresh recovery run for the same step: the key was freed.
     const retryRunId = await recoveryRunFor(flowId, runId, 3, [recoveryRunId]);

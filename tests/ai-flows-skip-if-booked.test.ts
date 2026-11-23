@@ -31,10 +31,18 @@ import {
   describeOwnerMailboxConnection,
   describeSmsSender,
   describeTenantMailbox,
+  EMAIL_PROVIDER_CONFIG_KEYS as denoEmailProviderConfigKeys,
+  isEmailProviderConfigKey as denoIsEmailProviderConfigKey,
+  providerFromKey as denoProviderFromKey,
   resolveOwnerMailboxConnection,
   resolveSmsSender,
   resolveTenantMailboxAddress
 } from "../supabase/functions/_shared/ai_flows/sender_identity";
+import {
+  EMAIL_PROVIDER_CONFIG_KEYS as nodeEmailProviderConfigKeys,
+  isEmailProviderConfigKey as nodeIsEmailProviderConfigKey,
+  providerFromKey as nodeProviderFromKey
+} from "@/lib/voice-tools/connections";
 import {
   fetchAlreadyBookedStepRows,
   RECOVERY_STEP_ROWS_CAP,
@@ -1182,6 +1190,10 @@ class FakeQuery {
     this.calls.push(["range", from, to]);
     return this;
   }
+  order(col: string): this {
+    this.calls.push(["order", col]);
+    return this;
+  }
   then(onF: (v: FakeQueryResult) => unknown, onR?: (e: unknown) => unknown): Promise<unknown> {
     return Promise.resolve(this.respond(this)).then(onF, onR);
   }
@@ -1223,6 +1235,46 @@ function pagedRows(total: number) {
       result: { skipped: "already_booked" }
     }));
     return { data: rows, error: null };
+  };
+}
+
+/** Rows for a boundary test: 2 runs x 600 steps, served in a fixed total
+ * order only when the query carries the deterministic .order() calls.
+ * Without them the stub rotates each page (the way an unordered Postgres
+ * scan can), so pages overlap and rows go missing. */
+function boundaryPagedRows() {
+  const dataset: Array<Record<string, unknown>> = [];
+  for (let step = 0; step < 600; step++) {
+    for (const run of ["run-1", "run-2"]) {
+      dataset.push({
+        run_id: run,
+        step_index: step,
+        id: `id-${run}-${step}`,
+        step_type: "send_sms",
+        status: "skipped",
+        result: { skipped: "already_booked" }
+      });
+    }
+  }
+  const sorted = [...dataset].sort((a, b) => {
+    if (a.run_id !== b.run_id) return (a.run_id as string) < (b.run_id as string) ? -1 : 1;
+    return (a.step_index as number) - (b.step_index as number);
+  });
+  return (_table: string, q: FakeQuery): FakeQueryResult => {
+    const rangeCall = q.calls.find((c) => c[0] === "range");
+    const from = (rangeCall?.[1] as number) ?? 0;
+    const to = (rangeCall?.[2] as number) ?? from;
+    const orderCalls = q.calls.filter((c) => c[0] === "order").map((c) => c[1]);
+    const ordered =
+      orderCalls.length === 3 &&
+      orderCalls[0] === "run_id" &&
+      orderCalls[1] === "step_index" &&
+      orderCalls[2] === "id";
+    if (ordered) return { data: sorted.slice(from, to + 1), error: null };
+    const pageIndex = Math.floor(from / RECOVERY_STEP_ROWS_PAGE_SIZE);
+    const shift = pageIndex * 251;
+    const rotated = [...dataset.slice(shift), ...dataset.slice(0, shift)];
+    return { data: rotated.slice(from, to + 1), error: null };
   };
 }
 
@@ -1288,6 +1340,31 @@ describe("fetchAlreadyBookedStepRows", () => {
     await expect(fetchAlreadyBookedStepRows(client, ["run-1"])).rejects.toThrow(
       "Step read failed: boom"
     );
+  });
+
+  it("orders the paged read deterministically by run_id, step_index, id", async () => {
+    const { client, queries } = stubDb({ query: pagedRows(2) });
+    await fetchAlreadyBookedStepRows(client, ["run-1"]);
+    const orderCalls = queries.flatMap((q) => q.calls).filter((c) => c[0] === "order");
+    expect(orderCalls).toEqual([
+      ["order", "run_id"],
+      ["order", "step_index"],
+      ["order", "id"]
+    ]);
+  });
+
+  it("returns every row exactly once when pages straddle a boundary", async () => {
+    const { client } = stubDb({ query: boundaryPagedRows() });
+    const { rows, capped } = await fetchAlreadyBookedStepRows(client, ["run-1", "run-2"]);
+    expect(capped).toBe(false);
+    expect(rows).toHaveLength(1200);
+    const keys = rows.map((r) => `${r.run_id}:${r.step_index}`);
+    expect(new Set(keys).size).toBe(1200);
+    const expected: string[] = [];
+    for (const run of ["run-1", "run-2"]) {
+      for (let step = 0; step < 600; step++) expected.push(`${run}:${step}`);
+    }
+    expect(keys).toEqual(expected);
   });
 });
 
@@ -1459,10 +1536,45 @@ describe("describeOwnerMailboxConnection", () => {
       describeOwnerMailboxConnection({ status: "disconnected", connectionId: CONN_ID }, "e1")
     ).toContain("no longer connected");
     expect(
+      describeOwnerMailboxConnection({ status: "disconnected", connectionId: CONN_ID }, "e1")
+    ).toContain("does not check is_active");
+    expect(
       describeOwnerMailboxConnection(
         { status: "not_email", providerConfigKey: "calendly", connectionId: CONN_ID },
         "e1"
       )
     ).toContain("not an email mailbox");
+  });
+});
+
+describe("email provider key parity (sender_identity vs connections)", () => {
+  it("shares one canonical list: connections re-exports the Deno module", () => {
+    // Reference equality pins the re-export: on the old code the two
+    // modules each held their own copy, so this fails even though the
+    // values match. A future local copy fails the same way.
+    expect(nodeEmailProviderConfigKeys).toBe(denoEmailProviderConfigKeys);
+    expect([...nodeEmailProviderConfigKeys]).toEqual([
+      "google-mail",
+      "gmail",
+      "google",
+      "outlook"
+    ]);
+  });
+
+  it("agrees on the provider mapping and the mailbox check for every key", () => {
+    const keys = [
+      "google-mail",
+      "gmail",
+      "google",
+      "outlook",
+      "calendly",
+      "outlook-calendar",
+      "nango",
+      ""
+    ];
+    for (const key of keys) {
+      expect(nodeProviderFromKey(key)).toBe(denoProviderFromKey(key));
+      expect(nodeIsEmailProviderConfigKey(key)).toBe(denoIsEmailProviderConfigKey(key));
+    }
   });
 });

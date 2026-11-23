@@ -136,6 +136,11 @@ const EMAIL_STEP_TYPES = new Set(["send_email"]);
  * batches the run_id list so the .in() URL stays short, and pages the
  * rows with .range() so nothing is silently truncated. If the row cap is
  * hit, the caller prints a loud warning and plans only what was fetched.
+ * The pages read in a deterministic total order (run_id, step_index, id):
+ * without an ORDER BY, Postgres may return a different row order on each
+ * page query, so pages can skip or repeat rows. (run_id, step_index) is
+ * unique per the ai_flow_run_steps_run_step_idx unique index, so id is a
+ * belt-and-braces tiebreak that keeps the order total if that ever changes.
  */
 export const RECOVERY_STEP_ROWS_PAGE_SIZE = 1000;
 /** Safety valve on the total already_booked rows fetched in one run. */
@@ -158,6 +163,9 @@ export async function fetchAlreadyBookedStepRows(
         .in("run_id", batch)
         .eq("status", "skipped")
         .eq("result->>skipped", "already_booked")
+        .order("run_id")
+        .order("step_index")
+        .order("id")
         .range(from, from + RECOVERY_STEP_ROWS_PAGE_SIZE - 1);
       if (error) throw new Error(`Step read failed: ${error.message}`);
       const page = (data ?? []) as RecoveryStepRow[];

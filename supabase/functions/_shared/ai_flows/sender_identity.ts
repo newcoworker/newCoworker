@@ -117,8 +117,12 @@ export function describeTenantMailbox(resolution: TenantMailboxResolution): stri
 // connection exists for this business before anything is created.
 //
 // Source of truth for the provider keys and the provider name mapping:
-// src/lib/voice-tools/connections.ts (EMAIL_PROVIDER_CONFIG_KEYS,
-// providerFromKey). The dead-transport rule (a nango row is no longer
+// this module is canonical. src/lib/voice-tools/connections.ts re-exports
+// these three (it cannot hold its own copy: the two lists used to be
+// duplicated verbatim with no guard, so a new provider key in one would
+// silently drift from the other). The parity test in
+// tests/ai-flows-skip-if-booked.test.ts pins the re-export by reference
+// equality. The dead-transport rule (a nango row is no longer
 // connected) mirrors src/lib/ai-flows/mailbox-steps.ts
 // (validateMailboxConnectionSteps) and src/lib/workspace/dead-nango.ts.
 
@@ -180,7 +184,7 @@ export function describeOwnerMailboxConnection(
     return `WARNING: email step ${stepId} uses connection ${resolution.connectionId}, which is not connected for this business; the worker will fail the send.`;
   }
   if (resolution.status === "disconnected") {
-    return `WARNING: email step ${stepId} uses connection ${resolution.connectionId}, which is no longer connected for this business; the worker will fail the send.`;
+    return `WARNING: email step ${stepId} uses connection ${resolution.connectionId}, which is no longer connected for this business; the worker will fail the send. (The owner send path itself does not check is_active, so an inactive connection would still be attempted there; the dry run flags it here so it is fixed before the send.)`;
   }
   return `WARNING: email step ${stepId} uses connection ${resolution.connectionId} (${resolution.providerConfigKey}), which is not an email mailbox; the worker will fail the send.`;
 }
