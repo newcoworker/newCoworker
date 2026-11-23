@@ -36,25 +36,24 @@ The full flow, for every code change, however small:
 5. **Merge, then watch the push-to-main run to green.** That run applies
    migrations and deploys. A failure there means production did not update.
 
-   Cloud Agent PRs whose head branch starts with a prefix in
-   `AUTOMERGE_BRANCH_PREFIXES` (`cursor/` and `muse/` today, the only
-   list, in `.github/scripts/cursor-automerge.sh`), and that are not
-   drafts, are squash-merged by `.github/workflows/cursor-automerge.yml`
-   once the merge policy is satisfied: lupe SUCCESS (Bugbot SUCCESS is not a substitute),
+   Cloud Agent PRs on a head branch in this same repo (any branch name;
+   the same-repo gate in `.github/scripts/cursor-automerge.sh`), and
+   that are not drafts, are squash-merged by
+   `.github/workflows/cursor-automerge.yml` once the merge policy is
+   satisfied: lupe SUCCESS (Bugbot SUCCESS is not a substitute),
    `mergeStateStatus` CLEAN on two reads, every other check green, zero
    unresolved threads. A pull request whose base is not
    the default branch is skipped until that base merges and GitHub
    retargets the PR (or the branch is rebased) onto the default branch.
-   The same gates then apply.
+   The same gates then apply. Forks and Dependabot PRs are skipped.
    You do not `gh pr merge`. Mark the PR ready and keep working. Draft is
    the hold: convert back to draft to stop a merge. Do not stop the
    session at "the PR is open, waiting for a human to merge." The Action
    is the merge. Continue: fix Bugbot findings, then watch main, then the
    post-merge steps below.
 
-   Human-authored PRs that are not on an allowlisted branch still
-   squash-merge by hand, same policy. Dependabot PRs go through
-   `dependabot-automerge.yml`.
+   Human-authored PRs in this repo auto-merge the same way once ready.
+   Dependabot PRs go through `dependabot-automerge.yml`.
 6. **Post-merge, still manual when the change calls for it:** a VPS redeploy
    if `vps/` changed, and running any new `scripts/oneshot/` script. The
    redeploy scripts are **not interchangeable**: each one ships a single
