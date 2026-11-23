@@ -34,7 +34,8 @@ const ALL_ON: OwnerSurfaceToolStates = {
   manage_employee: true,
   custom_table_read: true,
   custom_table_write: true,
-  custom_table_manage: true
+  custom_table_manage: true,
+  update_business_knowledge: true
 };
 
 /** Tools only the verified OWNER may reach, whatever the settings say. */
@@ -48,7 +49,8 @@ const OWNER_ONLY = [
   "custom_table_create",
   "custom_table_update_schema",
   "custom_table_delete",
-  "custom_table_restore"
+  "custom_table_restore",
+  "resolve_knowledge_conflict"
 ] as const;
 
 /** Tools any staff speaker may reach: read the business, act, fill a table. */

@@ -125,6 +125,10 @@ async function emailToolGates(businessId: string) {
     manage_employee: false,
     // A prospect must not assign the business's leads.
     claim_lead: false,
+    // Nor confirm a disputed fact: the correspondent is a delegate or
+    // prospect, never the verified owner, and a confirmation rewrites
+    // the business's knowledge.
+    resolve_knowledge_conflict: false,
     // Nor the owner's own tables, for the same reason and more sharply: a
     // prospect emailing in must never be able to read a table called
     // "Vendor pricing", let alone write to one.

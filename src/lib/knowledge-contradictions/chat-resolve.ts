@@ -1,0 +1,198 @@
+/**
+ * Owner confirmation of a knowledge conflict from chat.
+ *
+ * The dashboard card (POST /api/dashboard/knowledge-conflicts) and the
+ * dashboard-chat tool (`resolve_knowledge_conflict`) are two doors into
+ * the SAME confirmation: this module is the chat door, and it shares the
+ * card's rate limit, its resolve path, and its undo, so a chat
+ * confirmation can never diverge from a card one.
+ *
+ *   - Owner only. A manager or staff speaker is refused before anything
+ *     is counted or read: confirming a value rewrites the business's
+ *     knowledge, the same bar the card enforces.
+ *   - Same rate limit as the card: 60 seconds / 30 attempts, keyed
+ *     `knowledge-conflicts-write:<businessId>:<userId>`. The card reads
+ *     the same constant and key helper from here, so the two cannot drift.
+ *   - Same rewrite path: resolveConflict (and revertConflictResolution
+ *     for undo) from ./resolve. There is no second rewrite here, and no
+ *     second place that marks a conflict resolved.
+ *   - Same undo: `revert: true` undoes a resolution through
+ *     revertConflictResolution, which puts every rewritten location back
+ *     through the same save paths and re-opens the conflict.
+ *
+ * The Rowboat worker path has NO twin of this tool, by design: the
+ * Rowboat webhook carries no caller identity, so an owner-only write
+ * cannot be verified there. Same posture as flag_contact_spam and
+ * manage_employee, which are inline-only for the same reason. A worker
+ * fallback turn therefore never resolves a conflict; the owner resolves
+ * it from the inline path or the dashboard card.
+ */
+
+import type { BusinessRole } from "@/lib/authz/policy";
+import { rateLimit, type RateLimitConfig } from "@/lib/rate-limit";
+import {
+  resolveConflict,
+  revertConflictResolution,
+  type ResolveDeps
+} from "./resolve";
+import { listOpenConflicts, type ConflictEditRecord } from "./store";
+
+/** The card's write rate, shared so chat and card cannot drift apart. */
+export const KNOWLEDGE_CONFLICT_WRITE_RATE: RateLimitConfig = {
+  interval: 60 * 1000,
+  maxRequests: 30
+};
+
+/** The card's rate-limit key, shared so chat and card share one budget. */
+export function knowledgeConflictWriteRateKey(businessId: string, userId: string): string {
+  return `knowledge-conflicts-write:${businessId}:${userId}`;
+}
+
+export type ChatResolveDeps = {
+  /** Injectable limiter (tests); production uses the shared in-memory one. */
+  rateLimitFn?: typeof rateLimit;
+  /** Injectable resolve path (tests); production is resolveConflict. */
+  resolve?: typeof resolveConflict;
+  /** Injectable undo path (tests); production is revertConflictResolution. */
+  revert?: typeof revertConflictResolution;
+  /** Injectable open-conflict list (tests); production reads the store. */
+  listConflicts?: typeof listOpenConflicts;
+  /** Deps forwarded to resolveConflict / revertConflictResolution. */
+  resolveDeps?: ResolveDeps;
+};
+
+export type ChatResolveResult =
+  | {
+      ok: true;
+      resolved: boolean;
+      undone: boolean;
+      confirmedValue?: string;
+      edits: ConflictEditRecord[];
+      message: string;
+    }
+  | {
+      ok: false;
+      code: "forbidden" | "rate_limited" | "validation";
+      message: string;
+      edits?: ConflictEditRecord[];
+    };
+
+/**
+ * Resolve (or undo) one open conflict as the owner speaking in chat.
+ *
+ * `conflictId` names the conflict from the dashboard card; `fact` names
+ * it by the fact label or key from the UNCONFIRMED FACTS note instead
+ * ("the weekly price"), for an owner who never saw the card. An id wins
+ * when both are given. A fact that matches nothing, or more than one open
+ * conflict, is refused with a message that asks the owner to pick.
+ */
+export async function resolveKnowledgeConflictFromChat(
+  args: {
+    businessId: string;
+    conflictId?: string;
+    fact?: string;
+    confirmedValue?: string;
+    revert?: boolean;
+    /** Who is asking, from the surface's verified speaker. Never the model. */
+    actor: string;
+    /** The verified speaker's role. Anything but owner refuses. */
+    role: BusinessRole | null;
+  },
+  deps: ChatResolveDeps = {}
+): Promise<ChatResolveResult> {
+  // Owner first, before the limiter or any read: a refused speaker must
+  // not burn the owner's rate budget, and must never reach the rewrite.
+  if (args.role !== "owner" || args.actor.trim() === "") {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "Only the business owner can confirm knowledge values"
+    };
+  }
+  const limiter = deps.rateLimitFn ?? rateLimit;
+  const limited = limiter(
+    knowledgeConflictWriteRateKey(args.businessId, args.actor),
+    KNOWLEDGE_CONFLICT_WRITE_RATE
+  );
+  if (!limited.success) {
+    return {
+      ok: false,
+      code: "rate_limited",
+      message: "Too many confirmation attempts, try again shortly"
+    };
+  }
+  const resolve = deps.resolve ?? resolveConflict;
+  const revert = deps.revert ?? revertConflictResolution;
+  const resolveDeps = deps.resolveDeps;
+  let conflictId = args.conflictId;
+  if (!conflictId && args.fact) {
+    const listConflicts = deps.listConflicts ?? listOpenConflicts;
+    const open = await listConflicts(args.businessId);
+    const wanted = args.fact.trim().toLowerCase();
+    const matches = open.filter(
+      (row) =>
+        row.fact_key.toLowerCase() === wanted || row.fact_label.toLowerCase() === wanted
+    );
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        code: "validation",
+        message: `I could not find an open conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the open conflicts.`
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        code: "validation",
+        message: `More than one open conflict matches "${args.fact.trim()}". Name the exact fact from the dashboard card so I confirm the right one.`
+      };
+    }
+    conflictId = matches[0]?.id;
+  }
+  if (!conflictId) {
+    return {
+      ok: false,
+      code: "validation",
+      message:
+        "Tell me which conflict to confirm, by the fact it is about or the id from the dashboard card."
+    };
+  }
+  if (args.revert === true) {
+    const result = await revert(args.businessId, conflictId, args.actor, resolveDeps);
+    if (!result.ok) {
+      return { ok: false, code: "validation", message: result.message, edits: result.edits };
+    }
+    return {
+      ok: true,
+      resolved: false,
+      undone: true,
+      edits: result.edits,
+      message: result.message
+    };
+  }
+  if (args.confirmedValue === undefined) {
+    return {
+      ok: false,
+      code: "validation",
+      message: "Pick one of the values found, or type the current value."
+    };
+  }
+  const result = await resolve(
+    args.businessId,
+    conflictId,
+    args.confirmedValue,
+    args.actor,
+    resolveDeps
+  );
+  if (!result.ok) {
+    return { ok: false, code: "validation", message: result.message, edits: result.edits };
+  }
+  return {
+    ok: true,
+    resolved: true,
+    undone: false,
+    confirmedValue: result.confirmedValue,
+    edits: result.edits,
+    message: result.message
+  };
+}

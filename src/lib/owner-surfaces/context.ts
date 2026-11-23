@@ -252,7 +252,8 @@ export async function loadOwnerSurfaceContext(
       manage_employee: states.manage_employee,
       custom_table_read: states.custom_table_read,
       custom_table_write: states.custom_table_write,
-      custom_table_manage: states.custom_table_manage
+      custom_table_manage: states.custom_table_manage,
+      update_business_knowledge: states.update_business_knowledge
     },
     whatsappConnected: connection?.is_active === true,
     integrationsLine,

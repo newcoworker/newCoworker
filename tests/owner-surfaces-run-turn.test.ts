@@ -61,7 +61,8 @@ function context(overrides: Partial<OwnerSurfaceContext> = {}): OwnerSurfaceCont
       manage_employee: true,
       custom_table_read: true,
       custom_table_write: true,
-      custom_table_manage: true
+      custom_table_manage: true,
+      update_business_knowledge: true
     },
     whatsappConnected: true,
     integrationsLine: null,

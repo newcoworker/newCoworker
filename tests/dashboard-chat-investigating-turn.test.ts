@@ -88,7 +88,8 @@ const GATES_WITH_EDIT: ActionToolGates = {
   custom_table_create: false,
   custom_table_update_schema: false,
   custom_table_delete: false,
-  custom_table_restore: false
+  custom_table_restore: false,
+  resolve_knowledge_conflict: false
 };
 
 const GATES_WITHOUT_EDIT: ActionToolGates = { ...GATES_WITH_EDIT, edit_aiflow: false };

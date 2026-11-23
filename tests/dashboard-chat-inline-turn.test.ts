@@ -206,7 +206,8 @@ describe("runInlineChatTurn, plain turns", () => {
           custom_table_create: false,
           custom_table_update_schema: false,
           custom_table_delete: false,
-          custom_table_restore: false
+          custom_table_restore: false,
+          resolve_knowledge_conflict: false
         }
       }),
       { chatStep, runActionTool }
@@ -790,7 +791,8 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     custom_table_create: false,
     custom_table_update_schema: false,
     custom_table_delete: false,
-    custom_table_restore: false
+    custom_table_restore: false,
+    resolve_knowledge_conflict: false
   };
 
   it("declares gated action tools alongside the creation tools", async () => {
@@ -1773,6 +1775,38 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.content).toContain('WhatsApp message sent to +15555550129, "hola"');
+    }
+  });
+
+  it("pins a conflict confirmation as a side effect, the degraded wrap-up keeps what changed", async () => {
+    // A confirmation rewrites knowledge the moment the core returns ok, so
+    // a wrap-up failure must not bounce the turn to the worker fallback
+    // (which has no twin of this tool) and answer as though nothing
+    // happened. The degraded reply repeats the core's message verbatim.
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("resolve_knowledge_conflict", {
+          conflict_id: "22222222-2222-4222-8222-222222222222",
+          confirmed_value: "$150/week"
+        })
+      )
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({ actionToolGates: { ...ALL_ON, resolve_knowledge_conflict: true } }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain("Confirmed $150/week. 1 location updated.");
     }
   });
 

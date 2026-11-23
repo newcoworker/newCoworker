@@ -37,6 +37,7 @@ export type OwnerSurfaceToolStates = {
   custom_table_read: boolean;
   custom_table_write: boolean;
   custom_table_manage: boolean;
+  update_business_knowledge: boolean;
 };
 
 export type OwnerSurfaceGateArgs = {
@@ -82,7 +83,8 @@ export const OWNER_SURFACE_TOOL_KEYS = [
   "custom_table_create",
   "custom_table_update_schema",
   "custom_table_delete",
-  "custom_table_restore"
+  "custom_table_restore",
+  "resolve_knowledge_conflict"
 ] as const;
 
 export type OwnerSurfaceToolKey = (typeof OWNER_SURFACE_TOOL_KEYS)[number];
@@ -140,6 +142,11 @@ export function ownerSurfaceToolGates(
     custom_table_create: owned(t.custom_table_manage),
     custom_table_update_schema: owned(t.custom_table_manage),
     custom_table_delete: owned(t.custom_table_manage),
-    custom_table_restore: owned(t.custom_table_manage)
+    custom_table_restore: owned(t.custom_table_manage),
+    // Confirming a disputed fact rewrites the business's knowledge, so
+    // it sits on the owner's side of the line with the other
+    // reconfigurations, on the `update_business_knowledge` toggle: a
+    // confirmation IS a knowledge edit, and the undo rides the same bar.
+    resolve_knowledge_conflict: owned(t.update_business_knowledge)
   };
 }
