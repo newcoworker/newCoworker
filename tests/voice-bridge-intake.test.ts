@@ -1816,8 +1816,17 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not leave a message");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("until the seller's own line is reached");
     expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("is what can be reported");
-    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+    // Round 8: only the seller themself is the referral to greet. A live
+    // person offering to fetch the seller is a gatekeeper, not the
+    // referral, so the old blanket sentence is gone.
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
       "A live person speaking on the seller's line is the referral"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only the seller themself is the referral to greet"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "A live person who offers to fetch the seller is a gatekeeper"
     );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("greet them and continue");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
@@ -2023,6 +2032,11 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
 // is built WITH transfer set. Passing undefined here hid that the
 // screening block shipped Apple call screening on the partner's leg
 // whenever transfer was set (r7).
+//
+// The ungated inbound path passes hasVoicemailTool=false: the bridge
+// registers `voicemail_reached` only on outbound calls and transfer-
+// gated sessions (index.ts), so an ungated inbound leg never has the
+// tool and its prompt must not arm it (r8).
 function assemblePaths(): Record<string, string> {
   const base = {
     business: "BA Fitness",
@@ -2036,7 +2050,7 @@ function assemblePaths(): Record<string, string> {
       base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, true
     ),
     inboundUngated: intakeSystemInstruction(
-      base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, false, undefined, false
+      base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, false, false, undefined, false
     ),
     ivrGatedInbound: intakeSystemInstruction(
       base.business, undefined, base.tz, [], true, { agentName: "Dave" }, false, undefined, undefined, true, true, undefined, false
@@ -2057,9 +2071,15 @@ describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => 
   it("no path dangles 'follow the call screening rule instead'; the behavior is inlined", () => {
     for (const [name, instr] of Object.entries(assemblePaths())) {
       expect(instr, name).not.toContain("follow the call screening rule");
-      // The behavior itself ships in the OUTBOUND line on every path that
-      // can reach a recording, so the carve-out needs no rule from
-      // elsewhere in the prompt.
+    }
+    // The behavior itself ships in the OUTBOUND line on every path that
+    // can reach a recording, so the carve-out needs no rule from
+    // elsewhere in the prompt. The ungated inbound path has no voicemail
+    // tool (the bridge never registers it there), so it carries neither
+    // the line nor the sentence it inlines: no test may require the
+    // outbound screening sentence on that path (r8).
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      if (!instr.includes(OUTBOUND_VOICEMAIL_TOOL_LINE)) continue;
       expect(instr, name).toContain("say one short identifying sentence");
       expect(instr, name).toContain("stay quiet until a real person speaks");
       expect(instr, name).toContain(
@@ -2131,16 +2151,17 @@ describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => 
 });
 
 /**
- * #2296 round 7 (NCPO range-diff, Nov 23): TRANSFER_PARTNER_MENU_LINE
- * still says "ONE EXCEPTION, and it comes first" and "A live person
- * speaking on the seller's line is the referral: greet them", but the
- * screener and gatekeeper lines shipped BEFORE it, unscoped. Read
- * top-down, the model met the screener rule ("say one short identifying
- * sentence" to a robotic voice) and the gatekeeper rule ("that person is
- * a gatekeeper, not the lead") before the rule that says the pre-accept
- * audio is only the partner's menu, to be met with silence + the digit.
- * The two rules now ship after the transfer menu line, bound to the
- * post-accept audio by IVR_GATED_SCREENING_SCOPE_LINE.
+ * #2296 round 7 (NCPO range-diff, Nov 23): at 9840d7ac the screener and
+ * gatekeeper lines shipped BEFORE TRANSFER_PARTNER_MENU_LINE, unscoped.
+ * Read top-down, the model met the screener rule ("say one short
+ * identifying sentence" to a robotic voice) and the gatekeeper rule
+ * ("that person is a gatekeeper, not the lead") before the rule that
+ * says the pre-accept audio is only the partner's menu, to be met with
+ * silence + the digit. The two rules now ship after the transfer menu
+ * line, bound to the post-accept audio by IVR_GATED_SCREENING_SCOPE_LINE.
+ * Round 8 rewords the transfer line itself (see the round-8 describe
+ * below): the referral is the seller themself, a fetch offer is a
+ * gatekeeper, and the exception is scoped to the recording rule only.
  *
  * The assemblePaths fix rides along: ivrGatedInbound now passes the
  * transfer object the bridge passes on a real takeover session, so the
@@ -2198,6 +2219,70 @@ describe("intakeSystemInstruction: #2296 round 7 ivr-gated screening scoped to a
     expect(instr).not.toContain(roboticScreenerLine("BA Fitness", true));
     expect(instr).not.toContain(gatekeeperLine("BA Fitness", true));
     expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+  });
+});
+
+/**
+ * #2296 round 8 (NCPO review of 9840d7ac, Nov 23): round 7 is a BLOCK.
+ * The screener scope and iOS leak fixes pass, but 2 of 4 items were not
+ * done: TRANSFER_PARTNER_MENU_LINE still said "A live person speaking on
+ * the seller's line is the referral: greet them and continue" and "ONE
+ * EXCEPTION, and it comes first". The first sentence tells the model to
+ * greet ANY live person on the seller's line as the referral, including
+ * a person offering to fetch the seller, whom the gatekeeper rule says
+ * to wait on. The second claims to outrank the gatekeeper and screener
+ * rules. Both are fixed here: only the seller themself is the referral
+ * to greet, a fetch offer is a gatekeeper, and the exception is scoped
+ * to the recording rule only.
+ *
+ * The assemblePaths fix rides along: inboundUngated now passes
+ * hasVoicemailTool=false, matching the bridge (index.ts: the voicemail
+ * tool is registered only on outbound calls and transfer-gated
+ * sessions), so the tests assemble the deployed configuration instead
+ * of one that arms `voicemail_reached` on a leg where it never exists.
+ */
+describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself, exception scoped to the recording rule", () => {
+  it("the assembled ivr-gated prompt treats a fetch offer as a gatekeeper, not the referral", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    // The transfer line itself names the fetch offer a gatekeeper.
+    expect(instr).toContain("A live person who offers to fetch the seller is a gatekeeper");
+    // And the gatekeeper rule ships, scoped to after the accept digit.
+    expect(instr).toContain(gatekeeperLine("BA Fitness", true));
+    // The old blanket referral sentence is gone everywhere on this path.
+    expect(instr).not.toContain("A live person speaking on the seller's line is the referral");
+  });
+
+  it("TRANSFER_PARTNER_MENU_LINE no longer claims the referral or comes first", () => {
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
+      "A live person speaking on the seller's line is the referral"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("comes first");
+    // The exception is scoped to the recording rule only.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("One exception to the recording rule above");
+    // Only the seller themself is the referral to greet.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("Only the seller themself is the referral to greet");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("open the conversation as the lead");
+    // The kept sentences survive.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+  });
+
+  it("inboundUngated does not arm the voicemail tool", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    // No test may require the outbound screening sentence here: the tool
+    // rule that carries it never ships on this leg.
+    expect(instr).not.toContain("say one short identifying sentence");
+    // The ivr-gated path still ships the tool rule, with transfer on.
+    expect(assemblePaths().ivrGatedInbound).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    expect(assemblePaths().ivrGatedInbound).toContain(TRANSFER_PARTNER_MENU_LINE);
   });
 });
 

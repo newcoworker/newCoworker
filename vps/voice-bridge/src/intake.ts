@@ -293,11 +293,16 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
  * music is still a recording" sentence could stamp the referral as a mailbox
  * while the partner is still dialing the seller (Bugbot, PR #2296 round 3).
  * Only a real mailbox greeting on the seller's own line, once reached, is
- * reportable after that; a live person on that line is the referral
- * (Bugbot, PR #2296 round 4).
+ * reportable after that; a live person on that line is the referral only
+ * when they are the seller themself, a person offering to fetch the seller
+ * is a gatekeeper, so the gatekeeper rule applies (NCPO, PR #2296 round 8,
+ * superseding the round-4 blanket "a live person on that line is the
+ * referral", which told the model to greet a fetch offer as the referral).
+ * The exception is scoped to the recording rule only: it must not outrank
+ * the gatekeeper or screener rules (NCPO, PR #2296 round 8).
  */
 export const TRANSFER_PARTNER_MENU_LINE =
-  "ONE EXCEPTION, and it comes first: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting. After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until the seller's own line is reached. A live person speaking on the seller's line is the referral: greet them and continue, never call `voicemail_reached`, never leave a voicemail, and do not hang up because they answered; after intake, wrap up as the rest of the prompt requires. Only a real mailbox greeting on the seller's line is a mailbox: if you hear one, for example 'the person you are calling is not available, leave a message after the tone', report it with `voicemail_reached`.";
+  "One exception to the recording rule above: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting. After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until the seller's own line is reached. Only the seller themself is the referral to greet: if they say hello, 'speaking', their own name, or open the conversation as the lead, greet them and continue, never call `voicemail_reached`, never leave a voicemail, and do not hang up because they answered; after intake, wrap up as the rest of the prompt requires. A live person who offers to fetch the seller is a gatekeeper, so the gatekeeper rule applies: wait for the seller to come to the phone instead of greeting the person who answered as the referral. Only a real mailbox greeting on the seller's line is a mailbox: if you hear one, for example 'the person you are calling is not available, leave a message after the tone', report it with `voicemail_reached`.";
 
 /**
  * Scope for the screener and gatekeeper rules on the ivr-gated path.
