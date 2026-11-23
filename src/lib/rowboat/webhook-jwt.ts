@@ -11,7 +11,11 @@ import { getActiveGatewayTokensForProject } from "@/lib/db/vps-gateway-tokens";
  *
  *   claims: { requestId, projectId, bodyHash }   (bodyHash = sha256 of the
  *   `content` string in the request body), iss "rowboat", sub
- *   "tool-call-<id>", exp +5 minutes.
+ *   "tool-call-<id>", exp +5 minutes. The rowboat fork (job-permission
+ *   sender side) additionally carries the in-flight dashboard chat job
+ *   id as an optional `jobId` claim, and mirrors it in the POST body,
+ *   only when the turn has one; see src/lib/db/dashboard-chat-jobs.ts
+ *   for how the receiver scopes the flow-edit gate to it.
  *
  * deploy-client.sh seeds each per-tenant Rowboat project with
  * `secret: ROWBOAT_GATEWAY_TOKEN` (the per-tenant token once provisioning
@@ -32,7 +36,17 @@ export type RowboatWebhookClaims = {
   requestId: string;
   projectId: string;
   bodyHash: string;
+  /**
+   * In-flight dashboard chat job id, present only when the rowboat fork
+   * sent one (mirrored in the POST body). Absent on every token from a
+   * sender without the fork, and on turns with no job. The receiver
+   * trusts it only when the POST body carries the same value.
+   */
+  jobId?: string;
 };
+
+/** Dashboard chat job ids are UUIDs; anything else in the claim is a forgery or a fork bug. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function b64urlDecode(part: string): Buffer {
   return Buffer.from(part, "base64url");
@@ -94,7 +108,17 @@ export function verifyRowboatWebhookJwtWithSecret(
   const bodyHash = typeof payload.bodyHash === "string" ? payload.bodyHash : "";
   if (!requestId || !projectId || !bodyHash) return null;
 
-  return { requestId, projectId, bodyHash };
+  // Optional jobId: a present-but-malformed value fails the whole token
+  // (fail closed) instead of being trusted as a job lookup key. Absent
+  // stays absent, so pre-fork tokens verify exactly as before.
+  const rawJobId = payload.jobId;
+  let jobId: string | undefined;
+  if (rawJobId !== undefined && rawJobId !== null) {
+    if (typeof rawJobId !== "string" || !UUID_RE.test(rawJobId)) return null;
+    jobId = rawJobId;
+  }
+
+  return { requestId, projectId, bodyHash, ...(jobId ? { jobId } : {}) };
 }
 
 /** Legacy shared-secret verifier (kept for callers/tests that don't need per-tenant resolution). */

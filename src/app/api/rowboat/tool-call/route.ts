@@ -121,7 +121,11 @@ import { logger } from "@/lib/logger";
  * dashboard coworker (`OwnerCoworker`/`OwnerCoworkerLocal`) calls a tool,
  * Rowboat's agents runtime POSTs `{ requestId, content }` here with an
  * HS256 `x-signature-jwt` (see src/lib/rowboat/webhook-jwt.ts), and the
- * JSON we return is fed back to the model as the tool result.
+ * JSON we return is fed back to the model as the tool result. The
+ * rowboat fork additionally sends the in-flight dashboard chat job id
+ * as `jobId` in the body and in the JWT claims, only when the turn has
+ * one, so the flow-edit gate can resolve against that job instead of
+ * the business (see the gate call in POST).
  *
  * Before this endpoint existed those tools were Rowboat "placeholder"
  * tools, the model received LLM-mocked results and nothing actually
@@ -151,7 +155,16 @@ export const maxDuration = 60;
 
 const bodySchema = z.object({
   requestId: z.string().min(1),
-  content: z.string().min(1)
+  content: z.string().min(1),
+  /**
+   * In-flight dashboard chat job id, sent by the rowboat fork only
+   * when the turn has one (field name is the shared contract with
+   * the fork PR). A bare string here: the value is trusted only when
+   * it matches the JWT claim of the same name (see POST), so a
+   * malformed or unverified value is ignored and the request behaves
+   * exactly as a request without one, never a 400.
+   */
+  jobId: z.string().min(1).max(64).optional()
 });
 
 const contentSchema = z.object({
@@ -1246,15 +1259,36 @@ export async function POST(request: Request) {
   // editAiflowEnabled && canManageAiflows, so the worker path must refuse
   // a turn whose initiating caller lacks manage_aiflows, even with the
   // toggle on. The bit lives on the in-flight dashboard chat job
-  // (snapshotted at enqueue from callerRole); the webhook carries no
-  // caller identity and no job id, so the lookup resolves the live job
-  // by business. Fail closed: no job, a NULL bit, or an ambiguous lookup
-  // all refuse. Toggle-off still refuses above, before this check runs.
+  // (snapshotted at enqueue from callerRole).
+  //
+  // Job-scoped lookup: the rowboat fork sends the in-flight job id as
+  // `jobId` in the POST body and in the JWT claims, only when the turn
+  // has one. The body value is trusted only when it matches the signed
+  // claim (bodyHash covers the content string, not jobId, so the claim
+  // is the authentic copy); a missing, mismatched, or unverified id
+  // is ignored and the gate falls back to the business-level lookup,
+  // so the request behaves exactly as before the fork shipped. When
+  // the verified id names a fresh processing job for this business,
+  // the gate resolves against that one row, so two overlapping worker
+  // chats in one business no longer collapse into multiple_jobs.
+  // Toggle-off still refuses above, before this check runs.
   // Only a false bit gets the role copy: the other refusals say nothing
   // about who started the chat, so they get honest fail-closed copy
   // ("couldn't confirm permission, please try again") instead.
   if (name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit") {
-    const gate = await checkInFlightChatJobEditGate(businessId);
+    const verifiedJobId =
+      body.data.jobId && claims.jobId && body.data.jobId === claims.jobId
+        ? body.data.jobId
+        : undefined;
+    if (body.data.jobId && !verifiedJobId) {
+      logger.warn("rowboat/tool-call: unverified jobId ignored, using business-level gate", {
+        businessId,
+        tool: name
+      });
+    }
+    const gate = verifiedJobId
+      ? await checkInFlightChatJobEditGate(businessId, undefined, { jobId: verifiedJobId })
+      : await checkInFlightChatJobEditGate(businessId);
     if (!gate.allowed) {
       logger.info("rowboat/tool-call: edit tool refused", {
         businessId,
