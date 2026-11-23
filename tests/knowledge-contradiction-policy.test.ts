@@ -316,6 +316,31 @@ describe("knowledge-contradiction policy detection", () => {
     }
   );
 
+  it("treats a bare negation as a disagreement, not a refinement", () => {
+    // A claim that is only a negation word strips to empty, so the
+    // polarity check cannot compare it; it is a disagreement with the
+    // positive claim, not a more-specific form of it. Both orders hit
+    // the empty-strip guard.
+    for (const [first, second] of [
+      ["no", "refunds"],
+      ["refunds", "no"]
+    ] as const) {
+      const conflicts = detectPolicyConflicts([
+        policyFact({ kind: "refund", statement: first }),
+        policyFact({
+          kind: "refund",
+          statement: second,
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ]);
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual([first, second]);
+      expect(conflicts[0]?.alertable).toBe(true);
+    }
+  });
+
   it("flags a non- prefix polarity flip as a disagreement", () => {
     const conflicts = detectPolicyConflicts([
       policyFact({ kind: "refund", statement: "refundable" }),

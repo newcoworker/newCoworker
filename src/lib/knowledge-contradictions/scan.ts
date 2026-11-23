@@ -789,7 +789,6 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     for (let i = 0; i < batch.length; i += 1) {
       const business = batch[i];
       const outcome = settled[i];
-      if (!business || !outcome) continue;
       if (outcome.status === "fulfilled") {
         result.scanned += 1;
         result.newConflicts += outcome.value.newConflicts;
@@ -816,7 +815,7 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     // cron_sweep_runs summary, so the next run picks these tenants up.
     result.partial = true;
     result.unscanned = unscanned;
-    result.resumeFrom = unscanned[0] ?? null;
+    result.resumeFrom = unscanned[0];
     const message =
       `partial sweep: time budget exhausted with ${unscanned.length} of ${queue.length} ` +
       `tenants unscanned, resumes next run from ${result.resumeFrom}`;

@@ -690,6 +690,59 @@ describe("knowledge-contradiction scan", () => {
     expect(markAlerted).toHaveBeenCalledTimes(1);
   });
 
+  it("round 5 BLOCK: a failed dispatched stamp still stamps alerted, never re-dispatches", async () => {
+    // The dispatch lands and the dispatched stamp throws, but the
+    // alert stamp still runs: either stamp landing stops a re-dispatch.
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const markDispatched = vi.fn().mockRejectedValue(new Error("dispatched stamp down"));
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, markDispatched } as never
+    );
+    expect(outcome).toEqual({ dispatched: true, stamped: true });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("round 5 BLOCK: a non-Error dispatched stamp failure still stamps alerted", async () => {
+    // Same as above, but the dispatched stamp rejects with a plain
+    // string: the error is reported via String(err) and the alert
+    // stamp still runs.
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const markDispatched = vi.fn().mockRejectedValue("dispatched stamp down");
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, markDispatched } as never
+    );
+    expect(outcome).toEqual({ dispatched: true, stamped: true });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("round 5 BLOCK: a missing dispatched recorder counts as not landed, never a crash", async () => {
+    // A caller that hands alertConflict a partial deps object with no
+    // dispatched recorder must not crash: the alert stamp still runs.
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockResolvedValue(undefined);
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted, markDispatched: undefined } as never
+    );
+    expect(outcome).toEqual({ dispatched: true, stamped: true });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markAlerted).toHaveBeenCalledWith("conflict-1");
+  });
+
   it("round 5: re-dispatch stops after the cap window", async () => {
     // An open row detected 8 days ago whose alert never landed is
     // past the 7-day window: no re-dispatch, no vault sync.
