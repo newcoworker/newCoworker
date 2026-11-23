@@ -1828,6 +1828,16 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(TRANSFER_PARTNER_MENU_LINE).toContain(
       "A live person who offers to fetch the seller is a gatekeeper"
     );
+    // Follow-up after round-8 PASS: point at the gatekeeper rule below
+    // instead of telling the model to wait for the seller to come to the
+    // phone, which reads as waiting passively rather than following the
+    // gatekeeper rule.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "so follow the gatekeeper rule below"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
+      "wait for the seller to come to the phone"
+    );
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("greet them and continue");
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
     // Round 5: "never hang up" is too absolute, inbound live-transfer
