@@ -29,6 +29,7 @@ create table if not exists contacts (
   created_at timestamp with time zone not null default now(),
   updated_at timestamp with time zone not null default now(),
   alias_e164s text[] not null default '{}'::text[],
+  imported_phone_mismatches text[] not null default '{}'::text[],
   email text,
   type text not null default 'customer'::text,
   name_source text not null default 'auto'::text,
@@ -72,6 +73,7 @@ alter table contacts add column if not exists last_channel text;
 alter table contacts add column if not exists created_at timestamp with time zone not null default now();
 alter table contacts add column if not exists updated_at timestamp with time zone not null default now();
 alter table contacts add column if not exists alias_e164s text[] not null default '{}'::text[];
+alter table contacts add column if not exists imported_phone_mismatches text[] not null default '{}'::text[];
 alter table contacts add column if not exists email text;
 alter table contacts add column if not exists type text not null default 'customer'::text;
 alter table contacts add column if not exists name_source text not null default 'auto'::text;
