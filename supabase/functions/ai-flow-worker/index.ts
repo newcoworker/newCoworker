@@ -1373,13 +1373,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // claim start from the same contacts row the language comes from, then
   // refreshed at every step boundary when a phone key first appears (an
   // intake or webhook run often extracts the lead phone only mid-claim),
-  // with inference from the lead address and the phone's area code when
-  // the row has no zone. Keys in order: the lead phone already in vars (a
-  // resumed run), the group-lead phone, then the trigger sender. A flow
-  // whose recipient is only named by a contact ref (no phone anywhere yet)
-  // falls back to that ref's row once the flattened steps are computed
-  // below. A read failure leaves the zone unset and the business zone
-  // decides; it never fails the claim.
+  // with the same inference from the lead address and the phone's area
+  // code on every path: a weak stored zone is overridden by a unique
+  // inference, an owner or contact_said zone always wins, and an ambiguous
+  // inference sets candidate zones. Keys in order: the lead phone already
+  // in vars (a resumed run), the group-lead phone, then the trigger sender.
+  // A flow whose recipient is only named by a contact ref (no phone
+  // anywhere yet) falls back to that ref's row once the flattened steps
+  // are computed below, with the same inference run on the ref's stored
+  // zone and phone. A read failure leaves the zone unset and the business
+  // zone decides; it never fails the claim.
   // An extract that finds no number publishes a no-value spelling (see
   // sanitizeExtractedPhone and the shared EMPTY_PHONE_VALUES set) into
   // lead_phone; it names no contact, so it must not count as a phone key.
@@ -1683,9 +1686,21 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // step pointing at a saved contact at or after the resume index, on the
   // active branch path: never an earlier step, and never a step in an
   // untaken branch arm, which cannot name the recipient of the sends still
-  // to come. Best-effort, like the phone-key read: no such step leaves the
-  // zone unset, and the location, then the business clock decides.
-  if (!contactPhoneKey()) {
+  // to come. Run the same inference the claim start runs on the ref's
+  // stored zone and phone: a weak stored zone is overridden by a unique
+  // address or area-code inference, and an ambiguous inference sets
+  // candidate zones instead of leaving the send to fall through to the
+  // step literal, the location, or the business clock. The fallback never
+  // runs while a phone key exists: a phone key names the recipient even
+  // when its row has no stored zone, so the toRef contact's clock is never
+  // borrowed while one exists (#2262). The same gate is on #2266's
+  // contact-ref fallback (no contact zone set, no phone key remembered),
+  // so whichever of #2307 and #2266 merges second rebases onto this one
+  // consistent rule, not two: the first fallback to set a zone wins, and
+  // a later one does not re-run inference on a different ref and override
+  // it. Best-effort, like the phone-key read: no such step leaves the zone
+  // unset, and the location, then the business clock decides.
+  if (!contactPhoneKey() && !scope.contactTimezone && !contactZonePhoneKey) {
     const refEntry = flat.find(
       (e, i) =>
         i >= resolvedIndex &&
@@ -1697,7 +1712,20 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
-        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+        if (hit) {
+          // The ref row exists (it was just resolved), so the persist is
+          // an update, never an insert; when the ref is an employee with
+          // no contacts row, the update is a silent no-op.
+          await applyContactTimezoneInference(
+            supabase,
+            run.business_id,
+            scope,
+            hit.timezone ?? null,
+            hit.timezoneSource ?? null,
+            hit.phone,
+            { exists: true, primaryE164: hit.phone }
+          );
+        }
       } catch (e) {
         console.error("executeRun contact-ref timezone", e);
       }
@@ -1745,41 +1773,35 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // claim started with. A missing row and a swallowed read error answer
     // the same way, and the main mid-claim case is a new lead with no row
     // yet, so a missing zone clears the old one instead of leaving the
-    // previous key's zone in place. When the new key has no saved zone,
-    // the refresh infers one from the lead address and the new phone's
-    // area code (the same inference the claim start runs), so a split
-    // area code defers on the multi-zone intersection; only when inference
-    // finds nothing does the send fall through to the location, then the
-    // business clock. The key is remembered so a settled phone costs no
-    // re-read.
+    // previous key's zone in place. The refresh always runs the same
+    // inference the claim start runs on the new key's stored zone: a weak
+    // stored zone (area_code, address, location, import, or none) is
+    // overridden by a unique address or area-code inference, an owner or
+    // contact_said zone always wins, and an ambiguous inference sets
+    // candidate zones, so a split area code defers on the multi-zone
+    // intersection; only when inference finds nothing does the send fall
+    // through to the location, then the business clock. Copying the stored
+    // zone straight through would clock the send on a zone the claim start
+    // would have replaced. The key is remembered so a settled phone costs
+    // no re-read.
     {
       const key = contactPhoneKey();
       if (key && key !== contactZonePhoneKey) {
         contactZonePhoneKey = key;
         try {
           const state = await readContactLanguageState(supabase, run.business_id, key);
-          if (state.timezone) {
-            scope.contactTimezone = state.timezone;
-            // A new key means a new contact: drop the previous key's
-            // ambiguous candidate zones too, or quiet hours would keep
-            // deciding on the previous person's clock.
-            scope.contactTimezoneCandidates = undefined;
-          } else {
-            // No saved zone for the new key: infer one from the lead
-            // address and the new phone's area code, the same as the
-            // claim-start read. The helper clears whichever scope field
-            // it does not set, so the previous key's zone cannot leak
-            // into the new key's decision either.
-            await applyContactTimezoneInference(
-              supabase,
-              run.business_id,
-              scope,
-              state.timezone,
-              state.timezoneSource,
-              key,
-              { exists: state.exists, primaryE164: state.primaryE164 }
-            );
-          }
+          // The helper owns both scope fields: whichever it does not set,
+          // it clears, so the previous key's zone or candidates cannot leak
+          // into the new key's decision.
+          await applyContactTimezoneInference(
+            supabase,
+            run.business_id,
+            scope,
+            state.timezone,
+            state.timezoneSource,
+            key,
+            { exists: state.exists, primaryE164: state.primaryE164 }
+          );
         } catch (e) {
           console.error("executeRun contact timezone refresh", e);
         }

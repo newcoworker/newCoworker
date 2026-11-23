@@ -1031,6 +1031,226 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(afterRow).toMatchObject({ timezone: "America/Toronto", timezone_source: "area_code" });
   });
 
+  it("the same 701 contact defers on the multi-zone intersection at claim start", async () => {
+    // Round 12: the same contact (701, weak stored Los Angeles zone,
+    // source location) must get the same clock on every path. At claim
+    // start the phone key is the trigger sender, so the claim-start
+    // inference runs: 701 is a split code (Chicago/Denver), so the send
+    // defers on the multi-zone intersection instead of going out on the
+    // weak stored Los Angeles zone or the business clock. This is the
+    // reference path the mid-claim refresh and the toRef fallback must
+    // match.
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT 701 claim start weak zone");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_701, {
+      timezone: "America/Los_Angeles",
+      timezone_source: "location"
+    });
+    // A 2h window around the current Chicago hour: inside it on both 701
+    // candidate clocks, outside it on the weak stored Los Angeles clock
+    // (2h behind Chicago) and on the business clock (New York is an hour
+    // ahead of Chicago, so its local time sits at the window end).
+    const chicagoHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(chicagoHour - 1),
+            resumeAt: hh(chicagoHour + 1)
+          }
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_701,
+      windowText: `New integration lead. Phone: ${LEAD_701}. Please follow up.`
+    });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD_701);
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+  });
+
+  it("the same 701 contact defers on the multi-zone intersection when the phone appears mid-claim", async () => {
+    // Round 12: the same contact as the claim-start test, but the phone
+    // only appears when the extract step runs. Before the fix the refresh
+    // copied the weak stored Los Angeles zone straight through and the
+    // send went out on it; after the fix the refresh runs the same
+    // inference the claim start runs, so the 701 split code defers on the
+    // multi-zone intersection.
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT 701 mid-claim weak zone");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_701, {
+      timezone: "America/Los_Angeles",
+      timezone_source: "location"
+    });
+    const chicagoHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(chicagoHour - 1),
+            resumeAt: hh(chicagoHour + 1)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // Webhook run: no trigger sender, so the claim starts with no phone
+    // key and no contact zone; the lead phone only appears when the
+    // extract step runs.
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "webhook",
+      windowText: `New integration lead. Phone: ${LEAD_701}. Please follow up.`
+    });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.context.vars?.lead_phone).toBe(LEAD_701);
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+  });
+
+  it("the same 701 contact defers on the multi-zone intersection when named only by a contact ref", async () => {
+    // Round 12: the same contact as the claim-start test, but the
+    // recipient is only named by a saved contact ref (no phone key
+    // anywhere). Before the fix the toRef fallback copied the weak stored
+    // Los Angeles zone straight through and the send went out on it; after
+    // the fix it runs the same inference the claim start runs, so the 701
+    // split code defers on the multi-zone intersection.
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT 701 toRef weak zone");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_701, {
+      timezone: "America/Los_Angeles",
+      timezone_source: "location"
+    });
+    const { data: contactRow, error: contactErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD_701)
+      .single();
+    expect(contactErr).toBeNull();
+    const contactId = (contactRow as { id: string }).id;
+    const chicagoHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: contactId },
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(chicagoHour - 1),
+            resumeAt: hh(chicagoHour + 1)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // Webhook run: no trigger sender and no lead_phone in vars, so no
+    // phone key names the recipient and the toRef fallback decides the
+    // recipient clock.
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "webhook",
+      windowText: "New integration lead. Please follow up."
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+    expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+  });
+
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
     // No business timezone and no contact timezone: quiet hours resolve

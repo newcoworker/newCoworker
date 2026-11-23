@@ -393,6 +393,34 @@ describe("zonesForAddress", () => {
     expect(zonesForAddress("")).toEqual([]);
     expect(zonesForAddress(null)).toEqual([]);
   });
+
+  it("never reads a state name in the street part; only the trailing city/state position counts", () => {
+    // A bare spelled-out state-name match catches street names, so the
+    // trailing state must win: Washington Blvd is a street in Denver,
+    // Colorado, not the state of Washington.
+    expect(zonesForAddress("123 Washington Blvd, Denver, Colorado")).toEqual([
+      "America/Denver"
+    ]);
+    expect(zonesForAddress("456 Georgia Ave, Chicago, Illinois")).toEqual([
+      "America/Chicago"
+    ]);
+    expect(zonesForAddress("789 Indiana Ave, Columbus, Ohio")).toEqual([
+      "America/New_York"
+    ]);
+    // No trailing state at all: the street name alone must not resolve.
+    expect(zonesForAddress("100 Washington Blvd, Springfield")).toEqual([]);
+    expect(zonesForAddress("200 Virginia Dr, Springfield")).toEqual([]);
+    // Correct trailing-state cases, including two-word states.
+    expect(zonesForAddress("123 Main St, Albany, New York")).toEqual([
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("456 Oak St, Raleigh, North Carolina")).toEqual([
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("789 Pine St, Charlotte, North Carolina 28202")).toEqual([
+      "America/New_York"
+    ]);
+  });
 });
 
 describe("inferContactTimezone", () => {
