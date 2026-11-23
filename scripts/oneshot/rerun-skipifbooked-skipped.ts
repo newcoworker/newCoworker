@@ -478,7 +478,38 @@ async function run(argv: string[]): Promise<number> {
   const allRuns = (runRows ?? []) as Array<RecoverySourceRun & { created_at?: string }>;
   if (allRuns.length >= limit) {
     console.log(`Warning: scanned the ${limit} most recent runs only; re-run with --limit to widen.`);
+    if (contacts.length > 0) {
+      console.log(
+        `Warning: the --contact scan hit the --limit of ${limit}; a matching run older than the ${limit} most recent runs will not be found. Name it with --run-id instead.`
+      );
+    }
   }
+  // Named --run-id selectors resolve by direct lookup, ignoring --limit:
+  // recovery runs are inserted into the same flow, so every apply pushes
+  // older originals further out of the window. A named run outside the
+  // most recent --limit runs must still be found. The lookup is by id
+  // only, with no flow filter, so a run in another flow still reaches the
+  // planner and is reported as not_in_flow (not run_not_found).
+  const namedRuns: Array<RecoverySourceRun & { created_at?: string }> = [];
+  if (runIds.length > 0) {
+    const { data: namedRows, error: namedErr } = await db
+      .from("ai_flow_runs")
+      .select("id,flow_id,business_id,status,current_step,context,dedupe_key")
+      .in("id", runIds);
+    if (namedErr) {
+      console.error(`Named run read failed: ${namedErr.message}`);
+      return 1;
+    }
+    for (const row of (namedRows ?? []) as Array<RecoverySourceRun & { created_at?: string }>) {
+      namedRuns.push(row);
+    }
+  }
+  // Merge the named runs into the scan window, deduped by id, so the
+  // planner resolves them and their step rows are fetched below.
+  const runs: Array<RecoverySourceRun & { created_at?: string }> = [
+    ...allRuns,
+    ...namedRuns.filter((r) => !allRuns.some((a) => a.id === r.id))
+  ];
   const neverRecoverable = allRuns.filter((r) => NEVER_RECOVERABLE_STATUSES.includes(r.status));
   if (neverRecoverable.length > 0) {
     console.log(
@@ -487,7 +518,7 @@ async function run(argv: string[]): Promise<number> {
   }
   // All runs go to the planner; it reports non-recoverable ones (still
   // running, canceled) as skipped instead of silently ignoring them.
-  const runs = allRuns;
+  // (runs already holds the limit scan merged with the named runs above.)
 
   // Per-step idempotency: a recovery run covers the step its dedupe key
   // names, so a later apply replays only the steps with no key yet. The
@@ -501,6 +532,24 @@ async function run(argv: string[]): Promise<number> {
     const key = r.dedupe_key;
     if (typeof key === "string" && key.startsWith(RECOVERY_DEDUPE_KEY_PREFIX)) {
       alreadyRecoveredKeys.add(key);
+    }
+  }
+  // A named run outside the --limit window may already have a recovery
+  // run that is also outside the window, so its key is not in the scan.
+  // Read the named runs' existing recovery keys directly by dedupe_key
+  // prefix, so a re-apply does not duplicate them.
+  for (const runId of runIds) {
+    const { data: keyRows, error: keyErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .like("dedupe_key", `${RECOVERY_DEDUPE_KEY_PREFIX}${runId}:%`);
+    if (keyErr) {
+      console.error(`Recovery key read failed for ${runId}: ${keyErr.message}`);
+      return 1;
+    }
+    for (const row of (keyRows ?? []) as Array<{ dedupe_key: string | null }>) {
+      if (typeof row.dedupe_key === "string") alreadyRecoveredKeys.add(row.dedupe_key);
     }
   }
 

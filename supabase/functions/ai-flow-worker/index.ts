@@ -906,6 +906,136 @@ function releaseRecoveryClaim(context: Record<string, unknown>): Record<string, 
   return freed;
 }
 
+/**
+ * Whether a recovery run may already have sent a listed step, so its
+ * idempotency claim must NOT be freed on cancel. A canceled recovery run
+ * whose claim was freed re-plans the step on the next apply and sends it
+ * a second time. Returns true (fail closed) when any of these holds:
+ * - an ai_flow_run_steps row for this run at a listed index with status
+ *   done, or pending without a deferral (a window/quiet-hours/sleep
+ *   deferral records the step pending with deferred_until in the result,
+ *   and the step was deferred BEFORE sending, so that pending row does
+ *   not count);
+ * - any sms_outbound_log or email_log row with run_id = run.id;
+ * - run.attempt_count > 1 (the run was reclaimed after a mid-flight
+ *   death, so a send may have landed between the claim and the crash);
+ * - any of the lookups errors.
+ * Keeping the claim on an unknown state risks only a missed retry (a
+ * later apply reports the step as already_recovered); freeing it risks
+ * a double send.
+ */
+async function recoverySendMayHaveHappened(
+  supabase: Supabase,
+  run: RunRow,
+  recoverySteps: Set<number>
+): Promise<boolean> {
+  // A stale reclaim after a mid-flight death: the previous attempt may
+  // have sent and then crashed before recording it.
+  if (run.attempt_count > 1) return true;
+  if (recoverySteps.size === 0) return false;
+  try {
+    // A step row at a listed index with status done means the step
+    // executed. A pending row means the step parked mid-flight, EXCEPT a
+    // deferral: a window/quiet-hours/sleep deferral records the step
+    // pending with deferred_until in the result, and the step was
+    // deferred BEFORE sending, so it must not block the claim release
+    // (otherwise a parked recovery run whose step was then deleted could
+    // never have its claim freed). A pending row with no deferred_until
+    // is a genuine mid-flight park, fail closed.
+    const { data: stepRows, error: stepErr } = await supabase
+      .from("ai_flow_run_steps")
+      .select("step_index,status,result")
+      .eq("run_id", run.id)
+      .in("step_index", [...recoverySteps])
+      .in("status", ["done", "pending"]);
+    if (stepErr) {
+      console.error("recoverySendMayHaveHappened step lookup", stepErr);
+      return true;
+    }
+    for (const row of (stepRows ?? []) as Array<{
+      step_index: number;
+      status: string;
+      result?: Record<string, unknown> | null;
+    }>) {
+      if (row.status === "done") return true;
+      if (row.status === "pending") {
+        const result = row.result;
+        const deferred =
+          result !== null &&
+          typeof result === "object" &&
+          typeof (result as Record<string, unknown>).deferred_until === "string";
+        if (!deferred) return true;
+      }
+    }
+    const { data: smsRows, error: smsErr } = await supabase
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("run_id", run.id)
+      .limit(1);
+    if (smsErr) {
+      console.error("recoverySendMayHaveHappened sms lookup", smsErr);
+      return true;
+    }
+    if ((smsRows ?? []).length > 0) return true;
+    const { data: emailRows, error: emailErr } = await supabase
+      .from("email_log")
+      .select("id")
+      .eq("run_id", run.id)
+      .limit(1);
+    if (emailErr) {
+      console.error("recoverySendMayHaveHappened email lookup", emailErr);
+      return true;
+    }
+    if ((emailRows ?? []).length > 0) return true;
+    return false;
+  } catch (e) {
+    console.error("recoverySendMayHaveHappened", e);
+    return true;
+  }
+}
+
+/**
+ * Record that a recovery run was canceled with its claim kept (dedupe key
+ * and markers intact) because a send may already have happened. The
+ * original run id and step id are read from the run vars here, before any
+ * update that strips the markers, since the run no longer says which
+ * original run or step it was recovering after that.
+ */
+async function logRecoveryClaimKept(
+  supabase: Supabase,
+  run: RunRow,
+  stepIndex: number
+): Promise<void> {
+  const vars = asRecord(run.context.vars);
+  const originalRunId =
+    typeof vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+      ? (vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+      : null;
+  const stepId = parseRecoveryStepIds(vars)?.get(stepIndex) ?? null;
+  await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_claim_kept", {
+    run_id: run.id,
+    business_id: run.business_id,
+    step_index: stepIndex,
+    original_run_id: originalRunId,
+    step_id: stepId
+  });
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "warn",
+    event: "ai_flow_run_canceled_recovery_claim_kept",
+    message:
+      "Recovery run canceled but its claim was kept: a send may already have happened, so the step will not be re-applied",
+    payload: {
+      run_id: run.id,
+      flow_id: run.flow_id,
+      step_index: stepIndex,
+      original_run_id: originalRunId,
+      step_id: stepId
+    }
+  });
+}
+
 /** Run as many steps as possible; persist terminal/paused state. */
 async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Kill switch: if the owner paused the business, do NOT execute side-effecting
@@ -991,13 +1121,31 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // the planner treat the step as already_recovered on a later apply.
       const isRecoveryRun =
         asRecord(run.context.vars)[SKIP_IF_BOOKED_RECOVERY_VAR] === "1";
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      const recoveryStepsToCheck = isRecoveryRun
+        ? parseRecoveryStepIndexes(asRecord(run.context.vars))
+        : null;
+      const sendMayHaveHappened =
+        recoveryStepsToCheck !== null &&
+        (await recoverySendMayHaveHappened(supabase, run, recoveryStepsToCheck));
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error: softDeleted ? "flow deleted" : "flow disabled",
         claimed_at: null,
-        dedupe_key: null,
-        ...(isRecoveryRun ? { context: releaseRecoveryClaim(run.context) } : {})
+        ...(sendMayHaveHappened ? {} : { dedupe_key: null }),
+        ...(isRecoveryRun && !sendMayHaveHappened ? { context: releaseRecoveryClaim(run.context) } : {})
       });
+      if (sendMayHaveHappened) {
+        // The run has not executed yet (current_step is the initial
+        // cursor), so log the first listed recovery step, not the cursor.
+        const firstStep =
+          recoveryStepsToCheck !== null && recoveryStepsToCheck.size > 0
+            ? Math.min(...recoveryStepsToCheck)
+            : run.current_step;
+        await logRecoveryClaimKept(supabase, run, firstStep);
+      }
       if (dedupeKey?.startsWith("email:")) {
         await supabase
           .from("ai_flow_email_seen")
@@ -1257,15 +1405,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // A recovery run canceled here frees its claim too, or a later
     // re-apply refuses the step as already_recovered even though nothing
     // was sent; a normal run keeps its occurrence dedupe key.
+    // Never release the claim after a send: if this recovery run may
+    // already have sent a listed step, keep the dedupe key and the
+    // markers, or a later re-apply sends the step a second time.
+    const sendMayHaveHappened =
+      recoverySteps !== null &&
+      (await recoverySendMayHaveHappened(supabase, run, recoverySteps));
     await updateRun(supabase, run.id, {
       status: "canceled",
       last_error:
         "The flow was edited while this run was waiting and the step it parked on no longer exists, so the run was stopped to avoid sending the wrong messages.",
       claimed_at: null,
-      ...(recoverySteps !== null
+      ...(recoverySteps !== null && !sendMayHaveHappened
         ? { dedupe_key: null, context: releaseRecoveryClaim(run.context) }
         : {})
     });
+    if (sendMayHaveHappened) {
+      await logRecoveryClaimKept(supabase, run, run.current_step);
+    }
     await telemetryRecord(supabase, "ai_flow_run_canceled_definition_changed", {
       run_id: run.id,
       business_id: run.business_id,
@@ -1318,6 +1475,14 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // Free the claim (dedupe_key null, markers stripped) so a later
       // re-apply can retry the step once the flow is fixed; a canceled run
       // that kept the key would refuse every re-apply as already recovered.
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      const sendMayHaveHappened = await recoverySendMayHaveHappened(
+        supabase,
+        run,
+        recoverySteps
+      );
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error:
@@ -1325,9 +1490,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             ? `Recovery step ${mismatch} has no recorded step id, so the run was stopped instead of sending a step it cannot verify.`
             : `Recovery step ${mismatch} changed since the recovery was planned (expected step ${want}, found ${flat[mismatch]?.step.id ?? "(no step at that index)"}), so the run was stopped instead of sending the wrong step.`,
         claimed_at: null,
-        dedupe_key: null,
-        context: releaseRecoveryClaim(run.context)
+        ...(sendMayHaveHappened
+          ? {}
+          : { dedupe_key: null, context: releaseRecoveryClaim(run.context) })
       });
+      if (sendMayHaveHappened) {
+        await logRecoveryClaimKept(supabase, run, mismatch);
+      }
       await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_changed", {
         run_id: run.id,
         business_id: run.business_id,
@@ -1379,13 +1548,29 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
           : null;
       const stepId = stepIds?.get(offPath) ?? null;
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      // Otherwise free the claim (dedupe_key null, markers stripped) so a
+      // later re-apply can retry the step once the flow is fixed; a
+      // canceled run that kept the key would refuse every re-apply as
+      // already recovered.
+      const sendMayHaveHappened = await recoverySendMayHaveHappened(
+        supabase,
+        run,
+        recoverySteps
+      );
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error: `Recovery step ${offPath} is not on the active branch path (the branch choice is missing or changed since the recovery was planned), so the run was stopped instead of sending a step the original run never reached.`,
         claimed_at: null,
-        dedupe_key: null,
-        context: releaseRecoveryClaim(run.context)
+        ...(sendMayHaveHappened
+          ? {}
+          : { dedupe_key: null, context: releaseRecoveryClaim(run.context) })
       });
+      if (sendMayHaveHappened) {
+        await logRecoveryClaimKept(supabase, run, offPath);
+      }
       await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_off_path", {
         run_id: run.id,
         business_id: run.business_id,

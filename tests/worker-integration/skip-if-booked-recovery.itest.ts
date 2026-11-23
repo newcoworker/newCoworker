@@ -36,6 +36,7 @@ import { startFakeApp, type FakeApp } from "./fake-app";
 import {
   SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
   SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEPS_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
@@ -480,6 +481,271 @@ describe("already_booked recovery against the real worker", () => {
       .update({ enabled: true })
       .eq("id", flowId);
     expect(reErr).toBeNull();
+    const retryCode = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "1",
+      "--apply"
+    ]);
+    expect(retryCode).toBe(0);
+    const { data: retryRows, error: retryErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId)
+      .neq("id", recoveryRunId);
+    expect(retryErr).toBeNull();
+    expect(retryRows).toHaveLength(1);
+    const retryRunId = (retryRows as Array<{ id: string }>)[0].id;
+    expect(retryRunId).not.toBe(recoveryRunId);
+
+    await tickWorker();
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(1);
+    expect((await getRun(db, retryRunId)).status).toBe("done");
+  });
+
+  it("keeps the claim when the flow is disabled after the recovery step sent", async () => {
+    const leadPhone = "+17805550119";
+    const { businessId, flowId, runId } = await seedBookedRun("SkipIfBooked Disabled After Send", leadPhone);
+    await seedTelnyx(businessId);
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // Create the recovery run for step 1 through the script itself.
+    const createCode = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "1",
+      "--apply"
+    ]);
+    expect(createCode).toBe(0);
+    const { data: createdRows, error: createdErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(createdErr).toBeNull();
+    expect(createdRows).toHaveLength(1);
+    const recoveryRunId = (createdRows as Array<{ id: string }>)[0].id;
+
+    // Seed a done step row for the recovery run at the listed index: the
+    // step sent, but the run was canceled before the worker recorded it
+    // done (a send that landed, then a mid-flight cancel). The guard must
+    // treat this as a send that happened.
+    const { error: stepErr } = await db.from("ai_flow_run_steps").insert({
+      run_id: recoveryRunId,
+      business_id: businessId,
+      step_index: 1,
+      step_type: "send_sms",
+      status: "done",
+      result: null,
+      error: null
+    });
+    expect(stepErr).toBeNull();
+
+    // Disable the flow before the worker ticks.
+    const { error: disErr } = await db
+      .from("ai_flows")
+      .update({ enabled: false })
+      .eq("id", flowId);
+    expect(disErr).toBeNull();
+
+    await tickWorker();
+
+    const recoveryRun = await getRun(db, recoveryRunId);
+    expect(recoveryRun.status).toBe("canceled");
+    expect(recoveryRun.last_error).toBe("flow disabled");
+
+    // The cancel KEEPS the claim: the dedupe key is intact and the
+    // recovery markers are still present, so a later re-apply does not
+    // send the step a second time.
+    const { data: keptRow, error: keptErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key,context")
+      .eq("id", recoveryRunId)
+      .single();
+    expect(keptErr).toBeNull();
+    expect((keptRow as { dedupe_key: string | null }).dedupe_key).toBe(
+      `skipifbooked-recovery:${runId}:1`
+    );
+    const keptVars = (
+      (keptRow as { context: Record<string, unknown> }).context.vars as Record<string, unknown>
+    );
+    expect(keptVars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBe("1");
+    expect(keptVars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]).toBe("1");
+    expect(keptVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR]).toBe(runId);
+
+    // The claim-kept cancel is logged with the original run and step.
+    const { data: keptLogs, error: keptLogErr } = await db
+      .from("system_logs")
+      .select("payload")
+      .eq("business_id", businessId)
+      .eq("event", "ai_flow_run_canceled_recovery_claim_kept");
+    expect(keptLogErr).toBeNull();
+    expect(keptLogs).toHaveLength(1);
+    expect((keptLogs as Array<{ payload: Record<string, unknown> }>)[0].payload).toEqual({
+      run_id: recoveryRunId,
+      flow_id: flowId,
+      step_index: 1,
+      original_run_id: runId,
+      step_id: "s_second"
+    });
+
+    // Re-enable the flow, re-apply, and nothing is created or sent: the
+    // kept claim makes the planner report the step already_recovered.
+    const { error: reErr } = await db
+      .from("ai_flows")
+      .update({ enabled: true })
+      .eq("id", flowId);
+    expect(reErr).toBeNull();
+    const retryCode = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "1",
+      "--apply"
+    ]);
+    expect(retryCode).toBe(0);
+    const { data: retryRows, error: retryErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId)
+      .neq("id", recoveryRunId);
+    expect(retryErr).toBeNull();
+    expect(retryRows).toHaveLength(0);
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+  });
+
+  it("frees the claim when a parked recovery run's step is deleted", async () => {
+    const leadPhone = "+17805550120";
+    const { businessId, flowId, runId } = await seedBookedRun("SkipIfBooked Parked Step Removed", leadPhone);
+    await seedTelnyx(businessId);
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // Add a business-hours window that is closed today and tomorrow, so
+    // the recovery run parks (defers) instead of sending.
+    const { data: flowRow } = await db
+      .from("ai_flows")
+      .select("definition")
+      .eq("id", flowId)
+      .single();
+    const definition = (flowRow as { definition: Record<string, unknown> }).definition;
+    const originalSteps = [...(definition.steps as Array<Record<string, unknown>>)];
+    const updated = {
+      ...definition,
+      timeWindow: {
+        timezone: "America/Phoenix",
+        start: "09:00",
+        end: "17:00",
+        daysOfWeek: closedDaysOfWeek()
+      }
+    };
+    const { error: winErr } = await db.from("ai_flows").update({ definition: updated }).eq("id", flowId);
+    expect(winErr).toBeNull();
+
+    // Create the recovery run for step 1 through the script itself.
+    const createCode = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "1",
+      "--apply"
+    ]);
+    expect(createCode).toBe(0);
+    const { data: createdRows, error: createdErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(createdErr).toBeNull();
+    expect(createdRows).toHaveLength(1);
+    const recoveryRunId = (createdRows as Array<{ id: string }>)[0].id;
+
+    await tickWorker();
+
+    // The recovery run parked by the window at step 1, nothing sent. The
+    // pending step row is a deferral (deferred before sending), so it must
+    // not make the guard keep the claim.
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+    const parked = await getRun(db, recoveryRunId);
+    expect(parked.status).toBe("queued");
+    expect(parked.current_step).toBe(1);
+    const parkedSteps = await getSteps(db, recoveryRunId);
+    const pending = parkedSteps.find((s) => s.step_index === 1);
+    expect(pending?.status).toBe("pending");
+    expect((pending?.result as { reason?: string })?.reason).toBe("flow_time_window");
+
+    // Delete the parked step from the flow, open the window again, and
+    // clear the deferred claim time so the next tick picks the run up.
+    const { data: flowRow2 } = await db
+      .from("ai_flows")
+      .select("definition")
+      .eq("id", flowId)
+      .single();
+    const definition2 = (flowRow2 as { definition: Record<string, unknown> }).definition;
+    const { timeWindow: _removed, ...withoutWindow } = definition2;
+    const steps2 = (withoutWindow.steps as Array<Record<string, unknown>>).filter(
+      (s) => s.id !== "s_second"
+    );
+    const { error: delErr } = await db
+      .from("ai_flows")
+      .update({ definition: { ...withoutWindow, steps: steps2 } })
+      .eq("id", flowId);
+    expect(delErr).toBeNull();
+    const { error: clearErr } = await db
+      .from("ai_flow_runs")
+      .update({ earliest_claim_at: null })
+      .eq("id", recoveryRunId);
+    expect(clearErr).toBeNull();
+
+    await tickWorker();
+
+    const recoveryRun = await getRun(db, recoveryRunId);
+    expect(recoveryRun.status).toBe("canceled");
+    expect(recoveryRun.last_error).toContain("no longer exists");
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+
+    // The cancel frees the claim: the dedupe key is null and the recovery
+    // markers are stripped, so a later re-apply can retry the step.
+    const { data: freedRow, error: freedErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key,context")
+      .eq("id", recoveryRunId)
+      .single();
+    expect(freedErr).toBeNull();
+    expect((freedRow as { dedupe_key: string | null }).dedupe_key).toBeNull();
+    const freedVars = (
+      (freedRow as { context: Record<string, unknown> }).context.vars as Record<string, unknown>
+    );
+    expect(freedVars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBeUndefined();
+
+    // Restore the step, then re-apply: the freed claim lets the planner
+    // name the step again, and it sends exactly once.
+    const { data: flowRow3 } = await db
+      .from("ai_flows")
+      .select("definition")
+      .eq("id", flowId)
+      .single();
+    const definition3 = (flowRow3 as { definition: Record<string, unknown> }).definition;
+    const { error: restoreErr } = await db
+      .from("ai_flows")
+      .update({ definition: { ...definition3, steps: originalSteps } })
+      .eq("id", flowId);
+    expect(restoreErr).toBeNull();
     const retryCode = await runRecoveryScript([
       "--flow-id",
       flowId,
@@ -1210,5 +1476,68 @@ describe("already_booked recovery from a parked original, via the script", () =>
     expect(joined).toContain(
       `WARNING: email step e_owner uses connection ${missingId}, which is not connected for this business`
     );
+  });
+});
+
+describe("named --run-id selectors resolve outside the --limit window", () => {
+  it("an original older than --limit 1 still plans by direct lookup", async () => {
+    const leadPhone = "+17805550126";
+    const businessId = await seedBusiness(db, "SkipIfBooked Named Run Limit");
+    await seedTelnyx(businessId);
+    await seedContact(db, businessId, leadPhone);
+    const flowId = await createFlow(db, businessId, twoTextFlow());
+    // Two originals for the same lead, the older one clearly outside a
+    // --limit 1 scan (explicit created_at so the window is deterministic).
+    const runOldId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "old@example.com", lead_name: "Old Lead" },
+      { created_at: new Date(Date.now() - 2 * 3600_000).toISOString() }
+    );
+    const runNewId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "new@example.com", lead_name: "New Lead" },
+      { created_at: new Date(Date.now() - 3600_000).toISOString() }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runOldId)).status).toBe("done");
+    expect((await getRun(db, runNewId)).status).toBe("done");
+
+    // --limit 1 sees only the newest run, but the named older run resolves
+    // by direct lookup and still plans.
+    const code = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--limit",
+      "1",
+      "--run-id",
+      runOldId,
+      "--step-index",
+      "0",
+      "--apply"
+    ]);
+    expect(code).toBe(0);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("id,dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runOldId)
+      .neq("id", runNewId);
+    expect(recErr).toBeNull();
+    expect(recoveryRows).toHaveLength(1);
+    expect((recoveryRows as Array<{ dedupe_key: string }>)[0].dedupe_key).toBe(
+      `skipifbooked-recovery:${runOldId}:0`
+    );
+    const recoveryRunId = (recoveryRows as Array<{ id: string }>)[0].id;
+
+    await tickWorker();
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(1);
+    expect((await getRun(db, recoveryRunId)).status).toBe("done");
   });
 });
