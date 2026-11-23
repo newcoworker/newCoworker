@@ -329,13 +329,19 @@ describe("digest email model contact opt-outs", () => {
     quote: "STOP",
     stoppedFlows: []
   };
+  const quotelessOptOut = {
+    name: "No Quote",
+    phone: "+15550001111",
+    at: "2026-11-23T12:00:00Z",
+    stoppedFlows: []
+  };
 
   it("(f) renders an Opt-outs section, counts it in the totals, and it alone makes the digest customer-facing", () => {
     const activity: DigestActivity = {
       ...emptyActivity(),
-      contactOptOuts: [oneOptOut, unnamedOptOut]
+      contactOptOuts: [oneOptOut, unnamedOptOut, quotelessOptOut]
     };
-    expect(totalDigestEvents(activity)).toBe(2);
+    expect(totalDigestEvents(activity)).toBe(3);
     expect(hasDigestActivity(activity)).toBe(true);
     expect(hasCustomerFacingDigestActivity(activity)).toBe(true);
     const model = buildDigestEmailModel({
@@ -343,10 +349,11 @@ describe("digest email model contact opt-outs", () => {
       businessName: "HQ",
       activity
     });
-    const section = model.sections.find((s) => s.heading === "Opt-outs (2)");
+    const section = model.sections.find((s) => s.heading === "Opt-outs (3)");
     expect(section?.lines).toEqual([
       'Test Person (+15551234567) texted "STOP". Stopped: Follow up',
-      '+15559876543 texted "STOP"'
+      '+15559876543 texted "STOP"',
+      'No Quote (+15550001111) texted "STOP"'
     ]);
     // Alone, with no other activity, the opt-out still sends the summary.
     const alone: DigestActivity = { ...emptyActivity(), contactOptOuts: [oneOptOut] };
@@ -378,12 +385,16 @@ describe("digest email model contact opt-outs", () => {
   it("(f) links each opt-out to the customer page", () => {
     const links = buildDigestEventLinks({
       ...emptyActivity(),
-      contactOptOuts: [oneOptOut]
+      contactOptOuts: [oneOptOut, { ...unnamedOptOut, at: "" }]
     });
     expect(links).toContainEqual({
       label: "Contact opted out: Test Person (+15551234567)",
       href: "/dashboard/customers/%2B15551234567",
       at: "2026-11-23T10:00:00Z"
+    });
+    expect(links).toContainEqual({
+      label: "Contact opted out: +15559876543",
+      href: "/dashboard/customers/%2B15559876543"
     });
   });
 });
@@ -405,6 +416,10 @@ describe("contactOptOutsFromRows", () => {
           created_at: "2026-11-23T11:00:00Z",
           payload: { about_e164: "+15559876543" }
         },
+        {
+          created_at: 12345,
+          payload: { contact_e164: "+15550001111", quote: "STOP" }
+        },
         { created_at: "2026-11-23T12:00:00Z", payload: { contact_name: "No phone" } },
         { created_at: "2026-11-23T12:00:00Z", payload: null },
         null,
@@ -422,6 +437,12 @@ describe("contactOptOutsFromRows", () => {
         name: "+15559876543",
         phone: "+15559876543",
         at: "2026-11-23T11:00:00Z",
+        quote: "STOP"
+      },
+      {
+        name: "+15550001111",
+        phone: "+15550001111",
+        at: "",
         quote: "STOP"
       }
     ]);
