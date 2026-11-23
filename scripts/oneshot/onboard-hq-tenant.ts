@@ -89,6 +89,20 @@ export const HQ_DEMO_MEMORY_APPENDIX = `
 - Feel free to demonstrate capabilities when asked (e.g. capture their details, send a follow-up text), that IS the demo.
 `;
 
+/**
+ * True when an identity is the generic provisioning template, not a real
+ * identity. Provisioning writes `vps/templates/identity.md` (or its
+ * `{{business_name}}` fallback) when no config exists yet, so an
+ * interrupted first run leaves exactly this text behind. The real
+ * HQ_IDENTITY_MD contains no `{{...}}` placeholders, so any placeholder
+ * marks a template. A template identity counts as missing: a retry must
+ * replace it with HQ_IDENTITY_MD instead of keeping the generic text.
+ */
+export function isTemplateIdentityMd(identityMd: string | null | undefined): boolean {
+  if (!identityMd) return false;
+  return /\{\{[^}]+\}\}/.test(identityMd);
+}
+
 /** Everything the apply flow needs, injected so tests can drive it. */
 export type OnboardHqTenantDeps = {
   db: SupabaseClient;
@@ -275,7 +289,17 @@ export async function runOnboardHqTenant(deps: OnboardHqTenantDeps): Promise<voi
   // Pilot webchat vault, and that cross-tenant copy is removed.
   // patchBusinessConfig only touches identity_md, so a re-run never
   // clobbers the soul or memory the orchestrator already generated.
-  if (!existingHqConfig?.identity_md) {
+  // Re-read the config after provisioning instead of trusting the
+  // pre-apply existingHqConfig snapshot: provisioning writes the generic
+  // template identity when no config exists, so an interrupted first run
+  // leaves a truthy template behind and a retry that trusted the snapshot
+  // would skip the HQ seed and keep the template forever. A template
+  // identity counts as missing, so the retry replaces it with the real
+  // HQ_IDENTITY_MD. A real identity is still left alone.
+  const hqConfigAfterProvision = await getBusinessConfig(HQ_BUSINESS_ID, db);
+  const currentIdentityMd =
+    hqConfigAfterProvision?.identity_md ?? existingHqConfig?.identity_md;
+  if (!currentIdentityMd || isTemplateIdentityMd(currentIdentityMd)) {
     await patchBusinessConfig(HQ_BUSINESS_ID, { identity_md: HQ_IDENTITY_MD }, db);
     console.log("[oneshot] HQ identity seeded from HQ's own profile");
   } else {

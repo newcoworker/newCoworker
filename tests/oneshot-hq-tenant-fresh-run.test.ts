@@ -276,6 +276,35 @@ describe("runOnboardHqTenant: fresh run with no config row", () => {
     expect(row?.memory_md).toBe(`${SETUP_MEMORY}\n${HQ_DEMO_MEMORY_APPENDIX}`);
   });
 
+  it("replaces the template identity on a retry after provisioning", async () => {
+    // Bugbot PRRT_kwDOOKLE_c66XAn5: an interrupted first run leaves the
+    // generic template identity provisioning wrote in step 6. On retry the
+    // pre-apply snapshot sees that truthy template identity and step 7
+    // skips the HQ seed, so HQ keeps the template forever. The retry must
+    // treat the template as missing and write HQ_IDENTITY_MD.
+    const fakeDb = createFakeDb();
+    const existing = {
+      business_id: HQ_BUSINESS_ID,
+      soul_md: SETUP_SOUL,
+      identity_md: SETUP_IDENTITY,
+      memory_md: SETUP_MEMORY,
+      website_md: "",
+      updated_at: "2026-07-16T00:00:00Z"
+    };
+    fakeDb.configs.set(HQ_BUSINESS_ID, existing);
+    const deps = buildDeps(fakeDb, {
+      existingBusiness: { id: HQ_BUSINESS_ID } as never,
+      existingSub: { status: "active" } as never,
+      existingHqConfig: existing as never
+    });
+    await runOnboardHqTenant(deps);
+
+    const row = fakeDb.configs.get(HQ_BUSINESS_ID);
+    expect(row?.identity_md).toBe(HQ_IDENTITY_MD);
+    expect(row?.soul_md).toBe(SETUP_SOUL);
+    expect(row?.memory_md).toBe(`${SETUP_MEMORY}\n${HQ_DEMO_MEMORY_APPENDIX}`);
+  });
+
   it("refuses to run when the flow-test Telnyx wiring is incomplete", async () => {
     const fakeDb = createFakeDb();
     await expect(
