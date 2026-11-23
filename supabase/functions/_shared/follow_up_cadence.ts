@@ -467,7 +467,7 @@ export function pauseOnResponseDays(options: unknown): number | null {
  */
 export function nurturePauseDays(
   cadence: LeadFollowUpCadence,
-  flowPauseDays: number | null
+  flowPauseDays: number | null | undefined
 ): number {
   return flowPauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS;
 }
