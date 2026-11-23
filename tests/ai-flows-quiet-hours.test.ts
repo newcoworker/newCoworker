@@ -547,3 +547,22 @@ describe("calendar reminder wiring", () => {
     expect(calls.length).toBeGreaterThanOrEqual(4);
   });
 });
+
+describe("contact timezone refresh wiring", () => {
+  it("the worker refreshes the contact zone when a phone key first appears mid-claim", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    // The claim-start load remembers which phone key it read for, and the
+    // step loop re-reads the contact row when a different phone key shows
+    // up (an intake or webhook run extracting the lead phone), before the
+    // next quiet-hours or time-window decision.
+    expect(worker).toContain("contactZonePhoneKey");
+    expect(worker).toContain("contactPhoneKey()");
+    const refresh = worker.indexOf("executeRun contact timezone refresh");
+    expect(refresh).toBeGreaterThan(-1);
+    // The refresh sits in the step loop, after the per-iteration cancel
+    // check, so it runs before the step's own quiet-hours decision.
+    const cancelCheck = worker.indexOf("executeRun cancel check");
+    expect(cancelCheck).toBeGreaterThan(-1);
+    expect(cancelCheck).toBeLessThan(refresh);
+  });
+});

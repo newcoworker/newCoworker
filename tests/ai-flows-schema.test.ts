@@ -70,6 +70,59 @@ describe("parseAiFlowDefinition", () => {
     expect(def.options?.suppressDefaultReply).toBe(true);
   });
 
+  it("keeps locationId on send_sms, place_ai_call and route_to_team", () => {
+    const locationId = "11111111-1111-4111-8111-111111111111";
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [
+        {
+          id: "s0",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "the lead phone" }]
+        },
+        { id: "s1", type: "send_sms", to: "{{vars.lead_phone}}", body: "hi", locationId },
+        {
+          id: "s2",
+          type: "place_ai_call",
+          toVar: "lead_phone",
+          personaTemplate: "hi",
+          notifyOwner: true,
+          locationId
+        },
+        {
+          id: "s3",
+          type: "route_to_team",
+          offerTemplate: "claim this lead",
+          ownerFallbackTemplate: "nobody claimed it",
+          locationId
+        }
+      ]
+    });
+    expect(def.steps).toHaveLength(4);
+    for (const step of def.steps.slice(1)) {
+      expect((step as { locationId?: string }).locationId).toBe(locationId);
+    }
+  });
+
+  it("rejects a non-UUID locationId", () => {
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          {
+            id: "s1",
+            type: "send_sms",
+            to: "+16025550100",
+            body: "hi",
+            locationId: "denver-clinic"
+          }
+        ]
+      })
+    ).toThrow(AiFlowValidationError);
+  });
+
   it("accepts a browse_extract with an auth (credentialed-browse) block", () => {
     const withAuth = JSON.parse(JSON.stringify(validInput));
     withAuth.steps[1].auth = {

@@ -177,6 +177,45 @@ describe("scrubDefinition", () => {
     expect(steps[6].agentNameVar).toBe("assigned_agent");
   });
 
+  it("drops the tenant-specific locationId from send, call and route steps", () => {
+    const locationId = "33333333-3333-4333-8333-333333333333";
+    const scrubbedLocal = scrubDefinition(
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [
+          {
+            id: "s0",
+            type: "extract_text",
+            fields: [{ name: "lead_phone", description: "the lead phone" }]
+          },
+          { id: "s1", type: "send_sms", to: "{{vars.lead_phone}}", body: "hi", locationId },
+          {
+            id: "s2",
+            type: "place_ai_call",
+            toVar: "lead_phone",
+            personaTemplate: "hi",
+            notifyOwner: true,
+            locationId
+          },
+          {
+            id: "s3",
+            type: "route_to_team",
+            offerTemplate: "claim this lead",
+            ownerFallbackTemplate: "nobody claimed it",
+            locationId
+          }
+        ]
+      }),
+      { knownNames: [] }
+    );
+    const steps = scrubbedLocal.steps as Record<string, unknown>[];
+    for (const step of steps.slice(1)) {
+      expect(step.locationId).toBeUndefined();
+    }
+    expect(JSON.stringify(scrubbedLocal)).not.toContain(locationId);
+  });
+
   it("drops http_call endpoint path and bodyTemplate (tenant secrets) and blanks the label", () => {
     expect(json).not.toContain("SECRET123");
     expect(json).not.toContain("sk_live_DEADBEEF");

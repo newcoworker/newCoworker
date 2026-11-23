@@ -1078,6 +1078,13 @@ const nonBranchStepMembers = [
     body: z.string().min(1).max(1600),
     quietHours: sendSmsQuietHoursSchema.optional(),
     /**
+     * business_locations row this send belongs to (e.g. the clinic the
+     * lead booked at). Its zone sits between the contact and the business
+     * when quiet hours resolve; absent means no location clock. No
+     * contacts.location_id column is implied by this field.
+     */
+    locationId: z.string().uuid().optional(),
+    /**
      * Reply into the inbound group MMS thread: the worker sends ONE group MMS
      * to every trigger participant except our own business number, ignoring
      * `to`. Only meaningful for SMS-triggered flows where the inbound was a
@@ -1671,6 +1678,11 @@ const nonBranchStepMembers = [
      */
     callWindow: callWindowSchema.optional(),
     /**
+     * business_locations row this call belongs to. Its zone sits between
+     * the contact and the business when the call window resolves.
+     */
+    locationId: z.string().uuid().optional(),
+    /**
      * How long to hold the run parked waiting for this call's outcome, in
      * minutes. Only the LOST-WEBHOOK backstop is being tuned here: a call that
      * ends normally resumes the run on hangup, and a transferred one resumes
@@ -1873,6 +1885,11 @@ const nonBranchStepMembers = [
      */
     teamTagTemplate: z.string().min(1).max(200).optional(),
     offerWindow: routeOfferWindowSchema.optional(),
+    /**
+     * business_locations row this offer belongs to. Its zone sits between
+     * the team member and the business when the offer window resolves.
+     */
+    locationId: z.string().uuid().optional(),
     attachScreenshot: z.boolean().optional(),
     // Offer reply digits are universal, not per-flow options: "1" claims (live
     // or late; "1, <eta>" adds a timeframe), "2" passes ("2, <reason>" adds
