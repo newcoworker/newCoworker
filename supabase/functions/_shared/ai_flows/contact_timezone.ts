@@ -636,9 +636,9 @@ export const NANP_AREA_CODE_TIMEZONES: Readonly<Record<string, readonly string[]
   // Canada: British Columbia (Vancouver). 250 covers the Peace River
   // (Dawson Creek, Fort St John) and Creston Mountain-time pockets, and
   // 236/778/257/672 overlay it, so all five are multi-zone: Pacific
-  // Vancouver plus Mountain Dawson Creek plus Mountain Creston (Creston
-  // stays a separate zone: it holds standard time year-round, while
-  // Dawson Creek observes DST). 604 stays unique Vancouver.
+  // Vancouver plus Mountain Dawson Creek plus Mountain Creston (both
+  // Dawson Creek and Creston stay separate zones: each holds standard
+  // time year-round, with no DST). 604 stays unique Vancouver.
   "236": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
   "250": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
   "257": ["America/Vancouver", "America/Dawson_Creek", "America/Creston"],
