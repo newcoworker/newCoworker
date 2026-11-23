@@ -170,6 +170,10 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "most recent send, ordered desc limit 1, to attribute a gateway inbound",
   "supabase/functions/ai-flow-worker/index.ts::findDuplicateLeadRun::sms_outbound_log":
     "duplicate-lead detection over recent sends",
+  "supabase/functions/ai-flow-worker/index.ts::recoverySendMayHaveHappened::email_log":
+    "the recovery run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it",
+  "supabase/functions/ai-flow-worker/index.ts::recoverySendMayHaveHappened::sms_outbound_log":
+    "the recovery run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it",
   "supabase/functions/ai-flow-worker/index.ts::threadActiveSince::sms_outbound_log":
     "thread activity recency for the run in flight",
   "supabase/functions/call-integrity-sweep/index.ts::<module>::voice_call_transcripts":

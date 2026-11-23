@@ -24,6 +24,7 @@
 
 import { telnyxSendSms } from "./telnyx_sms_compliance.ts";
 import { gsmSafeSmsText } from "./ai_flows/compliance.ts";
+import { resolveSmsSender } from "./ai_flows/sender_identity.ts";
 import { guardLeadOutboundSms } from "./sms_outbound_guard.ts";
 import { resolveRcsAgentId } from "./channel_settings.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "./cap_alerts.ts";
@@ -237,10 +238,14 @@ async function dispatchOne(
       (tset?.telnyx_messaging_profile_id ?? "").length > 0
         ? String(tset?.telnyx_messaging_profile_id)
         : opts.defaultMessagingProfileId;
+    // Same shared resolver the ai-flow-worker and the recovery script use,
+    // so the number this path sends from cannot drift from the one the
+    // dry run prints.
     const fromE164 =
-      (tset?.telnyx_sms_from_e164 ?? "").length > 0
-        ? String(tset?.telnyx_sms_from_e164)
-        : opts.defaultFromE164;
+      resolveSmsSender({
+        tenantFromE164: tset?.telnyx_sms_from_e164 ?? null,
+        envFromE164: opts.defaultFromE164
+      }).from ?? "";
     if (!opts.telnyxApiKey || !messagingProfileId) return await fail("no_messaging");
 
     // Metered on the normalized body so the units charged describe the bytes

@@ -52,7 +52,23 @@ export const CALDAV_DIRECT_KEY = "caldav-direct";
 // first, a deliberate Gmail connect wins over the all-in-one, and Google
 // wins over Microsoft, matching calendar resolution. The broad "outlook"
 // key doubles as the dedicated Microsoft mail key, so it is already here.
-export const EMAIL_PROVIDER_CONFIG_KEYS = ["google-mail", "gmail", "google", "outlook"] as const;
+//
+// Single source of truth for the email provider keys and the provider
+// name mapping: supabase/functions/_shared/ai_flows/sender_identity.ts.
+// That module is pure functions with no imports, so it is importable from
+// both the Deno edge functions and this Node module (other src/ modules
+// already import from supabase/functions/_shared the same way). This file
+// re-exports it rather than keeping its own copy: the two lists used to be
+// duplicated verbatim here and in the Deno copy, with no guard linking
+// them, so a new provider key in one would silently drift from the other.
+// The parity test in tests/ai-flows-skip-if-booked.test.ts pins the
+// re-export (reference equality) so a future local copy fails loudly.
+import {
+  EMAIL_PROVIDER_CONFIG_KEYS,
+  isEmailProviderConfigKey,
+  providerFromKey
+} from "../../../supabase/functions/_shared/ai_flows/sender_identity";
+export { EMAIL_PROVIDER_CONFIG_KEYS, isEmailProviderConfigKey, providerFromKey };
 const EMAIL_KEYS = EMAIL_PROVIDER_CONFIG_KEYS;
 
 export type ResolvedVoiceConnection = {
@@ -67,10 +83,6 @@ export type ResolvedVoiceConnection = {
   needsReauth?: boolean;
 };
 
-export function providerFromKey(key: string): "google" | "microsoft" {
-  return key.startsWith("google") || key === "gmail" ? "google" : "microsoft";
-}
-
 /**
  * True for the providers that expose a real Google/Microsoft calendar via
  * the workspace proxy, the shared "NewCoworker" calendar and the calendar
@@ -81,11 +93,6 @@ export function isWorkspaceCalendarProvider(
   provider: ResolvedVoiceConnection["provider"]
 ): provider is "google" | "microsoft" {
   return provider === "google" || provider === "microsoft";
-}
-
-/** True when a stored provider_config_key is a sendable email mailbox. */
-export function isEmailProviderConfigKey(key: string): boolean {
-  return (EMAIL_PROVIDER_CONFIG_KEYS as readonly string[]).includes(key);
 }
 
 /**
