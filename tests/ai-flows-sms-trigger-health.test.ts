@@ -41,6 +41,8 @@ function healthDb(opts: {
   lock?: boolean;
   /** Fail only the incident state read, while the watermark read succeeds. */
   failIncidentState?: boolean;
+  /** Fail the watermark upsert (the stamp path) with this error. */
+  upsertError?: { message: string };
 }) {
   /** Every upsert into aiflow_sms_trigger_watermarks, in call order. */
   const upsertCalls: Array<{ table: string; values: unknown; options: unknown }> = [];
@@ -63,6 +65,7 @@ function healthDb(opts: {
     builder.limit = vi.fn(() => builder);
     builder.upsert = vi.fn((values: unknown, options: unknown) => {
       upsertCalls.push({ table, values, options });
+      if (opts.upsertError) return Promise.resolve({ data: null, error: opts.upsertError });
       return Promise.resolve({ data: [values], error: null });
     });
     builder.then = (onF: (v: Result) => unknown, onR?: (e: unknown) => unknown) => {
@@ -845,6 +848,78 @@ describe("sweepSmsTriggerHealth", () => {
     expect(summary).toMatchObject({ flowsChecked: 0, missed: 0, pending: 0, alerted: 0 });
     expect(summary.errors).toHaveLength(1);
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("keeps the first watermark when the load returns duplicates and malformed rows", async () => {
+    const { db, upsertCalls } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-mid", NOW_MS - 7 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      watermarksByBusiness: {
+        [BIZ]: {
+          data: [
+            watermarkRow("flow-1", NOW_MS - 10 * 60_000),
+            // Duplicate of the first row: skipped, so the later stamp never wins.
+            watermarkRow("flow-1", NOW_MS - 5 * 60_000),
+            // Malformed rows: no usable flow id, skipped.
+            { ...watermarkRow("flow-1", NOW_MS - 5 * 60_000), flow_id: "" },
+            { ...watermarkRow("flow-1", NOW_MS - 5 * 60_000), flow_id: 42 }
+          ],
+          error: null
+        }
+      },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    // The job is after the first watermark (10 minutes ago) but before the
+    // duplicate stamp (5 minutes ago): only the first watermark counts.
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 1, pending: 1, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(upsertCalls).toHaveLength(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("skips a business whose watermark stamp fails", async () => {
+    // No watermark rows, so the first sweep stamps one. The upsert fails,
+    // so the business is skipped rather than evaluated on partial state.
+    const { db, upsertCalls } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } },
+      upsertError: { message: "stamp down" }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 0, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0]).toContain(`sms trigger health ${BIZ}`);
+    expect(summary.errors[0]).toContain("sms incident watermark stamp: stamp down");
+    expect(upsertCalls).toHaveLength(1);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("stamps a watermark when the watermark load returns a null page", async () => {
+    // A null watermark page loads as no rows, so the first sweep stamps.
+    const { db, upsertCalls } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      watermarksByBusiness: { [BIZ]: { data: null, error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(upsertCalls).toHaveLength(1);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
   });
 
   it("skips a business whose incident state read fails after the watermark loads", async () => {
