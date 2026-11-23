@@ -46,6 +46,13 @@ import {
  * claimer named and no second reminder round recorded. The merge trap
  * itself, and the stamp at both call sites, are pinned by the
  * freshOfferEvent / mergeFreshOfferRouting unit tests.
+ *
+ * Follow-up (Bugbot, "Dashboard claim attributed to current offeree"): the
+ * same defer on a still-live SINGLE offer leaves the park fields
+ * (offered / offered_name, the original offeree) set alongside the
+ * dashboard stamp, so the claim block must prefer the claim record
+ * (claimed_by / claimed_name) over the park fields. The second test pins
+ * exactly that state and finalizes it as the dashboard claimer.
  */
 
 const LEAD = "+14165550166";
@@ -185,6 +192,64 @@ async function persistDashboardClaimDefer(runId: string, biz: string): Promise<v
   if (error) throw new Error(`persistDashboardClaimDefer run: ${error.message}`);
 }
 
+/**
+ * Same defer shape as persistDashboardClaimDefer, but for a dashboard claim
+ * landing on a still-live SINGLE offer (Bugbot follow-up on PR #2295):
+ * the single offer's park fields (offered / offered_name, the original
+ * offeree) are still set alongside the dashboard stamp (claimed_by /
+ * claimed_name, a different teammate), with no reply_from. Pre-fix the
+ * claim block resolved through offered first and finalized the claim as
+ * the offeree; the fixed derivation prefers the claim record, so the next
+ * tick finalizes as the dashboard claimer.
+ */
+async function persistDashboardClaimDeferOnLiveSingleOffer(
+  runId: string,
+  biz: string
+): Promise<void> {
+  const run = await getRun(db, runId);
+  const routing = routingOf(run);
+  routing.last_event = "claim";
+  routing.offered = DAVE;
+  routing.offered_name = "Dave Lane";
+  routing.claimed_by = AMY;
+  routing.claimed_name = "Amy Laidlaw";
+  routing.claimed_at_ms = Date.now();
+  const vars = (run.context.vars ?? {}) as Record<string, unknown>;
+  const prev = typeof vars.actions_taken === "string" ? vars.actions_taken : "";
+  const note =
+    "a claim landed while the reminder was being composed; reminder skipped, deferring to finalize it";
+  vars.actions_taken = prev ? `${prev}; ${note}` : note;
+  const nowIso = new Date().toISOString();
+  const { error: stepErr } = await db.from("ai_flow_run_steps").upsert(
+    {
+      run_id: runId,
+      business_id: biz,
+      step_index: 1,
+      step_type: "route_to_team",
+      status: "pending",
+      result: {
+        deferred_until: nowIso,
+        reason: "a claim landed mid-reminder; deferring to finalize it"
+      },
+      error: null,
+      updated_at: nowIso
+    },
+    { onConflict: "run_id,step_index" }
+  );
+  if (stepErr) throw new Error(`persistDashboardClaimDefer step: ${stepErr.message}`);
+  const { error } = await db
+    .from("ai_flow_runs")
+    .update({
+      status: "queued",
+      current_step: 1,
+      context: { ...run.context, routing, vars },
+      earliest_claim_at: nowIso,
+      claimed_at: null
+    })
+    .eq("id", runId);
+  if (error) throw new Error(`persistDashboardClaimDefer run: ${error.message}`);
+}
+
 beforeAll(() => {
   db = serviceDb();
 });
@@ -240,6 +305,66 @@ describe("pinned dashboard-claim mid-reminder defer (real worker)", () => {
     const route = steps.find((s) => s.step_type === "route_to_team");
     expect((route?.result as { routed?: string }).routed).toBe("claimed");
     expect((route?.result as { claimed_by?: string }).claimed_by).toBe(DAVE);
+    expect(steps.find((s) => s.step_type === "update_contact")?.status).toBe("done");
+  });
+
+  it("finalizes a dashboard claim on a still-live single offer as the claimer, not the offeree", async () => {
+    const { runId, biz } = await seedPinnedRun("IT pinned claim live single offer");
+    await tickWorker();
+
+    // Offer parked on the pinned agent as a SINGLE offer.
+    let run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_agent");
+    expect(routingOf(run).offered).toBe(DAVE);
+    expect(routingOf(run).offered_name).toBe("Dave Lane");
+
+    // Lapse the deadline so the next tick takes the timeout arm into the
+    // reminder ladder. Round 1 fires legitimately: no claim exists yet.
+    await ageRun(db, runId, { respond_by_at: minutesAgo(30) });
+    await tickWorker();
+    run = await getRun(db, runId);
+    expect(run.status).toBe("awaiting_agent");
+    expect(routingOf(run).reminder_rounds).toBe(1);
+
+    // The dashboard claim lands mid-reminder on the still-live single
+    // offer: persist the defer the FIXED code produces, with the single
+    // offer's park fields (offered / offered_name, the original offeree)
+    // still set alongside the dashboard stamp, then tick once to finalize.
+    await ageRun(db, runId, { respond_by_at: minutesAgo(30) });
+    await persistDashboardClaimDeferOnLiveSingleOffer(runId, biz);
+    run = await getRun(db, runId);
+    expect(run.status).toBe("queued");
+    expect(routingOf(run).last_event).toBe("claim");
+    expect(routingOf(run).offered).toBe(DAVE);
+    expect(routingOf(run).offered_name).toBe("Dave Lane");
+    expect(routingOf(run).claimed_by).toBe(AMY);
+    expect(routingOf(run).claimed_name).toBe("Amy Laidlaw");
+    expect(routingOf(run).reply_from).toBeUndefined();
+    expect(routingOf(run).reminder_rounds).toBe(1);
+
+    const ticked = await tickWorker();
+    expect(ticked.processed).toBeGreaterThanOrEqual(1);
+
+    // Finalized as the dashboard claimer, NOT the original offeree.
+    run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    expect(run.context.vars?.claimed_agent).toBe("Amy Laidlaw");
+    expect(run.context.vars?.claimed_agent_phone).toBe(AMY);
+    const routing = routingOf(run);
+    expect(routing.claimed_by).toBe(AMY);
+    expect(routing.claimed_name).toBe("Amy Laidlaw");
+    // No second reminder round was ever recorded: the ladder never fired
+    // again after the claim. Round 1 above is the only one.
+    expect(routing.reminder_rounds).toBe(1);
+    const actionsTaken = String(run.context.vars?.actions_taken ?? "");
+    expect(actionsTaken).toContain("deferring to finalize it");
+    expect(actionsTaken).toContain("lead claimed by Amy Laidlaw");
+    expect(actionsTaken).not.toContain("round 2");
+
+    const steps = await getSteps(db, runId);
+    const route = steps.find((s) => s.step_type === "route_to_team");
+    expect((route?.result as { routed?: string }).routed).toBe("claimed");
+    expect((route?.result as { claimed_by?: string }).claimed_by).toBe(AMY);
     expect(steps.find((s) => s.step_type === "update_contact")?.status).toBe("done");
   });
 });

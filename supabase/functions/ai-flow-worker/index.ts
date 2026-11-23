@@ -442,6 +442,7 @@ import type {
 } from "../_shared/ai_flows/types.ts";
 import {
   multiOfferHeadsUpLine,
+  resolveClaimAttribution,
   routingOfContext,
   type OfferRouting
 } from "../_shared/ai_flows/routing.ts";
@@ -12904,27 +12905,15 @@ async function routeToTeamStep(
     // finalize WITHOUT replaying the steps after route_to_team. ("86" is the
     // OPPOSITE, a retroactive unclaim, handled above.)
     const lateClaim = routing.late_claim === true;
-    // A dashboard claim stamps claimed_by without reply_from or offered,
-    // so without the claimed_by fallback the claim would finalize with an
-    // empty claimer and clear the stamp. SMS claims still resolve through
-    // reply_from or offered first, so their behavior is unchanged.
-    const claimedBy =
-      typeof routing.reply_from === "string" && routing.reply_from
-        ? routing.reply_from
-        : typeof routing.offered === "string"
-          ? routing.offered
-          : typeof routing.claimed_by === "string"
-            ? routing.claimed_by
-            : "";
-    // Name resolution: offered_name (stamped by the worker on a single offer,
-    // or by the webhook when it consumed the claim), else the broadcast
-    // fan-out's name map, else claimed_name (stamped by a dashboard claim,
-    // which sets neither offered_name nor the name map entry by itself).
-    let claimedName =
-      (typeof routing.offered_name === "string" && routing.offered_name) ||
-      routing.offered_names?.[claimedBy] ||
-      (typeof routing.claimed_name === "string" && routing.claimed_name) ||
-      "";
+    // Who the claim finalizes as: the claim record outranks the park
+    // fields (see resolveClaimAttribution in _shared/ai_flows/routing.ts).
+    // A dashboard claim on a still-live single offer leaves the original
+    // offeree parked in offered / offered_name, so resolving through those
+    // first would finalize the claim as the offeree instead of the
+    // teammate who claimed. SMS claims never stamp claimed_by /
+    // claimed_name, so their behavior is unchanged.
+    const { claimedBy, claimedName: stampedName } = resolveClaimAttribution(routing);
+    let claimedName = stampedName;
     // Belt and braces: ask the roster directly when nothing rode along with
     // the claim. The late-claim path in the webhook already does this, so an
     // on-time claim naming nobody was the odd one out.

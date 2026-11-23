@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   multiOfferHeadsUpLine,
   parseRouting,
+  resolveClaimAttribution,
   routingOfContext
 } from "../supabase/functions/_shared/ai_flows/routing";
 
@@ -175,5 +176,87 @@ describe("routingOfContext", () => {
     expect(routingOfContext({ routing: { offered: "+15550001111" } })).toEqual({
       offered: "+15550001111"
     });
+  });
+});
+
+describe("resolveClaimAttribution", () => {
+  const DAVE = "+14165550991";
+  const AMY = "+14165550992";
+
+  it("finalizes a dashboard claim on a still-live single offer as the claimer, not the offeree", () => {
+    // Bugbot on PR #2295 (follow-up to the c66q39u fix): a dashboard claim
+    // stamps ONLY claimed_by / claimed_name, leaving the single offer's
+    // park fields (offered / offered_name, the original offeree) set. The
+    // claim must finalize as the teammate who claimed, not the offeree.
+    expect(
+      resolveClaimAttribution({
+        offered: DAVE,
+        offered_name: "Dave Lane",
+        claimed_by: AMY,
+        claimed_name: "Amy Laidlaw"
+      })
+    ).toEqual({ claimedBy: AMY, claimedName: "Amy Laidlaw" });
+  });
+
+  it("finalizes a dashboard claim on a broadcast park as the claimer", () => {
+    expect(
+      resolveClaimAttribution({
+        offered_all: [DAVE, AMY],
+        offered_names: { [DAVE]: "Dave Lane", [AMY]: "Amy Laidlaw" },
+        claimed_by: AMY,
+        claimed_name: "Amy Laidlaw"
+      })
+    ).toEqual({ claimedBy: AMY, claimedName: "Amy Laidlaw" });
+  });
+
+  it("keeps an SMS single-offer claim as the texter", () => {
+    // The webhook stamps reply_from and leaves offered on the same
+    // teammate; claimed_by is never set by an SMS claim.
+    expect(
+      resolveClaimAttribution({
+        reply_from: DAVE,
+        offered: DAVE,
+        offered_name: "Dave Lane"
+      })
+    ).toEqual({ claimedBy: DAVE, claimedName: "Dave Lane" });
+  });
+
+  it("keeps an SMS broadcast claim as the texter", () => {
+    // The webhook stamps reply_from plus offered / offered_name for the
+    // claimer on a broadcast; claimed_by is never set by an SMS claim.
+    expect(
+      resolveClaimAttribution({
+        reply_from: AMY,
+        offered: AMY,
+        offered_name: "Amy Laidlaw",
+        offered_all: [DAVE, AMY],
+        offered_names: { [DAVE]: "Dave Lane", [AMY]: "Amy Laidlaw" }
+      })
+    ).toEqual({ claimedBy: AMY, claimedName: "Amy Laidlaw" });
+  });
+
+  it("keeps a bare reply_from claim as the texter", () => {
+    expect(resolveClaimAttribution({ reply_from: DAVE })).toEqual({
+      claimedBy: DAVE,
+      claimedName: ""
+    });
+  });
+
+  it("prefers the broadcast name map over a stale offered_name when claimed_name is absent", () => {
+    // offered_name can only name the parked offeree; the map is keyed by
+    // the resolved claimer, so it can never name the wrong person.
+    expect(
+      resolveClaimAttribution({
+        offered: DAVE,
+        offered_name: "Dave Lane",
+        offered_all: [DAVE, AMY],
+        offered_names: { [DAVE]: "Dave Lane", [AMY]: "Amy Laidlaw" },
+        claimed_by: AMY
+      })
+    ).toEqual({ claimedBy: AMY, claimedName: "Amy Laidlaw" });
+  });
+
+  it("resolves nothing when no claim stamp exists", () => {
+    expect(resolveClaimAttribution({})).toEqual({ claimedBy: "", claimedName: "" });
   });
 });
