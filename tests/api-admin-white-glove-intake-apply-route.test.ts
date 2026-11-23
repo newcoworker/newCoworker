@@ -61,7 +61,8 @@ describe("api/admin/white-glove-intakes/[id]/apply route", () => {
     expect(body.data.flowCreated).toBe(true);
     expect(applyWhiteGloveIntake).toHaveBeenCalledWith({
       intakeId: INTAKE_ID,
-      businessId: BIZ_ID
+      businessId: BIZ_ID,
+      appliedBy: "admin-1"
     });
     expect(scheduleVaultSync).toHaveBeenCalledWith(BIZ_ID);
   });

@@ -86,6 +86,7 @@ import {
   runAiflowToolArgsSchema
 } from "@/lib/ai-flows/manual-run-tool";
 import { editAiFlowTool, editAiflowToolArgsSchema } from "@/lib/ai-flows/edit-flow-tool";
+import { DASHBOARD_CHAT_ACTOR } from "@/lib/ai-flows/actor-display";
 import { undoAiFlowEditTool, undoAiflowToolArgsSchema } from "@/lib/ai-flows/undo-flow-tool";
 import {
   startAiFlowForContactTool,
@@ -545,11 +546,13 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
     // editSource "ai_edit_dashboard" is the dashboard-chat surface, which
     // also selects the step-patch compile mode in the shared core; the
     // worker IS the dashboard chat fallback, so it edits as that surface.
-    // Actor is null: the Rowboat webhook carries no caller identity (same
-    // as the custom-table deps above). surfaceKind stays the "rich" default:
-    // the owner reads the reply in dashboard chat, where they can see the
-    // automation, so a wording change and a behavior change are both
-    // approvable here, unlike the text surfaces.
+    // Actor is the dashboard_chat system label, not null: the Rowboat
+    // webhook carries no caller identity, and updateAiFlow fails closed on
+    // a stamped source with a null actor. History renders the label as
+    // "dashboard chat" (see actor-display). surfaceKind stays the "rich"
+    // default: the owner reads the reply in dashboard chat, where they can
+    // see the automation, so a wording change and a behavior change are
+    // both approvable here, unlike the text surfaces.
     case "edit_aiflow": {
       const parsed = editAiflowToolArgsSchema.safeParse(args);
       if (!parsed.success) {
@@ -558,7 +561,7 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       return await editAiFlowTool(businessId, parsed.data, {
         toolName: "dashboard_edit_aiflow",
         editSource: "ai_edit_dashboard",
-        editActor: null
+        editActor: DASHBOARD_CHAT_ACTOR
       });
     }
     case "undo_aiflow_edit": {
@@ -568,7 +571,7 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       }
       return await undoAiFlowEditTool(businessId, parsed.data, {
         editSource: "ai_edit_dashboard",
-        editActor: null
+        editActor: DASHBOARD_CHAT_ACTOR
       });
     }
     // Custom tables (dashboard_ names only, see TOOL_GATES). Same cores as

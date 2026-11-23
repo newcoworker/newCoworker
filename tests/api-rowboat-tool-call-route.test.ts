@@ -1365,12 +1365,14 @@ describe("POST /api/rowboat/tool-call edit-automations tools", () => {
     expect(body.summary).toEqual(["Change the update note wording"]);
     expect(vi.mocked(isAgentToolEnabled)).toHaveBeenLastCalledWith(BIZ, "dashboard", "edit_aiflow");
     // Same core as the inline path, as the dashboard-chat surface (which
-    // also selects the step-patch compile mode), with no caller identity:
-    // the Rowboat webhook carries none.
+    // also selects the step-patch compile mode). The Rowboat webhook carries
+    // no caller identity, so the route stamps the dashboard_chat system
+    // label: updateAiFlow fails closed on a stamped source with a null
+    // actor, and History renders the label as "dashboard chat".
     expect(vi.mocked(editAiFlowTool)).toHaveBeenCalledWith(
       BIZ,
       { flow: "Clever Update Leads", instructions: "Change the update note wording" },
-      { toolName: "dashboard_edit_aiflow", editSource: "ai_edit_dashboard", editActor: null }
+      { toolName: "dashboard_edit_aiflow", editSource: "ai_edit_dashboard", editActor: "dashboard_chat" }
     );
   });
 
@@ -1402,7 +1404,7 @@ describe("POST /api/rowboat/tool-call edit-automations tools", () => {
         instructions: "Change the update note wording",
         confirmationToken: "tok-1"
       },
-      { toolName: "dashboard_edit_aiflow", editSource: "ai_edit_dashboard", editActor: null }
+      { toolName: "dashboard_edit_aiflow", editSource: "ai_edit_dashboard", editActor: "dashboard_chat" }
     );
   });
 
@@ -1453,7 +1455,7 @@ describe("POST /api/rowboat/tool-call edit-automations tools", () => {
     expect(vi.mocked(undoAiFlowEditTool)).toHaveBeenCalledWith(
       BIZ,
       { flow: "Clever Update Leads" },
-      { editSource: "ai_edit_dashboard", editActor: null }
+      { editSource: "ai_edit_dashboard", editActor: "dashboard_chat" }
     );
   });
 

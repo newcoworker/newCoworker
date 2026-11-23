@@ -8,6 +8,7 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { deleteAiFlow, getAiFlow, updateAiFlow } from "@/lib/ai-flows/db";
+import { senderIdentityWarningsForBusiness } from "@/lib/ai-flows/sender-identity";
 import { dripQueueForFlow } from "@/lib/ai-flows/drip-estimate";
 import { dripQueueSummaryForOwner } from "@/lib/ai-flows/drip-estimate-copy";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
@@ -88,11 +89,21 @@ export async function PATCH(request: Request, { params }: Ctx) {
       enabled: body.enabled,
       definition: body.definition,
       editSource: "dashboard",
+      // The actor is the signed-in user id, never the email: this is the
+      // stamp the Oct 14 dashboard edit was missing (actor null on the
+      // v132 to v133 version row). updateAiFlow fails closed when a
+      // stamped source has no actor, so a missing userId refuses the save
+      // instead of writing another unattributed version.
+      editActor: user.userId,
       // Only the disable path reads this, and it stamps the canceled runs,
       // not the flow's edit history.
       ...(body.enabled === false ? { runCanceledBy: user.userId ?? null } : {})
     });
-    return successResponse(row);
+    // Advisory only: a message that never says who it is from still saves.
+    // The editor shows these next to the builder so the owner can fix the
+    // wording, and a save that produced warnings keeps the editor open.
+    const warnings = await senderIdentityWarningsForBusiness(body.businessId, row.definition);
+    return successResponse({ ...row, warnings });
   } catch (err) {
     if (err instanceof AiFlowValidationError) {
       return errorResponse("VALIDATION_ERROR", `${err.message}: ${err.issues.join("; ")}`);
