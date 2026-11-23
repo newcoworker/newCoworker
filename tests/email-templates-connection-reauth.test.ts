@@ -30,6 +30,8 @@ describe("buildConnectionReauthEmail", () => {
     expect(copy.ctaPath).toBe(`/dashboard/integrations/zoom?reconnect=${CONN}`);
     expect(copy.summaryLine).toContain("Acme Zoom");
     expect(copy.smsBody).toContain("Acme Zoom");
+    expect(copy.smsBody).toMatch(/^New Coworker Alert: /);
+    expect(copy.smsBody).not.toContain("[REDACTED]");
   });
 
   it("names Google and the mailbox, omits last-check when never stamped", () => {

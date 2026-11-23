@@ -55,7 +55,7 @@ import { pathToFileURL } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { findStepDeep, type Definition } from "./amy-under-500k-ai-owned";
-import { PLANS } from "./amy-unreachable-lead-team-alert";
+import { PLANS, diffStepFields } from "./amy-unreachable-lead-team-alert";
 import { recordOneshotApplied } from "./_ledger";
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
@@ -69,7 +69,85 @@ const OFFER_WINDOW = {
   graceMinutes: 10
 };
 
+/**
+ * The double-exclamation bangs that open the owner-fallback and high-dollar
+ * texts. Escapes, not a literal: the bangs are U+203C + U+FE0F, and a pasted
+ * emoji can silently lose its variation selector.
+ */
+const BANGS = "\u203c\ufe0f\u203c\ufe0f\u203c\ufe0f\u203c\ufe0f\u203c\ufe0f";
+
 type Plan = (typeof PLANS)[number];
+
+/**
+ * The detail lines as they appear in the OFFER template only. Two later
+ * changes moved the live offer copy ahead of this script, and patchFlow
+ * replaces the whole offer step on re-run, so the builder reproduces the
+ * live copy here rather than reverting it:
+ *
+ *  - A Lead type line after Name, and an Address line where the plan
+ *    details lacked one (ReferralExchange only; the other three already
+ *    carried it). The live offers carry these; no authoring script for
+ *    them was found, so this reproduces the live text rather than citing
+ *    a source.
+ *  - amy-shorten-offer-templates.ts is the compact reply line in
+ *    offerTemplate below.
+ *
+ * plan.details is deliberately NOT touched: the claimed/owner-fallback
+ * templates and the reminder ladder's detailsTemplate repeat it verbatim,
+ * and the live copies of those carry no Lead type line.
+ */
+function offerDetails(plan: Plan): string[] {
+  const out: string[] = [];
+  const hasAddress = plan.details.some((d) => d.includes("{{vars.lead_address}}"));
+  for (const line of plan.details) {
+    out.push(line);
+    if (line.startsWith("Name: ")) {
+      out.push("Lead type: {{vars.lead_type}}");
+      if (!hasAddress) out.push("Address: {{vars.lead_address}}");
+    }
+  }
+  return out;
+}
+
+/**
+ * ReferralExchange only: the keep-for-owner rule for $1M+ no-phone leads.
+ *
+ * The trunk route_buyer/route_seller/route_both steps keep $1M+ leads for
+ * Amy first (ownerDirectWhen price_under_1m equals "no", three ack nudges),
+ * but the no-phone offer had no such rule, so a $5.5M lead with no phone
+ * (Ron Port, Nov 17 2026) went straight to the team and sat unclaimed. The
+ * template is the trunk's HIGH DOLLAR text verbatim, so Amy hears the same
+ * alert whether or not the lead has a phone.
+ *
+ * The condition reads price_band, NOT the trunk's price_under_1m.
+ * re_price_lt_1m (the math step that sets price_under_1m) runs AFTER the
+ * no-phone guard, so at offer time that var is unset and equals "no" would
+ * never match (an absent var resolves to "", see evaluateStepCondition).
+ * price_band is extracted by browse, right before the guard, and Ron Port
+ * carried price_band "over_1m" alongside price_under_1m "no": the two
+ * agree, only the band is set in time. If Amy does not ack, ownerDirectResume
+ * writes "owner did not acknowledge the high-value alert" to actions_taken,
+ * which is exactly what the re_tu_high takeover arm gates on.
+ *
+ * The other three flows' trunks carry the same rule and their no-phone
+ * offers lack it too; the brief names ReferralExchange only, so this stays
+ * scoped here.
+ */
+const OWNER_DIRECT: Record<string, { ownerDirectWhen: { var: string; equals: string }; ownerDirectTemplate: string; ownerDirectNudges: boolean } | undefined> = {
+  "ReferralExchange Lead": {
+    ownerDirectWhen: { var: "price_band", equals: "over_1m" },
+    ownerDirectTemplate: [
+      BANGS,
+      "Lead type: {{vars.lead_type}}",
+      "Address: {{vars.lead_address}}",
+      "HIGH DOLLAR LEAD ($1M+) KEPT FOR YOU, NOT OFFERED TO THE TEAM.",
+      "{{vars.lead_name}} ({{vars.lead_phone}}, email: {{vars.lead_email}}) in {{vars.location}}, around {{vars.price}}. Contact: {{vars.contact_note}}.",
+      "Lead source: {{vars.web_source}}",
+      BANGS
+    ].join("\n"),
+    ownerDirectNudges: true
+  }
+};
 
 /**
  * Flows whose LATER trunk route is not phone-gated, and the condition that
@@ -111,10 +189,13 @@ export function offerTemplate(plan: Plan): string {
   return [
     `A ${plan.source} lead arrived with NO phone number, so the AI cannot text`,
     "or call them. Somebody has to work this one by hand.",
-    ...plan.details,
+    ...offerDetails(plan),
     "",
     `Reply 1 to claim or 2 to pass by {{offer.deadline}}.`,
-    'Passing? Reply "2, <reason>" to say why (e.g. "2, out of town").',
+    // The compact reply line from amy-shorten-offer-templates.ts: one line
+    // naming all three things a reply can carry, replacing the old
+    // two-sentence boilerplate.
+    '1 to claim, or add a note if useful: "1, <ETA to call>", "1, <Name of lead (if multiple)>" or "2, out of town".',
     "First to reply 1 gets it."
   ].join("\n");
 }
@@ -129,7 +210,7 @@ export function claimedTemplate(plan: Plan): string {
 
 export function ownerFallbackTemplate(plan: Plan): string {
   return [
-    `NOBODY claimed the unreachable ${plan.source} lead, so it is back with you.`,
+    `${BANGS}\nNOBODY claimed the unreachable ${plan.source} lead, so it is back with you.`,
     ...plan.details,
     "There is no phone on file, so the AI never contacted them at all."
   ].join("\n");
@@ -138,6 +219,7 @@ export function ownerFallbackTemplate(plan: Plan): string {
 /** The offer that replaces the alert inside the guard's else arm. */
 export function claimOffer(plan: Plan): Record<string, unknown> {
   const when = OFFER_WHEN[plan.flow];
+  const ownerDirect = OWNER_DIRECT[plan.flow];
   return {
     id: `${plan.prefix}_no_phone_offer`,
     type: "route_to_team",
@@ -149,6 +231,7 @@ export function claimOffer(plan: Plan): Record<string, unknown> {
     offerWindow: OFFER_WINDOW,
     claimedNotifyTemplate: claimedTemplate(plan),
     ownerFallbackTemplate: ownerFallbackTemplate(plan),
+    ...(ownerDirect ? { ...ownerDirect } : {}),
     unclaimedReminders: {
       rounds: 2,
       intervalMinutes: 20,
@@ -190,7 +273,7 @@ export function sameShape(a: unknown, b: unknown): boolean {
   return false;
 }
 
-export type PatchResult = { changed: boolean; notes: string[] };
+export type PatchResult = { changed: boolean; notes: string[]; diff: string[] };
 
 export function patchFlow(def: Definition, plan: Plan): PatchResult {
   const notes: string[] = [];
@@ -213,17 +296,24 @@ export function patchFlow(def: Definition, plan: Plan): PatchResult {
     }
     const want = claimOffer(plan);
     if (!sameShape(arm[offerAt], want)) {
+      // The whole step is replaced, so the diff is what proves a re-run did
+      // not silently revert a live edit (Clever's teamTagTemplate was
+      // {{vars.lead_type}} on live while the builder still said "seller").
+      const diff = diffStepFields(arm[offerAt], want);
       arm[offerAt] = want;
       notes.push(`${plan.prefix}_no_phone_offer: offer refreshed`);
+      return { changed: true, notes, diff };
     }
-    return { changed: notes.length > 0, notes };
+    return { changed: false, notes, diff: [] };
   }
-  arm[at] = claimOffer(plan);
+  const offer = claimOffer(plan);
+  const diff = diffStepFields(arm[at], offer);
+  arm[at] = offer;
   guard.else = arm;
   notes.push(
     `${plan.prefix}_no_phone_team -> ${plan.prefix}_no_phone_offer: alert becomes a claim offer to the ${plan.teamTag} team`
   );
-  return { changed: true, notes };
+  return { changed: true, notes, diff };
 }
 
 function requireEnv(name: string, fallback?: string): string {
@@ -340,6 +430,10 @@ async function main(): Promise<void> {
     }
     console.log(`${plan.flow}:`);
     for (const n of res.notes) console.log(`  ${n}`);
+    if (res.diff.length > 0) {
+      console.log("  diff:");
+      for (const d of res.diff) console.log(`    ${d}`);
+    }
     previous.push({ flow_id: row.id, flow: plan.flow, definition: row.definition });
     patched.push({ id: row.id, flow: plan.flow, def, notes: res.notes });
   }

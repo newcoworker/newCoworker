@@ -6,7 +6,10 @@ vi.mock("@/lib/webchat/db", () => ({
   updateWebchatSessionContact: vi.fn()
 }));
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
-  ensureCapturedContact: vi.fn()
+  ensureCapturedContact: vi.fn(),
+  CAPTURE_INVALID_EMAIL_MESSAGE:
+    "The email address could not be saved because it does not look like a valid email address. " +
+    "Ask the person to repeat it slowly; do not guess a correction or save a different address."
 }));
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
@@ -48,7 +51,7 @@ const sessionRow = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockLog.mockResolvedValue({} as never);
-  mockEnsure.mockResolvedValue({ created: true });
+  mockEnsure.mockResolvedValue({ created: true, emailInvalid: false });
 });
 
 describe("captureWebchatLead", () => {
@@ -237,6 +240,59 @@ describe("captureWebchatLead", () => {
       email: "ada@example.com",
       channel: "webchat"
     });
+  });
+
+  it("flags an invalid email instead of saving it, and tells the model to ask again", async () => {
+    // Carol Libby's "carollibby49@ioud": the link refuses it, so the tool
+    // result carries the flag and the guidance instead of a quiet success.
+    mockEnsure.mockResolvedValueOnce({ created: true, emailInvalid: true });
+    const out = await captureWebchatLead(BIZ, {
+      name: "Carol Libby",
+      phone: "(555) 123-4567",
+      email: "carollibby49@ioud"
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      data: { emailInvalid: true }
+    });
+    expect((out as { message?: string }).message).toContain("repeat it");
+    expect((out as { message?: string }).message).toContain("do not guess");
+  });
+
+  it("flags an invalid email on an email-only capture (no phone, so no promotion runs)", async () => {
+    // Bugbot thread: email-only captures never reached ensureCapturedContact,
+    // so carollibby49@ioud returned a quiet success with no emailInvalid flag.
+    const out = await captureWebchatLead(BIZ, {
+      name: "Carol Libby",
+      email: "carollibby49@ioud"
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      data: { emailInvalid: true }
+    });
+    expect((out as { message?: string }).message).toContain("repeat it");
+    expect(mockEnsure).not.toHaveBeenCalled();
+  });
+
+  it("flags an invalid email when the phone does not coerce to E.164", async () => {
+    const out = await captureWebchatLead(BIZ, {
+      phone: "12",
+      email: "carollibby49@ioud"
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      data: { emailInvalid: true }
+    });
+    expect(mockEnsure).not.toHaveBeenCalled();
+  });
+
+  it("passes a valid email on an email-only capture without the flag", async () => {
+    const out = await captureWebchatLead(BIZ, {
+      name: "Ada",
+      email: "ada@example.com"
+    });
+    expect(out).toEqual({ ok: true, data: { logId: expect.any(String) } });
+    expect(mockEnsure).not.toHaveBeenCalled();
   });
 
   it("skips contact promotion without a coercible phone (failure modes live in ensureCapturedContact)", async () => {

@@ -92,6 +92,22 @@ import type { AppLocale } from "@/i18n/routing";
  */
 const MONTHLY_SMS_LIMIT_MESSAGE = "Monthly SMS limit reached";
 
+/**
+ * The only alert kinds a teammate may claim by replying "1". Both are the
+ * team-notify tools (a texter asking for a human, a caller asking for a
+ * human): the alert is about a live lead the team should pick up. Every
+ * other kind that happens to broadcast to the team when the contact is
+ * unowned (an opt-out, a bounced email) must never invite a claim: a "1"
+ * on it would claim a contact the team must not claim. Fred Wentink asked
+ * not to be contacted, and the opt-out alert about him went to the whole
+ * team ending "Reply 1 to claim". Fail closed: an unknown kind gets no
+ * claim line and no claimable-alert row.
+ */
+const CLAIMABLE_ALERT_KINDS: ReadonlySet<string> = new Set([
+  "sms_team_notify",
+  "voice_team_notify"
+]);
+
 /** Appended to a forced fallback email when the SMS leg was cap-refused. */
 const MONTHLY_SMS_LIMIT_FALLBACK_NOTE =
   "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts.";
@@ -1043,6 +1059,18 @@ export async function dispatchUrgentNotification(
     // per dispatch, not once per recipient: the cap is per business, so
     // every recipient after the first refuses identically.
     let smsCapEmailFallbackSent = false;
+    // The claim affordance goes on ONLY when a team broadcast is about to
+    // record a row for the digit to attach to. Inviting "1" on an
+    // owner-addressed alert would send it to an unrelated live offer, which
+    // is exactly the failure claimable alerts exist to remove. Callers
+    // cannot make this call: they do not know how routing will resolve.
+    // And only the team-notify kinds invite a claim at all: any other
+    // alert about an unowned contact (an opt-out, a bounced email) still
+    // broadcasts to the team, but a "1" on it would claim a contact the
+    // team must not claim. Computed once, before the send loop, so the
+    // claimable-alert record below shares the same decision.
+    const claimableAlert =
+      CLAIMABLE_ALERT_KINDS.has(kind) && targets.routing?.target === "team_broadcast";
     for (const recipientPhone of targets.phones) {
       // An international owner phone with the alpha profile configured rides
       // the platform's one-way NEWCOWORKER sender (long codes cannot
@@ -1057,13 +1085,8 @@ export async function dispatchUrgentNotification(
         phiFree?.smsBody ??
         smsBody ??
         `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
-      // The claim affordance goes on ONLY when a team broadcast is about to
-      // record a row for the digit to attach to. Inviting "1" on an
-      // owner-addressed alert would send it to an unrelated live offer, which
-      // is exactly the failure claimable alerts exist to remove. Callers
-      // cannot make this call: they do not know how routing will resolve.
       const claimable =
-        targets.routing?.target === "team_broadcast"
+        claimableAlert
           ? `${alertLine}\nReply 1 to claim, or claim them in the dashboard.`
           : alertLine;
       const text = alphaProfile ? withAlphaNoReplyLine(claimable) : claimable;
@@ -1170,10 +1193,12 @@ export async function dispatchUrgentNotification(
     // Make the broadcast claimable by text. Teammates reply "1" to team texts
     // out of habit (every other one ends in "Reply 1 to claim"), and without
     // a record that digit resolves against some unrelated older offer. Only
-    // a real team broadcast gets one: an owner-addressed alert has nobody to
-    // race. Never throws, so a bookkeeping failure cannot cost the alert that
-    // already went out.
-    if (targets.routing?.target === "team_broadcast") {
+    // a real team broadcast of a claimable kind gets one: an owner-addressed
+    // alert has nobody to race, and a non-team-notify broadcast (an opt-out,
+    // a bounced email) names a contact the team must not claim. Never
+    // throws, so a bookkeeping failure cannot cost the alert that already
+    // went out.
+    if (claimableAlert) {
       try {
         const db = await createSupabaseServiceClient();
         await recordUnownedLeadAlert(db, {

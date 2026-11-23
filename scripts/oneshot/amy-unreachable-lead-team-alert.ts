@@ -71,9 +71,10 @@ const SCRIPT = "amy-unreachable-lead-team-alert.ts";
  * seconds rather than at the end of the run.
  *
  * `teamTag` is a TEMPLATE, so a flow that knows its lead type narrows the
- * alert to the teammates who cover it. Clever's accept flow has no lead-type
- * var at all (the whole flow is the Clever Offers seller path), so it carries
- * the literal instead.
+ * alert to the teammates who cover it. Clever declares `lead_type` up front
+ * (`read_type`, amy-clever-lead-type.ts), defaulting to seller, so it
+ * templates like the rest. The literal "seller" used to live here; it reverted
+ * the live offer on re-run and cut Jason Lane (buyer-only tag) off.
  *
  * `details` lists only vars that flow actually defines: an unresolved
  * placeholder is a validation failure, not a blank line.
@@ -93,7 +94,7 @@ export const PLANS: FlowPlan[] = [
     flow: "Clever Lead - Accept",
     prefix: "clever",
     after: "read_details",
-    teamTag: "seller",
+    teamTag: "{{vars.lead_type}}",
     source: "Clever",
     details: [
       "Name: {{vars.lead_name}}",
@@ -191,7 +192,66 @@ export function noPhoneGuard(plan: FlowPlan): Record<string, unknown> {
   };
 }
 
-export type PatchResult = { changed: boolean; notes: string[] };
+/**
+ * Deep-equality that ignores key ORDER, so a Postgres jsonb round trip
+ * (which reorders keys) never reads as a change. Same shape as sameShape in
+ * amy-unreachable-lead-claim-offer.ts; kept local because that script imports
+ * PLANS from here and the reverse import would be circular.
+ */
+function shapesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => shapesEqual(v, b[i]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const ak = Object.keys(ao).sort();
+    const bk = Object.keys(bo).sort();
+    return (
+      ak.length === bk.length &&
+      ak.every((k, i) => k === bk[i]) &&
+      ak.every((k) => shapesEqual(ao[k], bo[k]))
+    );
+  }
+  return false;
+}
+
+/** One line of a field diff, short enough to read in a terminal. */
+function shortValue(value: unknown): string {
+  const text = JSON.stringify(value) ?? String(value);
+  return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+}
+
+/**
+ * Field-by-field diff between two step shapes, one line per changed field:
+ * `field: <before> -> <after>`, `(none)` where a side lacks the field.
+ * Unchanged fields are silent, so a dry run shows exactly what --apply
+ * would write and nothing else. main() prints it before the dry-run/apply
+ * decision (the oneshot-patch house rule) so a revert hiding in a re-run is
+ * visible before anything is written.
+ */
+export function diffStepFields(
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown>
+): string[] {
+  const lines: string[] = [];
+  const keys = [...new Set([...Object.keys(before ?? {}), ...Object.keys(after)])].sort();
+  for (const key of keys) {
+    const b = before?.[key];
+    const a = after[key];
+    if (shapesEqual(b, a)) continue;
+    lines.push(
+      `${key}: ${b === undefined ? "(none)" : shortValue(b)} -> ${
+        a === undefined ? "(none)" : shortValue(a)
+      }`
+    );
+  }
+  return lines;
+}
+
+export type PatchResult = { changed: boolean; notes: string[]; diff: string[] };
 
 export function patchFlow(def: Definition, plan: FlowPlan): PatchResult {
   const notes: string[] = [];
@@ -204,30 +264,41 @@ export function patchFlow(def: Definition, plan: FlowPlan): PatchResult {
     // is exactly what a re-run should fix, and correcting it in place beats
     // reverting a live flow to reinstall it.
     const alert = (existing.else ?? []).find((s) => s.id === `${plan.prefix}_no_phone_team`);
-    if (alert && alert.teamTagTemplate !== plan.teamTag) {
+    if (!alert) return { changed: false, notes, diff: [] };
+    const before = { ...(alert as Record<string, unknown>) };
+    if (alert.teamTagTemplate !== plan.teamTag) {
       notes.push(
         `${plan.prefix}_no_phone_team: team tag ${alert.teamTagTemplate} -> ${plan.teamTag}`
       );
       alert.teamTagTemplate = plan.teamTag;
     }
     const want = alertMessage(plan);
-    if (alert && alert.message !== want) {
+    if (alert.message !== want) {
       notes.push(`${plan.prefix}_no_phone_team: alert copy refreshed`);
       alert.message = want;
     }
-    return { changed: notes.length > 0, notes };
+    return {
+      changed: notes.length > 0,
+      notes,
+      diff: diffStepFields(before, alert as Record<string, unknown>)
+    };
   }
   const steps = def.steps ?? [];
   const at = steps.findIndex((s) => (s as { id?: string }).id === plan.after);
   if (at < 0) {
     throw new Error(`${plan.flow}: expected a top-level step "${plan.after}", found none`);
   }
-  steps.splice(at + 1, 0, noPhoneGuard(plan) as never);
+  const guard = noPhoneGuard(plan);
+  steps.splice(at + 1, 0, guard as never);
   def.steps = steps;
   notes.push(
     `${plan.prefix}_no_phone_guard: inserted after ${plan.after}; a lead with no phone alerts the ${plan.teamTag} team`
   );
-  return { changed: true, notes };
+  return {
+    changed: true,
+    notes,
+    diff: diffStepFields(undefined, (guard.else as Array<Record<string, unknown>>)[0])
+  };
 }
 
 function requireEnv(name: string, fallback?: string): string {
@@ -344,6 +415,10 @@ async function main(): Promise<void> {
     }
     console.log(`${plan.flow}:`);
     for (const n of res.notes) console.log(`  ${n}`);
+    if (res.diff.length > 0) {
+      console.log("  diff:");
+      for (const d of res.diff) console.log(`    ${d}`);
+    }
     previous.push({ flow_id: row.id, flow: plan.flow, definition: row.definition });
     patched.push({ id: row.id, flow: plan.flow, def, notes: res.notes });
   }

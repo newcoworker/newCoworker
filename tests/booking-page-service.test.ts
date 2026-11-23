@@ -324,7 +324,7 @@ beforeEach(() => {
   mockZoom.mockResolvedValue("zoom-1");
   mockBusy.mockResolvedValue({ busy: [], complete: true });
   mockClientFactory.mockResolvedValue(ledgerDb({ data: [], error: null }));
-  mockCapture.mockResolvedValue({ created: true });
+  mockCapture.mockResolvedValue({ created: true, emailInvalid: false });
   mockLifecycle.mockResolvedValue("written");
   mockSlotClaim.mockResolvedValue({ kind: "claimed", id: "claim-1" });
   mockSlotRelease.mockResolvedValue(undefined);

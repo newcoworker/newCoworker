@@ -1017,8 +1017,8 @@
     },
     "aiAnsweringServicePage": {
       "metaTitle": "AI answering service for small business",
-      "metaDescription": "An AI answering service for small business: after-hours coverage, missed-call text-back, and appointment booking on your real calendar. [REDACTED] is the AI coworker that answers every channel.",
-      "ogTitle": "AI answering service | [REDACTED]",
+      "metaDescription": "An AI answering service for small business: after-hours coverage, missed-call text-back, and appointment booking on your real calendar. New Coworker is the AI coworker that answers every channel.",
+      "ogTitle": "AI answering service | New Coworker",
       "ogDescription": "24/7 AI answering service that books the job, not a callback. After-hours coverage and missed-call follow-up on every channel.",
       "schemaName": "AI answering service",
       "schemaServiceType": "AI answering service for small business",
@@ -4456,8 +4456,8 @@
       "stillAnswers": "If they text or call, your AI coworker still answers.",
       "cta": "Open contact",
       "summary": "{name} asked not to be contacted",
-      "sms": "[REDACTED] Alert: {name} asked not to be contacted (\"{quote}\"). Open their contact to undo.",
-      "smsWithFlows": "[REDACTED] Alert: {name} asked not to be contacted (\"{quote}\"). Stopped: {flows}."
+      "sms": "New Coworker Alert: {name} asked not to be contacted (\"{quote}\"). Open their contact to undo.",
+      "smsWithFlows": "New Coworker Alert: {name} asked not to be contacted (\"{quote}\"). Stopped: {flows}."
     },
     "calendlyReauth": {
       "subject": "Calendly needs a reconnect",
@@ -4468,7 +4468,7 @@
       "action": "Reconnect that Calendly account from your dashboard. The new token is saved on the same connection, so you will not create a duplicate.",
       "cta": "Reconnect Calendly",
       "summary": "Calendly needs a reconnect: {account}",
-      "sms": "[REDACTED]: {account}'s Calendly needs a reconnect. Calendar follow-ups are paused until you reconnect it on the Integrations page."
+      "sms": "New Coworker Alert: {account}'s Calendly needs a reconnect. Calendar follow-ups are paused until you reconnect it on the Integrations page."
     },
     "connectionReauth": {
       "subject": "{provider} needs to be reconnected",
@@ -4492,7 +4492,7 @@
       "action": "Reconnect that {provider} account from your dashboard. The new grant is saved on the same connection, so you will not create a duplicate.",
       "cta": "Reconnect {provider}",
       "summary": "{provider} needs to be reconnected: {account}",
-      "sms": "[REDACTED]: {account}'s {provider} needs to be reconnected. Open Integrations to reconnect it."
+      "sms": "New Coworker Alert: {account}'s {provider} needs to be reconnected. Open Integrations to reconnect it."
     },
     "ncSignoff": "- The NewCoworker Team\nnewcoworker.com | 602.313.1823 (our AI coworker answers)",
     "questionsReply": "Questions? Just reply to this email.",
