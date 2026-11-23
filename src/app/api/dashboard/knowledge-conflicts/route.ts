@@ -25,13 +25,15 @@ import { rateLimit } from "@/lib/rate-limit";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import { conflictQuestion } from "@/lib/knowledge-contradictions/detect";
 import {
+  KNOWLEDGE_CONFLICT_WRITE_RATE,
+  knowledgeConflictWriteRateKey
+} from "@/lib/knowledge-contradictions/chat-resolve";
+import {
   resolveConflict,
   revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
 
 export const dynamic = "force-dynamic";
-
-const WRITE_RATE = { interval: 60 * 1000, maxRequests: 30 };
 
 const postBodySchema = z.object({
   conflictId: z.string().uuid(),
@@ -88,9 +90,12 @@ export async function POST(request: Request) {
   try {
     const auth = await authorize(request);
     if ("error" in auth) return auth.error;
+    // The write rate lives in chat-resolve.ts so the dashboard card and
+    // the dashboard-chat tool share one budget and one key; changing one
+    // without the other is a compile error, not a silent drift.
     const limiter = rateLimit(
-      `knowledge-conflicts-write:${auth.businessId}:${auth.user.userId}`,
-      WRITE_RATE
+      knowledgeConflictWriteRateKey(auth.businessId, auth.user.userId),
+      KNOWLEDGE_CONFLICT_WRITE_RATE
     );
     if (!limiter.success) {
       // No RATE_LIMITED code exists in the shared ErrorCode union; the

@@ -8,6 +8,15 @@
  * Lives in src/lib (not the route file) so the seed-parity CI test
  * (tests/agent-tool-seed-parity.test.ts) can assert registry ↔ seed ↔ gates
  * lockstep, a Next route module may only export HTTP handlers.
+ *
+ * INLINE-ONLY BY DESIGN, no entry here and no dashboard_ twin:
+ * `resolve_knowledge_conflict` (the dashboard-chat tool that confirms a
+ * disputed fact through resolveConflict). The Rowboat webhook carries no
+ * caller identity, so an owner-only knowledge rewrite cannot be verified
+ * on that path, the same reason flag_contact_spam, manage_employee, and
+ * update_notification_preferences have no twin. A worker fallback turn
+ * never resolves a conflict; the owner resolves it from the inline path
+ * or the dashboard card.
  */
 
 import type { AgentKey } from "@/lib/agent-tools/registry";

@@ -1797,3 +1797,204 @@ describe("custom table tools (inline dispatch)", () => {
     );
   });
 });
+
+describe("resolve_knowledge_conflict", () => {
+  const CONFLICT_ID = "22222222-2222-4222-8222-222222222222";
+  const ownerCaller = {
+    role: "owner",
+    email: "owner@example.com",
+    phoneE164: null,
+    name: null
+  } as const;
+  const staffCaller = {
+    role: "staff",
+    email: "staff@example.com",
+    phoneE164: null,
+    name: null
+  } as const;
+
+  it("is declared with owner-only guidance and gated off cleanly", () => {
+    const decl = actionToolDeclarations(ALL_ON).find(
+      (d) => d.name === "resolve_knowledge_conflict"
+    );
+    expect(decl?.description).toMatch(/Owner only/);
+    expect(decl?.description).toMatch(/revert true/);
+    expect(decl?.description).toMatch(/dashboard card/);
+    const props = Object.keys(
+      (decl?.parameters as { properties: Record<string, unknown> }).properties
+    );
+    expect(props).toEqual(["conflict_id", "fact", "confirmed_value", "revert"]);
+
+    const gatedOff = actionToolDeclarations({ ...ALL_ON, resolve_knowledge_conflict: false });
+    expect(gatedOff.map((d) => d.name)).not.toContain("resolve_knowledge_conflict");
+  });
+
+  it("passes the verified speaker's role and actor to the shared core", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    )) as { ok: boolean; confirmedValue?: string; message?: string; note?: string };
+    expect(core).toHaveBeenCalledTimes(1);
+    expect(core).toHaveBeenCalledWith(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: "owner@example.com",
+        role: "owner"
+      },
+      expect.anything()
+    );
+    expect(res.ok).toBe(true);
+    expect(res.confirmedValue).toBe("$150/week");
+    expect(res.note).toMatch(/Tell the owner exactly what changed/);
+  });
+
+  it("hands a staff speaker's role to the core, which is what refuses them", async () => {
+    // Wiring: the executor passes the verified speaker's role through,
+    // it does not decide the bar itself.
+    const core = vi.fn(async () => ({
+      ok: false as const,
+      code: "forbidden" as const,
+      message: "Only the business owner can confirm knowledge values"
+    }));
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      { resolveKnowledgeConflict: core as never, claimCaller: staffCaller as never }
+    )) as { ok: boolean; code?: string; message?: string };
+    expect(core).toHaveBeenCalledTimes(1);
+    expect(core).toHaveBeenCalledWith(
+      expect.objectContaining({ role: "staff" }),
+      expect.anything()
+    );
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("forbidden");
+  });
+
+  it("refuses a staff speaker through the real core, before any resolve", async () => {
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      { claimCaller: staffCaller as never }
+    )) as { ok: boolean; code?: string; message?: string };
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("forbidden");
+    expect(res.message).toMatch(/Only the business owner/);
+  });
+
+  it("refuses an unverified speaker through the real core", async () => {
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      {}
+    )) as { ok: boolean; code?: string; message?: string };
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("forbidden");
+    expect(res.message).toMatch(/Only the business owner/);
+  });
+
+  it("undoes a confirmation through the shared core", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const,
+      resolved: false,
+      undone: true,
+      edits: [],
+      message: "Undone. 1 location updated. The conflict is open again."
+    }));
+    const res = (await executeActionTool(
+      BIZ,
+      { name: "resolve_knowledge_conflict", args: { conflict_id: CONFLICT_ID, revert: true } },
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    )) as { ok: boolean; undone?: boolean; message?: string };
+    expect(core).toHaveBeenCalledWith(
+      expect.objectContaining({ conflictId: CONFLICT_ID, revert: true }),
+      expect.anything()
+    );
+    expect(res.ok).toBe(true);
+    expect(res.undone).toBe(true);
+    expect(res.message).toContain("Undone.");
+  });
+
+  it("names a conflict by fact when no id was given", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { fact: "weekly price", confirmed_value: "$150/week" }
+      },
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    );
+    expect(core).toHaveBeenCalledWith(
+      expect.objectContaining({ fact: "weekly price", confirmedValue: "$150/week" }),
+      expect.anything()
+    );
+    expect(core).toHaveBeenCalledWith(
+      expect.not.objectContaining({ conflictId: expect.anything() }),
+      expect.anything()
+    );
+  });
+
+  it("passes rate-limit refusals through", async () => {
+    const core = vi.fn(async () => ({
+      ok: false as const,
+      code: "rate_limited" as const,
+      message: "Too many confirmation attempts, try again shortly"
+    }));
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    )) as { ok: boolean; code?: string; message?: string };
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("rate_limited");
+    expect(res.message).toMatch(/Too many confirmation attempts/);
+  });
+
+  it("rejects invalid args without touching the core", async () => {
+    const core = vi.fn();
+    const res = (await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: "not-a-uuid", confirmed_value: "$150/week" }
+      },
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    )) as { ok: boolean; message?: string };
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/^invalid_args:/);
+    expect(core).not.toHaveBeenCalled();
+  });
+});

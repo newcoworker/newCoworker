@@ -955,6 +955,15 @@ export async function handleDashboardChatPost(
       custom_table_delete: customTableManageEnabled && canManageSettings,
       custom_table_restore: customTableManageEnabled && canManageSettings,
       manage_employee: manageEmployeeToolEnabled && canManageSettings,
+      // Confirming a disputed fact rewrites the business's knowledge, the
+      // same bar as the dashboard card and the knowledge editor: owner
+      // only, on top of the `update_business_knowledge` Settings toggle
+      // (no separate toggle, a confirmation IS a knowledge edit). A
+      // manager or staff speaker never sees the tool declared, and the
+      // core refuses them again at call time. Fails closed: an unresolved
+      // role is null, which denies.
+      resolve_knowledge_conflict:
+        toolStates.update_business_knowledge && callerRole === "owner",
       // Claiming is operate_messages: staff may take a lead for themselves.
       // Naming a teammate is refused inside the tool unless the caller is
       // a manager or the owner. No role means the tool is not declared.

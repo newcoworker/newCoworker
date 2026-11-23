@@ -1,0 +1,485 @@
+/**
+ * Chat confirmation of a knowledge conflict
+ * (src/lib/knowledge-contradictions/chat-resolve.ts): owner-only, the
+ * card's rate limit, the card's resolveConflict path, and the card's undo.
+ * Every test here fails on the pre-fix code: the module does not exist.
+ */
+import { describe, expect, it, vi } from "vitest";
+import {
+  ACTION_TOOL_NAMES,
+  actionToolDeclarations,
+  type ActionToolGates
+} from "@/lib/dashboard-chat/action-tools";
+import { TOOL_GATES } from "@/lib/agent-tools/rowboat-gates";
+import {
+  KNOWLEDGE_CONFLICT_WRITE_RATE,
+  knowledgeConflictWriteRateKey,
+  resolveKnowledgeConflictFromChat
+} from "@/lib/knowledge-contradictions/chat-resolve";
+import { detectConflicts } from "@/lib/knowledge-contradictions/detect";
+import type {
+  ConflictResolution,
+  KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
+import {
+  replaceIdentitySection,
+  sectionBody,
+  splitIdentitySections
+} from "@/lib/knowledge-tools/identity-sections";
+
+const BIZ = "biz-chat-resolve-1";
+const RATE_BIZ = "biz-chat-resolve-rate";
+const REAL_BIZ = "biz-chat-resolve-real";
+const CONFLICT_ID = "22222222-2222-4222-8222-222222222222";
+const ACTOR = "owner-1";
+
+function openRow(overrides: Partial<KnowledgeConflictRow> = {}): KnowledgeConflictRow {
+  return {
+    id: CONFLICT_ID,
+    business_id: BIZ,
+    fact_key: "price",
+    fact_label: "weekly price",
+    kind: "price",
+    values: [],
+    status: "open",
+    detected_at: "2026-11-20T15:00:00Z",
+    resolved_at: null,
+    resolved_by: null,
+    resolution: null,
+    alerted_at: null,
+    created_at: "2026-11-20T15:00:00Z",
+    updated_at: "2026-11-20T15:00:00Z",
+    ...overrides
+  };
+}
+
+describe("resolveKnowledgeConflictFromChat: owner-only", () => {
+  it.each([["manager" as const], ["staff" as const], [null]])(
+    "refuses a %s speaker before counting or reading",
+    async (role) => {
+      const rateLimitFn = vi.fn(() => ({ success: true, limit: 30, remaining: 29, reset: 0 }));
+      const resolve = vi.fn();
+      const result = await resolveKnowledgeConflictFromChat(
+        {
+          businessId: BIZ,
+          conflictId: CONFLICT_ID,
+          confirmedValue: "$150/week",
+          actor: ACTOR,
+          role
+        },
+        { rateLimitFn: rateLimitFn as never, resolve: resolve as never }
+      );
+      expect(result).toEqual({
+        ok: false,
+        code: "forbidden",
+        message: "Only the business owner can confirm knowledge values"
+      });
+      expect(rateLimitFn).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    }
+  );
+
+  it("refuses an owner role with no actor to record", async () => {
+    const resolve = vi.fn();
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: "   ",
+        role: "owner"
+      },
+      { resolve: resolve as never }
+    );
+    expect(result.ok).toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveKnowledgeConflictFromChat: the card's rate limit", () => {
+  it("shares the card's key and budget", () => {
+    expect(KNOWLEDGE_CONFLICT_WRITE_RATE).toEqual({ interval: 60 * 1000, maxRequests: 30 });
+    expect(knowledgeConflictWriteRateKey(BIZ, ACTOR)).toBe(
+      `knowledge-conflicts-write:${BIZ}:${ACTOR}`
+    );
+  });
+
+  it("checks the limiter with that key and budget, and stops when it refuses", async () => {
+    const rateLimitFn = vi.fn(() => ({ success: false, limit: 30, remaining: 0, reset: 0 }));
+    const resolve = vi.fn();
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { rateLimitFn: rateLimitFn as never, resolve: resolve as never }
+    );
+    expect(rateLimitFn).toHaveBeenCalledWith(
+      `knowledge-conflicts-write:${BIZ}:${ACTOR}`,
+      { interval: 60 * 1000, maxRequests: 30 }
+    );
+    expect(result).toEqual({
+      ok: false,
+      code: "rate_limited",
+      message: "Too many confirmation attempts, try again shortly"
+    });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("exhausts the real limiter after 30 attempts, the same budget as the card", async () => {
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const results = [];
+    for (let i = 0; i < 31; i++) {
+      results.push(
+        await resolveKnowledgeConflictFromChat(
+          {
+            businessId: RATE_BIZ,
+            conflictId: CONFLICT_ID,
+            confirmedValue: "$150/week",
+            actor: "owner-rate-1",
+            role: "owner"
+          },
+          { resolve: resolve as never }
+        )
+      );
+    }
+    expect(results.slice(0, 30).every((r) => r.ok)).toBe(true);
+    expect(results[30]).toEqual({
+      ok: false,
+      code: "rate_limited",
+      message: "Too many confirmation attempts, try again shortly"
+    });
+    expect(resolve).toHaveBeenCalledTimes(30);
+  });
+});
+
+describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
+  it("resolves through resolveConflict with the owner's exact words", async () => {
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolve: resolve as never }
+    );
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$150/week", ACTOR, undefined);
+    expect(result).toEqual({
+      ok: true,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    });
+  });
+
+  it("passes a failed resolve through without marking anything", async () => {
+    const resolve = vi.fn(async () => ({
+      ok: false,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "That conflict was already resolved."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolve: resolve as never }
+    );
+    expect(result).toEqual({
+      ok: false,
+      code: "validation",
+      message: "That conflict was already resolved.",
+      edits: []
+    });
+  });
+
+  it("names a conflict by its fact label when no id was given", async () => {
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const listConflicts = vi.fn(async () => [openRow()]);
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "weekly price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolve: resolve as never, listConflicts: listConflicts as never }
+    );
+    expect(listConflicts).toHaveBeenCalledWith(BIZ);
+    expect(resolve).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$150/week", ACTOR, undefined);
+    expect(result.ok).toBe(true);
+  });
+
+  it("refuses a fact that matches nothing, or more than one open conflict", async () => {
+    const resolve = vi.fn();
+    const none = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "opening hours",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never
+      }
+    );
+    expect(none.ok).toBe(false);
+    expect(none).toMatchObject({ code: "validation" });
+    expect(resolve).not.toHaveBeenCalled();
+    const ambiguous = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "weekly price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [
+          openRow(),
+          openRow({ id: "33333333-3333-4333-8333-333333333333" })
+        ]) as never
+      }
+    );
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous).toMatchObject({ code: "validation" });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("validates a missing value and a missing conflict before resolving", async () => {
+    const resolve = vi.fn();
+    const noValue = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolve: resolve as never }
+    );
+    expect(noValue).toMatchObject({ ok: false, code: "validation" });
+    const noConflict = await resolveKnowledgeConflictFromChat(
+      { businessId: BIZ, confirmedValue: "$150/week", actor: ACTOR, role: "owner" },
+      { resolve: resolve as never }
+    );
+    expect(noConflict).toMatchObject({ ok: false, code: "validation" });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveKnowledgeConflictFromChat: the card's undo", () => {
+  it("undoes a resolution through revertConflictResolution", async () => {
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "Undone. 1 location updated. The conflict is open again."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      { revert: revert as never }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledWith(BIZ, CONFLICT_ID, ACTOR, undefined);
+    expect(result).toEqual({
+      ok: true,
+      resolved: false,
+      undone: true,
+      edits: [],
+      message: "Undone. 1 location updated. The conflict is open again."
+    });
+  });
+});
+
+describe("chat resolution through the real resolve path", () => {
+  function realHarness() {
+    const state = {
+      identityDoc: "## Pricing\nOur weekly rate is $100/week.",
+      memoryDoc: "The owner confirmed the price is $200/week.",
+      resolution: null as ConflictResolution | null
+    };
+    const detected = detectConflicts([
+      {
+        source: "identity",
+        location: "identity.md",
+        text: state.identityDoc,
+        ref: { kind: "identity" }
+      },
+      {
+        source: "memory",
+        location: "memory.md",
+        text: state.memoryDoc,
+        ref: { kind: "memory" }
+      }
+    ])[0] as NonNullable<ReturnType<typeof detectConflicts>[number]>;
+    const row: KnowledgeConflictRow = {
+      ...openRow(),
+      business_id: REAL_BIZ,
+      fact_key: detected.factKey,
+      fact_label: detected.factLabel,
+      kind: detected.kind,
+      values: detected.values
+    };
+    const getConflict = vi.fn(async () => ({
+      ...row,
+      status: (state.resolution ? "resolved" : "open") as "open" | "resolved",
+      resolution: state.resolution
+    }));
+    const readKnowledge = vi.fn(async () => ({
+      sections: splitIdentitySections(state.identityDoc).map((s) => ({
+        ...s,
+        content: sectionBody(s)
+      })),
+      total_chars: state.identityDoc.length
+    }));
+    const updateKnowledge = vi.fn(async (_biz: string, args: Record<string, unknown>) => {
+      const spliced = replaceIdentitySection(
+        state.identityDoc,
+        { index: args.sectionIndex as number },
+        args.content as string
+      );
+      if (!spliced.ok) return spliced;
+      state.identityDoc = spliced.next;
+      return {
+        ok: true as const,
+        sections: splitIdentitySections(state.identityDoc).map((s) => ({
+          ...s,
+          content: sectionBody(s)
+        })),
+        total_chars: state.identityDoc.length
+      };
+    });
+    const readConfig = vi.fn(async () => ({
+      business_id: REAL_BIZ,
+      identity_md: state.identityDoc,
+      soul_md: "",
+      memory_md: state.memoryDoc,
+      website_md: "",
+      profile_md: "",
+      updated_at: "2026-11-20T15:00:00Z"
+    }));
+    const patchConfig = vi.fn(async (_biz: string, patch: Record<string, unknown>) => {
+      if (typeof patch.memory_md === "string") state.memoryDoc = patch.memory_md;
+      if (typeof patch.identity_md === "string") state.identityDoc = patch.identity_md;
+    });
+    const markResolved = vi.fn(async (_id: string, resolution: ConflictResolution) => {
+      state.resolution = resolution;
+      return row;
+    });
+    const reopen = vi.fn(async () => {
+      state.resolution = null;
+      return row;
+    });
+    const deps = {
+      getConflict,
+      readKnowledge,
+      updateKnowledge,
+      readConfig,
+      patchConfig,
+      fetchFlow: vi.fn(async () => null),
+      listFacts: vi.fn(async () => []),
+      replaceFact: vi.fn(async () => ({ factId: "fact-2", retired: 1, inserted: true })),
+      markResolved,
+      reopen,
+      scheduleVault: vi.fn()
+    };
+    return { state, deps };
+  }
+
+  it("resolves through resolveConflict and undoes it through revertConflictResolution", async () => {
+    const { state, deps } = realHarness();
+    const resolved = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: REAL_BIZ,
+        conflictId: CONFLICT_ID,
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolveDeps: deps as never }
+    );
+    expect(resolved.ok).toBe(true);
+    expect(resolved).toMatchObject({ resolved: true, confirmedValue: "$150/week" });
+    expect(state.identityDoc).toContain("$150/week");
+    expect(state.identityDoc).not.toContain("$100/week");
+    expect(state.memoryDoc).toContain("$150/week");
+    expect(state.memoryDoc).not.toContain("$200/week");
+    expect(deps.markResolved).toHaveBeenCalledTimes(1);
+
+    const undone = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: REAL_BIZ,
+        conflictId: CONFLICT_ID,
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      { resolveDeps: deps as never }
+    );
+    expect(undone.ok).toBe(true);
+    expect(undone).toMatchObject({ undone: true, resolved: false });
+    expect(state.identityDoc).toContain("$100/week");
+    expect(state.memoryDoc).toContain("$200/week");
+    expect(deps.reopen).toHaveBeenCalledWith(CONFLICT_ID);
+  });
+
+});
+
+describe("chat tool parity: inline allows it, Rowboat does not", () => {
+  it("declares resolve_knowledge_conflict on the inline path only", () => {
+    expect(TOOL_GATES["dashboard_resolve_knowledge_conflict"]).toBeUndefined();
+    expect(TOOL_GATES["resolve_knowledge_conflict"]).toBeUndefined();
+    const allOn = Object.fromEntries(
+      ACTION_TOOL_NAMES.map((name) => [name, true])
+    ) as ActionToolGates;
+    const declared = actionToolDeclarations(allOn).find(
+      (d) => d.name === "resolve_knowledge_conflict"
+    );
+    expect(declared).toBeDefined();
+    expect(declared?.description).toMatch(/Owner only/);
+    const gatedOff = actionToolDeclarations({ ...allOn, resolve_knowledge_conflict: false });
+    expect(gatedOff.map((d) => d.name)).not.toContain("resolve_knowledge_conflict");
+  });
+});
