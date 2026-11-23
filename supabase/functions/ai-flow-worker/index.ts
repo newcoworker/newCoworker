@@ -29,6 +29,7 @@ import {
 import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
+  parseRecoveryStepIds,
   parseRecoveryStepIndexes,
   RECOVERY_NOT_INCLUDED_SKIP
 } from "../_shared/ai_flows/skip_if_booked.ts";
@@ -1250,6 +1251,44 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       message: `Run resume relocated from step index ${run.current_step} to ${resolvedIndex} after a flow edit`,
       payload: { run_id: run.id, flow_id: run.flow_id, from: run.current_step, to: resolvedIndex }
     });
+  }
+
+  // Recovery run (options.skipIfBooked recovery): the step id recorded at
+  // plan time must still sit at each listed index. A flow edit between
+  // --apply and this tick must not redirect the replay onto a different
+  // step, and a recovery run with no step-id record at all is refused the
+  // same way (fail closed), stopping cleanly beats sending the wrong step.
+  if (recoverySteps !== null) {
+    const stepIds = parseRecoveryStepIds(scope.vars);
+    const mismatch = [...recoverySteps].find((idx) => {
+      const want = stepIds?.get(idx);
+      return want === undefined || flat[idx]?.step.id !== want;
+    });
+    if (mismatch !== undefined) {
+      const want = stepIds?.get(mismatch);
+      await updateRun(supabase, run.id, {
+        status: "canceled",
+        last_error:
+          want === undefined
+            ? `Recovery step ${mismatch} has no recorded step id, so the run was stopped instead of sending a step it cannot verify.`
+            : `Recovery step ${mismatch} changed since the recovery was planned (expected step ${want}, found ${flat[mismatch]?.step.id ?? "(no step at that index)"}), so the run was stopped instead of sending the wrong step.`,
+        claimed_at: null
+      });
+      await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_changed", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: mismatch
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_run_canceled_recovery_step_changed",
+        message: `Recovery run stopped: step ${mismatch} changed since planning`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: mismatch }
+      });
+      return;
+    }
   }
 
   // Contact-ref fallback for the recipient clock: only when no phone key

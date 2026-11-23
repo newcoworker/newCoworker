@@ -5,6 +5,12 @@
  * These tests fail on the pre-change code: the schema dropped the option,
  * the salvage whitelist dropped it, the compile prompt never mentioned it,
  * and the worker ran the precheck unconditionally.
+ *
+ * Round 2 (NCPO review of #2310): the recovery path only recovered finished
+ * runs, so none of the real runs qualified; the new tests below fail on the
+ * round-1 code: parked/queued originals are refused, step selection is
+ * all-or-nothing, the recovery context clones stale wait state, a bad step
+ * list fails open, and no step id is recorded anywhere.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -100,7 +106,6 @@ describe("recovery marker vars", () => {
     expect(
       parseRecoveryStepIndexes({ [SKIP_IF_BOOKED_RECOVERY_VAR]: "1", [SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]: "2,,x,-1,2" })
     ).toEqual(new Set([2]));
-    expect(parseRecoveryStepIndexes({ [SKIP_IF_BOOKED_RECOVERY_VAR]: "1" })).toBeNull();
     expect(parseRecoveryStepIndexes({})).toBeNull();
   });
 
@@ -112,9 +117,93 @@ describe("recovery marker vars", () => {
     expect(recoveryStepIncluded(null, 0)).toBe(true);
   });
 
+  it("fails closed: a recovery run with a missing or bad step list sends nothing, never the whole flow", () => {
+    const markerOnly = { [SKIP_IF_BOOKED_RECOVERY_VAR]: "1" };
+    expect(parseRecoveryStepIndexes(markerOnly)).toEqual(new Set());
+    expect(parseRecoveryStepIndexes(markerOnly)).not.toBeNull();
+    expect(recoveryStepIncluded(markerOnly, 0)).toBe(false);
+    expect(recoveryStepIncluded(markerOnly, 5)).toBe(false);
+    const nonString = {
+      [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+      [SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]: 42
+    };
+    expect(parseRecoveryStepIndexes(nonString)).toEqual(new Set());
+    expect(recoveryStepIncluded(nonString, 0)).toBe(false);
+    const garbage = {
+      [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+      [SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]: "x,y"
+    };
+    expect(parseRecoveryStepIndexes(garbage)).toEqual(new Set());
+    expect(recoveryStepIncluded(garbage, 0)).toBe(false);
+  });
+
+  it("still returns null for a normal run, so every step may send", () => {
+    expect(parseRecoveryStepIndexes({})).toBeNull();
+    expect(parseRecoveryStepIndexes(null)).toBeNull();
+    expect(parseRecoveryStepIndexes({ [SKIP_IF_BOOKED_RECOVERY_VAR]: "true" })).toBeNull();
+  });
+
   it("keeps the skip reasons stable for the planner and the worker", () => {
     expect(ALREADY_BOOKED_SKIP).toBe("already_booked");
     expect(RECOVERY_NOT_INCLUDED_SKIP).toBe("recovery_not_included");
+  });
+});
+
+describe("parseRecoveryStepIds", () => {
+  const load = async (): Promise<typeof import("../supabase/functions/_shared/ai_flows/skip_if_booked")> =>
+    import("../supabase/functions/_shared/ai_flows/skip_if_booked");
+
+  it("parses the step id recorded per index", async () => {
+    const mod = await load();
+    expect(typeof mod.parseRecoveryStepIds).toBe("function");
+    expect(mod.SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR).toBe("__skip_if_booked_recovery_step_ids");
+    const vars = {
+      [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+      [mod.SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR]: JSON.stringify({ 2: "s_first", 4: "s_second" })
+    };
+    expect(mod.parseRecoveryStepIds(vars)).toEqual(
+      new Map([
+        [2, "s_first"],
+        [4, "s_second"]
+      ])
+    );
+  });
+
+  it("returns null when the run is not a recovery run or the record is missing or garbage", async () => {
+    const mod = await load();
+    expect(mod.parseRecoveryStepIds({})).toBeNull();
+    expect(mod.parseRecoveryStepIds(null)).toBeNull();
+    expect(
+      mod.parseRecoveryStepIds({ [SKIP_IF_BOOKED_RECOVERY_VAR]: "1" })
+    ).toBeNull();
+    expect(
+      mod.parseRecoveryStepIds({
+        [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+        [mod.SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR]: "not json"
+      })
+    ).toBeNull();
+    expect(
+      mod.parseRecoveryStepIds({
+        [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+        [mod.SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR]: JSON.stringify(["s_first"])
+      })
+    ).toBeNull();
+  });
+
+  it("drops entries with a bad index or an empty id", async () => {
+    const mod = await load();
+    expect(
+      mod.parseRecoveryStepIds({
+        [SKIP_IF_BOOKED_RECOVERY_VAR]: "1",
+        [mod.SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR]: JSON.stringify({
+          2: "s_first",
+          "-1": "s_neg",
+          x: "s_x",
+          4: "",
+          5: 42
+        })
+      })
+    ).toEqual(new Map([[2, "s_first"]]));
   });
 });
 
@@ -184,6 +273,11 @@ describe("worker wiring", () => {
   it("exempts recovery runs from the lead-dedupe gate", () => {
     expect(worker).toContain("recoverySteps === null &&");
   });
+
+  it("refuses a recovery run whose recorded step id no longer sits at that index", () => {
+    expect(worker).toContain("parseRecoveryStepIds");
+    expect(worker).toContain("ai_flow_run_canceled_recovery_step_changed");
+  });
 });
 
 describe("normalizeRecoveryContactKey", () => {
@@ -228,18 +322,34 @@ const BIZ_ID = "22222222-2222-4222-8222-222222222222";
 const RUN_A = "33333333-3333-4333-8333-333333333333";
 const RUN_B = "44444444-4444-4334-8444-444444444444";
 
-function sourceRun(id: string, status: string, phone = "+15551234567", email = "jane@example.com"): RecoverySourceRun {
+function sourceRun(
+  id: string,
+  status: string,
+  phone = "+15551234567",
+  email = "jane@example.com",
+  currentStep = 0
+): RecoverySourceRun {
   return {
     id,
     flow_id: FLOW_ID,
     business_id: BIZ_ID,
     status,
+    current_step: currentStep,
     context: {
       vars: { lead_name: "Jane", lead_phone: phone, lead_email: email },
       trigger: { channel: "sms", from: phone }
     }
   };
 }
+
+/** Flat definition steps the planner checks recorded rows against. */
+const CURRENT_STEPS = [
+  { id: "s0", type: "send_sms" },
+  { id: "s1", type: "send_sms" },
+  { id: "s2", type: "send_sms" },
+  { id: "s3", type: "send_sms" },
+  { id: "s4", type: "send_sms" }
+];
 
 function stepRow(runId: string, index: number, skipped: string | null, status = "skipped"): RecoveryStepRow {
   return {
@@ -290,20 +400,22 @@ describe("planSkipIfBookedRecovery", () => {
     [RUN_B, [stepRow(RUN_B, 1, "already_booked")]]
   ]);
 
-  it("plans by run id, with the skipped steps listed", () => {
+  it("plans by run id, one recovery run per skipped step, with the step id recorded", () => {
     const { plans, skipped, unmatchedSelectors } = planSkipIfBookedRecovery({
       flowId: FLOW_ID,
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(unmatchedSelectors).toEqual([]);
     expect(skipped).toEqual([]);
-    expect(plans).toHaveLength(1);
+    expect(plans).toHaveLength(2);
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(plans.map((p) => p.stepId)).toEqual(["s2", "s4"]);
     expect(plans[0].originalRunId).toBe(RUN_A);
-    expect(plans[0].steps.map((s) => s.index)).toEqual([2, 4]);
     expect(plans[0].contact).toEqual({ name: "Jane", phone: "+15551234567", email: "jane@example.com" });
   });
 
@@ -313,10 +425,12 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       contacts: ["jane@example.com"],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
-    expect(plans.map((p) => p.originalRunId)).toEqual([RUN_A]);
+    expect(plans.map((p) => p.originalRunId)).toEqual([RUN_A, RUN_A]);
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
   });
 
   it("ignores a matching run from another flow in contact mode", () => {
@@ -326,10 +440,11 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "done"), otherFlow],
       stepRowsByRunId: stepRows,
       contacts: ["Jane"],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
-    expect(plans.map((p) => p.originalRunId)).toEqual([RUN_A]);
+    expect(plans.map((p) => p.originalRunId)).toEqual([RUN_A, RUN_A]);
   });
 
   it("reports no steps when the step map has no rows for the run", () => {
@@ -338,7 +453,8 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: new Map(),
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(plans).toEqual([]);
@@ -351,7 +467,8 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       runIds: ["55555555-5555-4555-8555-555555555555"],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(missing.skipped).toEqual([{ runId: "55555555-5555-4555-8555-555555555555", reason: "run_not_found" }]);
@@ -361,7 +478,8 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       contacts: ["nobody@example.com"],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(noMatch.plans).toEqual([]);
@@ -375,7 +493,8 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [other],
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(skipped).toEqual([{ runId: RUN_A, reason: "not_in_flow" }]);
@@ -387,34 +506,43 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: new Map([[RUN_A, [stepRow(RUN_A, 2, "when_unmet")]]]),
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(plans).toEqual([]);
     expect(skipped).toEqual([{ runId: RUN_A, reason: "no_already_booked_steps" }]);
   });
 
-  it("skips a run that already has a recovery run, so a second script run sends nothing", () => {
+  it("skips steps that already have a recovery run, so a second script run sends nothing for them", () => {
     const { plans, skipped } = planSkipIfBookedRecovery({
       flowId: FLOW_ID,
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set([RUN_A]),
+      alreadyRecoveredKeys: new Set([
+        recoveryDedupeKey(RUN_A, 2),
+        recoveryDedupeKey(RUN_A, 4)
+      ]),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(plans).toEqual([]);
-    expect(skipped).toEqual([{ runId: RUN_A, reason: "already_recovered" }]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "already_recovered", stepIndex: 2 },
+      { runId: RUN_A, reason: "already_recovered", stepIndex: 4 }
+    ]);
   });
 
-  it("skips a run that is still queued or was canceled by the owner", () => {
-    for (const status of ["queued", "running", "canceled"]) {
+  it("skips a run that is still running or was canceled by the owner", () => {
+    for (const status of ["running", "canceled"]) {
       const { plans, skipped } = planSkipIfBookedRecovery({
         flowId: FLOW_ID,
         runs: [sourceRun(RUN_A, status)],
         stepRowsByRunId: stepRows,
         runIds: [RUN_A],
-        alreadyRecoveredRunIds: new Set(),
+        alreadyRecoveredKeys: new Set(),
+        currentSteps: CURRENT_STEPS,
         stepPreview: PREVIEW
       });
       expect(plans).toEqual([]);
@@ -428,10 +556,11 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "failed")],
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
-    expect(plans).toHaveLength(1);
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
   });
 
   it("prefers run ids over contacts when both are given", () => {
@@ -441,10 +570,181 @@ describe("planSkipIfBookedRecovery", () => {
       stepRowsByRunId: stepRows,
       runIds: [RUN_B],
       contacts: ["jane@example.com"],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
     });
     expect(plans.map((p) => p.originalRunId)).toEqual([RUN_B]);
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+  });
+});
+
+describe("planSkipIfBookedRecovery: parked and queued originals", () => {
+  const parkedRows = new Map<string, RecoveryStepRow[]>([
+    [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]]
+  ]);
+
+  it("recovers a queued or awaiting_* original when every recovered step sits below its current step", () => {
+    for (const status of ["queued", "awaiting_reply", "awaiting_call", "awaiting_agent", "awaiting_approval"]) {
+      const { plans, skipped } = planSkipIfBookedRecovery({
+        flowId: FLOW_ID,
+        runs: [sourceRun(RUN_A, status, "+15551234567", "jane@example.com", 5)],
+        stepRowsByRunId: parkedRows,
+        runIds: [RUN_A],
+        alreadyRecoveredKeys: new Set(),
+        currentSteps: CURRENT_STEPS,
+        stepPreview: PREVIEW
+      });
+      expect(skipped).toEqual([]);
+      expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    }
+  });
+
+  it("recovers only the steps below the parked run's current step and reports the rest", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [sourceRun(RUN_A, "awaiting_reply", "+15551234567", "jane@example.com", 3)],
+      stepRowsByRunId: parkedRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_not_reached", stepIndex: 4 }]);
+  });
+
+  it("recovers nothing from a queued original that has not executed any step yet", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [sourceRun(RUN_A, "queued", "+15551234567", "jane@example.com", 0)],
+      stepRowsByRunId: parkedRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "step_not_reached", stepIndex: 2 },
+      { runId: RUN_A, reason: "step_not_reached", stepIndex: 4 }
+    ]);
+  });
+});
+
+describe("planSkipIfBookedRecovery: step selection and per-step idempotency", () => {
+  const runs = [sourceRun(RUN_A, "done")];
+  const stepRows = new Map<string, RecoveryStepRow[]>([
+    [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]]
+  ]);
+
+  it("replays only the requested step indexes, one recovery run per step", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [4],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(skipped).toEqual([]);
+    expect(plans).toHaveLength(1);
+    expect(plans[0].step.index).toBe(4);
+    expect(plans[0].stepId).toBe("s4");
+  });
+
+  it("reports a requested step that was never skipped as already_booked", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [3],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_not_already_booked", stepIndex: 3 }]);
+  });
+
+  it("recovers step 4 hours after step 1: per-step idempotency, not per-run", () => {
+    const first = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [2],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(first.plans.map((p) => p.step.index)).toEqual([2]);
+    const later = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [4],
+      alreadyRecoveredKeys: new Set([recoveryDedupeKey(RUN_A, 2)]),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(later.plans.map((p) => p.step.index)).toEqual([4]);
+    expect(later.skipped).toEqual([]);
+  });
+
+  it("plans only the step that has no recovery run yet", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set([recoveryDedupeKey(RUN_A, 2)]),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([4]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "already_recovered", stepIndex: 2 }]);
+  });
+});
+
+describe("planSkipIfBookedRecovery: step definition check", () => {
+  const runs = [sourceRun(RUN_A, "done")];
+  const stepRows = new Map<string, RecoveryStepRow[]>([
+    [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]]
+  ]);
+
+  it("refuses a step whose current type differs from the recorded row, and still plans the rest", () => {
+    const edited = CURRENT_STEPS.map((s, i) => (i === 2 ? { ...s, type: "send_email" } : s));
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: edited,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([4]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_definition_changed", stepIndex: 2 }]);
+  });
+
+  it("refuses a step the current definition no longer has", () => {
+    const shortened = CURRENT_STEPS.slice(0, 3);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: shortened,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_definition_changed", stepIndex: 4 }]);
   });
 });
 
@@ -459,20 +759,19 @@ describe("buildRecoveryRunInsert", () => {
       businessId: BIZ_ID,
       flowId: FLOW_ID,
       contact: { name: "Jane", phone: "+15551234567", email: "jane@example.com" },
-      steps: [
-        { index: 2, type: "send_sms", preview: "send_sms #2" },
-        { index: 4, type: "send_sms", preview: "send_sms #4" }
-      ]
+      step: { index: 2, type: "send_sms", preview: "send_sms #2" },
+      stepId: "s_first"
     };
     const insert = buildRecoveryRunInsert(plan, original);
     expect(insert.status).toBe("queued");
     expect(insert.current_step).toBe(0);
     expect(insert.attempt_count).toBe(0);
-    expect(insert.dedupe_key).toBe(`skipifbooked-recovery:${RUN_A}`);
+    expect(insert.dedupe_key).toBe(`skipifbooked-recovery:${RUN_A}:2`);
     const vars = insert.context.vars as Record<string, unknown>;
     expect(vars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBe("1");
-    expect(vars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]).toBe("2,4");
+    expect(vars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]).toBe("2");
     expect(vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR]).toBe(RUN_A);
+    expect(vars["__skip_if_booked_recovery_step_ids"]).toBe(JSON.stringify({ 2: "s_first" }));
     expect(vars.__resume_step_id).toBeUndefined();
     expect(vars.__booking_precheck).toBeUndefined();
     expect(vars.__booking_precheck_booked).toBeUndefined();
@@ -482,8 +781,38 @@ describe("buildRecoveryRunInsert", () => {
     expect(originalVars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBeUndefined();
   });
 
-  it("builds a traceable dedupe key per original run", () => {
-    expect(recoveryDedupeKey(RUN_A)).toBe(`skipifbooked-recovery:${RUN_A}`);
+  it("builds the context from trigger and vars only, dropping every parked-state key", () => {
+    const original = sourceRun(RUN_A, "awaiting_reply", "+15551234567", "jane@example.com", 5);
+    const context = original.context as Record<string, unknown>;
+    context.waiting_reply = { from: "+15551234567", save_as: "reply", marker: "m1", step_index: 1 };
+    context.waiting_call = { to: "+15551234567", step_index: 3 };
+    context.drip_slot_at = "2026-11-22T09:00:00.000Z";
+    context.approval = { decision: "pending", step_index: 2 };
+    context.routing = { step_index: 2, tried: [] };
+    context.ts = "2026-11-22T00:00:00.000Z";
+    (original.context.vars as Record<string, unknown>)._bypass_quiet_hours = true;
+    (original.context.vars as Record<string, unknown>).__resume_step_id = "w_reply";
+    const plan = {
+      originalRunId: RUN_A,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone: "+15551234567", email: "jane@example.com" },
+      step: { index: 2, type: "send_sms", preview: "send_sms #2" },
+      stepId: "s_first"
+    };
+    const insert = buildRecoveryRunInsert(plan, original);
+    expect(Object.keys(insert.context).sort()).toEqual(["trigger", "vars"]);
+    const vars = insert.context.vars as Record<string, unknown>;
+    expect(vars._bypass_quiet_hours).toBeUndefined();
+    expect(vars.__resume_step_id).toBeUndefined();
+    expect(vars.lead_phone).toBe("+15551234567");
+    expect((insert.context.trigger as Record<string, unknown>).channel).toBe("sms");
+  });
+
+  it("builds a traceable dedupe key per original run and step index", () => {
+    expect(recoveryDedupeKey(RUN_A, 2)).toBe(`skipifbooked-recovery:${RUN_A}:2`);
+    expect(recoveryDedupeKey(RUN_A, 4)).toBe(`skipifbooked-recovery:${RUN_A}:4`);
+    expect(recoveryDedupeKey(RUN_A, 2)).not.toBe(recoveryDedupeKey(RUN_A, 4));
   });
 
   it("creates vars when the original context has none", () => {
@@ -494,11 +823,16 @@ describe("buildRecoveryRunInsert", () => {
         businessId: BIZ_ID,
         flowId: FLOW_ID,
         contact: { name: "", phone: "", email: "" },
-        steps: [{ index: 0, type: "send_sms", preview: "send_sms #0" }]
+        step: { index: 0, type: "send_sms", preview: "send_sms #0" },
+        stepId: "s_first"
       },
       original
     );
     expect((insert.context.vars as Record<string, unknown>)[SKIP_IF_BOOKED_RECOVERY_VAR]).toBe("1");
+    expect((insert.context.vars as Record<string, unknown>)[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR]).toBe("0");
+    expect((insert.context.vars as Record<string, unknown>).__skip_if_booked_recovery_step_ids).toBe(
+      JSON.stringify({ 0: "s_first" })
+    );
   });
 
   it("starts from an empty context when the original run carries none", () => {
@@ -509,7 +843,8 @@ describe("buildRecoveryRunInsert", () => {
         businessId: BIZ_ID,
         flowId: FLOW_ID,
         contact: { name: "", phone: "", email: "" },
-        steps: [{ index: 0, type: "send_sms", preview: "send_sms #0" }]
+        step: { index: 0, type: "send_sms", preview: "send_sms #0" },
+        stepId: "s_first"
       },
       original
     );

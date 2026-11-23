@@ -12,50 +12,78 @@
  *
  * HOW IT WORKS. For each named contact (or run id), it finds the flow's runs
  * whose steps were recorded skipped with `already_booked` and inserts ONE
- * new queued ai_flow_runs row per original run. The new run clones the
- * original run's context, stamps the recovery marker vars
- * (__skip_if_booked_recovery = "1", __skip_if_booked_recovery_steps =
- * "2,4"), and starts at step 0. The worker sends ONLY the listed steps and
- * records every other step skipped as recovery_not_included, so a
- * notify_owner or post-goal step the original run already fired is never
- * replayed. The recovery run executes through the NORMAL worker path, so
- * the flow's send window, quiet hours, opt-out / DNC / unsubscribe checks,
- * and sender number are all enforced at send time exactly as for any run.
- * The dry-run pre-screens SMS opt-out (sms_is_opted_out RPC) and DNC
- * (contacts.do_not_contact) and prints who would be held, so the admin sees
- * it before anything is created.
+ * new queued ai_flow_runs row per original run AND step. The new run clones
+ * the original run's trigger and vars only, stamps the recovery marker vars
+ * (__skip_if_booked_recovery = "1", __skip_if_booked_recovery_steps = "2",
+ * __skip_if_booked_recovery_step_ids = '{"2":"s_first"}'), and starts at
+ * step 0. One step per recovery run: replaying several skipped sends in a
+ * single run would put them back to back with none of the waits, branches,
+ * or pacing the original flow had between them. The worker sends ONLY the
+ * listed step and records every other step skipped as
+ * recovery_not_included, so a notify_owner or post-goal step the original
+ * run already fired is never replayed. The recovery run executes through
+ * the NORMAL worker path, so the flow's send window, quiet hours, opt-out /
+ * DNC / unsubscribe checks, and sender number are all enforced at send time
+ * exactly as for any run. The dry-run pre-screens SMS opt-out (sms_is_opted_out
+ * RPC), DNC (contacts.do_not_contact), phone-unreachable (SMS steps,
+ * contacts.phone_unreachable_at), and marketing-unsubscribe (email steps,
+ * contacts.marketing_unsubscribed_at) and prints who would be held, so the
+ * admin sees it before anything is created.
  *
  * RE-ENTRY. The insert goes straight into ai_flow_runs, never through an
  * enqueue function, so the re-entry block (options.allowReentry === false)
  * is never consulted. That bypass covers ONLY the named contacts, because
  * no other run is created. The script never changes the flow's options.
  *
- * IDEMPOTENCY. A second run sends nothing: an original run that already has
- * a recovery run (context vars carry __skip_if_booked_recovery_for) is
- * skipped, and a recovery run whose steps already sent has no
- * already_booked steps left to replay.
+ * WHICH RUNS QUALIFY. Finished runs (done/failed) qualify, and so do
+ * queued and awaiting_* runs, the state the real runs are actually in: a
+ * parked original is recovered only for steps below its current_step, so a
+ * step the original has not executed yet is never replayed ahead of it, and
+ * the original run itself is left untouched, still parked where it was. A
+ * running run and a canceled run are never recovered.
+ *
+ * IDEMPOTENCY. Per (original run, step index): the dedupe key is
+ * skipifbooked-recovery:<runId>:<idx>, so step 2 can replay now and step 4
+ * hours later as a separate apply without being refused, while a second
+ * apply of the same step sends nothing. A duplicate-key error on insert is
+ * treated as already_recovered, not a failure.
+ *
+ * STEP IDENTITY. The planner refuses a step whose current definition type
+ * differs from the recorded step row, and records the step id per index on
+ * the recovery run, so the worker refuses the replay if the flow was edited
+ * after planning. A recovery run with a missing or bad step list sends
+ * nothing (fail closed), never the whole flow.
+ *
+ * AUDIT. Every created recovery run gets a per-business system_logs event
+ * (skip_if_booked_recovery_run_created), and every --apply writes an
+ * applied_oneshots ledger row in a finally, so a partial failure still
+ * leaves a record of what was created and what failed.
  *
  * SAFE BY REFUSAL: refuses when the flow id is missing or disabled, when
- * neither --contact nor --run-id is given, and when a named run id belongs
- * to another flow. Only finished runs (done/failed) are recovered, never a
- * queued or running run, and never a run the owner canceled. Dry-run is the
- * default; --apply writes. NEVER run against production; this is an
- * admin-only recovery path for a named flow and named contacts.
+ * neither --contact nor --run-id is given, when a --step-index is not a
+ * non-negative integer, and when a named run id belongs to another flow.
+ * Only finished or parked runs are recovered, never a running run, and
+ * never one the owner canceled. Dry-run is the default; --apply writes.
+ * NEVER run against production; this is an admin-only recovery path for a
+ * named flow and named contacts.
  *
  * Usage:
  *   set -a && source .env && set +a
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --contact jane@example.com
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --run-id <uuid> --dry-run
+ *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --run-id <uuid> --step-index 2 --step-index 4 --apply
  *   npx tsx scripts/oneshot/rerun-skipifbooked-skipped.ts --flow-id <uuid> --contact +15551234567 --apply
  *
- * Exit codes: 0 planned / applied / dry-run, 1 Supabase error, 2 refused
- * (bad env, missing flow, disabled flow, no selector, or no recoverable run).
+ * Exit codes: 0 planned / applied / dry-run, 1 Supabase error or a partial
+ * apply failure, 2 refused (bad env, missing flow, disabled flow, no
+ * selector, bad --step-index, or no recoverable run).
  */
 import { pathToFileURL } from "node:url";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { flattenSteps } from "../../supabase/functions/_shared/ai_flows/branching";
 import type { FlowStep } from "../../supabase/functions/_shared/ai_flows/types";
 import {
+  parseRecoveryStepIndexes,
   SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
@@ -64,54 +92,135 @@ import {
   describeRecoveryContact,
   describeRecoveryStep,
   planSkipIfBookedRecovery,
+  recoveryDedupeKey,
   type RecoverySourceRun,
   type RecoveryStepRow
 } from "../../src/lib/ai-flows/skip-if-booked-recovery";
 import { recordOneshotApplied } from "./_ledger";
 
-/** Run states that mean the run is still doing (or about to do) the work. */
-const ACTIVE_STATUSES = ["queued", "running", "awaiting_agent", "awaiting_reply", "awaiting_call", "awaiting_approval"];
+/**
+ * Run states that are never recovered: still executing, or owner-canceled.
+ * Queued and awaiting_* runs ARE recovered when every recovered step sits
+ * below their current_step (the planner enforces it).
+ */
+const NEVER_RECOVERABLE_STATUSES = ["running", "canceled"];
+
+const SMS_STEP_TYPES = new Set(["send_sms", "send_whatsapp"]);
+const EMAIL_STEP_TYPES = new Set(["send_email"]);
+
+/** Refusal / failure exit, thrown so main() stays callable from tests. */
+class CliExit extends Error {
+  code: number;
+  constructor(code: number, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 function requireEnv(name: string, fallback?: string): string {
   const value = process.env[name] ?? fallback ?? "";
   if (!value) {
-    console.error(`Missing ${name}`);
-    process.exit(2);
+    throw new CliExit(2, `Missing ${name}`);
   }
   return value;
 }
 
-function argValues(name: string): string[] {
+function argValues(argv: string[], name: string): string[] {
   const out: string[] = [];
-  for (let i = 0; i < process.argv.length; i += 1) {
-    if (process.argv[i] === `--${name}` && process.argv[i + 1]) out.push(process.argv[i + 1]);
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === `--${name}` && argv[i + 1]) out.push(argv[i + 1]);
   }
   return out;
 }
 
-function argValue(name: string, fallback: string): string {
-  const values = argValues(name);
+function argValue(argv: string[], name: string, fallback: string): string {
+  const values = argValues(argv, name);
   return values.length > 0 ? values[0] : fallback;
 }
 
-async function main(): Promise<void> {
-  const apply = process.argv.includes("--apply");
-  const flowId = argValue("flow-id", "");
-  const contacts = argValues("contact");
-  const runIds = argValues("run-id");
-  const limit = Number(argValue("limit", "200"));
+/**
+ * Best-effort audit row for one created recovery run. A failed insert is
+ * logged, never fatal: the recovery run already exists, and a missing audit
+ * row must not make the apply look failed.
+ */
+async function recordRecoverySystemLog(
+  db: SupabaseClient,
+  args: {
+    businessId: string;
+    recoveryRunId: string;
+    originalRunId: string;
+    flowId: string;
+    stepIndex: number;
+    stepId: string;
+  }
+): Promise<void> {
+  try {
+    const { error } = await db.from("system_logs").insert({
+      business_id: args.businessId,
+      source: "aiflow",
+      level: "info",
+      event: "skip_if_booked_recovery_run_created",
+      message: `Recovery run ${args.recoveryRunId} created for original run ${args.originalRunId} (step ${args.stepIndex})`,
+      payload: {
+        recovery_run_id: args.recoveryRunId,
+        original_run_id: args.originalRunId,
+        flow_id: args.flowId,
+        step_index: args.stepIndex,
+        step_id: args.stepId
+      }
+    });
+    if (error) {
+      console.error(`system_logs insert failed (non-fatal): ${error.message}`);
+    }
+  } catch (e) {
+    console.error(
+      `system_logs insert threw (non-fatal): ${e instanceof Error ? e.message : String(e)}`
+    );
+  }
+}
+
+export async function main(argv: string[] = process.argv): Promise<number> {
+  try {
+    return await run(argv);
+  } catch (e) {
+    if (e instanceof CliExit) {
+      console.error(e.message);
+      return e.code;
+    }
+    console.error(e);
+    return 1;
+  }
+}
+
+async function run(argv: string[]): Promise<number> {
+  const apply = argv.includes("--apply");
+  const flowId = argValue(argv, "flow-id", "");
+  const contacts = argValues(argv, "contact");
+  const runIds = argValues(argv, "run-id");
+  const stepIndexArgs = argValues(argv, "step-index");
+  const limit = Number(argValue(argv, "limit", "200"));
   if (!flowId) {
     console.error("--flow-id <uuid> is required.");
-    process.exit(2);
+    return 2;
   }
   if (contacts.length === 0 && runIds.length === 0) {
     console.error("Give at least one --contact <phone|email|name> or --run-id <uuid>.");
-    process.exit(2);
+    return 2;
   }
   if (!Number.isFinite(limit) || limit < 1) {
     console.error("--limit must be a positive number");
-    process.exit(2);
+    return 2;
   }
+  const stepIndexes: number[] = [];
+  for (const raw of stepIndexArgs) {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0) {
+      console.error(`--step-index must be a non-negative integer, got "${raw}".`);
+      return 2;
+    }
+    if (!stepIndexes.includes(n)) stepIndexes.push(n);
+  }
+  stepIndexes.sort((a, b) => a - b);
 
   const db = createClient(
     requireEnv("NEXT_PUBLIC_SUPABASE_URL", process.env.SUPABASE_URL),
@@ -126,7 +235,7 @@ async function main(): Promise<void> {
     .maybeSingle();
   if (flowErr) {
     console.error(`Flow read failed: ${flowErr.message}`);
-    process.exit(1);
+    return 1;
   }
   const flow = flowRow as {
     id: string;
@@ -137,11 +246,11 @@ async function main(): Promise<void> {
   } | null;
   if (!flow) {
     console.error(`No flow with id ${flowId}.`);
-    process.exit(2);
+    return 2;
   }
   if (!flow.enabled) {
     console.error(`"${flow.name}" (${flow.id}) is DISABLED; enable it before recovering.`);
-    process.exit(2);
+    return 2;
   }
   const businessId = flow.business_id;
 
@@ -155,34 +264,38 @@ async function main(): Promise<void> {
 
   const { data: runRows, error: runsErr } = await db
     .from("ai_flow_runs")
-    .select("id,flow_id,business_id,status,context")
+    .select("id,flow_id,business_id,status,current_step,context")
     .eq("flow_id", flowId)
     .order("created_at", { ascending: false })
     .limit(limit);
   if (runsErr) {
     console.error(`Run read failed: ${runsErr.message}`);
-    process.exit(1);
+    return 1;
   }
   const allRuns = (runRows ?? []) as Array<RecoverySourceRun & { created_at?: string }>;
   if (allRuns.length >= limit) {
     console.log(`Warning: scanned the ${limit} most recent runs only; re-run with --limit to widen.`);
   }
-  const activeRuns = allRuns.filter((r) => ACTIVE_STATUSES.includes(r.status));
-  if (activeRuns.length > 0) {
+  const neverRecoverable = allRuns.filter((r) => NEVER_RECOVERABLE_STATUSES.includes(r.status));
+  if (neverRecoverable.length > 0) {
     console.log(
-      `Note: ${activeRuns.length} run(s) still ${activeRuns.map((r) => r.status).join(", ")}; those are never recovered while in flight.`
+      `Note: ${neverRecoverable.length} run(s) still ${neverRecoverable.map((r) => r.status).join(", ")}; those are never recovered.`
     );
   }
   // All runs go to the planner; it reports non-recoverable ones (still
-  // queued, canceled) as skipped instead of silently ignoring them.
+  // running, canceled) as skipped instead of silently ignoring them.
   const runs = allRuns;
 
-  const alreadyRecoveredRunIds = new Set<string>();
+  // Per-step idempotency: a recovery run covers the steps its marker lists,
+  // so a later apply replays only the steps with no key yet.
+  const alreadyRecoveredKeys = new Set<string>();
   for (const r of allRuns) {
     const vars = (r.context as { vars?: Record<string, unknown> } | null)?.vars;
     const forId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
     if (vars?.[SKIP_IF_BOOKED_RECOVERY_VAR] === "1" && typeof forId === "string") {
-      alreadyRecoveredRunIds.add(forId);
+      for (const index of parseRecoveryStepIndexes(vars) ?? []) {
+        alreadyRecoveredKeys.add(recoveryDedupeKey(forId, index));
+      }
     }
   }
 
@@ -196,7 +309,7 @@ async function main(): Promise<void> {
       .eq("status", "skipped");
     if (stepsErr) {
       console.error(`Step read failed: ${stepsErr.message}`);
-      process.exit(1);
+      return 1;
     }
     stepRows = (stepData ?? []) as RecoveryStepRow[];
   }
@@ -210,6 +323,7 @@ async function main(): Promise<void> {
   const flatSteps = Array.isArray(flow.definition?.steps)
     ? flattenSteps(flow.definition.steps as FlowStep[])
     : [];
+  const currentSteps = flatSteps.map(({ step }) => ({ id: step.id, type: step.type }));
   const stepPreview = (_flowId: string, stepIndex: number, _stepType: string): string =>
     describeRecoveryStep((flatSteps[stepIndex]?.step ?? null) as Record<string, unknown> | null);
 
@@ -219,41 +333,83 @@ async function main(): Promise<void> {
     stepRowsByRunId,
     runIds,
     contacts,
-    alreadyRecoveredRunIds,
+    alreadyRecoveredKeys,
+    stepIndexes,
+    currentSteps,
     stepPreview
   });
 
-  // Pre-screen: SMS opt-out and DNC, per plan contact. Advisory only, the
-  // worker re-checks at send time; the dry-run prints who would be held.
-  const blockedByRunId = new Map<string, string[]>();
+  // Pre-screen: SMS opt-out, DNC, phone-unreachable (SMS steps), and
+  // marketing-unsubscribe (email steps), per plan contact. Advisory only,
+  // the worker re-checks at send time; the dry-run prints who would be held.
+  type ContactScreenRow = {
+    do_not_contact?: boolean | null;
+    marketing_unsubscribed_at?: string | null;
+    phone_unreachable_at?: string | null;
+  };
+  const blockedByPlanKey = new Map<string, string[]>();
   for (const plan of plans) {
     const blocked: string[] = [];
     const phone = plan.contact.phone;
+    const email = plan.contact.email;
+    const isSms = SMS_STEP_TYPES.has(plan.step.type);
+    const isEmail = EMAIL_STEP_TYPES.has(plan.step.type);
+    let contactRows: ContactScreenRow[] = [];
     if (phone) {
-      try {
-        const { data: optedOut } = await db.rpc("sms_is_opted_out", {
-          p_business_id: businessId,
-          p_sender_e164: phone
-        });
-        if (optedOut === true) blocked.push("SMS opted out (STOP or owner spam)");
-      } catch (e) {
-        blocked.push(`SMS opt-out check failed (${e instanceof Error ? e.message : String(e)}); worker will fail closed at send`);
+      if (isSms) {
+        try {
+          const { data: optedOut } = await db.rpc("sms_is_opted_out", {
+            p_business_id: businessId,
+            p_sender_e164: phone
+          });
+          if (optedOut === true) blocked.push("SMS opted out (STOP or owner spam)");
+        } catch (e) {
+          blocked.push(`SMS opt-out check failed (${e instanceof Error ? e.message : String(e)}); worker will fail closed at send`);
+        }
       }
       try {
-        const { data: contactRows } = await db
+        const { data: contactData } = await db
           .from("contacts")
-          .select("do_not_contact")
+          .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
           .eq("business_id", businessId)
           .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
           .limit(3);
-        if ((contactRows as Array<{ do_not_contact?: boolean }> | null)?.some((r) => r.do_not_contact === true)) {
-          blocked.push("do not contact flag is set");
-        }
+        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
       } catch {
-        // DNC read failure is advisory here; the worker enforces it at send.
+        // Contact read failure is advisory here; the worker enforces it at send.
       }
     }
-    if (blocked.length > 0) blockedByRunId.set(plan.originalRunId, blocked);
+    if (email && isEmail) {
+      try {
+        const { data: contactData } = await db
+          .from("contacts")
+          .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
+          .eq("business_id", businessId)
+          .eq("email", email.toLowerCase())
+          .limit(3);
+        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
+      } catch {
+        // Contact read failure is advisory here; the worker enforces it at send.
+      }
+    }
+    if (contactRows.some((r) => r.do_not_contact === true)) {
+      blocked.push("do not contact flag is set");
+    }
+    if (isSms) {
+      const unreachable = contactRows.find(
+        (r) => typeof r.phone_unreachable_at === "string" && r.phone_unreachable_at.length > 0
+      )?.phone_unreachable_at;
+      if (unreachable) blocked.push(`phone unreachable since ${unreachable}`);
+    }
+    if (isEmail) {
+      const unsubscribed = contactRows.find(
+        (r) => typeof r.marketing_unsubscribed_at === "string" && r.marketing_unsubscribed_at.length > 0
+      )?.marketing_unsubscribed_at;
+      if (unsubscribed) blocked.push(`marketing unsubscribed since ${unsubscribed}`);
+    }
+    if (blocked.length > 0) {
+      blockedByPlanKey.set(recoveryDedupeKey(plan.originalRunId, plan.step.index), blocked);
+    }
   }
 
   console.log(`Flow "${flow.name}" (${flow.id}), business ${businessId}`);
@@ -266,24 +422,27 @@ async function main(): Promise<void> {
   }
   console.log("Email unsubscribe is checked by the worker at send time.");
   console.log("");
+  if (stepIndexes.length > 0) {
+    console.log(`Selected step indexes: ${stepIndexes.join(", ")} (only these steps are recovered, one recovery run per step).`);
+  } else {
+    console.log("Recovering every already_booked step, one recovery run per step.");
+  }
 
   if (unmatchedSelectors.length > 0) {
     console.log(`No run found for: ${unmatchedSelectors.join(", ")}`);
   }
   for (const s of skipped) {
-    console.log(`Skipped run ${s.runId}: ${s.reason}.`);
+    console.log(`Skipped run ${s.runId}${s.stepIndex !== undefined ? ` step ${s.stepIndex}` : ""}: ${s.reason}.`);
   }
   if (plans.length === 0) {
     console.log("Nothing to recover.");
-    if (skipped.length === 0 && unmatchedSelectors.length === 0) process.exit(2);
-    return;
+    if (skipped.length === 0 && unmatchedSelectors.length === 0) return 2;
+    return 0;
   }
   for (const plan of plans) {
     console.log(`Contact ${describeRecoveryContact(plan.contact)} (original run ${plan.originalRunId}):`);
-    for (const step of plan.steps) {
-      console.log(`  step ${step.index}: ${step.preview}`);
-    }
-    const blocked = blockedByRunId.get(plan.originalRunId);
+    console.log(`  step ${plan.step.index} (${plan.stepId}): ${plan.step.preview}`);
+    const blocked = blockedByPlanKey.get(recoveryDedupeKey(plan.originalRunId, plan.step.index));
     if (blocked) {
       console.log(`  HELD at send time by the worker: ${blocked.join("; ")}`);
     }
@@ -291,43 +450,110 @@ async function main(): Promise<void> {
 
   if (!apply) {
     console.log("\n[dry-run] Nothing written. Re-run with --apply to create the recovery runs.");
-    return;
+    return 0;
   }
 
   const created: string[] = [];
-  for (const plan of plans) {
-    const original = runs.find((r) => r.id === plan.originalRunId);
-    if (!original) continue;
-    const insert = buildRecoveryRunInsert(plan, original);
-    const { data: createdRows, error: insErr } = await db
-      .from("ai_flow_runs")
-      .insert(insert)
-      .select("id");
-    if (insErr || (createdRows ?? []).length !== 1) {
-      console.error(`Insert failed for original run ${plan.originalRunId}: ${insErr?.message ?? "no row returned"}`);
-      process.exit(1);
+  const applyFailures: Array<{ original_run_id: string; step_index: number; message: string }> = [];
+  const alreadyRecovered: Array<{ original_run_id: string; step_index: number }> = [];
+  let applyExit = 0;
+  try {
+    for (const plan of plans) {
+      const original = runs.find((r) => r.id === plan.originalRunId);
+      if (!original) continue;
+      const insert = buildRecoveryRunInsert(plan, original);
+      const { data: createdRows, error: insErr } = await db
+        .from("ai_flow_runs")
+        .insert(insert)
+        .select("id");
+      if (insErr) {
+        // A duplicate dedupe key means a recovery run for this step already
+        // exists (a previous apply the scan missed, or a race): that step is
+        // already recovered, not a failure, so keep going.
+        if ((insErr as { code?: string }).code === "23505") {
+          alreadyRecovered.push({ original_run_id: plan.originalRunId, step_index: plan.step.index });
+          console.log(
+            `Already recovered: original run ${plan.originalRunId} step ${plan.step.index} (dedupe key exists).`
+          );
+          continue;
+        }
+        applyFailures.push({
+          original_run_id: plan.originalRunId,
+          step_index: plan.step.index,
+          message: insErr.message
+        });
+        console.error(
+          `Insert failed for original run ${plan.originalRunId} step ${plan.step.index}: ${insErr.message}`
+        );
+        applyExit = 1;
+        continue;
+      }
+      if ((createdRows ?? []).length !== 1) {
+        applyFailures.push({
+          original_run_id: plan.originalRunId,
+          step_index: plan.step.index,
+          message: "no row returned"
+        });
+        console.error(
+          `Insert failed for original run ${plan.originalRunId} step ${plan.step.index}: no row returned`
+        );
+        applyExit = 1;
+        continue;
+      }
+      const recoveryRunId = (createdRows as Array<{ id: string }>)[0].id;
+      created.push(recoveryRunId);
+      console.log(
+        `Created recovery run ${recoveryRunId} for original run ${plan.originalRunId} step ${plan.step.index}.`
+      );
+      await recordRecoverySystemLog(db, {
+        businessId,
+        recoveryRunId,
+        originalRunId: plan.originalRunId,
+        flowId,
+        stepIndex: plan.step.index,
+        stepId: plan.stepId
+      });
     }
-    created.push((createdRows as Array<{ id: string }>)[0].id);
-    console.log(`Created recovery run ${(createdRows as Array<{ id: string }>)[0].id} for original run ${plan.originalRunId}.`);
+  } finally {
+    // The ledger row covers partial failures too: what was created, what
+    // was already recovered, and what failed are all in the details.
+    try {
+      await recordOneshotApplied(db, {
+        scriptPath: argv[1] ?? "rerun-skipifbooked-skipped.ts",
+        businessId,
+        details: {
+          flow_id: flowId,
+          flow_name: flow.name,
+          created_runs: created,
+          original_runs: plans.map((p) => p.originalRunId),
+          recovered_steps: plans.map((p) => ({
+            original_run_id: p.originalRunId,
+            step_index: p.step.index
+          })),
+          skipped,
+          unmatched_selectors: unmatchedSelectors,
+          already_recovered: alreadyRecovered,
+          failures: applyFailures
+        }
+      });
+    } catch (e) {
+      console.error(
+        `applied_oneshots ledger insert failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
   }
-  await recordOneshotApplied(db, {
-    scriptPath: process.argv[1] ?? "rerun-skipifbooked-skipped.ts",
-    businessId,
-    details: {
-      flow_id: flowId,
-      flow_name: flow.name,
-      created_runs: created,
-      original_runs: plans.map((p) => p.originalRunId),
-      skipped,
-      unmatched_selectors: unmatchedSelectors
-    }
-  });
   console.log(`\nCreated ${created.length} recovery run(s). The worker claims them within a minute.`);
+  if (applyFailures.length > 0) {
+    console.error(`${applyFailures.length} recovery run(s) failed to create; see above.`);
+  }
+  return applyExit;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-  });
+  main()
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
 }

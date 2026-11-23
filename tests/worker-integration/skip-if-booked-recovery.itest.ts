@@ -10,34 +10,43 @@
  * only the listed steps on a recovery run) is proved by the served worker,
  * not a mock.
  *
- * Telnyx is not configured in the harness, so a send that the worker
- * ATTEMPTS fails the run with "Telnyx messaging is not configured". That
- * failure is the proof the send was attempted: a suppressed step is
- * recorded skipped/already_booked and the run completes done instead.
+ * Telnyx IS configured in the harness: the fake app stands in for the
+ * Telnyx API (the suite points the worker's TELNYX_API_BASE at it), so a
+ * business WITH a business_telnyx_settings profile gets a recorded fake
+ * send. A business with no profile dead-letters at "Telnyx messaging is
+ * not configured", which is the proof the send was attempted: a suppressed
+ * step is recorded skipped/already_booked and the run completes done
+ * instead.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   createFlow,
   enqueueRun,
   getRun,
   getSteps,
+  resumeReplyLikeWebhook,
   seedBusiness,
   seedContact,
   serviceDb,
+  SUPABASE_URL,
   tickWorker
 } from "./harness";
 import { startFakeApp, type FakeApp } from "./fake-app";
 import {
+  parseRecoveryStepIndexes,
   SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
   buildRecoveryRunInsert,
   planSkipIfBookedRecovery,
+  recoveryDedupeKey,
   type RecoverySourceRun,
   type RecoveryStepRow
 } from "@/lib/ai-flows/skip-if-booked-recovery";
+import { main as runRecoveryScriptMain } from "../../scripts/oneshot/rerun-skipifbooked-skipped";
 
 let fakeApp: FakeApp;
 let db: SupabaseClient;
@@ -53,7 +62,74 @@ afterAll(async () => {
 
 beforeEach(() => {
   fakeApp.clearScript();
+  fakeApp.telnyxSends.length = 0;
 });
+
+/** Business texting number and owner cell for the Telnyx profile. */
+const BUSINESS_DID = "+16028053377";
+const OWNER_CELL = "+16026951142";
+
+async function seedTelnyx(businessId: string): Promise<void> {
+  const { error } = await db.from("business_telnyx_settings").insert({
+    business_id: businessId,
+    telnyx_messaging_profile_id: "itest-profile",
+    telnyx_sms_from_e164: BUSINESS_DID,
+    forward_to_e164: OWNER_CELL
+  });
+  if (error) throw new Error(`telnyx settings: ${error.message}`);
+}
+
+/**
+ * Call the one-shot script's main() against the local stack: the script
+ * reads its env the same way the CLI does, so point it at the itest
+ * Supabase URL and service key for the duration of the call.
+ */
+async function runRecoveryScript(args: string[]): Promise<number> {
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.NEXT_PUBLIC_SUPABASE_URL = SUPABASE_URL;
+  process.env.SUPABASE_SERVICE_ROLE_KEY =
+    process.env.ITEST_SERVICE_ROLE_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
+  try {
+    return await runRecoveryScriptMain(["node", "rerun-skipifbooked-skipped.ts", ...args]);
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+  }
+}
+
+/**
+ * Days of week (0=Sun..6=Sat) except today and tomorrow in America/Phoenix,
+ * so a flow window on those days is closed right now and stays closed past
+ * a midnight boundary during the test.
+ */
+function closedDaysOfWeek(): number[] {
+  const name = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Phoenix",
+    weekday: "short"
+  }).format(new Date());
+  const today = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(name);
+  const out: number[] = [];
+  for (let i = 2; i <= 6; i += 1) out.push((today + i) % 7);
+  return out;
+}
+
+/** Dedupe keys of the steps that already have a recovery run, like the script builds them. */
+function recoveredKeys(runs: RecoverySourceRun[]): Set<string> {
+  const keys = new Set<string>();
+  for (const r of runs) {
+    const vars = (r.context as { vars?: Record<string, unknown> } | null)?.vars;
+    const forId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+    if (vars?.[SKIP_IF_BOOKED_RECOVERY_VAR] === "1" && typeof forId === "string") {
+      for (const index of parseRecoveryStepIndexes(vars) ?? []) {
+        keys.add(recoveryDedupeKey(forId, index));
+      }
+    }
+  }
+  return keys;
+}
 
 function twoTextFlow(options?: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -131,7 +207,7 @@ describe("already_booked recovery against the real worker", () => {
     // The script's own reads, against the real tables.
     const { data: runRows, error: runsErr } = await db
       .from("ai_flow_runs")
-      .select("id,flow_id,business_id,status,context")
+      .select("id,flow_id,business_id,status,current_step,context")
       .eq("flow_id", flowId)
       .order("created_at", { ascending: false });
     expect(runsErr).toBeNull();
@@ -146,23 +222,27 @@ describe("already_booked recovery against the real worker", () => {
       [runId, (stepData ?? []) as RecoveryStepRow[]]
     ]);
 
-    // The planner names both skipped steps for this contact.
+    // The planner names both skipped steps for this contact, one plan each.
     const planned = planSkipIfBookedRecovery({
       flowId,
       runs,
       stepRowsByRunId,
       contacts: [leadPhone],
-      alreadyRecoveredRunIds: new Set(),
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: [
+        { id: "s_first", type: "send_sms" },
+        { id: "s_second", type: "send_sms" }
+      ],
       stepPreview: (_f, index, type) => `${type} #${index}`
     });
-    expect(planned.plans).toHaveLength(1);
-    expect(planned.plans[0].steps.map((s) => s.index)).toEqual([0, 1]);
+    expect(planned.plans).toHaveLength(2);
+    expect(planned.plans.map((p) => p.step.index)).toEqual([0, 1]);
 
     // Replay ONLY the second step, to prove the worker honors the list.
-    const partialPlan = { ...planned.plans[0], steps: planned.plans[0].steps.slice(1) };
+    const secondPlan = planned.plans[1];
     const original = runs.find((r) => r.id === runId);
     expect(original).toBeDefined();
-    const insert = buildRecoveryRunInsert(partialPlan, original!);
+    const insert = buildRecoveryRunInsert(secondPlan, original!);
     const { data: created, error: insErr } = await db
       .from("ai_flow_runs")
       .insert(insert)
@@ -184,31 +264,421 @@ describe("already_booked recovery against the real worker", () => {
     const recoveryRun = await getRun(db, recoveryRunId);
     expect(recoveryRun.last_error).toContain("Telnyx messaging is not configured");
 
-    // The recovery run carries the marker, so a second planning pass finds
-    // the original run already recovered and plans nothing.
+    // The recovery run carries the marker, so a second planning pass plans
+    // only the step with no recovery run yet (step 0) and reports step 1 as
+    // already recovered.
     const { data: rerunRows } = await db
       .from("ai_flow_runs")
-      .select("id,flow_id,business_id,status,context")
+      .select("id,flow_id,business_id,status,current_step,context")
       .eq("flow_id", flowId)
       .order("created_at", { ascending: false });
     const rerunRuns = (rerunRows ?? []) as RecoverySourceRun[];
-    const alreadyRecovered = new Set<string>();
-    for (const r of rerunRuns) {
-      const vars = (r.context as { vars?: Record<string, unknown> } | null)?.vars;
-      if (vars?.[SKIP_IF_BOOKED_RECOVERY_VAR] === "1" && typeof vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string") {
-        alreadyRecovered.add(vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string);
-      }
-    }
-    expect(alreadyRecovered.has(runId)).toBe(true);
     const secondPass = planSkipIfBookedRecovery({
       flowId,
       runs: rerunRuns,
       stepRowsByRunId,
       contacts: [leadPhone],
-      alreadyRecoveredRunIds: alreadyRecovered,
+      alreadyRecoveredKeys: recoveredKeys(rerunRuns),
+      currentSteps: [
+        { id: "s_first", type: "send_sms" },
+        { id: "s_second", type: "send_sms" }
+      ],
       stepPreview: (_f, index, type) => `${type} #${index}`
     });
-    expect(secondPass.plans).toEqual([]);
-    expect(secondPass.skipped).toContainEqual({ runId, reason: "already_recovered" });
+    expect(secondPass.plans.map((p) => p.step.index)).toEqual([0]);
+    expect(secondPass.skipped).toContainEqual({
+      runId,
+      reason: "already_recovered",
+      stepIndex: 1
+    });
+  });
+
+  it("refuses a recovery run whose step was renamed after planning", async () => {
+    const leadPhone = "+17805550117";
+    const { flowId, runId } = await seedBookedRun("SkipIfBooked Renamed Step", leadPhone);
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    const { data: runRows } = await db
+      .from("ai_flow_runs")
+      .select("id,flow_id,business_id,status,current_step,context")
+      .eq("flow_id", flowId);
+    const runs = (runRows ?? []) as RecoverySourceRun[];
+    const { data: stepData } = await db
+      .from("ai_flow_run_steps")
+      .select("run_id,step_index,step_type,status,result")
+      .eq("run_id", runId)
+      .eq("status", "skipped");
+    const planned = planSkipIfBookedRecovery({
+      flowId,
+      runs,
+      stepRowsByRunId: new Map([[runId, (stepData ?? []) as RecoveryStepRow[]]]),
+      contacts: [leadPhone],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: [
+        { id: "s_first", type: "send_sms" },
+        { id: "s_second", type: "send_sms" }
+      ],
+      stepPreview: (_f, index, type) => `${type} #${index}`
+    });
+    expect(planned.plans.map((p) => p.step.index)).toEqual([0, 1]);
+    const original = runs.find((r) => r.id === runId);
+    const insert = buildRecoveryRunInsert(planned.plans[1], original!);
+    const { data: created, error: insErr } = await db
+      .from("ai_flow_runs")
+      .insert(insert)
+      .select("id")
+      .single();
+    expect(insErr).toBeNull();
+    const recoveryRunId = (created as { id: string }).id;
+
+    // Rename the step in the live definition before the worker ticks.
+    const { data: flowRow } = await db
+      .from("ai_flows")
+      .select("definition")
+      .eq("id", flowId)
+      .single();
+    const definition = (flowRow as { definition: Record<string, unknown> }).definition;
+    const steps = definition.steps as Array<Record<string, unknown>>;
+    steps[1].id = "s_second_renamed";
+    const { error: updErr } = await db
+      .from("ai_flows")
+      .update({ definition })
+      .eq("id", flowId);
+    expect(updErr).toBeNull();
+
+    await tickWorker();
+
+    const recoveryRun = await getRun(db, recoveryRunId);
+    expect(recoveryRun.status).toBe("canceled");
+    expect(recoveryRun.last_error).toContain("changed since the recovery was planned");
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+  });
+});
+
+describe("already_booked recovery from a parked original, via the script", () => {
+  function parkedFlow(): Record<string, unknown> {
+    return {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      steps: [
+        { id: "s_greet", type: "send_sms", to: "{{vars.lead_phone}}", body: "Black Friday deal one" },
+        { id: "w_reply", type: "wait_for_reply", saveAs: "reply", phoneVar: "lead_phone", timeoutMinutes: 30 },
+        {
+          id: "b_reply",
+          type: "branch",
+          branches: [
+            {
+              id: "yes",
+              condition: { var: "reply", contains: "yes" },
+              steps: [
+                { id: "s_yes", type: "send_sms", to: "{{vars.lead_phone}}", body: "Great, see you Friday" }
+              ]
+            }
+          ],
+          else: [
+            { id: "s_else", type: "send_sms", to: "{{vars.lead_phone}}", body: "No worries, let us know" }
+          ]
+        },
+        { id: "s_close", type: "send_sms", to: "{{vars.lead_phone}}", body: "Black Friday deal two" }
+      ]
+    };
+  }
+
+  it("replays only the first send while the original waits, and the wait still catches the reply", async () => {
+    const leadPhone = "+17805550114";
+    const businessId = await seedBusiness(db, "SkipIfBooked Parked Original");
+    await seedTelnyx(db, businessId);
+    await seedContact(db, businessId, leadPhone);
+    const flowId = await createFlow(db, businessId, parkedFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "parked@example.com", lead_name: "Parked Lead" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+
+    // Original: the greeting skipped already_booked, parked awaiting_reply at the wait.
+    const parked = await getRun(db, runId);
+    expect(parked.status).toBe("awaiting_reply");
+    expect(parked.current_step).toBe(1);
+    expect(parked.context.waiting_reply).toMatchObject({ from: leadPhone });
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(1);
+
+    // The script recovers only step 0 of the parked run.
+    const code = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "0",
+      "--apply"
+    ]);
+    expect(code).toBe(0);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("id,context,dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect(recoveryRows).toHaveLength(1);
+    const recoveryRunId = (recoveryRows as Array<{ id: string }>)[0].id;
+    expect((recoveryRows as Array<{ dedupe_key: string }>)[0].dedupe_key).toBe(
+      `skipifbooked-recovery:${runId}:0`
+    );
+    const recoveryContext = (recoveryRows as Array<{ context: Record<string, unknown> }>)[0].context;
+    expect(Object.keys(recoveryContext).sort()).toEqual(["trigger", "vars"]);
+    const recoveryVars = recoveryContext.vars as Record<string, unknown>;
+    expect(recoveryVars[SKIP_IF_BOOKED_RECOVERY_VAR]).toBe("1");
+    expect(recoveryVars.__skip_if_booked_recovery_steps).toBe("0");
+    expect(recoveryVars[SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR]).toBe(JSON.stringify({ 0: "s_greet" }));
+    expect(recoveryVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR]).toBe(runId);
+    expect(recoveryVars.__booking_precheck_booked).toBeUndefined();
+    expect(recoveryVars.__resume_step_id).toBeUndefined();
+
+    // Audit: one system_logs event and one ledger row for the apply.
+    const { data: logRows } = await db
+      .from("system_logs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("event", "skip_if_booked_recovery_run_created");
+    expect(logRows).toHaveLength(1);
+    const { data: ledgerRows } = await db
+      .from("applied_oneshots")
+      .select("id,details")
+      .eq("business_id", businessId);
+    expect(ledgerRows).toHaveLength(1);
+    expect(
+      ((ledgerRows as Array<{ details: Record<string, unknown> }>)[0].details.created_runs as string[])
+    ).toEqual([recoveryRunId]);
+
+    await tickWorker();
+
+    // The recovery run sent only the greeting, never called the precheck.
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === recoveryRunId)).toHaveLength(0);
+    expect(
+      fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone && s.body.text?.includes("Black Friday deal one"))
+    ).toHaveLength(1);
+    const recoveryRun = await getRun(db, recoveryRunId);
+    expect(recoveryRun.status).toBe("done");
+    const recoverySteps = await getSteps(db, recoveryRunId);
+    expect(recoverySteps.find((s) => s.step_index === 0)?.status).toBe("done");
+    for (const index of [1, 2, 3, 4, 5]) {
+      const step = recoverySteps.find((s) => s.step_index === index);
+      expect(step?.status).toBe("skipped");
+      expect((step?.result as { skipped?: string })?.skipped).toBe("recovery_not_included");
+    }
+
+    // The original is still parked, untouched, its wait still armed.
+    const stillParked = await getRun(db, runId);
+    expect(stillParked.status).toBe("awaiting_reply");
+    expect(stillParked.context.waiting_reply).toMatchObject({ from: leadPhone });
+
+    // The lead replies: only the original run resumes, its wait catches it.
+    const resumed = await resumeReplyLikeWebhook(db, businessId, leadPhone, "yes please");
+    expect(resumed).toEqual([runId]);
+    await tickWorker();
+    const done = await getRun(db, runId);
+    expect(done.status).toBe("done");
+    expect(done.context.vars?.reply).toBe("yes please");
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(1);
+    const steps = await getSteps(db, runId);
+    // The yes arm was taken, then suppressed by the booked marker that still
+    // rides the original run; the else arm was never taken; the close send
+    // is suppressed the same way. Nothing else went out to the lead.
+    expect(steps.find((s) => s.step_index === 3)?.status).toBe("skipped");
+    expect((steps.find((s) => s.step_index === 3)?.result as { skipped?: string })?.skipped).toBe(
+      "already_booked"
+    );
+    expect(steps.find((s) => s.step_index === 4)?.status).toBe("skipped");
+    expect((steps.find((s) => s.step_index === 4)?.result as { skipped?: string })?.skipped).toBe(
+      "branch_not_taken"
+    );
+    expect(steps.find((s) => s.step_index === 5)?.status).toBe("skipped");
+    expect((steps.find((s) => s.step_index === 5)?.result as { skipped?: string })?.skipped).toBe(
+      "already_booked"
+    );
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(1);
+  });
+
+  it("holds an opted-out contact: the dry run flags it and the worker skips the send", async () => {
+    const leadPhone = "+17805550115";
+    const businessId = await seedBusiness(db, "SkipIfBooked Opted Out Recovery");
+    await seedTelnyx(db, businessId);
+    await seedContact(db, businessId, leadPhone, {
+      do_not_contact: true,
+      phone_unreachable_at: new Date().toISOString()
+    });
+    const flowId = await createFlow(db, businessId, twoTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "opted@example.com", lead_name: "Opted Out" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // Dry run flags the hold before anything is written.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    try {
+      const dryCode = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId]);
+      expect(dryCode).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logs.some((l) => l.includes("HELD at send time"))).toBe(true);
+    expect(logs.some((l) => l.includes("do not contact flag is set"))).toBe(true);
+    expect(logs.some((l) => l.includes("phone unreachable since"))).toBe(true);
+
+    // Apply: both recovery runs are created, but the worker holds both sends.
+    const code = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId, "--apply"]);
+    expect(code).toBe(0);
+    await tickWorker();
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+    const { data: recoveryRows } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recoveryRows).toHaveLength(2);
+    for (const row of recoveryRows as Array<{ id: string }>) {
+      expect((await getRun(db, row.id)).status).toBe("done");
+      const steps = await getSteps(db, row.id);
+      const sent = steps.filter((s) => s.status === "done");
+      expect(sent).toHaveLength(0);
+      expect(
+        steps
+          .filter((s) => (s.result as { skipped?: string } | null)?.skipped === "do_not_contact")
+          .map((s) => s.step_index)
+      ).toHaveLength(1);
+    }
+  });
+
+  it("flags a marketing-unsubscribed email step in the dry run", async () => {
+    const leadEmail = "unsub@example.com";
+    const leadPhone = "+17805550118";
+    const businessId = await seedBusiness(db, "SkipIfBooked Email Unsub");
+    await seedContact(db, businessId, leadPhone, {
+      email: leadEmail,
+      marketing_unsubscribed_at: new Date().toISOString()
+    });
+    const flowId = await createFlow(db, businessId, {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      steps: [
+        { id: "s_mail", type: "send_email", to: "{{vars.lead_email}}", subject: "Black Friday deal", body: "Deal inside" }
+      ]
+    });
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: leadEmail, lead_name: "Unsub Lead" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    const steps = await getSteps(db, runId);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]?.status).toBe("skipped");
+    expect((steps[0]?.result as { skipped?: string })?.skipped).toBe("already_booked");
+
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    try {
+      const dryCode = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId]);
+      expect(dryCode).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logs.some((l) => l.includes("HELD at send time"))).toBe(true);
+    expect(logs.some((l) => l.includes("marketing unsubscribed since"))).toBe(true);
+  });
+
+  it("defers the recovered send outside the flow window", async () => {
+    const leadPhone = "+17805550116";
+    const businessId = await seedBusiness(db, "SkipIfBooked Window");
+    await seedTelnyx(db, businessId);
+    await seedContact(db, businessId, leadPhone);
+    const flowId = await createFlow(db, businessId, twoTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "window@example.com", lead_name: "Window Lead" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // Add a business-hours window that is closed today and tomorrow.
+    const { data: flowRow } = await db
+      .from("ai_flows")
+      .select("definition")
+      .eq("id", flowId)
+      .single();
+    const definition = (flowRow as { definition: Record<string, unknown> }).definition;
+    const updated = {
+      ...definition,
+      timeWindow: {
+        timezone: "America/Phoenix",
+        start: "09:00",
+        end: "17:00",
+        daysOfWeek: closedDaysOfWeek()
+      }
+    };
+    const { error: updErr } = await db.from("ai_flows").update({ definition: updated }).eq("id", flowId);
+    expect(updErr).toBeNull();
+
+    const code = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId, "--apply"]);
+    expect(code).toBe(0);
+    await tickWorker();
+
+    // Both recovery runs are parked by the window, nothing sent.
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(0);
+    const { data: recoveryRows } = await db
+      .from("ai_flow_runs")
+      .select("id,status,current_step,earliest_claim_at")
+      .eq("flow_id", flowId)
+      .neq("id", runId)
+      .order("created_at");
+    expect(recoveryRows).toHaveLength(2);
+    for (const row of recoveryRows as Array<{
+      id: string;
+      status: string;
+      earliest_claim_at: string | null;
+    }>) {
+      expect(row.status).toBe("queued");
+      expect(row.earliest_claim_at).not.toBeNull();
+      expect(new Date(row.earliest_claim_at!).getTime()).toBeGreaterThan(Date.now());
+      const steps = await getSteps(db, row.id);
+      const pending = steps.filter((s) => s.status === "pending");
+      expect(pending).toHaveLength(1);
+      expect((pending[0].result as { reason?: string })?.reason).toBe("flow_time_window");
+    }
+
+    // A second apply plans nothing: both steps already have recovery runs.
+    const again = await runRecoveryScript(["--flow-id", flowId, "--run-id", runId, "--apply"]);
+    expect(again).toBe(0);
+    const { data: afterRows } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(afterRows).toHaveLength(2);
   });
 });
