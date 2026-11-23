@@ -222,6 +222,13 @@ export type ResolvedTargets = {
    */
   phones: string[];
   smsUrgentEnabled: boolean;
+  /**
+   * Owner preference: text the owner when a contact opts out (STOP). False
+   * silences only the SMS leg of a do_not_contact alert; the email and
+   * dashboard legs still fire. Defaults to true: rows read before the
+   * 20261123221055 migration keep texting.
+   */
+  optOutSmsAlerts: boolean;
   /** WhatsApp channel toggle (delivery still requires a connected integration). */
   whatsappUrgentEnabled: boolean;
   /**
@@ -335,6 +342,7 @@ export async function resolveNotificationTargets(
   let storedAlertEmail: unknown = null;
   let prefsPhone: string | null = null;
   let smsUrgent = true;
+  let optOutSmsAlerts = true;
   let whatsappUrgent = true;
   // Reroute preference defaults OFF (fail toward delivering on both
   // channels), unlike the channel toggles above which fail toward on.
@@ -377,6 +385,9 @@ export async function resolveNotificationTargets(
       });
     }
     smsUrgent = prefs.sms_urgent;
+    // ?? true: rows read before the 20261123221055 migration keep texting
+    // the owner about opt-outs.
+    optOutSmsAlerts = prefs.opt_out_sms_alerts ?? true;
     // ?? true: rows read before the 20260811210000 migration keep the
     // channel on (delivery still requires a connected integration).
     whatsappUrgent = prefs.whatsapp_urgent ?? true;
@@ -506,6 +517,7 @@ export async function resolveNotificationTargets(
     phone: phones[0] ?? null,
     routing,
     smsUrgentEnabled: smsUrgent,
+    optOutSmsAlerts,
     whatsappUrgentEnabled: whatsappUrgent,
     whatsappReplacesSms,
     whatsappDeliverable,
@@ -987,6 +999,22 @@ export async function dispatchUrgentNotification(
         kind,
         { ...payload, recipient: targets.phone },
         targets.unsubscribed ? "unsubscribed" : "sms_urgent_disabled"
+      )
+    );
+  } else if (kind === "do_not_contact" && targets.optOutSmsAlerts === false) {
+    // The owner turned off opt-out texts: silence only this leg, before the
+    // push and WhatsApp reroute below, so neither substitutes for the text.
+    // The email and dashboard legs above already fired, and the push,
+    // WhatsApp, Slack, Telegram and Teams legs below are untouched.
+    results.push(
+      await recordRow(
+        input.businessId,
+        "sms",
+        "skipped",
+        summary,
+        kind,
+        { ...payload, recipient: targets.phone },
+        "opt_out_sms_alerts_disabled"
       )
     );
   } else if (

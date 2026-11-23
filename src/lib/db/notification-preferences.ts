@@ -82,6 +82,14 @@ export type NotificationPreferencesRow = {
    */
   unassigned_booking_alerts?: boolean;
   /**
+   * ON by default: text the owner when a contact opts out (STOP). False
+   * silences only the SMS leg of the do_not_contact alert; the email and
+   * dashboard legs still fire, and opt-outs still list in the daily and
+   * weekly summary. Optional on the type for rows read before
+   * 20261123221055.
+   */
+  opt_out_sms_alerts?: boolean;
+  /**
    * Who hears about a confirmed booking: the owner (default, and the only
    * behavior before 20260822180406), the employees, or both. The owner half
    * is the alert that already existed; the employee half is an SMS.
@@ -217,6 +225,7 @@ export type NotificationPreferencesUpdate = Partial<
     | "aiflow_failure_alerts"
     | "customer_reply_alerts"
     | "unassigned_booking_alerts"
+    | "opt_out_sms_alerts"
     | "booking_alert_audience"
     | "booking_alert_member_ids"
     | "category_leads"
@@ -267,6 +276,7 @@ const UPDATABLE_PREFERENCE_KEYS: Record<keyof Required<NotificationPreferencesUp
   aiflow_failure_alerts: true,
   customer_reply_alerts: true,
   unassigned_booking_alerts: true,
+  opt_out_sms_alerts: true,
   booking_alert_audience: true,
   booking_alert_member_ids: true,
   category_leads: true,
@@ -308,6 +318,7 @@ const defaults: Omit<NotificationPreferencesRow, "business_id" | "updated_at"> =
   aiflow_failure_alerts: false,
   customer_reply_alerts: false,
   unassigned_booking_alerts: true,
+  opt_out_sms_alerts: true,
   booking_alert_audience: "owner",
   booking_alert_member_ids: null,
   category_leads: true,
@@ -442,7 +453,8 @@ export async function updateNotificationPreferences(
       patch.image_limit_alerts === true ||
       patch.aiflow_failure_alerts === true ||
       patch.customer_reply_alerts === true ||
-      patch.unassigned_booking_alerts === true);
+      patch.unassigned_booking_alerts === true ||
+      patch.opt_out_sms_alerts === true);
   if (reSubscribed) {
     update.unsubscribed_at = null;
   }
