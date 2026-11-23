@@ -290,7 +290,17 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
-  it("matches a name with a curly apostrophe (O’Brien)", () => {
+  it("matches a straight apostrophe in the name against a curly one in the message (O’Brien)", () => {
+    // NCPO round 7: the round-6 test had curly apostrophes in both
+    // the name and the message, so it passed on 6433df5f and did not
+    // test the bug. The name here uses a straight apostrophe and the
+    // message a curly one, plus an accented given name.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, O’Brien here.")]), {
+        businessName: "Seán O'Brien"
+      })
+    ).toEqual([]);
+    // Curly in both still matches.
     expect(
       findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, O’Brien here.")]), {
         businessName: "O’Brien"
@@ -302,6 +312,36 @@ describe("findSenderIdentityWarnings", () => {
     expect(
       findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, Mary Jane here.")]), {
         businessName: "Mary-Jane"
+      })
+    ).toEqual([]);
+  });
+
+  it("does not identify RE/MAX from the word max alone", () => {
+    // NCPO round 7: the hyphen/slash split turned RE/MAX into the
+    // tokens re and max, so "max 2 offers per person" wrongly counted
+    // as identification. A multi-part word only matches when all its
+    // parts appear consecutively in the message.
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "We have max 2 offers per person.")]),
+        { businessName: "RE/MAX" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("does not identify Five-Star Roofing from the word five alone", () => {
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "We will be there in five minutes.")]),
+        { businessName: "Five-Star Roofing" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("matches Smith from Smith’s", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, Smith’s here.")]), {
+        businessName: "Smith"
       })
     ).toEqual([]);
   });

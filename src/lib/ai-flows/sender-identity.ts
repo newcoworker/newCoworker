@@ -188,20 +188,46 @@ function nameTokens(s: string): string[] {
 }
 
 function mentionsName(text: string, name: string | null | undefined): boolean {
-  // Any distinctive word of the name counts: "Hi, this is Brian"
-  // identifies the sender when the owner is Brian Lane, and "Hi from
-  // Acme" does when the business is Acme Dental. Matched on whole tokens,
-  // so "Lane" never matches inside "plane". A one- or two-letter word
-  // matches inside unrelated words ("Al" in "also"), so short words never
-  // count as identification. Stop words are dropped first, so "New" in
-  // "New Day Dental" never identifies a message that merely says "new",
-  // and "Inc." alone never identifies "Acme, Inc.".
-  const words = nameTokens(name ?? "").filter(
-    (word) => word.length >= 3 && !NAME_STOP_WORDS.has(word)
-  );
-  if (words.length === 0) return false;
-  const textTokens = new Set(nameTokens(text));
-  return words.some((word) => textTokens.has(word));
+  // A name is matched word by word, where each whitespace-separated word
+  // is a group of parts ("re/max" becomes [re, max], "mary-jane" becomes
+  // [mary, jane]). A one-part word matches on its token, as before: "Hi
+  // from Acme" identifies the sender when the business is Acme Dental.
+  // A multi-part word matches only when ALL its parts appear consecutively
+  // in the message tokens, so "RE/MAX" is no longer identified by a
+  // message that merely says "max", and "Five-Star Roofing" is no longer
+  // identified by one that merely says "five". Matched on whole tokens,
+  // so "Lane" never matches inside "plane". The 3-character and stop-word
+  // filters apply to the whole word (the parts joined), so "J.R." stays
+  // dropped and "Inc." stays a stop word: "New" in "New Day Dental" never
+  // identifies a message that merely says "new", and "Inc." alone never
+  // identifies "Acme, Inc.". A one- or two-letter word matches inside
+  // unrelated words ("Al" in "also"), so short words never count as
+  // identification.
+  const groups = (name ?? "")
+    .split(/\s+/u)
+    .map((word) => nameTokens(word))
+    .filter((parts) => parts.length > 0)
+    .filter((parts) => {
+      const joined = parts.join("");
+      return joined.length >= 3 && !NAME_STOP_WORDS.has(joined);
+    });
+  if (groups.length === 0) return false;
+  const textTokens = nameTokens(text);
+  const textSet = new Set(textTokens);
+  return groups.some((parts) => {
+    if (parts.length === 1) return textSet.has(parts[0]);
+    for (let i = 0; i + parts.length <= textTokens.length; i++) {
+      let consecutive = true;
+      for (let j = 0; j < parts.length; j++) {
+        if (textTokens[i + j] !== parts[j]) {
+          consecutive = false;
+          break;
+        }
+      }
+      if (consecutive) return true;
+    }
+    return false;
+  });
 }
 
 function hasIdentityVar(text: string): boolean {
