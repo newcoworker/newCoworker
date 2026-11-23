@@ -339,25 +339,31 @@ export function emailTriggerScope(
   }
 ): TriggerScope {
   const contextBlock = (msg.threadContext ?? "").trim().slice(0, EMAIL_THREAD_CONTEXT_MAX);
-  // The whole window must fit buildClassifyPrompt's 4000-char tail clip:
-  // the context sits FIRST, oldest first, and the body slice shrinks to
-  // pay for it AND for the reply markers, so the newest message stays at
-  // the END of windowText and the clip keeps the context, the newest
-  // subject and the start of the body. Budgeting against 6000 used to
-  // drop the prepended context and the subject under the clip on a long
-  // message. Order: context first, then newest subject and start of
-  // body, markers last. The markers go last, after the body slice, so a
-  // long message cannot truncate them away.
+  // The classify-facing windowText must fit buildClassifyPrompt's
+  // 4000-char tail clip: the context sits FIRST, oldest first, and the
+  // body slice shrinks to pay for it AND for the reply markers, so the
+  // newest message stays at the END of windowText and the clip keeps the
+  // context, the newest subject and the start of the body. Budgeting
+  // against 6000 used to drop the prepended context and the subject under
+  // the clip on a long message. Order: context first, then newest subject
+  // and start of body, markers last. The markers go last, after the body
+  // slice, so a long message cannot truncate them away. The 4000 budget
+  // applies ONLY to windowText: newestText and url keep the newest
+  // message at the full 6000-char window max, so a keyword or link past
+  // 4000 chars still matches a condition.
   const markerSuffix =
     (msg.weRepliedOnThread ? `\n\n${EMAIL_THREAD_REPLY_MARKER}` : "") +
     (msg.outreachReply ? `\n\n${OUTREACH_REPLY_MARKER}` : "");
+  // The newest message on its own, at the full window max: conditions
+  // and url read this, not the classify slice below.
+  const newestWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, EMAIL_WINDOW_TEXT_MAX);
   const bodyBudget = Math.max(
     0,
     EMAIL_CLASSIFY_WINDOW_MAX -
       (contextBlock ? contextBlock.length + 2 : 0) -
       markerSuffix.length
   );
-  const bodyWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, bodyBudget);
+  const bodyWindow = newestWindow.slice(0, bodyBudget);
   const windowText = contextBlock
     ? `${contextBlock}\n\n${bodyWindow}${markerSuffix}`
     : `${bodyWindow}${markerSuffix}`;
@@ -376,8 +382,10 @@ export function emailTriggerScope(
     // block or the reply markers: trigger conditions test against this, so
     // a keyword in an older message, or in the relationship hint, can never
     // satisfy a condition the new mail does not. Same newest-only rule as
-    // `url` below.
-    newestText: bodyWindow,
+    // `url` below. Capped at EMAIL_WINDOW_TEXT_MAX, not the 4000-char
+    // classify budget: the classify clip must not shrink what conditions
+    // can match.
+    newestText: newestWindow,
     // Also a plain key, so a step can branch on it without parsing text.
     thread_has_our_reply: threadHasOurReply ? "yes" : "no",
     // The prospect, split so a send step can use them: `to` takes one address
@@ -385,8 +393,10 @@ export function emailTriggerScope(
     others_to: others[0] ?? "",
     others_cc: others.slice(1).join(", "),
     // The URL in the NEWEST message only: a link in the prior-thread context
-    // must not satisfy a has_url condition the new mail does not.
-    url: firstUrlInText(bodyWindow),
+    // must not satisfy a has_url condition the new mail does not. Read from
+    // the full 6000-char newest window, not the classify slice, so a link
+    // past 4000 chars stays intact.
+    url: firstUrlInText(newestWindow),
     from: msg.fromEmail,
     subject: msg.subject.slice(0, 300),
     message_id: msg.id,

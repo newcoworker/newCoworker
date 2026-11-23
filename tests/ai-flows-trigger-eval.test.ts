@@ -1154,6 +1154,60 @@ describe("emailTriggerScope: prior thread context", () => {
     ).toBe(false);
   });
 
+  it("keeps newestText and url at the 6000-char window max, even with heavy thread history", () => {
+    // Loupe, PR #2298 round 6: the round-4 fix budgeted the whole window
+    // against the 4000-char classify clip, so bodyWindow (and therefore
+    // newestText and url) shrank from 6000 for every email flow, and the
+    // cutoff moved with how much thread history was found. The 4000 budget
+    // applies only to the classify-facing windowText; conditions and url
+    // read the newest message at EMAIL_WINDOW_TEXT_MAX.
+    const context = buildEmailThreadContext(
+      [
+        { from: "luis@agency.example.com", snippet: "Sending the playbook. ".repeat(10) },
+        { from: "luis@agency.example.com", snippet: "Here is the pricing sheet. ".repeat(8) },
+        { from: "luis@agency.example.com", snippet: "Let me know what you think. ".repeat(7) },
+        { from: "luis@agency.example.com", snippet: "Following up again. ".repeat(9) }
+      ],
+      "Luis Casas is an existing contact."
+    );
+    const scope = emailTriggerScope({
+      ...base,
+      threadContext: context,
+      bodyText:
+        "x".repeat(4500) +
+        "\nThe keyword is PRICING-KEYWORD and the link is https://example.com/deep-link"
+    });
+    // The keyword and the link sit beyond 4000 chars into the newest
+    // message, past the classify budget, but inside the 6000-char window.
+    expect(scope.newestText).toContain("PRICING-KEYWORD");
+    expect(scope.url).toBe("https://example.com/deep-link");
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "contains", value: "PRICING-KEYWORD" }],
+        scope.windowText,
+        "luis@agency.example.com",
+        undefined,
+        undefined,
+        scope.newestText
+      )
+    ).toBe(true);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "has_url" }],
+        scope.windowText,
+        "luis@agency.example.com",
+        undefined,
+        undefined,
+        scope.newestText
+      )
+    ).toBe(true);
+    // The classify-facing window is still capped at 4000: the keyword and
+    // the link are NOT in windowText.
+    expect(scope.windowText.length).toBeLessThanOrEqual(4000);
+    expect(scope.windowText).not.toContain("PRICING-KEYWORD");
+    expect(scope.windowText).not.toContain("https://example.com/deep-link");
+  });
+
   it("omits thread_context when there is no context", () => {
     const scope = emailTriggerScope({ ...base });
     expect("thread_context" in scope).toBe(false);
