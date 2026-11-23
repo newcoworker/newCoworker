@@ -25,6 +25,7 @@ import {
 } from "@/lib/knowledge-tools/identity-sections";
 import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
 import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
+import type { PolicyExtractResult } from "@/lib/knowledge-contradictions/policy";
 import {
   resolveConflict,
   revertConflictResolution
@@ -121,7 +122,7 @@ describe("KYP pricing contradiction, end to end", () => {
       }),
       dispatch,
       scheduleVault,
-      extractPolicies: vi.fn(async () => ({ ok: true, facts: [] })),
+      extractPolicies: vi.fn(async (): Promise<PolicyExtractResult> => ({ ok: true, facts: [] })),
       now: () => new Date("2026-11-20T15:00:00Z")
     };
 

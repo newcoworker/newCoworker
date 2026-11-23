@@ -24,7 +24,7 @@
  */
 
 /** Where one extracted fact was found. */
-type FactSourceKind =
+export type FactSourceKind =
   | "identity"
   | "soul"
   | "memory"
