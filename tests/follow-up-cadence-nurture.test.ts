@@ -749,6 +749,55 @@ describe("classifyCadenceReply", () => {
     ["remove my number", "not_interested"],
     ["delete my number", "not_interested"],
     ["Deja de escribirme", "not_interested"],
+    // Round 7: bare "stop" moves ahead of the keep-going check, so a
+    // time word after it ("stop now") no longer rescues it. Leading
+    // ok / enough / "im done" / just, and "stop all (messages|texts)".
+    ["stop now", "not_interested"],
+    ["STOP NOW", "not_interested"],
+    ["stop all messages", "not_interested"],
+    ["stop all texts", "not_interested"],
+    ["ok stop", "not_interested"],
+    ["just stop", "not_interested"],
+    ["enough stop", "not_interested"],
+    ["I'm done, stop", "not_interested"],
+    // Round 7: with a greeting in front ("Hi, stop please") the bare
+    // "stop" is caught by findRefusal on the greeting-stripped body,
+    // not by hasOptOut, so these rows pin that path and its line.
+    ["Hi, stop please", "not_interested"],
+    ["Hi, stop it", "not_interested"],
+    // Round 7: "stop <verb>" with no object is an opt-out. With
+    // someone else's object it is not about us ("stop texting my
+    // wife" stays other), so the rest after the verb must be empty
+    // or polite words.
+    ["stop texting", "not_interested"],
+    ["please stop texting", "not_interested"],
+    ["stop messaging", "not_interested"],
+    ["stop contacting", "not_interested"],
+    ["enough, stop texting", "not_interested"],
+    ["Don't message me again", "not_interested"],
+    ["Dont email me", "not_interested"],
+    // Round 7: "opt out" counts only bare, polite, "opt me out", or
+    // "opt out of" our own list / texts / messages / emails.
+    ["Opt me out", "not_interested"],
+    ["opt out of your texts", "not_interested"],
+    ["opt out of these messages", "not_interested"],
+    ["opt out of this list", "not_interested"],
+    ["opt out of the emails", "not_interested"],
+    // Round 7: "no more" counts only whole, polite, or "from you".
+    ["No more texts from you", "not_interested"],
+    // Round 7: "remove my number" counts only whole, polite, or
+    // "from your list" / "from your contacts".
+    ["remove my number from your list", "not_interested"],
+    ["remove my number from your contacts", "not_interested"],
+    ["remove my number please", "not_interested"],
+    // Round 7: Spanish list removals and "no quiero mensajes".
+    ["quitame de la lista", "not_interested"],
+    ["borrame de tu lista", "not_interested"],
+    ["sacame de la lista", "not_interested"],
+    ["borrenme de la lista", "not_interested"],
+    ["no quiero mensajes", "not_interested"],
+    ["no quiero mas mensajes", "not_interested"],
+    ["No quiero más mensajes", "not_interested"],
     // First-match bug: a negated first opt-out does not hide a later
     // real one.
     ["dont ever stop texting me, actually stop texting me", "not_interested"],
@@ -856,7 +905,43 @@ describe("classifyCadenceReply", () => {
     ["how do I opt out?", "other"],
     ["how to opt out?", "other"],
     ["I didn't opt out", "other"],
-    ["I did not opt out", "other"]
+    ["I did not opt out", "other"],
+    // Round 7: "remove my number" is about the listing, flyer, MLS
+    // or sign, not us.
+    ["Please remove my number from the listing", "other"],
+    ["delete my number from the flyer", "other"],
+    ["remove my number from the MLS", "other"],
+    ["remove my number from the sign", "other"],
+    // Round 7: "opt out of" someone else's thing is not about us.
+    ["opt out of the HOA", "other"],
+    ["opt out of the inspection contingency", "other"],
+    ["opt out of the home warranty?", "other"],
+    // Round 7: "no more" with a time word or "from <someone else>".
+    ["No more texts today, I'm at a funeral, text me next week", "other"],
+    ["No more messages from the other agent please", "other"],
+    ["No more texts tonight", "other"],
+    ["No more texts this week", "other"],
+    // Round 7: redirects (another channel, time, topic or person)
+    // pause the series instead of ending it.
+    ["Please stop calling me, text me instead", "other"],
+    ["Stop emailing me, text is better", "other"],
+    ["stop texting me at work, call after 5", "other"],
+    ["Stop sending me texts about condos, I want houses", "other"],
+    ["No me llames, mejor escríbeme", "other"],
+    ["nunca me llamen antes de las 9", "other"],
+    ["Deja de escribirme tan tarde, mejor en la mañana", "other"],
+    // Round 7: these two pin the "escribeme" and "tan tarde" cues
+    // without "mejor", which would return first and shadow them.
+    ["No me llames, escríbeme", "other"],
+    ["Deja de escribirme tan tarde", "other"],
+    // Round 7: negated opt-outs ask us to continue, so they pin the
+    // negation branch in the new bare-verb and remove-number handlers.
+    ["dont stop texting", "other"],
+    ["dont remove my number", "other"],
+    // Round 7 guards: these stay other.
+    ["don't stop", "other"],
+    ["I can't stop thinking about the house", "other"],
+    ["never mind, call me", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {

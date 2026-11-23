@@ -1069,10 +1069,8 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)( (and|or) (texting|calling|messaging|contacting|emailing))? (me|us|this number)\b/g,
   /\bstop sending (me |us )?(texts|messages|emails)\b/g,
   /\bquit (texting|calling|messaging|contacting) (me|us)\b/g,
-  /\bno more (texts|messages|calls|emails)\b/g,
-  /\b(lose|delete|remove) (my|this) number\b/g,
   /\bdej(a|en) de (escribirme|llamarme|contactarme|mandarme mensajes)\b/g,
-  /\b(do not|dont) (contact|text|call) (me|us)\b/g,
+  /\b(do not|dont) (contact|text|call|message|email) (me|us)\b/g,
   /\btake me off (your|this|the) list\b/g,
   /\bleave me alone\b/g,
   /\bno me contacte[ns]?\b/g,
@@ -1080,7 +1078,8 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bno me llame[ns]?\b/g,
   /\bno me (manden|mandes|envien|envies) mensajes\b/g,
   /\bdej[ae]nme en paz\b/g,
-  /\b(quitenme|saquenme) de (la|su|esta) lista\b/g
+  /\b(quitame|borrame|sacame|quitenme|saquenme|borrenme) de (la|su|esta|tu) lista\b/g,
+  /\bno quiero (mas )?mensajes\b/g
 ];
 
 /**
@@ -1131,6 +1130,40 @@ function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
 }
 
 /**
+ * True when the rest after an opt-out match is empty or only polite
+ * words. "remove my number please" is still an opt-out; "remove my
+ * number from the listing" is about the listing, not us.
+ */
+function isOnlyPoliteWords(rest: string): boolean {
+  const trimmed = rest.trim();
+  if (!trimmed) return true;
+  return /^(please|pls|thanks|thank you|ok|now|already|it)( (please|pls|thanks|thank you|ok|now|already|it))*$/.test(trimmed);
+}
+
+/**
+ * True when the reply redirects instead of opting out: another channel,
+ * another time, another topic, or another person. A redirect pauses the
+ * series; it never ends it, so this check runs first in hasOptOut and
+ * beats every opt-out pattern, including the never patterns. Bare
+ * "text me" / "call me" / "email me" are deliberately not cues here:
+ * "dont text me" would break. The cues need a redirect word ("instead",
+ * "better", "mejor", "escribeme", "tan tarde", "antes") or a time or
+ * topic after the channel ("call after 5", "about condos").
+ */
+function hasRedirect(cleaned: string): boolean {
+  const padded = ` ${cleaned} `;
+  if (padded.includes(" instead ")) return true;
+  if (padded.includes(" better ")) return true;
+  if (padded.includes(" mejor ")) return true;
+  if (padded.includes(" escribeme ")) return true;
+  if (padded.includes(" tan tarde ")) return true;
+  if (padded.includes(" antes ")) return true;
+  if (/\b(after|before) (\d|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
+  if (padded.includes(" about ")) return true;
+  return false;
+}
+
+/**
  * True when "remove me" is an opt-out. Bare it always is ("remove me
  * now"), and with "from" it is one only when the object is our list,
  * texts, contacts or mailing, or "this": "remove me from the showing on
@@ -1143,6 +1176,71 @@ function hasRemoveMeOptOut(cleaned: string): boolean {
   const after = cleaned.slice(match.index + match[0].length);
   if (after.startsWith(" from ")) return isOurListObject(after.slice(" from ".length));
   return true;
+}
+
+/**
+ * True when a bare "stop" is the whole message. This runs inside
+ * hasOptOut so it beats the keep-going check in classifyCadenceReply:
+ * "stop now" is an opt-out even though "now" is a keep-going word.
+ * A leading ok / enough / "im done" / just is allowed, and so is
+ * "stop all (messages|texts)". "stop by Saturday" is not a stop at
+ * all, and "dont stop" never reaches here because it does not start
+ * with "stop" or a listed leading word.
+ */
+function hasBareStopOptOut(cleaned: string): boolean {
+  return /^(?:(ok|enough|just|please|im done) )?stop(?: (all (messages|texts)|it|now|already|please|pls|thanks|thank you|ok))*$/.test(cleaned);
+}
+
+/**
+ * True when "stop <verb>" has no object or only polite words after the
+ * verb: "stop texting", "please stop texting", "enough, stop texting".
+ * "stop texting my wife" is about someone else, and "stop texting me"
+ * is already covered by the with-object patterns, so the rest after
+ * the verb must be empty or polite words. Negated ("dont stop
+ * texting") asks us to continue.
+ */
+function hasBareStopVerbOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\bstop (texting|txting|txt|contacting|messaging|emailing|calling|sending)\b/g)) {
+    if (isNegatedOptOut(cleaned, match.index)) continue;
+    if (isOnlyPoliteWords(cleaned.slice(match.index + match[0].length))) return true;
+  }
+  return false;
+}
+
+/**
+ * True when "lose / delete / remove my number" is an instruction to us:
+ * the whole message, with polite words, or "from your list" / "from
+ * your contacts". "remove my number from the listing" is about the
+ * listing, not us. Negated ("dont remove my number") asks us to keep it.
+ */
+function hasRemoveNumberOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\b(lose|delete|remove) (my|this) number\b/g)) {
+    if (isNegatedOptOut(cleaned, match.index)) continue;
+    const after = cleaned.slice(match.index + match[0].length);
+    if (isOnlyPoliteWords(after)) return true;
+    if (/^ from (your list|your contacts)\b/.test(after)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when "no more (texts|messages|calls|emails)" is an opt-out: the
+ * whole message, with polite words, or "from you". A time word ("No
+ * more texts today") or "from <someone else>" ("No more messages from
+ * the other agent please") makes it a pause, not an end. No negation
+ * check: a negator would have to sit directly before "no more" ("dont
+ * no more texts"), which no real reply does, and the realistic
+ * double-negative form ("dont send no more texts") is not caught by
+ * the directly-before rule anyway.
+ */
+function hasNoMoreOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\bno more (texts|messages|calls|emails)\b/g)) {
+    const after = cleaned.slice(match.index + match[0].length);
+    if (/\b(today|tonight|tomorrow|this week|this month|next week)\b/.test(after)) continue;
+    if (isOnlyPoliteWords(after)) return true;
+    if (/^ from you\b/.test(after)) return true;
+  }
+  return false;
 }
 
 /**
@@ -1168,14 +1266,17 @@ function hasUnsubscribeOptOut(cleaned: string): boolean {
 }
 
 /**
- * True when "opt out" or "optout" is an instruction to us. Mirrors
- * hasUnsubscribeOptOut: a question about how to opt out ("how do I opt
- * out?") asks how; it does not tell us to stop. A past-tense mention
- * ("I didn't opt out") reports the past; it does not tell us to stop
- * either. "I opted out" never matches: the past tense is its own word.
+ * True when "opt out", "optout", "opt me out" or "opt us out" is an
+ * instruction to us. Mirrors hasUnsubscribeOptOut: a question about how
+ * to opt out ("how do I opt out?") asks how; it does not tell us to
+ * stop. A past-tense mention ("I didn't opt out") reports the past; it
+ * does not tell us to stop either. "I opted out" never matches: the
+ * past tense is its own word. "opt out of" counts only for our own
+ * list, texts, messages or emails: "opt out of the HOA" is about the
+ * HOA, not us.
  */
 function hasOptOutOptOut(cleaned: string): boolean {
-  const match = /\bopt ?out\b/.exec(cleaned);
+  const match = /\bopt(?: ?out| (?:me|us) out)\b/.exec(cleaned);
   if (!match) return false;
   if (isNegatedOptOut(cleaned, match.index)) return false;
   const before = cleaned.slice(0, match.index).trim();
@@ -1183,16 +1284,27 @@ function hasOptOutOptOut(cleaned: string): boolean {
   if (/how (to|(do|can|could|would) (i|we|you))$/.test(before)) return false;
   // "I didn't opt out" / "I did not opt out" mention the past.
   if (/(didnt|did not)$/.test(before)) return false;
-  return true;
+  const after = cleaned.slice(match.index + match[0].length);
+  if (after.startsWith(" of ")) {
+    return /^ of (your|these|this|the) (texts|messages|list|emails)\b/.test(after);
+  }
+  return isOnlyPoliteWords(after);
 }
 
 /** True when a hard opt-out pattern matches somewhere in the cleaned text. */
 function hasOptOut(cleaned: string): boolean {
+  // A redirect pauses the series; it never ends it, so it beats every
+  // opt-out pattern, including the never patterns.
+  if (hasRedirect(cleaned)) return false;
   for (const pattern of NEVER_OPT_OUT_PATTERNS) {
     pattern.lastIndex = 0;
     if (pattern.exec(cleaned)) return true;
   }
+  if (hasBareStopOptOut(cleaned)) return true;
+  if (hasBareStopVerbOptOut(cleaned)) return true;
   if (hasRemoveMeOptOut(cleaned)) return true;
+  if (hasRemoveNumberOptOut(cleaned)) return true;
+  if (hasNoMoreOptOut(cleaned)) return true;
   if (hasUnsubscribeOptOut(cleaned)) return true;
   if (hasOptOutOptOut(cleaned)) return true;
   // Every match counts, not just the first: a negated first opt-out
