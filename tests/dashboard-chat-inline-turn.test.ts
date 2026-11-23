@@ -2282,13 +2282,13 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     // finish. The following model step is the one that must stop, and with
     // no draft and no committed side effect the turn fails fast.
     const lookupKnowledge = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 400));
       return { ok: true as const, data: { answer: "We open at 9." } };
     });
     const chatStep = vi.fn(async () =>
       toolStep("business_knowledge_lookup", { question: "hours?" })
     );
-    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), {
+    const res = await runInlineChatTurn(baseArgs({ budgetMs: 200 }), {
       chatStep,
       lookupKnowledge
     });
@@ -2299,14 +2299,14 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
 
   it("budget exhaustion AFTER a committed side effect degrades to the honest ok:true line", async () => {
     const runActionTool = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 400));
       return { ok: true, messageId: "m1", toE164: "+15555550129" };
     });
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
       toolStep("send_sms", { toE164: "+15555550129", body: "hi" })
     );
     const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
+      baseArgs({ actionToolGates: ALL_ON, budgetMs: 200 }),
       { chatStep, runActionTool }
     );
     expect(res.ok).toBe(true);
@@ -2338,9 +2338,14 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     expect(chatStep.mock.calls[2][0].tools).toEqual([]);
   });
 
+  // Timing margins are intentionally wide (200ms budget, 400ms tool): the
+  // 25ms/40ms pair flaked under full-suite load, where setup alone can
+  // exceed 25ms before the first tool starts. The behavior pinned here is
+  // the same: the first tool starts, the budget expires during it, and the
+  // second tool never starts.
   it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {
     const compileFlow = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 400));
       return { ok: true as const, definition: VALID_DEFINITION, warnings: ["check step 2"] };
     });
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
@@ -2352,7 +2357,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       modelContent: { role: "model" as const, parts: [{ text: "" }] },
       usage: { promptTokens: 10, outputTokens: 10 }
     }));
-    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), { chatStep, compileFlow });
+    const res = await runInlineChatTurn(baseArgs({ budgetMs: 200 }), { chatStep, compileFlow });
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.drafts).toEqual([
@@ -2366,7 +2371,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
 
   it("does not start a later tool after a committed side effect once the budget is spent", async () => {
     const runActionTool = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 400));
       return { ok: true, messageId: "m1", toE164: "+15555550129" };
     });
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
@@ -2379,7 +2384,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       usage: { promptTokens: 10, outputTokens: 10 }
     }));
     const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
+      baseArgs({ actionToolGates: ALL_ON, budgetMs: 200 }),
       { chatStep, runActionTool }
     );
     expect(runActionTool).toHaveBeenCalledTimes(1);
