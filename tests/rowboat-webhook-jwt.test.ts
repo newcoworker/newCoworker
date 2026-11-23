@@ -57,6 +57,23 @@ describe("verifyRowboatWebhookJwt", () => {
     });
   });
 
+  it("carries an optional jobId claim through when the fork sent one", () => {
+    const claims = verifyRowboatWebhookJwt(
+      sign(validClaims({ jobId: "55555555-5555-4555-8555-555555555555" }))
+    );
+    expect(claims).toEqual({
+      requestId: "req-1",
+      projectId: "11111111-1111-4111-8111-111111111111",
+      bodyHash: "abc123",
+      jobId: "55555555-5555-4555-8555-555555555555"
+    });
+  });
+
+  it("rejects a token whose jobId claim is not a UUID (a malformed id must never become a lookup key)", () => {
+    expect(verifyRowboatWebhookJwt(sign(validClaims({ jobId: "not-a-uuid" })))).toBeNull();
+    expect(verifyRowboatWebhookJwt(sign(validClaims({ jobId: 42 })))).toBeNull();
+  });
+
   it("rejects when the env secret is unset", () => {
     delete process.env.ROWBOAT_GATEWAY_TOKEN;
     expect(verifyRowboatWebhookJwt(sign(validClaims()))).toBeNull();
@@ -131,6 +148,15 @@ describe("resolveRowboatWebhookClaims", () => {
     const claims = await resolveRowboatWebhookClaims(tok);
     expect(claims).toMatchObject({ projectId: "11111111-1111-4111-8111-111111111111" });
     expect(getActiveMock).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111");
+  });
+
+  it("carries the fork jobId claim through the per-tenant path", async () => {
+    getActiveMock.mockResolvedValue({ tokens: ["per-tenant-secret"], hasConfirmed: true });
+    const tok = sign(validClaims({ jobId: "55555555-5555-4555-8555-555555555555" }), {
+      secret: "per-tenant-secret"
+    });
+    const claims = await resolveRowboatWebhookClaims(tok);
+    expect(claims).toMatchObject({ jobId: "55555555-5555-4555-8555-555555555555" });
   });
 
   it("verifies against ANY non-revoked token (pending + confirmed coexist mid-rotation)", async () => {

@@ -152,7 +152,11 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   // webhook carries no caller identity, so the role cannot be checked at
   // call time; the job bit is how the role bar reaches the worker path,
   // and a missing, NULL, or ambiguous bit fails closed (the run pair is
-  // not role-barred on either path, for the same reason).
+  // not role-barred on either path, for the same reason). The rowboat
+  // fork sends the in-flight job id as `jobId` (POST body, JWT-verified)
+  // so the gate can resolve against that one job when two worker chats
+  // overlap in one business; without a verified jobId the gate falls
+  // back to the business-level lookup (see checkInFlightChatJobEditGate).
   dashboard_edit_aiflow: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   dashboard_undo_aiflow_edit: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   // Custom tables (the owner's own Tables). Dashboard-only by design: a

@@ -311,13 +311,89 @@ export type InFlightChatJobEditGateResult = {
  * a webhook tool call, the inline path edits through the core directly,
  * so they are excluded from the count instead of making a worker turn
  * ambiguous.
+ *
+ * Job-scoped lookup (options.jobId): the rowboat fork sends the
+ * in-flight job id on the webhook (POST body, JWT-verified; see
+ * /api/rowboat/tool-call). When it names a fresh processing job for
+ * THIS business, the gate resolves against that one row only, so two
+ * overlapping worker chats in one business no longer collapse into
+ * multiple_jobs: each chat's permission resolves against its own job.
+ * When the id names no such row (unknown id, another business's job,
+ * a queued/done/error job, an inline-held job, or a stale claim) the
+ * gate falls back to the business-level lookup below, so a request
+ * without a valid jobId behaves exactly as it did before the fork
+ * shipped. A DB error on the scoped lookup fails closed as
+ * read_error, it does not fall back.
  */
 export async function checkInFlightChatJobEditGate(
   businessId: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  options?: { jobId?: string }
 ): Promise<InFlightChatJobEditGateResult> {
   const db = client ?? (await createSupabaseServiceClient());
   const freshSince = new Date(Date.now() - IN_FLIGHT_CHAT_JOB_MAX_AGE_MS).toISOString();
+  if (options?.jobId) {
+    const scoped = await checkScopedChatJobEditGate(db, businessId, options.jobId, freshSince);
+    // A definitive scoped verdict (allowed / role / null_bit) or a DB
+    // blip (read_error) is the answer. Null means the id did not name
+    // a fresh processing job for this business, fall through to the
+    // business-level lookup so the request behaves exactly as before.
+    if (scoped) return scoped;
+  }
+  return checkBusinessChatJobEditGate(db, businessId, freshSince);
+}
+
+/**
+ * Job-scoped half of the edit gate. Returns a verdict only when the id
+ * names a fresh processing worker job for this business; null otherwise
+ * (caller falls back to the business-level lookup). A DB error returns
+ * read_error instead of null, a blip must not open the gate and must
+ * not silently downgrade to the ambiguous business lookup either.
+ */
+async function checkScopedChatJobEditGate(
+  db: SupabaseClient,
+  businessId: string,
+  jobId: string,
+  freshSince: string
+): Promise<InFlightChatJobEditGateResult | null> {
+  let row: {
+    can_manage_aiflows: boolean | null;
+    status: DashboardChatJobStatus;
+    claimed_by: string | null;
+    claimed_at: string | null;
+  } | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("can_manage_aiflows, status, claimed_by, claimed_at")
+      .eq("id", jobId)
+      .eq("business_id", businessId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    row = (data as typeof row | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate job lookup failed, refusing (fail closed)", {
+      businessId,
+      jobId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { allowed: false, reason: "read_error" };
+  }
+  if (!row) return null;
+  if (row.status !== "processing") return null;
+  if (row.claimed_by === INLINE_PLATFORM_JOB_CLAIMED_BY) return null;
+  if (!row.claimed_at || Date.parse(row.claimed_at) < Date.parse(freshSince)) return null;
+  if (row.can_manage_aiflows === true) return { allowed: true, reason: "allowed" };
+  if (row.can_manage_aiflows === false) return { allowed: false, reason: "role" };
+  return { allowed: false, reason: "null_bit" };
+}
+
+/** Business-level half of the edit gate: the pre-fork lookup, unchanged. */
+async function checkBusinessChatJobEditGate(
+  db: SupabaseClient,
+  businessId: string,
+  freshSince: string
+): Promise<InFlightChatJobEditGateResult> {
   let rows: Array<{ can_manage_aiflows: boolean | null }> | null;
   try {
     const { data, error } = await db
