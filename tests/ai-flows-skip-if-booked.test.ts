@@ -670,6 +670,24 @@ describe("planSkipIfBookedRecovery: step selection and per-step idempotency", ()
     expect(skipped).toEqual([{ runId: RUN_A, reason: "step_not_already_booked", stepIndex: 3 }]);
   });
 
+  it("reports every requested step as not already booked when the run has no booked steps", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: new Map([[RUN_A, [stepRow(RUN_A, 0, "when_unmet")]]]),
+      runIds: [RUN_A],
+      stepIndexes: [0, 1],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "step_not_already_booked", stepIndex: 0 },
+      { runId: RUN_A, reason: "step_not_already_booked", stepIndex: 1 }
+    ]);
+  });
+
   it("recovers step 4 hours after step 1: per-step idempotency, not per-run", () => {
     const first = planSkipIfBookedRecovery({
       flowId: FLOW_ID,
