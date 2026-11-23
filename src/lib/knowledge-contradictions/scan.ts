@@ -539,7 +539,7 @@ export async function stampConflictAlerted(
  * re-dispatch. A missing recorder (callers that hand alertConflict a
  * partial deps object) counts as not landed, never as a crash.
  */
-export async function stampConflictDispatched(
+async function stampConflictDispatched(
   businessId: string,
   rowId: string,
   markDispatched: ReturnType<typeof resolveScanDeps>["markDispatched"] | undefined
@@ -722,7 +722,7 @@ export type ScanAllResult = {
  * without serialising the fleet: with one slow tenant per batch the
  * sweep still finishes a batch before the budget check runs again.
  */
-export const SWEEP_SCAN_CONCURRENCY = 3;
+const SWEEP_SCAN_CONCURRENCY = 3;
 
 /**
  * Time budget for one sweep run. The Edge bridge 504s at 150s, so the
@@ -731,7 +731,7 @@ export const SWEEP_SCAN_CONCURRENCY = 3;
  * cron_sweep_runs row. pg_net waits 280s, but that ceiling is never
  * reachable through the bridge, so it does not set the budget.
  */
-export const SWEEP_TIME_BUDGET_MS = 120_000;
+const SWEEP_TIME_BUDGET_MS = 120_000;
 
 /** Only live tenants are scanned: offline, high-load, and wiped
  * businesses get no alerts and no vault sync. */
