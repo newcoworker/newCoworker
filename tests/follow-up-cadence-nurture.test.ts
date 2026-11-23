@@ -1124,7 +1124,34 @@ describe("classifyCadenceReply", () => {
     ["no mas mensajes por favor", "not_interested"],
     ["no mas mensajes de Juan", "other"],
     // Round 10, item 9 (optional): "hasta" plus a month is a pause.
-    ["No me escribas hasta enero", "other"]
+    ["No me escribas hasta enero", "other"],
+    // Round 11, item 1: "antes de las" and "hasta" are gated by a
+    // widener ("nunca mas", "jamas", "para siempre", "ni hasta", ...),
+    // not by bare "nunca": an open-ended refusal ends the series,
+    // a bare timing limit still pauses.
+    ["nunca mas me escribas hasta enero", "not_interested"],
+    ["no me escribas nunca mas, ni hasta enero", "not_interested"],
+    ["nunca me escribas hasta enero", "other"],
+    // Round 11, item 2: "after/before <number> or/to <number>" skips
+    // the joiner and the next number, then checks what follows: a
+    // count noun is not a clock time, nothing after it still is.
+    ["stop texting me after 2 or 3 times", "not_interested"],
+    ["call after 5 or 6", "other"],
+    // Round 11, item 2: the joiner branches only run when a hard
+    // opt-out is present (hasRedirect runs after hasHardOptOut), so
+    // these three pin them through one: an empty rest, a non-noun
+    // rest, and a trailing joiner with no second number.
+    ["stop texting me, call after 5 or 6", "other"],
+    ["stop texting me, call after 5 or 6 today", "other"],
+    ["stop texting me, call after 5 or", "other"],
+    // Round 11, item 3: a positive channel verdict after a
+    // comma-stripped verb list is a redirect, not a refusal.
+    ["Stop calling, texting me is fine", "other"],
+    ["stop emailing, texting me works", "other"],
+    // Round 11, item 4 (optional): "gracias" is a polite word, and
+    // "message me on whatsapp" is a requested channel.
+    ["no mas textos gracias", "not_interested"],
+    ["Don't text me, message me on whatsapp", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
