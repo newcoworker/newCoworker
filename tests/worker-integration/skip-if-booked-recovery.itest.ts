@@ -681,4 +681,75 @@ describe("already_booked recovery from a parked original, via the script", () =>
       .neq("id", runId);
     expect(afterRows).toHaveLength(2);
   });
+
+  it("skips each requested step when the run has no already_booked steps", async () => {
+    const leadPhone = "+17805550119";
+    const businessId = await seedBusiness(db, "SkipIfBooked No Booked Steps Step Filter");
+    await seedTelnyx(businessId);
+    await seedContact(db, businessId, leadPhone);
+    const flowId = await createFlow(db, businessId, twoTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "nobooked@example.com", lead_name: "No Booked Lead" }
+    );
+    fakeApp.scriptPrecheck(false);
+    await tickWorker();
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps).toHaveLength(2);
+    for (const step of steps) {
+      expect(step.status).not.toBe("skipped");
+      expect((step.result as { skipped?: string } | null)?.skipped).not.toBe("already_booked");
+    }
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === leadPhone)).toHaveLength(2);
+
+    // Dry run with a step filter: each requested index is skipped as
+    // step_not_already_booked, and nothing is planned for recovery.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    try {
+      const dryCode = await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--step-index",
+        "0",
+        "--step-index",
+        "1"
+      ]);
+      expect(dryCode).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logs.some((l) => l.includes(`Skipped run ${runId} step 0: step_not_already_booked.`))).toBe(true);
+    expect(logs.some((l) => l.includes(`Skipped run ${runId} step 1: step_not_already_booked.`))).toBe(true);
+    expect(logs.some((l) => l.includes("Nothing to recover."))).toBe(true);
+
+    // Apply creates no recovery run for a run with no booked steps.
+    const code = await runRecoveryScript([
+      "--flow-id",
+      flowId,
+      "--run-id",
+      runId,
+      "--step-index",
+      "0",
+      "--step-index",
+      "1",
+      "--apply"
+    ]);
+    expect(code).toBe(0);
+    const { data: recoveryRows } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recoveryRows).toHaveLength(0);
+  });
 });
