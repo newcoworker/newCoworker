@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
-  ensureCapturedContact: vi.fn(async () => ({ created: false }))
+  ensureCapturedContact: vi.fn(async () => ({ created: false, emailInvalid: false }))
 }));
 
 vi.mock("@/lib/notifications/dispatch", () => ({
@@ -181,7 +181,7 @@ function prior(flowId: string, daysAgo: number, trigger: Record<string, unknown>
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.mocked(ensureCapturedContact).mockResolvedValue({ created: false });
+  vi.mocked(ensureCapturedContact).mockResolvedValue({ created: false, emailInvalid: false });
   vi.mocked(dispatchUrgentNotification).mockResolvedValue({ ok: true } as never);
 });
 

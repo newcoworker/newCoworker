@@ -12,7 +12,10 @@ import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { linkCustomerEmail } from "@/lib/customer-memory/db";
 import { persistDetectedContactLanguage } from "@/lib/db/contact-language";
-import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import {
+  CAPTURE_INVALID_EMAIL_MESSAGE,
+  ensureCapturedContact
+} from "@/lib/customer-memory/capture-contact";
 import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { logger } from "@/lib/logger";
 
@@ -114,13 +117,15 @@ export async function POST(request: Request) {
         ? envelope.callerE164
         : null;
     const contactE164 = coerceOwnerPhoneToE164(args.phone) ?? trustedCallerE164;
+    let emailInvalid = false;
     if (contactE164) {
-      await ensureCapturedContact(envelope.businessId, {
+      const captured = await ensureCapturedContact(envelope.businessId, {
         e164: contactE164,
         name: args.name ?? null,
         email: args.email ?? null,
         channel: "voice"
       });
+      emailInvalid = captured.emailInvalid;
     }
 
     // Language: record what the caller is SPEAKING so later texts, emails, and
@@ -150,7 +155,8 @@ export async function POST(request: Request) {
     // fail the capture over a link write.
     if (args.email && trustedCallerE164 && trustedCallerE164 !== contactE164) {
       try {
-        await linkCustomerEmail(envelope.businessId, trustedCallerE164, args.email);
+        const link = await linkCustomerEmail(envelope.businessId, trustedCallerE164, args.email);
+        emailInvalid = emailInvalid || link.invalidEmail;
       } catch (err) {
         logger.warn("voice-tools/capture: linkCustomerEmail failed", {
           error: err instanceof Error ? err.message : String(err)
@@ -192,7 +198,11 @@ export async function POST(request: Request) {
       }
     }
 
-    return voiceToolResponse({ ok: true, data: { logId } });
+    return voiceToolResponse({
+      ok: true,
+      data: { logId, ...(emailInvalid ? { emailInvalid: true } : {}) },
+      ...(emailInvalid ? { message: CAPTURE_INVALID_EMAIL_MESSAGE } : {})
+    });
   } catch (err) {
     logger.warn("voice-tools/capture failed", {
       error: err instanceof Error ? err.message : String(err)

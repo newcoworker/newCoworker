@@ -1017,8 +1017,8 @@
     },
     "aiAnsweringServicePage": {
       "metaTitle": "Servicio de contestación con IA para pequeños negocios",
-      "metaDescription": "Un servicio de contestación con IA para pequeños negocios: cobertura fuera de horario, texto de vuelta a llamadas perdidas y reservas en tu calendario real. [REDACTED] es el coworker de IA que contesta en cada canal.",
-      "ogTitle": "Servicio de contestación con IA | [REDACTED]",
+      "metaDescription": "Un servicio de contestación con IA para pequeños negocios: cobertura fuera de horario, texto de vuelta a llamadas perdidas y reservas en tu calendario real. New Coworker es el coworker de IA que contesta en cada canal.",
+      "ogTitle": "Servicio de contestación con IA | New Coworker",
       "ogDescription": "Servicio de contestación con IA 24/7 que agenda el trabajo, no una devolución de llamada. Cobertura fuera de horario y seguimiento a llamadas perdidas en cada canal.",
       "schemaName": "Servicio de contestación con IA",
       "schemaServiceType": "Servicio de contestación con IA para pequeños negocios",
@@ -4456,8 +4456,8 @@
       "stillAnswers": "Si escribe o llama, tu coworker de IA sigue respondiendo.",
       "cta": "Abrir contacto",
       "summary": "{name} pidió que no lo contacten",
-      "sms": "Alerta de [REDACTED]: {name} pidió que no lo contacten (\"{quote}\"). Abre su ficha para deshacer.",
-      "smsWithFlows": "Alerta de [REDACTED]: {name} pidió que no lo contacten (\"{quote}\"). Detenidos: {flows}."
+      "sms": "Alerta de New Coworker: {name} pidió que no lo contacten (\"{quote}\"). Abre su ficha para deshacer.",
+      "smsWithFlows": "Alerta de New Coworker: {name} pidió que no lo contacten (\"{quote}\"). Detenidos: {flows}."
     },
     "calendlyReauth": {
       "subject": "Calendly necesita reconectarse",
@@ -4468,7 +4468,7 @@
       "action": "Reconecta esa cuenta de Calendly desde tu panel. El token nuevo se guarda en la misma conexión, así que no crearás un duplicado.",
       "cta": "Reconectar Calendly",
       "summary": "Calendly necesita reconectarse: {account}",
-      "sms": "[REDACTED]: Calendly de {account} necesita reconectarse. Los seguimientos de calendario están en pausa hasta que lo reconectes en Integraciones."
+      "sms": "Alerta de New Coworker: Calendly de {account} necesita reconectarse. Los seguimientos de calendario están en pausa hasta que lo reconectes en Integraciones."
     },
     "connectionReauth": {
       "subject": "{provider} necesita reconectarse",
@@ -4492,7 +4492,7 @@
       "action": "Reconecta esa cuenta de {provider} desde tu panel. El acceso nuevo se guarda en la misma conexión, así que no crearás un duplicado.",
       "cta": "Reconectar {provider}",
       "summary": "{provider} necesita reconectarse: {account}",
-      "sms": "[REDACTED]: {provider} de {account} necesita reconectarse. Ábrelo en Integraciones para reconectarlo."
+      "sms": "Alerta de New Coworker: {provider} de {account} necesita reconectarse. Ábrelo en Integraciones para reconectarlo."
     },
     "ncSignoff": "- El equipo de NewCoworker\nnewcoworker.com | 602.313.1823 (contesta nuestro coworker de IA)",
     "questionsReply": "¿Preguntas? Solo responde a este correo.",

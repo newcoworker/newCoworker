@@ -440,7 +440,12 @@ import type {
   FlowTimeWindow,
   SmsTrigger
 } from "../_shared/ai_flows/types.ts";
-import { multiOfferHeadsUpLine, type OfferRouting } from "../_shared/ai_flows/routing.ts";
+import {
+  multiOfferHeadsUpLine,
+  resolveClaimAttribution,
+  routingOfContext,
+  type OfferRouting
+} from "../_shared/ai_flows/routing.ts";
 import {
   lateClaimOwnerNotice,
   stampOfferEnded,
@@ -454,6 +459,8 @@ import {
   leadShortLabel
 } from "../_shared/ai_flows/offer_identity.ts";
 import {
+  freshOfferEvent,
+  mergeFreshOfferRouting,
   nextReminderRound,
   reminderClaimHint,
   reminderText
@@ -12898,19 +12905,15 @@ async function routeToTeamStep(
     // finalize WITHOUT replaying the steps after route_to_team. ("86" is the
     // OPPOSITE, a retroactive unclaim, handled above.)
     const lateClaim = routing.late_claim === true;
-    const claimedBy =
-      typeof routing.reply_from === "string" && routing.reply_from
-        ? routing.reply_from
-        : typeof routing.offered === "string"
-          ? routing.offered
-          : "";
-    // Name resolution: offered_name (stamped by the worker on a single offer,
-    // or by the webhook when it consumed the claim), else the broadcast
-    // fan-out's name map.
-    let claimedName =
-      (typeof routing.offered_name === "string" && routing.offered_name) ||
-      routing.offered_names?.[claimedBy] ||
-      "";
+    // Who the claim finalizes as: the claim record outranks the park
+    // fields (see resolveClaimAttribution in _shared/ai_flows/routing.ts).
+    // A dashboard claim on a still-live single offer leaves the original
+    // offeree parked in offered / offered_name, so resolving through those
+    // first would finalize the claim as the offeree instead of the
+    // teammate who claimed. SMS claims never stamp claimed_by /
+    // claimed_name, so their behavior is unchanged.
+    const { claimedBy, claimedName: stampedName } = resolveClaimAttribution(routing);
+    let claimedName = stampedName;
     // Belt and braces: ask the roster directly when nothing rode along with
     // the claim. The late-claim path in the webhook already does this, so an
     // on-time claim naming nobody was the odd one out.
@@ -13685,6 +13688,55 @@ async function ownerDisplayName(supabase: Supabase, businessId: string): Promise
  * `recipients` is who actually saw the lead, and parking with `offered_all`
  * set is what keeps their replies matching while the ladder runs.
  */
+/**
+ * Re-read this run's routing fresh from the row, for the reminder ladder's
+ * claim race (see freshOfferEvent in offer_reminders.ts). Returns the parsed
+ * fresh routing, or null when the row cannot be read: the caller degrades
+ * to the leased snapshot, today's behavior, never worse.
+ */
+async function freshRunRouting(
+  supabase: Supabase,
+  run: RunRow
+): Promise<OfferRouting | null> {
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("context")
+      .eq("id", run.id)
+      .maybeSingle();
+    if (error) {
+      console.error("remindOrOwnerFallback: fresh routing read failed", error);
+      return null;
+    }
+    const row = data as { context?: unknown } | null;
+    return routingOfContext((row?.context as Record<string, unknown> | null) ?? null);
+  } catch (err) {
+    console.error("remindOrOwnerFallback: fresh routing read threw", err);
+    return null;
+  }
+}
+
+/**
+ * A claim/unclaim landed while the reminder was being composed: fold the
+ * fresh routing over the snapshot and defer so executeRun persists it with
+ * status queued. The next tick's routeToTeamStep claim/unclaim block
+ * finalizes it. No reminder goes out, and the park write that would have
+ * clobbered the webhook's stamp never happens. resumeAtMs is now: the run
+ * is ready to finalize, not waiting on a clock.
+ */
+function claimMidReminderDefer(scope: Scope, event: "claim" | "unclaim"): StepOutcome {
+  appendActionTaken(
+    scope,
+    `a ${event} landed while the reminder was being composed; reminder skipped, deferring to finalize it`
+  );
+  return {
+    kind: "defer",
+    resumeAtMs: Date.now(),
+    reason: `a ${event} landed mid-reminder; deferring to finalize it`,
+    event: "ai_flow_run_deferred_claim_mid_reminder"
+  };
+}
+
 async function remindOrOwnerFallback(
   supabase: Supabase,
   run: RunRow,
@@ -13694,6 +13746,24 @@ async function remindOrOwnerFallback(
   tried: string[],
   recipients: string[]
 ): Promise<StepOutcome> {
+  // Claim race, first check: a teammate's "1" (or "86") may have landed
+  // after this execution leased its snapshot. A stale reminder would tell
+  // them the lead is "still unclaimed" in the same minute they took it,
+  // and the park write below would overwrite the webhook's claim stamp.
+  // Re-read the row; on a fresh event, fold it in and defer instead. This
+  // guards the owner-fallback path below too, not just the reminder.
+  const freshAtEntry = await freshRunRouting(supabase, run);
+  const eventAtEntry = freshOfferEvent(routing, freshAtEntry);
+  if (eventAtEntry && freshAtEntry) {
+    mergeFreshOfferRouting(routing, freshAtEntry);
+    // A dashboard claim stamps claimed_by without last_event, so the merge
+    // above copies the sweep's "timeout" into the merged routing: without
+    // this stamp the defer would lose the claim and the next tick would
+    // send another "still unclaimed" reminder. For an "unclaim" this is a
+    // no-op, the fresh row already carries last_event "unclaim".
+    routing.last_event = eventAtEntry;
+    return claimMidReminderDefer(scope, eventAtEntry);
+  }
   const config = action.unclaimedReminders;
   // Silence only. A teammate who replied "2" has answered, so drop them here
   // rather than at the call sites: the rotation path hands us `offered_log`,
@@ -13763,6 +13833,26 @@ async function remindOrOwnerFallback(
     });
   }
 
+  // Claim race, second check: the compose above awaits the owner name and a
+  // live-offer count per recipient, so a claim can land while the texts are
+  // being built. The roster names load BEFORE the re-read, so no await sits
+  // between the re-read and the park write: a dashboard claim landing during
+  // the roster lookup is still seen by the fresh read, and a claim after the
+  // re-read has no await left to slip through before the park. A claim here
+  // still costs nothing (the texts were never sent), a claim after the park
+  // would have to fight the overwrite.
+  const offeredNames = await rosterNamesFor(supabase, run.business_id, live);
+  const freshBeforePark = await freshRunRouting(supabase, run);
+  const eventBeforePark = freshOfferEvent(routing, freshBeforePark);
+  if (eventBeforePark && freshBeforePark) {
+    mergeFreshOfferRouting(routing, freshBeforePark);
+    // Same repair as the entry check above: the merge alone would leave
+    // the sweep's "timeout" in place for a claimed_by-only dashboard
+    // claim, and the defer would lose it.
+    routing.last_event = eventBeforePark;
+    return claimMidReminderDefer(scope, eventBeforePark);
+  }
+
   routing.reminder_rounds = round;
   routing.offered_all = live;
   // The names map has to be re-stamped with the phones, not just left from
@@ -13770,7 +13860,7 @@ async function remindOrOwnerFallback(
   // claimer in the owner's notice, and a re-park that set only offered_all
   // sent Amy Laidlaw "[AiFlow]  confirmed they spoke with ..." with an empty
   // name for every lead claimed off a reminder (Aug 2026).
-  routing.offered_names = await rosterNamesFor(supabase, run.business_id, live);
+  routing.offered_names = offeredNames;
   stampOfferPark(routing, nowMs, deadlineMs);
   // A reminder is not a new offeree: `offered` belongs to the single-offer
   // shape and must stay clear while a broadcast park is live.

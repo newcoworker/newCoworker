@@ -246,6 +246,32 @@ describe("linkCustomerEmail", () => {
     expect(fromCalls).toHaveLength(0);
   });
 
+  it("refuses a dotless domain without touching the DB", async () => {
+    // Carol Libby, Nov 17 2026: the model heard "carollibby49@ioud". The
+    // worker's filing path already gates on this shape; the intake link is
+    // the choke point that must refuse it too, instead of saving it.
+    const { client, fromCalls } = makeSeqClient([]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "carollibby49@ioud", client);
+    expect(out).toEqual({ linked: false, invalidEmail: true });
+    expect(fromCalls).toHaveLength(0);
+  });
+
+  it("refuses an address carrying filter metacharacters", async () => {
+    const { client, fromCalls } = makeSeqClient([]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "joe,smith@acme.com", client);
+    expect(out).toEqual({ linked: false, invalidEmail: true });
+    expect(fromCalls).toHaveLength(0);
+  });
+
+  it("reports linked:true when it fills an empty email", async () => {
+    const { client } = makeSeqClient([
+      { data: { id: "row-1", email: null }, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client);
+    expect(out).toEqual({ linked: true, invalidEmail: false });
+  });
+
   it("resolves the contact alias-aware (e164 OR alias) before writing", async () => {
     const { client, fromCalls } = makeSeqClient([
       { data: { id: "row-1", email: null }, error: null },
@@ -303,7 +329,10 @@ describe("linkCustomerEmail", () => {
       { data: null, error: { code: "23505", message: "duplicate key" } }, // INSERT loses the race
       { data: null, error: null } // recovery UPDATE
     ]);
-    await expect(linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client)).resolves.toBeUndefined();
+    await expect(linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client)).resolves.toEqual({
+      linked: true,
+      invalidEmail: false
+    });
     expect(fromCalls).toHaveLength(3);
     const recover = fromCalls[2]!;
     expect(recover.calls.find((c) => c.name === "update")?.args[0]).toMatchObject({

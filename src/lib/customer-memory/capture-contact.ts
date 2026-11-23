@@ -69,7 +69,23 @@ export type CapturedContactInput = {
 export type CapturedContactResult = {
   /** True when THIS capture created the contact row (and the event fired). */
   created: boolean;
+  /**
+   * True when the captured email failed the shape check and was NOT saved.
+   * The caller surfaces this to the model so it asks the person to repeat
+   * the address instead of guessing a correction.
+   */
+  emailInvalid: boolean;
 };
+
+/**
+ * Model-facing guidance returned with a capture whose email was refused.
+ * The address is not saved anywhere as a contact email, and the model must
+ * not invent a corrected one (carollibby49@ioud is not carollibby49@icloud.com
+ * until the person says so).
+ */
+export const CAPTURE_INVALID_EMAIL_MESSAGE =
+  "The email address could not be saved because it does not look like a valid email address. " +
+  "Ask the person to repeat it slowly; do not guess a correction or save a different address.";
 
 const errText = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
@@ -91,7 +107,7 @@ export async function ensureCapturedContact(
       businessId,
       error: errText(err)
     });
-    return { created: false };
+    return { created: false, emailInvalid: false };
   }
 
   // Existence pre-check, alias-aware (a merged-away number lives in
@@ -148,10 +164,13 @@ export async function ensureCapturedContact(
   // Email link: future inbound mail from this address rolls up to the same
   // phone-keyed profile. Independent of the rollup outcome, the link helper
   // creates a minimal profile itself when needed and never clobbers an
-  // owner-set address.
+  // owner-set address. An invalid address is refused, never saved, and the
+  // flag rides back so the caller can ask the person to repeat it.
+  let emailInvalid = false;
   if (email) {
     try {
-      await linkCustomerEmail(businessId, input.e164, email, db);
+      const link = await linkCustomerEmail(businessId, input.e164, email, db);
+      emailInvalid = link.invalidEmail;
     } catch (err) {
       logger.warn("capture-contact: linkCustomerEmail failed", {
         businessId,
@@ -160,7 +179,7 @@ export async function ensureCapturedContact(
     }
   }
 
-  if (existedBefore || !rolledUp) return { created: false };
+  if (existedBefore || !rolledUp) return { created: false, emailInvalid };
 
   // Source tag on the NEW row only (never touch an existing contact's tags):
   // lets the owner's CRM views and `contact_created` flow conditions single
@@ -192,10 +211,13 @@ export async function ensureCapturedContact(
     contact: {
       e164: input.e164,
       ...(name ? { name } : {}),
-      ...(email ? { email } : {}),
+      // An invalid address is never carried into the event: a flow acting
+      // on it would email a dead address, or worse, file it as the
+      // contact's email from the event side.
+      ...(email && !emailInvalid ? { email } : {}),
       ...(sourceTag ? { tags: [sourceTag] } : {})
     },
     dedupeKey: `ce:created:${input.e164}:${Date.now()}`
   });
-  return { created: true };
+  return { created: true, emailInvalid };
 }
