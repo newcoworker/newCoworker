@@ -12,9 +12,7 @@ import {
   MESSENGER_ENGINE_DEFAULT_MODEL,
   MESSENGER_ENGINE_HISTORY_LIMIT,
   MESSENGER_ENGINE_MAX_TOOL_ROUNDS,
-  MESSENGER_ENGINE_OVER_CAP_REFUSAL,
   MESSENGER_ENGINE_TURN_TIMEOUT_MS,
-  messengerOverCapRefusal,
   runMessengerGeminiTurn,
   type MessengerGeminiTurnDeps
 } from "@/lib/messenger/engine";
@@ -116,6 +114,9 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
     | "getCustomerLanguages"
     | "persistConversationLanguage"
     | "fetchContactLanguage"
+    | "getOverCapBehavior"
+    | "fireCapAlert"
+    | "hasSentLocalHandoff"
   >
 > {
   return {
@@ -136,6 +137,9 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
       preferred_language: null,
       language_source: null
     })),
+    getOverCapBehavior: vi.fn(async () => "local" as const),
+    fireCapAlert: vi.fn(async () => undefined),
+    hasSentLocalHandoff: vi.fn(async () => false),
     ...overrides
   };
 }
@@ -266,7 +270,7 @@ describe("runMessengerGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
   });
 
-  it("refuses over-cap turns without calling Google or metering", async () => {
+  it("sends the handoff line on the first over-cap local turn, without calling Google or metering, and fires the cap alert", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -275,16 +279,99 @@ describe("runMessengerGeminiTurn", () => {
     });
     const res = await runMessengerGeminiTurn(ARGS, deps);
     expect(res).toEqual({
-      reply: MESSENGER_ENGINE_OVER_CAP_REFUSAL,
+      reply: "Let me have someone get back to you.",
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0
     });
     expect(deps.chatStep).not.toHaveBeenCalled();
     expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.getSpendSnapshot).toHaveBeenCalledWith(BIZ, "standard");
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      conversationId: CONV_ID,
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
   });
 
-  it("speaks the over-cap refusal in the thread's stored language", async () => {
+  it("sends nothing on the second over-cap local turn in the same conversation and period, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      hasSentLocalHandoff: vi.fn(async () => true)
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      suppressReason: "local_handoff_sent",
+      toolRounds: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("suppresses over-cap turns in pause mode: no reply at all, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => "pause" as const)
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      suppressReason: "pause",
+      toolRounds: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "pause",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("a failed over-cap behavior read falls back to local, Brian's default", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => {
+        throw new Error("db down");
+      })
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(res.reply).toBe("Let me have someone get back to you.");
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
+  });
+
+  it("speaks the over-cap handoff line in the thread's stored language", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -296,8 +383,7 @@ describe("runMessengerGeminiTurn", () => {
       deps
     );
     expect(res.refusedOverCap).toBe(true);
-    expect(res.reply).toBe(messengerOverCapRefusal("es"));
-    expect(res.reply).toContain("asistente de chat");
+    expect(res.reply).toBe("Voy a pedirle a alguien que te responda.");
   });
 
   it("grounds the system instruction with the vault instructions then the preamble", async () => {
@@ -306,6 +392,7 @@ describe("runMessengerGeminiTurn", () => {
     expect(res).toEqual({
       reply: "Standard is $99/mo on a 24-month plan.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0
     });
 
@@ -482,7 +569,7 @@ describe("runMessengerGeminiTurn", () => {
         )
     });
     const res = await runMessengerGeminiTurn(ARGS, deps);
-    expect(res).toEqual({ reply: "It is $99/mo.", refusedOverCap: false, toolRounds: 1 });
+    expect(res).toEqual({ reply: "It is $99/mo.", refusedOverCap: false, suppressedOverCap: false, toolRounds: 1 });
 
     expect(deps.executeTool).toHaveBeenCalledWith(BIZ, "webchat_business_knowledge_lookup", {
       question: "price?"

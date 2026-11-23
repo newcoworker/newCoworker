@@ -14,6 +14,8 @@ import {
   setBusinessAdminPinned,
   setBusinessPaused,
   setCustomerChannelsEnabled,
+  getOverCapBehavior,
+  setOverCapBehavior,
   updateBusinessName,
   updateBusinessOwnerEmail,
   updateBusinessOwnerEmailIfPending,
@@ -532,6 +534,56 @@ describe("db/businesses", () => {
     await expect(setCustomerChannelsEnabled("uuid-biz-1", true)).rejects.toThrow(
       "setCustomerChannelsEnabled"
     );
+  });
+
+  it("getOverCapBehavior returns the stored choice, defaulting null to local", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: "pause" }, error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(getOverCapBehavior("uuid-biz-1")).resolves.toBe("pause");
+    expect(db.select).toHaveBeenCalledWith("over_cap_behavior");
+    expect(db.eq).toHaveBeenCalledWith("id", "uuid-biz-1");
+
+    const nullRow = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: null }, error: null })
+    };
+    await expect(getOverCapBehavior("uuid-biz-1", nullRow as never)).resolves.toBe("local");
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("getOverCapBehavior falls back to local on unknown stored values", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: "mystery" }, error: null })
+    };
+    await expect(getOverCapBehavior("uuid-biz-1", db as never)).resolves.toBe("local");
+  });
+
+  it("getOverCapBehavior throws on error", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(getOverCapBehavior("uuid-biz-1")).rejects.toThrow("getOverCapBehavior");
+  });
+
+  it("setOverCapBehavior writes the choice", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: null }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await setOverCapBehavior("uuid-biz-1", "pause");
+    expect(db.from).toHaveBeenCalledWith("businesses");
+    expect(db.update).toHaveBeenCalledWith({ over_cap_behavior: "pause" });
+    expect(db.eq).toHaveBeenCalledWith("id", "uuid-biz-1");
+  });
+
+  it("setOverCapBehavior throws on error", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: { message: "boom" } }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(setOverCapBehavior("uuid-biz-1", "local")).rejects.toThrow("setOverCapBehavior");
   });
 
   it("updateEnterpriseLimits writes enterprise_limits json", async () => {

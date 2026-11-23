@@ -25,6 +25,7 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import {
   claimWebchatJobForPlatform,
   completeWebchatJobFromPlatform,
+  completeWebchatJobSilentlyFromPlatform,
   failWebchatJobFromPlatform,
   getWebchatJobById,
   listWebchatMessagesSince,
@@ -102,14 +103,21 @@ async function runPlatformEngineTurn(
     );
     toolRounds = result.toolRounds;
     refusedOverCap = result.refusedOverCap;
-    await completeWebchatJobFromPlatform(claimed, result.reply, {
-      costMicros: result.costMicros,
-      model: result.model,
-      promptTokens: result.usage?.promptTokens ?? null,
-      outputTokens: result.usage?.outputTokens ?? null,
-      toolRounds: result.toolRounds,
-      refusedOverCap: result.refusedOverCap
-    });
+    if (result.suppressedOverCap) {
+      // Pause mode, or a local-mode turn whose handoff line already went
+      // out this cap period: the job ends with no outbound message and no
+      // reply persisted, never an empty reply row.
+      await completeWebchatJobSilentlyFromPlatform(claimed, claimed.claimed_at ?? "");
+    } else {
+      await completeWebchatJobFromPlatform(claimed, result.reply, {
+        costMicros: result.costMicros,
+        model: result.model,
+        promptTokens: result.usage?.promptTokens ?? null,
+        outputTokens: result.usage?.outputTokens ?? null,
+        toolRounds: result.toolRounds,
+        refusedOverCap: result.refusedOverCap
+      });
+    }
     outcome = "done";
   } catch (err) {
     errorMessage = err instanceof Error ? err.message : String(err);

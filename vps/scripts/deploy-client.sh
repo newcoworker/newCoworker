@@ -900,13 +900,15 @@ WORKFLOW_JSON=$(jq -nc \
     {
       name: "OwnerCoworkerLocal",
       type: "conversation",
-      # Spend-cap fallback twin of OwnerCoworker. Identical tool surface and
-      # instructions, but pinned to the LOCAL Ollama model ($0 marginal cost).
-      # The owner-chat enqueue route flips a job to startAgent=OwnerCoworkerLocal
-      # once a business crosses its per-period owner-chat spend cap; the worker
-      # honors the per-job startAgent. Slower (CPU prefill) but free, so a
-      # runaway loop degrades to local instead of billing unbounded Gemini.
-      description: "Owner dashboard chat spend-cap fallback: identical to OwnerCoworker but on the local model.",
+      # Spend-cap fallback twin of OwnerCoworker. Same tool surface MINUS
+      # owner_append_business_memory (local over-cap turns must never write
+      # memory), same instructions, but pinned to the LOCAL Ollama model
+      # ($0 marginal cost). The chat-worker routes over-cap simple turns
+      # to startAgent=OwnerCoworkerLocal when a tenant sets over_cap_behavior
+      # to local; pause tenants never reach this agent. Slower (CPU
+      # prefill) but free, so a runaway loop degrades to local instead of
+      # billing unbounded Gemini.
+      description: "Owner dashboard chat spend-cap fallback: OwnerCoworker minus owner_append_business_memory, on the local model.",
       disabled: $localAgentsDisabled,
       instructions: $instructions,
       outputVisibility: "user_facing",
@@ -918,7 +920,6 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_customer_lookup_by_phone",
         "dashboard_customer_set_display_name",
         "dashboard_customer_append_pinned_note",
-        "owner_append_business_memory",
         "send_sms",
         "send_whatsapp",
         "dashboard_schedule_text",

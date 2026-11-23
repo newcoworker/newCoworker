@@ -467,6 +467,26 @@ async function logOwnerAlertSms(
   }
 }
 
+/**
+ * Owner copy for a chat_spend_cap_reached alert, branched on the tenant's
+ * over-cap choice (log_payload.over_cap_behavior, stamped by the detector
+ * that fired the alert).
+ *
+ * Pause: replies stop entirely until the owner buys more usage, and the
+ * copy names where the choice lives (dashboard, below Your Phone) so the
+ * owner can flip it without hunting.
+ *
+ * Local (or an older alert with no behavior stamped, which fired when
+ * local was the only behavior): keep the current local-assuming text and
+ * append the same setting location, so the owner knows the choice exists.
+ */
+function chatSpendCapSummary(overCapBehavior: string): string {
+  if (overCapBehavior === "pause") {
+    return "AI chat budget reached; AI replies are paused until you buy more usage. Change this choice below Your Phone on your dashboard, or buy a Gemini pack from Billing to restore replies.";
+  }
+  return "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore. You can change this choice below Your Phone on your dashboard.";
+}
+
 serve(async (req: Request) => {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
@@ -555,7 +575,7 @@ serve(async (req: Request) => {
     record.task_type === "sms_cap_reached"
       ? "Monthly SMS limit reached; all outbound SMS is paused, including owner and team text alerts (falling back to email and dashboard), until the monthly reset or an SMS pack purchase from Billing."
       : record.task_type === "chat_spend_cap_reached"
-        ? "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore."
+        ? chatSpendCapSummary(String(record.log_payload?.over_cap_behavior ?? ""))
         : record.task_type === "chat_spend_cap_warning"
           ? "You've used 80% of your AI chat budget this period. Buy a Gemini pack from Billing to avoid slower replies."
           : record.task_type === "missed_call_spike"

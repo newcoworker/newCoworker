@@ -158,7 +158,15 @@ describe("workflow seed (deploy-client.sh) executes and has the expected shape",
 
   it("the Local spend-cap twins mirror their primary agent's tool surface exactly", () => {
     expect(agentTools.get("CoworkerLocal")).toEqual(agentTools.get("Coworker"));
-    expect(agentTools.get("OwnerCoworkerLocal")).toEqual(agentTools.get("OwnerCoworker"));
+    // Deliberate exception (PR #2291 rework): OwnerCoworkerLocal carries
+    // the primary surface MINUS owner_append_business_memory. Local
+    // over-cap turns must never write memory, so the local twin has no
+    // memory tool at all (and the worker skips background capture for
+    // local turns too).
+    expect(agentTools.get("OwnerCoworkerLocal")).toEqual(
+      (agentTools.get("OwnerCoworker") ?? []).filter((t) => t !== "owner_append_business_memory")
+    );
+    expect(agentTools.get("OwnerCoworkerLocal")).not.toContain("owner_append_business_memory");
     expect(agentTools.get("WebchatCoworkerLocal")).toEqual(agentTools.get("WebchatCoworker"));
   });
 });
