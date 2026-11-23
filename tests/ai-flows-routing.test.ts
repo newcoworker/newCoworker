@@ -256,6 +256,17 @@ describe("resolveClaimAttribution", () => {
     ).toEqual({ claimedBy: AMY, claimedName: "Amy Laidlaw" });
   });
 
+  it("falls back to the parked offeree when no claim stamp names anyone", () => {
+    // offered is the last resort: with no reply_from and no claimed_by,
+    // the claimer can only be the offeree the offer was parked on.
+    expect(
+      resolveClaimAttribution({
+        offered: DAVE,
+        offered_name: "Dave Lane"
+      })
+    ).toEqual({ claimedBy: DAVE, claimedName: "Dave Lane" });
+  });
+
   it("resolves nothing when no claim stamp exists", () => {
     expect(resolveClaimAttribution({})).toEqual({ claimedBy: "", claimedName: "" });
   });
