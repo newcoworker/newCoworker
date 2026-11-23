@@ -32,7 +32,7 @@ type DoneState = {
 };
 
 export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflictView }) {
-  const t = useTranslations("dashboard.home");
+  const t = useTranslations("dashboard.home.knowledgeConflict");
   const [selected, setSelected] = useState<string | null>(null);
   const [customValue, setCustomValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -109,7 +109,7 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
           disabled={busy}
           className="mt-3 rounded-lg border border-parchment/20 px-3 py-1.5 text-xs font-semibold text-parchment hover:bg-parchment/10 disabled:opacity-50"
         >
-          {busy ? t("knowledgeConflictUndoing") : t("knowledgeConflictUndo")}
+          {busy ? t("undoing") : t("undo")}
         </button>
         {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
       </Card>
@@ -141,21 +141,21 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
           {value.displayValues.length > 1 && (
             <span>
               {" "}
-              {t("knowledgeConflictAlsoSeenAs", {
+              {t("alsoSeenAs", {
                 values: value.displayValues.filter((v) => v !== value.displayValue).join(", ")
               })}
             </span>
           )}
           <span>
             {" "}
-            {t("knowledgeConflictFoundIn", {
+            {t("foundIn", {
               places: value.locations.map((loc) => loc.location).join("; ")
             })}
           </span>
         </div>
       ))}
       <label className="mt-3 block text-xs font-semibold text-parchment/80">
-        {t("knowledgeConflictOtherValue")}
+        {t("otherValue")}
         <input
           type="text"
           value={customValue}
@@ -173,7 +173,7 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
         disabled={!chosenValue || busy}
         className="mt-3 rounded-lg bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink transition-colors hover:bg-claw-green/90 disabled:opacity-50"
       >
-        {busy ? t("knowledgeConflictConfirming") : t("knowledgeConflictConfirm")}
+        {busy ? t("confirming") : t("confirm")}
       </button>
       {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
     </Card>

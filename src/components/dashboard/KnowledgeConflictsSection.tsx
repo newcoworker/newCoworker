@@ -17,7 +17,7 @@ import {
 } from "./KnowledgeConflictCard";
 
 export async function KnowledgeConflictsSection({ businessId }: { businessId: string }) {
-  const t = await getTranslations("dashboard.home");
+  const t = await getTranslations("dashboard.home.knowledgeConflict");
   let rows: Awaited<ReturnType<typeof listOpenConflicts>> = [];
   try {
     rows = await listOpenConflicts(businessId);
@@ -46,8 +46,8 @@ export async function KnowledgeConflictsSection({ businessId }: { businessId: st
   return (
     <div className="space-y-3">
       <div>
-        <h2 className="text-lg font-bold text-parchment">{t("knowledgeConflictTitle")}</h2>
-        <p className="mt-1 text-sm text-parchment/50">{t("knowledgeConflictSubtitle")}</p>
+        <h2 className="text-lg font-bold text-parchment">{t("title")}</h2>
+        <p className="mt-1 text-sm text-parchment/50">{t("subtitle")}</p>
       </div>
       {conflicts.map((conflict) => (
         <KnowledgeConflictCard key={conflict.id} conflict={conflict} />

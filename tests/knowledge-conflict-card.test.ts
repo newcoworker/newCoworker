@@ -12,8 +12,8 @@ import { createRoot, type Root } from "react-dom/client";
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string, vars?: Record<string, unknown>) => {
-    if (key === "knowledgeConflictAlsoSeenAs") return `Also seen as ${String(vars?.values ?? "")}`;
-    if (key === "knowledgeConflictFoundIn") return `Found in ${String(vars?.places ?? "")}`;
+    if (key === "alsoSeenAs") return `Also seen as ${String(vars?.values ?? "")}`;
+    if (key === "foundIn") return `Found in ${String(vars?.places ?? "")}`;
     return key;
   }
 }));
@@ -112,18 +112,18 @@ describe("KnowledgeConflictCard", () => {
       );
     });
     await act(async () => {
-      buttonByText(container, "knowledgeConflictConfirm")?.dispatchEvent(
+      buttonByText(container, "confirm")?.dispatchEvent(
         new MouseEvent("click", { bubbles: true })
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Confirmed $200/week.");
-    expect(buttonByText(container, "knowledgeConflictUndo")).toBeDefined();
+    expect(buttonByText(container, "undo")).toBeDefined();
     expect(container.textContent).not.toContain("Which is current?");
 
     await act(async () => {
-      buttonByText(container, "knowledgeConflictUndo")?.dispatchEvent(
+      buttonByText(container, "undo")?.dispatchEvent(
         new MouseEvent("click", { bubbles: true })
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -139,7 +139,7 @@ describe("KnowledgeConflictCard", () => {
     expect(container.textContent).toContain(
       "Your AI says $100/week and $200/week in different places. Which is current?"
     );
-    expect(buttonByText(container, "knowledgeConflictUndo")).toBeUndefined();
-    expect(buttonByText(container, "knowledgeConflictConfirm")).toBeDefined();
+    expect(buttonByText(container, "undo")).toBeUndefined();
+    expect(buttonByText(container, "confirm")).toBeDefined();
   });
 });

@@ -92,7 +92,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.neverAutoFollowUp",
       "dashboard.employeeAvailability",
       "dashboard.fubImport",
-      "dashboard.home",
+      "dashboard.home.knowledgeConflict",
       "dashboard.home.overCap",
       "dashboard.humanHandoff",
       "dashboard.integrationsCalendly",
