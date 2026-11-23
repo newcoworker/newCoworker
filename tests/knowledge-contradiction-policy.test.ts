@@ -437,11 +437,17 @@ describe("knowledge-contradiction policy detection", () => {
   });
 
   it("round 6: 'un' words that are not negations never flip a claim", () => {
+    // Each pair is a substring pair: the shorter claim sits inside the
+    // longer one, so the two agree unless the leading "un" word flips
+    // polarity. "until", "under", and "unless" are not negations:
+    // their remainders ("til", "der", "less") are not tokens in the
+    // other claim, so stripUnPrefix must leave them alone. Comparing
+    // each phrase to itself would pass even with the guard bypassed,
+    // so these real pairs are the actual proof of the guard.
     for (const [first, second] of [
-      ["until Friday", "until Friday"],
-      ["under 18", "under 18"],
-      ["unlimited", "unlimited"],
-      ["unlimited visits", "unlimited visits"]
+      ["until Friday", "Friday"],
+      ["under 18", "18"],
+      ["unless cancelled", "cancelled"]
     ] as const) {
       const conflicts = detectPolicyConflicts([
         policyFact({ kind: "refund", statement: first }),
