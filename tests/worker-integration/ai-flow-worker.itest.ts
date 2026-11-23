@@ -753,8 +753,12 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
       .eq("id", biz);
     expect(bizErr).toBeNull();
     await seedTelnyx(biz);
-    // The claim starts on the trigger sender's Los Angeles clock...
-    await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+    // The claim starts on the trigger sender's Los Angeles clock. The
+    // stored zone is authoritative (owner source): FIRST is a 416 Toronto
+    // number, so a weak stored zone would be overwritten by area-code
+    // inference and the send would no longer defer on the Los Angeles
+    // clock this test is built around.
+    await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles", timezone_source: "owner" });
     const { data: firstRow, error: firstErr } = await db
       .from("contacts")
       .select("id")
