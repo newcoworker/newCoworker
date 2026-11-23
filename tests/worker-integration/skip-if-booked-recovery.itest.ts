@@ -140,6 +140,34 @@ function twoTextFlow(options?: Record<string, unknown>): Record<string, unknown>
   };
 }
 
+/** Five sends, so steps 1 and 4 can be recovered in separate applies. */
+function fiveTextFlow(options?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    version: 1,
+    trigger: { channel: "webhook", conditions: [] },
+    ...(options ? { options } : {}),
+    steps: [0, 1, 2, 3, 4].map((i) => ({
+      id: `s_${i}`,
+      type: "send_sms",
+      to: "{{vars.lead_phone}}",
+      body: `Black Friday deal ${i}`
+    }))
+  };
+}
+
+/** Two sends on a drip flow (5 minute drip, like the VIP and Past Clients flows). */
+function dripTextFlow(): Record<string, unknown> {
+  return {
+    version: 1,
+    trigger: { channel: "webhook", conditions: [] },
+    drip: { intervalMinutes: 5 },
+    steps: [
+      { id: "s_first", type: "send_sms", to: "{{vars.lead_phone}}", body: "Black Friday deal one" },
+      { id: "s_second", type: "send_sms", to: "{{vars.lead_phone}}", body: "Black Friday deal two" }
+    ]
+  };
+}
+
 async function seedBookedRun(
   businessName: string,
   leadPhone: string,
@@ -2028,6 +2056,239 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
       .neq("id", runId);
     expect(recErr).toBeNull();
     expect(recoveryRows).toHaveLength(0);
+  });
+
+  it("F1: a later step alone is held across applies when an earlier step was already recovered and the contact texted since", async () => {
+    const leadPhone = "+17805550137";
+    const businessId = await seedBusiness(db, "SkipIfBooked Cross Apply Guard");
+    await seedTelnyx(businessId);
+    const flowId = await createFlow(db, businessId, fiveTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "crossapply@example.com", lead_name: "Cross Apply" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // First apply recovers step 1.
+    expect(
+      await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--step-index",
+        "1",
+        "--apply"
+      ])
+    ).toBe(0);
+
+    // The contact texted back after the original run started.
+    const { data: originalRow, error: origErr } = await db
+      .from("ai_flow_runs")
+      .select("created_at")
+      .eq("id", runId)
+      .single();
+    expect(origErr).toBeNull();
+    const runCreatedAt = (originalRow as { created_at: string }).created_at;
+    const replyAt = new Date(new Date(runCreatedAt).getTime() + 60_000).toISOString();
+    const { error: replyErr } = await db.from("sms_inbound_jobs").insert({
+      business_id: businessId,
+      customer_e164: leadPhone,
+      payload: { text: "I already booked" },
+      created_at: replyAt
+    });
+    expect(replyErr).toBeNull();
+
+    // Second apply asks for step 4 alone: held, nothing created.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    let code: number;
+    try {
+      code = await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--step-index",
+        "4",
+        "--apply"
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(
+      logs.some((l) => l.includes(`Skipped run ${runId} step 4: inbound_reply_after_run_start.`))
+    ).toBe(true);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect((recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key)).toEqual([
+      `skipifbooked-recovery:${runId}:1`
+    ]);
+  });
+
+  it("F3: an email-only contact's later step is held when an inbound email arrived after the run started", async () => {
+    const leadEmail = "emailguard@example.com";
+    const businessId = await seedBusiness(db, "SkipIfBooked Email Guard");
+    const flowId = await createFlow(db, businessId, {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      steps: [
+        {
+          id: "s_mail_first",
+          type: "send_email",
+          to: "{{vars.lead_email}}",
+          subject: "Black Friday deal one",
+          body: "Deal one inside"
+        },
+        {
+          id: "s_mail_second",
+          type: "send_email",
+          to: "{{vars.lead_email}}",
+          subject: "Black Friday deal two",
+          body: "Deal two inside"
+        }
+      ]
+    });
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook" },
+      { lead_email: leadEmail, lead_name: "Email Guard" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps).toHaveLength(2);
+    expect(
+      steps.every(
+        (s) => s.status === "skipped" && (s.result as { skipped?: string })?.skipped === "already_booked"
+      )
+    ).toBe(true);
+
+    // The contact emailed back after the original run started.
+    const { data: originalRow, error: origErr } = await db
+      .from("ai_flow_runs")
+      .select("created_at")
+      .eq("id", runId)
+      .single();
+    expect(origErr).toBeNull();
+    const runCreatedAt = (originalRow as { created_at: string }).created_at;
+    const replyAt = new Date(new Date(runCreatedAt).getTime() + 60_000).toISOString();
+    const { error: emailErr } = await db.from("email_log").insert({
+      business_id: businessId,
+      direction: "inbound",
+      from_email: leadEmail,
+      subject: "Re: Black Friday deal one",
+      body_preview: "I already booked",
+      source: "email_trigger",
+      created_at: replyAt
+    });
+    expect(emailErr).toBeNull();
+
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    let code: number;
+    try {
+      code = await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--allow-multi-step",
+        "--apply"
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(
+      logs.some((l) => l.includes(`Skipped run ${runId} step 1: inbound_reply_after_run_start.`))
+    ).toBe(true);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect((recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key)).toEqual([
+      `skipifbooked-recovery:${runId}:0`
+    ]);
+  });
+
+  it("F4: a drip flow refuses --not-before and --spread-minutes with exit 2, and still applies without pacing", async () => {
+    const leadPhone = "+17805550139";
+    const businessId = await seedBusiness(db, "SkipIfBooked Drip Pacing");
+    await seedTelnyx(businessId);
+    const flowId = await createFlow(db, businessId, dripTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "drip@example.com", lead_name: "Drip Lead" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    const notBefore = new Date(Date.now() + 2 * 3600_000);
+    expect(
+      await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--not-before",
+        notBefore.toISOString(),
+        "--apply"
+      ])
+    ).toBe(2);
+    expect(
+      await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--spread-minutes",
+        "30",
+        "--apply"
+      ])
+    ).toBe(2);
+    const { data: refusedRows, error: refusedErr } = await db
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(refusedErr).toBeNull();
+    expect(refusedRows).toHaveLength(0);
+
+    // The refusal is scoped to pacing flags: a plain apply still works.
+    expect(await runRecoveryScript(["--flow-id", flowId, "--run-id", runId, "--apply"])).toBe(0);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect((recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key)).toEqual([
+      `skipifbooked-recovery:${runId}:0`
+    ]);
   });
 });
 

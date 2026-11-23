@@ -107,6 +107,7 @@ export type RecoverySkipReason =
   | "recovery_run_skipped"
   | "multi_step_refused"
   | "inbound_reply_after_run_start"
+  | "email_reply_not_visible"
   | "reply_check_failed";
 
 /** Finished runs are recovered; their step rows are final. */

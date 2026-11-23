@@ -47,8 +47,10 @@ import {
 import {
   applyInboundReplyGuard,
   buildStepsAtSkipTime,
+  dripPacingRefusal,
   fetchAlreadyBookedStepRows,
   fetchDefinitionLiveAt,
+  fetchInboundEmailAt,
   fetchInboundReplyAt,
   parsePacingArgs,
   RECOVERY_STEP_ROWS_CAP,
@@ -1489,6 +1491,10 @@ class FakeQuery {
     this.calls.push(["eq", col, val]);
     return this;
   }
+  ilike(col: string, val: unknown): this {
+    this.calls.push(["ilike", col, val]);
+    return this;
+  }
   gt(col: string, val: unknown): this {
     this.calls.push(["gt", col, val]);
     return this;
@@ -2054,6 +2060,102 @@ describe("fetchInboundReplyAt", () => {
   });
 });
 
+describe("fetchInboundEmailAt", () => {
+  const EMAIL = "jane@example.com";
+  const SINCE = "2026-11-23T10:00:00.000Z";
+
+  function emailDb(opts: {
+    rows?: unknown[] | { message: string };
+    onQuery?: (table: string, q: FakeQuery) => void;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, q) => {
+        opts.onQuery?.(table, q);
+        if (table === "email_log") {
+          if (opts.rows && !Array.isArray(opts.rows)) {
+            return { data: null, error: { message: opts.rows.message } };
+          }
+          return { data: (opts.rows as unknown[] | undefined) ?? [], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest inbound email after the run started, case-insensitively", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane@Example.com" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+  });
+
+  it("returns null when the contact never emailed after the run started", async () => {
+    const { client } = emailDb({ rows: [] });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
+  it("returns null when the latest row is from someone else, never another contact's mail", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "other@example.com" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
+  it("escapes LIKE metacharacters in the address, so an underscore stays literal", async () => {
+    let pattern: unknown = null;
+    const { client } = emailDb({
+      rows: [],
+      onQuery: (_table, q) => {
+        const ilikeCall = q.calls.find((c) => c[0] === "ilike");
+        if (ilikeCall) pattern = ilikeCall[2];
+      }
+    });
+    await fetchInboundEmailAt(client, BIZ_ID, "jane_doe@example.com", SINCE);
+    expect(pattern).toBe("jane\\_doe@example.com");
+  });
+
+  it("throws when the read fails, so the caller holds fail-closed", async () => {
+    const { client } = emailDb({ rows: { message: "email boom" } });
+    await expect(fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).rejects.toThrow(
+      "Inbound email read failed: email boom"
+    );
+  });
+});
+
+describe("dripPacingRefusal", () => {
+  it("refuses --not-before on a drip flow", () => {
+    expect(
+      dripPacingRefusal(
+        { intervalMinutes: 5 },
+        { notBeforeMs: Date.parse("2026-11-27T09:00:00-07:00") }
+      )
+    ).toMatch(/drip/i);
+  });
+
+  it("refuses --spread-minutes on a drip flow", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, { spreadMinutes: 30 })).toMatch(/drip/i);
+  });
+
+  it("allows pacing flags when the flow has no drip", () => {
+    expect(
+      dripPacingRefusal(null, { notBeforeMs: Date.parse("2026-11-27T09:00:00-07:00") })
+    ).toBeNull();
+    expect(dripPacingRefusal(undefined, { spreadMinutes: 30 })).toBeNull();
+  });
+
+  it("allows a drip flow with no pacing flags", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, {})).toBeNull();
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, { spreadMinutes: 0 })).toBeNull();
+  });
+
+  it("ignores a drip value that is not a positive interval", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 0 }, { notBeforeMs: 1 })).toBeNull();
+    expect(dripPacingRefusal({ intervalMinutes: "5" }, { notBeforeMs: 1 })).toBeNull();
+  });
+});
+
 describe("applyInboundReplyGuard", () => {
   function recoveryPlan(runId: string, index: number, phone = "+15551234567"): RecoveryPlan {
     return {
@@ -2072,9 +2174,15 @@ describe("applyInboundReplyGuard", () => {
     replyAt?: string | null;
     inboundError?: string;
     onInboundQuery?: () => void;
+    /** Latest inbound email after the run started, for the email_log check. */
+    emailAt?: string | null;
+    emailFrom?: string;
+    emailError?: string;
+    /** Rows the business-level inbound-email probe sees; an error object makes the probe fail. */
+    probeRows?: unknown[] | { message: string };
   }): { client: SupabaseClient } {
     return stubDb({
-      query: (table, _q) => {
+      query: (table, q) => {
         if (table === "contacts") return { data: [], error: null };
         if (table === "sms_inbound_jobs") {
           opts.onInboundQuery?.();
@@ -2084,9 +2192,46 @@ describe("applyInboundReplyGuard", () => {
             error: null
           };
         }
+        if (table === "email_log") {
+          const selectCall = q.calls.find((c) => c[0] === "select");
+          if (selectCall?.[1] === "id") {
+            // Business-level inbound-email probe (owner-mailbox blindness).
+            if (opts.probeRows && !Array.isArray(opts.probeRows)) {
+              return { data: null, error: { message: opts.probeRows.message } };
+            }
+            return { data: opts.probeRows ?? [], error: null };
+          }
+          if (opts.emailError) return { data: null, error: { message: opts.emailError } };
+          return {
+            data: opts.emailAt
+              ? [{ created_at: opts.emailAt, from_email: opts.emailFrom ?? "jane@example.com" }]
+              : [],
+            error: null
+          };
+        }
         return { data: [], error: null };
       }
     });
+  }
+
+  /** Guard options pinning the cross-apply state: prior recoveries, the lowest booked index, blind email steps. */
+  function guardOpts(overrides?: {
+    recovered?: string[];
+    lowest?: [string, number][];
+    blindKeys?: string[];
+    allowEmailBlind?: boolean;
+  }): {
+    alreadyRecoveredKeys: Set<string>;
+    lowestBookedIndexByRun: Map<string, number>;
+    emailBlindPlanKeys: Set<string>;
+    allowEmailBlind: boolean;
+  } {
+    return {
+      alreadyRecoveredKeys: new Set(overrides?.recovered ?? []),
+      lowestBookedIndexByRun: new Map(overrides?.lowest ?? []),
+      emailBlindPlanKeys: new Set(overrides?.blindKeys ?? []),
+      allowEmailBlind: overrides?.allowEmailBlind ?? false
+    };
   }
 
   it("keeps the first step and holds later ones when the contact replied after the run started", async () => {
@@ -2098,7 +2243,13 @@ describe("applyInboundReplyGuard", () => {
       }
     });
     const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
-    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
     expect(kept.map((p) => p.step.index)).toEqual([2]);
     expect(held).toHaveLength(1);
     expect(held[0].plan.step.index).toBe(4);
@@ -2111,7 +2262,13 @@ describe("applyInboundReplyGuard", () => {
   it("keeps every step when the contact never replied", async () => {
     const { client } = guardDb({ replyAt: null });
     const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
-    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
     expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
     expect(held).toEqual([]);
   });
@@ -2119,7 +2276,13 @@ describe("applyInboundReplyGuard", () => {
   it("holds later steps fail-closed when the reply lookup fails", async () => {
     const { client } = guardDb({ inboundError: "inbound boom" });
     const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
-    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
     expect(kept.map((p) => p.step.index)).toEqual([2]);
     expect(held).toHaveLength(1);
     expect(held[0].checkFailed).toBe(true);
@@ -2134,23 +2297,207 @@ describe("applyInboundReplyGuard", () => {
       client,
       BIZ_ID,
       plans,
-      new Map()
+      new Map(),
+      guardOpts({ lowest: [[RUN_A, 2]] })
     );
     expect(kept.map((p) => p.step.index)).toEqual([2]);
     expect(held[0].checkFailed).toBe(true);
     expect(held[0].error).toContain("no recorded start time");
   });
 
-  it("replays later steps for a contact with no phone: no text-reply signal to check", async () => {
+  it("checks email replies for a contact with no phone: later steps replay only when no email reply arrived", async () => {
     const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
     const emailPlan = (index: number): RecoveryPlan => ({
       ...recoveryPlan(RUN_A, index),
-      contact: { name: "Jane", phone: "", email: "jane@example.com" }
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
     });
     const plans = [emailPlan(2), emailPlan(4)];
-    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
     expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
     expect(held).toEqual([]);
+  });
+
+  it("F1: a later step alone is held when an earlier step was already recovered and the contact texted since", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    // Step 1 was recovered in an earlier apply; this apply asks for step 4 alone.
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ recovered: [recoveryDedupeKey(RUN_A, 1)], lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("F2: the same later step alone is held fail-closed when the reply lookup errors", async () => {
+    const { client } = guardDb({ inboundError: "inbound boom" });
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ recovered: [recoveryDedupeKey(RUN_A, 1)], lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].replyAt).toBeNull();
+    expect(held[0].error).toContain("inbound boom");
+  });
+
+  it("F3: an email-only contact's later step is held when an inbound email arrived after the run started", async () => {
+    const { client } = guardDb({ emailAt: "2026-11-23T12:00:00.000Z" });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 0]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("guards a step above the lowest already-booked send even when it is first in this apply", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+  });
+
+  it("keeps the run's first already-booked send unguarded even when the contact replied", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 1]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("holds a later owner-mailbox email step when no inbound mail is logged for the business", async () => {
+    const { client } = guardDb({ probeRows: [] });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const {
+      plans: kept,
+      held,
+      emailBlind
+    } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt, guardOpts({
+      lowest: [[RUN_A, 0]],
+      blindKeys: [`${RUN_A}:1`]
+    }));
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].emailBlind).toBe(true);
+    expect(held[0].checkFailed).toBe(false);
+    expect(emailBlind).toBe(true);
+  });
+
+  it("holds a blind owner-mailbox email step fail-closed when the visibility probe errors", async () => {
+    const { client } = guardDb({ probeRows: { message: "probe boom" } });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 0]], blindKeys: [`${RUN_A}:1`] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].error).toContain("probe boom");
+  });
+
+  it("applies a blind owner-mailbox email step when the override flag is passed", async () => {
+    const { client } = guardDb({ probeRows: [] });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 0]], blindKeys: [`${RUN_A}:1`], allowEmailBlind: true })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0, 1]);
+    expect(held).toEqual([]);
+  });
+
+  it("runs the email check for an owner-mailbox step when inbound mail is logged for the business", async () => {
+    const { client } = guardDb({
+      probeRows: [{ id: "00000000-0000-4000-8000-000000000001" }],
+      emailAt: "2026-11-23T12:00:00.000Z"
+    });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 0]], blindKeys: [`${RUN_A}:1`] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].emailBlind).toBeFalsy();
   });
 
   it("the guard is per run: the first step of each run always replays", async () => {
@@ -2160,7 +2507,18 @@ describe("applyInboundReplyGuard", () => {
       [RUN_A, RUN_START],
       [RUN_B, RUN_START]
     ]);
-    const { plans: kept, held } = await applyInboundReplyGuard(client, BIZ_ID, plans, bothCreated);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      bothCreated,
+      guardOpts({
+        lowest: [
+          [RUN_A, 2],
+          [RUN_B, 1]
+        ]
+      })
+    );
     expect(kept.map((p) => [p.originalRunId, p.step.index])).toEqual([
       [RUN_A, 2],
       [RUN_B, 1]
