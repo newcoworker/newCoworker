@@ -483,8 +483,18 @@ describe("Loupe workflow pins", () => {
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    expect(workflow).toContain("--branch v0.2.2-nc.6");
-    expect(workflow).not.toContain("v0.2.2-nc.5");
+    // The pinned Action tag is the single source of truth. Parse it from
+    // the clone line and require every other version reference to name the
+    // same tag, so a bump cannot update the pin without the comment and
+    // the config.
+    const pin = workflow.match(/--branch (v\d+\.\d+\.\d+-nc\.\d+)/);
+    expect(pin).not.toBeNull();
+    const pinnedTag = pin![1];
+    expect(workflow).toContain(`--branch ${pinnedTag}`);
+    expect(workflow).toContain(`# ${pinnedTag} also fails a single chunk`);
+    for (const found of workflow.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
+      expect(found).toBe(pinnedTag);
+    }
     expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
     expect(workflow).toContain("apps/action/dist/index.js");
     expect(workflow).not.toContain("Gigadrive/lupe");
@@ -561,8 +571,10 @@ describe("Loupe workflow pins", () => {
     expect(gate).not.toContain("Cursor Bugbot concluded SUCCESS");
     expect(gate).not.toContain("fallback-only");
     expect(gate).toContain("Bugbot SUCCESS does not skip");
-    expect(config).toContain("v0.2.2-nc.6");
-    expect(config).not.toContain("v0.2.2-nc.5");
+    expect(config).toContain(pinnedTag);
+    for (const found of config.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
+      expect(found).toBe(pinnedTag);
+    }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
   });
