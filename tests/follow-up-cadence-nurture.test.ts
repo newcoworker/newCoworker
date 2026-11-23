@@ -1171,11 +1171,150 @@ describe("classifyCadenceReply", () => {
     // Round 12, item 4: the joiner skip handles two-word joiners
     // ("and or", "or to") before the second number, not just one.
     ["stop texting me after 2 and or 3 times", "not_interested"],
-    ["stop texting me after 2 or to 3 times", "not_interested"]
+    ["stop texting me after 2 or to 3 times", "not_interested"],
+    // Round 13: one precedence rule for time redirects. A never/ever
+    // token outside a leading negator widens the refusal (see
+    // hasRedirectWidener), and a number followed by a count noun is
+    // not a clock time (see isClockTimeAfter). The three r12
+    // regressions and three more fail-first rows become opt-outs.
+    ["no me escribas jamas, ni tan tarde ni temprano", "not_interested"],
+    ["no me escriban despues de las 8 ni nunca", "not_interested"],
+    ["Ya no me escribas, despues de las 3 semanas que llevo diciendolo", "not_interested"],
+    ["Stop, thanks for everything", "not_interested"],
+    ["no me llames nunca, ni antes de las 9", "not_interested"],
+    ["No mas mensajes gracias por todo, bendiciones", "not_interested"],
+    // Round 13 pins: a leading "nunca"/"jamas" is just the negator
+    // of the verb, so the redirect still fires; a plain clock time
+    // with no widener still pauses.
+    ["No me escribas despues de las 9", "other"],
+    ["call after 5 and or 6", "other"],
+    ["Thanks for everything, we found a house", "other"],
+    // Round 13: the shared clock-time guard covers "de la
+    // manana/tarde/noche", "y media" and ":MM" (which reads as a
+    // bare number after cleanup).
+    ["No me escribas despues de las 8 de la manana", "other"],
+    ["No me escribas despues de las 8 y media", "other"],
+    ["Stop texting me, call after 5:30", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
+  });
+});
+
+describe("classifyCadenceReply time-redirect matrix", () => {
+  // Round 13: the cross product of refusal, time clause, widener and
+  // sign-off. One invariant: with a widener, or with a count-noun
+  // "time", the reply is an opt-out; with a plain clock time and no
+  // widener, it is a pause. The invariant only decides cells where
+  // the refusal is one the classifier recognizes: a negator and a
+  // verb from different languages ("nunca text me", "don't escribas")
+  // carry no opt-out cue, so those cells are undecided and counted,
+  // not asserted. A sign-off combined with a plain clock time is
+  // also undecided: the redirect fires, but whether the sign-off
+  // should override it is a product decision, not a guess, so those
+  // cells are counted, not asserted.
+  const SPANISH_NEGATORS = ["no", "nunca", "jamas", "ya no"];
+  const SPANISH_VERBS = ["escribas", "escriban", "llames", "llamen", "contactes"];
+  const ENGLISH_NEGATORS = ["don't", "never", "stop"];
+  const ENGLISH_VERBS = ["text", "call", "message"];
+  const NEGATORS = [...SPANISH_NEGATORS, ...ENGLISH_NEGATORS];
+  const VERBS = [...SPANISH_VERBS, ...ENGLISH_VERBS];
+  const ING_FORMS: Record<string, string> = {
+    text: "texting",
+    call: "calling",
+    message: "messaging"
+  };
+  const TIME_CLAUSES: Array<{ text: string; kind: "none" | "plain" | "count" }> = [
+    { text: "", kind: "none" },
+    { text: "antes de las 8", kind: "plain" },
+    { text: "despues de las 8", kind: "plain" },
+    { text: "hasta enero", kind: "plain" },
+    { text: "tan tarde", kind: "plain" },
+    { text: "before 5", kind: "plain" },
+    { text: "after 5", kind: "plain" },
+    { text: "until January", kind: "plain" },
+    { text: "despues de las 3 semanas", kind: "count" },
+    { text: "antes de las 2 veces", kind: "count" },
+    { text: "after 3 times", kind: "count" },
+    { text: "before 2 messages", kind: "count" }
+  ];
+  const WIDENERS: Array<{
+    text: string;
+    placement: "after-refusal" | "end";
+    kind: "none" | "widener";
+  }> = [
+    { text: "", placement: "end", kind: "none" },
+    { text: "ni nunca", placement: "end", kind: "widener" },
+    { text: "ni jamas", placement: "end", kind: "widener" },
+    { text: "jamas", placement: "after-refusal", kind: "widener" },
+    { text: "or ever", placement: "end", kind: "widener" },
+    { text: "ever again", placement: "end", kind: "widener" }
+  ];
+  const SIGN_OFFS = ["", ", gracias por todo", ", thanks for everything"];
+
+  function refusalText(negator: string, verb: string): string | null {
+    if (SPANISH_NEGATORS.includes(negator) && SPANISH_VERBS.includes(verb)) {
+      return `${negator} me ${verb}`;
+    }
+    if (ENGLISH_NEGATORS.includes(negator) && ENGLISH_VERBS.includes(verb)) {
+      if (negator === "stop") return `stop ${ING_FORMS[verb]} me`;
+      return `${negator} ${verb} me`;
+    }
+    return null;
+  }
+
+  it("holds the opt-out invariant on every decided cell", () => {
+    const failures: string[] = [];
+    let total = 0;
+    let decided = 0;
+    let noOptOutCue = 0;
+    let signOffWithPlainTime = 0;
+    for (const negator of NEGATORS) {
+      for (const verb of VERBS) {
+        const base = refusalText(negator, verb);
+        for (const time of TIME_CLAUSES) {
+          for (const widener of WIDENERS) {
+            for (const signOff of SIGN_OFFS) {
+              total++;
+              if (base === null) {
+                noOptOutCue++;
+                continue;
+              }
+              let text = base;
+              if (widener.placement === "after-refusal" && widener.text) {
+                text += ` ${widener.text}`;
+              }
+              if (time.text) text += `, ${time.text}`;
+              if (widener.placement === "end" && widener.text) text += ` ${widener.text}`;
+              if (signOff) text += signOff;
+              let expected: "not_interested" | "other" | null;
+              if (widener.kind === "widener" || time.kind === "count" || time.kind === "none") {
+                expected = "not_interested";
+              } else if (signOff) {
+                signOffWithPlainTime++;
+                continue;
+              } else {
+                expected = "other";
+              }
+              decided++;
+              const got = classifyCadenceReply(text);
+              if (got !== expected) {
+                failures.push(`${text} => ${got}, expected ${expected}`);
+              }
+            }
+          }
+        }
+      }
+    }
+    // Pin the shape so a silent change to a list or to the decision
+    // rule fails loudly instead of shrinking the matrix: 7 negators
+    // x 8 verbs x 12 time clauses x 6 wideners x 3 sign-offs.
+    expect(total).toBe(12096);
+    expect(decided).toBe(5858);
+    expect(noOptOutCue).toBe(5832);
+    expect(signOffWithPlainTime).toBe(406);
+    expect(failures).toEqual([]);
   });
 });
 
