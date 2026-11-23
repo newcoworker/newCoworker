@@ -10,6 +10,7 @@ import {
   inboundVoicemailScript,
   intakeSystemInstruction,
   iosScreeningLine,
+  IVR_GATED_SCREENING_SCOPE_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
@@ -2009,6 +2010,40 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
   });
 });
 
+// The four assembled paths, in the same argument order the bridge passes
+// them (gemini-telnyx-bridge.ts). hasVoicemailTool is true on every path
+// that can reach a recording, and hasEndCall is true so the goodbye rule
+// ships too. Hoisted to module scope so the round-7 tests reuse the same
+// paths instead of rebuilding them (r7 assemblePaths fix).
+//
+// The ivr-gated path passes the transfer object the bridge passes on a
+// real takeover session: the bridge passes
+// `intake.allowTransfer ? { agentName } : undefined`, and a takeover
+// session authorizes a warm transfer, so the deployed ivr-gated prompt
+// is built WITH transfer set. Passing undefined here hid that the
+// screening block shipped Apple call screening on the partner's leg
+// whenever transfer was set (r7).
+function assemblePaths(): Record<string, string> {
+  const base = {
+    business: "BA Fitness",
+    tz: "America/Denver",
+  };
+  return {
+    outbound: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, false
+    ),
+    outboundDeterministic: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, true
+    ),
+    inboundUngated: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, false, undefined, false
+    ),
+    ivrGatedInbound: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, { agentName: "Dave" }, false, undefined, undefined, true, true, undefined, false
+    ),
+  };
+}
+
 /**
  * #2296 round 6 (NCPO review of a93e76f3): the screening carve-out in both
  * OUTBOUND lines pointed at "the call screening rule", which only ships on
@@ -2018,30 +2053,6 @@ describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
  * ivr-gated inbound path too. One failing-first test per brief item.
  */
 describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => {
-  // The four assembled paths, in the same argument order the bridge passes
-  // them (gemini-telnyx-bridge.ts). hasVoicemailTool is true on every path
-  // that can reach a recording, and hasEndCall is true so the goodbye rule
-  // ships too.
-  function assemblePaths(): Record<string, string> {
-    const base = {
-      business: "BA Fitness",
-      tz: "America/Denver",
-    };
-    return {
-      outbound: intakeSystemInstruction(
-        base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, false
-      ),
-      outboundDeterministic: intakeSystemInstruction(
-        base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, true
-      ),
-      inboundUngated: intakeSystemInstruction(
-        base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, false, undefined, false
-      ),
-      ivrGatedInbound: intakeSystemInstruction(
-        base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, true, true, undefined, false
-      ),
-    };
-  }
 
   it("no path dangles 'follow the call screening rule instead'; the behavior is inlined", () => {
     for (const [name, instr] of Object.entries(assemblePaths())) {
@@ -2096,13 +2107,19 @@ describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => 
     expect(instr).toContain(roboticScreenerLine("BA Fitness", true));
     expect(instr).toContain(gatekeeperLine("BA Fitness", true));
     expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
-    // The screening rules land before the voicemail rule they narrow, as
-    // on the outbound paths.
-    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
-      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    // Round 7 supersedes the round-6 ordering for this path: the screening
+    // rules no longer land before the voicemail rule. They land after the
+    // transfer menu line that defines the accept-digit sequence, scoped to
+    // after the digit by IVR_GATED_SCREENING_SCOPE_LINE, so the model never
+    // applies them to the partner's menu itself.
+    expect(instr.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeLessThan(
+      instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)
     );
-    expect(instr.indexOf(gatekeeperLine("BA Fitness", true))).toBeLessThan(
-      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    expect(instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)).toBeLessThan(
+      instr.indexOf(roboticScreenerLine("BA Fitness", true))
+    );
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(gatekeeperLine("BA Fitness", true))
     );
     // The transfer menu line still ships on this path.
     expect(instr).toContain(TRANSFER_PARTNER_MENU_LINE);
@@ -2110,6 +2127,77 @@ describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => 
     // the ivr gate opens them.
     expect(assemblePaths().inboundUngated).not.toContain(roboticScreenerLine("BA Fitness", true));
     expect(assemblePaths().inboundUngated).not.toContain(gatekeeperLine("BA Fitness", true));
+  });
+});
+
+/**
+ * #2296 round 7 (NCPO range-diff, Nov 23): TRANSFER_PARTNER_MENU_LINE
+ * still says "ONE EXCEPTION, and it comes first" and "A live person
+ * speaking on the seller's line is the referral: greet them", but the
+ * screener and gatekeeper lines shipped BEFORE it, unscoped. Read
+ * top-down, the model met the screener rule ("say one short identifying
+ * sentence" to a robotic voice) and the gatekeeper rule ("that person is
+ * a gatekeeper, not the lead") before the rule that says the pre-accept
+ * audio is only the partner's menu, to be met with silence + the digit.
+ * The two rules now ship after the transfer menu line, bound to the
+ * post-accept audio by IVR_GATED_SCREENING_SCOPE_LINE.
+ *
+ * The assemblePaths fix rides along: ivrGatedInbound now passes the
+ * transfer object the bridge passes on a real takeover session, so the
+ * tests assemble the deployed configuration instead of a transfer-less
+ * one that hid the Apple-screening leak (the screening block shipped
+ * iosScreeningLine whenever transfer was set).
+ */
+describe("intakeSystemInstruction: #2296 round 7 ivr-gated screening scoped to after the accept digit", () => {
+  it("the ivr-gated prompt scopes the screener and gatekeeper lines to after the accept digit", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(IVR_GATED_SCREENING_SCOPE_LINE);
+    expect(IVR_GATED_SCREENING_SCOPE_LINE).toContain("only AFTER you have pressed the accept digit");
+    // Reading order matches the call sequence: the transfer menu line
+    // defines the accept digit first, then the scope binds the next two
+    // rules to the audio after it.
+    expect(instr.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeLessThan(
+      instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)
+    );
+    expect(instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)).toBeLessThan(
+      instr.indexOf(roboticScreenerLine("BA Fitness", true))
+    );
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(gatekeeperLine("BA Fitness", true))
+    );
+  });
+
+  it("Apple screening stays off the ivr-gated leg even when a warm transfer is authorized", () => {
+    // assemblePaths builds ivrGatedInbound WITH transfer set, mirroring
+    // the bridge on a real takeover session.
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+    // And the same holds without transfer: the screening block is gated
+    // on the path, not on the transfer flag.
+    const noTransfer = intakeSystemInstruction(
+      "BA Fitness", undefined, "America/Denver", [], true, undefined, false, undefined, undefined, true, true, undefined, false
+    );
+    expect(noTransfer).not.toContain(iosScreeningLine("BA Fitness"));
+    // Control: outbound still ships it.
+    expect(assemblePaths().outbound).toContain(iosScreeningLine("BA Fitness"));
+  });
+
+  it("the outbound path keeps the screening rules before the voicemail rule they narrow", () => {
+    const instr = assemblePaths().outbound;
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    expect(instr.indexOf(gatekeeperLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+  });
+
+  it("the ungated inbound path still carries no screening rules at all", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(IVR_GATED_SCREENING_SCOPE_LINE);
+    expect(instr).not.toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr).not.toContain(gatekeeperLine("BA Fitness", true));
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
   });
 });
 

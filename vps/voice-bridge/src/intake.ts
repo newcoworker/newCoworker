@@ -299,6 +299,27 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
 export const TRANSFER_PARTNER_MENU_LINE =
   "ONE EXCEPTION, and it comes first: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting. After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until the seller's own line is reached. A live person speaking on the seller's line is the referral: greet them and continue, never call `voicemail_reached`, never leave a voicemail, and do not hang up because they answered; after intake, wrap up as the rest of the prompt requires. Only a real mailbox greeting on the seller's line is a mailbox: if you hear one, for example 'the person you are calling is not available, leave a message after the tone', report it with `voicemail_reached`.";
 
+/**
+ * Scope for the screener and gatekeeper rules on the ivr-gated path.
+ *
+ * The two rules ship after TRANSFER_PARTNER_MENU_LINE (see
+ * intakeSystemInstruction), and this sentence binds them to the audio
+ * AFTER the accept digit: before the digit the only voice is the
+ * partner's own automated menu, which the transfer rule meets with
+ * silence + the digit. Without the scope, the screener rule ("say one
+ * short identifying sentence" to a robotic voice asking for a name)
+ * fires on the menu itself, and the gatekeeper rule ("that person is a
+ * gatekeeper, not the lead") fires on the seller themself, who the
+ * transfer rule says is the referral to greet. (NCPO, PR #2296 round 7.)
+ *
+ * Self-contained on purpose: it carries the stay-silent-and-press
+ * instruction itself, so it still bounds the two rules on the rare
+ * ivr-gated session where the voicemail tool (and with it the transfer
+ * menu line) is absent.
+ */
+export const IVR_GATED_SCREENING_SCOPE_LINE =
+  "The screener and gatekeeper rules below apply only AFTER you have pressed the accept digit and the seller's own line has been dialled. Before the digit, the only voice is the referral service's own automated menu: stay silent, press the digit when asked, and never treat the menu as a screener or a gatekeeper.";
+
 export function intakeSystemInstruction(
   businessName: string,
   persona: string | undefined,
@@ -471,16 +492,19 @@ export function intakeSystemInstruction(
   // A gatekeeper is a live person fetching the lead, not a recording: the
   // assistant waits instead of closing, and says nothing about a clinic
   // or a medical visit to anyone but the lead.
-  if (outboundCall || transfer) {
+  //
+  // Not on the ivr-gated path, even when the flow also authorized a warm
+  // transfer: Apple screening answers calls WE place, and the ivr-gated
+  // leg is the partner's bridge to the seller. The screener and gatekeeper
+  // rules ship after the transfer menu line below instead, scoped to after
+  // the accept digit (see IVR_GATED_SCREENING_SCOPE_LINE): before the
+  // digit the only voice is the partner's menu, which the transfer rule
+  // meets with silence + the digit, so an unscoped screener rule could
+  // speak an identifying sentence at the menu and an unscoped gatekeeper
+  // rule could wait on the seller themself instead of greeting them as
+  // the referral (NCPO, PR #2296 round 7).
+  if (!ivrGated && (outboundCall || transfer)) {
     lines.push(iosScreeningLine(businessName));
-    lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
-    lines.push(gatekeeperLine(businessName, hasVoicemailTool));
-  } else if (ivrGated) {
-    // Partner-transfer intake: the seller's own leg can still be answered
-    // by a robotic screener or by a real person offering to fetch the
-    // seller, so those two rules ship here too. Apple call screening does
-    // not: it answers calls WE place, and this leg is the partner's bridge
-    // to the seller.
     lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
     lines.push(gatekeeperLine(businessName, hasVoicemailTool));
   }
@@ -497,6 +521,22 @@ export function intakeSystemInstruction(
     // Ordered after the rule it narrows, so the model reads the exception
     // against a rule it has already been given rather than the reverse.
     if (ivrGated) lines.push(TRANSFER_PARTNER_MENU_LINE);
+  }
+  // Partner-transfer intake: the seller's own leg can still be answered by
+  // a robotic screener or by a real person offering to fetch the seller, so
+  // those two rules ship here, after the transfer menu line that defines
+  // the accept-digit sequence and bound to it by the scope line. They must
+  // not ship before it: unscoped, the screener rule ("say one short
+  // identifying sentence" to a robotic voice) fires on the partner's menu
+  // itself, and the gatekeeper rule ("that person is a gatekeeper, not the
+  // lead") fires on the seller themself. This ships whether or not the
+  // voicemail tool exists: the seller's leg needs the rules either way,
+  // and the scope line carries the stay-silent-and-press instruction
+  // itself when the transfer menu line is absent.
+  if (ivrGated) {
+    lines.push(IVR_GATED_SCREENING_SCOPE_LINE);
+    lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
+    lines.push(gatekeeperLine(businessName, hasVoicemailTool));
   }
   // THE one callback number, stated as data rather than as another rule. The
   // 45-day fabrication audit found every invented number on a call where the
