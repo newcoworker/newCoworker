@@ -195,17 +195,25 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
   // A multi-part word matches only when ALL its parts appear consecutively
   // in the message tokens, so "RE/MAX" is no longer identified by a
   // message that merely says "max", and "Five-Star Roofing" is no longer
-  // identified by one that merely says "five". Matched on whole tokens,
-  // so "Lane" never matches inside "plane". The 3-character and stop-word
-  // filters apply to the whole word (the parts joined), so "J.R." stays
-  // dropped and "Inc." stays a stop word: "New" in "New Day Dental" never
-  // identifies a message that merely says "new", and "Inc." alone never
-  // identifies "Acme, Inc.". A one- or two-letter word matches inside
-  // unrelated words ("Al" in "also"), so short words never count as
-  // identification.
+  // identified by one that merely says "five". A trailing possessive 's
+  // is not a name part, so "McDonald's" is identified by "McDonald" and
+  // "Joe's" by "Joe", as in round 6; the "s" is dropped from the group.
+  // Matched on whole tokens, so "Lane" never matches inside "plane".
+  // The 3-character and stop-word filters apply to the whole word (the
+  // parts joined), so "J.R." stays dropped and "Inc." stays a stop word:
+  // "New" in "New Day Dental" never identifies a message that merely
+  // says "new", and "Inc." alone never identifies "Acme, Inc.". A one-
+  // or two-letter word matches inside unrelated words ("Al" in "also"),
+  // so short words never count as identification.
   const groups = (name ?? "")
     .split(/\s+/u)
-    .map((word) => nameTokens(word))
+    .map((word) => {
+      const parts = nameTokens(word);
+      if (parts.length > 1 && parts[parts.length - 1] === "s" && /['’]s/iu.test(word)) {
+        parts.pop();
+      }
+      return parts;
+    })
     .filter((parts) => parts.length > 0)
     .filter((parts) => {
       const joined = parts.join("");

@@ -346,6 +346,33 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
+  it("matches a possessive name without the possessive (McDonald's)", () => {
+    // Bugbot on the round-7 head (c661WQ9): the word-group change split
+    // "McDonald's" into [mcdonald, s] and required both, so a message
+    // that says "McDonald" no longer counted as identification, even
+    // though round 6 identified it on the "mcdonald" token alone. A
+    // trailing possessive 's is not a name part.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from McDonald.")]), {
+        businessName: "McDonald's"
+      })
+    ).toEqual([]);
+    // With the possessive in the message still matches.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from McDonald's.")]), {
+        businessName: "McDonald's"
+      })
+    ).toEqual([]);
+  });
+
+  it("matches a possessive name without the possessive (Joe's)", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, I'm Joe.")]), {
+        businessName: "Joe's"
+      })
+    ).toEqual([]);
+  });
+
   it("does not match Lane inside plane", () => {
     expect(
       findSenderIdentityWarnings(
