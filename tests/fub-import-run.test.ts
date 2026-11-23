@@ -280,6 +280,91 @@ describe("importFubCsv", () => {
     });
   });
 
+  it("flags a phone mismatch, counts it, and fires tag_changed on the established number", async () => {
+    vi.mocked(upsertContactIdentity).mockResolvedValue({
+      kind: "updated",
+      via: "phone_mismatch",
+      contactId: "c1",
+      before: { tags: ["vip"], lead_source: null, email: "jane@example.com" },
+      mismatch: { importedPhone: "+16025551234", establishedPhone: "+15550009999" }
+    } as never);
+    const { db } = makeDb();
+    const parse = parseOk(csv("Jane,Doe,+16025551234,jane@example.com,Lead,Zillow,buyer,x"));
+    const summary = await importFubCsv(db, BIZ, JOB, parse);
+
+    expect(summary).toMatchObject({
+      totalRows: 1,
+      created: 0,
+      // A mismatch still patches the survivor, so it counts as an update
+      // AND as a mismatch (mismatched is a subset of updated, as in the
+      // contacts CSV importer).
+      updated: 1,
+      merged: 0,
+      mismatched: 1,
+      mismatches: [
+        {
+          row: 2,
+          email: "jane@example.com",
+          establishedPhone: "+15550009999",
+          importedPhone: "+16025551234"
+        }
+      ],
+      skipped: 0
+    });
+    // The stage tags still land, but the tag_changed events are addressed
+    // to the established number: no flow ever enrolls (or texts) the
+    // imported number.
+    const tagEvents = vi
+      .mocked(fireContactEvent)
+      .mock.calls.map((c) => c[1] as { kind: string; contact: { e164: string }; tag?: string });
+    expect(tagEvents.length).toBe(2);
+    expect(tagEvents.every((e) => e.kind === "tag_changed")).toBe(true);
+    expect(tagEvents.every((e) => e.contact.e164 === "+15550009999")).toBe(true);
+    expect(tagEvents.some((e) => e.contact.e164 === "+16025551234")).toBe(false);
+  });
+
+  it("counts a phone-promoted fold as merged, not created", async () => {
+    vi.mocked(upsertContactIdentity).mockResolvedValue({
+      kind: "updated",
+      via: "phone_promoted",
+      contactId: "c1",
+      before: { tags: ["vip"], lead_source: "Referral", email: "jane@example.com" }
+    } as never);
+    const { db } = makeDb();
+    const parse = parseOk(csv("Jane,Doe,+16025551234,jane@example.com,Lead,Zillow,buyer,x"));
+    const summary = await importFubCsv(db, BIZ, JOB, parse);
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 1,
+      mismatched: 0,
+      skipped: 0
+    });
+  });
+
+  it("reports a row that changes the email on an existing contact (same phone)", async () => {
+    vi.mocked(upsertContactIdentity).mockResolvedValue({
+      kind: "updated",
+      via: "update",
+      contactId: "c1",
+      before: { tags: ["vip"], lead_source: "Referral", email: "old@example.com" }
+    } as never);
+    const { db } = makeDb();
+    const parse = parseOk(csv("Jane,Doe,+16025551234,new@example.com,Lead,Zillow,buyer,x"));
+    const summary = await importFubCsv(db, BIZ, JOB, parse);
+    // Same phone, different email: current behavior (the row's email wins)
+    // is kept, and the change is reported.
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 0,
+      emailChanged: 1,
+      emailChanges: [{ row: 2, from: "old@example.com", to: "new@example.com" }],
+      skipped: 0
+    });
+  });
+
   it("records a row that has no identity and keeps importing the rest", async () => {
     vi.mocked(upsertContactIdentity).mockResolvedValue({
       kind: "created",

@@ -94,6 +94,11 @@ export type CustomerMemoryRow = {
   last_channel: CustomerMemoryChannel | null;
   /** E.164 numbers merged into this profile (merge_customer_memories). */
   alias_e164s: string[];
+  /**
+   * Numbers an import carried for this contact's email that did not match
+   * the established phone. Review-only: never a send target.
+   */
+  imported_phone_mismatches: string[];
   /** Free-form owner-defined labels (max MAX_CONTACT_TAGS). Never null (DB default {}). */
   tags: string[];
   /** Roster member (ai_flow_team_members.id) who owns this contact; null = unowned. */

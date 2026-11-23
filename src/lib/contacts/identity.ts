@@ -9,12 +9,16 @@
  *
  *   * an existing contact (primary key OR merged-away alias) -> update it,
  *   * a new number whose EMAIL matches exactly ONE existing customer
- *     profile -> the same person's second number. A phone-keyed profile
- *     keeps its key and records the new number in alias_e164s (the
- *     race-free bare-insert-first ordering the CSV importer established).
- *     An email-keyed profile is rekeyed so the phone becomes
+ *     profile -> the same person, but only when the profile has no real
+ *     phone yet. An email-keyed profile is rekeyed so the phone becomes
  *     customer_e164 and the address stays in email. If another contact
  *     already owns that phone, the email-keyed row is merged into it.
+ *     A phone-keyed profile with a DIFFERENT real phone is a phone
+ *     mismatch: the established phone is kept, the imported number is
+ *     recorded on the profile for owner review (never as an alias, so no
+ *     flow ever texts it), and the row is flagged, not folded.
+ *     A short-code profile has no real phone, so a new number still
+ *     folds in as its alias.
  *   * otherwise -> create it, retrying as an update when a concurrent
  *     auto-create wins the insert race.
  *
@@ -72,15 +76,16 @@ export type ContactIdentityUpsertInput = {
   readColumns?: readonly string[];
 };
 
-export type ContactIdentityUpsertResult = {
-  /** Did this row end up creating a contact or updating an existing one? */
+export type ContactIdentityUpsertResult = {  /** Did this row end up creating a contact or updating an existing one? */
   kind: "created" | "updated";
   /**
    * Which path produced it: a plain keyed update, an email fold (patching
    * the survivor and merging the number in), a phone promoted onto an
    * email-keyed contact, a fold whose merge target vanished mid-flight
    * (promoted to a standalone create), an insert race settled as an
-   * update, or a plain insert.
+   * update, a plain insert, or a phone mismatch (same email, a different
+   * real phone already established: the row patches the survivor and the
+   * imported number is recorded for review, never folded in).
    */
   via:
     | "update"
@@ -89,7 +94,8 @@ export type ContactIdentityUpsertResult = {
     | "phone_promoted"
     | "fold_promoted"
     | "raced_update"
-    | "insert";
+    | "insert"
+    | "phone_mismatch";
   /** The row the person landed on, when the path reveals it. */
   contactId: string | null;
   /**
@@ -97,6 +103,35 @@ export type ContactIdentityUpsertResult = {
    * paths); null when the path created a fresh row.
    */
   before: Record<string, unknown> | null;
+  /**
+   * Phone-mismatch detail (only on the `phone_mismatch` path): the number
+   * the import carried and the phone already established on the contact.
+   * The imported number is recorded on the contact for owner review and
+   * is never an alias, so no flow ever texts it.
+   */
+  mismatch?: { importedPhone: string; establishedPhone: string };
+};
+
+/**
+ * One flagged phone mismatch for an import summary: the file row, the
+ * shared email, the phone already established on the contact, and the
+ * number the import carried. The imported number is review-only.
+ */
+export type PhoneMismatchDetail = {
+  row: number;
+  email: string;
+  establishedPhone: string;
+  importedPhone: string;
+};
+
+/**
+ * One same-phone-different-email report for an import summary: the file
+ * row, the email the contact had, and the email the import carried.
+ */
+export type EmailChangeDetail = {
+  row: number;
+  from: string;
+  to: string;
 };
 
 /** The lookup column list: id, the fold's own needs, plus the caller's. */
@@ -200,25 +235,34 @@ export async function upsertContactIdentity(
 
   // Email cross-conflict (ported from BizBlasts' CustomerLinker): the row's
   // number is unknown, but its email already identifies exactly one existing
-  // CUSTOMER profile: same person, second number. Strict guards: exactly one
-  // email match, both sides classified customer. Race-free by construction:
-  // the number is inserted as a BARE row FIRST (the primary-key conflict
-  // arbitrates any concurrent inbound auto-create, and a bare row means the
-  // merge can't double-apply imported content), then the row's cells land on
-  // the SURVIVOR, and only then the battle-tested merge_customer_memories
-  // RPC folds the temp row in, locking both rows, recording the number in
-  // alias_e164s, and deleting the temp row. Ordering matters: every failure
-  // before the merge aborts cleanly (the bare temp row is a harmless
-  // standalone contact a re-import updates), so there is no half-merged
-  // state the caller's summary can't describe.
+  // CUSTOMER profile. Strict guards: exactly one email match, both sides
+  // classified customer. What happens next depends on the profile's key:
+  //   * email-keyed -> the row's real phone becomes the primary key
+  //     (promote_email_contact_to_phone).
+  //   * phone-keyed with a DIFFERENT real phone -> phone mismatch: the
+  //     established phone is kept, the imported number is recorded on the
+  //     profile for owner review (never as an alias, so no flow ever texts
+  //     it), and the row is flagged, not folded.
+  //   * short-code-keyed (no real phone) -> the race-free fold: the number
+  //     is inserted as a BARE row FIRST (the primary-key conflict
+  //     arbitrates any concurrent inbound auto-create, and a bare row means
+  //     the merge can't double-apply imported content), then the row's
+  //     cells land on the SURVIVOR, and only then the battle-tested
+  //     merge_customer_memories RPC folds the temp row in, locking both
+  //     rows, recording the number in alias_e164s, and deleting the temp
+  //     row. Ordering matters: every failure before the merge aborts
+  //     cleanly (the bare temp row is a harmless standalone contact a
+  //     re-import updates), so there is no half-merged state the caller's
+  //     summary can't describe.
   const tryEmailFold = async (): Promise<
     | { state: "no_match" }
     | { state: "raced" }
     | {
         state: "folded";
-        via: "fold_patch" | "fold_merge" | "phone_promoted";
+        via: "fold_patch" | "fold_merge" | "phone_promoted" | "phone_mismatch";
         id: string;
         row: Record<string, unknown>;
+        mismatch?: { importedPhone: string; establishedPhone: string };
       }
     | { state: "created_unfolded"; id: string | null }
   > => {
@@ -226,7 +270,9 @@ export async function upsertContactIdentity(
     if (declaredType && declaredType !== "customer") return { state: "no_match" };
     const { data: matches, error: matchErr } = await db
       .from("contacts")
-      .select(selectColumns(["id", "customer_e164", "type"], readColumns))
+      .select(
+        selectColumns(["id", "customer_e164", "type", "imported_phone_mismatches"], readColumns)
+      )
       .eq("business_id", businessId)
       .ilike("email", escapeLikeLiteral(email))
       .limit(2);
@@ -269,6 +315,42 @@ export async function upsertContactIdentity(
         via: "phone_promoted",
         id: promoted.id,
         row: { ...target, ...promoted.row, id: promoted.id }
+      };
+    }
+
+    // Phone mismatch: the email matches exactly one customer, but that
+    // contact already has a DIFFERENT real phone. Do not overwrite it and
+    // do not fold the imported number in as an alias (an alias is a number
+    // the business may text). Keep the established phone, patch the row's
+    // cells onto the survivor (same person, same email), and record the
+    // imported number on the survivor for owner review. The record write
+    // is best-effort: a failure there must not turn a landed row into a
+    // reported error, the summary still flags the mismatch.
+    if (
+      isDialableContactKey(targetKey) &&
+      isDialableContactKey(key) &&
+      targetKey !== key
+    ) {
+      const { error: patchErr } = await db
+        .from("contacts")
+        .update(patch)
+        .eq("id", targetId);
+      if (patchErr) throw new Error(patchErr.message);
+      const existing = Array.isArray(target.imported_phone_mismatches)
+        ? (target.imported_phone_mismatches as string[])
+        : [];
+      if (!existing.includes(key)) {
+        await db
+          .from("contacts")
+          .update({ imported_phone_mismatches: [...existing, key] })
+          .eq("id", targetId);
+      }
+      return {
+        state: "folded",
+        via: "phone_mismatch",
+        id: targetId,
+        row: target,
+        mismatch: { importedPhone: key, establishedPhone: targetKey as string }
       };
     }
 
@@ -339,7 +421,13 @@ export async function upsertContactIdentity(
   }
   const fold = await tryEmailFold();
   if (fold.state === "folded") {
-    return { kind: "updated", via: fold.via, contactId: fold.id, before: fold.row };
+    return {
+      kind: "updated",
+      via: fold.via,
+      contactId: fold.id,
+      before: fold.row,
+      ...(fold.mismatch ? { mismatch: fold.mismatch } : {})
+    };
   }
   if (fold.state === "created_unfolded") {
     return { kind: "created", via: "fold_promoted", contactId: fold.id, before: null };

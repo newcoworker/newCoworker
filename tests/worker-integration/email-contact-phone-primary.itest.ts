@@ -128,6 +128,69 @@ describe("email contact phone primary", () => {
     expect((byAlias.data as { id?: string } | null)?.id).toBe(created.contactId);
   });
 
+  it("flags a phone mismatch instead of folding a second number in as an alias", async () => {
+    const businessId = await seedBusiness(db, "Phone mismatch import");
+    await seedContact(db, businessId, "+15550009999", {
+      email: "jane@example.com",
+      display_name: "Jane",
+      tags: ["Member"]
+    });
+
+    // A mocked builder would accept a rekey of a column the CHECK
+    // constraint rejects and would not prove the imported number stays
+    // out of alias_e164s: only the real schema proves that.
+    const result = await upsertContactIdentity(db, businessId, {
+      key: "+16025551234",
+      email: "jane@example.com",
+      patch: { updated_at: new Date().toISOString(), display_name: "Jane Doe" },
+      insert: { display_name: "Jane Doe", email: "jane@example.com" }
+    });
+    expect(result.kind).toBe("updated");
+    expect(result.via).toBe("phone_mismatch");
+    expect(result.mismatch).toEqual({
+      importedPhone: "+16025551234",
+      establishedPhone: "+15550009999"
+    });
+
+    const row = await must(
+      "row",
+      db
+        .from("contacts")
+        .select("id, customer_e164, email, display_name, alias_e164s, imported_phone_mismatches")
+        .eq("id", result.contactId ?? "")
+        .single()
+    );
+    const contact = row.data as {
+      customer_e164?: string;
+      email?: string;
+      display_name?: string;
+      alias_e164s?: string[];
+      imported_phone_mismatches?: string[];
+    };
+    // The established phone is kept, the row's name lands on the survivor.
+    expect(contact).toMatchObject({
+      customer_e164: "+15550009999",
+      email: "jane@example.com",
+      display_name: "Jane Doe"
+    });
+    // The imported number is NOT an alias (an alias is a number the
+    // business may text): it is recorded for review only.
+    expect(contact.alias_e164s ?? []).not.toContain("+16025551234");
+    expect(contact.imported_phone_mismatches ?? []).toContain("+16025551234");
+
+    // No second contact was created for the imported number.
+    const byNumber = await must(
+      "by number",
+      db
+        .from("contacts")
+        .select("id")
+        .eq("business_id", businessId)
+        .eq("customer_e164", "+16025551234")
+        .maybeSingle()
+    );
+    expect(byNumber.data).toBeNull();
+  });
+
   it("rekeys in place and keeps STOP, a second alias, a pending text, and the thread", async () => {
     const businessId = await seedBusiness(db, "Phone primary stop");
     const phone = "+15555550119";

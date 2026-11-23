@@ -232,6 +232,8 @@ describe("importLeadBacklog", () => {
       duplicates: 0,
       unmatched: 0,
       skipped: 0,
+      held: 0,
+      heldMismatches: [],
       errors: [],
       flowsEvaluated: 2,
       rows: [
@@ -526,5 +528,169 @@ describe("importLeadBacklog", () => {
       DB,
       { origin: "internal" }
     );
+  });
+
+  it("holds a row whose email matches a customer with a different real phone", async () => {
+    // Scripted contacts lookup: Jane's email matches a customer on another
+    // number; Bob's email matches nobody.
+    const heldDb = {
+      from: () => {
+        let pattern = "";
+        const builder: Record<string, unknown> = {
+          select: () => builder,
+          eq: () => builder,
+          ilike: (_col: string, pat: string) => {
+            pattern = pat;
+            return builder;
+          },
+          limit: () => builder,
+          then: (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({
+              data: pattern.includes("jane@example.com")
+                ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
+                : [],
+              error: null
+            }).then(resolve)
+        };
+        return builder;
+      }
+    };
+    const rows = [
+      { full_name: "Jane", phone: "+16025551234", email: "jane@example.com" },
+      { full_name: "Bob", phone: "+16025555678", email: "bob@example.com" }
+    ];
+    const summary = await importLeadBacklog("biz-1", rows, {}, heldDb as never);
+
+    // The held row never enqueues (no flow run, no text to either number);
+    // the clean row enqueues normally and takes the first drip slot.
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(processWebhookFlowEvent.mock.calls[0][1]).toMatchObject({
+      data: { full_name: "Bob", phone: "+16025555678", email: "bob@example.com" }
+    });
+    expect(summary).toMatchObject({
+      totalRows: 2,
+      enqueued: 1,
+      held: 1,
+      heldMismatches: [
+        {
+          row: 2,
+          email: "jane@example.com",
+          establishedPhone: "+15550009999",
+          importedPhone: "+16025551234"
+        }
+      ]
+    });
+    expect(summary.rows).toEqual([
+      { row: 2, status: "held" },
+      { row: 3, status: "enqueued" }
+    ]);
+  });
+
+  it("enqueues normally when the mismatch lookup cannot run (fail-open)", async () => {
+    // The shared fake DB has no `from` method: the lookup throws, the row
+    // still enqueues exactly as it did before the hold existed.
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, DB as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+    expect(summary.rows).toEqual([{ row: 2, status: "enqueued" }]);
+  });
+
+  it("normalizes international and unusable row phones before the hold lookup", async () => {
+    // Scripted contacts lookup: no email matches, so nothing is held. The
+    // point is the phone normalization feeding the lookup: an international
+    // number keeps its + prefix, a too-short number is unusable (no lookup
+    // match is possible either way, so both rows enqueue).
+    const lookupDb = {
+      from: () => {
+        const builder: Record<string, unknown> = {
+          select: () => builder,
+          eq: () => builder,
+          ilike: () => builder,
+          limit: () => builder,
+          then: (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({ data: [], error: null }).then(resolve)
+        };
+        return builder;
+      }
+    };
+    const rows = [
+      { full_name: "Intl", phone: "+442071234567", email: "intl@example.com" },
+      { full_name: "Short", phone: "12345", email: "short@example.com" }
+    ];
+    const summary = await importLeadBacklog("biz-1", rows, {}, lookupDb as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(2);
+    expect(summary).toMatchObject({ totalRows: 2, enqueued: 2, held: 0 });
+    expect(summary.rows).toEqual([
+      { row: 2, status: "enqueued" },
+      { row: 3, status: "enqueued", earliestClaimAt: new Date(BASE_MS + 60_000).toISOString() }
+    ]);
+  });
+
+  it("holds only a real mismatch: same phone, short-code contact, and lookup errors all enqueue", async () => {
+    // Pattern-based contacts lookup: a 10-digit US number normalizes to
+    // +1, a lookup error fails open, the same phone is not a mismatch, and
+    // a short-code contact has no real phone to conflict with.
+    const lookupDb = {
+      from: () => {
+        let pattern = "";
+        const builder: Record<string, unknown> = {
+          select: () => builder,
+          eq: () => builder,
+          ilike: (_col: string, pat: string) => {
+            pattern = pat;
+            return builder;
+          },
+          limit: () => builder,
+          then: (resolve: (v: unknown) => unknown) => {
+            if (pattern.includes("err@example.com")) {
+              return Promise.resolve({ data: null, error: { message: "down" } }).then(resolve);
+            }
+            if (pattern.includes("nullpage@example.com")) {
+              return Promise.resolve({ data: null, error: null }).then(resolve);
+            }
+            if (pattern.includes("nullkey@example.com")) {
+              return Promise.resolve({
+                data: [{ id: "c3", customer_e164: undefined, type: "customer" }],
+                error: null
+              }).then(resolve);
+            }
+            if (pattern.includes("same@example.com")) {
+              return Promise.resolve({
+                data: [{ id: "c1", customer_e164: "+16025552222", type: "customer" }],
+                error: null
+              }).then(resolve);
+            }
+            if (pattern.includes("shortcode@example.com")) {
+              return Promise.resolve({
+                data: [{ id: "c2", customer_e164: "73339", type: "customer" }],
+                error: null
+              }).then(resolve);
+            }
+            return Promise.resolve({ data: [], error: null }).then(resolve);
+          }
+        };
+        return builder;
+      }
+    };
+    const rows = [
+      { full_name: "Ten", phone: "6025551234", email: "ten@example.com" },
+      { full_name: "Err", phone: "+16025551111", email: "err@example.com" },
+      { full_name: "Null", phone: "+16025554444", email: "nullpage@example.com" },
+      { full_name: "NullKey", phone: "+16025555555", email: "nullkey@example.com" },
+      { full_name: "Same", phone: "+16025552222", email: "same@example.com" },
+      { full_name: "Code", phone: "+16025553333", email: "shortcode@example.com" }
+    ];
+    const summary = await importLeadBacklog("biz-1", rows, {}, lookupDb as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(6);
+    expect(summary).toMatchObject({ totalRows: 6, enqueued: 6, held: 0, heldMismatches: [] });
+    expect(summary.rows.map((r) => r.status)).toEqual([
+      "enqueued",
+      "enqueued",
+      "enqueued",
+      "enqueued",
+      "enqueued",
+      "enqueued"
+    ]);
   });
 });

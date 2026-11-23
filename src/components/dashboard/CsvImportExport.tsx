@@ -14,6 +14,16 @@ type ImportSummary = {
   updated: number;
   skipped: number;
   errors: { row: number; message: string }[];
+  /** Rows merged into an existing contact by email (subset of updated). */
+  merged?: number;
+  /** Rows whose email matched a contact with a different real phone. */
+  mismatched?: number;
+  /** One entry per mismatched row, for the owner to review. */
+  mismatches?: { row: number; email: string; establishedPhone: string; importedPhone: string }[];
+  /** Rows that changed the email on an existing contact (same phone). */
+  emailChanged?: number;
+  /** One entry per email-changed row. */
+  emailChanges?: { row: number; from: string; to: string }[];
 };
 
 type ApiError = { error?: { message?: string } };
@@ -27,7 +37,8 @@ const DATASETS: { type: CsvType; title: string; blurb: string }[] = [
   {
     type: "contacts",
     title: "Contacts",
-    blurb: "Everyone in the directory: customers, companies, testers. Import updates by phone number."
+    blurb:
+      "Everyone in the directory: customers, companies, testers. Import matches by phone number or email: a row whose email matches an existing contact merges into it instead of creating a duplicate."
   },
   {
     type: "employees",
@@ -164,7 +175,50 @@ export function CsvImportExport({ businessId }: Props) {
                   <span className="text-claw-green">{result.summary.created} created</span>,{" "}
                   <span className="text-signal-teal">{result.summary.updated} updated</span>,{" "}
                   {result.summary.skipped} skipped
+                  {typeof result.summary.merged === "number" &&
+                    result.summary.merged > 0 && (
+                      <>
+                        , <span className="text-signal-teal">{result.summary.merged} merged</span>
+                      </>
+                    )}
+                  {typeof result.summary.mismatched === "number" &&
+                    result.summary.mismatched > 0 && (
+                      <>
+                        ,{" "}
+                        <span className="text-amber-300">
+                          {result.summary.mismatched} phone mismatch
+                          {result.summary.mismatched === 1 ? "" : "es"}
+                        </span>
+                      </>
+                    )}
+                  {typeof result.summary.emailChanged === "number" &&
+                    result.summary.emailChanged > 0 && (
+                      <>
+                        , {result.summary.emailChanged} email change
+                        {result.summary.emailChanged === 1 ? "" : "s"}
+                      </>
+                    )}
                 </p>
+                {result.summary.mismatches && result.summary.mismatches.length > 0 && (
+                  <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
+                    {result.summary.mismatches.map((m, i) => (
+                      <li key={i} className="text-[11px] text-amber-200">
+                        Row {m.row}: {m.email} already belongs to {m.establishedPhone}; the
+                        imported number {m.importedPhone} was kept for review and not added to
+                        the contact.
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {result.summary.emailChanges && result.summary.emailChanges.length > 0 && (
+                  <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
+                    {result.summary.emailChanges.map((c, i) => (
+                      <li key={i} className="text-[11px] text-parchment/70">
+                        Row {c.row}: email changed from {c.from} to {c.to}.
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {result.summary.errors.length > 0 && (
                   <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
                     {result.summary.errors.map((err, i) => (
@@ -181,9 +235,11 @@ export function CsvImportExport({ businessId }: Props) {
         ))}
       </div>
       <p className="text-xs text-parchment/40">
-        Imports match rows by phone number: existing entries are updated (blank cells leave the
-        current value untouched) and new numbers are created. Download a template to see the
-        expected columns; files are capped at 2,000 rows.
+        Imports match rows by phone number or email: existing entries are updated (blank cells
+        leave the current value untouched) and new numbers are created. A row whose email matches
+        an existing contact merges into it; if that contact already has a different phone, the
+        imported number is flagged for review instead of being added. Download a template to see
+        the expected columns; files are capped at 2,000 rows.
       </p>
     </div>
   );

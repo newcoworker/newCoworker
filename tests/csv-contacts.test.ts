@@ -273,20 +273,44 @@ describe("importContactsCsv", () => {
     error: null
   };
 
-  it("folds a new number into the single existing customer sharing its email", async () => {
+  // Short-code-keyed match: the fold_merge case that still exists (a
+  // phone-keyed match with a different real phone is a phone_mismatch now,
+  // so the fold error paths below need a target with no real phone).
+  const ONE_SHORT_CODE_MATCH = {
+    data: [{ id: "match-1", customer_e164: "73339", type: "customer" }],
+    error: null
+  };
+
+  it("flags a new number sharing an email with a phone-keyed customer instead of folding it in", async () => {
     const { db, log, rpcCalls } = makeDb([
       { data: null, error: null }, // phone lookup: nothing
-      ONE_MATCH, // email scan: exactly one customer match
-      { data: null, error: null }, // bare temp-row insert ok
+      ONE_MATCH, // email scan: exactly one customer match (phone-keyed)
       { data: null, error: null }, // survivor patch ok
-      { data: null, error: null } // merge rpc ok
+      { data: null, error: null } // mismatch record ok
     ]);
     const summary = await importContactsCsv(
       BIZ,
       "phone,name,email\n+16025551234,Jane Doe,jo_hn@example.com",
       db
     );
-    expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
+    // Same email, different real phone: a mismatch, not a silent fold. The
+    // row lands on the existing contact (updated) and is flagged; no second
+    // contact is created and the number is not folded in as an alias.
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 1,
+      mismatches: [
+        {
+          row: 2,
+          email: "jo_hn@example.com",
+          establishedPhone: "+16025559999",
+          importedPhone: "+16025551234"
+        }
+      ],
+      skipped: 0
+    });
     expect(summary.errors).toEqual([]);
     // The email match is a LITERAL (ILIKE metacharacters escaped) capped at 2.
     expect(log[1].calls.find((c) => c.name === "ilike")?.args).toEqual([
@@ -294,33 +318,194 @@ describe("importContactsCsv", () => {
       "jo\\_hn@example.com"
     ]);
     expect(log[1].calls.find((c) => c.name === "limit")?.args).toEqual([2]);
-    // Race-free fold: the number lands as a BARE row (PK arbitrates
-    // concurrent auto-creates; no CSV content for the merge to double-apply).
-    expect(log[2].calls.find((c) => c.name === "insert")?.args[0]).toEqual({
-      business_id: BIZ,
-      customer_e164: "+16025551234"
-    });
-    // CSV cells land on the SURVIVOR before the merge…
-    const patchUpdate = log[3].calls.find((c) => c.name === "update");
+    // No bare temp-row insert: nothing is created for the imported number.
+    expect(log.some((t) => t.calls.some((c) => c.name === "insert"))).toBe(false);
+    // CSV cells land on the SURVIVOR (same person, same email)…
+    const patchUpdate = log[2].calls.find((c) => c.name === "update");
     expect(patchUpdate?.args[0]).toMatchObject({
       display_name: "Jane Doe",
       name_source: "manual",
       email: "jo_hn@example.com"
     });
-    expect(log[3].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
-    // …then the merge RPC records the alias and deletes the temp row.
-    expect(rpcCalls).toEqual([
-      {
-        fn: "merge_customer_memories",
-        args: {
-          p_business_id: BIZ,
-          p_from_e164: "+16025551234",
-          p_into_e164: "+16025559999"
-        }
-      }
-    ]);
-    // The number was absorbed, not created: no contact_created event.
+    expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
+    // …the imported number is recorded for review, and no merge runs.
+    const recordUpdate = log[3].calls.find((c) => c.name === "update");
+    expect(recordUpdate?.args[0]).toEqual({
+      imported_phone_mismatches: ["+16025551234"]
+    });
+    expect(rpcCalls).toEqual([]);
+    // No contact_created event (nothing was created) and no event is ever
+    // addressed to the imported number.
     expect(fireContactEvent).not.toHaveBeenCalled();
+  });
+
+  it("merges a phone onto an email-keyed placeholder and counts it as merged", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      {
+        data: {
+          id: "email-1",
+          customer_e164: "+17205550118",
+          email: "arcely@example.com",
+          tags: []
+        },
+        error: null
+      },
+      { error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+17205550118,Arcely,arcely@example.com",
+      db
+    );
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 1,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+  });
+
+  it("creates a new contact when the email matches nobody", async () => {
+    const { db, log } = makeDb([
+      { data: null, error: null }, // lookup: no existing
+      { data: [], error: null }, // email fold scan: nobody has this email
+      { data: null, error: null } // insert ok
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025551234,Jane,jane@example.com",
+      db
+    );
+    expect(summary).toMatchObject({
+      totalRows: 1,
+      created: 1,
+      updated: 0,
+      merged: 0,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+    expect(log[2].calls.find((c) => c.name === "insert")?.args[0]).toMatchObject({
+      business_id: BIZ,
+      customer_e164: "+16025551234",
+      email: "jane@example.com"
+    });
+  });
+
+  it("reports a row that changes the email on an existing contact (same phone)", async () => {
+    const { db } = makeDb([
+      {
+        data: { id: "c1", customer_e164: "+16025551234", email: "old@example.com", tags: [] },
+        error: null
+      }, // keyed lookup: the phone already exists
+      { data: null, error: null } // update ok
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025551234,Jane,new@example.com",
+      db
+    );
+    // Same phone, different email: current behavior (the row's email wins)
+    // is kept, and the change is reported.
+    expect(summary).toMatchObject({
+      totalRows: 1,
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 0,
+      emailChanged: 1,
+      emailChanges: [{ row: 2, from: "old@example.com", to: "new@example.com" }],
+      skipped: 0,
+      errors: []
+    });
+  });
+
+  it("re-importing the same row updates instead of creating a duplicate", async () => {
+    const { db, log } = makeDb([
+      // First import: create.
+      { data: null, error: null }, // lookup misses
+      { data: [], error: null }, // email scan: nobody
+      { data: [{ id: "new-1" }], error: null }, // insert
+      // Second import: the phone now exists, so it updates.
+      {
+        data: { id: "new-1", customer_e164: "+16025551234", tags: [] },
+        error: null
+      }, // lookup finds it
+      { error: null } // update
+    ]);
+    const first = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025551234,Jane,jane@example.com",
+      db
+    );
+    expect(first).toMatchObject({ created: 1, updated: 0, merged: 0, mismatched: 0 });
+    const second = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025551234,Jane,jane@example.com",
+      db
+    );
+    expect(second).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+    // No second insert ran.
+    expect(log.filter((t) => t.calls.some((c) => c.name === "insert"))).toHaveLength(1);
+  });
+
+  it("enrolls a mismatched row's tags on the established number, never the imported one", async () => {
+    const { db } = makeDb([
+      { data: null, error: null }, // lookup misses
+      {
+        data: [
+          {
+            id: "match-1",
+            customer_e164: "+15550009999",
+            type: "customer",
+            tags: ["VIP"],
+            imported_phone_mismatches: []
+          }
+        ],
+        error: null
+      }, // email match
+      { error: null }, // patch survivor
+      { error: null }, // mismatch record
+      { error: null } // tag merge update
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email,tags\n+16025551234,Jane,jane@example.com,Member",
+      db
+    );
+    expect(summary).toMatchObject({ created: 0, updated: 1, mismatched: 1 });
+    // The tag lands on the established contact and the tag_changed event is
+    // addressed to the established number: no flow ever enrolls (or texts)
+    // the imported number.
+    expect(fireContactEvent).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        kind: "tag_changed",
+        contact: expect.objectContaining({ e164: "+15550009999" }),
+        tag: "Member",
+        change: "added"
+      })
+    );
+    expect(fireContactEvent).not.toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        contact: expect.objectContaining({ e164: "+16025551234" })
+      })
+    );
   });
 
   it("promotes a phone onto an email-keyed contact instead of storing it as an alias", async () => {
@@ -396,7 +581,7 @@ describe("importContactsCsv", () => {
   it("falls back to the raced-update path when the fold's insert hits a unique violation", async () => {
     const { db, log, rpcCalls } = makeDb([
       { data: null, error: null }, // phone lookup: nothing yet
-      ONE_MATCH, // email scan
+      ONE_SHORT_CODE_MATCH, // email scan
       { data: null, error: { code: "23505", message: "duplicate key" } }, // insert races
       { data: { id: "raced-row" }, error: null }, // re-lookup finds the winner
       { data: null, error: null } // update applies the row's fields
@@ -411,7 +596,7 @@ describe("importContactsCsv", () => {
   it("keeps the row as a standalone create when the merge RPC fails mid-fold", async () => {
     const { db, log } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: null }, // survivor patch ok
       { data: null, error: { message: "target vanished" } }, // merge fails
@@ -431,7 +616,7 @@ describe("importContactsCsv", () => {
   it("surfaces a promotion error after a failed merge", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: null }, // survivor patch ok
       { data: null, error: { message: "target vanished" } }, // merge fails
@@ -445,7 +630,7 @@ describe("importContactsCsv", () => {
   it("surfaces a hard insert error inside the fold", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: { code: "999", message: "insert down" } }
     ]);
     const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
@@ -504,7 +689,7 @@ describe("importContactsCsv", () => {
       { data: null, error: null }, // row 1 lookup
       { data: null, error: { message: "scan down" } }, // row 1 fold scan fails
       { data: null, error: null }, // row 2 lookup
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // row 2 bare temp insert ok
       { data: null, error: { message: "patch down" } }, // row 2 survivor patch fails (pre-merge)
       { data: null, error: null } // row 2 temp-row undo delete ok
@@ -532,7 +717,7 @@ describe("importContactsCsv", () => {
   it("reports both failures when the temp-row undo also fails", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: { message: "patch down" } }, // patch fails
       { data: null, error: { message: "undo down" } } // undo fails too

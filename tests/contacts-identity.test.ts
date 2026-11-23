@@ -117,7 +117,11 @@ describe("upsertContactIdentity", () => {
   });
 
   it("fold_merge path: reports the survivor's id and pre-patch row", async () => {
-    const survivor = { id: "match-1", customer_e164: "+15550009999", type: "customer", tags: ["a"] };
+    // A short-code-keyed survivor has no real phone, so a new number still
+    // folds in as its alias. A phone-keyed survivor with a different real
+    // phone is a phone_mismatch now (see the phone_mismatch tests below),
+    // not a fold.
+    const survivor = { id: "match-1", customer_e164: "73339", type: "customer", tags: ["a"] };
     const { db, log, rpcCalls } = makeDb([
       { data: null, error: null }, // keyed lookup misses
       { data: [survivor], error: null }, // email match
@@ -139,12 +143,12 @@ describe("upsertContactIdentity", () => {
       before: survivor
     });
     expect(log[1].calls.find((c) => c.name === "select")?.args).toEqual([
-      "id, customer_e164, type, tags"
+      "id, customer_e164, type, imported_phone_mismatches, tags"
     ]);
     expect(rpcCalls).toEqual([
       {
         fn: "merge_customer_memories",
-        args: { p_business_id: BIZ, p_from_e164: "+16025551234", p_into_e164: "+15550009999" }
+        args: { p_business_id: BIZ, p_from_e164: "+16025551234", p_into_e164: "73339" }
       }
     ]);
   });
@@ -172,9 +176,11 @@ describe("upsertContactIdentity", () => {
   });
 
   it("fold_promoted path: a failed merge promotes the temp row and returns its id", async () => {
+    // Short-code survivor (the fold_merge case that still exists): the
+    // merge fails, so the temp row is promoted to a standalone contact.
     const { db } = makeDb([
       { data: null, error: null },
-      { data: [{ id: "match-1", customer_e164: "+15550009999", type: "customer" }], error: null },
+      { data: [{ id: "match-1", customer_e164: "73339", type: "customer" }], error: null },
       { error: null }, // bare insert
       { error: null }, // patch survivor
       { error: { message: "target gone" } }, // merge fails
@@ -195,9 +201,10 @@ describe("upsertContactIdentity", () => {
   });
 
   it("fold_promoted path: promote select without an id yields contactId null", async () => {
+    // Short-code survivor (the fold_merge case that still exists).
     const { db } = makeDb([
       { data: null, error: null },
-      { data: [{ id: "match-1", customer_e164: "+15550009999", type: "customer" }], error: null },
+      { data: [{ id: "match-1", customer_e164: "73339", type: "customer" }], error: null },
       { error: null },
       { error: null },
       { error: { message: "target gone" } },
@@ -214,9 +221,11 @@ describe("upsertContactIdentity", () => {
   });
 
   it("raced fold: retries as an update and reports raced_update with the row", async () => {
+    // Short-code survivor (the fold_merge case that still exists): the bare
+    // insert loses the race, so the row retries as an update.
     const { db } = makeDb([
       { data: null, error: null },
-      { data: [{ id: "match-1", customer_e164: "+15550009999", type: "customer" }], error: null },
+      { data: [{ id: "match-1", customer_e164: "73339", type: "customer" }], error: null },
       { error: { code: "23505", message: "dup" } }, // bare insert loses the race
       { data: { id: "raced-1", tags: [] }, error: null }, // retry lookup finds it
       { error: null } // retry update
@@ -479,6 +488,111 @@ describe("upsertContactIdentity", () => {
         insert: {}
       })
     ).rejects.toThrow("A concurrent change kept +17205550118 from being saved; re-import this row.");
+  });
+
+  it("phone_mismatch path: same email, different real phone does not fold into an alias", async () => {
+    const survivor = {
+      id: "match-1",
+      customer_e164: "+15550009999",
+      type: "customer",
+      tags: ["a"],
+      imported_phone_mismatches: [] as string[]
+    };
+    const { db, log, rpcCalls } = makeDb([
+      { data: null, error: null }, // keyed lookup misses
+      { data: [survivor], error: null }, // email match: exactly one customer
+      { error: null }, // patch survivor
+      { error: null } // record the imported number for review
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+16025551234",
+      email: "jane@example.com",
+      patch: PATCH,
+      insert: {},
+      readColumns: ["tags"]
+    });
+    expect(result.kind).toBe("updated");
+    expect(result.via).toBe("phone_mismatch");
+    expect(result.contactId).toBe("match-1");
+    expect(result.before).toEqual(survivor);
+    expect(result.mismatch).toEqual({
+      importedPhone: "+16025551234",
+      establishedPhone: "+15550009999"
+    });
+    // No bare temp-row insert, no merge RPC: the number is NOT folded in
+    // as an alias (an alias is a number the business may text).
+    expect(log.some((t) => t.calls.some((c) => c.name === "insert"))).toBe(false);
+    expect(rpcCalls).toEqual([]);
+    // The row's fields still land on the survivor (same person, same email).
+    const patchUpdate = log[2].calls.find((c) => c.name === "update");
+    expect(patchUpdate?.args[0]).toEqual(PATCH);
+    expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
+    // The imported number is recorded for owner review on the survivor.
+    const recordUpdate = log[3].calls.find((c) => c.name === "update");
+    expect(recordUpdate?.args[0]).toEqual({
+      imported_phone_mismatches: ["+16025551234"]
+    });
+    expect(log[3].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
+  });
+
+  it("phone_mismatch path: a patch failure surfaces instead of recording", async () => {
+    const survivor = {
+      id: "match-1",
+      customer_e164: "+15550009999",
+      type: "customer",
+      imported_phone_mismatches: [] as string[]
+    };
+    const { db } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { error: { message: "patch down" } } // survivor patch fails
+    ]);
+    await expect(
+      upsertContactIdentity(db, BIZ, {
+        key: "+16025551234",
+        email: "jane@example.com",
+        patch: PATCH,
+        insert: {}
+      })
+    ).rejects.toThrow("patch down");
+  });
+
+  it("phone_mismatch path: an already-recorded number is not written again", async () => {
+    const survivor = {
+      id: "match-1",
+      customer_e164: "+15550009999",
+      type: "customer",
+      imported_phone_mismatches: ["+16025551234"]
+    };
+    const { db, log } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { error: null } // patch survivor; no record write, already present
+    ]);
+    const result = await upsertContactIdentity(db, BIZ, {
+      key: "+16025551234",
+      email: "jane@example.com",
+      patch: PATCH,
+      insert: {}
+    });
+    expect(result.via).toBe("phone_mismatch");
+    expect(result.mismatch).toEqual({
+      importedPhone: "+16025551234",
+      establishedPhone: "+15550009999"
+    });
+    // The number is already recorded for review: no second write.
+    expect(log).toHaveLength(3);
+    expect(
+      log.some((t) =>
+        t.calls.some(
+          (c) =>
+            c.name === "update" &&
+            c.args[0] &&
+            typeof c.args[0] === "object" &&
+            "imported_phone_mismatches" in (c.args[0] as Record<string, unknown>)
+        )
+      )
+    ).toBe(false);
   });
 
   it("surfaces the concurrent-vanish race as the re-import error", async () => {

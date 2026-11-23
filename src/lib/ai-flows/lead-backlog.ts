@@ -34,6 +34,11 @@ import { webhookTriggerScope } from "@/lib/ai-flows/trigger-eval";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
+import type { PhoneMismatchDetail } from "@/lib/contacts/identity";
+import {
+  emailIlikePattern,
+  isDialableContactKey
+} from "../../../supabase/functions/_shared/contact_key";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -221,11 +226,85 @@ export type LeadBacklogRowOutcome = {
    * no_match, no enabled webhook flow's conditions matched the row.
    * skipped, the row had no non-empty cells to send.
    * error, this row's enqueue failed (see `errors`); other rows still apply.
+   * held, the row's email matched a customer with a different real phone:
+   *        it was not enqueued, so no flow run and no text went to either
+   *        number (see `heldMismatches`); the owner reviews it.
    */
-  status: "enqueued" | "duplicate" | "no_match" | "skipped" | "error";
+  status: "enqueued" | "duplicate" | "no_match" | "skipped" | "error" | "held";
   /** When the row's runs become claimable (absent = immediately). */
   earliestClaimAt?: string;
 };
+
+/**
+ * Known phone/email column names for the mismatch hold. Only these are
+ * read: a blocking decision must never rest on a guessed column (a value
+ * scan would false-positive on a name or notes cell).
+ */
+const HOLD_PHONE_COLUMNS = [
+  "phone",
+  "lead_phone",
+  "customer_phone",
+  "contact_phone",
+  "mobile",
+  "cell",
+  "tel",
+  "telephone",
+  "phone_number"
+] as const;
+const HOLD_EMAIL_COLUMNS = [
+  "email",
+  "lead_email",
+  "customer_email",
+  "contact_email",
+  "email_address"
+] as const;
+
+/** Normalize a row phone to E.164 (US 10-digit assumed +1), or null when unusable. */
+function normalizeRowPhone(value: string): string | null {
+  const digits = value.replace(/\D/g, "");
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  if (value.trim().startsWith("+") && digits.length >= 7) return `+${digits}`;
+  return null;
+}
+
+/**
+ * Phone-mismatch hold: a row whose email matches exactly one customer with
+ * a DIFFERENT real phone is held, not enqueued. The flow would create a
+ * duplicate contact at runtime (record_customer_interaction has no email
+ * merge), and the imported number must never be texted. Fail-open: any
+ * lookup failure enqueues the row exactly as it did before the hold
+ * existed, so a broken lookup can never block a backlog.
+ */
+async function findPhoneMismatch(
+  db: SupabaseClient,
+  businessId: string,
+  row: Record<string, string>,
+  fileRow: number
+): Promise<PhoneMismatchDetail | null> {
+  try {
+    const phoneCell = HOLD_PHONE_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    const emailCell = HOLD_EMAIL_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    if (!phoneCell || !emailCell) return null;
+    const phone = normalizeRowPhone(phoneCell);
+    const email = emailCell.trim();
+    if (!phone || !email) return null;
+    const { data, error } = await db
+      .from("contacts")
+      .select("id, customer_e164, type")
+      .eq("business_id", businessId)
+      .ilike("email", emailIlikePattern(email))
+      .limit(2);
+    if (error) return null;
+    const rows = (data ?? []) as Array<{ customer_e164?: string; type?: string }>;
+    if (rows.length !== 1 || rows[0].type !== "customer") return null;
+    const established = rows[0].customer_e164;
+    if (!established || !isDialableContactKey(established) || established === phone) return null;
+    return { row: fileRow, email, establishedPhone: established, importedPhone: phone };
+  } catch {
+    return null;
+  }
+}
 
 export type LeadBacklogImportSummary = {
   totalRows: number;
@@ -233,6 +312,10 @@ export type LeadBacklogImportSummary = {
   duplicates: number;
   unmatched: number;
   skipped: number;
+  /** Rows held for a phone mismatch (never enqueued, no flow run, no text). */
+  held: number;
+  /** One entry per held row, for the owner to review. */
+  heldMismatches: PhoneMismatchDetail[];
   /** Rows whose enqueue threw (transient DB failure etc.); safe to re-upload. */
   errors: { row: number; message: string }[];
   /** Enabled webhook flows each row was evaluated against. */
@@ -315,6 +398,8 @@ export async function importLeadBacklog(
     duplicates: 0,
     unmatched: 0,
     skipped: 0,
+    held: 0,
+    heldMismatches: [],
     errors: [],
     flowsEvaluated: 0,
     rows: []
@@ -337,6 +422,18 @@ export async function importLeadBacklog(
     if (Object.keys(data).length === 0) {
       summary.skipped += 1;
       summary.rows.push({ row: fileRow, status: "skipped" });
+      continue;
+    }
+
+    // Phone-mismatch hold: a row whose email already belongs to a customer
+    // on a different real phone is held, not enqueued. Enqueueing it would
+    // create a duplicate contact at flow runtime and could text the wrong
+    // number. A held row never consumes a drip slot.
+    const mismatch = await findPhoneMismatch(db, businessId, rows[i], fileRow);
+    if (mismatch) {
+      summary.held += 1;
+      summary.heldMismatches.push(mismatch);
+      summary.rows.push({ row: fileRow, status: "held" });
       continue;
     }
 
@@ -423,6 +520,7 @@ export async function importLeadBacklog(
         duplicates: summary.duplicates,
         unmatched: summary.unmatched,
         skipped: summary.skipped,
+        held: summary.held,
         errored: summary.errors.length,
         flows_evaluated: summary.flowsEvaluated
       }
