@@ -90,11 +90,6 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { flattenSteps } from "../../supabase/functions/_shared/ai_flows/branching";
 import type { FlowStep } from "../../supabase/functions/_shared/ai_flows/types";
 import {
-  parseRecoveryStepIndexes,
-  SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
-  SKIP_IF_BOOKED_RECOVERY_VAR
-} from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
-import {
   describeOwnerMailboxConnection,
   describeSmsSender,
   describeTenantMailbox,
@@ -108,6 +103,7 @@ import {
   describeRecoveryContact,
   describeRecoveryStep,
   planSkipIfBookedRecovery,
+  RECOVERY_DEDUPE_KEY_PREFIX,
   recoveryDedupeKey,
   type RecoveryPlan,
   type RecoverySourceRun,
@@ -471,7 +467,7 @@ async function run(argv: string[]): Promise<number> {
 
   const { data: runRows, error: runsErr } = await db
     .from("ai_flow_runs")
-    .select("id,flow_id,business_id,status,current_step,context")
+    .select("id,flow_id,business_id,status,current_step,context,dedupe_key")
     .eq("flow_id", flowId)
     .order("created_at", { ascending: false })
     .limit(limit);
@@ -493,16 +489,18 @@ async function run(argv: string[]): Promise<number> {
   // running, canceled) as skipped instead of silently ignoring them.
   const runs = allRuns;
 
-  // Per-step idempotency: a recovery run covers the steps its marker lists,
-  // so a later apply replays only the steps with no key yet.
+  // Per-step idempotency: a recovery run covers the step its dedupe key
+  // names, so a later apply replays only the steps with no key yet. The
+  // keys come from the dedupe_key column itself, the same column the
+  // unique (flow_id, dedupe_key) index enforces, so the planner and the
+  // index cannot disagree about which steps already have a recovery run.
+  // A canceled recovery run whose claim was freed (key null, markers
+  // stripped) leaves no key behind, so its step is planned again.
   const alreadyRecoveredKeys = new Set<string>();
   for (const r of allRuns) {
-    const vars = (r.context as { vars?: Record<string, unknown> } | null)?.vars;
-    const forId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
-    if (vars?.[SKIP_IF_BOOKED_RECOVERY_VAR] === "1" && typeof forId === "string") {
-      for (const index of parseRecoveryStepIndexes(vars) ?? []) {
-        alreadyRecoveredKeys.add(recoveryDedupeKey(forId, index));
-      }
+    const key = r.dedupe_key;
+    if (typeof key === "string" && key.startsWith(RECOVERY_DEDUPE_KEY_PREFIX)) {
+      alreadyRecoveredKeys.add(key);
     }
   }
 

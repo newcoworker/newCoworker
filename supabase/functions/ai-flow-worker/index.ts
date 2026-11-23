@@ -884,6 +884,28 @@ serve(async (req: Request): Promise<Response> => {
   return json({ ok: true, processed });
 });
 
+/**
+ * Free a recovery run's idempotency claim so a later re-apply can retry
+ * the step: returns a deep copy of the run context with the four recovery
+ * marker vars deleted. The caller also passes dedupe_key null to the
+ * updateRun, so the unique (flow_id, dedupe_key) index no longer blocks
+ * the re-insert. A canceled recovery run that keeps either half is
+ * treated as already_recovered by the planner (markers) or refuses the
+ * re-insert with a 23505 (key), even though nothing was sent. For a
+ * non-recovery run the markers are absent, so the copy is identical.
+ */
+function releaseRecoveryClaim(context: Record<string, unknown>): Record<string, unknown> {
+  const freed = JSON.parse(JSON.stringify(context ?? { trigger: {}, vars: {} })) as {
+    vars?: Record<string, unknown>;
+  };
+  const freedVars = freed.vars ?? {};
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+  return freed;
+}
+
 /** Run as many steps as possible; persist terminal/paused state. */
 async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Kill switch: if the owner paused the business, do NOT execute side-effecting
@@ -964,11 +986,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         .eq("id", run.id)
         .maybeSingle();
       const dedupeKey = (dkRow as { dedupe_key?: string | null } | null)?.dedupe_key;
+      // A recovery run canceled here keeps its markers unless they are
+      // stripped too: the key is freed below, but the markers alone make
+      // the planner treat the step as already_recovered on a later apply.
+      const isRecoveryRun =
+        asRecord(run.context.vars)[SKIP_IF_BOOKED_RECOVERY_VAR] === "1";
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error: softDeleted ? "flow deleted" : "flow disabled",
         claimed_at: null,
-        dedupe_key: null
+        dedupe_key: null,
+        ...(isRecoveryRun ? { context: releaseRecoveryClaim(run.context) } : {})
       });
       if (dedupeKey?.startsWith("email:")) {
         await supabase
@@ -1226,11 +1254,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   if (resolvedIndex === null) {
     // The step this run parked on no longer exists in the edited flow,
     // stopping cleanly beats guessing (and re-sending) from a wrong index.
+    // A recovery run canceled here frees its claim too, or a later
+    // re-apply refuses the step as already_recovered even though nothing
+    // was sent; a normal run keeps its occurrence dedupe key.
     await updateRun(supabase, run.id, {
       status: "canceled",
       last_error:
         "The flow was edited while this run was waiting and the step it parked on no longer exists, so the run was stopped to avoid sending the wrong messages.",
-      claimed_at: null
+      claimed_at: null,
+      ...(recoverySteps !== null
+        ? { dedupe_key: null, context: releaseRecoveryClaim(run.context) }
+        : {})
     });
     await telemetryRecord(supabase, "ai_flow_run_canceled_definition_changed", {
       run_id: run.id,
@@ -1271,18 +1305,35 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     });
     if (mismatch !== undefined) {
       const want = stepIds?.get(mismatch);
+      // The recovery markers are stripped from the run below, so read the
+      // original run id and the step id first: without them the cancel is
+      // untraceable (the run no longer says which original run or step it
+      // was recovering). Both are recorded on the telemetry and system_logs
+      // payloads for the same reason.
+      const originalRunId =
+        typeof scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+          ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+          : null;
+      const stepId = want ?? null;
+      // Free the claim (dedupe_key null, markers stripped) so a later
+      // re-apply can retry the step once the flow is fixed; a canceled run
+      // that kept the key would refuse every re-apply as already recovered.
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error:
           want === undefined
             ? `Recovery step ${mismatch} has no recorded step id, so the run was stopped instead of sending a step it cannot verify.`
             : `Recovery step ${mismatch} changed since the recovery was planned (expected step ${want}, found ${flat[mismatch]?.step.id ?? "(no step at that index)"}), so the run was stopped instead of sending the wrong step.`,
-        claimed_at: null
+        claimed_at: null,
+        dedupe_key: null,
+        context: releaseRecoveryClaim(run.context)
       });
       await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_changed", {
         run_id: run.id,
         business_id: run.business_id,
-        step_index: mismatch
+        step_index: mismatch,
+        original_run_id: originalRunId,
+        step_id: stepId
       });
       await systemLog(supabase, {
         businessId: run.business_id,
@@ -1290,7 +1341,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         level: "warn",
         event: "ai_flow_run_canceled_recovery_step_changed",
         message: `Recovery run stopped: step ${mismatch} changed since planning`,
-        payload: { run_id: run.id, flow_id: run.flow_id, step_index: mismatch }
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: mismatch,
+          original_run_id: originalRunId,
+          step_id: stepId
+        }
       });
       return;
     }
@@ -1322,20 +1379,12 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
           : null;
       const stepId = stepIds?.get(offPath) ?? null;
-      const freedContext = JSON.parse(JSON.stringify(run.context ?? { trigger: {}, vars: {} })) as {
-        vars?: Record<string, unknown>;
-      };
-      const freedVars = freedContext.vars ?? {};
-      delete freedVars[SKIP_IF_BOOKED_RECOVERY_VAR];
-      delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR];
-      delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR];
-      delete freedVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error: `Recovery step ${offPath} is not on the active branch path (the branch choice is missing or changed since the recovery was planned), so the run was stopped instead of sending a step the original run never reached.`,
         claimed_at: null,
         dedupe_key: null,
-        context: freedContext
+        context: releaseRecoveryClaim(run.context)
       });
       await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_off_path", {
         run_id: run.id,

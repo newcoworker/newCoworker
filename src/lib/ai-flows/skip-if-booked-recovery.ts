@@ -59,6 +59,8 @@ export type RecoverySourceRun = {
   /** Flat cursor: steps below it already executed, the parked step sits on it. */
   current_step: number;
   context: Record<string, unknown>;
+  /** The row's dedupe key, when the read selected it; a recovery run's is its recovery key. */
+  dedupe_key?: string | null;
 };
 
 /** Minimal shape of an ai_flow_run_steps row the planner reads. */
@@ -346,8 +348,10 @@ export function planSkipIfBookedRecovery(args: {
 }
 
 /** Dedupe key for a recovery run: unique per original run AND step index. */
+export const RECOVERY_DEDUPE_KEY_PREFIX = "skipifbooked-recovery:";
+
 export function recoveryDedupeKey(originalRunId: string, stepIndex: number): string {
-  return `skipifbooked-recovery:${originalRunId}:${stepIndex}`;
+  return `${RECOVERY_DEDUPE_KEY_PREFIX}${originalRunId}:${stepIndex}`;
 }
 
 /**
