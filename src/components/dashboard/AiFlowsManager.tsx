@@ -1702,6 +1702,11 @@ export function AiFlowsManager({
     if (!editor) return;
     setBusy(true);
     setError(null);
+    // A new save starts: clear the earlier sender-identity result/banner so
+    // only the current outcome shows (a stale "Saved, but..." heading must
+    // not survive into the next attempt).
+    setAiWarnings([]);
+    setAiWarningsFromSave(false);
     try {
       const definition = toDefinition(editor);
       const payload = { businessId, name: editor.name, enabled: editor.enabled, definition };
@@ -1722,6 +1727,11 @@ export function AiFlowsManager({
         data?: { id?: string; warnings?: string[] };
       };
       if (!json.ok) {
+        // The save failed: clear the earlier sender-identity result/banner
+        // so only the error shows (a stale "Saved, but..." heading must not
+        // sit above it claiming the last attempt saved).
+        setAiWarnings([]);
+        setAiWarningsFromSave(false);
         setError(json.error?.message ?? "Save failed");
         return;
       }
