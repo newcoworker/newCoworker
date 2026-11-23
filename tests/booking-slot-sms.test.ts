@@ -150,11 +150,11 @@ describe("guardCustomerSmsBooking", () => {
         await guardCustomerSmsBooking(
           memoryStore({
             customers: [
-              { customerE164: PHONE, startedAt: new Date().toISOString() },
-              { customerE164: "+15559990000", startedAt: new Date().toISOString() }
+              { customerE164: PHONE, startedAt: NOW.toISOString() },
+              { customerE164: "+15559990000", startedAt: NOW.toISOString() }
             ]
           }),
-          { businessId: BIZ, startIso: TEN, attendeePhone: "123" }
+          { businessId: BIZ, startIso: TEN, attendeePhone: "123", now: NOW }
         )
       ).enforce
     ).toBe(false);
@@ -495,7 +495,10 @@ describe("fresh customers and retention", () => {
       events: offers,
       texts
     });
-    expect(await smsSlotEventsForBooking(future, { businessId: BIZ, now: NOW })).toBeNull();
+    // A stamp 60s in the future is cross-host skew, not a job that has
+    // not started: processing_started_at is only ever SQL now() at claim.
+    const futureEvents = await smsSlotEventsForBooking(future, { businessId: BIZ, now: NOW });
+    expect(futureEvents?.some((event) => event.kind === "caller")).toBe(true);
     const mixed = memoryStore({
       customers: [
         { customerE164: PHONE, startedAt: stale },
@@ -525,6 +528,32 @@ describe("fresh customers and retention", () => {
       texts: [{ at: "2026-11-15T11:00:00.000Z", text: "10:00 works" }]
     });
     expect(await smsSlotEventsForBooking(emptyMenu, { businessId: BIZ, now: NOW })).toBeNull();
+  });
+
+  it("saves the offer when the processing job started a millisecond after now (clock skew)", async () => {
+    // Reproducer for the tests/api-rowboat-tool-call-route.test.ts:806 flake:
+    // the fake DB stamps processing_started_at when the query resolves,
+    // after the route captured its own now. If the clock ticks between
+    // the two, the stamp lands 1ms in the future. A future stamp is
+    // cross-host skew, not a job that has not started yet, so the offer
+    // must still be saved.
+    const store = memoryStore({
+      customers: [{ customerE164: PHONE, startedAt: new Date(NOW.getTime() + 1).toISOString() }],
+      events: []
+    });
+    const result = await rememberSmsOfferedSlots(
+      store,
+      BIZ,
+      {
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: ONE, endIso: "2026-11-16T13:30:00.000Z" }] }
+      },
+      NOW,
+      PHONE
+    );
+    expect(result.detail).toBe("slot_unavailable");
+    expect(store.saved?.[0]).toMatchObject({ kind: "offer", slots: [{ id: "s1", startIso: ONE }] });
   });
 
   it("ignores a processing job with no start time when no phone was given", async () => {

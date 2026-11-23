@@ -788,7 +788,9 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     };
     builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
       Promise.resolve({
-        data: [{ customer_e164: "+15551230000", processing_started_at: new Date().toISOString() }],
+        // A second in the past, not now: same reason as the L697 comment,
+        // the mock stamps this when the query resolves.
+        data: [{ customer_e164: "+15551230000", processing_started_at: new Date(Date.now() - 1000).toISOString() }],
         error: null
       }).then(resolve, reject);
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce({ from: () => builder } as never);
