@@ -30,6 +30,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     values: (detected as { values: unknown }).values
   }));
   const updateValues = vi.fn().mockResolvedValue(undefined);
+  const markDispatched = vi.fn().mockResolvedValue(undefined);
   const deps = {
     fetchConfig: vi.fn().mockResolvedValue({
       identity_md: "## Pricing\nOur weekly rate is $100/week.",
@@ -64,13 +65,14 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     insert,
     updateValues,
     markAlerted: vi.fn().mockResolvedValue(undefined),
+    markDispatched,
     dispatch,
     scheduleVault: vi.fn(),
     extractPolicies: vi.fn().mockResolvedValue({ ok: true, facts: [] }),
     now: () => new Date("2026-11-20T15:00:00Z"),
     ...overrides
   };
-  return { deps, dispatch, insert, updateValues };
+  return { deps, dispatch, insert, updateValues, markDispatched };
 }
 
 /** The KYP open row as the store holds it: the $200 cluster is anchored on $800/month. */
@@ -97,6 +99,7 @@ function kypOpenRow(overrides: Record<string, unknown> = {}) {
       }
     ],
     alerted_at: "2026-11-20T15:05:00Z",
+    dispatched_at: null,
     ...overrides
   };
 }
@@ -465,7 +468,7 @@ describe("knowledge-contradiction scan", () => {
 
   it("retries the alert and re-syncs the vault for an open row whose alert never landed", async () => {
     const existing = kypOpenRow({ alerted_at: null });
-    const { deps, dispatch, insert, updateValues } = kypDeps({
+    const { deps, dispatch, insert, updateValues, markDispatched } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
     const result = await scanBusiness(BIZ, deps);
@@ -475,6 +478,7 @@ describe("knowledge-contradiction scan", () => {
     expect(insert).not.toHaveBeenCalled();
     expect(updateValues).not.toHaveBeenCalled();
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
@@ -583,68 +587,106 @@ describe("knowledge-contradiction scan", () => {
     // override the scan actually called.
     expect(deps.dispatch).toHaveBeenCalledTimes(1);
     expect(deps.markAlerted).not.toHaveBeenCalled();
+    expect(deps.markDispatched).not.toHaveBeenCalled();
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
-  it("round 5: a failed stamp does not drop the notification, and the retry re-dispatches it", async () => {
-    const { deps, dispatch } = kypDeps({
-      markAlerted: vi.fn().mockRejectedValue(new Error("mark down"))
+  it("round 5 fix: a failed stamp never re-dispatches, the retry only re-stamps", async () => {
+    // Scan 1: the dispatch lands and dispatched_at is recorded, but
+    // the alert stamp throws, so alerted_at stays null.
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markDispatched = vi.fn().mockResolvedValue(undefined);
+    const failingStamp = vi.fn().mockRejectedValue(new Error("mark down"));
+    const { deps } = kypDeps({
+      dispatch,
+      markDispatched,
+      markAlerted: failingStamp
     });
     const first = await scanBusiness(BIZ, deps);
     expect(first.alertsSent).toBe(1);
-    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
+    expect(failingStamp).toHaveBeenCalledWith("conflict-1");
 
-    // The stamp failed, so alerted_at stayed null: the next scan
-    // re-dispatches the same open row instead of assuming the owner
-    // was told. The insert is deduped, the dispatch runs again.
-    const existing = kypOpenRow({ alerted_at: null, detected_at: "2026-11-20T15:00:00Z" });
+    // Scan 2: the row still shows alerted_at null, but dispatched_at
+    // proves the owner was already told. The retry only re-stamps:
+    // dispatch is never called again, across both scans it ran once.
+    const landedStamp = vi.fn().mockResolvedValue(undefined);
+    const existing = kypOpenRow({
+      alerted_at: null,
+      dispatched_at: "2026-11-20T15:05:00Z",
+      detected_at: "2026-11-20T15:00:00Z"
+    });
     const secondDeps = kypDeps({
-      findMatching: vi.fn().mockResolvedValue(existing),
-      markAlerted: vi.fn().mockResolvedValue(undefined)
+      dispatch,
+      markDispatched,
+      markAlerted: landedStamp,
+      findMatching: vi.fn().mockResolvedValue(existing)
     });
     const second = await scanBusiness(BIZ, secondDeps.deps);
     expect(second.deduped).toBe(1);
     expect(second.alertsSent).toBe(1);
-    expect(secondDeps.dispatch).toHaveBeenCalledTimes(1);
-    expect(secondDeps.deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledTimes(1);
+    expect(landedStamp).toHaveBeenCalledWith("conflict-1");
   });
 
   it("round 5: dispatch and stamp are separate steps with their own outcomes", async () => {
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockRejectedValue(new Error("mark down"));
+    const markDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted } as never
+      { dispatch, markAlerted, markDispatched } as never
     );
     expect(outcome).toEqual({ dispatched: true, stamped: false });
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
     expect(markAlerted).toHaveBeenCalledTimes(1);
 
     const failingDispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
     const neverStamped = vi.fn();
+    const neverDispatched = vi.fn();
     const failed = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch: failingDispatch, markAlerted: neverStamped } as never
+      { dispatch: failingDispatch, markAlerted: neverStamped, markDispatched: neverDispatched } as never
     );
     expect(failed).toEqual({ dispatched: false, stamped: false });
     expect(neverStamped).not.toHaveBeenCalled();
+    expect(neverDispatched).not.toHaveBeenCalled();
+
+    // A dispatch that already landed is never sent again: the retry
+    // only re-stamps, even with a working dispatch function.
+    const landedStamp = vi.fn().mockResolvedValue(undefined);
+    const retry = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted: landedStamp, markDispatched } as never,
+      { alreadyDispatched: true }
+    );
+    expect(retry).toEqual({ dispatched: true, stamped: true });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(landedStamp).toHaveBeenCalledWith("conflict-1");
   });
 
   it("round 5: a non-Error stamp failure still reports stamped false", async () => {
     const dispatch = vi.fn().mockResolvedValue({ ok: true });
     const markAlerted = vi.fn().mockRejectedValue("mark down");
+    const markDispatched = vi.fn().mockResolvedValue(undefined);
     const outcome = await alertConflict(
       BIZ,
       { factKey: "price", factLabel: "price", kind: "price", values: [] },
       "conflict-1",
-      { dispatch, markAlerted } as never
+      { dispatch, markAlerted, markDispatched } as never
     );
     expect(outcome).toEqual({ dispatched: true, stamped: false });
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markDispatched).toHaveBeenCalledWith("conflict-1");
     expect(markAlerted).toHaveBeenCalledTimes(1);
   });
 
@@ -686,23 +728,53 @@ describe("knowledge-contradiction scan", () => {
     const window = CONFLICT_ALERT_RETRY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
     const now = new Date("2026-11-20T15:00:00Z");
     expect(
-      shouldRetryAlert({ alerted_at: null, detected_at: "2026-11-20T15:00:00Z" }, now)
-    ).toBe(true);
-    expect(
       shouldRetryAlert(
-        { alerted_at: null, detected_at: new Date(now.getTime() - window).toISOString() },
+        { alerted_at: null, dispatched_at: null, detected_at: "2026-11-20T15:00:00Z" },
         now
       )
     ).toBe(true);
     expect(
       shouldRetryAlert(
-        { alerted_at: null, detected_at: new Date(now.getTime() - window - 1000).toISOString() },
+        {
+          alerted_at: null,
+          dispatched_at: null,
+          detected_at: new Date(now.getTime() - window).toISOString()
+        },
+        now
+      )
+    ).toBe(true);
+    expect(
+      shouldRetryAlert(
+        {
+          alerted_at: null,
+          dispatched_at: null,
+          detected_at: new Date(now.getTime() - window - 1000).toISOString()
+        },
         now
       )
     ).toBe(false);
     expect(
-      shouldRetryAlert({ alerted_at: "2026-11-20T15:05:00Z", detected_at: "2026-11-20T15:00:00Z" }, now)
+      shouldRetryAlert(
+        {
+          alerted_at: "2026-11-20T15:05:00Z",
+          dispatched_at: "2026-11-20T15:05:00Z",
+          detected_at: "2026-11-20T15:00:00Z"
+        },
+        now
+      )
     ).toBe(false);
+    // A dispatch that landed retries only the stamp, so the cap does
+    // not apply even past the window: no message is sent on that path.
+    expect(
+      shouldRetryAlert(
+        {
+          alerted_at: null,
+          dispatched_at: "2026-11-12T15:05:00Z",
+          detected_at: "2026-11-12T15:00:00Z"
+        },
+        now
+      )
+    ).toBe(true);
   });
 
   it("finds nothing when every source agrees", async () => {
@@ -773,6 +845,128 @@ describe("knowledge-contradiction scan", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(deps.scheduleVault).toHaveBeenCalledTimes(1);
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("round 5 fix: the sweep stops at the time budget and the next run resumes", async () => {
+    const order: string[] = [];
+    let clock = 0;
+    const scanOne = vi.fn(async (businessId: string) => {
+      order.push(businessId);
+      clock += 60;
+      return {
+        businessId,
+        sourcesScanned: 0,
+        conflictsFound: 0,
+        newConflicts: 0,
+        deduped: 0,
+        alertsSent: 0
+      };
+    });
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: "biz-a", status: "online" },
+      { id: "biz-b", status: "online" },
+      { id: "biz-c", status: "online" },
+      { id: "biz-d", status: "online" },
+      { id: "biz-e", status: "online" }
+    ]);
+    const first = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      timeBudgetMs: 100,
+      nowMs: () => clock
+    });
+    // One batch of three runs before the clock passes the budget; the
+    // remaining two are left for the next run, not dropped.
+    expect(order).toEqual(["biz-a", "biz-b", "biz-c"]);
+    expect(first.scanned).toBe(3);
+    expect(first.partial).toBe(true);
+    expect(first.unscanned).toEqual(["biz-d", "biz-e"]);
+    expect(first.resumeFrom).toBe("biz-d");
+    expect(first.errors).toEqual([
+      {
+        businessId: "sweep",
+        message:
+          "partial sweep: time budget exhausted with 2 of 5 tenants unscanned, resumes next run from biz-d"
+      }
+    ]);
+
+    // The next run resumes from the stored position and covers the rest.
+    const second = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      resumeFrom: first.resumeFrom,
+      timeBudgetMs: 100,
+      nowMs: () => clock
+    });
+    expect(order).toEqual(["biz-a", "biz-b", "biz-c", "biz-d", "biz-e"]);
+    expect(second.scanned).toBe(2);
+    expect(second.partial).toBe(false);
+    expect(second.unscanned).toEqual([]);
+    expect(second.resumeFrom).toBeNull();
+    expect(second.errors).toEqual([]);
+  });
+
+  it("round 5 fix: one tenant failing inside a batch does not stop the rest", async () => {
+    const scanned: string[] = [];
+    const scanOne = vi.fn(async (businessId: string) => {
+      scanned.push(businessId);
+      if (businessId === "biz-b") throw new Error("config read failed");
+      return {
+        businessId,
+        sourcesScanned: 0,
+        conflictsFound: 0,
+        newConflicts: 0,
+        deduped: 0,
+        alertsSent: 0
+      };
+    });
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: "biz-a", status: "online" },
+      { id: "biz-b", status: "online" },
+      { id: "biz-c", status: "online" }
+    ]);
+    const result = await scanAllBusinesses({ listBusinesses, scanOne: scanOne as never });
+    expect(scanned).toEqual(["biz-a", "biz-b", "biz-c"]);
+    expect(result.scanned).toBe(2);
+    expect(result.partial).toBe(false);
+    expect(result.errors).toEqual([{ businessId: "biz-b", message: "config read failed" }]);
+  });
+
+  it("round 5 fix: a resume id that is gone starts at the next tenant, past the end wraps to the top", async () => {
+    const scanned: string[] = [];
+    const scanOne = vi.fn(async (businessId: string) => {
+      scanned.push(businessId);
+      return {
+        businessId,
+        sourcesScanned: 0,
+        conflictsFound: 0,
+        newConflicts: 0,
+        deduped: 0,
+        alertsSent: 0
+      };
+    });
+    const listBusinesses = vi.fn().mockResolvedValue([
+      { id: "biz-a", status: "online" },
+      { id: "biz-c", status: "online" },
+      { id: "biz-e", status: "online" }
+    ]);
+    // biz-b was deleted between runs: the resume lands on biz-c.
+    const resumed = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      resumeFrom: "biz-b"
+    });
+    expect(scanned).toEqual(["biz-c", "biz-e"]);
+    expect(resumed.partial).toBe(false);
+    // A resume id past the end of the fleet wraps to the top.
+    scanned.length = 0;
+    const wrapped = await scanAllBusinesses({
+      listBusinesses,
+      scanOne: scanOne as never,
+      resumeFrom: "biz-z"
+    });
+    expect(scanned).toEqual(["biz-a", "biz-c", "biz-e"]);
+    expect(wrapped.partial).toBe(false);
   });
 
   it("records a non-Error tenant failure by its string form", async () => {

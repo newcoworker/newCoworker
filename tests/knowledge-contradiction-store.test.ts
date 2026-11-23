@@ -14,6 +14,7 @@ import {
   listOpenConflicts,
   listResolvedConflicts,
   markConflictAlerted,
+  markConflictDispatched,
   markConflictResolved,
   matchConflictRow,
   reopenConflict,
@@ -102,6 +103,7 @@ class FakeQuery {
         resolved_by: null,
         resolution: null,
         alerted_at: null,
+        dispatched_at: null,
         created_at: "2026-11-20T15:00:00Z",
         updated_at: "2026-11-20T15:00:00Z"
       };
@@ -355,10 +357,11 @@ describe("knowledge-contradiction store", () => {
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, agedOut)).toBe(false);
   });
 
-  it("matches an open row with a new disagreeing value as an update, and clears the alert on update", async () => {
+  it("matches an open row with a new disagreeing value as an update, and clears both alert stamps on update", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
     await markConflictAlerted(row.id, db as never);
+    await markConflictDispatched(row.id, db as never);
     const changed = detected();
     changed.values = [
       ...changed.values,
@@ -374,12 +377,14 @@ describe("knowledge-contradiction store", () => {
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, changed)).toBe(true);
     const updated = await updateConflictValues(row.id, changed.values, db as never);
     expect(updated.values).toHaveLength(3);
-    // The owner has not been told about the new value yet, so the
-    // alert stamp clears and the next alert attempt re-sends it.
+    // The owner has not been told about the new value yet, so both
+    // alert stamps clear and the next alert attempt re-sends it.
     expect(updated.alerted_at).toBeNull();
+    expect(updated.dispatched_at).toBeNull();
     const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
     expect(stored.values).toHaveLength(3);
     expect(stored.alerted_at).toBeNull();
+    expect(stored.dispatched_at).toBeNull();
   });
 
   it("does not match an open row that shares no agreeing value", async () => {
@@ -480,6 +485,9 @@ describe("knowledge-contradiction store", () => {
     await markConflictAlerted(row.id, db as never);
     const alerted = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
     expect(alerted.alerted_at).not.toBeNull();
+    // The alert stamp does not set the dispatched stamp: the two
+    // stamps record different steps.
+    expect(alerted.dispatched_at).toBeNull();
     const resolved = await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -491,6 +499,15 @@ describe("knowledge-contradiction store", () => {
     expect(reopened.status).toBe("open");
     expect(reopened.resolved_at).toBeNull();
     expect(reopened.resolution).toBeNull();
+  });
+
+  it("stamps dispatched_at without touching alerted_at", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictDispatched(row.id, db as never);
+    const stamped = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(stamped.dispatched_at).not.toBeNull();
+    expect(stamped.alerted_at).toBeNull();
   });
 
   it("builds the same signature for the same values in any order", () => {
@@ -518,6 +535,10 @@ describe("knowledge-contradiction store", () => {
     await expect(insertConflict(BIZ, detected(), db as never)).rejects.toThrow("insertConflict: boom");
     db.failNext = failing;
     await expect(markConflictAlerted("x", db as never)).rejects.toThrow("markConflictAlerted: boom");
+    db.failNext = failing;
+    await expect(markConflictDispatched("x", db as never)).rejects.toThrow(
+      "markConflictDispatched: boom"
+    );
     db.failNext = failing;
     await expect(
       markConflictResolved(

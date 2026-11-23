@@ -290,6 +290,75 @@ describe("knowledge-contradiction policy detection", () => {
     expect(conflicts).toHaveLength(0);
   });
 
+  it.each([
+    ["refunds", "no refunds"],
+    ["refund", "no refunds"],
+    ["cancellation", "no cancellations"],
+    ["guarantee", "no guarantee"],
+    ["refundable", "not refundable"]
+  ] as const)(
+    "flags a polarity flip as a disagreement: %s beside %s",
+    (first, second) => {
+      const kind = first === "cancellation" ? "cancellation" : first === "guarantee" ? "guarantee" : "refund";
+      const conflicts = detectPolicyConflicts([
+        policyFact({ kind, statement: first }),
+        policyFact({
+          kind,
+          statement: second,
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ]);
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual([first, second]);
+      expect(conflicts[0]?.alertable).toBe(true);
+    }
+  );
+
+  it("flags a non- prefix polarity flip as a disagreement", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "refundable" }),
+      policyFact({
+        kind: "refund",
+        statement: "non-refundable",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.alertable).toBe(true);
+  });
+
+  it("does not flag an added promo qualifier as a disagreement", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "promo", statement: "20% off" }),
+      policyFact({
+        kind: "promo",
+        statement: "20% off first month",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag a negated claim beside its more specific negated form", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "no refunds" }),
+      policyFact({
+        kind: "refund",
+        statement: "no refunds within 30 days",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
   it("does not flag a specific claim beside its vague form when the specific one comes first", () => {
     const conflicts = detectPolicyConflicts([
       policyFact({ kind: "refund", statement: "full refund within 30 days" }),

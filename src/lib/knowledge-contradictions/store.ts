@@ -54,6 +54,15 @@ export type KnowledgeConflictRow = {
   resolved_by: string | null;
   resolution: ConflictResolution | null;
   alerted_at: string | null;
+  /**
+   * When the owner alert dispatch returned, null until then. Separate
+   * from alerted_at, which the alert stamp sets: a dispatch that
+   * landed but whose stamp threw must not re-dispatch, it must only
+   * re-stamp (see scan.ts). Optional so rows built before this column
+   * exists, and hand-built rows in tests, still typecheck; rows read
+   * from the table after the migration always carry it.
+   */
+  dispatched_at?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -231,8 +240,8 @@ export async function findMatchingConflict(
 }
 
 /**
- * Refresh an open row's values to the latest detection and clear its
- * alert stamp: the owner has not been told about the new value yet,
+ * Refresh an open row's values to the latest detection and clear both
+ * alert stamps: the owner has not been told about the new value yet,
  * so the next alert attempt re-sends it. The caller re-alerts
  * best-effort and re-syncs the vault.
  */
@@ -245,7 +254,7 @@ export async function updateConflictValues(
   const now = new Date().toISOString();
   const { data, error } = await db
     .from("knowledge_conflicts")
-    .update({ values, alerted_at: null, updated_at: now })
+    .update({ values, alerted_at: null, dispatched_at: null, updated_at: now })
     .eq("id", conflictId)
     .eq("status", "open")
     .select()
@@ -286,6 +295,25 @@ export async function markConflictAlerted(
     .update({ alerted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
     .eq("id", conflictId);
   if (error) throw new Error(`markConflictAlerted: ${error.message}`);
+}
+
+/**
+ * Record that the owner alert dispatch returned for this conflict.
+ * The sibling of markConflictAlerted: alerted_at says the stamp
+ * landed, dispatched_at says the message left. The scan sets this as
+ * soon as dispatch returns, so a later stamp failure cannot cause a
+ * second dispatch of the same alert.
+ */
+export async function markConflictDispatched(
+  conflictId: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("knowledge_conflicts")
+    .update({ dispatched_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .eq("id", conflictId);
+  if (error) throw new Error(`markConflictDispatched: ${error.message}`);
 }
 
 export async function markConflictResolved(

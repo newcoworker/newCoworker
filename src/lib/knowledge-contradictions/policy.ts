@@ -17,6 +17,10 @@
  *   - Only clearly different canonical claims conflict. A vague claim
  *     that is a substring of a specific one ("full refund" beside
  *     "full refund within 30 days") is not a clear disagreement.
+ *     A polarity change is the exception: a claim that adds or
+ *     removes a negation ("refunds" beside "no refunds") is a clear
+ *     disagreement, never a refinement, even though one is a
+ *     substring of the other.
  *   - Only high-confidence conflicts may alert an owner. A
  *     lower-confidence detection is DROPPED, not stored: the scan's
  *     retry path re-alerts any open row whose alert never landed, and
@@ -144,14 +148,74 @@ function minConfidence(confidences: PolicyConfidence[]): PolicyConfidence {
  * Whether two canonical claims in the same policy kind clearly
  * disagree. Equal claims agree, and a vague claim that is a substring
  * of a specific one agrees too: "full refund" beside "full refund
- * within 30 days" is vagueness, not a contradiction. Anything else
- * that differs is a clear disagreement, because the model was told
- * to canonicalize spellings of the same claim to one form.
+ * within 30 days" is vagueness, not a contradiction. The one
+ * exception is polarity: a claim that adds or removes a negation
+ * ("refunds" beside "no refunds") disagrees, even though one is a
+ * substring of the other. Anything else that differs is a clear
+ * disagreement, because the model was told to canonicalize spellings
+ * of the same claim to one form.
  */
 function policyClaimsAgree(a: string, b: string): boolean {
   if (a === b) return true;
   if (a.length === 0 || b.length === 0) return false;
+  if (polarityFlipped(a, b)) return false;
   return a.includes(b) || b.includes(a);
+}
+
+/** Standalone negation words that flip a claim's polarity. */
+const NEGATION_WORDS: ReadonlySet<string> = new Set([
+  "no",
+  "not",
+  "never",
+  "without",
+  "none",
+  "cannot"
+]);
+
+/** Whether one whitespace-separated token negates the claim. */
+function isNegationToken(token: string): boolean {
+  if (NEGATION_WORDS.has(token)) return true;
+  if (token.startsWith("no-") || token.startsWith("non-")) return true;
+  return token.includes("n't");
+}
+
+/** Whether a normalized claim contains any negation marker. */
+function hasNegation(statement: string): boolean {
+  return statement.split(" ").some(isNegationToken);
+}
+
+/**
+ * A claim with its negation markers removed, so two claims that
+ * differ only by polarity compare equal. A "no-" or "non-" prefix
+ * is stripped and the rest of the word kept ("non-refundable" to
+ * "refundable"); other negation tokens are dropped.
+ */
+function stripNegation(statement: string): string {
+  return statement
+    .split(" ")
+    .map((token) => {
+      if (token.startsWith("no-") || token.startsWith("non-")) {
+        return token.slice(token.indexOf("-") + 1);
+      }
+      return token;
+    })
+    .filter((token) => !isNegationToken(token))
+    .join(" ");
+}
+
+/**
+ * Whether two claims differ only by polarity: one is negated and the
+ * other is not, and the claims match once the negation is removed
+ * (equal, or one a substring of the other). "refunds" beside "no
+ * refunds" flips; "no refunds" beside "no refunds within 30 days"
+ * does not, because both are negated.
+ */
+function polarityFlipped(a: string, b: string): boolean {
+  if (hasNegation(a) === hasNegation(b)) return false;
+  const strippedA = stripNegation(a);
+  const strippedB = stripNegation(b);
+  if (strippedA.length === 0 || strippedB.length === 0) return false;
+  return strippedA.includes(strippedB) || strippedB.includes(strippedA);
 }
 
 function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
@@ -167,7 +231,8 @@ function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
  * Detect every clear policy/offer disagreement across the extracted
  * facts. Pure: no model, no database. Facts group by policy kind;
  * within a kind, claims cluster by agreement (equal, or one a
- * substring of the other). More than one cluster is a conflict.
+ * substring of the other, except a polarity flip, which never
+ * agrees). More than one cluster is a conflict.
  * Different kinds never compare, so a refund beside a promo is a
  * non-conflict by construction.
  */

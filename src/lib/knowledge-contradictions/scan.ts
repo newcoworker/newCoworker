@@ -11,11 +11,15 @@
  *
  * Dedupe is by pairwise value agreement (see store.findMatchingConflict):
  * a still-open conflict is never re-asked, and a settled one is never
- * re-created for the same values. An alert that never landed (the
- * dispatch or the alert stamp threw) is retried on the next scan
- * inside a 7-day re-dispatch window (see shouldRetryAlert), and the
- * vault re-syncs as soon as a conflict is stored, so a failure
- * later in the run cannot leave the vault quoting a disputed value.
+ * re-created for the same values. An alert whose dispatch never landed
+ * is retried on the next scan inside a 7-day re-dispatch window (see
+ * shouldRetryAlert); a dispatch that landed is never sent again, even
+ * when its stamp threw, the retry only re-stamps it (see dispatched_at
+ * in store.ts). The vault re-syncs as soon as a conflict is stored, so
+ * a failure later in the run cannot leave the vault quoting a disputed
+ * value. The fleet sweep runs in bounded-concurrency batches under a
+ * time budget and resumes where it stopped instead of silently timing
+ * out (see scanAllBusinesses).
  * Policy and offer disagreements (refunds, cancellation, guarantees,
  * promos) are extracted by the model (see policy.ts) and only reach
  * an owner at high confidence; lower-confidence detections are
@@ -56,6 +60,7 @@ import {
   insertConflict,
   listResolvedConflicts,
   markConflictAlerted,
+  markConflictDispatched,
   updateConflictValues,
   type KnowledgeConflictRow
 } from "./store";
@@ -66,26 +71,37 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 const OUTBOUND_WINDOW_DAYS = 14;
 
 /**
- * Re-dispatch cap (round 5): an open conflict whose owner alert never
- * landed (dispatch or stamp failed, so alerted_at stayed null) is
- * re-dispatched for at most this many days after it was first
- * detected. Past the window the scan stops alerting it: the row stays
- * open and visible on the dashboard, and the vault hold-off still
- * applies, but a stuck conflict must not alert forever. A value
- * update is not a re-dispatch (it carries a new value the owner has
- * not seen), so the cap does not apply to it.
+ * Re-dispatch cap (round 5): an open conflict whose owner alert
+ * dispatch never landed (dispatch failed, so dispatched_at stayed
+ * null) is re-dispatched for at most this many days after it was
+ * first detected. Past the window the scan stops alerting it: the row
+ * stays open and visible on the dashboard, and the vault hold-off
+ * still applies, but a stuck conflict must not alert forever. The cap
+ * gates dispatch only, never the stamp: a dispatch that already
+ * landed is never sent again, so retrying its stamp needs no cap (see
+ * shouldRetryAlert). A value update is not a re-dispatch (it carries
+ * a new value the owner has not seen), so the cap does not apply to it.
  */
 export const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
 
 /**
- * Whether an open, never-alerted row is still inside its re-dispatch
- * window. Pure, so tests can pin the boundary without a scan.
+ * Whether an open, never-alerted row still needs an alert attempt.
+ * Pure, so tests can pin the boundary without a scan.
+ *
+ *   - alerted_at set: done, never again.
+ *   - dispatched_at set, alerted_at null: the dispatch landed and
+ *     only the stamp failed, so the scan retries ONLY the stamp. No
+ *     message is sent on that path, so the re-dispatch cap does not
+ *     apply and the retry is not time-limited.
+ *   - neither set: the dispatch never landed, so the scan may dispatch
+ *     again only inside the re-dispatch window after detection.
  */
 export function shouldRetryAlert(
-  row: Pick<KnowledgeConflictRow, "alerted_at" | "detected_at">,
+  row: Pick<KnowledgeConflictRow, "alerted_at" | "dispatched_at" | "detected_at">,
   now: Date
 ): boolean {
   if (row.alerted_at !== null) return false;
+  if (row.dispatched_at != null) return true;
   const detectedMs = Date.parse(row.detected_at);
   // An undated row cannot be shown stale, so it retries: real rows
   // always carry detected_at (not null in the table), this only covers
@@ -253,6 +269,8 @@ type ScanBusinessDeps = {
   insert?: typeof insertConflict;
   updateValues?: typeof updateConflictValues;
   markAlerted?: typeof markConflictAlerted;
+  /** Sibling dispatched stamp (tests); production stamps dispatched_at. */
+  markDispatched?: typeof markConflictDispatched;
   dispatch?: typeof dispatchUrgentNotification;
   scheduleVault?: typeof scheduleVaultSync;
   /** Injectable policy extraction (tests); production runs the model. */
@@ -291,6 +309,7 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     insert: deps.insert ?? insertConflict,
     updateValues: deps.updateValues ?? updateConflictValues,
     markAlerted: deps.markAlerted ?? markConflictAlerted,
+    markDispatched: deps.markDispatched ?? markConflictDispatched,
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
     extractPolicies: deps.extractPolicies ?? extractPolicyFacts,
@@ -445,17 +464,24 @@ function conflictRehashesResolved(
 
 /**
  * Dispatch and stamp are separate steps (round 5), with exact
- * semantics the old combined helper hid:
+ * semantics the old combined helper hid. Two stamps, one rule:
+ * after a dispatch succeeds, never dispatch again.
  *
- *   - A failed dispatch never marks alerted. The stamp runs only
- *     after a dispatch that returned, so a dispatch failure leaves
- *     alerted_at null and the next scan retries it (inside the
- *     re-dispatch window; see shouldRetryAlert).
+ *   - A failed dispatch never marks alerted or dispatched. Neither
+ *     stamp runs, so both stay null and the next scan retries the
+ *     dispatch itself (inside the re-dispatch window; see
+ *     shouldRetryAlert).
+ *   - A dispatch that returned records dispatched_at as soon as it
+ *     returns, before the alert stamp runs. The next scan then sees
+ *     dispatched_at set and retries ONLY the stamp (markAlerted), it
+ *     never dispatches again. The owner gets one message per alert,
+ *     even when the stamp keeps throwing.
  *   - A failed stamp never drops the notification. The dispatch
- *     already landed, so the alert counts as sent even when the
- *     stamp throws; alerted_at stays null, so the next scan
- *     re-dispatches it (inside the window) rather than assuming
- *     the owner was told.
+ *     already landed, so the alert counts as sent even when a stamp
+ *     throws. Either stamp landing is enough to stop a re-dispatch:
+ *     alerted_at set means done, dispatched_at set means stamp-only
+ *     retry. Both stamps throwing is the only case that re-dispatches,
+ *     and only a dispatch followed by two failed writes can reach it.
  *
  * Each step logs its own failure and never throws, so one tenant's
  * alert problem cannot strand the vault sync or abort the rest of
@@ -507,17 +533,51 @@ export async function stampConflictAlerted(
 }
 
 /**
- * Alert the owner about one conflict: dispatch first, stamp only
- * after a dispatch that landed. See the semantics note above.
+ * Record that the dispatch returned, as soon as it returns. Best
+ * effort like the alert stamp: a failed dispatched stamp is logged
+ * and the alert stamp still runs, since either stamp landing stops a
+ * re-dispatch. A missing recorder (callers that hand alertConflict a
+ * partial deps object) counts as not landed, never as a crash.
+ */
+export async function stampConflictDispatched(
+  businessId: string,
+  rowId: string,
+  markDispatched: ReturnType<typeof resolveScanDeps>["markDispatched"] | undefined
+): Promise<boolean> {
+  if (!markDispatched) return false;
+  try {
+    await markDispatched(rowId);
+    return true;
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatched stamp failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
+ * Alert the owner about one conflict: dispatch first (unless the
+ * caller already knows it landed, see alreadyDispatched), record the
+ * dispatch as soon as it returns, then stamp alerted. See the
+ * semantics note above.
  */
 export async function alertConflict(
   businessId: string,
   conflict: DetectedConflict,
   rowId: string,
-  deps: ReturnType<typeof resolveScanDeps>
+  deps: ReturnType<typeof resolveScanDeps>,
+  opts: { alreadyDispatched?: boolean } = {}
 ): Promise<ConflictAlertOutcome> {
-  const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
-  if (!dispatched) return { dispatched: false, stamped: false };
+  if (!opts.alreadyDispatched) {
+    const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
+    if (!dispatched) return { dispatched: false, stamped: false };
+    // The dispatch landed: record it before the alert stamp runs, so
+    // a stamp failure can never cause a second dispatch.
+    await stampConflictDispatched(businessId, rowId, deps.markDispatched);
+  }
   const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
   return { dispatched: true, stamped };
 }
@@ -575,12 +635,20 @@ export async function scanBusiness(
         }
         resolved.scheduleVault(businessId);
       } else if (existing.status === "open" && !existing.alerted_at) {
-        // The first alert never landed (the dispatch or the stamp
-        // threw): retry it now, inside the re-dispatch window, and
-        // sync the vault, best-effort. Past the window the row stays
-        // open but silent; see shouldRetryAlert.
+        // The first alert never fully landed: retry it now, inside
+        // the re-dispatch window, and sync the vault, best-effort.
+        // Past the window the row stays open but silent; see
+        // shouldRetryAlert. When the dispatch already landed
+        // (dispatched_at set) the retry only re-stamps it and never
+        // dispatches again, so the owner is asked once per alert.
         if (shouldRetryAlert(existing, resolved.now())) {
-          if ((await alertConflict(businessId, conflict, existing.id, resolved)).dispatched) {
+          if (
+            (
+              await alertConflict(businessId, conflict, existing.id, resolved, {
+                alreadyDispatched: existing.dispatched_at != null
+              })
+            ).dispatched
+          ) {
             alertsSent += 1;
           }
           resolved.scheduleVault(businessId);
@@ -620,6 +688,19 @@ export async function scanBusiness(
 
 export type ScanAllDeps = ScanBusinessDeps & {
   listBusinesses?: typeof listBusinesses;
+  /** One tenant scan (tests); production runs the real scanBusiness. */
+  scanOne?: typeof scanBusiness;
+  /**
+   * Resume position: the first tenant the next run should scan, from
+   * the previous run's result.resumeFrom. Null starts at the top.
+   * The route reads it from the last cron_sweep_runs row, so no new
+   * table is needed to carry it between runs.
+   */
+  resumeFrom?: string | null;
+  /** Per-run time budget in ms; the sweep stops starting new tenants past it. */
+  timeBudgetMs?: number;
+  /** Clock for the budget check (tests); production uses Date.now. */
+  nowMs?: () => number;
 };
 
 export type ScanAllResult = {
@@ -628,7 +709,29 @@ export type ScanAllResult = {
   deduped: number;
   alertsSent: number;
   errors: Array<{ businessId: string; message: string }>;
+  /** True when the budget ran out with tenants unscanned. */
+  partial: boolean;
+  /** Ids never attempted this run, in scan order. */
+  unscanned: string[];
+  /** First unscanned tenant id, or null when the fleet was fully covered. */
+  resumeFrom: string | null;
 };
+
+/**
+ * Tenants scanned at once. Three bounds the concurrent Gemini calls
+ * without serialising the fleet: with one slow tenant per batch the
+ * sweep still finishes a batch before the budget check runs again.
+ */
+export const SWEEP_SCAN_CONCURRENCY = 3;
+
+/**
+ * Time budget for one sweep run. The Edge bridge 504s at 150s, so the
+ * sweep stops starting new tenants at 120s and leaves the rest for
+ * the next run, with 30s of headroom for the response and the
+ * cron_sweep_runs row. pg_net waits 280s, but that ceiling is never
+ * reachable through the bridge, so it does not set the budget.
+ */
+export const SWEEP_TIME_BUDGET_MS = 120_000;
 
 /** Only live tenants are scanned: offline, high-load, and wiped
  * businesses get no alerts and no vault sync. */
@@ -640,30 +743,90 @@ function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
 export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAllResult> {
   /* c8 ignore start -- production default; tests inject listBusinesses */
   const list = deps.listBusinesses ?? listBusinesses;
+  const scanOne = deps.scanOne ?? scanBusiness;
   /* c8 ignore stop */
-  const businesses = (await list()).filter(isScannableBusiness);
+  const timeBudgetMs = deps.timeBudgetMs ?? SWEEP_TIME_BUDGET_MS;
+  const nowMs = deps.nowMs ?? Date.now;
+  const startedAt = nowMs();
+  // Stable id order, so a resume position means the same thing on
+  // every run no matter what order listBusinesses returns.
+  const businesses = (await list()).filter(isScannableBusiness).sort((a, b) => a.id.localeCompare(b.id));
+  // Resume is inclusive: the stored id is the first tenant the next
+  // run should scan. A stored id that is gone (tenant deleted or
+  // offline) starts at the first greater id; past the end wraps to
+  // the top, since everything after it was already covered.
+  let startIndex = 0;
+  if (deps.resumeFrom) {
+    const resumeFrom = deps.resumeFrom;
+    const at = businesses.findIndex((b) => b.id === resumeFrom);
+    if (at !== -1) {
+      startIndex = at;
+    } else {
+      const after = businesses.findIndex((b) => b.id > resumeFrom);
+      startIndex = after === -1 ? 0 : after;
+    }
+  }
+  const queue = businesses.slice(startIndex);
   const result: ScanAllResult = {
     scanned: 0,
     newConflicts: 0,
     deduped: 0,
     alertsSent: 0,
-    errors: []
+    errors: [],
+    partial: false,
+    unscanned: [],
+    resumeFrom: null
   };
-  for (const business of businesses) {
-    try {
-      const one = await scanBusiness(business.id, deps);
-      result.scanned += 1;
-      result.newConflicts += one.newConflicts;
-      result.deduped += one.deduped;
-      result.alertsSent += one.alertsSent;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      result.errors.push({ businessId: business.id, message });
-      logger.error("knowledge-contradiction-sweep: tenant scan failed", {
-        businessId: business.id,
-        error: message
-      });
+  let attempted = 0;
+  while (attempted < queue.length) {
+    // Budget check per batch, not per tenant: a batch already in
+    // flight runs to completion, so one slow tenant cannot strand the
+    // tenants behind it mid-batch, and the stop point stays a clean
+    // batch boundary the next run can resume from.
+    if (nowMs() - startedAt >= timeBudgetMs) break;
+    const batch = queue.slice(attempted, attempted + SWEEP_SCAN_CONCURRENCY);
+    const settled = await Promise.allSettled(batch.map((business) => scanOne(business.id, deps)));
+    for (let i = 0; i < batch.length; i += 1) {
+      const business = batch[i];
+      const outcome = settled[i];
+      if (!business || !outcome) continue;
+      if (outcome.status === "fulfilled") {
+        result.scanned += 1;
+        result.newConflicts += outcome.value.newConflicts;
+        result.deduped += outcome.value.deduped;
+        result.alertsSent += outcome.value.alertsSent;
+      } else {
+        const reason = outcome.reason;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        result.errors.push({ businessId: business.id, message });
+        logger.error("knowledge-contradiction-sweep: tenant scan failed", {
+          businessId: business.id,
+          error: message
+        });
+      }
     }
+    attempted += batch.length;
+  }
+  const unscanned = queue.slice(attempted).map((b) => b.id);
+  if (unscanned.length > 0) {
+    // A partial sweep must be visible, not a silent timeout: the
+    // error entry is what withSweepRun counts into error_count, which
+    // is what the cron-sweep-watchdog reads to email the operator.
+    // The resume position rides the same result into the
+    // cron_sweep_runs summary, so the next run picks these tenants up.
+    result.partial = true;
+    result.unscanned = unscanned;
+    result.resumeFrom = unscanned[0] ?? null;
+    const message =
+      `partial sweep: time budget exhausted with ${unscanned.length} of ${queue.length} ` +
+      `tenants unscanned, resumes next run from ${result.resumeFrom}`;
+    result.errors.push({ businessId: "sweep", message });
+    logger.error("knowledge-contradiction-sweep: partial sweep, tenants unscanned", {
+      scanned: result.scanned,
+      unscanned: unscanned.length,
+      total: queue.length,
+      resumeFrom: result.resumeFrom
+    });
   }
   return result;
 }
