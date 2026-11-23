@@ -70,6 +70,8 @@ export type RecoveryStepRow = {
   step_type: string;
   status: string;
   result: Record<string, unknown> | null;
+  /** When the skip row was written; the script selects it so the planner can compare the step id the definition live then carried at this index. */
+  created_at?: string;
 };
 
 /** One step a recovery run will send, with a dry-run preview line. */
@@ -99,7 +101,8 @@ export type RecoverySkipReason =
   | "step_not_reached"
   | "step_definition_changed"
   | "step_not_already_booked"
-  | "step_off_active_path";
+  | "step_off_active_path"
+  | "recovery_run_skipped";
 
 /** Finished runs are recovered; their step rows are final. */
 export const RECOVERABLE_RUN_STATUSES = ["done", "failed"];
@@ -204,6 +207,15 @@ export function alreadyBookedSteps(stepRows: RecoveryStepRow[]): RecoveryStepRow
 }
 
 /**
+ * Key for one skip row's live-then step in the planner's stepsAtSkipTime
+ * map: run id plus flat step index. The script builds the map with this
+ * key so the two sides cannot drift apart.
+ */
+export function skipStepKey(runId: string, stepIndex: number): string {
+  return `${runId}:${stepIndex}`;
+}
+
+/**
  * Decide which original runs get a recovery run. Exactly one selector kind
  * is honored: run ids win when any are given, otherwise contacts. One plan
  * is produced per (original run, already_booked step), so a step replayed
@@ -231,6 +243,19 @@ export function planSkipIfBookedRecovery(args: {
     /** Branch arms the step lives under; empty on the trunk. The planner refuses a step whose recorded branch choice is missing or changed. */
     branchPath?: BranchPathHop[];
   } | null>;
+  /**
+   * The step the definition live when each skip row was written carried at
+   * that index, keyed by skipStepKey(runId, stepIndex). ai_flow_run_steps
+   * carries no step id, and index plus type cannot tell a same-type insert
+   * above the step from the step itself, so the planner compares the id
+   * that sat at the index then with the id the current definition carries
+   * there and holds with step_definition_changed when they differ. A null
+   * entry means the definition live then had no step at that index. Absent
+   * (no entry, or the map itself omitted) means the caller could not
+   * determine the live-then definition, and the type check below is the
+   * only guard, as in earlier rounds.
+   */
+  stepsAtSkipTime?: Map<string, { id: string; type: string } | null>;
   stepPreview: (flowId: string, stepIndex: number, stepType: string) => string;
 }): RecoveryPlanResult {
   const runIds = args.runIds ?? [];
@@ -261,6 +286,19 @@ export function planSkipIfBookedRecovery(args: {
     for (const run of args.runs) {
       if (run.flow_id !== args.flowId) continue;
       if (!runMatchesContacts(run, contacts)) continue;
+      // A recovery run clones the original's lead identity (phone, email,
+      // name), so it matches the contact too. It is never an original: skip
+      // it with its own reason instead of the misleading
+      // no_already_booked_steps a recovery run would otherwise report (its
+      // own steps are sends, never already_booked skips).
+      const runVars =
+        run.context?.vars && typeof run.context.vars === "object"
+          ? (run.context.vars as Record<string, unknown>)
+          : {};
+      if (runVars[SKIP_IF_BOOKED_RECOVERY_VAR] === "1") {
+        skipped.push({ runId: run.id, reason: "recovery_run_skipped" });
+        continue;
+      }
       planOneRun(run);
     }
     for (const contact of contacts) {
@@ -310,6 +348,18 @@ export function planSkipIfBookedRecovery(args: {
       }
       const current = args.currentSteps[index] ?? null;
       if (!current || current.type !== row.step_type) {
+        skipped.push({ runId: run.id, reason: "step_definition_changed", stepIndex: index });
+        continue;
+      }
+      // Index-shift check: ai_flow_run_steps carries no step id, and the
+      // type check above cannot tell a same-type insert above the step
+      // from the step itself. Compare the id that sat at this index when
+      // the skip row was written with the id the current definition
+      // carries there; a difference means the definition shifted under
+      // the step, so hold it. Ids, not updated_at: an options-only edit
+      // (skipIfBooked: false) keeps the ids, so it still plans.
+      const atSkip = args.stepsAtSkipTime?.get(skipStepKey(run.id, index));
+      if (atSkip !== undefined && (atSkip === null || atSkip.id !== current.id)) {
         skipped.push({ runId: run.id, reason: "step_definition_changed", stepIndex: index });
         continue;
       }

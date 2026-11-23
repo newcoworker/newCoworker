@@ -29,6 +29,7 @@ import {
 import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
+  isPreSendDeferReason,
   parseRecoveryStepIds,
   parseRecoveryStepIndexes,
   RECOVERY_NOT_INCLUDED_SKIP,
@@ -912,10 +913,13 @@ function releaseRecoveryClaim(context: Record<string, unknown>): Record<string, 
  * whose claim was freed re-plans the step on the next apply and sends it
  * a second time. Returns true (fail closed) when any of these holds:
  * - an ai_flow_run_steps row for this run at a listed index with status
- *   done, or pending without a deferral (a window/quiet-hours/sleep
- *   deferral records the step pending with deferred_until in the result,
- *   and the step was deferred BEFORE sending, so that pending row does
- *   not count);
+ *   done, or pending without a pre-send deferral (a pending row with
+ *   deferred_until counts as possibly sent UNLESS its reason is one of
+ *   the pre-send defer reasons in isPreSendDeferReason: flow_time_window,
+ *   sms_quiet_hours without _emailed, call_window, voice budget, carrier
+ *   capacity. A follow_up_cadence defer follows a send the same step
+ *   already made, and sms_quiet_hours_emailed means the email went out,
+ *   so both count as possibly sent);
  * - any sms_outbound_log or email_log row with run_id = run.id;
  * - run.attempt_count > 1 (the run was reclaimed after a mid-flight
  *   death, so a send may have landed between the claim and the crash);
@@ -936,12 +940,16 @@ async function recoverySendMayHaveHappened(
   try {
     // A step row at a listed index with status done means the step
     // executed. A pending row means the step parked mid-flight, EXCEPT a
-    // deferral: a window/quiet-hours/sleep deferral records the step
-    // pending with deferred_until in the result, and the step was
-    // deferred BEFORE sending, so it must not block the claim release
-    // (otherwise a parked recovery run whose step was then deleted could
-    // never have its claim freed). A pending row with no deferred_until
-    // is a genuine mid-flight park, fail closed.
+    // pre-send deferral: a window/quiet-hours/call-window/budget/capacity
+    // deferral records the step pending with deferred_until in the result,
+    // and the step was deferred BEFORE sending, so it must not block the
+    // claim release (otherwise a parked recovery run whose step was then
+    // deleted could never have its claim freed). Any other deferred
+    // pending row counts as possibly sent: a follow_up_cadence defer
+    // follows a send the same step already made, sms_quiet_hours_emailed
+    // means the email went out, and an unrecognized or missing reason
+    // fails closed. A pending row with no deferred_until is a genuine
+    // mid-flight park, fail closed.
     const { data: stepRows, error: stepErr } = await supabase
       .from("ai_flow_run_steps")
       .select("step_index,status,result")
@@ -965,6 +973,7 @@ async function recoverySendMayHaveHappened(
           typeof result === "object" &&
           typeof (result as Record<string, unknown>).deferred_until === "string";
         if (!deferred) return true;
+        if (!isPreSendDeferReason((result as Record<string, unknown>).reason)) return true;
       }
     }
     const { data: smsRows, error: smsErr } = await supabase

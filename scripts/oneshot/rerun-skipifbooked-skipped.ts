@@ -105,6 +105,7 @@ import {
   planSkipIfBookedRecovery,
   RECOVERY_DEDUPE_KEY_PREFIX,
   recoveryDedupeKey,
+  skipStepKey,
   type RecoveryPlan,
   type RecoverySourceRun,
   type RecoveryStepRow
@@ -155,7 +156,7 @@ export async function fetchAlreadyBookedStepRows(
     for (;;) {
       const { data, error } = await db
         .from("ai_flow_run_steps")
-        .select("run_id,step_index,step_type,status,result")
+        .select("run_id,step_index,step_type,status,result,created_at")
         .in("run_id", batch)
         .eq("status", "skipped")
         .eq("result->>skipped", "already_booked")
@@ -172,6 +173,105 @@ export async function fetchAlreadyBookedStepRows(
     }
   }
   return { rows, capped: false };
+}
+
+/** Run ids are uuids; the same pattern the admin surfaces use. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Split --run-id values into the uuids Postgres can look up and the ones it
+ * cannot. A malformed value in the .in("id", ...) query makes Postgres
+ * reject the whole lookup, aborting the script before any valid run is
+ * processed. Bad values are reported by the planner as run_not_found (they
+ * never reach the run fetch, so the planner finds nothing for them) while
+ * the valid ones keep processing. The planner gets the original list, so
+ * the reporting stays in one place.
+ */
+export function splitValidRunIds(runIds: string[]): { valid: string[]; invalid: string[] } {
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const id of runIds) {
+    if (UUID_RE.test(id)) valid.push(id);
+    else invalid.push(id);
+  }
+  return { valid, invalid };
+}
+
+/**
+ * The definition that was live for one flow at one moment: the earliest
+ * ai_flow_definition_versions row with replaced_at after that moment,
+ * which holds the definition as it was before the edit that replaced it.
+ * Null means no edit has happened since (or the flow has no history), so
+ * the definition live then is the current one. The snapshot trigger writes
+ * a version row on every definition or name change (migration
+ * 20260822182135), so this is exact for any skip row written after that
+ * migration landed.
+ */
+export async function fetchDefinitionLiveAt(
+  db: SupabaseClient,
+  businessId: string,
+  flowId: string,
+  atIso: string
+): Promise<Record<string, unknown> | null> {
+  const { data, error } = await db
+    .from("ai_flow_definition_versions")
+    .select("definition")
+    .eq("business_id", businessId)
+    .eq("flow_id", flowId)
+    .gt("replaced_at", atIso)
+    .order("replaced_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(1);
+  if (error) throw new Error(`Definition version read failed: ${error.message}`);
+  const row = (data ?? [])[0] as { definition?: unknown } | undefined;
+  if (!row || typeof row.definition !== "object" || row.definition === null) return null;
+  return row.definition as Record<string, unknown>;
+}
+
+/**
+ * The step the definition live when each already_booked row was written
+ * carried at that row's index, keyed by skipStepKey(runId, stepIndex) for
+ * the planner. One version lookup per distinct skip time (the cache), and
+ * rows with no recorded time get no entry, so the planner falls back to
+ * the type check alone for them. When no version row follows the skip,
+ * the current definition was live then, so the entry comes from it. When
+ * the live-then definition has no step at the index, the entry is null
+ * and the planner holds the step.
+ */
+export async function buildStepsAtSkipTime(
+  db: SupabaseClient,
+  businessId: string,
+  flowId: string,
+  stepRows: RecoveryStepRow[],
+  currentSteps: Array<{ id: string; type: string } | null>
+): Promise<Map<string, { id: string; type: string } | null>> {
+  const byTime = new Map<string, Record<string, unknown> | null>();
+  const out = new Map<string, { id: string; type: string } | null>();
+  for (const row of stepRows) {
+    const at = row.created_at;
+    if (typeof at !== "string" || at.length === 0) continue;
+    if (!byTime.has(at)) {
+      byTime.set(at, await fetchDefinitionLiveAt(db, businessId, flowId, at));
+    }
+    const liveAt = byTime.get(at);
+    if (liveAt === null || liveAt === undefined) {
+      const current = currentSteps[row.step_index] ?? null;
+      out.set(
+        skipStepKey(row.run_id, row.step_index),
+        current ? { id: current.id, type: current.type } : null
+      );
+      continue;
+    }
+    const flat = flattenSteps(
+      (Array.isArray(liveAt.steps) ? liveAt.steps : []) as unknown as FlowStep[]
+    );
+    const entry = flat[row.step_index];
+    out.set(
+      skipStepKey(row.run_id, row.step_index),
+      entry ? { id: entry.step.id, type: entry.step.type } : null
+    );
+  }
+  return out;
 }
 
 export type ContactScreenRow = {
@@ -489,13 +589,17 @@ async function run(argv: string[]): Promise<number> {
   // older originals further out of the window. A named run outside the
   // most recent --limit runs must still be found. The lookup is by id
   // only, with no flow filter, so a run in another flow still reaches the
-  // planner and is reported as not_in_flow (not run_not_found).
+  // planner and is reported as not_in_flow (not run_not_found). Only
+  // well-formed uuids reach the query: a malformed value makes Postgres
+  // reject the whole lookup, so those are left for the planner to report
+  // as run_not_found while the valid ones keep processing.
+  const { valid: validRunIds } = splitValidRunIds(runIds);
   const namedRuns: Array<RecoverySourceRun & { created_at?: string }> = [];
-  if (runIds.length > 0) {
+  if (validRunIds.length > 0) {
     const { data: namedRows, error: namedErr } = await db
       .from("ai_flow_runs")
       .select("id,flow_id,business_id,status,current_step,context,dedupe_key")
-      .in("id", runIds);
+      .in("id", validRunIds);
     if (namedErr) {
       console.error(`Named run read failed: ${namedErr.message}`);
       return 1;
@@ -537,8 +641,9 @@ async function run(argv: string[]): Promise<number> {
   // A named run outside the --limit window may already have a recovery
   // run that is also outside the window, so its key is not in the scan.
   // Read the named runs' existing recovery keys directly by dedupe_key
-  // prefix, so a re-apply does not duplicate them.
-  for (const runId of runIds) {
+  // prefix, so a re-apply does not duplicate them. Only well-formed uuids
+  // are read; a malformed --run-id has no recovery key to find.
+  for (const runId of validRunIds) {
     const { data: keyRows, error: keyErr } = await db
       .from("ai_flow_runs")
       .select("dedupe_key")
@@ -588,6 +693,19 @@ async function run(argv: string[]): Promise<number> {
   const stepPreview = (_flowId: string, stepIndex: number, _stepType: string): string =>
     describeRecoveryStep((flatSteps[stepIndex]?.step ?? null) as Record<string, unknown> | null);
 
+  // Index-shift guard: the step id that sat at each booked row's index
+  // when the skip was written, from the definition live then. A same-type
+  // insert above the step shifts the index, and the planner holds it
+  // instead of planning the wrong step. A version-read failure aborts
+  // the run rather than silently planning without the guard.
+  let stepsAtSkipTime: Map<string, { id: string; type: string } | null>;
+  try {
+    stepsAtSkipTime = await buildStepsAtSkipTime(db, businessId, flowId, stepRows, currentSteps);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    return 1;
+  }
+
   const { plans, skipped, unmatchedSelectors } = planSkipIfBookedRecovery({
     flowId,
     runs,
@@ -597,6 +715,7 @@ async function run(argv: string[]): Promise<number> {
     alreadyRecoveredKeys,
     stepIndexes,
     currentSteps,
+    stepsAtSkipTime,
     stepPreview
   });
 

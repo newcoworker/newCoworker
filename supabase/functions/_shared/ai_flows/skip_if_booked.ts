@@ -48,6 +48,31 @@ export const RECOVERY_NOT_INCLUDED_SKIP = "recovery_not_included";
 /** Skip reason the booking precheck records, the marker recovery replays. */
 export const ALREADY_BOOKED_SKIP = "already_booked";
 
+/**
+ * Defer reasons a pending step row can carry that prove the step was
+ * deferred BEFORE sending, so the pending row does not mean a send may
+ * have happened and the recovery claim may be freed:
+ * - flow_time_window: the flow send window was closed;
+ * - sms_quiet_hours: quiet hours held the text, and no email went out
+ *   (sms_quiet_hours_emailed means the email DID go out, so it counts);
+ * - call_window: the call window was closed;
+ * - voice budget (...): the voice budget blocked the call;
+ * - carrier capacity (...): the carrier had no capacity for the call.
+ * Every other deferred pending row counts as possibly sent: a
+ * follow_up_cadence defer (quiet/gap/next_touch/paused/burst) follows a
+ * send the same step already made, a wait_for_call or warm-call retry may
+ * have placed the call, and a reason the code does not recognize (or a
+ * missing reason) fails closed. The voice-budget and carrier-capacity
+ * reasons carry a parenthetical detail, so they match by prefix.
+ */
+export const PRE_SEND_DEFER_REASONS = ["flow_time_window", "sms_quiet_hours", "call_window"] as const;
+
+export function isPreSendDeferReason(reason: unknown): boolean {
+  if (typeof reason !== "string") return false;
+  if ((PRE_SEND_DEFER_REASONS as readonly string[]).includes(reason)) return true;
+  return reason.startsWith("voice budget") || reason.startsWith("carrier capacity");
+}
+
 /** Minimal shape of a flow definition's options, shared by both sides. */
 export type SkipIfBookedOptions = {
   options?: { skipIfBooked?: unknown } | null;

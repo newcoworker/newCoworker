@@ -19,6 +19,7 @@ import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
   flowSkipsIfBooked,
+  isPreSendDeferReason,
   isSkipIfBookedRecoveryRun,
   parseRecoveryStepIndexes,
   recoveryStepIncluded,
@@ -44,11 +45,14 @@ import {
   providerFromKey as nodeProviderFromKey
 } from "@/lib/voice-tools/connections";
 import {
+  buildStepsAtSkipTime,
   fetchAlreadyBookedStepRows,
+  fetchDefinitionLiveAt,
   RECOVERY_STEP_ROWS_CAP,
   RECOVERY_STEP_ROWS_PAGE_SIZE,
   RECOVERY_STEP_RUN_BATCH_SIZE,
-  screenRecoveryPlan
+  screenRecoveryPlan,
+  splitValidRunIds
 } from "../scripts/oneshot/rerun-skipifbooked-skipped";
 import {
   aiFlowDefinitionSchema,
@@ -458,6 +462,90 @@ describe("planSkipIfBookedRecovery", () => {
     expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
   });
 
+  it("reports a recovery run as recovery_run_skipped in contact mode, not no_already_booked_steps", () => {
+    // A recovery run clones the original's lead identity, so it matches
+    // the contact too. It is never an original, and its own steps are
+    // sends, never already_booked skips, so the old report
+    // (no_already_booked_steps) misleads the admin into thinking the
+    // original had nothing to recover.
+    const recoveryRunId = "55555555-5555-4555-8555-555555555555";
+    const recoveryRun = {
+      ...sourceRun(recoveryRunId, "done"),
+      context: {
+        vars: {
+          lead_name: "Jane",
+          lead_phone: "+15551234567",
+          lead_email: "jane@example.com",
+          [SKIP_IF_BOOKED_RECOVERY_VAR]: "1"
+        },
+        trigger: { channel: "sms", from: "+15551234567" }
+      }
+    };
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [sourceRun(RUN_A, "done"), recoveryRun],
+      stepRowsByRunId: stepRows,
+      contacts: ["jane@example.com"],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.originalRunId)).toEqual([RUN_A, RUN_A]);
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(skipped).toEqual([{ runId: recoveryRunId, reason: "recovery_run_skipped" }]);
+  });
+
+  it("still reports a named recovery run id as no_already_booked_steps", () => {
+    // Only contact mode renames the report: an admin who names a
+    // recovery run id deliberately gets the accurate answer that it has
+    // no already_booked steps of its own.
+    const recoveryRunId = "55555555-5555-4555-8555-555555555555";
+    const recoveryRun = {
+      ...sourceRun(recoveryRunId, "done"),
+      context: {
+        vars: {
+          lead_name: "Jane",
+          lead_phone: "+15551234567",
+          lead_email: "jane@example.com",
+          [SKIP_IF_BOOKED_RECOVERY_VAR]: "1"
+        },
+        trigger: { channel: "sms", from: "+15551234567" }
+      }
+    };
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [recoveryRun],
+      stepRowsByRunId: stepRows,
+      runIds: [recoveryRunId],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: recoveryRunId, reason: "no_already_booked_steps" }]);
+  });
+
+  it("plans a contact-matching run with no vars object instead of treating it as a recovery run", () => {
+    // The recovery check reads run.context.vars; a run with no vars at
+    // all falls back to an empty object, so it is not a recovery run and
+    // still plans. It matches the contact through the trigger phone.
+    const noVarsRun = {
+      ...sourceRun(RUN_A, "done"),
+      context: { trigger: { channel: "sms", from: "+15551234567" } }
+    };
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [noVarsRun],
+      stepRowsByRunId: stepRows,
+      contacts: ["+15551234567"],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(skipped).toEqual([]);
+  });
+
   it("ignores a matching run from another flow in contact mode", () => {
     const otherFlow = { ...sourceRun(RUN_B, "done"), flow_id: "99999999-9999-4999-8999-999999999999" };
     const { plans } = planSkipIfBookedRecovery({
@@ -788,6 +876,79 @@ describe("planSkipIfBookedRecovery: step definition check", () => {
     });
     expect(plans.map((p) => p.step.index)).toEqual([2]);
     expect(skipped).toEqual([{ runId: RUN_A, reason: "step_definition_changed", stepIndex: 4 }]);
+  });
+
+  it("holds a step whose id shifted under the index after a same-type insert above it", () => {
+    // A new send_sms step was inserted at index 1 after the skip, so the
+    // target step moved to index 3. The type check alone still passes
+    // (same type at index 2), so only the live-then id comparison holds it.
+    const singleRow = new Map<string, RecoveryStepRow[]>([
+      [RUN_A, [stepRow(RUN_A, 2, "already_booked")]]
+    ]);
+    const shifted = [
+      { id: "s0", type: "send_sms" },
+      { id: "s_new", type: "send_sms" },
+      { id: "s1", type: "send_sms" },
+      { id: "s2", type: "send_sms" },
+      { id: "s3", type: "send_sms" },
+      { id: "s4", type: "send_sms" }
+    ];
+    const atSkip = new Map<string, { id: string; type: string } | null>([
+      [`${RUN_A}:2`, { id: "s2", type: "send_sms" }]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: singleRow,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: shifted,
+      stepsAtSkipTime: atSkip,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_definition_changed", stepIndex: 2 }]);
+  });
+
+  it("still plans when an options-only edit leaves the step ids in place", () => {
+    // The flow was edited after the skip (skipIfBooked: false), but the
+    // edit changed options only: the ids at both indexes are unchanged,
+    // so the steps still plan. This guards against holding on updated_at.
+    const atSkip = new Map<string, { id: string; type: string } | null>([
+      [`${RUN_A}:2`, { id: "s2", type: "send_sms" }],
+      [`${RUN_A}:4`, { id: "s4", type: "send_sms" }]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepsAtSkipTime: atSkip,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(skipped).toEqual([]);
+  });
+
+  it("holds a step the definition live then did not have at that index", () => {
+    const atSkip = new Map<string, { id: string; type: string } | null>([
+      [`${RUN_A}:2`, null],
+      [`${RUN_A}:4`, { id: "s4", type: "send_sms" }]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepsAtSkipTime: atSkip,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([4]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_definition_changed", stepIndex: 2 }]);
   });
 });
 
@@ -1178,6 +1339,10 @@ class FakeQuery {
     this.calls.push(["eq", col, val]);
     return this;
   }
+  gt(col: string, val: unknown): this {
+    this.calls.push(["gt", col, val]);
+    return this;
+  }
   or(cond: string): this {
     this.calls.push(["or", cond]);
     return this;
@@ -1365,6 +1530,140 @@ describe("fetchAlreadyBookedStepRows", () => {
       for (let step = 0; step < 600; step++) expected.push(`${run}:${step}`);
     }
     expect(keys).toEqual(expected);
+  });
+});
+
+describe("isPreSendDeferReason", () => {
+  it("allows the exact pre-send defer reasons", () => {
+    expect(isPreSendDeferReason("flow_time_window")).toBe(true);
+    expect(isPreSendDeferReason("sms_quiet_hours")).toBe(true);
+    expect(isPreSendDeferReason("call_window")).toBe(true);
+  });
+
+  it("allows the voice-budget and carrier-capacity reasons with their parenthetical detail", () => {
+    expect(isPreSendDeferReason("voice budget (blocked)")).toBe(true);
+    expect(isPreSendDeferReason("voice budget (monthly cap)")).toBe(true);
+    expect(isPreSendDeferReason("carrier capacity (retry 1)")).toBe(true);
+    expect(isPreSendDeferReason("carrier capacity (retry 3)")).toBe(true);
+  });
+
+  it("rejects sms_quiet_hours_emailed: the email went out", () => {
+    expect(isPreSendDeferReason("sms_quiet_hours_emailed")).toBe(false);
+  });
+
+  it("rejects the follow_up_cadence post-send defer reasons", () => {
+    expect(isPreSendDeferReason("quiet")).toBe(false);
+    expect(isPreSendDeferReason("gap")).toBe(false);
+    expect(isPreSendDeferReason("next_touch")).toBe(false);
+    expect(isPreSendDeferReason("paused")).toBe(false);
+    expect(isPreSendDeferReason("burst")).toBe(false);
+  });
+
+  it("rejects every other defer reason and a missing reason", () => {
+    expect(isPreSendDeferReason("sleep")).toBe(false);
+    expect(isPreSendDeferReason("waiting for the call's captured details to land")).toBe(false);
+    expect(isPreSendDeferReason("warm call dial_failed (retry 1)")).toBe(false);
+    expect(isPreSendDeferReason("call_summary_pending")).toBe(false);
+    expect(isPreSendDeferReason("HomeLight contact details are not in yet.")).toBe(false);
+    expect(isPreSendDeferReason(undefined)).toBe(false);
+    expect(isPreSendDeferReason(null)).toBe(false);
+    expect(isPreSendDeferReason(42)).toBe(false);
+  });
+});
+
+describe("splitValidRunIds", () => {
+  it("passes well-formed uuids through and reports the rest as invalid", () => {
+    const valid = "33333333-3333-4333-8333-333333333333";
+    const { valid: kept, invalid } = splitValidRunIds([valid, "not-a-uuid", "123", "", valid.toUpperCase()]);
+    expect(kept).toEqual([valid, valid.toUpperCase()]);
+    expect(invalid).toEqual(["not-a-uuid", "123", ""]);
+  });
+
+  it("keeps an empty list empty", () => {
+    expect(splitValidRunIds([])).toEqual({ valid: [], invalid: [] });
+  });
+});
+
+describe("fetchDefinitionLiveAt", () => {
+  const OLD_DEF = { version: 1, steps: [{ id: "s_old", type: "send_sms" }] };
+  const NEW_DEF = { version: 1, steps: [{ id: "s_new", type: "send_sms" }] };
+
+  it("returns the earliest version replaced after the skip time", async () => {
+    const { client, queries } = stubDb({
+      query: () => ({ data: [{ definition: NEW_DEF }], error: null })
+    });
+    const def = await fetchDefinitionLiveAt(client, BIZ_ID, FLOW_ID, "2026-11-23T10:00:00.000Z");
+    expect(def).toEqual(NEW_DEF);
+    expect(queries).toHaveLength(1);
+    const calls = queries[0].calls;
+    expect(calls).toContainEqual(["eq", "business_id", BIZ_ID]);
+    expect(calls).toContainEqual(["eq", "flow_id", FLOW_ID]);
+    expect(calls).toContainEqual(["gt", "replaced_at", "2026-11-23T10:00:00.000Z"]);
+    expect(calls).toContainEqual(["limit", 1]);
+  });
+
+  it("returns null when no version follows the skip time", async () => {
+    const { client } = stubDb({ query: () => ({ data: [], error: null }) });
+    await expect(fetchDefinitionLiveAt(client, BIZ_ID, FLOW_ID, "2026-11-23T10:00:00.000Z")).resolves.toBeNull();
+  });
+
+  it("throws when the version read fails", async () => {
+    const { client } = stubDb({ query: () => ({ data: null, error: { message: "boom" } }) });
+    await expect(
+      fetchDefinitionLiveAt(client, BIZ_ID, FLOW_ID, "2026-11-23T10:00:00.000Z")
+    ).rejects.toThrow("Definition version read failed: boom");
+  });
+});
+
+describe("buildStepsAtSkipTime", () => {
+  it("maps each skip row to the step the definition live then carried at its index", async () => {
+    // The flow was edited after the skip: a new send_sms step inserted at
+    // index 1, so the target moved from index 2 to index 3. The version
+    // row holds the pre-edit definition, so the map reports the target id.
+    const preEdit = {
+      version: 1,
+      steps: [
+        { id: "s0", type: "send_sms" },
+        { id: "s1", type: "send_sms" },
+        { id: "s2", type: "send_sms" },
+        { id: "s3", type: "send_sms" },
+        { id: "s4", type: "send_sms" }
+      ]
+    };
+    const { client } = stubDb({
+      query: () => ({ data: [{ definition: preEdit }], error: null })
+    });
+    const rows: RecoveryStepRow[] = [
+      { ...stepRow(RUN_A, 2, "already_booked"), created_at: "2026-11-23T10:00:00.000Z" }
+    ];
+    const map = await buildStepsAtSkipTime(client, BIZ_ID, FLOW_ID, rows, CURRENT_STEPS);
+    expect(map.get(`${RUN_A}:2`)).toEqual({ id: "s2", type: "send_sms" });
+  });
+
+  it("falls back to the current definition when no version follows the skip", async () => {
+    const { client } = stubDb({ query: () => ({ data: [], error: null }) });
+    const rows: RecoveryStepRow[] = [
+      { ...stepRow(RUN_A, 2, "already_booked"), created_at: "2026-11-23T10:00:00.000Z" }
+    ];
+    const map = await buildStepsAtSkipTime(client, BIZ_ID, FLOW_ID, rows, CURRENT_STEPS);
+    expect(map.get(`${RUN_A}:2`)).toEqual({ id: "s2", type: "send_sms" });
+  });
+
+  it("reports null when the live-then definition had no step at the index, and skips rows with no time", async () => {
+    const short = {
+      version: 1,
+      steps: [{ id: "s0", type: "send_sms" }]
+    };
+    const { client } = stubDb({
+      query: () => ({ data: [{ definition: short }], error: null })
+    });
+    const rows: RecoveryStepRow[] = [
+      { ...stepRow(RUN_A, 2, "already_booked"), created_at: "2026-11-23T10:00:00.000Z" },
+      stepRow(RUN_A, 4, "already_booked")
+    ];
+    const map = await buildStepsAtSkipTime(client, BIZ_ID, FLOW_ID, rows, CURRENT_STEPS);
+    expect(map.get(`${RUN_A}:2`)).toBeNull();
+    expect(map.has(`${RUN_A}:4`)).toBe(false);
   });
 });
 
