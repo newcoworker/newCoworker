@@ -38,6 +38,8 @@ function healthDb(opts: {
   runsByBusiness?: Record<string, Result>;
   stateByBusiness?: Record<string, Result>;
   lock?: boolean;
+  /** Fail only the incident state read, while the watermark read succeeds. */
+  failIncidentState?: boolean;
 }) {
   const from = vi.fn((table: string) => {
     const eqs: [string, unknown][] = [];
@@ -79,7 +81,19 @@ function healthDb(opts: {
           data: [],
           error: null
         };
-      } else if (table === "system_logs") result = byBiz(opts.stateByBusiness);
+      } else if (table === "system_logs") {
+        result = byBiz(opts.stateByBusiness);
+        // The watermark load and the incident state read both query
+        // system_logs; only the incident read fails when asked, so a
+        // test can fail the second read while the watermark still loads.
+        const eventFilter = ins.find(([c]) => c === "event")?.[1];
+        const isIncidentQuery =
+          Array.isArray(eventFilter) &&
+          eventFilter.includes("aiflow_sms_trigger_missed_pending");
+        if (isIncidentQuery && opts.failIncidentState) {
+          result = { data: null, error: { message: "logs down" } };
+        }
+      }
       return Promise.resolve(result).then(onF, onR);
     };
     return builder;
@@ -805,7 +819,7 @@ describe("sweepSmsTriggerHealth", () => {
     expect(summary.missed).toBe(1);
   });
 
-  it("skips a business whose incident state read fails", async () => {
+  it("skips a business whose watermark read fails", async () => {
     // The watermark read is a state read too, so it fails first: the
     // business is skipped before any match is evaluated or paged on.
     const { db } = healthDb({
@@ -818,6 +832,111 @@ describe("sweepSmsTriggerHealth", () => {
     expect(summary).toMatchObject({ flowsChecked: 0, missed: 0, pending: 0, alerted: 0 });
     expect(summary.errors).toHaveLength(1);
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("skips a business whose incident state read fails after the watermark loads", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null }
+      },
+      failIncidentState: true
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 1, pending: 0, alerted: 0 });
+    expect(summary.errors).toHaveLength(1);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("honors a watermark stored as an ISO timestamp", async () => {
+    const stampedAt = new Date(NOW_MS - 10 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_watermark", "flow-1", stampedAt, {
+              not_before_at: stampedAt
+            })
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 1, pending: 1, alerted: 0 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_sms_trigger_missed_pending" }),
+      db
+    );
+  });
+
+  it("re-stamps when the watermark holds an unparsable timestamp", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_watermark", "flow-1", new Date(NOW_MS - 10 * 60_000).toISOString(), {
+              not_before_at: "not-a-time"
+            })
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "aiflow_sms_trigger_watermark",
+        payload: expect.objectContaining({ flow_id: "flow-1", not_before_ms: NOW_MS })
+      }),
+      db
+    );
+  });
+
+  it("re-stamps when the watermark row holds no timestamp", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("aiflow_sms_trigger_watermark", "flow-1", new Date(NOW_MS - 10 * 60_000).toISOString())
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "aiflow_sms_trigger_watermark",
+        payload: expect.objectContaining({ flow_id: "flow-1", not_before_ms: NOW_MS })
+      }),
+      db
+    );
   });
 
   it("records an escalation notify failure without paging twice", async () => {
