@@ -60,6 +60,8 @@ type SiteKey = string;
  * convenience.
  */
 const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
+  "src/lib/db/email-log.ts::listPriorEmailLogForThreadAndSender::email_log":
+    "best-effort classify context for the email poller: recent rows on the same thread and from the same sender, newest first, capped at 50 per axis. A vps tenant whose central rows the purge already removed simply gets no context, which degrades to the context-free triage the poller had before, never a wrong classification. Routing it box-ward would add a tunnel round trip per mailbox per poll minute for a hint the run survives without",
   "src/lib/db/fleet-activity.ts::getFleetRecentActivity::email_log":
     "cross-tenant admin sweep: selects business_id as a COLUMN with no business_id filter, so there is no single tenant box to route to. Fanning out across the fleet would mean one tunnel round trip per residency tenant on an internal ops page",
   "src/lib/db/fleet-activity.ts::getFleetRecentActivity::sms_outbound_log":
