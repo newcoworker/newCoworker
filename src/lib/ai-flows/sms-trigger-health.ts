@@ -21,11 +21,14 @@
  * owner notification dispatcher, the same path as the queue sweep.
  *
  * Alert only on NEW misses: the first sweep for a business/flow stamps a
- * notBeforeMs watermark (one system log row per flow) and only matches at
- * or after the watermark count. Matches from before monitoring started
- * never alert, so deploying the monitor does not page a backlog of
- * historical misses such as the 122 Clever texts above. A flow enabled
- * later is stamped on its own first sweep.
+ * notBeforeMs watermark (one aiflow_sms_trigger_watermarks row per flow)
+ * and only matches at or after the watermark count. Matches from before
+ * monitoring started never alert, so deploying the monitor does not page
+ * a backlog of historical misses such as the 122 Clever texts above. A
+ * flow enabled later is stamped on its own first sweep. The watermark
+ * lives in its own table, never in system_logs: system_logs_prune deletes
+ * non-error rows after 30 days, which would silently hide a real miss
+ * when the sweep re-stamped at now.
  *
  * Fail open per flow: a load or evaluation failure for one flow or business
  * is recorded in summary.errors and never blocks the other flows, and a
@@ -82,14 +85,10 @@ const SMS_TRIGGER_PENDING_MAX_AGE_MS = 60 * 60 * 1000;
 const SMS_TRIGGER_SWEEP_LEASE_MS = 3 * 60 * 1000;
 /** How far back the open/clear log is still the same incident. */
 const SMS_TRIGGER_INCIDENT_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
-/** Newest state rows read per business. */
-const SMS_TRIGGER_MAX_STATE_ROWS = 200;
 
 const SMS_TRIGGER_PENDING_EVENT = "aiflow_sms_trigger_missed_pending";
 const SMS_TRIGGER_MISSED_EVENT = "aiflow_sms_trigger_missed";
 const SMS_TRIGGER_CLEAR_EVENT = "aiflow_sms_trigger_missed_clear";
-/** Stamped once per flow on its first sweep; matches before it never alert. */
-const SMS_TRIGGER_WATERMARK_EVENT = "aiflow_sms_trigger_watermark";
 const SMS_TRIGGER_NOTIFICATION_KIND = "aiflow_sms_trigger_missed";
 
 /**
@@ -364,11 +363,17 @@ async function pageMissedSmsTrigger(
   return null;
 }
 
-/** Newest valid watermark per flow id. A malformed newest row is skipped. */
-function watermarkMsFromRow(row: StateRow): number | null {
-  const ms = finiteNumber(row.payload?.not_before_ms);
+type WatermarkRow = {
+  flow_id?: string | null;
+  not_before_ms?: number | string | null;
+  not_before_at?: string | null;
+};
+
+/** Newest valid watermark per flow id. A malformed row is skipped. */
+function watermarkMsFromRow(row: WatermarkRow): number | null {
+  const ms = finiteNumber(row.not_before_ms);
   if (ms !== null) return ms;
-  const at = textOrNull(row.payload?.not_before_at);
+  const at = textOrNull(row.not_before_at);
   if (at) {
     const parsed = Date.parse(at);
     if (Number.isFinite(parsed)) return parsed;
@@ -377,25 +382,25 @@ function watermarkMsFromRow(row: StateRow): number | null {
 }
 
 /**
- * Watermark rows for one business. Not bounded by the 14 day incident
- * lookback: a stamp older than that must still hold, or the next sweep
- * would re-stamp at now and silently drop the original floor.
+ * Watermark rows for one business, scoped to the flows being swept. No
+ * limit: the 14 day incident lookback does not bound these rows, and a
+ * stamp older than that must still hold, or the next sweep would re-stamp
+ * at now and silently drop the original floor.
  */
 async function loadSmsTriggerWatermarks(
   db: SupabaseClient,
-  businessId: string
+  businessId: string,
+  flowIds: string[]
 ): Promise<Map<string, number>> {
   const { data, error } = await db
-    .from("system_logs")
-    .select("event,level,created_at,payload")
+    .from("aiflow_sms_trigger_watermarks")
+    .select("flow_id, not_before_ms, not_before_at")
     .eq("business_id", businessId)
-    .in("event", [SMS_TRIGGER_WATERMARK_EVENT])
-    .order("created_at", { ascending: false })
-    .limit(SMS_TRIGGER_MAX_STATE_ROWS);
+    .in("flow_id", flowIds);
   if (error) throw new Error(`sms incident watermark: ${error.message}`);
   const marks = new Map<string, number>();
-  for (const row of (data ?? []) as StateRow[]) {
-    const flowId = typeof row.payload?.flow_id === "string" ? row.payload.flow_id : "";
+  for (const row of (data ?? []) as WatermarkRow[]) {
+    const flowId = typeof row.flow_id === "string" ? row.flow_id : "";
     if (!flowId || marks.has(flowId)) continue;
     const ms = watermarkMsFromRow(row);
     if (ms !== null) marks.set(flowId, ms);
@@ -403,7 +408,12 @@ async function loadSmsTriggerWatermarks(
   return marks;
 }
 
-/** Stamp the first-sweep watermark for one flow. recordSystemLog never throws. */
+/**
+ * Stamp the first-sweep watermark for one flow. The upsert ignores
+ * duplicates, so a concurrent stamp is a no-op and never overwrites an
+ * existing watermark. A failed stamp throws: the business is skipped
+ * rather than evaluated on partial state.
+ */
 async function stampSmsTriggerWatermark(
   db: SupabaseClient,
   businessId: string,
@@ -411,21 +421,16 @@ async function stampSmsTriggerWatermark(
   nowMs: number,
   nowIso: string
 ): Promise<void> {
-  await recordSystemLog(
+  const { error } = await db.from("aiflow_sms_trigger_watermarks").upsert(
     {
-      businessId,
-      source: "aiflow",
-      level: "info",
-      event: SMS_TRIGGER_WATERMARK_EVENT,
-      message: "The missed-text monitor starts watching this automation from now. Older unmatched texts never alert.",
-      payload: {
-        flow_id: flowId,
-        not_before_ms: nowMs,
-        not_before_at: nowIso
-      }
+      business_id: businessId,
+      flow_id: flowId,
+      not_before_ms: nowMs,
+      not_before_at: nowIso
     },
-    db
+    { onConflict: "business_id,flow_id", ignoreDuplicates: true }
   );
+  if (error) throw new Error(`sms incident watermark stamp: ${error.message}`);
 }
 
 async function sweepBusiness(
@@ -507,7 +512,7 @@ async function sweepBusiness(
   // The watermark is stamped once per flow on its first sweep, at now,
   // so matches from before monitoring started never alert. A flow with
   // no stamp yet is stamped here and evaluated from now on.
-  const watermarks = await loadSmsTriggerWatermarks(db, businessId);
+  const watermarks = await loadSmsTriggerWatermarks(db, businessId, flowIds);
   const notBeforeMsByFlow = new Map<string, number>();
   for (const flow of flows) {
     const existing = watermarks.get(flow.id);
@@ -538,8 +543,7 @@ async function sweepBusiness(
     .eq("business_id", businessId)
     .in("event", [SMS_TRIGGER_PENDING_EVENT, SMS_TRIGGER_MISSED_EVENT, SMS_TRIGGER_CLEAR_EVENT])
     .gte("created_at", incidentSince)
-    .order("created_at", { ascending: false })
-    .limit(SMS_TRIGGER_MAX_STATE_ROWS);
+    .order("created_at", { ascending: false });
   if (stateErr) throw new Error(`sms incident state: ${stateErr.message}`);
   // Latest log per flow, plus the latest OPEN log per flow (for the streak).
   const latest = new Map<string, FlowState>();
@@ -547,8 +551,7 @@ async function sweepBusiness(
   for (const row of (stateRows ?? []) as StateRow[]) {
     const flowId = typeof row.payload?.flow_id === "string" ? row.payload.flow_id : "";
     if (!flowId || typeof row.event !== "string" || typeof row.created_at !== "string") continue;
-    // Only incident events build incident state. Other rows (for example
-    // a watermark row, when the query filter is not applied) never shadow
+    // Only incident events build incident state. Other rows never shadow
     // a pending or open log for the same flow.
     if (
       row.event !== SMS_TRIGGER_PENDING_EVENT &&
