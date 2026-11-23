@@ -348,7 +348,6 @@ import {
   followUpLatestReplyNotInterested,
   isNurtureCadence,
   matchedNurtureStopTag,
-  NURTURE_DEFAULT_PAUSE_DAYS,
   nurtureEnteredOnSend,
   nurturePauseDays,
   orderNurtureContactRows,
