@@ -527,6 +527,33 @@ describe("fresh customers and retention", () => {
     expect(await smsSlotEventsForBooking(emptyMenu, { businessId: BIZ, now: NOW })).toBeNull();
   });
 
+  it("saves the offer when the processing job started a millisecond after now (clock skew)", async () => {
+    // Reproducer for the tests/api-rowboat-tool-call-route.test.ts:806 flake:
+    // the route captures now, then the store stamps processing_started_at
+    // with new Date() when the query resolves. If the clock ticks between
+    // the two, the stamp lands 1ms in the future and the old freshness
+    // check (now - started >= 0) filtered the texter out, so the offer
+    // was stamped but never saved. A 1ms future stamp is clock skew, not
+    // a job that has not started yet.
+    const store = memoryStore({
+      customers: [{ customerE164: PHONE, startedAt: new Date(NOW.getTime() + 1).toISOString() }],
+      events: []
+    });
+    const result = await rememberSmsOfferedSlots(
+      store,
+      BIZ,
+      {
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: ONE, endIso: "2026-11-16T13:30:00.000Z" }] }
+      },
+      NOW,
+      PHONE
+    );
+    expect(result.detail).toBe("slot_unavailable");
+    expect(store.saved?.[0]).toMatchObject({ kind: "offer", slots: [{ id: "s1", startIso: ONE }] });
+  });
+
   it("ignores a processing job with no start time when no phone was given", async () => {
     const offers: SlotReplayEvent[] = [
       {

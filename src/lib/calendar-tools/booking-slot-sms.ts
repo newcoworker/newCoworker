@@ -36,6 +36,20 @@ type ProcessingCustomer = { customerE164: string; startedAt?: string | null };
 /** A processing job older than this is a leaked claim, not the turn in flight. */
 const BOOKING_SLOT_FRESH_MS = 5 * 60 * 1000;
 
+/**
+ * Clock-skew tolerance for the freshness check below. processing_started_at
+ * is stamped by the database (or, in tests, by the query mock) while now is
+ * captured by the app server, so a job that started a moment ago can read
+ * a few milliseconds in the future when the two clocks disagree or the
+ * stamp races the capture. That is skew, not a job that has not started
+ * yet: without the tolerance the texter is silently filtered out and a
+ * failed book's alternatives are stamped but never saved (the
+ * api-rowboat-tool-call-route.test.ts:806 flake). Small next to the
+ * 5-minute freshness window, and well under the 60-second future stamp
+ * the tests still treat as not started.
+ */
+const BOOKING_SLOT_CLOCK_SKEW_MS = 5 * 1000;
+
 const BOOKING_SLOT_CHOICE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 type CustomerText = { at: string; text: string };
@@ -102,7 +116,11 @@ function freshProcessingCustomers(
 ): ProcessingCustomer[] {
   return customers.filter((row) => {
     const started = Date.parse(row.startedAt ?? "");
-    return Number.isFinite(started) && now.getTime() - started >= 0 && now.getTime() - started <= BOOKING_SLOT_FRESH_MS;
+    return (
+      Number.isFinite(started) &&
+      now.getTime() - started >= -BOOKING_SLOT_CLOCK_SKEW_MS &&
+      now.getTime() - started <= BOOKING_SLOT_FRESH_MS
+    );
   });
 }
 
