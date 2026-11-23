@@ -32,7 +32,10 @@
  * resolved sender identity (the tenant Telnyx number or the platform env
  * fallback, and the tenant mailbox from-address for email steps), resolved
  * with the same shared logic the worker uses, so the admin sees the number
- * and address the sends will actually come from.
+ * and address the sends will actually come from. An email step with
+ * fromConnectionId sends as the owner instead: the dry run prints which
+ * provider connection it goes out as and verifies that connection exists
+ * for the business.
  *
  * RE-ENTRY. The insert goes straight into ai_flow_runs, never through an
  * enqueue function, so the re-entry block (options.allowReentry === false)
@@ -92,10 +95,13 @@ import {
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
+  describeOwnerMailboxConnection,
   describeSmsSender,
   describeTenantMailbox,
+  resolveOwnerMailboxConnection,
   resolveSmsSender,
-  resolveTenantMailboxAddress
+  resolveTenantMailboxAddress,
+  type OwnerMailboxConnectionRow
 } from "../../supabase/functions/_shared/ai_flows/sender_identity";
 import {
   buildRecoveryRunInsert,
@@ -103,6 +109,7 @@ import {
   describeRecoveryStep,
   planSkipIfBookedRecovery,
   recoveryDedupeKey,
+  type RecoveryPlan,
   type RecoverySourceRun,
   type RecoveryStepRow
 } from "../../src/lib/ai-flows/skip-if-booked-recovery";
@@ -117,6 +124,159 @@ const NEVER_RECOVERABLE_STATUSES = ["running", "canceled"];
 
 const SMS_STEP_TYPES = new Set(["send_sms", "send_whatsapp"]);
 const EMAIL_STEP_TYPES = new Set(["send_email"]);
+
+/**
+ * The skipped-step read, extracted so tests can drive it with a stub
+ * client: the planner only ever needs already_booked rows, but the raw
+ * query used to pull every skipped row for up to --limit runs. Each
+ * recovery run adds a recovery_not_included row per step and branch skips
+ * add more, so PostgREST's row cap was easy to hit and real
+ * already_booked steps dropped out of planning without any warning.
+ * The read now filters server-side to result->>skipped = 'already_booked',
+ * batches the run_id list so the .in() URL stays short, and pages the
+ * rows with .range() so nothing is silently truncated. If the row cap is
+ * hit, the caller prints a loud warning and plans only what was fetched.
+ */
+export const RECOVERY_STEP_ROWS_PAGE_SIZE = 1000;
+/** Safety valve on the total already_booked rows fetched in one run. */
+export const RECOVERY_STEP_ROWS_CAP = 10000;
+/** Run ids per .in() query, so the URL stays short even at --limit 200. */
+export const RECOVERY_STEP_RUN_BATCH_SIZE = 100;
+
+export async function fetchAlreadyBookedStepRows(
+  db: SupabaseClient,
+  runIds: string[]
+): Promise<{ rows: RecoveryStepRow[]; capped: boolean }> {
+  const rows: RecoveryStepRow[] = [];
+  for (let b = 0; b < runIds.length; b += RECOVERY_STEP_RUN_BATCH_SIZE) {
+    const batch = runIds.slice(b, b + RECOVERY_STEP_RUN_BATCH_SIZE);
+    let from = 0;
+    for (;;) {
+      const { data, error } = await db
+        .from("ai_flow_run_steps")
+        .select("run_id,step_index,step_type,status,result")
+        .in("run_id", batch)
+        .eq("status", "skipped")
+        .eq("result->>skipped", "already_booked")
+        .range(from, from + RECOVERY_STEP_ROWS_PAGE_SIZE - 1);
+      if (error) throw new Error(`Step read failed: ${error.message}`);
+      const page = (data ?? []) as RecoveryStepRow[];
+      rows.push(...page);
+      if (rows.length >= RECOVERY_STEP_ROWS_CAP) return { rows, capped: true };
+      if (page.length < RECOVERY_STEP_ROWS_PAGE_SIZE) break;
+      from += RECOVERY_STEP_ROWS_PAGE_SIZE;
+    }
+  }
+  return { rows, capped: false };
+}
+
+export type ContactScreenRow = {
+  do_not_contact?: boolean | null;
+  marketing_unsubscribed_at?: string | null;
+  phone_unreachable_at?: string | null;
+};
+
+/**
+ * Pre-screen one recovery plan: SMS opt-out, DNC, phone-unreachable (SMS
+ * steps), and marketing-unsubscribe (email steps). Returns the HOLD
+ * reasons; empty means the screen ran clean. Advisory only, the worker
+ * re-checks at send time; the dry run prints who would be held.
+ *
+ * Fail closed: supabase-js returns query and RPC failures in `error`,
+ * not as throws, so a returned error is checked on every read. A failed
+ * check HOLDS the plan, never a clean pass: the admin sees the HOLD line
+ * instead of a clean dry run, and the worker enforces the same check at
+ * send time.
+ */
+export async function screenRecoveryPlan(
+  db: SupabaseClient,
+  businessId: string,
+  plan: RecoveryPlan
+): Promise<string[]> {
+  const blocked: string[] = [];
+  const phone = plan.contact.phone;
+  const email = plan.contact.email;
+  const isSms = SMS_STEP_TYPES.has(plan.step.type);
+  const isEmail = EMAIL_STEP_TYPES.has(plan.step.type);
+  let contactRows: ContactScreenRow[] = [];
+  if (phone) {
+    if (isSms) {
+      try {
+        const { data: optedOut, error: rpcErr } = await db.rpc("sms_is_opted_out", {
+          p_business_id: businessId,
+          p_sender_e164: phone
+        });
+        if (rpcErr) {
+          blocked.push(
+            `SMS opt-out check failed (${rpcErr.message}); held, worker will fail closed at send`
+          );
+        } else if (optedOut === true) {
+          blocked.push("SMS opted out (STOP or owner spam)");
+        }
+      } catch (e) {
+        blocked.push(
+          `SMS opt-out check failed (${e instanceof Error ? e.message : String(e)}); held, worker will fail closed at send`
+        );
+      }
+    }
+    try {
+      const { data: contactData, error: contactsErr } = await db
+        .from("contacts")
+        .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
+        .eq("business_id", businessId)
+        .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+        .limit(3);
+      if (contactsErr) {
+        blocked.push(
+          `Contact lookup failed (${contactsErr.message}); held, worker will fail closed at send`
+        );
+      } else {
+        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
+      }
+    } catch (e) {
+      blocked.push(
+        `Contact lookup failed (${e instanceof Error ? e.message : String(e)}); held, worker will fail closed at send`
+      );
+    }
+  }
+  if (email && isEmail) {
+    try {
+      const { data: contactData, error: contactsErr } = await db
+        .from("contacts")
+        .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
+        .eq("business_id", businessId)
+        .eq("email", email.toLowerCase())
+        .limit(3);
+      if (contactsErr) {
+        blocked.push(
+          `Contact lookup failed (${contactsErr.message}); held, worker will fail closed at send`
+        );
+      } else {
+        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
+      }
+    } catch (e) {
+      blocked.push(
+        `Contact lookup failed (${e instanceof Error ? e.message : String(e)}); held, worker will fail closed at send`
+      );
+    }
+  }
+  if (contactRows.some((r) => r.do_not_contact === true)) {
+    blocked.push("do not contact flag is set");
+  }
+  if (isSms) {
+    const unreachable = contactRows.find(
+      (r) => typeof r.phone_unreachable_at === "string" && r.phone_unreachable_at.length > 0
+    )?.phone_unreachable_at;
+    if (unreachable) blocked.push(`phone unreachable since ${unreachable}`);
+  }
+  if (isEmail) {
+    const unsubscribed = contactRows.find(
+      (r) => typeof r.marketing_unsubscribed_at === "string" && r.marketing_unsubscribed_at.length > 0
+    )?.marketing_unsubscribed_at;
+    if (unsubscribed) blocked.push(`marketing unsubscribed since ${unsubscribed}`);
+  }
+  return blocked;
+}
 
 /** Refusal / failure exit, thrown so main() stays callable from tests. */
 class CliExit extends Error {
@@ -341,16 +501,19 @@ async function run(argv: string[]): Promise<number> {
   const runIdsToScan = runs.map((r) => r.id);
   let stepRows: RecoveryStepRow[] = [];
   if (runIdsToScan.length > 0) {
-    const { data: stepData, error: stepsErr } = await db
-      .from("ai_flow_run_steps")
-      .select("run_id,step_index,step_type,status,result")
-      .in("run_id", runIdsToScan)
-      .eq("status", "skipped");
-    if (stepsErr) {
-      console.error(`Step read failed: ${stepsErr.message}`);
+    try {
+      const fetched = await fetchAlreadyBookedStepRows(db, runIdsToScan);
+      stepRows = fetched.rows;
+      if (fetched.capped) {
+        console.error(
+          `WARNING: hit the ${RECOVERY_STEP_ROWS_CAP}-row cap reading already_booked steps; ` +
+            `some already_booked steps may NOT have been planned. Narrow the scan with --run-id, --contact, or a smaller --limit and re-run.`
+        );
+      }
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
       return 1;
     }
-    stepRows = (stepData ?? []) as RecoveryStepRow[];
   }
   const stepRowsByRunId = new Map<string, RecoveryStepRow[]>();
   for (const row of stepRows) {
@@ -362,7 +525,11 @@ async function run(argv: string[]): Promise<number> {
   const flatSteps = Array.isArray(flow.definition?.steps)
     ? flattenSteps(flow.definition.steps as FlowStep[])
     : [];
-  const currentSteps = flatSteps.map(({ step }) => ({ id: step.id, type: step.type }));
+  const currentSteps = flatSteps.map(({ step, branchPath }) => ({
+    id: step.id,
+    type: step.type,
+    branchPath
+  }));
   const stepPreview = (_flowId: string, stepIndex: number, _stepType: string): string =>
     describeRecoveryStep((flatSteps[stepIndex]?.step ?? null) as Record<string, unknown> | null);
 
@@ -381,71 +548,9 @@ async function run(argv: string[]): Promise<number> {
   // Pre-screen: SMS opt-out, DNC, phone-unreachable (SMS steps), and
   // marketing-unsubscribe (email steps), per plan contact. Advisory only,
   // the worker re-checks at send time; the dry-run prints who would be held.
-  type ContactScreenRow = {
-    do_not_contact?: boolean | null;
-    marketing_unsubscribed_at?: string | null;
-    phone_unreachable_at?: string | null;
-  };
   const blockedByPlanKey = new Map<string, string[]>();
   for (const plan of plans) {
-    const blocked: string[] = [];
-    const phone = plan.contact.phone;
-    const email = plan.contact.email;
-    const isSms = SMS_STEP_TYPES.has(plan.step.type);
-    const isEmail = EMAIL_STEP_TYPES.has(plan.step.type);
-    let contactRows: ContactScreenRow[] = [];
-    if (phone) {
-      if (isSms) {
-        try {
-          const { data: optedOut } = await db.rpc("sms_is_opted_out", {
-            p_business_id: businessId,
-            p_sender_e164: phone
-          });
-          if (optedOut === true) blocked.push("SMS opted out (STOP or owner spam)");
-        } catch (e) {
-          blocked.push(`SMS opt-out check failed (${e instanceof Error ? e.message : String(e)}); worker will fail closed at send`);
-        }
-      }
-      try {
-        const { data: contactData } = await db
-          .from("contacts")
-          .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
-          .eq("business_id", businessId)
-          .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
-          .limit(3);
-        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
-      } catch {
-        // Contact read failure is advisory here; the worker enforces it at send.
-      }
-    }
-    if (email && isEmail) {
-      try {
-        const { data: contactData } = await db
-          .from("contacts")
-          .select("do_not_contact,marketing_unsubscribed_at,phone_unreachable_at")
-          .eq("business_id", businessId)
-          .eq("email", email.toLowerCase())
-          .limit(3);
-        contactRows = contactRows.concat((contactData ?? []) as ContactScreenRow[]);
-      } catch {
-        // Contact read failure is advisory here; the worker enforces it at send.
-      }
-    }
-    if (contactRows.some((r) => r.do_not_contact === true)) {
-      blocked.push("do not contact flag is set");
-    }
-    if (isSms) {
-      const unreachable = contactRows.find(
-        (r) => typeof r.phone_unreachable_at === "string" && r.phone_unreachable_at.length > 0
-      )?.phone_unreachable_at;
-      if (unreachable) blocked.push(`phone unreachable since ${unreachable}`);
-    }
-    if (isEmail) {
-      const unsubscribed = contactRows.find(
-        (r) => typeof r.marketing_unsubscribed_at === "string" && r.marketing_unsubscribed_at.length > 0
-      )?.marketing_unsubscribed_at;
-      if (unsubscribed) blocked.push(`marketing unsubscribed since ${unsubscribed}`);
-    }
+    const blocked = await screenRecoveryPlan(db, businessId, plan);
     if (blocked.length > 0) {
       blockedByPlanKey.set(recoveryDedupeKey(plan.originalRunId, plan.step.index), blocked);
     }
@@ -453,8 +558,51 @@ async function run(argv: string[]): Promise<number> {
 
   console.log(`Flow "${flow.name}" (${flow.id}), business ${businessId}`);
   console.log(describeSmsSender(smsSender));
-  if (plans.some((p) => EMAIL_STEP_TYPES.has(p.step.type))) {
-    console.log(describeTenantMailbox(emailFrom));
+  const emailPlans = plans.filter((p) => EMAIL_STEP_TYPES.has(p.step.type));
+  if (emailPlans.length > 0) {
+    const ownerPlans = emailPlans.filter((p) => {
+      const step = flatSteps[p.step.index]?.step as { fromConnectionId?: unknown } | undefined;
+      return typeof step?.fromConnectionId === "string" && step.fromConnectionId.length > 0;
+    });
+    if (ownerPlans.length < emailPlans.length) {
+      console.log(describeTenantMailbox(emailFrom));
+    }
+    if (ownerPlans.length > 0) {
+      // A step with fromConnectionId sends as the owner through the
+      // connected Gmail/Outlook, not from the tenant mailbox. Verify each
+      // connection exists for this business with the same resolution the
+      // worker's send-owner-email path makes. A lookup failure warns
+      // loudly instead of printing a sender that may not exist; the worker
+      // fails the send at send time if the connection is bad.
+      let connections: OwnerMailboxConnectionRow[] = [];
+      let connectionsErr: string | null = null;
+      try {
+        const { data, error } = await db
+          .from("workspace_oauth_connections")
+          .select("id,provider_config_key,transport,is_active")
+          .eq("business_id", businessId);
+        if (error) connectionsErr = error.message;
+        else connections = (data ?? []) as OwnerMailboxConnectionRow[];
+      } catch (e) {
+        connectionsErr = e instanceof Error ? e.message : String(e);
+      }
+      for (const plan of ownerPlans) {
+        const step = flatSteps[plan.step.index]?.step as { fromConnectionId?: string } | undefined;
+        const connectionId = step?.fromConnectionId ?? "";
+        if (connectionsErr) {
+          console.log(
+            `WARNING: could not verify owner-mailbox connection ${connectionId} for email step ${plan.stepId} (${connectionsErr}); the worker will fail the send if it is missing.`
+          );
+        } else {
+          console.log(
+            describeOwnerMailboxConnection(
+              resolveOwnerMailboxConnection(connections, connectionId),
+              plan.stepId
+            )
+          );
+        }
+      }
+    }
   }
   const timeWindow = flow.definition?.timeWindow;
   if (timeWindow) {

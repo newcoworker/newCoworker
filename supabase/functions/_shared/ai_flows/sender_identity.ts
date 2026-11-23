@@ -102,3 +102,85 @@ export function describeTenantMailbox(resolution: TenantMailboxResolution): stri
       : "default (business UUID; the worker creates the mailbox row on first send)";
   return `Email from-address for recovered sends: ${resolution.from} (from ${sourceLabel})`;
 }
+
+// ---------------------------------------------------------------------------
+// Owner-mailbox (fromConnectionId) sends
+// ---------------------------------------------------------------------------
+//
+// A send_email step with fromConnectionId does NOT send from the tenant
+// mailbox: the worker calls the platform gateway, which sends through the
+// owner's connected Gmail/Outlook (see deliverFlowEmail /
+// deliverOwnerMailboxEmail in the ai-flow-worker and the
+// /api/aiflows/send-owner-email route). The resolution below mirrors that
+// route's checks against workspace_oauth_connections, so the recovery
+// dry run can print what the send will actually go out as and verify the
+// connection exists for this business before anything is created.
+//
+// Source of truth for the provider keys and the provider name mapping:
+// src/lib/voice-tools/connections.ts (EMAIL_PROVIDER_CONFIG_KEYS,
+// providerFromKey). The dead-transport rule (a nango row is no longer
+// connected) mirrors src/lib/ai-flows/mailbox-steps.ts
+// (validateMailboxConnectionSteps) and src/lib/workspace/dead-nango.ts.
+
+/** Provider keys that carry an email mailbox. */
+export const EMAIL_PROVIDER_CONFIG_KEYS = ["google-mail", "gmail", "google", "outlook"] as const;
+
+/** "google" for the Google keys, "microsoft" for everything else (Outlook). */
+export function providerFromKey(key: string): "google" | "microsoft" {
+  return key.startsWith("google") || key === "gmail" ? "google" : "microsoft";
+}
+
+/** True when the connection row is an email mailbox (Gmail or Outlook). */
+export function isEmailProviderConfigKey(key: string): boolean {
+  return (EMAIL_PROVIDER_CONFIG_KEYS as readonly string[]).includes(key);
+}
+
+/** Minimal shape of a workspace_oauth_connections row the dry run reads. */
+export type OwnerMailboxConnectionRow = {
+  id: string;
+  provider_config_key: string;
+  transport: string;
+  is_active: boolean;
+};
+
+export type OwnerMailboxResolution =
+  | { status: "ok"; provider: "google" | "microsoft"; connectionId: string }
+  | { status: "not_found"; connectionId: string }
+  | { status: "not_email"; providerConfigKey: string; connectionId: string }
+  | { status: "disconnected"; connectionId: string };
+
+/**
+ * Resolve a send_email fromConnectionId against the business's connections.
+ * The same checks the send-owner-email route makes: the row must exist for
+ * this business, be live (active, and not a dead nango leftover), and be an
+ * email provider.
+ */
+export function resolveOwnerMailboxConnection(
+  connections: OwnerMailboxConnectionRow[],
+  connectionId: string
+): OwnerMailboxResolution {
+  const row = connections.find((c) => c.id === connectionId);
+  if (!row) return { status: "not_found", connectionId };
+  if (!row.is_active || row.transport === "nango") return { status: "disconnected", connectionId };
+  if (!isEmailProviderConfigKey(row.provider_config_key)) {
+    return { status: "not_email", providerConfigKey: row.provider_config_key, connectionId };
+  }
+  return { status: "ok", provider: providerFromKey(row.provider_config_key), connectionId };
+}
+
+/** One dry-run line for an owner-mailbox email step, or a loud warning. */
+export function describeOwnerMailboxConnection(
+  resolution: OwnerMailboxResolution,
+  stepId: string
+): string {
+  if (resolution.status === "ok") {
+    return `Email step ${stepId} sends as owner via ${resolution.provider} connection ${resolution.connectionId}`;
+  }
+  if (resolution.status === "not_found") {
+    return `WARNING: email step ${stepId} uses connection ${resolution.connectionId}, which is not connected for this business; the worker will fail the send.`;
+  }
+  if (resolution.status === "disconnected") {
+    return `WARNING: email step ${stepId} uses connection ${resolution.connectionId}, which is no longer connected for this business; the worker will fail the send.`;
+  }
+  return `WARNING: email step ${stepId} uses connection ${resolution.connectionId} (${resolution.providerConfigKey}), which is not an email mailbox; the worker will fail the send.`;
+}

@@ -31,7 +31,11 @@ import {
   bookingPrecheckAppliesForRun,
   parseRecoveryStepIds,
   parseRecoveryStepIndexes,
-  RECOVERY_NOT_INCLUDED_SKIP
+  RECOVERY_NOT_INCLUDED_SKIP,
+  SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEPS_VAR,
+  SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../_shared/ai_flows/skip_if_booked.ts";
 import { resolveSmsSender } from "../_shared/ai_flows/sender_identity.ts";
 import {
@@ -1287,6 +1291,54 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         event: "ai_flow_run_canceled_recovery_step_changed",
         message: `Recovery run stopped: step ${mismatch} changed since planning`,
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: mismatch }
+      });
+      return;
+    }
+    // A listed step must also sit on the active branch path in this run's
+    // own vars (cloned from the original run, which took that arm). A
+    // missing or changed branch choice means the original never reached
+    // this step under the current definition: cancel loudly instead of
+    // recording branch_not_taken and finishing done, which would silently
+    // send nothing. The cancel also frees the dedupe key (dedupe_key null,
+    // recovery marker vars stripped), so a later re-apply can retry the
+    // step once the flow is fixed; a canceled run that kept the key would
+    // refuse every re-apply as already recovered.
+    const offPath = [...recoverySteps].find((idx) => {
+      const entry = flat[idx];
+      return (
+        entry !== undefined &&
+        entry.branchPath.length > 0 &&
+        !isOnActivePath(entry.branchPath, scope.vars)
+      );
+    });
+    if (offPath !== undefined) {
+      const freedContext = JSON.parse(JSON.stringify(run.context ?? { trigger: {}, vars: {} })) as {
+        vars?: Record<string, unknown>;
+      };
+      const freedVars = freedContext.vars ?? {};
+      delete freedVars[SKIP_IF_BOOKED_RECOVERY_VAR];
+      delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR];
+      delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR];
+      delete freedVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+      await updateRun(supabase, run.id, {
+        status: "canceled",
+        last_error: `Recovery step ${offPath} is not on the active branch path (the branch choice is missing or changed since the recovery was planned), so the run was stopped instead of sending a step the original run never reached.`,
+        claimed_at: null,
+        dedupe_key: null,
+        context: freedContext
+      });
+      await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_off_path", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: offPath
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_run_canceled_recovery_step_off_path",
+        message: `Recovery run stopped: step ${offPath} is not on the active branch path`,
+        payload: { run_id: run.id, flow_id: run.flow_id, step_index: offPath }
       });
       return;
     }

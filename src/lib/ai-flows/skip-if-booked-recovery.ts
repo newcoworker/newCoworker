@@ -33,6 +33,10 @@ import {
 } from "../../../supabase/functions/_shared/ai_flows/skip_if_booked";
 import { RESUME_STEP_ID_VAR } from "../../../supabase/functions/_shared/ai_flows/branching";
 import {
+  isOnActivePath,
+  type BranchPathHop
+} from "../../../supabase/functions/_shared/ai_flows/branching";
+import {
   BOOKING_PRECHECK_BOOKED_VAR,
   BOOKING_PRECHECK_STAMP_VAR
 } from "../../../supabase/functions/_shared/ai_flows/calendar_check";
@@ -92,7 +96,8 @@ export type RecoverySkipReason =
   | "not_in_flow"
   | "step_not_reached"
   | "step_definition_changed"
-  | "step_not_already_booked";
+  | "step_not_already_booked"
+  | "step_off_active_path";
 
 /** Finished runs are recovered; their step rows are final. */
 export const RECOVERABLE_RUN_STATUSES = ["done", "failed"];
@@ -218,7 +223,12 @@ export function planSkipIfBookedRecovery(args: {
   /** When given, only these flat step indexes are recovered. */
   stepIndexes?: number[];
   /** Flat definition steps (id and type per index) the recorded rows are checked against. */
-  currentSteps: Array<{ id: string; type: string } | null>;
+  currentSteps: Array<{
+    id: string;
+    type: string;
+    /** Branch arms the step lives under; empty on the trunk. The planner refuses a step whose recorded branch choice is missing or changed. */
+    branchPath?: BranchPathHop[];
+  } | null>;
   stepPreview: (flowId: string, stepIndex: number, stepType: string) => string;
 }): RecoveryPlanResult {
   const runIds = args.runIds ?? [];
@@ -299,6 +309,22 @@ export function planSkipIfBookedRecovery(args: {
       const current = args.currentSteps[index] ?? null;
       if (!current || current.type !== row.step_type) {
         skipped.push({ runId: run.id, reason: "step_definition_changed", stepIndex: index });
+        continue;
+      }
+      // A step inside a branch arm replays only when the original run's own
+      // vars still put it on the active path under the current definition.
+      // The original took the arm (its already_booked row proves it), and
+      // the recovery run clones the __branch_* vars, so a taken arm sends.
+      // A missing or changed branch choice means the original never reached
+      // this step under the current definition: refuse it here, before any
+      // recovery run is created, so no dedupe key is consumed and a later
+      // plan (once the flow is fixed) can still recover it.
+      const originalVars =
+        run.context?.vars && typeof run.context.vars === "object"
+          ? (run.context.vars as Record<string, unknown>)
+          : {};
+      if (!isOnActivePath(current.branchPath ?? [], originalVars)) {
+        skipped.push({ runId: run.id, reason: "step_off_active_path", stepIndex: index });
         continue;
       }
       plans.push({

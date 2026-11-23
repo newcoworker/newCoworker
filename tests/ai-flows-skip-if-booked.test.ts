@@ -14,6 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
@@ -27,11 +28,20 @@ import {
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
+  describeOwnerMailboxConnection,
   describeSmsSender,
   describeTenantMailbox,
+  resolveOwnerMailboxConnection,
   resolveSmsSender,
   resolveTenantMailboxAddress
 } from "../supabase/functions/_shared/ai_flows/sender_identity";
+import {
+  fetchAlreadyBookedStepRows,
+  RECOVERY_STEP_ROWS_CAP,
+  RECOVERY_STEP_ROWS_PAGE_SIZE,
+  RECOVERY_STEP_RUN_BATCH_SIZE,
+  screenRecoveryPlan
+} from "../scripts/oneshot/rerun-skipifbooked-skipped";
 import {
   aiFlowDefinitionSchema,
   salvageFlowDefinition
@@ -47,6 +57,7 @@ import {
   planSkipIfBookedRecovery,
   recoveryDedupeKey,
   runMatchesContacts,
+  type RecoveryPlan,
   type RecoverySourceRun,
   type RecoveryStepRow
 } from "@/lib/ai-flows/skip-if-booked-recovery";
@@ -1039,5 +1050,419 @@ describe("describeTenantMailbox", () => {
         source: "default"
       })
     ).toContain("default (business UUID; the worker creates the mailbox row on first send)");
+  });
+});
+
+// Round 4 (NCPO review of #2310): the planner never checked whether a
+// recovered step sits on the active branch path, the skipped-step query
+// pulled every skipped row with no pagination, the opt-out pre-screen
+// ignored returned errors, and an email step with fromConnectionId printed
+// the tenant mailbox instead of the owner connection. These tests fail on
+// the round-3 code (7fc6ce16).
+describe("planSkipIfBookedRecovery branch arms", () => {
+  const BRANCH_STEPS = [
+    { id: "s_greet", type: "send_sms" },
+    { id: "w_reply", type: "wait_for_reply" },
+    { id: "b_reply", type: "branch" },
+    { id: "s_yes", type: "send_sms", branchPath: [{ branchStepId: "b_reply", armId: "yes" }] },
+    { id: "s_else", type: "send_sms", branchPath: [{ branchStepId: "b_reply", armId: "else" }] },
+    { id: "s_close", type: "send_sms" }
+  ];
+
+  function branchRun(vars: Record<string, unknown>): RecoverySourceRun {
+    return {
+      id: RUN_A,
+      flow_id: FLOW_ID,
+      business_id: BIZ_ID,
+      status: "done",
+      current_step: 6,
+      context: {
+        vars: {
+          lead_name: "Jane",
+          lead_phone: "+15551234567",
+          lead_email: "jane@example.com",
+          ...vars
+        },
+        trigger: { channel: "sms", from: "+15551234567" }
+      }
+    };
+  }
+
+  const branchRows = new Map<string, RecoveryStepRow[]>([[RUN_A, [stepRow(RUN_A, 3, "already_booked")]]]);
+
+  function planBranch(vars: Record<string, unknown>) {
+    return planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [branchRun(vars)],
+      stepRowsByRunId: branchRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: BRANCH_STEPS,
+      stepPreview: PREVIEW
+    });
+  }
+
+  it("plans an arm step whose branch choice matches the original vars", () => {
+    const { plans, skipped } = planBranch({ __branch_b_reply: "yes" });
+    expect(plans.map((p) => p.step.index)).toEqual([3]);
+    expect(skipped).toEqual([]);
+  });
+
+  it("skips an arm step whose branch choice is missing, without consuming anything", () => {
+    const { plans, skipped } = planBranch({});
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_off_active_path", stepIndex: 3 }]);
+  });
+
+  it("skips an arm step whose branch choice names another arm", () => {
+    const { plans, skipped } = planBranch({ __branch_b_reply: "else" });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_off_active_path", stepIndex: 3 }]);
+  });
+
+  it("skips an arm step when the original run carries no vars at all", () => {
+    const noVars = branchRun({});
+    noVars.context = {};
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [noVars],
+      stepRowsByRunId: branchRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: BRANCH_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans).toEqual([]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "step_off_active_path", stepIndex: 3 }]);
+  });
+
+  it("plans a trunk step with no branch choice recorded", () => {
+    const trunkRows = new Map<string, RecoveryStepRow[]>([[RUN_A, [stepRow(RUN_A, 0, "already_booked")]]]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: [branchRun({})],
+      stepRowsByRunId: trunkRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: BRANCH_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([0]);
+    expect(skipped).toEqual([]);
+  });
+});
+
+/** Minimal thenable stand-in for a supabase-js query builder. */
+type FakeQueryResult = { data: unknown; error: { message: string } | null };
+
+class FakeQuery {
+  calls: Array<[string, ...unknown[]]> = [];
+  constructor(private respond: (q: FakeQuery) => FakeQueryResult) {}
+  select(cols: string): this {
+    this.calls.push(["select", cols]);
+    return this;
+  }
+  in(col: string, vals: unknown): this {
+    this.calls.push(["in", col, vals]);
+    return this;
+  }
+  eq(col: string, val: unknown): this {
+    this.calls.push(["eq", col, val]);
+    return this;
+  }
+  or(cond: string): this {
+    this.calls.push(["or", cond]);
+    return this;
+  }
+  limit(n: number): this {
+    this.calls.push(["limit", n]);
+    return this;
+  }
+  range(from: number, to: number): this {
+    this.calls.push(["range", from, to]);
+    return this;
+  }
+  then(onF: (v: FakeQueryResult) => unknown, onR?: (e: unknown) => unknown): Promise<unknown> {
+    return Promise.resolve(this.respond(this)).then(onF, onR);
+  }
+}
+
+function stubDb(opts: {
+  query?: (table: string, q: FakeQuery) => FakeQueryResult;
+  rpc?: (name: string, params: Record<string, unknown>) => FakeQueryResult;
+}): { client: SupabaseClient; queries: FakeQuery[] } {
+  const queries: FakeQuery[] = [];
+  const client = {
+    from: (table: string) => ({
+      select: (cols: string) => {
+        const q = new FakeQuery((qq) =>
+          opts.query ? opts.query(table, qq) : { data: [], error: null }
+        );
+        queries.push(q);
+        return q.select(cols);
+      }
+    }),
+    rpc: async (name: string, params: Record<string, unknown>) =>
+      opts.rpc ? opts.rpc(name, params) : { data: null, error: null }
+  };
+  return { client: client as unknown as SupabaseClient, queries };
+}
+
+/** Rows for one .range() page, generated from the requested window. */
+function pagedRows(total: number) {
+  return (_table: string, q: FakeQuery): FakeQueryResult => {
+    const rangeCall = q.calls.find((c) => c[0] === "range");
+    const from = (rangeCall?.[1] as number) ?? 0;
+    const to = (rangeCall?.[2] as number) ?? from;
+    const count = Math.max(0, Math.min(total - from, to - from + 1));
+    const rows = Array.from({ length: count }, (_, i) => ({
+      run_id: "run-1",
+      step_index: from + i,
+      step_type: "send_sms",
+      status: "skipped",
+      result: { skipped: "already_booked" }
+    }));
+    return { data: rows, error: null };
+  };
+}
+
+describe("fetchAlreadyBookedStepRows", () => {
+  it("filters server-side to already_booked rows only", async () => {
+    const { client, queries } = stubDb({ query: pagedRows(2) });
+    const { rows, capped } = await fetchAlreadyBookedStepRows(client, ["run-1", "run-2"]);
+    expect(capped).toBe(false);
+    expect(rows).toHaveLength(2);
+    expect(queries).toHaveLength(1);
+    const eqCalls = queries[0].calls.filter((c) => c[0] === "eq");
+    expect(eqCalls).toContainEqual(["eq", "status", "skipped"]);
+    expect(eqCalls).toContainEqual(["eq", "result->>skipped", "already_booked"]);
+    const inCall = queries[0].calls.find((c) => c[0] === "in");
+    expect(inCall).toEqual(["in", "run_id", ["run-1", "run-2"]]);
+  });
+
+  it("pages through every row instead of truncating at the PostgREST cap", async () => {
+    const { client, queries } = stubDb({ query: pagedRows(2003) });
+    const { rows, capped } = await fetchAlreadyBookedStepRows(client, ["run-1"]);
+    expect(capped).toBe(false);
+    expect(rows).toHaveLength(2003);
+    const ranges = queries.flatMap((q) => q.calls).filter((c) => c[0] === "range");
+    expect(ranges).toEqual([
+      ["range", 0, RECOVERY_STEP_ROWS_PAGE_SIZE - 1],
+      ["range", RECOVERY_STEP_ROWS_PAGE_SIZE, 2 * RECOVERY_STEP_ROWS_PAGE_SIZE - 1],
+      ["range", 2 * RECOVERY_STEP_ROWS_PAGE_SIZE, 3 * RECOVERY_STEP_ROWS_PAGE_SIZE - 1]
+    ]);
+  });
+
+  it("batches the run_id list so the .in() URL stays short", async () => {
+    const runIds = Array.from({ length: 250 }, (_, i) => `run-${i}`);
+    const { client, queries } = stubDb({ query: pagedRows(0) });
+    const { rows, capped } = await fetchAlreadyBookedStepRows(client, runIds);
+    expect(capped).toBe(false);
+    expect(rows).toHaveLength(0);
+    expect(queries).toHaveLength(3);
+    const sizes = queries.map((q) => {
+      const inCall = q.calls.find((c) => c[0] === "in");
+      return (inCall?.[2] as unknown[]).length;
+    });
+    expect(sizes).toEqual([
+      RECOVERY_STEP_RUN_BATCH_SIZE,
+      RECOVERY_STEP_RUN_BATCH_SIZE,
+      250 - 2 * RECOVERY_STEP_RUN_BATCH_SIZE
+    ]);
+  });
+
+  it("reports capped when the row cap is hit instead of silently stopping", async () => {
+    const { client, queries } = stubDb({ query: pagedRows(999999) });
+    const { rows, capped } = await fetchAlreadyBookedStepRows(client, ["run-1"]);
+    expect(capped).toBe(true);
+    expect(rows).toHaveLength(RECOVERY_STEP_ROWS_CAP);
+    expect(
+      queries.flatMap((q) => q.calls).filter((c) => c[0] === "range")
+    ).toHaveLength(RECOVERY_STEP_ROWS_CAP / RECOVERY_STEP_ROWS_PAGE_SIZE);
+  });
+
+  it("throws when the step read fails", async () => {
+    const { client } = stubDb({
+      query: () => ({ data: null, error: { message: "boom" } })
+    });
+    await expect(fetchAlreadyBookedStepRows(client, ["run-1"])).rejects.toThrow(
+      "Step read failed: boom"
+    );
+  });
+});
+
+describe("screenRecoveryPlan", () => {
+  const SMS_PLAN: RecoveryPlan = {
+    originalRunId: RUN_A,
+    businessId: BIZ_ID,
+    flowId: FLOW_ID,
+    contact: { name: "Jane", phone: "+15551234567", email: "" },
+    step: { index: 0, type: "send_sms", preview: "send_sms #0" },
+    stepId: "s0"
+  };
+  const EMAIL_PLAN: RecoveryPlan = {
+    ...SMS_PLAN,
+    contact: { name: "Jane", phone: "", email: "jane@example.com" },
+    step: { index: 1, type: "send_email", preview: "send_email #1" },
+    stepId: "s1"
+  };
+
+  it("holds the plan when the opt-out RPC returns an error", async () => {
+    const { client } = stubDb({
+      rpc: () => ({ data: null, error: { message: "rpc boom" } }),
+      query: () => ({ data: [], error: null })
+    });
+    const blocked = await screenRecoveryPlan(client, BIZ_ID, SMS_PLAN);
+    expect(blocked).toEqual([
+      "SMS opt-out check failed (rpc boom); held, worker will fail closed at send"
+    ]);
+  });
+
+  it("holds the plan when the phone contacts read returns an error", async () => {
+    const { client } = stubDb({
+      rpc: () => ({ data: false, error: null }),
+      query: () => ({ data: null, error: { message: "contacts boom" } })
+    });
+    const blocked = await screenRecoveryPlan(client, BIZ_ID, SMS_PLAN);
+    expect(blocked).toEqual([
+      "Contact lookup failed (contacts boom); held, worker will fail closed at send"
+    ]);
+  });
+
+  it("holds the plan when the email contacts read returns an error", async () => {
+    const { client } = stubDb({
+      query: () => ({ data: null, error: { message: "contacts boom" } })
+    });
+    const blocked = await screenRecoveryPlan(client, BIZ_ID, EMAIL_PLAN);
+    expect(blocked).toEqual([
+      "Contact lookup failed (contacts boom); held, worker will fail closed at send"
+    ]);
+  });
+
+  it("still flags a real opt-out and a DNC flag, and passes a clean contact", async () => {
+    const optedOut = stubDb({
+      rpc: () => ({ data: true, error: null }),
+      query: () => ({ data: [], error: null })
+    });
+    expect(await screenRecoveryPlan(optedOut.client, BIZ_ID, SMS_PLAN)).toEqual([
+      "SMS opted out (STOP or owner spam)"
+    ]);
+    const dnc = stubDb({
+      rpc: () => ({ data: false, error: null }),
+      query: () => ({
+        data: [{ do_not_contact: true, marketing_unsubscribed_at: null, phone_unreachable_at: null }],
+        error: null
+      })
+    });
+    expect(await screenRecoveryPlan(dnc.client, BIZ_ID, SMS_PLAN)).toEqual([
+      "do not contact flag is set"
+    ]);
+    const clean = stubDb({
+      rpc: () => ({ data: false, error: null }),
+      query: () => ({ data: [], error: null })
+    });
+    expect(await screenRecoveryPlan(clean.client, BIZ_ID, SMS_PLAN)).toEqual([]);
+  });
+});
+
+describe("resolveOwnerMailboxConnection", () => {
+  const CONN_ID = "4c8f27c4-1111-4111-8111-111111111111";
+  const rows = [
+    { id: CONN_ID, provider_config_key: "outlook", transport: "direct", is_active: true },
+    {
+      id: "aaaaaaaa-1111-4111-8111-111111111111",
+      provider_config_key: "gmail",
+      transport: "direct",
+      is_active: true
+    },
+    {
+      id: "bbbbbbbb-1111-4111-8111-111111111111",
+      provider_config_key: "outlook",
+      transport: "direct",
+      is_active: false
+    },
+    {
+      id: "cccccccc-1111-4111-8111-111111111111",
+      provider_config_key: "outlook",
+      transport: "nango",
+      is_active: true
+    },
+    {
+      id: "dddddddd-1111-4111-8111-111111111111",
+      provider_config_key: "calendly",
+      transport: "direct",
+      is_active: true
+    }
+  ];
+
+  it("resolves a live Outlook connection to microsoft and a Gmail one to google", () => {
+    expect(resolveOwnerMailboxConnection(rows, CONN_ID)).toEqual({
+      status: "ok",
+      provider: "microsoft",
+      connectionId: CONN_ID
+    });
+    expect(
+      resolveOwnerMailboxConnection(rows, "aaaaaaaa-1111-4111-8111-111111111111")
+    ).toEqual({
+      status: "ok",
+      provider: "google",
+      connectionId: "aaaaaaaa-1111-4111-8111-111111111111"
+    });
+  });
+
+  it("reports a missing connection, a deactivated one, and a dead nango row", () => {
+    expect(resolveOwnerMailboxConnection(rows, "eeeeeeee-1111-4111-8111-111111111111")).toEqual({
+      status: "not_found",
+      connectionId: "eeeeeeee-1111-4111-8111-111111111111"
+    });
+    expect(
+      resolveOwnerMailboxConnection(rows, "bbbbbbbb-1111-4111-8111-111111111111")
+    ).toEqual({
+      status: "disconnected",
+      connectionId: "bbbbbbbb-1111-4111-8111-111111111111"
+    });
+    expect(
+      resolveOwnerMailboxConnection(rows, "cccccccc-1111-4111-8111-111111111111")
+    ).toEqual({
+      status: "disconnected",
+      connectionId: "cccccccc-1111-4111-8111-111111111111"
+    });
+  });
+
+  it("reports a connection that is not an email mailbox", () => {
+    expect(
+      resolveOwnerMailboxConnection(rows, "dddddddd-1111-4111-8111-111111111111")
+    ).toEqual({
+      status: "not_email",
+      providerConfigKey: "calendly",
+      connectionId: "dddddddd-1111-4111-8111-111111111111"
+    });
+  });
+});
+
+describe("describeOwnerMailboxConnection", () => {
+  const CONN_ID = "4c8f27c4-1111-4111-8111-111111111111";
+  it("prints the owner send line, and warns loudly for every bad state", () => {
+    expect(
+      describeOwnerMailboxConnection(
+        { status: "ok", provider: "microsoft", connectionId: CONN_ID },
+        "e1"
+      )
+    ).toBe(`Email step e1 sends as owner via microsoft connection ${CONN_ID}`);
+    expect(
+      describeOwnerMailboxConnection({ status: "not_found", connectionId: CONN_ID }, "e1")
+    ).toContain("WARNING:");
+    expect(
+      describeOwnerMailboxConnection({ status: "not_found", connectionId: CONN_ID }, "e1")
+    ).toContain("not connected for this business");
+    expect(
+      describeOwnerMailboxConnection({ status: "disconnected", connectionId: CONN_ID }, "e1")
+    ).toContain("no longer connected");
+    expect(
+      describeOwnerMailboxConnection(
+        { status: "not_email", providerConfigKey: "calendly", connectionId: CONN_ID },
+        "e1"
+      )
+    ).toContain("not an email mailbox");
   });
 });
