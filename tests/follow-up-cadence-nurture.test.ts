@@ -1008,7 +1008,61 @@ describe("classifyCadenceReply", () => {
     ["Stop texting me, better to call me", "other"],
     ["No me llames, mejor manana", "other"],
     ["No me llames, escribeme un mensaje", "other"],
-    ["Call me after 8pm", "other"]
+    ["Call me after 8pm", "other"],
+    // Round 9, item 1: a joined list of channels is one negation.
+    // "Don't email me, text me" stays other (round 8 pin above).
+    ["Never call me or text me again", "not_interested"],
+    ["Don't text me or call me", "not_interested"],
+    ["never email me or text me", "not_interested"],
+    ["Do not call, text or email me", "not_interested"],
+    ["dont call or text me", "not_interested"],
+    // Round 9, item 2: only a clock time counts after after/before,
+    // never a number followed by a count noun.
+    ["Stop texting me after 10 messages already", "not_interested"],
+    ["Stop texting me, I've said this before 3 times", "not_interested"],
+    // Round 9, item 3: "at work" counts only right after a channel
+    // verb, so a bare "I'm at work" does not redirect.
+    ["Stop texting me, I'm at work and I don't want this", "not_interested"],
+    // Round 9, item 4: an ask about stopping or being left alone does
+    // not count, and bare "only" does not count.
+    ["Stop texting me about this, I want you to stop", "not_interested"],
+    ["Stop texting me about selling, I only rent", "not_interested"],
+    ["Stop texting me about this, I only want to be left alone", "not_interested"],
+    // Round 9, item 5: "instead of" is not a redirect.
+    ["Stop texting me instead of listening", "not_interested"],
+    // Round 9, item 6: greetings, with an optional name, strip before
+    // the bare-stop check. "Hi, not interested" still reads through
+    // the greeting-only strip (round 7 pin above).
+    ["Hi Brian, STOP", "not_interested"],
+    ["Good morning, please stop", "not_interested"],
+    ["Hola, stop", "not_interested"],
+    ["Hi, stop", "not_interested"],
+    ["Buenos dias, stop", "not_interested"],
+    ["Buenas noches, stop", "not_interested"],
+    ["Good evening, stop", "not_interested"],
+    // Round 9, item 7: missed patterns.
+    ["stop sending these", "not_interested"],
+    ["stop sending these please", "not_interested"],
+    ["stop these", "not_interested"],
+    ["dont stop sending these", "other"],
+    ["stop sending these to John", "other"],
+    ["no me vuelvas a escribir", "not_interested"],
+    ["no vuelvas a llamarme", "not_interested"],
+    ["no vuelvan a contactarme", "not_interested"],
+    ["llamame nunca", "not_interested"],
+    ["No me escribas, mejor por favor", "not_interested"],
+    // Round 9, item 8: lower-risk redirect adds.
+    ["Do not text me until January", "other"],
+    ["stop texting me until after the holidays", "other"],
+    ["Don't contact me till spring", "other"],
+    ["Don't text me til tomorrow", "other"],
+    ["Dont call me, just text", "other"],
+    ["Dont call me, text only", "other"],
+    ["Stop emailing me, I prefer texts", "other"],
+    ["Stop texting this number, use 602-555-1234", "other"],
+    ["Stop texting me, call me Monday", "other"],
+    ["Stop emailing me, text me later today", "other"],
+    ["Don't call me, text me this evening", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {

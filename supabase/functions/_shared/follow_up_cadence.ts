@@ -1072,6 +1072,15 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\bquit (texting|calling|messaging|contacting) (me|us)\b/g,
   /\bdej(a|en) de (escribirme|llamarme|contactarme|mandarme mensajes)\b/g,
   /\b(do not|dont) (contact|text|call|message|email) (me|us)\b/g,
+  // A joined list of channels is one refusal: "do not call, text or
+  // email me" and "dont call or text me" refuse every channel listed,
+  // not just the first.
+  /\b(do not|dont|never) ((text|call|email|message|contact)(ing)?( or| and)? ?)+(me|us)\b/g,
+  // "no me vuelvas a escribir" (do not write to me again).
+  /\bno (me )?vuelva[ns]? a (escribir|llamar|contactar)(me)?\b/g,
+  // An imperative followed by never is a refusal, not a redirect:
+  // "llamame nunca" means never call me.
+  /\b(llamame|escribeme|mandame) (nunca|jamas|never)\b/g,
   /\btake me off (your|this|the) list\b/g,
   /\bleave me alone\b/g,
   /\bno me contacte[ns]?\b/g,
@@ -1146,39 +1155,129 @@ function isOnlyPoliteWords(rest: string): boolean {
  * True when the reply redirects instead of opting out: another channel,
  * another time, another topic, or another person. A redirect pauses the
  * series; it never ends it. A redirect counts only on a positive ask:
- * "instead", "(text|call|email) is better" or "better to (text|call|
- * email)", "mejor" with a channel/time/place word after it, "escribeme /
- * llamame / mandame" (optionally with a message or email), "tan tarde",
- * "antes de las <time>", "after/before <time>", "at work", "about
- * <topic>" followed by an ask (i want, send me, show me, interested in,
- * only), or a negated channel plus a different requested channel
- * ("dont email me, text me"). Bare cue words never count: "about
- * houses", "I feel better already", and "ya te dije antes" are not
- * redirects. The imperative "escribeme" (write me) is a different word
- * from the infinitive "escribirme" (to write to me) in "deja de
- * escribirme", so the stop verb never trips the redirect.
+ * "instead" (but not "instead of"), "(text|call|email) is better" or
+ * "better to (text|call|email)", "mejor" with a channel/time/place word
+ * after it (but not "mejor por favor"), "escribeme / llamame / mandame"
+ * (optionally with a message or email, but not when followed by nunca /
+ * jamas / never), "tan tarde", "antes de las <time>", "after/before" a
+ * clock time (never a number followed by a count noun like messages or
+ * times), "at work" right after a channel verb, "about <topic>"
+ * followed by an ask (i want, send me, show me, interested in, but not
+ * bare "only" and not an ask about stopping or being left alone),
+ * "until / till / til" plus a time, "just (text|call|email)" or
+ * "(text|call|email) only", "i prefer (texts|calls|emails)", "use
+ * (my|this) number" with a number, a channel plus a weekday, a channel
+ * plus later today / tonight / this morning / afternoon / evening, or a
+ * requested channel that is not one of the refused channels
+ * ("dont email me, text me"). A joined list of channels after a
+ * negator is one refusal, so "dont text me or call me" does not
+ * redirect. Bare cue words never count: "about houses", "I feel better
+ * already", and "ya te dije antes" are not redirects. The imperative
+ * "escribeme" (write me) is a different word from the infinitive
+ * "escribirme" (to write to me) in "deja de escribirme", so the stop
+ * verb never trips the redirect.
  */
+/** Channel words a negated span can list: verbs and their -ing forms. */
+const NEGATED_CHANNEL_WORDS = new Set([
+  "text", "texting", "txt", "txting",
+  "call", "calling",
+  "email", "emailing",
+  "message", "messaging",
+  "contact", "contacting"
+]);
+
+/**
+ * Channels the reply refuses outright: the channel list after a negator
+ * (dont / do not / never / stop) plus channels. A bare channel keeps
+ * the list open until its object ("me"/"us") lands, and after the
+ * object only "or"/"and" can extend it, so "dont email me, text me"
+ * refuses only email while "dont text me or call me" refuses both.
+ * "-ing" verbs fold to their base form ("texting" counts as "text").
+ * "do not" folds into one negator token before the scan.
+ */
+function negatedChannels(cleaned: string): Set<string> {
+  const refused = new Set<string>();
+  const rawWords = cleaned.split(" ");
+  const words: string[] = [];
+  for (let i = 0; i < rawWords.length; i++) {
+    if (rawWords[i] === "do" && rawWords[i + 1] === "not") {
+      words.push("dont");
+      i++;
+    } else {
+      words.push(rawWords[i]);
+    }
+  }
+  const isNegator = (word: string): boolean =>
+    word === "dont" || word === "never" || word === "stop";
+  for (let i = 0; i < words.length; i++) {
+    if (!isNegator(words[i])) continue;
+    let k = i + 1;
+    let hasObject = false;
+    let afterJoiner = false;
+    while (k < words.length) {
+      const word = words[k];
+      if (NEGATED_CHANNEL_WORDS.has(word)) {
+        if (hasObject && !afterJoiner) break;
+        refused.add(word.replace(/ing$/, ""));
+        k++;
+        afterJoiner = false;
+        continue;
+      }
+      if ((word === "me" || word === "us") && !hasObject) {
+        hasObject = true;
+        k++;
+        continue;
+      }
+      if (word === "or" || word === "and") {
+        k++;
+        afterJoiner = true;
+        continue;
+      }
+      if (word === "again") {
+        k++;
+        continue;
+      }
+      break;
+    }
+  }
+  return refused;
+}
+
 function hasRedirect(cleaned: string): boolean {
   const padded = ` ${cleaned} `;
-  if (padded.includes(" instead ")) return true;
+  if (/\binstead\b(?! of\b)/.test(cleaned)) return true;
   if (/\b(text|call|email) is better\b/.test(cleaned)) return true;
   if (/\bbetter to (text|call|email)\b/.test(cleaned)) return true;
-  if (/\bmejor\b[ ,]*(llamame|escribeme|en|por|manana|despues)\b/.test(cleaned)) return true;
-  if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b/.test(cleaned)) return true;
+  if (/\bmejor\b[ ,]*(llamame|escribeme|en|por(?! favor)|manana|despues)\b/.test(cleaned)) return true;
+  if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never)\b)/.test(cleaned)) return true;
   if (padded.includes(" tan tarde ")) return true;
   if (/\bantes de la[s]? \d+\b/.test(cleaned)) return true;
-  if (/\b(after|before) (\d+(am|pm)?|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
-  if (padded.includes(" at work ")) return true;
+  if (/\b(after|before) (\d+(am|pm)|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
+  if (/\b(after|before) \d+(?!\s+(messages?|times?|texts?|days?|years?|weeks?|months?|hours?|minutes?|seconds?))\b/.test(cleaned)) return true;
+  if (/\b(texting|text|calling|call|emailing|email|messaging|message|contacting|contact)( (me|us))? at work\b/.test(cleaned)) return true;
   const aboutMatch = /\babout\b/.exec(cleaned);
   if (aboutMatch) {
     const afterAbout = cleaned.slice(aboutMatch.index + "about".length);
-    const positive = afterAbout.replace(/\b(not|no) interested in\b/g, "");
-    if (/\b(i want|send me|show me|interested in|only)\b/.test(positive)) return true;
+    const stopAsk = /\b(i want you to stop|left alone|want out|nothing)\b/.test(afterAbout);
+    if (!stopAsk) {
+      const positive = afterAbout.replace(/\b(not|no) interested in\b/g, "");
+      if (/\b(i want|send me|show me|interested in)\b/.test(positive)) return true;
+    }
   }
-  for (const neg of cleaned.matchAll(/\b(do not|dont|never) (text|call|email) me\b/g)) {
+  if (/\b(until|till|til) (after\b|january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|autumn|winter|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next (week|month|year)|later|\d+(am|pm))\b/.test(cleaned)) return true;
+  if (/\bjust (text|call|email)( me)?\b/.test(cleaned)) return true;
+  if (/\b(text|call|email) only\b/.test(cleaned)) return true;
+  if (/\bi prefer (texts|calls|emails)\b/.test(cleaned)) return true;
+  if (/\buse ((my|this) number )?\d{3,}( \d+)*\b/.test(cleaned)) return true;
+  if (/\b(text|call|email)( me)?( on)? (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)) return true;
+  if (/\b(text|call|email)( me)? (later )?(today|tonight|this (morning|afternoon|evening))\b/.test(cleaned)) return true;
+  // A requested channel counts only when it is not one of the refused
+  // channels: "dont email me, text me" redirects, "dont text me or
+  // call me" does not.
+  const refused = negatedChannels(cleaned);
+  if (refused.size > 0) {
     for (const req of cleaned.matchAll(/\b(text|call|email) me\b/g)) {
-      if (req[1] === neg[2]) continue;
-      if (isNegatedOptOut(cleaned, req.index)) continue;
+      if (refused.has(req[1])) continue;
       return true;
     }
   }
@@ -1236,10 +1335,11 @@ function hasBareStopVerbOptOut(cleaned: string): boolean {
 /**
  * True when "stop (sending) these/the texts/messages" has only polite
  * words after it: "stop these texts", "stop sending the messages
- * please". "stop the messages from John" is about John, not us.
+ * please", and bare "stop sending these". "stop the messages from
+ * John" is about John, not us, and so is "stop sending these to John".
  */
 function hasStopMessagesOptOut(cleaned: string): boolean {
-  for (const match of cleaned.matchAll(/\bstop (sending )?(these|the) (texts|messages)\b/g)) {
+  for (const match of cleaned.matchAll(/\bstop (sending )?(these( (texts|messages))?|the (texts|messages))\b/g)) {
     if (isNegatedOptOut(cleaned, match.index)) continue;
     if (isOnlyPoliteWords(cleaned.slice(match.index + match[0].length))) return true;
   }
@@ -1547,9 +1647,18 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
   if (text.includes("?")) return "other";
   // A bare greeting in front ("hi, not interested") is not part of the
   // refusal. Only the greeting word is stripped, never a following word,
-  // so "hi not interested" still reads as a refusal.
+  // so "hi not interested" still reads as a refusal. A name after the
+  // greeting ("Hi Brian, STOP") is not part of the refusal either, but
+  // stripping it can eat a refusal word ("hi not interested" would
+  // leave "interested"), so the name-stripped body is a third candidate
+  // tried only after the greeting-only strip, never for findRefusal.
   const noGreeting = cleaned.replace(/^(hi|hello|hey) /, "");
   const candidates = noGreeting === cleaned ? [cleaned] : [cleaned, noGreeting];
+  const noGreetingName = cleaned.replace(
+    /^(hi|hello|hey|hola|good morning|good afternoon|good evening|buenos dias|buenas tardes|buenas noches)( [a-z]+)? /,
+    ""
+  );
+  if (noGreetingName !== cleaned && noGreetingName !== noGreeting) candidates.push(noGreetingName);
   for (const body of candidates) {
     const refusal = findRefusal(body);
     if (!refusal) continue;
