@@ -648,7 +648,11 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     // #2262 r5 item 1: phoneKeyValue used to drop only "none", so a
     // lead_phone of "n/a" or "unknown" counted as a phone key, looked up
     // no contact row, and cleared the sender's Los Angeles clock. Same
-    // setup as the "none" test above, one run per spelling.
+    // setup as the "none" test above, one run per spelling. The stored
+    // zone is authoritative (owner source): FIRST is a 416 Toronto
+    // number, so on #2307's code a weak stored zone would be overwritten
+    // by area-code inference and the send would no longer defer on the
+    // Los Angeles clock this test is built around.
     for (const sentinel of ["n/a", "unknown"]) {
       const biz = await seedBusiness(db, `IT sentinel phone tz ${sentinel}`);
       const { error: bizErr } = await db
@@ -657,7 +661,10 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
         .eq("id", biz);
       expect(bizErr).toBeNull();
       await seedTelnyx(biz);
-      await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+      await seedContact(db, biz, FIRST, {
+        timezone: "America/Los_Angeles",
+        timezone_source: "owner"
+      });
       const { data: firstRow, error: firstErr } = await db
         .from("contacts")
         .select("id")
