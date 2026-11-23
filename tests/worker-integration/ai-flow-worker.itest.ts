@@ -1571,6 +1571,22 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     await settleRun(runId);
 
     const steps = await getSteps(db, runId);
+    // TEMP DIAGNOSTIC (round 15 follow-up): CI shows no dial row; surface
+    // the run and step state so the next run names the blocker.
+    const runRow = await getRun(db, runId);
+    console.log(
+      "r15 callWindow diag:",
+      JSON.stringify({
+        runStatus: runRow.status,
+        lastError: runRow.last_error,
+        steps: steps.map((s) => ({ type: s.step_type, status: s.status, result: s.result }))
+      })
+    );
+    const { data: allDials } = await db
+      .from("voice_outbound_dial_log")
+      .select("id, to_e164, status")
+      .eq("business_id", biz);
+    console.log("r15 callWindow dials:", JSON.stringify(allDials ?? []));
     expect(steps.map((s) => s.step_type)).toEqual(["extract_text", "place_ai_call"]);
     expect(steps[0].status).toBe("done");
     // The call was not dropped by its own window: no outside_call_window
