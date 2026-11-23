@@ -1032,6 +1032,7 @@ describe("db/notification-preferences", () => {
       aiflow_failure_alerts: false,
       customer_reply_alerts: false,
       unassigned_booking_alerts: false,
+      opt_out_sms_alerts: false,
       booking_alert_audience: "both",
       booking_alert_member_ids: ["member-1"],
       category_leads: false,

@@ -96,6 +96,7 @@ async function notifyDoNotContactOwner(input: {
       quote: input.quote,
       stopped_flows: input.stoppedFlowNames,
       stripped_tags: input.strippedTags,
+      contact_name: named ?? null,
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       source: input.source,

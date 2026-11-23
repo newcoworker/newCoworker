@@ -39,6 +39,7 @@ export const NOTIFICATION_TOGGLE_KEYS = [
   "customer_reply_alerts",
   "aiflow_failure_alerts",
   "unassigned_booking_alerts",
+  "opt_out_sms_alerts",
   "sms_urgent",
   "whatsapp_urgent",
   "slack_urgent",

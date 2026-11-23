@@ -98,6 +98,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
   const [unassignedBookingAlerts, setUnassignedBookingAlerts] = useState(
     initial.unassigned_booking_alerts ?? true
   );
+  const [optOutSmsAlerts, setOptOutSmsAlerts] = useState(initial.opt_out_sms_alerts ?? true);
   const [categoryLeads, setCategoryLeads] = useState(initial.category_leads ?? true);
   const [categoryTeam, setCategoryTeam] = useState(initial.category_team ?? true);
   const [categorySystem, setCategorySystem] = useState(initial.category_system ?? true);
@@ -158,6 +159,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
       setAiflowFailureAlerts(next.aiflow_failure_alerts ?? false);
       setCustomerReplyAlerts(next.customer_reply_alerts ?? false);
       setUnassignedBookingAlerts(next.unassigned_booking_alerts ?? true);
+      setOptOutSmsAlerts(next.opt_out_sms_alerts ?? true);
       setCategoryLeads(next.category_leads ?? true);
       setCategoryTeam(next.category_team ?? true);
       setCategorySystem(next.category_system ?? true);
@@ -192,6 +194,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
     setAiflowFailureAlerts(prefs.aiflow_failure_alerts ?? false);
     setCustomerReplyAlerts(prefs.customer_reply_alerts ?? false);
     setUnassignedBookingAlerts(prefs.unassigned_booking_alerts ?? true);
+    setOptOutSmsAlerts(prefs.opt_out_sms_alerts ?? true);
     setCategoryLeads(prefs.category_leads ?? true);
     setCategoryTeam(prefs.category_team ?? true);
     setCategorySystem(prefs.category_system ?? true);
@@ -248,6 +251,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
           aiflow_failure_alerts: aiflowFailureAlerts,
           customer_reply_alerts: customerReplyAlerts,
           unassigned_booking_alerts: unassignedBookingAlerts,
+          opt_out_sms_alerts: optOutSmsAlerts,
           category_leads: categoryLeads,
           category_team: categoryTeam,
           category_system: categorySystem,
@@ -466,6 +470,13 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
           description="Alert you when your AI coworker books an appointment for a lead no teammate owns yet, so someone always shows up. On by default."
           checked={unassignedBookingAlerts}
           onChange={setUnassignedBookingAlerts}
+          disabled={loading || unsubscribing}
+        />
+        <ToggleRow
+          label="Text me when a contact opts out (STOP)"
+          description="Opt-outs always show in your dashboard, alert email and daily summary."
+          checked={optOutSmsAlerts}
+          onChange={setOptOutSmsAlerts}
           disabled={loading || unsubscribing}
         />
       </div>

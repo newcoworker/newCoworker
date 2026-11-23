@@ -92,6 +92,35 @@ describe("api/notifications/preferences route", () => {
     );
   });
 
+  it("(h) POST passes opt_out_sms_alerts through to the settings core", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/notifications/preferences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ businessId: PREFS.business_id, opt_out_sms_alerts: false })
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(updateNotificationPreferences).toHaveBeenCalledWith(
+      PREFS.business_id,
+      expect.objectContaining({ opt_out_sms_alerts: false })
+    );
+  });
+
+  it("(h) POST rejects a non-boolean opt_out_sms_alerts", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/notifications/preferences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ businessId: PREFS.business_id, opt_out_sms_alerts: "no" })
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(updateNotificationPreferences).not.toHaveBeenCalled();
+  });
+
   it("returns 400 for invalid POST payloads", async () => {
     const response = await POST(
       new Request("http://localhost/api/notifications/preferences", {

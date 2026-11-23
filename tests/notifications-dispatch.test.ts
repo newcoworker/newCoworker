@@ -133,6 +133,7 @@ import {
   googleChatConnectedState
 } from "@/lib/google-chat/deliver";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { reviewDoNotContact } from "@/lib/do-not-contact/review";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -3424,6 +3425,137 @@ describe("notifications/dispatch", () => {
       } as never);
       const t2 = await resolveNotificationTargets(BIZ);
       expect(t2.whatsappReplacesSms).toBe(true);
+    });
+
+    it("resolveNotificationTargets defaults optOutSmsAlerts to true and reads a stored false", async () => {
+      const t1 = await resolveNotificationTargets(BIZ);
+      expect(t1.optOutSmsAlerts).toBe(true);
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false
+      } as never);
+      const t2 = await resolveNotificationTargets(BIZ);
+      expect(t2.optOutSmsAlerts).toBe(false);
+    });
+  });
+
+  describe("opt-out SMS alert toggle (opt_out_sms_alerts)", () => {
+    const rowsByChannel = (channel: string) =>
+      vi
+        .mocked(insertNotification)
+        .mock.calls.map((c) => c[0] as Record<string, unknown>)
+        .filter((r) => r.delivery_channel === channel);
+
+    const optOutOff = () =>
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false
+      } as never);
+
+    const optOutDispatch = () =>
+      dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Test Person (+15551234567) texted STOP",
+        kind: "do_not_contact",
+        contactE164: "+15551234567"
+      });
+
+    it("(a) setting off plus do_not_contact: no Telnyx send, sms skipped opt_out_sms_alerts_disabled, email and dashboard still sent", async () => {
+      optOutOff();
+      await optOutDispatch();
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect(sms[0].status).toBe("skipped");
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+      expect(rowsByChannel("email")[0].status).toBe("sent");
+      expect(rowsByChannel("dashboard")[0].status).toBe("sent");
+    });
+
+    it("(b) setting off plus another kind: still texts", async () => {
+      optOutOff();
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(sendTelnyxSms).toHaveBeenCalledTimes(1);
+    });
+
+    it("(c) setting undefined: still texts", async () => {
+      // PREFS_ON carries no opt_out_sms_alerts: rows read before the
+      // migration keep texting, matching the column default of true.
+      await optOutDispatch();
+      expect(sendTelnyxSms).toHaveBeenCalledTimes(1);
+    });
+
+    it("(d) setting off with push_replaces_sms or whatsapp_replaces_sms: no substitute message", async () => {
+      // The opt-out check sits BEFORE the push/WhatsApp reroute branches, so
+      // the SMS leg records the opt-out skip instead of handing the message
+      // off as push_preferred / whatsapp_preferred. The push and WhatsApp
+      // legs themselves are untouched per the brief: they fire per their own
+      // toggles, and this test asserts only that the SMS leg does not
+      // substitute through them.
+      vi.mocked(pushTargetState).mockResolvedValue({ connected: true, deliverable: true });
+      vi.mocked(deliverPush).mockResolvedValue({ ok: true, sent: 1, revoked: 0 });
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false,
+        push_replaces_sms: true,
+        whatsapp_replaces_sms: true
+      } as never);
+      await optOutDispatch();
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect(sms[0].status).toBe("skipped");
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+    });
+
+    it("(e) end to end through reviewDoNotContact (sms_stop) with the setting off: no SMS", async () => {
+      // The real review path (STOP keyword) into the real dispatcher: the
+      // flag still lands and the owner still hears by email and dashboard,
+      // but no text goes out.
+      optOutOff();
+      const apply = vi.fn(async () => ({
+        ok: true as const,
+        already: false,
+        phoneE164: "+15551234567",
+        displayName: "Test Person",
+        contactId: "c1",
+        canceledRuns: 1,
+        stoppedFlowNames: ["Follow up"],
+        runsSweepComplete: true,
+        canceledScheduled: 0,
+        scheduledSweepComplete: true,
+        unsubscribedProspects: 0,
+        prospectsSweepComplete: true,
+        strippedTags: [],
+        tagsSweepComplete: true
+      }));
+      const result = await reviewDoNotContact(
+        {
+          source: "sms_stop",
+          businessId: BIZ,
+          phoneE164: "+15551234567",
+          text: "STOP",
+          sourceId: "sms-1"
+        },
+        { client: {} as never, apply: apply as never }
+      );
+      expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+      expect(rowsByChannel("email")[0].status).toBe("sent");
+      expect(rowsByChannel("dashboard")[0].status).toBe("sent");
     });
   });
 });

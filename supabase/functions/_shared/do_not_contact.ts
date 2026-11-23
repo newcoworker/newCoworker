@@ -825,6 +825,7 @@ async function insertDashboardNotice(
   input: {
     businessId: string;
     phoneE164: string;
+    contactName: string | null;
     quote: string;
     summary: string;
     stoppedFlowNames: string[];
@@ -839,6 +840,7 @@ async function insertDashboardNotice(
     payload: {
       summary: input.summary,
       quote: input.quote,
+      contact_name: input.contactName,
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       stopped_flows: input.stoppedFlowNames,
@@ -893,6 +895,7 @@ export async function ensureStopIsDoNotContact(args: {
       await insertDashboardNotice(args.client, {
         businessId: args.businessId,
         phoneE164: applied.phoneE164,
+        contactName: applied.displayName,
         quote: clipQuote(args.keyword),
         stoppedFlowNames: applied.stoppedFlowNames,
         summary: `${who} asked not to be contacted (${clipQuote(args.keyword)})`

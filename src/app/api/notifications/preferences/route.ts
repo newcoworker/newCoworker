@@ -36,6 +36,7 @@ const patchSchema = z.object({
   aiflow_failure_alerts: z.boolean().optional(),
   customer_reply_alerts: z.boolean().optional(),
   unassigned_booking_alerts: z.boolean().optional(),
+  opt_out_sms_alerts: z.boolean().optional(),
   booking_alert_audience: z.enum(["owner", "employees", "both"]).optional(),
   /** Null (or an empty array) means every active member. */
   booking_alert_member_ids: z.array(z.string().uuid()).nullable().optional(),
