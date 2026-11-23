@@ -70,9 +70,13 @@ export async function applyWhiteGloveIntake(
     businessId: string;
     /**
      * Admin user id driving the apply, stamped as the flow edit's actor so
-     * the version history names who applied it. Defaults to the
-     * white-glove system identity when the caller has no user id: a
-     * stamped source with no actor would fail closed in updateAiFlow.
+     * the version history names who applied it. On a first apply the
+     * create stamps it as created_by, which is a uuid column, so a missing
+     * id writes null, never the 'white_glove' string Postgres would reject
+     * after the vault write already landed (Bugbot PRRT_kwDOOKLE_c66we82).
+     * The re-apply path still stamps 'white_glove' as the text editActor:
+     * updateAiFlow fails closed on a stamped source with no actor, and
+     * edit_actor is a free-form text column.
      */
     appliedBy?: string | null;
   },
@@ -161,6 +165,9 @@ export async function applyWhiteGloveIntake(
   });
 }
 
+/** ai_flows.created_by is a uuid column (migration 20260608000000). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function performApplyWrites(args: {
   businessId: string;
   intake: NonNullable<Awaited<ReturnType<typeof getWhiteGloveIntake>>>;
@@ -173,6 +180,19 @@ async function performApplyWrites(args: {
   db: SupabaseClient;
 }): Promise<ApplyWhiteGloveIntakeResult> {
   const { businessId, intake, plan, business, soulMd, memoryMd, db } = args;
+
+  // The create-path actor, resolved BEFORE any write: ai_flows.created_by
+  // is a uuid column, so only a real uuid may reach the insert. A missing
+  // id writes null, and a non-uuid id (a caller bug, never a real admin
+  // user id) also writes null instead of failing the insert after the
+  // vault write in step 1 already landed. The update path keeps the raw
+  // id as the text editActor, where any non-empty string is valid.
+  const createdBy =
+    args.appliedBy !== undefined &&
+    args.appliedBy !== null &&
+    UUID_RE.test(args.appliedBy)
+      ? args.appliedBy
+      : null;
 
   // 1. Vault blocks (cap-checked by the caller before the claim).
   await patchBusinessConfig(businessId, { soul_md: soulMd, memory_md: memoryMd }, db);
@@ -232,7 +252,10 @@ async function performApplyWrites(args: {
         name: plan.flow.name,
         enabled: false,
         definition: plan.flow.definition,
-        createdBy: args.appliedBy ?? "white_glove"
+        // Null or a real uuid only: created_by is a uuid column, so the
+        // 'white_glove' fallback the old code wrote here was rejected by
+        // Postgres after the vault write in step 1 already landed.
+        createdBy
       },
       db
     );

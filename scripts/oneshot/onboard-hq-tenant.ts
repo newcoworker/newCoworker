@@ -40,6 +40,9 @@
  *      box is hard-refused, adopt-only.
  *   7. Seed HQ's own identity and append the HQ demo-line appendix to HQ's
  *      own memory.md (idempotent: skipped when already present).
+ *   8. Push the vault to the VPS (syncVaultToVps) so the step-7 writes,
+ *      which land after provisioning deployed, actually reach the live demo
+ *      line. Fail loudly on !ok: the run is INCOMPLETE, not ledgered as done.
  *
  * The apply flow lives in `runOnboardHqTenant` with its collaborators
  * injected, so the ordering above is testable without touching prod data:
@@ -63,6 +66,7 @@ import type {
 } from "../../src/lib/db/telnyx-routes.ts";
 import type { orchestrateProvisioning } from "../../src/lib/provisioning/orchestrate.ts";
 import type { recordOneshotApplied } from "./_ledger.ts";
+import type { syncVaultToVps } from "../../src/lib/vps/sync-vault.ts";
 
 export const HQ_BUSINESS_ID = "8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d";
 const HQ_NAME = "New Coworker (HQ, internal)";
@@ -118,6 +122,13 @@ export type OnboardHqTenantDeps = {
   upsertBusinessTelnyxSettings: typeof upsertBusinessTelnyxSettings;
   upsertTelnyxVoiceRoute: typeof upsertTelnyxVoiceRoute;
   orchestrateProvisioning: typeof orchestrateProvisioning;
+  /**
+   * Push the vault to the tenant box after step 7. The identity seed and
+   * demo appendix are written after provisioning deployed, so without this
+   * sync they only change business_configs in the DB and never reach the
+   * VPS. Injected so the test harness still works.
+   */
+  syncVaultToVps: typeof syncVaultToVps;
   recordOneshotApplied: typeof recordOneshotApplied;
   scriptPath: string;
 };
@@ -146,6 +157,7 @@ export async function runOnboardHqTenant(deps: OnboardHqTenantDeps): Promise<voi
     upsertBusinessTelnyxSettings,
     upsertTelnyxVoiceRoute,
     orchestrateProvisioning,
+    syncVaultToVps,
     recordOneshotApplied,
     scriptPath
   } = deps;
@@ -323,6 +335,22 @@ export async function runOnboardHqTenant(deps: OnboardHqTenantDeps): Promise<voi
     }
   }
 
+  // ---------------------------------------------------------------- 8. vault sync to the VPS
+  // Step 7 writes identity and the demo appendix AFTER provisioning
+  // deployed, so the deploy did not carry them: they only changed
+  // business_configs in the DB. Push the vault to the box now, like
+  // apply-kyp-intake does, and fail loudly on !ok so a run that never
+  // reached the live demo line is INCOMPLETE, not ledgered as done.
+  const sync = await syncVaultToVps(HQ_BUSINESS_ID);
+  if (!sync.ok) {
+    throw new Error(
+      `[oneshot] vault sync to the VPS failed (${sync.reason}${sync.detail ? `: ${sync.detail}` : ""}); ` +
+        "the HQ identity and demo appendix are written centrally but the live demo line never got them, " +
+        "re-run this script (or any vault-touching save) once the box is reachable."
+    );
+  }
+  console.log("[oneshot] vault synced to the VPS");
+
   await recordOneshotApplied(db, {
     scriptPath,
     businessId: HQ_BUSINESS_ID,
@@ -365,6 +393,7 @@ async function main(): Promise<void> {
     await import("../../src/lib/db/telnyx-routes.ts");
   const { recordOneshotApplied } = await import("./_ledger.ts");
   const { orchestrateProvisioning } = await import("../../src/lib/provisioning/orchestrate.ts");
+  const { syncVaultToVps } = await import("../../src/lib/vps/sync-vault.ts");
 
   const db = await createSupabaseServiceClient();
 
@@ -442,6 +471,7 @@ async function main(): Promise<void> {
     upsertBusinessTelnyxSettings,
     upsertTelnyxVoiceRoute,
     orchestrateProvisioning,
+    syncVaultToVps,
     recordOneshotApplied,
     scriptPath: process.argv[1] ?? "onboard-hq-tenant.ts"
   });

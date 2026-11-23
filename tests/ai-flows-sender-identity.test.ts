@@ -157,6 +157,21 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
+  it("skips an owner-facing sms alert", () => {
+    // Bugbot PRRT_kwDOOKLE_c66we8-: an owner-alert SMS is an internal note
+    // and usually has no business name, so it must not earn the sender
+    // warning, or the dashboard keeps the editor open on a flow that
+    // mixes identified customer texts with owner alerts.
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([
+          SMS("s1", "New lead came in.", { ownerFacing: true, to: undefined })
+        ]),
+        { businessName: "Acme Dental" }
+      )
+    ).toEqual([]);
+  });
+
   it("warns on a sms addressed through a customer contact ref", () => {
     // A toRef with source "contact" is a saved CRM contact, a customer,
     // not a teammate, so the warning still applies.

@@ -11,6 +11,7 @@ import {
 } from "../scripts/oneshot/onboard-hq-tenant";
 import type { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 import type { BusinessTelnyxSettingsRow } from "@/lib/db/telnyx-routes";
+import type { VaultSyncResult } from "@/lib/vps/sync-vault";
 
 /**
  * The fresh-tenant ordering bug, replayed against a fake config store.
@@ -209,6 +210,7 @@ describe("runOnboardHqTenant: fresh run with no config row", () => {
       upsertBusinessTelnyxSettings: vi.fn(async () => ({})),
       upsertTelnyxVoiceRoute: vi.fn(async () => ({})),
       orchestrateProvisioning: fakeProvisioning(fakeDb),
+      syncVaultToVps: vi.fn(async () => ({ ok: true })),
       recordOneshotApplied,
       scriptPath: "onboard-hq-tenant.ts",
       ...over
@@ -310,5 +312,34 @@ describe("runOnboardHqTenant: fresh run with no config row", () => {
     await expect(
       runOnboardHqTenant(buildDeps(fakeDb, { flowTestTelnyx: null }))
     ).rejects.toThrow("flow-test Telnyx settings incomplete");
+  });
+
+  it("pushes the vault to the VPS after step 7, once, with the HQ business id", async () => {
+    // Lupe PRRT_kwDOOKLE_c66wgp3: the identity seed and demo appendix run
+    // in step 7, after orchestrateProvisioning deployed, so without a
+    // sync the live HQ demo line keeps the generic template identity and
+    // a memory without the demo appendix until some unrelated
+    // vault-touching save happens.
+    const fakeDb = createFakeDb();
+    const deps = buildDeps(fakeDb);
+    await runOnboardHqTenant(deps);
+
+    expect(deps.syncVaultToVps).toHaveBeenCalledTimes(1);
+    expect(deps.syncVaultToVps).toHaveBeenCalledWith(HQ_BUSINESS_ID);
+    expect(fakeDb.ledger).toHaveLength(1);
+  });
+
+  it("fails loudly when the vault sync fails, and records no ledger row", async () => {
+    // Like apply-kyp-intake: a failed box re-seed is INCOMPLETE, not
+    // applied. The ledger must not mark the onboarding done when the
+    // live line never got the HQ identity and demo appendix.
+    const fakeDb = createFakeDb();
+    const deps = buildDeps(fakeDb, {
+      syncVaultToVps: vi.fn(
+        async (): Promise<VaultSyncResult> => ({ ok: false, reason: "no_ssh_key" })
+      )
+    });
+    await expect(runOnboardHqTenant(deps)).rejects.toThrow(/vault sync/i);
+    expect(fakeDb.ledger).toHaveLength(0);
   });
 });

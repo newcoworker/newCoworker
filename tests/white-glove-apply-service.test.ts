@@ -199,8 +199,10 @@ describe("applyWhiteGloveIntake", () => {
         businessId: BIZ_ID,
         name: INTAKE_FOLLOW_UP_FLOW_NAME,
         enabled: false,
-        // The create stamps who applied it, so the flow row names its author.
-        createdBy: "white_glove"
+        // No appliedBy on a first apply: created_by is a uuid column, so
+        // it is null, never the 'white_glove' string Postgres would reject
+        // after the vault write already landed (Bugbot PRRT_kwDOOKLE_c66we82).
+        createdBy: null
       }),
       expect.anything()
     );
@@ -283,6 +285,35 @@ describe("applyWhiteGloveIntake", () => {
     });
     expect(updateAiFlow).toHaveBeenCalledWith(
       expect.objectContaining({ editSource: "white_glove", editActor: "admin-1" }),
+      expect.anything()
+    );
+  });
+
+  it("a non-uuid appliedBy is coerced to null on create so the insert cannot fail", async () => {
+    // Bugbot PRRT_kwDOOKLE_c66we82: ai_flows.created_by is a uuid column.
+    // A caller id that is not a uuid must never reach the insert, the
+    // vault write in step 1 has already landed by then. The update path
+    // keeps the raw id as the text editActor (see the test above).
+    await applyWhiteGloveIntake({
+      intakeId: INTAKE_ID,
+      businessId: BIZ_ID,
+      appliedBy: "admin-1"
+    });
+    expect(createAiFlow).toHaveBeenCalledWith(
+      expect.objectContaining({ createdBy: null }),
+      expect.anything()
+    );
+  });
+
+  it("a real uuid appliedBy is stamped as created_by on first apply", async () => {
+    const adminUuid = "11111111-2222-4333-8444-555555555555";
+    await applyWhiteGloveIntake({
+      intakeId: INTAKE_ID,
+      businessId: BIZ_ID,
+      appliedBy: adminUuid
+    });
+    expect(createAiFlow).toHaveBeenCalledWith(
+      expect.objectContaining({ createdBy: adminUuid }),
       expect.anything()
     );
   });

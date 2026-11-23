@@ -192,16 +192,21 @@ function hasIdentityVar(text: string): boolean {
 /**
  * A send_sms addressed to a named teammate (or a teammate variable, or an
  * employee ref) is an internal note, not a customer-facing message, so it
- * never earns the warning. A toRef with source "contact" is a saved CRM
- * contact, a customer, so it still warns. send_email has no teammate
- * addressing in the step vocabulary, so every send_email step is treated
- * as customer-facing.
+ * never earns the warning. An owner-facing SMS is the same kind of internal
+ * note: the text goes to the owner (or another internal number the owner
+ * tables do not know), so it usually carries no business name and must not
+ * earn the warning either, or a flow mixing identified customer texts with
+ * owner alerts cannot save-and-close until the internal step is reworded.
+ * A toRef with source "contact" is a saved CRM contact, a customer, so it
+ * still warns. send_email has no teammate addressing in the step vocabulary,
+ * so every send_email step is treated as customer-facing.
  */
 function isTeammateSmsStep(step: Extract<FlowStep, { type: "send_sms" }>): boolean {
   return (
     step.toAgentName !== undefined ||
     step.toAgentNameVar !== undefined ||
-    step.toRef?.source === "employee"
+    step.toRef?.source === "employee" ||
+    step.ownerFacing === true
   );
 }
 
