@@ -13,6 +13,8 @@ import {
   extractPolicyFacts,
   type PolicyFact
 } from "@/lib/knowledge-contradictions/policy";
+import { GeminiEmptyError } from "@/lib/gemini-generate-content";
+import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
 
 const BIZ = "biz-1";
@@ -95,6 +97,46 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(call.thinkingLevel).toBe("low");
   });
 
+  it("labels cancellation, guarantee, and promo facts from the model reply", async () => {
+    process.env.GOOGLE_API_KEY = "test";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "cancellation", statement: "Free cancellation up to 24 hours before", confidence: "high", sourceIndex: 0 },
+          { kind: "guarantee", statement: "Satisfaction guaranteed", confidence: "high", sourceIndex: 0 },
+          { kind: "promo", statement: "20% off first month", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "Free cancellation up to 24 hours before. Satisfaction guaranteed."
+        },
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "20% off first month."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.facts).toHaveLength(3);
+    expect(result.facts.map((f) => f.factLabel)).toEqual([
+      "cancellation policy",
+      "guarantee",
+      "promotion"
+    ]);
+  });
+
   it("fails closed with no API key", async () => {
     const generate = vi.fn();
     const result = await extractPolicyFacts(
@@ -126,6 +168,18 @@ describe("knowledge-contradiction policy extraction", () => {
       { generate }
     );
     expect(result).toEqual({ ok: false, error: "generation_failed" });
+  });
+
+  it("meters an empty model reply before failing closed", async () => {
+    process.env.GOOGLE_API_KEY = "test";
+    const generate = vi.fn().mockRejectedValue(new GeminiEmptyError(null));
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "identity", location: "identity.md", ref: { kind: "identity" }, text: "No refunds." }],
+      { generate }
+    );
+    expect(result).toEqual({ ok: false, error: "generation_failed" });
+    expect(meterGeminiSpendForBusiness).toHaveBeenCalledTimes(1);
   });
 
   it("returns no facts when there are no sources", async () => {

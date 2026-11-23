@@ -352,4 +352,20 @@ describe("get_business_knowledge hold-off (MCP)", () => {
     expect(result.total_chars).toBe(100);
     expect(result).not.toHaveProperty("hold_off_note");
   });
+
+  it("degrades to the unredacted read when the conflicts read throws a non-Error", async () => {
+    vi.mocked(listOpenConflicts).mockRejectedValue("db down");
+    vi.mocked(readBusinessKnowledge).mockResolvedValue({
+      sections: CONFLICT_SECTIONS,
+      total_chars: 100
+    });
+    const result = (await runTool(getBusinessKnowledgeTool, {}, AUTH)) as {
+      sections: { content: string }[];
+      total_chars: number;
+      hold_off_note?: string;
+    };
+    expect(result.sections[0]?.content).toBe("Our weekly rate is $100/week.");
+    expect(result.total_chars).toBe(100);
+    expect(result).not.toHaveProperty("hold_off_note");
+  });
 });

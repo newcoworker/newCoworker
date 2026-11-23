@@ -331,6 +331,32 @@ describe("resolveKnowledgeConflictFromChat: the card's undo", () => {
       message: "Undone. 1 location updated. The conflict is open again."
     });
   });
+
+  it("fails validation when the undo itself fails", async () => {
+    const revert = vi.fn(async () => ({
+      ok: false,
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "That conflict no longer exists."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      { revert: revert as never }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      ok: false,
+      code: "validation",
+      message: "That conflict no longer exists.",
+      edits: []
+    });
+  });
 });
 
 describe("chat resolution through the real resolve path", () => {

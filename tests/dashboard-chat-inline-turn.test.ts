@@ -1810,6 +1810,35 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     }
   });
 
+  it("falls back to the generic line when a conflict confirmation carries no message", async () => {
+    // The core returned ok but no message, so the degraded wrap-up cannot
+    // repeat it verbatim and uses the generic side-effect line instead.
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: []
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("resolve_knowledge_conflict", {
+          conflict_id: "22222222-2222-4222-8222-222222222222",
+          confirmed_value: "$150/week"
+        })
+      )
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({ actionToolGates: { ...ALL_ON, resolve_knowledge_conflict: true } }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain("The conflict was resolved.");
+    }
+  });
+
   it("a successful generate_image is side-effect pinned, the degraded wrap-up keeps the markdown", async () => {
     // The image is stored, metered, and burned a per-conversation slot the
     // moment the core returned ok, a worker rerun would bill again, and a

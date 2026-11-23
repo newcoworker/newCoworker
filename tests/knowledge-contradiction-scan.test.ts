@@ -634,6 +634,20 @@ describe("knowledge-contradiction scan", () => {
     expect(neverStamped).not.toHaveBeenCalled();
   });
 
+  it("round 5: a non-Error stamp failure still reports stamped false", async () => {
+    const dispatch = vi.fn().mockResolvedValue({ ok: true });
+    const markAlerted = vi.fn().mockRejectedValue("mark down");
+    const outcome = await alertConflict(
+      BIZ,
+      { factKey: "price", factLabel: "price", kind: "price", values: [] },
+      "conflict-1",
+      { dispatch, markAlerted } as never
+    );
+    expect(outcome).toEqual({ dispatched: true, stamped: false });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(markAlerted).toHaveBeenCalledTimes(1);
+  });
+
   it("round 5: re-dispatch stops after the cap window", async () => {
     // An open row detected 8 days ago whose alert never landed is
     // past the 7-day window: no re-dispatch, no vault sync.
