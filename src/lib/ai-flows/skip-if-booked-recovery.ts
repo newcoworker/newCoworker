@@ -270,7 +270,7 @@ export function planSkipIfBookedRecovery(args: {
     const booked = alreadyBookedSteps(stepRows);
     if (booked.length === 0) {
       if (wanted) {
-        for (const index of args.stepIndexes ?? []) {
+        for (const index of wanted) {
           skipped.push({ runId: run.id, reason: "step_not_already_booked", stepIndex: index });
         }
       } else {
@@ -279,7 +279,7 @@ export function planSkipIfBookedRecovery(args: {
       return;
     }
     if (wanted) {
-      for (const index of args.stepIndexes ?? []) {
+      for (const index of wanted) {
         if (!booked.some((row) => row.step_index === index)) {
           skipped.push({ runId: run.id, reason: "step_not_already_booked", stepIndex: index });
         }
