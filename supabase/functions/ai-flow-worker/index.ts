@@ -1119,12 +1119,21 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // ref's row once the flattened steps are computed below. A read failure
   // leaves the zone unset and the business zone decides; it never fails the
   // claim.
+  // An extract that finds no number publishes the "none" sentinel (see
+  // sanitizeExtractedPhone) into lead_phone; it names no contact, so it
+  // must not count as a phone key. Otherwise the mid-claim refresh looks
+  // "none" up, finds no row, and clears a zone already loaded from
+  // trigger.from or a toRef contact.
+  const phoneKeyValue = (v: unknown): string => {
+    if (typeof v !== "string") return "";
+    const t = v.trim();
+    return t.toLowerCase() === "none" ? "" : t;
+  };
   const contactPhoneKey = (): string => {
-    const leadPhone = typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "";
-    const groupLead =
-      typeof scope.vars.group_lead_phone === "string" ? scope.vars.group_lead_phone : "";
-    const triggerFrom = typeof scope.trigger.from === "string" ? scope.trigger.from : "";
-    return leadPhone.trim() || groupLead.trim() || triggerFrom.trim();
+    const leadPhone = phoneKeyValue(scope.vars.lead_phone);
+    const groupLead = phoneKeyValue(scope.vars.group_lead_phone);
+    const triggerFrom = phoneKeyValue(scope.trigger.from);
+    return leadPhone || groupLead || triggerFrom;
   };
   // The phone key the recipient clock was loaded for, so the step loop can
   // tell a newly appeared phone from the one the claim started with.
@@ -4126,10 +4135,12 @@ async function runStep(
 /**
  * Zone a "today" reminder is dated in: the step's clock, else the flow
  * window, else the business zone. Undefined when none of those is set, so
- * the day check does not invent UTC.
+ * the day check does not invent UTC. An empty step clock (quiet hours that
+ * resolved to "") falls through to the flow window instead of stopping the
+ * chain: ?? would keep the empty string and skip the window entirely.
  */
 function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
-  const zone = resolveRecipientZone(scope, explicit ?? scope.timeWindow?.timezone ?? null);
+  const zone = resolveRecipientZone(scope, explicit || scope.timeWindow?.timezone || null);
   return zone || undefined;
 }
 

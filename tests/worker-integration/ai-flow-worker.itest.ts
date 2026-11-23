@@ -580,4 +580,113 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     ]);
     expect(await outboundTo(biz)).toEqual([OTHER]);
   });
+
+  it("a sentinel lead_phone does not clear the trigger sender's zone", async () => {
+    const biz = await seedBusiness(db, "IT sentinel phone tz");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    // The claim starts on the trigger sender's Los Angeles clock...
+    await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+    const { data: firstRow, error: firstErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", FIRST)
+      .single();
+    expect(firstErr).toBeNull();
+    const firstId = (firstRow as { id: string }).id;
+    // ...with a flow that texts that same saved contact. No extract step:
+    // lead_phone arrives in vars as the "none" sentinel an extract that
+    // found no number publishes (see sanitizeExtractedPhone).
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: firstId },
+          body: "Hi, following up",
+          quietHours: recipientQuietHours()
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "sms",
+        from: FIRST,
+        windowText: "Hi, I am interested in selling my home. Please call me back."
+      },
+      { lead_phone: "none" }
+    );
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    // The sentinel names no contact, so the mid-claim refresh must not
+    // look it up and clear the sender's Los Angeles clock: the send defers
+    // on that clock instead of going out on the business (New York) clock.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+    expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+  });
+
+  it("an empty quiet-hours zone dates the today check in the flow window", async () => {
+    const biz = await seedBusiness(db, "IT reminder flow window tz");
+    // No business timezone and no contact timezone: quiet hours resolve
+    // to "", so only the flow window can date the reminder.
+    await seedContact(db, biz, LEAD);
+    await seedTelnyx(biz);
+    // The event is 25h out, a different New York day than now, so a
+    // "today" reminder dated in the flow window must be skipped as stale.
+    const eventStart = new Date(Date.now() + 25 * 60 * 60_000).toISOString();
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      timeWindow: { timezone: "America/New_York", start: "00:00", end: "23:59" },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Reminder: your appointment is today at 2pm, don't forget to hop on!",
+          quietHours: { timezone: "recipient", noSendAfter: "21:00", resumeAt: "09:00" }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, { ...TRIGGER, starts_at: eventStart });
+
+    await tickWorker();
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "skipped"]
+    ]);
+    expect((steps[1].result as { skipped?: string }).skipped).toBe("today_on_another_day");
+    expect(await outboundTo(biz)).toEqual([]);
+  });
 });
