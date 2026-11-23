@@ -62,7 +62,8 @@ import {
   contactAliasOrFilter,
   contactKeyEmail,
   emailIlikePattern,
-  isEmailContactKey
+  isEmailContactKey,
+  isEmptyPhoneValue
 } from "../_shared/contact_key.ts";
 import {
   acceptSelfNameRetryValue,
@@ -1119,15 +1120,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // ref's row once the flattened steps are computed below. A read failure
   // leaves the zone unset and the business zone decides; it never fails the
   // claim.
-  // An extract that finds no number publishes the "none" sentinel (see
-  // sanitizeExtractedPhone) into lead_phone; it names no contact, so it
-  // must not count as a phone key. Otherwise the mid-claim refresh looks
-  // "none" up, finds no row, and clears a zone already loaded from
-  // trigger.from or a toRef contact.
+  // An extract that finds no number publishes a no-value spelling (see
+  // sanitizeExtractedPhone and the shared EMPTY_PHONE_VALUES set) into
+  // lead_phone; it names no contact, so it must not count as a phone key.
+  // Otherwise the mid-claim refresh looks "n/a" up, finds no row, and
+  // clears a zone already loaded from trigger.from or a toRef contact.
+  // The same shared set gates every phone-value read, so the worker and
+  // the extractor can never disagree about what "no value" means again.
   const phoneKeyValue = (v: unknown): string => {
     if (typeof v !== "string") return "";
     const t = v.trim();
-    return t.toLowerCase() === "none" ? "" : t;
+    return isEmptyPhoneValue(t) ? "" : t;
   };
   const contactPhoneKey = (): string => {
     const leadPhone = phoneKeyValue(scope.vars.lead_phone);
@@ -5909,11 +5912,11 @@ async function extractTextStep(
  * Treat an absent/blank/"none"-class value as empty, so the email_extract
  * backfill (fillOnlyEmpty) only overwrites vars a prior step couldn't fill.
  * Mirrors how the lead-email branches read "none" from extraction as "no value".
+ * The set is the shared EMPTY_PHONE_VALUES: one spelling list for every
+ * "no value" read in the worker and the engine.
  */
 function isEmptyVarValue(v: unknown): boolean {
-  if (typeof v !== "string") return true;
-  const t = v.trim().toLowerCase();
-  return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
+  return isEmptyPhoneValue(v);
 }
 
 /**

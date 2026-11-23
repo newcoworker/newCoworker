@@ -644,6 +644,71 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(await outboundTo(biz)).toEqual([]);
   });
 
+  it("other no-value spellings ('n/a', 'unknown') do not clear the trigger sender's zone", async () => {
+    // #2262 r5 item 1: phoneKeyValue used to drop only "none", so a
+    // lead_phone of "n/a" or "unknown" counted as a phone key, looked up
+    // no contact row, and cleared the sender's Los Angeles clock. Same
+    // setup as the "none" test above, one run per spelling.
+    for (const sentinel of ["n/a", "unknown"]) {
+      const biz = await seedBusiness(db, `IT sentinel phone tz ${sentinel}`);
+      const { error: bizErr } = await db
+        .from("businesses")
+        .update({ timezone: "America/New_York" })
+        .eq("id", biz);
+      expect(bizErr).toBeNull();
+      await seedTelnyx(biz);
+      await seedContact(db, biz, FIRST, { timezone: "America/Los_Angeles" });
+      const { data: firstRow, error: firstErr } = await db
+        .from("contacts")
+        .select("id")
+        .eq("business_id", biz)
+        .eq("customer_e164", FIRST)
+        .single();
+      expect(firstErr).toBeNull();
+      const firstId = (firstRow as { id: string }).id;
+      const def = {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        options: { suppressDefaultReply: false },
+        steps: [
+          {
+            id: "text",
+            type: "send_sms",
+            toRef: { source: "contact", id: firstId },
+            body: "Hi, following up",
+            quietHours: recipientQuietHours()
+          }
+        ]
+      };
+      parseAiFlowDefinition(def);
+      const flowId = await createFlow(db, biz, def);
+      const runId = await enqueueRun(
+        db,
+        flowId,
+        biz,
+        {
+          channel: "sms",
+          from: FIRST,
+          windowText: "Hi, I am interested in selling my home. Please call me back."
+        },
+        { lead_phone: sentinel }
+      );
+
+      await settleRun(runId);
+
+      const run = await getRun(db, runId);
+      // The sentinel names no contact, so the mid-claim refresh must not
+      // look it up and clear the sender's Los Angeles clock: the send
+      // defers on that clock instead of going out on the business clock.
+      expect(run.status).toBe("queued");
+      expect(run.earliest_claim_at).not.toBeNull();
+      const steps = await getSteps(db, runId);
+      expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+      expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+      expect(await outboundTo(biz)).toEqual([]);
+    }
+  });
+
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
     // No business timezone and no contact timezone: quiet hours resolve

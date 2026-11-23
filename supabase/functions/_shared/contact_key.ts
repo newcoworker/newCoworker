@@ -158,6 +158,30 @@ export function isDialableContactKey(key: string | null | undefined): boolean {
 }
 
 /**
+ * Spellings the extractors use for "no phone value", passed through
+ * untouched by sanitizeExtractedPhone and treated as "no key" everywhere
+ * else a phone value is read. One set, shared, so the worker's phone-key
+ * read and the engine's extractor can never drift apart again: #2262 r5
+ * item 1. The worker used to drop only "none" here, so "n/a", "na",
+ * "null", and "unknown" counted as a phone key, looked up no contact row,
+ * and cleared a zone already loaded from trigger.from or a toRef contact.
+ */
+export const EMPTY_PHONE_VALUES: ReadonlySet<string> = new Set([
+  "",
+  "none",
+  "n/a",
+  "na",
+  "null",
+  "unknown"
+]);
+
+/** True when the value is one of the extractors' "no phone value" spellings. */
+export function isEmptyPhoneValue(value: unknown): boolean {
+  if (typeof value !== "string") return true;
+  return EMPTY_PHONE_VALUES.has(value.trim().toLowerCase());
+}
+
+/**
  * How to show the key to a human: the bare address for an email contact, the
  * key itself otherwise. Callers still prefer `display_name` when one is set;
  * this is the fallback that used to be the raw column value.

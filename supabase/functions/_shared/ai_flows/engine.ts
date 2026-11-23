@@ -14,7 +14,7 @@ import {
   US_SPELLING_PROMPT_LINE_EXTRACTION
 } from "../sms_prompt_lines.ts";
 import { AI_FLOW_DEFINITION_VERSION } from "./types.ts";
-import { emailContactKey } from "../contact_key.ts";
+import { emailContactKey, isEmptyPhoneValue } from "../contact_key.ts";
 import {
   applyCoupleOfHours,
   reminderScopeForTemplate
@@ -554,9 +554,6 @@ export function extractLabeledPhones(text: string, opts?: PhoneExtractionOpts): 
   return out;
 }
 
-/** Values the extractors use for "no value", passed through untouched. */
-const EMPTY_PHONE_VALUES = new Set(["", "none", "n/a", "na", "null", "unknown"]);
-
 /**
  * Validate an extracted phone-typed field against the SOURCE text it was
  * extracted from, so an undialable value never reaches a send step.
@@ -591,7 +588,9 @@ export function sanitizeExtractedPhone(
   opts?: PhoneExtractionOpts
 ): string {
   const trimmed = value.trim();
-  if (EMPTY_PHONE_VALUES.has(trimmed.toLowerCase())) return trimmed;
+  // The extractors' own no-value spellings pass through untouched (the
+  // shared set in contact_key.ts, so the worker's phone-key read agrees).
+  if (isEmptyPhoneValue(trimmed)) return trimmed;
 
   const digits = trimmed.replace(/[^\d]/g, "");
 

@@ -18,6 +18,7 @@ import { describe, expect, it } from "vitest";
 import {
   EMAIL_CONTACT_KEY_PREFIX,
   emailIlikePattern,
+  isEmptyPhoneValue,
   isFilterSafeEmail,
   classifyContactKey,
   contactAliasOrFilter,
@@ -167,6 +168,45 @@ describe("isDialableContactKey", () => {
     expect(isDialableContactKey(SHORT_CODE)).toBe(false);
     expect(isDialableContactKey(EMAIL_KEY)).toBe(false);
     expect(isDialableContactKey(null)).toBe(false);
+  });
+});
+
+describe("isEmptyPhoneValue", () => {
+  it("folds every extractor no-value spelling to empty", () => {
+    // #2262 r5 item 1: phoneKeyValue used to drop only "none", so "n/a"
+    // and "unknown" counted as a phone key, looked up no contact row, and
+    // cleared a zone already loaded from trigger.from or a toRef contact.
+    for (const v of [
+      "",
+      "   ",
+      "none",
+      "None",
+      "N/A",
+      "n/a",
+      "na",
+      "NA",
+      "null",
+      "NULL",
+      "unknown",
+      "Unknown",
+      "  none  "
+    ]) {
+      expect(isEmptyPhoneValue(v)).toBe(true);
+    }
+  });
+
+  it("keeps real keys and junk alike as non-empty", () => {
+    expect(isEmptyPhoneValue(PHONE)).toBe(false);
+    expect(isEmptyPhoneValue(SHORT_CODE)).toBe(false);
+    expect(isEmptyPhoneValue(EMAIL_KEY)).toBe(false);
+    expect(isEmptyPhoneValue("5551234567")).toBe(false);
+    expect(isEmptyPhoneValue("call me maybe")).toBe(false);
+  });
+
+  it("treats a non-string as empty", () => {
+    expect(isEmptyPhoneValue(null)).toBe(true);
+    expect(isEmptyPhoneValue(undefined)).toBe(true);
+    expect(isEmptyPhoneValue(0)).toBe(true);
   });
 });
 

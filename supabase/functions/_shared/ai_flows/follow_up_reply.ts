@@ -25,6 +25,7 @@
  * Pure and dependency-free (bar the shared name normalizer) so vitest can pin
  * it without booting Deno.
  */
+import { isEmptyPhoneValue } from "../contact_key.ts";
 import { extractPhones, normalizeNanpToE164 } from "./engine.ts";
 import { normalizeLeadName } from "./offer_identity.ts";
 import { zonedClock } from "./quiet_hours.ts";
@@ -819,18 +820,18 @@ export function planFollowUpForRun(args: {
 /**
  * A flow var as text, with the flows' own "absent" spellings folded to "".
  *
- * Extraction steps write the literal string "none" (and occasionally "unknown"
- * or "n/a") when they find nothing, so a raw truthiness check would read
- * `lead_phone: "none"` as "we have their number" and skip a lead we can
- * genuinely help. Same trap the phone-named-field rule exists for.
+ * Extraction steps write the literal string "none" (and occasionally
+ * "unknown", "n/a", "na", or "null") when they find nothing, so a raw
+ * truthiness check would read `lead_phone: "none"` as "we have their
+ * number" and skip a lead we can genuinely help. Same trap the
+ * phone-named-field rule exists for. The spellings are the shared
+ * EMPTY_PHONE_VALUES set, so this can never drift from the extractor
+ * again.
  */
 function flowVarText(value: unknown): string {
   if (typeof value !== "string") return "";
   const t = value.trim();
-  if (!t) return "";
-  const lowered = t.toLowerCase();
-  if (lowered === "none" || lowered === "unknown" || lowered === "n/a") return "";
-  return t;
+  return isEmptyPhoneValue(t) ? "" : t;
 }
 
 export type FollowUpRunMatch =
