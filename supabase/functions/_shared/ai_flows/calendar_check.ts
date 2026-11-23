@@ -11,6 +11,7 @@
  * vars when those are empty. A holiday-list flow that extracted
  * subscriber_phone still gets seen by the gate's later refresh.
  */
+import { isEmptyPhoneValue } from "../contact_key.ts";
 import { isPlaceholderLeadName } from "./engine.ts";
 
 /** ISO timestamp of the last pre-send booking answer. */
@@ -21,8 +22,14 @@ export const BOOKING_PRECHECK_BOOKED_VAR = "__booking_precheck_booked";
 export const CALENDAR_CHECK_YES = "yes";
 export const CALENDAR_CHECK_NO = "no";
 
+/**
+ * A lead field holding no value: blank, a non-string, or one of the
+ * extractors' no-value spellings (the shared EMPTY_PHONE_VALUES set, so a
+ * lead_phone of "n/a" no longer blocks a real phone from the calendar
+ * check the way "none" already did not).
+ */
 function blank(value: unknown): boolean {
-  return typeof value !== "string" || value.trim().length === 0 || value.trim().toLowerCase() === "none";
+  return isEmptyPhoneValue(value);
 }
 
 export function applyCalendarCheckResult(

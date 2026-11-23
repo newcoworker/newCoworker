@@ -1078,6 +1078,13 @@ const nonBranchStepMembers = [
     body: z.string().min(1).max(1600),
     quietHours: sendSmsQuietHoursSchema.optional(),
     /**
+     * business_locations row this send belongs to (e.g. the clinic the
+     * lead booked at). Its zone sits between the contact and the business
+     * when quiet hours resolve; absent means no location clock. No
+     * contacts.location_id column is implied by this field.
+     */
+    locationId: z.string().uuid().optional(),
+    /**
      * Reply into the inbound group MMS thread: the worker sends ONE group MMS
      * to every trigger participant except our own business number, ignoring
      * `to`. Only meaningful for SMS-triggered flows where the inbound was a
@@ -1671,6 +1678,11 @@ const nonBranchStepMembers = [
      */
     callWindow: callWindowSchema.optional(),
     /**
+     * business_locations row this call belongs to. Its zone sits between
+     * the contact and the business when the call window resolves.
+     */
+    locationId: z.string().uuid().optional(),
+    /**
      * How long to hold the run parked waiting for this call's outcome, in
      * minutes. Only the LOST-WEBHOOK backstop is being tuned here: a call that
      * ends normally resumes the run on hangup, and a transferred one resumes
@@ -1873,6 +1885,11 @@ const nonBranchStepMembers = [
      */
     teamTagTemplate: z.string().min(1).max(200).optional(),
     offerWindow: routeOfferWindowSchema.optional(),
+    /**
+     * business_locations row this offer belongs to. Its zone sits between
+     * the team member and the business when the offer window resolves.
+     */
+    locationId: z.string().uuid().optional(),
     attachScreenshot: z.boolean().optional(),
     // Offer reply digits are universal, not per-flow options: "1" claims (live
     // or late; "1, <eta>" adds a timeframe), "2" passes ("2, <reason>" adds
@@ -2389,6 +2406,16 @@ export const aiFlowDefinitionSchema = z.object({
       // GHL "allow re-entry": explicitly false blocks enrolling a contact
       // who already has a run of this flow. Default (undefined) = allowed.
       allowReentry: z.boolean().optional(),
+      /**
+       * Booking precheck opt-out: when EXPLICITLY false, the worker skips
+       * the pre-send booking check entirely for this flow, no precheck
+       * call, no jump to the appointment_booked goal, no already_booked
+       * skip. Default (undefined/true) = the check runs, today's behavior.
+       * Set false for flows whose audience is already booked on purpose,
+       * a Black Friday send to current clients, where the booking is the
+       * reason they are in the flow, not a reason to skip them.
+       */
+      skipIfBooked: z.boolean().optional(),
       // Post-extraction lead dedupe: when true, a run whose extracted lead
       // identity (vars.lead_phone / vars.lead_email, contact-expanded) plus
       // property (vars.lead_address, when both runs have one) matches an
@@ -4091,6 +4118,10 @@ export function salvageFlowDefinition(candidate: unknown): SalvagedFlow | null {
             (raw.options as Record<string, unknown>).captureStepScreenshots === true || undefined,
           starAlerts:
             (raw.options as Record<string, unknown>).starAlerts === true || undefined,
+          skipIfBooked:
+            (raw.options as Record<string, unknown>).skipIfBooked === false
+              ? false
+              : undefined,
           // An owner's digest preference has to survive a repair. Salvage runs
           // on an EDIT of a live flow too, so dropping it here would silently
           // un-mute a flow the owner muted, and the next daily summary would be

@@ -1207,6 +1207,12 @@ export function AiFlowView({
           Each contact goes through this flow at most once (re-entry is off).
         </p>
       )}
+      {definition.options?.skipIfBooked === false && (
+        <p className="text-xs text-parchment/50">
+          Still messages contacts who already have an appointment booked
+          (skip-if-booked is off).
+        </p>
+      )}
       {definition.options?.starAlerts && (
         <p className="text-xs text-parchment/50">
           Frames this flow&apos;s alert texts (missed or answered transfer, AI intake

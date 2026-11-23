@@ -292,6 +292,7 @@ src/lib/ai-flows/scrub.ts :: OWNER_EMAIL_PLACEHOLDER
 src/lib/ai-flows/scrub.ts :: OWNER_PHONE_PLACEHOLDER
 src/lib/ai-flows/scrub.ts :: REVIEW_STARTER_TEMPLATE_KEY
 src/lib/ai-flows/scrub.ts :: hasUnresolvedPlaceholders
+src/lib/ai-flows/sender-identity.ts :: findSenderIdentityWarnings
 src/lib/ai-flows/templates.ts :: FACEBOOK_COMMENT_SOURCE
 src/lib/ai-flows/templates.ts :: INSTAGRAM_COMMENT_SOURCE
 src/lib/ai-flows/templates.ts :: META_LEAD_ADS_SOURCE
@@ -618,6 +619,7 @@ src/lib/campaigns/send.ts :: marketingUnsubscribeToken
 src/lib/cloudflare/tunnel.ts :: CloudflareTunnelConfig
 src/lib/cloudflare/tunnel.ts :: ProvisionedTunnel
 src/lib/cloudflare/tunnel.ts :: createCloudflareTunnelProvisioner
+src/lib/compliance/fha.ts :: findFairHousingLanguage
 src/lib/compliance/fha.ts :: hasFhaRisk
 src/lib/compliance/fha.ts :: isFhaBusinessType
 src/lib/compliance/module.ts :: COMPLIANCE_MODULE_END

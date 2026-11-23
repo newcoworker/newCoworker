@@ -539,3 +539,35 @@ describe("matchVoiceFlowByCaller", () => {
     expect(hit?.id).toBe("contact-flow");
   });
 });
+
+describe("resolveContactRef timezone", () => {
+  it("carries the contact's stored zone", async () => {
+    const { db } = stubDb({
+      contacts: {
+        data: { display_name: "Pat Lee", customer_e164: "+16025550000", timezone: "America/Chicago" },
+        error: null
+      }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
+    expect(hit).toEqual({ name: "Pat Lee", phone: "+16025550000", timezone: "America/Chicago" });
+  });
+
+  it("carries the teammate's stored zone", async () => {
+    const { db } = stubDb({
+      ai_flow_team_members: {
+        data: { name: "Dave", phone_e164: "+16025551234", timezone: "America/Phoenix" },
+        error: null
+      }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
+    expect(hit).toEqual({ name: "Dave", phone: "+16025551234", timezone: "America/Phoenix" });
+  });
+
+  it("omits the zone when the row has none", async () => {
+    const { db } = stubDb({
+      contacts: { data: { display_name: "Pat Lee", customer_e164: "+16025550000" }, error: null }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
+    expect(hit).toEqual({ name: "Pat Lee", phone: "+16025550000" });
+  });
+});

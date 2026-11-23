@@ -67,9 +67,9 @@ again.
 ## Cloud Agent PRs merge themselves
 
 `.github/workflows/cursor-automerge.yml` squash-merges a ready (non-draft)
-PR whose head branch starts with a prefix in `AUTOMERGE_BRANCH_PREFIXES`
-(`cursor/` and `muse/` today, in `.github/scripts/cursor-automerge.sh`)
-when this policy is satisfied, including lupe SUCCESS.
+PR on a head branch in this same repo (any branch name; the same-repo gate
+in `.github/scripts/cursor-automerge.sh`) when this policy is satisfied,
+including lupe SUCCESS.
 Bugbot SUCCESS is not a substitute (the ruleset omits Bugbot so
 Dependabot is not deadlocked). A pull request whose base is not the
 default branch is skipped until it targets that branch. Cloud

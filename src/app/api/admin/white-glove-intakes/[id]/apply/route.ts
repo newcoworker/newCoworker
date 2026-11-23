@@ -27,7 +27,7 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireAdmin();
+    const admin = await requireAdmin();
     const { id } = await params;
     const intakeId = idSchema.parse(id);
     const body = bodySchema.parse(await request.json());
@@ -35,7 +35,8 @@ export async function POST(
     try {
       const result = await applyWhiteGloveIntake({
         intakeId,
-        businessId: body.businessId
+        businessId: body.businessId,
+        appliedBy: admin.userId
       });
 
       // Post-response re-seed: the vault write landed in Supabase; this

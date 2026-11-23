@@ -171,3 +171,30 @@ export async function consumePendingEdit(
       "That change was staged too long ago and expired without being applied. Describe it again to get a fresh summary."
   };
 }
+
+/**
+ * Release a claim on a staged edit so its token can be retried.
+ *
+ * Called only when the write the claim guarded failed, so nothing landed:
+ * a failed apply must not burn a single-use token on a change that never
+ * happened. The claim is held for the whole write, so two confirms of the
+ * same token still cannot both apply it; restoring after a failure does not
+ * open a double apply, it only lets the owner retry a write that threw.
+ * A retry still goes through consumePendingEdit, so an expired token still
+ * reports expired rather than applying stale bytes.
+ */
+export async function restorePendingEdit(
+  businessId: string,
+  token: string,
+  opts: { client?: SupabaseClient } = {}
+): Promise<boolean> {
+  const db = await resolveDb(opts.client);
+  const { data, error } = await db
+    .from("ai_flow_pending_edits")
+    .update({ consumed_at: null })
+    .eq("business_id", businessId)
+    .eq("token", token)
+    .select("id");
+  if (error) throw new Error(`restorePendingEdit: ${error.message}`);
+  return (data ?? []).length === 1;
+}

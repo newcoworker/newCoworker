@@ -338,7 +338,11 @@ export type StepCondition = {
  * overnight AND still gets the morning text.
  */
 export type SendSmsQuietHours = {
-  /** IANA zone, e.g. "America/Phoenix". */
+  /**
+   * IANA zone, e.g. "America/Phoenix". Blank or "recipient" resolves at run
+   * time against the recipient clock (contact, then location, then business);
+   * see resolveTimezone in _shared/timezone.ts.
+   */
   timezone: string;
   /** Last sendable local time, 24h "HH:MM" (e.g. "22:00"). */
   noSendAfter: string;
@@ -360,6 +364,11 @@ export type SendSmsQuietHours = {
  * resolved deadline via `{{offer.deadline}}`.
  */
 export type RouteOfferWindow = {
+  /**
+   * IANA zone, e.g. "America/Phoenix". Blank or "recipient" resolves at run
+   * time against the staff clock (team member, then location, then business);
+   * see resolveTimezone in _shared/timezone.ts.
+   */
   timezone: string;
   /** Window start, 24h "HH:MM" (e.g. "21:00"). */
   quietStart: string;
@@ -392,7 +401,11 @@ export type BranchArm = {
  * to send_sms quiet hours, which still apply on top per step).
  */
 export type FlowTimeWindow = {
-  /** IANA zone the window is defined in. */
+  /**
+   * IANA zone the window is defined in. Blank or "recipient" resolves at run
+   * time against the recipient clock (contact, then location, then business);
+   * see resolveTimezone in _shared/timezone.ts.
+   */
   timezone: string;
   /** Window opens, 24h "HH:MM" (e.g. "09:00"). */
   start: string;
@@ -489,6 +502,11 @@ export type GoalEvent = {
  * keeps the conservative behavior.
  */
 export type CallWindow = {
+  /**
+   * IANA zone, e.g. "America/Phoenix". Blank or "recipient" resolves at run
+   * time against the recipient clock (contact, then location, then business);
+   * see resolveTimezone in _shared/timezone.ts.
+   */
   timezone: string;
   start: string;
   end: string;
@@ -662,6 +680,13 @@ export type FlowStep =
       body: string;
       /** Lead-contact quiet hours; see SendSmsQuietHours. */
       quietHours?: SendSmsQuietHours;
+      /**
+       * business_locations row this send belongs to (e.g. the clinic the
+       * lead booked at). Its zone sits between the contact and the business
+       * when quiet hours resolve; absent means no location clock. No
+       * contacts.location_id column is implied by this field.
+       */
+      locationId?: string;
       /**
        * Reply into the inbound group MMS thread: the worker sends ONE group MMS
        * to every trigger participant except our own business number, ignoring
@@ -1079,6 +1104,11 @@ export type FlowStep =
       /** After-hours claim-deadline extension; see RouteOfferWindow. */
       offerWindow?: RouteOfferWindow;
       /**
+       * business_locations row this offer belongs to. Its zone sits between
+       * the team member and the business when the offer window resolves.
+       */
+      locationId?: string;
+      /**
        * Attach the screenshot captured by an earlier `browse_extract` with
        * `screenshot: true` to each agent offer as MMS media. Silently offers
        * without media when no screenshot was captured.
@@ -1434,6 +1464,11 @@ export type FlowStep =
       type: "sleep";
       minutes?: number;
       untilTime?: string;
+      /**
+       * Zone the untilTime wall clock is read in. Blank or "recipient"
+       * resolves at run time against the recipient clock (contact, then
+       * location, then business); see resolveTimezone in _shared/timezone.ts.
+       */
       timezone?: string;
       untilDateTemplate?: string;
       relativeToTemplate?: string;
@@ -1622,6 +1657,11 @@ export type FlowStep =
       captureFields?: string[];
       /** Per-step calling window (see CallWindow). Absent = dial any time. */
       callWindow?: CallWindow;
+      /**
+       * business_locations row this call belongs to. Its zone sits between
+       * the contact and the business when the call window resolves.
+       */
+      locationId?: string;
       /**
        * Minutes to hold the run parked waiting for this call's outcome. Tunes
        * only the LOST-WEBHOOK backstop: a normal hangup resumes the run right
@@ -1881,6 +1921,15 @@ export type AiFlowOptions = {
    * allowed, today's behavior.
    */
   allowReentry?: boolean;
+  /**
+   * Booking precheck opt-out: when EXPLICITLY false, the worker skips the
+   * pre-send booking check for this flow entirely, no precheck call, no
+   * jump to the appointment_booked goal, no already_booked skip. Default
+   * (undefined/true) = the check runs, today's behavior. For flows whose
+   * audience is already booked on purpose, a Black Friday send to current
+   * clients, where the booking is the reason they are in the flow.
+   */
+  skipIfBooked?: boolean;
   /**
    * Post-extraction lead dedupe: when true, the worker cancels a run before
    * its FIRST communication step if the extracted lead identity

@@ -27,6 +27,19 @@ import {
   BOOKING_PRECHECK_STAMP_VAR
 } from "../_shared/ai_flows/calendar_check.ts";
 import {
+  ALREADY_BOOKED_SKIP,
+  bookingPrecheckAppliesForRun,
+  isPreSendDeferReason,
+  parseRecoveryStepIds,
+  parseRecoveryStepIndexes,
+  RECOVERY_NOT_INCLUDED_SKIP,
+  SKIP_IF_BOOKED_RECOVERY_FOR_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR,
+  SKIP_IF_BOOKED_RECOVERY_STEPS_VAR,
+  SKIP_IF_BOOKED_RECOVERY_VAR
+} from "../_shared/ai_flows/skip_if_booked.ts";
+import { resolveSmsSender } from "../_shared/ai_flows/sender_identity.ts";
+import {
   applyBookingPrecheckHoldVars,
   bookingPrecheckHoldState,
   bookingPrecheckReadFromFetch,
@@ -62,7 +75,8 @@ import {
   contactAliasOrFilter,
   contactKeyEmail,
   emailIlikePattern,
-  isEmailContactKey
+  isEmailContactKey,
+  isEmptyPhoneValue
 } from "../_shared/contact_key.ts";
 import {
   acceptSelfNameRetryValue,
@@ -170,6 +184,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
 } from "../_shared/ai_flows/steps.ts";
@@ -734,6 +749,26 @@ type Scope = {
    * business row has no zone. Never fall back to UTC for that check.
    */
   businessTimezone?: string;
+  /**
+   * IANA zone from the run contact's contacts row, loaded once per claim
+   * (trigger sender / lead phone / contact ref). The recipient clock: quiet
+   * hours, call windows, and flow windows resolve contact first, then the
+   * step location, then the business. Unset when the contact has no zone.
+   * Derived only; buildContext omits it.
+   */
+  contactTimezone?: string;
+  /**
+   * IANA zone from the CURRENT step's business_locations row (step.locationId),
+   * loaded per step in runStep and cached below. Cleared for steps without a
+   * location so one step's clock never leaks into the next. Derived only;
+   * buildContext omits it.
+   */
+  locationTimezone?: string;
+  /**
+   * Per-claim memo for business_locations timezone reads, keyed by location
+   * id. Never persisted (buildContext keeps vars/trigger only).
+   */
+  locationTimezoneCache?: Map<string, string | null>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -850,6 +885,166 @@ serve(async (req: Request): Promise<Response> => {
   return json({ ok: true, processed });
 });
 
+/**
+ * Free a recovery run's idempotency claim so a later re-apply can retry
+ * the step: returns a deep copy of the run context with the four recovery
+ * marker vars deleted. The caller also passes dedupe_key null to the
+ * updateRun, so the unique (flow_id, dedupe_key) index no longer blocks
+ * the re-insert. A canceled recovery run that keeps either half is
+ * treated as already_recovered by the planner (markers) or refuses the
+ * re-insert with a 23505 (key), even though nothing was sent. For a
+ * non-recovery run the markers are absent, so the copy is identical.
+ */
+function releaseRecoveryClaim(context: Record<string, unknown>): Record<string, unknown> {
+  const freed = JSON.parse(JSON.stringify(context ?? { trigger: {}, vars: {} })) as {
+    vars?: Record<string, unknown>;
+  };
+  const freedVars = freed.vars ?? {};
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEPS_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_STEP_IDS_VAR];
+  delete freedVars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+  return freed;
+}
+
+/**
+ * Whether a recovery run may already have sent a listed step, so its
+ * idempotency claim must NOT be freed on cancel. A canceled recovery run
+ * whose claim was freed re-plans the step on the next apply and sends it
+ * a second time. Returns true (fail closed) when any of these holds:
+ * - an ai_flow_run_steps row for this run at a listed index with status
+ *   done, or pending without a pre-send deferral (a pending row with
+ *   deferred_until counts as possibly sent UNLESS its reason is one of
+ *   the pre-send defer reasons in isPreSendDeferReason: flow_time_window,
+ *   sms_quiet_hours without _emailed, call_window, voice budget, carrier
+ *   capacity. A follow_up_cadence defer follows a send the same step
+ *   already made, and sms_quiet_hours_emailed means the email went out,
+ *   so both count as possibly sent);
+ * - any sms_outbound_log or email_log row with run_id = run.id;
+ * - run.attempt_count > 1 (the run was reclaimed after a mid-flight
+ *   death, so a send may have landed between the claim and the crash);
+ * - any of the lookups errors.
+ * Keeping the claim on an unknown state risks only a missed retry (a
+ * later apply reports the step as already_recovered); freeing it risks
+ * a double send.
+ */
+async function recoverySendMayHaveHappened(
+  supabase: Supabase,
+  run: RunRow,
+  recoverySteps: Set<number>
+): Promise<boolean> {
+  // A stale reclaim after a mid-flight death: the previous attempt may
+  // have sent and then crashed before recording it.
+  if (run.attempt_count > 1) return true;
+  if (recoverySteps.size === 0) return false;
+  try {
+    // A step row at a listed index with status done means the step
+    // executed. A pending row means the step parked mid-flight, EXCEPT a
+    // pre-send deferral: a window/quiet-hours/call-window/budget/capacity
+    // deferral records the step pending with deferred_until in the result,
+    // and the step was deferred BEFORE sending, so it must not block the
+    // claim release (otherwise a parked recovery run whose step was then
+    // deleted could never have its claim freed). Any other deferred
+    // pending row counts as possibly sent: a follow_up_cadence defer
+    // follows a send the same step already made, sms_quiet_hours_emailed
+    // means the email went out, and an unrecognized or missing reason
+    // fails closed. A pending row with no deferred_until is a genuine
+    // mid-flight park, fail closed.
+    const { data: stepRows, error: stepErr } = await supabase
+      .from("ai_flow_run_steps")
+      .select("step_index,status,result")
+      .eq("run_id", run.id)
+      .in("step_index", [...recoverySteps])
+      .in("status", ["done", "pending"]);
+    if (stepErr) {
+      console.error("recoverySendMayHaveHappened step lookup", stepErr);
+      return true;
+    }
+    for (const row of (stepRows ?? []) as Array<{
+      step_index: number;
+      status: string;
+      result?: Record<string, unknown> | null;
+    }>) {
+      if (row.status === "done") return true;
+      if (row.status === "pending") {
+        const result = row.result;
+        const deferred =
+          result !== null &&
+          typeof result === "object" &&
+          typeof (result as Record<string, unknown>).deferred_until === "string";
+        if (!deferred) return true;
+        if (!isPreSendDeferReason((result as Record<string, unknown>).reason)) return true;
+      }
+    }
+    const { data: smsRows, error: smsErr } = await supabase
+      .from("sms_outbound_log")
+      .select("id")
+      .eq("run_id", run.id)
+      .limit(1);
+    if (smsErr) {
+      console.error("recoverySendMayHaveHappened sms lookup", smsErr);
+      return true;
+    }
+    if ((smsRows ?? []).length > 0) return true;
+    const { data: emailRows, error: emailErr } = await supabase
+      .from("email_log")
+      .select("id")
+      .eq("run_id", run.id)
+      .limit(1);
+    if (emailErr) {
+      console.error("recoverySendMayHaveHappened email lookup", emailErr);
+      return true;
+    }
+    if ((emailRows ?? []).length > 0) return true;
+    return false;
+  } catch (e) {
+    console.error("recoverySendMayHaveHappened", e);
+    return true;
+  }
+}
+
+/**
+ * Record that a recovery run was canceled with its claim kept (dedupe key
+ * and markers intact) because a send may already have happened. The
+ * original run id and step id are read from the run vars here, before any
+ * update that strips the markers, since the run no longer says which
+ * original run or step it was recovering after that.
+ */
+async function logRecoveryClaimKept(
+  supabase: Supabase,
+  run: RunRow,
+  stepIndex: number
+): Promise<void> {
+  const vars = asRecord(run.context.vars);
+  const originalRunId =
+    typeof vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+      ? (vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+      : null;
+  const stepId = parseRecoveryStepIds(vars)?.get(stepIndex) ?? null;
+  await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_claim_kept", {
+    run_id: run.id,
+    business_id: run.business_id,
+    step_index: stepIndex,
+    original_run_id: originalRunId,
+    step_id: stepId
+  });
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "warn",
+    event: "ai_flow_run_canceled_recovery_claim_kept",
+    message:
+      "Recovery run canceled but its claim was kept: a send may already have happened, so the step will not be re-applied",
+    payload: {
+      run_id: run.id,
+      flow_id: run.flow_id,
+      step_index: stepIndex,
+      original_run_id: originalRunId,
+      step_id: stepId
+    }
+  });
+}
+
 /** Run as many steps as possible; persist terminal/paused state. */
 async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Kill switch: if the owner paused the business, do NOT execute side-effecting
@@ -930,12 +1125,36 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         .eq("id", run.id)
         .maybeSingle();
       const dedupeKey = (dkRow as { dedupe_key?: string | null } | null)?.dedupe_key;
+      // A recovery run canceled here keeps its markers unless they are
+      // stripped too: the key is freed below, but the markers alone make
+      // the planner treat the step as already_recovered on a later apply.
+      const isRecoveryRun =
+        asRecord(run.context.vars)[SKIP_IF_BOOKED_RECOVERY_VAR] === "1";
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      const recoveryStepsToCheck = isRecoveryRun
+        ? parseRecoveryStepIndexes(asRecord(run.context.vars))
+        : null;
+      const sendMayHaveHappened =
+        recoveryStepsToCheck !== null &&
+        (await recoverySendMayHaveHappened(supabase, run, recoveryStepsToCheck));
       await updateRun(supabase, run.id, {
         status: "canceled",
         last_error: softDeleted ? "flow deleted" : "flow disabled",
         claimed_at: null,
-        dedupe_key: null
+        ...(sendMayHaveHappened ? {} : { dedupe_key: null }),
+        ...(isRecoveryRun && !sendMayHaveHappened ? { context: releaseRecoveryClaim(run.context) } : {})
       });
+      if (sendMayHaveHappened) {
+        // The run has not executed yet (current_step is the initial
+        // cursor), so log the first listed recovery step, not the cursor.
+        const firstStep =
+          recoveryStepsToCheck !== null && recoveryStepsToCheck.size > 0
+            ? Math.min(...recoveryStepsToCheck)
+            : run.current_step;
+        await logRecoveryClaimKept(supabase, run, firstStep);
+      }
       if (dedupeKey?.startsWith("email:")) {
         await supabase
           .from("ai_flow_email_seen")
@@ -1088,6 +1307,45 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       ? await readContactLanguageValue(supabase, run.business_id, languageE164)
       : "";
   }
+  // Recipient clock for the whole run: the contact's stored zone, read at
+  // claim start from the same contacts row the language comes from, then
+  // refreshed at every step boundary when a phone key first appears (an
+  // intake or webhook run often extracts the lead phone only mid-claim).
+  // Keys in order: the lead phone already in vars (a resumed run), the
+  // group-lead phone, then the trigger sender. A flow whose recipient is
+  // only named by a contact ref (no phone anywhere yet) falls back to that
+  // ref's row once the flattened steps are computed below. A read failure
+  // leaves the zone unset and the business zone decides; it never fails the
+  // claim.
+  // An extract that finds no number publishes a no-value spelling (see
+  // sanitizeExtractedPhone and the shared EMPTY_PHONE_VALUES set) into
+  // lead_phone; it names no contact, so it must not count as a phone key.
+  // Otherwise the mid-claim refresh looks "n/a" up, finds no row, and
+  // clears a zone already loaded from trigger.from or a toRef contact.
+  // The same shared set gates every phone-value read, so the worker and
+  // the extractor can never disagree about what "no value" means again.
+  const phoneKeyValue = (v: unknown): string => {
+    if (typeof v !== "string") return "";
+    const t = v.trim();
+    return isEmptyPhoneValue(t) ? "" : t;
+  };
+  const contactPhoneKey = (): string => {
+    const leadPhone = phoneKeyValue(scope.vars.lead_phone);
+    const groupLead = phoneKeyValue(scope.vars.group_lead_phone);
+    const triggerFrom = phoneKeyValue(scope.trigger.from);
+    return leadPhone || groupLead || triggerFrom;
+  };
+  // The phone key the recipient clock was loaded for, so the step loop can
+  // tell a newly appeared phone from the one the claim started with.
+  let contactZonePhoneKey = "";
+  {
+    const contactKey = contactPhoneKey();
+    if (contactKey) {
+      contactZonePhoneKey = contactKey;
+      const state = await readContactLanguageState(supabase, run.business_id, contactKey);
+      if (state.timezone) scope.contactTimezone = state.timezone;
+    }
+  }
   // Resolve (and self-heal) the business's dedicated AI mailbox up front so every
   // outbound email sends AS the coworker, never the platform identity, and so
   // flows can reference {{coworker.email}} in templates.
@@ -1129,6 +1387,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
 
+  // The booking precheck gate (options.skipIfBooked, default true). A flow
+  // that opts out never runs the check and never jumps or suppresses on a
+  // booking. A recovery run (skip_if_booked.ts) is exempt too: it replays
+  // only steps the original run already skipped, so re-checking would
+  // re-skip the very sends it exists to deliver.
+  const bookingPrecheckApplies = bookingPrecheckAppliesForRun(def, scope.vars);
+  // Flat step indexes this run may send. Null on a normal run (every step
+  // may send); on a recovery run, only the listed already_booked steps.
+  const recoverySteps = parseRecoveryStepIndexes(scope.vars);
+
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1143,12 +1411,27 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   if (resolvedIndex === null) {
     // The step this run parked on no longer exists in the edited flow,
     // stopping cleanly beats guessing (and re-sending) from a wrong index.
+    // A recovery run canceled here frees its claim too, or a later
+    // re-apply refuses the step as already_recovered even though nothing
+    // was sent; a normal run keeps its occurrence dedupe key.
+    // Never release the claim after a send: if this recovery run may
+    // already have sent a listed step, keep the dedupe key and the
+    // markers, or a later re-apply sends the step a second time.
+    const sendMayHaveHappened =
+      recoverySteps !== null &&
+      (await recoverySendMayHaveHappened(supabase, run, recoverySteps));
     await updateRun(supabase, run.id, {
       status: "canceled",
       last_error:
         "The flow was edited while this run was waiting and the step it parked on no longer exists, so the run was stopped to avoid sending the wrong messages.",
-      claimed_at: null
+      claimed_at: null,
+      ...(recoverySteps !== null && !sendMayHaveHappened
+        ? { dedupe_key: null, context: releaseRecoveryClaim(run.context) }
+        : {})
     });
+    if (sendMayHaveHappened) {
+      await logRecoveryClaimKept(supabase, run, run.current_step);
+    }
     await telemetryRecord(supabase, "ai_flow_run_canceled_definition_changed", {
       run_id: run.id,
       business_id: run.business_id,
@@ -1173,6 +1456,181 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       message: `Run resume relocated from step index ${run.current_step} to ${resolvedIndex} after a flow edit`,
       payload: { run_id: run.id, flow_id: run.flow_id, from: run.current_step, to: resolvedIndex }
     });
+  }
+
+  // Recovery run (options.skipIfBooked recovery): the step id recorded at
+  // plan time must still sit at each listed index. A flow edit between
+  // --apply and this tick must not redirect the replay onto a different
+  // step, and a recovery run with no step-id record at all is refused the
+  // same way (fail closed), stopping cleanly beats sending the wrong step.
+  if (recoverySteps !== null) {
+    const stepIds = parseRecoveryStepIds(scope.vars);
+    const mismatch = [...recoverySteps].find((idx) => {
+      const want = stepIds?.get(idx);
+      return want === undefined || flat[idx]?.step.id !== want;
+    });
+    if (mismatch !== undefined) {
+      const want = stepIds?.get(mismatch);
+      // The recovery markers are stripped from the run below, so read the
+      // original run id and the step id first: without them the cancel is
+      // untraceable (the run no longer says which original run or step it
+      // was recovering). Both are recorded on the telemetry and system_logs
+      // payloads for the same reason.
+      const originalRunId =
+        typeof scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+          ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+          : null;
+      const stepId = want ?? null;
+      // Free the claim (dedupe_key null, markers stripped) so a later
+      // re-apply can retry the step once the flow is fixed; a canceled run
+      // that kept the key would refuse every re-apply as already recovered.
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      const sendMayHaveHappened = await recoverySendMayHaveHappened(
+        supabase,
+        run,
+        recoverySteps
+      );
+      await updateRun(supabase, run.id, {
+        status: "canceled",
+        last_error:
+          want === undefined
+            ? `Recovery step ${mismatch} has no recorded step id, so the run was stopped instead of sending a step it cannot verify.`
+            : `Recovery step ${mismatch} changed since the recovery was planned (expected step ${want}, found ${flat[mismatch]?.step.id ?? "(no step at that index)"}), so the run was stopped instead of sending the wrong step.`,
+        claimed_at: null,
+        ...(sendMayHaveHappened
+          ? {}
+          : { dedupe_key: null, context: releaseRecoveryClaim(run.context) })
+      });
+      if (sendMayHaveHappened) {
+        await logRecoveryClaimKept(supabase, run, mismatch);
+      }
+      await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_changed", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: mismatch,
+        original_run_id: originalRunId,
+        step_id: stepId
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_run_canceled_recovery_step_changed",
+        message: `Recovery run stopped: step ${mismatch} changed since planning`,
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: mismatch,
+          original_run_id: originalRunId,
+          step_id: stepId
+        }
+      });
+      return;
+    }
+    // A listed step must also sit on the active branch path in this run's
+    // own vars (cloned from the original run, which took that arm). A
+    // missing or changed branch choice means the original never reached
+    // this step under the current definition: cancel loudly instead of
+    // recording branch_not_taken and finishing done, which would silently
+    // send nothing. The cancel also frees the dedupe key (dedupe_key null,
+    // recovery marker vars stripped), so a later re-apply can retry the
+    // step once the flow is fixed; a canceled run that kept the key would
+    // refuse every re-apply as already recovered.
+    const offPath = [...recoverySteps].find((idx) => {
+      const entry = flat[idx];
+      return (
+        entry !== undefined &&
+        entry.branchPath.length > 0 &&
+        !isOnActivePath(entry.branchPath, scope.vars)
+      );
+    });
+    if (offPath !== undefined) {
+      // The recovery markers are stripped from the run below, so read the
+      // original run id and the step id first: without them the cancel is
+      // untraceable (the run no longer says which original run or step it
+      // was recovering). Both are recorded on the telemetry and system_logs
+      // payloads for the same reason.
+      const originalRunId =
+        typeof scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] === "string"
+          ? (scope.vars[SKIP_IF_BOOKED_RECOVERY_FOR_VAR] as string)
+          : null;
+      const stepId = stepIds?.get(offPath) ?? null;
+      // Never release the claim after a send: if this recovery run may
+      // already have sent a listed step, keep the dedupe key and the
+      // markers, or a later re-apply sends the step a second time.
+      // Otherwise free the claim (dedupe_key null, markers stripped) so a
+      // later re-apply can retry the step once the flow is fixed; a
+      // canceled run that kept the key would refuse every re-apply as
+      // already recovered.
+      const sendMayHaveHappened = await recoverySendMayHaveHappened(
+        supabase,
+        run,
+        recoverySteps
+      );
+      await updateRun(supabase, run.id, {
+        status: "canceled",
+        last_error: `Recovery step ${offPath} is not on the active branch path (the branch choice is missing or changed since the recovery was planned), so the run was stopped instead of sending a step the original run never reached.`,
+        claimed_at: null,
+        ...(sendMayHaveHappened
+          ? {}
+          : { dedupe_key: null, context: releaseRecoveryClaim(run.context) })
+      });
+      if (sendMayHaveHappened) {
+        await logRecoveryClaimKept(supabase, run, offPath);
+      }
+      await telemetryRecord(supabase, "ai_flow_run_canceled_recovery_step_off_path", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: offPath,
+        original_run_id: originalRunId,
+        step_id: stepId
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_run_canceled_recovery_step_off_path",
+        message: `Recovery run stopped: step ${offPath} is not on the active branch path`,
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: offPath,
+          original_run_id: originalRunId,
+          step_id: stepId
+        }
+      });
+      return;
+    }
+  }
+
+  // Contact-ref fallback for the recipient clock: only when no phone key
+  // names the contact (no lead_phone, group_lead_phone or trigger.from). A
+  // phone key always wins over a ref, a ref is only a stand-in for a
+  // recipient the run knows by saved contact alone. Use the first send_sms
+  // step pointing at a saved contact at or after the resume index, on the
+  // active branch path: never an earlier step, and never a step in an
+  // untaken branch arm, which cannot name the recipient of the sends still
+  // to come. Best-effort, like the phone-key read: no such step leaves the
+  // zone unset, and the location, then the business clock decides.
+  if (!contactPhoneKey()) {
+    const refEntry = flat.find(
+      (e, i) =>
+        i >= resolvedIndex &&
+        e.step.type === "send_sms" &&
+        e.step.toRef?.source === "contact" &&
+        isOnActivePath(e.branchPath, scope.vars)
+    );
+    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    if (ref) {
+      try {
+        const hit = await resolveContactRef(supabase, run.business_id, ref);
+        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+      } catch (e) {
+        console.error("executeRun contact-ref timezone", e);
+      }
+    }
   }
 
   /**
@@ -1210,6 +1668,27 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     } catch (e) {
       console.error("executeRun cancel check", e);
     }
+    // Refresh the recipient clock when the phone key changes mid-claim:
+    // an intake or webhook run extracts the lead phone in an earlier step,
+    // and the send after it must use the new lead clock, not the clock the
+    // claim started with. A missing row and a swallowed read error answer
+    // the same way, and the main mid-claim case is a new lead with no row
+    // yet, so a missing zone clears the old one instead of leaving the
+    // previous key's zone in place: the send then falls through to the
+    // location, then the business clock. The key is remembered so a settled
+    // phone costs no re-read.
+    {
+      const key = contactPhoneKey();
+      if (key && key !== contactZonePhoneKey) {
+        contactZonePhoneKey = key;
+        try {
+          const state = await readContactLanguageState(supabase, run.business_id, key);
+          scope.contactTimezone = state.timezone || undefined;
+        } catch (e) {
+          console.error("executeRun contact timezone refresh", e);
+        }
+      }
+    }
     // File the lead as soon as the run knows a name and a phone or email.
     // The flow's own upsert step is often hours later, and a follow-up
     // command cannot find a person who has no contact row. This write does
@@ -1229,6 +1708,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       } catch (e) {
         console.error("save lead on first sight", e);
       }
+    }
+    // Recovery run (options.skipIfBooked recovery): only the listed
+    // already_booked steps send. Every other step is recorded skipped and
+    // never runs, so a notify_owner or post-goal step the original run
+    // already fired is not replayed. This check runs before the branch
+    // check, so on a recovery run every step outside the recovery list is
+    // recorded recovery_not_included regardless of branch state.
+    if (recoverySteps !== null && !recoverySteps.has(index)) {
+      await recordStep(supabase, run, index, step, "skipped", {
+        skipped: RECOVERY_NOT_INCLUDED_SKIP
+      });
+      index += 1;
+      stampResumeMarker(index);
+      await updateRun(supabase, run.id, {
+        current_step: index,
+        context: buildContext(scope, approval, routing)
+      });
+      continue;
     }
     // A step under an untaken (or not-yet-evaluated) branch arm never runs,
     // recorded "skipped" like a when_unmet skip, so run history shows every
@@ -1255,6 +1752,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     if (
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
+      recoverySteps === null &&
       scope.vars[LEAD_DEDUPE_VAR] !== "1" &&
       (flowDedupesLeadRuns(def) || referralOpts.fields.length > 0) &&
       // A step whose `when` guard is unmet skips inside runStep anyway,
@@ -1357,6 +1855,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       Date.now() - precheckStampMs < BOOKING_PRECHECK_FRESH_MS;
     const calendarTriggered = scope.trigger.channel === "calendar";
     if (
+      bookingPrecheckApplies &&
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
       !calendarTriggered &&
@@ -1439,6 +1938,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     }
     if (
+      bookingPrecheckApplies &&
       scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1" &&
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
@@ -1475,7 +1975,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         continue;
       }
       if (LEAD_FACING_PRECHECK_STEPS.has(step.type)) {
-        await recordStep(supabase, run, index, step, "skipped", { skipped: "already_booked" });
+        await recordStep(supabase, run, index, step, "skipped", { skipped: ALREADY_BOOKED_SKIP });
         index += 1;
         stampResumeMarker(index);
         await updateRun(supabase, run.id, {
@@ -1824,8 +2324,15 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             (s) =>
               s.type === "send_sms" &&
               s.quietHours != null &&
+              // Later steps may carry their own locationId, which this gate
+              // cannot know without a query per step, so only the run contact
+              // and the business resolve here; the step's own send still
+              // resolves its full clock when it runs.
               !smsQuietDecision(nowMs, {
-                timezone: s.quietHours.timezone,
+                timezone: resolveRecipientZone(
+                  { ...scope, locationTimezone: undefined },
+                  s.quietHours.timezone
+                ),
                 noSendAfter: s.quietHours.noSendAfter,
                 resumeAt: s.quietHours.resumeAt
               }).allowed
@@ -3775,6 +4282,10 @@ async function runStep(
   if (step.when && !jumpedToGoal && !evaluateStepCondition(step.when, scope)) {
     return { kind: "ok", skipped: true, result: { skipped: "when_unmet", when: step.when } };
   }
+  // The step's own location clock, loaded (and memoized per claim) before any
+  // window below reads it. Cleared for steps without a location so one step's
+  // clock never leaks into the next step's windows.
+  scope.locationTimezone = await stepLocationTimezone(supabase, run, scope, step);
   // Flow-level time window (definition.timeWindow): a communication step
   // outside the window defers the whole run to the next open slot, the same
   // earliest_claim_at mechanics as send_sms quiet hours, which still apply on
@@ -3791,14 +4302,18 @@ async function runStep(
     !stepOverridesFlowTimeWindow(step) &&
     COMM_STEP_TYPES.has(step.type)
   ) {
-    const decision = timeWindowDecision(Date.now(), scope.timeWindow);
+    // The window's own zone is a literal or the "recipient" sentinel: resolve
+    // it against the run contact / step location / business, so a flow
+    // authored in the business zone still defers on the lead's clock.
+    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
+    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
     if (!decision.allowed) {
       const nowMs = Date.now();
       const held = calendarReminderHoldDecision({
         nowMs,
         heldSendMs: decision.resumeAtMs,
         eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: scope.timeWindow.timezone
+        timeZone: windowZone
       });
       // A held 9 AM that is already at or after the event goes out now,
       // while the event is still ahead, instead of after it has started.
@@ -4013,11 +4528,48 @@ async function runStep(
 /**
  * Zone a "today" reminder is dated in: the step's clock, else the flow
  * window, else the business zone. Undefined when none of those is set, so
- * the day check does not invent UTC.
+ * the day check does not invent UTC. An empty step clock (quiet hours that
+ * resolved to "") falls through to the flow window instead of stopping the
+ * chain: ?? would keep the empty string and skip the window entirely.
  */
 function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
-  const zone = (explicit || scope.timeWindow?.timezone || scope.businessTimezone || "").trim();
+  const zone = resolveRecipientZone(scope, explicit || scope.timeWindow?.timezone || null);
   return zone || undefined;
+}
+
+/**
+ * The current step's business_locations zone, when the step names a location.
+ * One read per location id per claim (memoized on the scope); a missing row,
+ * a blank zone, or a read failure all answer undefined so resolution falls
+ * through to the business zone instead of failing the step.
+ */
+async function stepLocationTimezone(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  step: FlowStep
+): Promise<string | undefined> {
+  const locationId =
+    "locationId" in step && typeof step.locationId === "string" ? step.locationId.trim() : "";
+  if (!locationId) return undefined;
+  const cache = (scope.locationTimezoneCache ??= new Map<string, string | null>());
+  if (!cache.has(locationId)) {
+    try {
+      const { data, error } = await supabase
+        .from("business_locations")
+        .select("timezone")
+        .eq("business_id", run.business_id)
+        .eq("id", locationId)
+        .maybeSingle();
+      if (error) console.error("runStep location timezone", error);
+      const zone = (data as { timezone?: string | null } | null)?.timezone?.trim();
+      cache.set(locationId, zone || null);
+    } catch (e) {
+      console.error("runStep location timezone", e);
+      cache.set(locationId, null);
+    }
+  }
+  return cache.get(locationId) ?? undefined;
 }
 
 /**
@@ -5750,11 +6302,11 @@ async function extractTextStep(
  * Treat an absent/blank/"none"-class value as empty, so the email_extract
  * backfill (fillOnlyEmpty) only overwrites vars a prior step couldn't fill.
  * Mirrors how the lead-email branches read "none" from extraction as "no value".
+ * The set is the shared EMPTY_PHONE_VALUES: one spelling list for every
+ * "no value" read in the worker and the engine.
  */
 function isEmptyVarValue(v: unknown): boolean {
-  if (typeof v !== "string") return true;
-  const t = v.trim().toLowerCase();
-  return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
+  return isEmptyPhoneValue(v);
 }
 
 /**
@@ -16551,7 +17103,6 @@ type Messaging = { apiKey: string; profile: string; from?: string };
 async function messagingConfig(supabase: Supabase, businessId: string): Promise<Messaging | null> {
   const apiKey = Deno.env.get("TELNYX_API_KEY") ?? "";
   let profile = Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "";
-  let from = Deno.env.get("TELNYX_SMS_FROM_E164") ?? "";
   const { data } = await supabase
     .from("business_telnyx_settings")
     .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
@@ -16561,7 +17112,13 @@ async function messagingConfig(supabase: Supabase, businessId: string): Promise<
     | { telnyx_messaging_profile_id?: string | null; telnyx_sms_from_e164?: string | null }
     | null;
   if (row?.telnyx_messaging_profile_id) profile = row.telnyx_messaging_profile_id;
-  if (row?.telnyx_sms_from_e164) from = row.telnyx_sms_from_e164;
+  // Same shared resolver the recovery script prints from, so the number the
+  // admin sees and the number the worker sends from cannot drift apart.
+  const sender = resolveSmsSender({
+    tenantFromE164: row?.telnyx_sms_from_e164 ?? null,
+    envFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? ""
+  });
+  const from = sender.from ?? "";
   if (!apiKey || !profile) return null;
   return { apiKey, profile, from };
 }

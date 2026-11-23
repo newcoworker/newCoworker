@@ -7,13 +7,15 @@ import { afterEach, describe, expect, it } from "vitest";
 /**
  * Integration tests for .github/scripts/cursor-automerge.sh, the Cloud Agent
  * sibling of dependabot-automerge.yml. Cloud Agent PRs are opened as the
- * human who started the run, on a head branch in AUTOMERGE_BRANCH_PREFIXES
- * (cursor/ and muse/), so the Dependabot author + label gate cannot see
- * them. This script squash-merges only when the repo merge policy is
- * satisfied, including the two extras the GitHub ruleset does not require:
- * lupe SUCCESS (Bugbot SUCCESS is not a substitute), and mergeStateStatus
- * CLEAN on two consecutive reads. A pull request whose base is not the
- * default branch is skipped until it targets that branch.
+ * human who started the run, on a head branch in the same repo (any branch;
+ * the script's same-repo gate decides), so the Dependabot author + label
+ * gate cannot see them. This script squash-merges only when the repo merge
+ * policy is satisfied, including the two extras the GitHub ruleset does not
+ * require: lupe SUCCESS (Bugbot SUCCESS is not a substitute), and
+ * mergeStateStatus CLEAN on two consecutive reads. A pull request whose base
+ * is not the default branch is skipped until it targets that branch.
+ * Dependabot heads and the Dependabot author are skipped so
+ * dependabot-automerge.yml stays their only path.
  *
  * `gh` is stubbed so the real bash runs against scripted API responses.
  */
@@ -47,6 +49,8 @@ interface PrView {
   mergeStateStatus?: string;
   mergeable?: boolean | null;
   isCrossRepository?: boolean;
+  headRepository?: { nameWithOwner?: string };
+  author?: { login?: string };
 }
 
 function makeSandbox(): Sandbox {
@@ -228,6 +232,8 @@ function openCursorPr(overrides: PrView = {}): PrView {
     mergeStateStatus: "CLEAN",
     mergeable: true,
     isCrossRepository: false,
+    headRepository: { nameWithOwner: REPO },
+    author: { login: "brianlane" },
     ...overrides
   };
 }
@@ -299,7 +305,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
-  it("sweeps open cursor/ PRs on schedule and skips when the list is empty", () => {
+  it("sweeps open PRs on schedule and skips when the list is empty", () => {
     const sb = makeSandbox();
     writeJson(sb, "pr-list.json", [
       { number: 1, headRefName: "dependabot/npm/left-pad-1.0.0", isDraft: false },
@@ -311,25 +317,26 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
-  it("sweeps ready cursor/ and muse/ PRs and leaves other branches", () => {
+  it("sweeps ready cursor/, muse/ and non-prefixed PRs and leaves dependabot and drafts", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 3, { headRefName: "cursor/ready-a777" });
     seedGreenPr(sb, 4, { headRefName: "muse/ready-a777" });
+    seedGreenPr(sb, 5, { headRefName: "platform-guards" });
     writeJson(sb, "pr-list.json", [
       { number: 1, headRefName: "dependabot/npm/left-pad-1.0.0", isDraft: false },
       { number: 2, headRefName: "cursor/still-draft-a777", isDraft: true },
       { number: 3, headRefName: "cursor/ready-a777", isDraft: false },
       { number: 4, headRefName: "muse/ready-a777", isDraft: false },
-      { number: 5, headRefName: "museum/not-a-prefix", isDraft: false }
+      { number: 5, headRefName: "platform-guards", isDraft: false }
     ]);
     const res = run(sb, { EVENT_NAME: "schedule", HEAD_SHA: "", HEAD_BRANCH: "" });
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/Sweep: considering PR\(s\): 3 4/);
+    expect(res.out).toMatch(/Sweep: considering PR\(s\): 3 4 5/);
     expect(res.merges).toMatch(/pr merge 3 /);
     expect(res.merges).toMatch(/pr merge 4 /);
+    expect(res.merges).toMatch(/pr merge 5 /);
     expect(res.merges).not.toMatch(/pr merge 1 /);
     expect(res.merges).not.toMatch(/pr merge 2 /);
-    expect(res.merges).not.toMatch(/pr merge 5 /);
   });
 
   it("skips a draft", () => {
@@ -341,24 +348,24 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
-  it("skips a branch that is not on the automerge prefix allowlist", () => {
+  it("squash-merges a non-prefixed same-repo branch", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 11, { headRefName: "fix-something" });
-    const res = run(sb);
+    const res = run(sb, { HEAD_BRANCH: "fix-something" });
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/head is fix-something, not an automerge branch/);
-    expect(res.out).toMatch(/prefixes: cursor\/ muse\//);
-    expect(res.merges).toBe("");
+    expect(res.out).toMatch(/Squash-merging PR #11/);
+    expect(res.merges).toMatch(/pr merge 11 .*--squash.*--delete-branch/);
+    expect(res.workflows).toMatch(/workflow run CI /);
   });
 
-  it("does not treat a longer name as a prefix match", () => {
+  it("squash-merges a branch whose name only resembles a prefix", () => {
     for (const headRefName of ["cursoring/not-ours", "museum/not-ours", "cursor", "muse"]) {
       const sb = makeSandbox();
       seedGreenPr(sb, 11, { headRefName });
       const res = run(sb, { HEAD_BRANCH: headRefName });
       expect(res.status, headRefName).toBe(0);
-      expect(res.out, headRefName).toMatch(/not an automerge branch/);
-      expect(res.merges, headRefName).toBe("");
+      expect(res.out, headRefName).toMatch(/Squash-merging PR #11/);
+      expect(res.merges, headRefName).toMatch(/pr merge 11 /);
     }
   });
 
@@ -374,39 +381,29 @@ describe("cursor-automerge.sh", () => {
     expect(res.workflows).toMatch(/--ref main/);
   });
 
-  it("honors AUTOMERGE_BRANCH_PREFIXES as the only allowlist", () => {
+  it("skips a Dependabot head branch", () => {
     const sb = makeSandbox();
-    seedGreenPr(sb, 43, { headRefName: "ship/ready" });
-    const added = run(sb, {
-      HEAD_BRANCH: "ship/ready",
-      AUTOMERGE_BRANCH_PREFIXES: "ship/"
-    });
-    expect(added.status).toBe(0);
-    expect(added.merges).toMatch(/pr merge 43 /);
-
-    const sb2 = makeSandbox();
-    seedGreenPr(sb2, 44, { headRefName: "cursor/cloud-agent-automerge-a777" });
-    const removed = run(sb2, { AUTOMERGE_BRANCH_PREFIXES: "muse/" });
-    expect(removed.status).toBe(0);
-    expect(removed.out).toMatch(/not an automerge branch/);
-    expect(removed.out).toMatch(/prefixes: muse\//);
-    expect(removed.merges).toBe("");
-  });
-
-  it("refuses an allowlist entry that does not end with a slash", () => {
-    const sb = makeSandbox();
-    const res = run(sb, { AUTOMERGE_BRANCH_PREFIXES: "cursor muse/" });
-    expect(res.status).toBe(1);
-    expect(res.out).toMatch(/must end with \//);
+    seedGreenPr(sb, 43, { headRefName: "dependabot/npm/left-pad-1.0.0" });
+    const res = run(sb, { HEAD_BRANCH: "dependabot/npm/left-pad-1.0.0" });
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/Dependabot/);
+    expect(res.out).toMatch(/dependabot-automerge\.yml/);
     expect(res.merges).toBe("");
   });
 
-  it("refuses an empty allowlist", () => {
-    const sb = makeSandbox();
-    const res = run(sb, { AUTOMERGE_BRANCH_PREFIXES: "" });
-    expect(res.status).toBe(1);
-    expect(res.out).toMatch(/empty/);
-    expect(res.merges).toBe("");
+  it("skips a Dependabot author", () => {
+    for (const [pr, login] of [
+      [44, "app/dependabot"],
+      [45, "dependabot[bot]"]
+    ] as const) {
+      const sb = makeSandbox();
+      seedGreenPr(sb, pr, { headRefName: "some-branch", author: { login } });
+      const res = run(sb, { HEAD_BRANCH: "some-branch" });
+      expect(res.status, login).toBe(0);
+      expect(res.out, login).toMatch(/Dependabot/);
+      expect(res.out, login).toMatch(/dependabot-automerge\.yml/);
+      expect(res.merges, login).toBe("");
+    }
   });
 
   it("skips a pull request whose base is not the default branch", () => {
@@ -473,10 +470,25 @@ describe("cursor-automerge.sh", () => {
 
   it("skips a fork PR", () => {
     const sb = makeSandbox();
-    seedGreenPr(sb, 12, { isCrossRepository: true });
+    seedGreenPr(sb, 12, {
+      isCrossRepository: true,
+      headRepository: { nameWithOwner: "someone-else/repo" }
+    });
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/from a fork/);
+    expect(res.merges).toBe("");
+  });
+
+  it("skips a PR whose head repo is not this repo", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 12, {
+      isCrossRepository: false,
+      headRepository: { nameWithOwner: "someone-else/repo" }
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/head is in someone-else\/repo, not owner\/repo/);
     expect(res.merges).toBe("");
   });
 
@@ -990,19 +1002,20 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("hourly sweep");
   });
 
-  it("keeps branch prefixes in one allowlist", () => {
+  it("uses a same-repo gate, not a branch prefix allowlist", () => {
     const merger = readFileSync(SCRIPT, "utf8");
-    expect(merger).toContain(
-      'AUTOMERGE_BRANCH_PREFIXES="${AUTOMERGE_BRANCH_PREFIXES-cursor/ muse/}"'
-    );
+    expect(merger).not.toContain("AUTOMERGE_BRANCH_PREFIXES");
+    expect(merger).toContain("headRepository");
+    expect(merger).toContain(".headRepository.nameWithOwner");
     expect(merger).toContain('DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"');
+    expect(merger).toContain("dependabot");
     expect(merger).not.toMatch(/cursor\/\*\)/);
     const flow = readFileSync(DEV_WORKFLOW, "utf8");
     const policy = readFileSync(MERGE_POLICY, "utf8");
     const readme = readFileSync(join(__dirname, "..", "README.md"), "utf8");
     for (const src of [flow, policy, readme]) {
-      expect(src).toContain("AUTOMERGE_BRANCH_PREFIXES");
-      expect(src).toContain("muse/");
+      expect(src).toContain("same-repo");
+      expect(src).not.toContain("AUTOMERGE_BRANCH_PREFIXES");
     }
   });
 
