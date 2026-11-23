@@ -15,7 +15,8 @@ import {
   checkInFlightChatJobEditGate,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
   serializeChatJobStatus,
-  type DashboardChatJobRow
+  type DashboardChatJobRow,
+  type DashboardChatJobStatus
 } from "@/lib/db/dashboard-chat-jobs";
 
 type Chain = {
