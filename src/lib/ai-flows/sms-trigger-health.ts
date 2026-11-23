@@ -20,6 +20,13 @@
  * system error. Notifications go through the existing system log plus the
  * owner notification dispatcher, the same path as the queue sweep.
  *
+ * Alert only on NEW misses: the first sweep for a business/flow stamps a
+ * notBeforeMs watermark (one system log row per flow) and only matches at
+ * or after the watermark count. Matches from before monitoring started
+ * never alert, so deploying the monitor does not page a backlog of
+ * historical misses such as the 122 Clever texts above. A flow enabled
+ * later is stamped on its own first sweep.
+ *
  * Fail open per flow: a load or evaluation failure for one flow or business
  * is recorded in summary.errors and never blocks the other flows, and a
  * flow whose state cannot be read is never paged on partial data. A run
@@ -81,6 +88,8 @@ const SMS_TRIGGER_MAX_STATE_ROWS = 200;
 const SMS_TRIGGER_PENDING_EVENT = "aiflow_sms_trigger_missed_pending";
 const SMS_TRIGGER_MISSED_EVENT = "aiflow_sms_trigger_missed";
 const SMS_TRIGGER_CLEAR_EVENT = "aiflow_sms_trigger_missed_clear";
+/** Stamped once per flow on its first sweep; matches before it never alert. */
+const SMS_TRIGGER_WATERMARK_EVENT = "aiflow_sms_trigger_watermark";
 const SMS_TRIGGER_NOTIFICATION_KIND = "aiflow_sms_trigger_missed";
 
 /**
@@ -180,6 +189,10 @@ function textOrNull(value: unknown): string | null {
  * 15-minute window still correlates a text-then-link pair. A trigger whose
  * from_matches refs failed to resolve is skipped (fail closed, mirroring
  * the live path); other triggers on the same flow still evaluate.
+ *
+ * notBeforeMs (or notBeforeMsByFlow for one flow) is a watermark: only
+ * candidates at or after it can match. Context rows before the watermark
+ * still correlate a post-watermark candidate; the miss itself is new.
  */
 export function detectMissedSmsTriggers(args: {
   flows: SmsTriggerFlowInput[];
@@ -187,6 +200,10 @@ export function detectMissedSmsTriggers(args: {
   runs: SmsRunInput[];
   nowMs: number;
   lookbackMs?: number;
+  /** Watermark for every flow. A per-flow value wins over this one. */
+  notBeforeMs?: number;
+  /** Watermark per flow id. Flows without one have no watermark. */
+  notBeforeMsByFlow?: ReadonlyMap<string, number>;
   refValuesByFlow?: ReadonlyMap<string, ReadonlyArray<Map<string, string[]> | null>>;
 }): MissedSmsTrigger[] {
   const lookbackMs = args.lookbackMs ?? SMS_TRIGGER_LOOKBACK_MS;
@@ -204,8 +221,11 @@ export function detectMissedSmsTriggers(args: {
     if (triggers.length === 0) continue;
     if (runFlowIds.has(flow.id)) continue;
     const refValues = args.refValuesByFlow?.get(flow.id);
+    const notBeforeMs =
+      args.notBeforeMsByFlow?.get(flow.id) ?? args.notBeforeMs ?? Number.NEGATIVE_INFINITY;
+    const floorMs = Math.max(cutoffMs, notBeforeMs);
     const candidates = args.jobs
-      .filter((j) => j.businessId === flow.businessId && j.from && j.atMs >= cutoffMs)
+      .filter((j) => j.businessId === flow.businessId && j.from && j.atMs >= floorMs)
       .sort((a, b) => a.atMs - b.atMs);
     let matchCount = 0;
     let firstMatchAtMs = 0;
@@ -344,6 +364,70 @@ async function pageMissedSmsTrigger(
   return null;
 }
 
+/** Newest valid watermark per flow id. A malformed newest row is skipped. */
+function watermarkMsFromRow(row: StateRow): number | null {
+  const ms = finiteNumber(row.payload?.not_before_ms);
+  if (ms !== null) return ms;
+  const at = textOrNull(row.payload?.not_before_at);
+  if (at) {
+    const parsed = Date.parse(at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Watermark rows for one business. Not bounded by the 14 day incident
+ * lookback: a stamp older than that must still hold, or the next sweep
+ * would re-stamp at now and silently drop the original floor.
+ */
+async function loadSmsTriggerWatermarks(
+  db: SupabaseClient,
+  businessId: string
+): Promise<Map<string, number>> {
+  const { data, error } = await db
+    .from("system_logs")
+    .select("event,level,created_at,payload")
+    .eq("business_id", businessId)
+    .in("event", [SMS_TRIGGER_WATERMARK_EVENT])
+    .order("created_at", { ascending: false })
+    .limit(SMS_TRIGGER_MAX_STATE_ROWS);
+  if (error) throw new Error(`sms incident watermark: ${error.message}`);
+  const marks = new Map<string, number>();
+  for (const row of (data ?? []) as StateRow[]) {
+    const flowId = typeof row.payload?.flow_id === "string" ? row.payload.flow_id : "";
+    if (!flowId || marks.has(flowId)) continue;
+    const ms = watermarkMsFromRow(row);
+    if (ms !== null) marks.set(flowId, ms);
+  }
+  return marks;
+}
+
+/** Stamp the first-sweep watermark for one flow. recordSystemLog never throws. */
+async function stampSmsTriggerWatermark(
+  db: SupabaseClient,
+  businessId: string,
+  flowId: string,
+  nowMs: number,
+  nowIso: string
+): Promise<void> {
+  await recordSystemLog(
+    {
+      businessId,
+      source: "aiflow",
+      level: "info",
+      event: SMS_TRIGGER_WATERMARK_EVENT,
+      message: "The missed-text monitor starts watching this automation from now. Older unmatched texts never alert.",
+      payload: {
+        flow_id: flowId,
+        not_before_ms: nowMs,
+        not_before_at: nowIso
+      }
+    },
+    db
+  );
+}
+
 async function sweepBusiness(
   db: SupabaseClient,
   businessId: string,
@@ -420,11 +504,27 @@ async function sweepBusiness(
     refValuesByFlow.set(flow.id, perTrigger);
   }
 
+  // The watermark is stamped once per flow on its first sweep, at now,
+  // so matches from before monitoring started never alert. A flow with
+  // no stamp yet is stamped here and evaluated from now on.
+  const watermarks = await loadSmsTriggerWatermarks(db, businessId);
+  const notBeforeMsByFlow = new Map<string, number>();
+  for (const flow of flows) {
+    const existing = watermarks.get(flow.id);
+    if (existing !== undefined) {
+      notBeforeMsByFlow.set(flow.id, existing);
+      continue;
+    }
+    await stampSmsTriggerWatermark(db, businessId, flow.id, nowMs, now.toISOString());
+    notBeforeMsByFlow.set(flow.id, nowMs);
+  }
+
   const missed = detectMissedSmsTriggers({
     flows: flows.map((f) => ({ id: f.id, businessId: f.business_id, definition: f.definition })),
     jobs,
     runs: loadedRuns.map((r) => ({ flowId: r.flow_id, createdAt: r.created_at })),
     nowMs,
+    notBeforeMsByFlow,
     refValuesByFlow
   });
   summary.flowsChecked += flows.length;
@@ -447,6 +547,16 @@ async function sweepBusiness(
   for (const row of (stateRows ?? []) as StateRow[]) {
     const flowId = typeof row.payload?.flow_id === "string" ? row.payload.flow_id : "";
     if (!flowId || typeof row.event !== "string" || typeof row.created_at !== "string") continue;
+    // Only incident events build incident state. Other rows (for example
+    // a watermark row, when the query filter is not applied) never shadow
+    // a pending or open log for the same flow.
+    if (
+      row.event !== SMS_TRIGGER_PENDING_EVENT &&
+      row.event !== SMS_TRIGGER_MISSED_EVENT &&
+      row.event !== SMS_TRIGGER_CLEAR_EVENT
+    ) {
+      continue;
+    }
     const state: FlowState = {
       event: row.event,
       level: typeof row.level === "string" ? row.level : null,

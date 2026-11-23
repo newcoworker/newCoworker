@@ -153,6 +153,14 @@ function smsJob(text: string, atMs: number, businessId = BIZ): SmsJobInput {
   return { jobId: `job-${atMs}`, businessId, from: SENDER, text, atMs };
 }
 
+/** A watermark row stamped at notBeforeMs, as the sweep persists it. */
+function watermarkRow(flowId: string, notBeforeMs: number) {
+  return stateRow("aiflow_sms_trigger_watermark", flowId, new Date(notBeforeMs).toISOString(), {
+    not_before_ms: notBeforeMs,
+    not_before_at: new Date(notBeforeMs).toISOString()
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   defaultClientSpy.mockReset();
@@ -273,6 +281,81 @@ describe("detectMissedSmsTriggers", () => {
     expect(missed).toEqual([]);
   });
 
+  it("ignores matches before the watermark and flags matches after it", () => {
+    const missed = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 2 * 60_000)],
+      runs: [],
+      nowMs: NOW_MS,
+      notBeforeMs: NOW_MS - 60_000
+    });
+    expect(missed).toEqual([]);
+    const after = detectMissedSmsTriggers({
+      flows: [flow],
+      jobs: [smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 250)],
+      runs: [],
+      nowMs: NOW_MS,
+      notBeforeMs: NOW_MS - 60_000
+    });
+    expect(after).toHaveLength(1);
+    expect(after[0].firstMatchAtMs).toBe(NOW_MS - 250);
+  });
+
+  it("applies a per-flow watermark and leaves other flows unwatermarked", () => {
+    const acceptFlow = {
+      id: "flow-accept",
+      businessId: BIZ,
+      definition: {
+        trigger: {
+          channel: "sms",
+          correlationWindowMinutes: 0,
+          conditions: [{ type: "contains", value: "ACCEPT" }]
+        }
+      }
+    };
+    const missed = detectMissedSmsTriggers({
+      flows: [flow, acceptFlow],
+      jobs: [
+        smsJob("LIVE TRANSFER: Jane Seller, 602-555-0100", NOW_MS - 30_000),
+        smsJob("ACCEPT: John Buyer", NOW_MS - 30_000)
+      ],
+      runs: [],
+      nowMs: NOW_MS,
+      notBeforeMsByFlow: new Map([["flow-1", NOW_MS - 20_000]])
+    });
+    expect(missed).toHaveLength(1);
+    expect(missed[0].flowId).toBe("flow-accept");
+  });
+
+  it("still correlates a post-watermark candidate with pre-watermark context", () => {
+    const homeLight = {
+      id: "flow-hl",
+      businessId: BIZ,
+      definition: {
+        trigger: {
+          channel: "sms",
+          correlationWindowMinutes: 15,
+          conditions: [
+            { type: "contains", value: "New HomeLight" },
+            { type: "has_url" }
+          ]
+        }
+      }
+    };
+    const missed = detectMissedSmsTriggers({
+      flows: [homeLight],
+      jobs: [
+        smsJob("New HomeLight Warm Transfer: John Buyer", NOW_MS - 14 * 60_000),
+        smsJob("View details https://hmlt.co/abc123", NOW_MS - 250)
+      ],
+      runs: [],
+      nowMs: NOW_MS,
+      notBeforeMs: NOW_MS - 60_000
+    });
+    expect(missed).toHaveLength(1);
+    expect(missed[0].firstMatchAtMs).toBe(NOW_MS - 250);
+  });
+
   it("skips a trigger whose from_matches refs failed to resolve", () => {
     const refFlow = {
       id: "flow-ref",
@@ -318,7 +401,9 @@ describe("sweepSmsTriggerHealth", () => {
       flows: { data: [cueFlow()], error: null },
       jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
       runsByBusiness: { [BIZ]: { data: [], error: null } },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: {
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null }
+      }
     });
     const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
     expect(summary.flowsChecked).toBe(1);
@@ -330,6 +415,74 @@ describe("sweepSmsTriggerHealth", () => {
       expect.objectContaining({ event: "aiflow_sms_trigger_missed_pending" }),
       db
     );
+  });
+
+  it("stamps a watermark on the first sweep and stays quiet about historical misses", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: { [BIZ]: { data: [], error: null } }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "aiflow_sms_trigger_watermark",
+        payload: expect.objectContaining({ flow_id: "flow-1", not_before_ms: NOW_MS })
+      }),
+      db
+    );
+  });
+
+  it("stays quiet about a miss from before the watermark on a later sweep", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-old", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("alerts for a miss that arrived after the watermark", async () => {
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 4 * 60_000).toISOString()
+            ),
+            watermarkRow("flow-1", NOW_MS - 10 * 60_000)
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.missed).toBe(1);
+    expect(summary.alerted).toBe(1);
+    expect(summary.pending).toBe(0);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.payload).toMatchObject({ flow_id: "flow-1", match_count: 1 });
   });
 
   it("pages on the second consecutive sweep (recent pending log)", async () => {
@@ -344,7 +497,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 4 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -376,7 +530,7 @@ describe("sweepSmsTriggerHealth", () => {
           error: null
         }
       },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } }
     });
     const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
     expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
@@ -401,7 +555,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 4 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -429,7 +584,8 @@ describe("sweepSmsTriggerHealth", () => {
             stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
               streak: 3,
               opened_at: openedAt
-            }, "warn")
+            }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -454,7 +610,8 @@ describe("sweepSmsTriggerHealth", () => {
           data: [
             stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
               opened_at: openedAt
-            }, "warn")
+            }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -478,7 +635,8 @@ describe("sweepSmsTriggerHealth", () => {
             stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
               streak: 1,
               opened_at: openedAt
-            }, "warn")
+            }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -502,7 +660,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 2 * 60 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -520,7 +679,7 @@ describe("sweepSmsTriggerHealth", () => {
       runsByBusiness: { [BIZ]: { data: [], error: null } },
       stateByBusiness: {
         [BIZ]: {
-          data: [stateRow("aiflow_sms_trigger_missed_pending", "flow-1", "not-a-time")],
+          data: [stateRow("aiflow_sms_trigger_missed_pending", "flow-1", "not-a-time"), watermarkRow("flow-1", NOW_MS - 10 * 60_000)],
           error: null
         }
       }
@@ -549,7 +708,8 @@ describe("sweepSmsTriggerHealth", () => {
             }, "warn"),
             // Malformed rows never become flow state.
             { event: "aiflow_sms_trigger_missed_pending", created_at: openedAt },
-            { event: 4, created_at: openedAt, payload: { flow_id: "flow-1" } }
+            { event: 4, created_at: openedAt, payload: { flow_id: "flow-1" } },
+            watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -578,7 +738,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_clear",
               "flow-1",
               new Date(NOW_MS - 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -602,7 +763,7 @@ describe("sweepSmsTriggerHealth", () => {
         [BIZ_2]: { data: null, error: { message: "runs down" } }
       },
       stateByBusiness: {
-        [BIZ]: { data: [], error: null },
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null },
         [BIZ_2]: { data: [], error: null }
       }
     });
@@ -637,7 +798,7 @@ describe("sweepSmsTriggerHealth", () => {
       flows: { data: [cueFlow()], error: null },
       jobsByBusiness: { [BIZ]: { data: jobs, error: null } },
       runsByBusiness: { [BIZ]: { data: [], error: null } },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } }
     });
     const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
     expect(summary.truncated).toBe(true);
@@ -645,6 +806,8 @@ describe("sweepSmsTriggerHealth", () => {
   });
 
   it("skips a business whose incident state read fails", async () => {
+    // The watermark read is a state read too, so it fails first: the
+    // business is skipped before any match is evaluated or paged on.
     const { db } = healthDb({
       flows: { data: [cueFlow()], error: null },
       jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
@@ -652,7 +815,7 @@ describe("sweepSmsTriggerHealth", () => {
       stateByBusiness: { [BIZ]: { data: null, error: { message: "logs down" } } }
     });
     const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
-    expect(summary).toMatchObject({ missed: 1, pending: 0, alerted: 0 });
+    expect(summary).toMatchObject({ flowsChecked: 0, missed: 0, pending: 0, alerted: 0 });
     expect(summary.errors).toHaveLength(1);
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
   });
@@ -670,7 +833,8 @@ describe("sweepSmsTriggerHealth", () => {
             stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
               streak: 1,
               opened_at: openedAt
-            }, "warn")
+            }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -686,7 +850,7 @@ describe("sweepSmsTriggerHealth", () => {
       flows: { data: [cueFlow()], error: null },
       jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
       runsByBusiness: { [BIZ]: { data: [], error: null } },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } }
     });
     const rpc = (db as unknown as { rpc: ReturnType<typeof vi.fn> }).rpc;
     vi.mocked(rpc).mockImplementationOnce(async () => ({
@@ -868,7 +1032,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 4 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -893,7 +1058,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 4 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -924,7 +1090,8 @@ describe("sweepSmsTriggerHealth", () => {
               "aiflow_sms_trigger_missed_pending",
               "flow-1",
               new Date(NOW_MS - 4 * 60_000).toISOString()
-            )
+            ),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -946,7 +1113,8 @@ describe("sweepSmsTriggerHealth", () => {
       stateByBusiness: {
         [BIZ]: {
           data: [
-            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, { streak: 2 }, "warn")
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, { streak: 2 }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -972,7 +1140,8 @@ describe("sweepSmsTriggerHealth", () => {
             stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
               streak: 1,
               opened_at: openedAt
-            }, "warn")
+            }, "warn"),
+          watermarkRow("flow-1", NOW_MS - 10 * 60_000)
           ],
           error: null
         }
@@ -1023,7 +1192,7 @@ describe("sweepSmsTriggerHealth", () => {
       flows: { data: [noWindowFlow], error: null },
       jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
       runsByBusiness: { [BIZ]: { data: [], error: null } },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } }
     });
     const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
     expect(summary).toMatchObject({ flowsChecked: 1, missed: 1, pending: 1 });
@@ -1044,7 +1213,7 @@ describe("sweepSmsTriggerHealth", () => {
         }
       },
       runsByBusiness: { [BIZ]: { data: [], error: null } },
-      stateByBusiness: { [BIZ]: { data: [], error: null } }
+      stateByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } }
     });
     const summary = await sweepSmsTriggerHealth({ client: db });
     expect(summary).toMatchObject({ flowsChecked: 1, missed: 1, pending: 1 });
