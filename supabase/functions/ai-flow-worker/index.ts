@@ -12904,18 +12904,26 @@ async function routeToTeamStep(
     // finalize WITHOUT replaying the steps after route_to_team. ("86" is the
     // OPPOSITE, a retroactive unclaim, handled above.)
     const lateClaim = routing.late_claim === true;
+    // A dashboard claim stamps claimed_by without reply_from or offered,
+    // so without the claimed_by fallback the claim would finalize with an
+    // empty claimer and clear the stamp. SMS claims still resolve through
+    // reply_from or offered first, so their behavior is unchanged.
     const claimedBy =
       typeof routing.reply_from === "string" && routing.reply_from
         ? routing.reply_from
         : typeof routing.offered === "string"
           ? routing.offered
-          : "";
+          : typeof routing.claimed_by === "string"
+            ? routing.claimed_by
+            : "";
     // Name resolution: offered_name (stamped by the worker on a single offer,
     // or by the webhook when it consumed the claim), else the broadcast
-    // fan-out's name map.
+    // fan-out's name map, else claimed_name (stamped by a dashboard claim,
+    // which sets neither offered_name nor the name map entry by itself).
     let claimedName =
       (typeof routing.offered_name === "string" && routing.offered_name) ||
       routing.offered_names?.[claimedBy] ||
+      (typeof routing.claimed_name === "string" && routing.claimed_name) ||
       "";
     // Belt and braces: ask the roster directly when nothing rode along with
     // the claim. The late-claim path in the webhook already does this, so an
@@ -13759,6 +13767,12 @@ async function remindOrOwnerFallback(
   const eventAtEntry = freshOfferEvent(routing, freshAtEntry);
   if (eventAtEntry && freshAtEntry) {
     mergeFreshOfferRouting(routing, freshAtEntry);
+    // A dashboard claim stamps claimed_by without last_event, so the merge
+    // above copies the sweep's "timeout" into the merged routing: without
+    // this stamp the defer would lose the claim and the next tick would
+    // send another "still unclaimed" reminder. For an "unclaim" this is a
+    // no-op, the fresh row already carries last_event "unclaim".
+    routing.last_event = eventAtEntry;
     return claimMidReminderDefer(scope, eventAtEntry);
   }
   const config = action.unclaimedReminders;
@@ -13843,6 +13857,10 @@ async function remindOrOwnerFallback(
   const eventBeforePark = freshOfferEvent(routing, freshBeforePark);
   if (eventBeforePark && freshBeforePark) {
     mergeFreshOfferRouting(routing, freshBeforePark);
+    // Same repair as the entry check above: the merge alone would leave
+    // the sweep's "timeout" in place for a claimed_by-only dashboard
+    // claim, and the defer would lose it.
+    routing.last_event = eventBeforePark;
     return claimMidReminderDefer(scope, eventBeforePark);
   }
 
