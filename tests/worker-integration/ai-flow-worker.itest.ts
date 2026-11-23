@@ -459,17 +459,24 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     }
   }
 
-  /** A 3h quiet window centred on the current Los Angeles hour (see the first test). */
-  function recipientQuietHours(): { timezone: string; noSendAfter: string; resumeAt: string } {
-    const laHour = Number(
+  /** A 3h quiet window centred on the current hour in the given zone (see the first test). */
+  function recipientQuietHoursIn(
+    timeZone: string
+  ): { timezone: string; noSendAfter: string; resumeAt: string } {
+    const zoneHour = Number(
       new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/Los_Angeles",
+        timeZone,
         hour: "numeric",
         hourCycle: "h23"
       }).format(new Date())
     );
     const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
-    return { timezone: "recipient", noSendAfter: hh(laHour - 1), resumeAt: hh(laHour + 2) };
+    return { timezone: "recipient", noSendAfter: hh(zoneHour - 1), resumeAt: hh(zoneHour + 2) };
+  }
+
+  /** A 3h quiet window centred on the current Los Angeles hour (see the first test). */
+  function recipientQuietHours(): { timezone: string; noSendAfter: string; resumeAt: string } {
+    return recipientQuietHoursIn("America/Los_Angeles");
   }
 
   async function outboundTo(biz: string): Promise<string[]> {
@@ -644,16 +651,16 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(await outboundTo(biz)).toEqual([]);
   });
 
-  it("other no-value spellings ('n/a', 'unknown') do not clear the trigger sender's zone", async () => {
+  it("other no-value spellings ('n/a', 'na', 'null', 'unknown') do not clear the trigger sender's zone", async () => {
     // #2262 r5 item 1: phoneKeyValue used to drop only "none", so a
-    // lead_phone of "n/a" or "unknown" counted as a phone key, looked up
-    // no contact row, and cleared the sender's Los Angeles clock. Same
-    // setup as the "none" test above, one run per spelling. The stored
-    // zone is authoritative (owner source): FIRST is a 416 Toronto
-    // number, so on #2307's code a weak stored zone would be overwritten
-    // by area-code inference and the send would no longer defer on the
-    // Los Angeles clock this test is built around.
-    for (const sentinel of ["n/a", "unknown"]) {
+    // lead_phone of "n/a", "na", "null" or "unknown" counted as a phone
+    // key, looked up no contact row, and cleared the sender's Los Angeles
+    // clock. Same setup as the "none" test above, one run per spelling.
+    // The stored zone is authoritative (owner source): FIRST is a 416
+    // Toronto number, so on #2307's code a weak stored zone would be
+    // overwritten by area-code inference and the send would no longer
+    // defer on the Los Angeles clock this test is built around.
+    for (const sentinel of ["n/a", "na", "null", "unknown"]) {
       const biz = await seedBusiness(db, `IT sentinel phone tz ${sentinel}`);
       const { error: bizErr } = await db
         .from("businesses")
@@ -714,6 +721,75 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
       expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
       expect(await outboundTo(biz)).toEqual([]);
     }
+  });
+
+  it("a stored zone with no timezone_source is used for the recipient clock", async () => {
+    // #2262 r5 item 1 follow-up: the sentinel tests seed the contact with
+    // timezone_source "owner" so #2307's area-code inference cannot
+    // override the stored zone. This test keeps a run with NO
+    // timezone_source covered instead of seeded around: the contact is a
+    // 415 San Francisco number with a stored Los Angeles zone and no
+    // source, so on #2307's code area-code inference (415 -> Los Angeles)
+    // agrees with the stored zone and the send still defers on it. The
+    // business clock is New York, so deferral proves the recipient clock
+    // was used, not the business one.
+    const SF = "+14155550199";
+    const biz = await seedBusiness(db, "IT no-source zone tz");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, SF, { timezone: "America/Los_Angeles" });
+    const { data: sfRow, error: sfErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", SF)
+      .single();
+    expect(sfErr).toBeNull();
+    const sfId = (sfRow as { id: string }).id;
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: sfId },
+          body: "Hi, following up",
+          quietHours: recipientQuietHoursIn("America/Los_Angeles")
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "sms",
+        from: SF,
+        windowText: "Hi, I am interested in selling my home. Please call me back."
+      },
+      {}
+    );
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    // The stored Los Angeles zone dates the send even with no source on
+    // the row: it defers on that clock instead of going out on the
+    // business (New York) clock.
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+    expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
   });
 
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
