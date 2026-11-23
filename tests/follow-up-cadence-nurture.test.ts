@@ -848,7 +848,15 @@ describe("classifyCadenceReply", () => {
     ["how do i unsubscribe", "other"],
     ["I didn't unsubscribe", "other"],
     ["I did not unsubscribe", "other"],
-    ["Please don't unsubscribe me", "other"]
+    ["Please don't unsubscribe me", "other"],
+    // "opt out" mirrors unsubscribe: a negated, how-, or past-tense
+    // mention is not an instruction to stop. These rows pin the three
+    // guards in hasOptOutOptOut, which the 100% coverage pin requires.
+    ["dont opt out", "other"],
+    ["how do I opt out?", "other"],
+    ["how to opt out?", "other"],
+    ["I didn't opt out", "other"],
+    ["I did not opt out", "other"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
