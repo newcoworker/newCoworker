@@ -389,7 +389,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
   it("replays only the first send while the original waits, and the wait still catches the reply", async () => {
     const leadPhone = "+17805550114";
     const businessId = await seedBusiness(db, "SkipIfBooked Parked Original");
-    await seedTelnyx(db, businessId);
+    await seedTelnyx(businessId);
     await seedContact(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, parkedFlow());
     const runId = await enqueueRun(
@@ -509,7 +509,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
   it("holds an opted-out contact: the dry run flags it and the worker skips the send", async () => {
     const leadPhone = "+17805550115";
     const businessId = await seedBusiness(db, "SkipIfBooked Opted Out Recovery");
-    await seedTelnyx(db, businessId);
+    await seedTelnyx(businessId);
     await seedContact(db, businessId, leadPhone, {
       do_not_contact: true,
       phone_unreachable_at: new Date().toISOString()
@@ -611,7 +611,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
   it("defers the recovered send outside the flow window", async () => {
     const leadPhone = "+17805550116";
     const businessId = await seedBusiness(db, "SkipIfBooked Window");
-    await seedTelnyx(db, businessId);
+    await seedTelnyx(businessId);
     await seedContact(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, twoTextFlow());
     const runId = await enqueueRun(
