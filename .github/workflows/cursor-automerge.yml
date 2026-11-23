@@ -2,10 +2,11 @@ name: Cursor auto-merge
 
 # Squash-merges a Cloud Agent PR once the repo merge policy is satisfied.
 # Companion to dependabot-automerge.yml. Cloud Agent PRs are opened as the
-# human who started the run, on a head branch in AUTOMERGE_BRANCH_PREFIXES
-# (cursor/ and muse/ today, in .github/scripts/cursor-automerge.sh), so the
-# Dependabot author + label gate cannot see them. That script is the only
-# prefix allowlist. This workflow does not repeat it.
+# human who started the run, on a head branch in this same repo (any branch
+# name; the script's same-repo gate decides), so the Dependabot author +
+# label gate cannot see them. Dependabot PRs stay on
+# dependabot-automerge.yml: the script skips Dependabot heads and the
+# Dependabot author. This workflow does not repeat the gate.
 #
 # Extra gates Dependabot does not use:
 #   - Loupe (the lupe check) must conclude SUCCESS. That Anthropic review
@@ -37,10 +38,10 @@ name: Cursor auto-merge
 # One run at a time (concurrency group below): two evaluations of the same
 # PR must not race the merge.
 #
-# workflow_run is not filtered by branch prefix. The script skips a head
-# that is not on AUTOMERGE_BRANCH_PREFIXES, and it skips a pull request
-# whose base is not the default branch. Adding a prefix is one line in
-# the script, not a second conditional here.
+# workflow_run is not filtered by branch. The script skips a head that is
+# not in the same repo, a Dependabot head or author, and a pull request
+# whose base is not the default branch. The gate lives in the script, not
+# a second conditional here.
 
 on:
   workflow_run:
