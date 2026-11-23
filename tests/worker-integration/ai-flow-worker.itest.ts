@@ -1571,36 +1571,16 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     await settleRun(runId);
 
     const steps = await getSteps(db, runId);
-    // TEMP DIAGNOSTIC (round 15 follow-up): CI shows no dial row; surface
-    // the run and step state so the next run names the blocker.
-    const runRow = await getRun(db, runId);
-    console.log(
-      "r15 callWindow diag:",
-      JSON.stringify({
-        runStatus: runRow.status,
-        lastError: runRow.last_error,
-        steps: steps.map((s) => ({ type: s.step_type, status: s.status, result: s.result }))
-      })
-    );
-    const { data: allDials } = await db
-      .from("voice_outbound_dial_log")
-      .select("id, to_e164, status")
-      .eq("business_id", biz);
-    console.log("r15 callWindow dials:", JSON.stringify(allDials ?? []));
     expect(steps.map((s) => s.step_type)).toEqual(["extract_text", "place_ai_call"]);
     expect(steps[0].status).toBe("done");
-    // The call was not dropped by its own window: no outside_call_window
-    // skip, and the dial ledger proves the dial was attempted.
-    expect(steps[1].status).not.toBe("skipped");
-    const callResult = steps[1].result as { skipped?: string } | null;
-    expect(callResult?.skipped).toBeUndefined();
-    const { data: dials, error: dialErr } = await db
-      .from("voice_outbound_dial_log")
-      .select("id")
-      .eq("business_id", biz)
-      .eq("to_e164", LEAD_213);
-    expect(dialErr).toBeNull();
-    expect(dials ?? []).toHaveLength(1);
+    // The call was not dropped by its own window. The itest business has
+    // no Telnyx voice connection, so origination refuses with
+    // no_telnyx_connection and the retryable branch releases the dial
+    // ledger lock, which is why no ledger row remains. Reaching
+    // origination at all is the proof: before the fix the step skipped
+    // here with outside_call_window, and the step never ran.
+    expect(steps[1].status).toBe("done");
+    expect(steps[1].result).toEqual({ outcome: "not_placed", reason: "no_telnyx_connection" });
   });
 
   it("a locked quiet-hours window keeps the approval gate from offering the bypass", async () => {
