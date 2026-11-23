@@ -154,7 +154,7 @@ describe("guardCustomerSmsBooking", () => {
               { customerE164: "+15559990000", startedAt: NOW.toISOString() }
             ]
           }),
-          { businessId: BIZ, startIso: TEN, attendeePhone: "123" }
+          { businessId: BIZ, startIso: TEN, attendeePhone: "123", now: NOW }
         )
       ).enforce
     ).toBe(false);
