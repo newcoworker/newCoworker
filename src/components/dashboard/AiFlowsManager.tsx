@@ -1239,6 +1239,14 @@ export function AiFlowsManager({
   // rather than an AI generate: the box heading says which. Cleared with
   // the warnings themselves on every editor open/close.
   const [aiWarningsFromSave, setAiWarningsFromSave] = useState(false);
+  // One place to clear every editor message (error plus the sender-identity
+  // banner): opening a new editor, cancelling, or loading an adapt draft
+  // must never inherit the previous editor's outcome.
+  const resetEditorMessages = () => {
+    setError(null);
+    setAiWarnings([]);
+    setAiWarningsFromSave(false);
+  };
   const [emailConns, setEmailConns] = useState<EmailConnectionOption[]>([]);
   const [calendarAccounts, setCalendarAccounts] = useState<CalendarAccountOption[]>([]);
   const [employees, setEmployees] = useState<EmployeeEmailOption[]>([]);
@@ -1309,6 +1317,8 @@ export function AiFlowsManager({
           // Only drop the stash once the (paid) draft parsed and validated, so a
           // malformed payload can still be retried from storage on reload.
           sessionStorage.removeItem("aiflow_adapt_draft");
+          // A fresh draft must not inherit the previous editor's messages.
+          resetEditorMessages();
           // Best-effort salvage notes from the adapt call, if any.
           try {
             const warnRaw = sessionStorage.getItem("aiflow_adapt_warnings");
@@ -1759,6 +1769,10 @@ export function AiFlowsManager({
       setAiPrompt("");
       setSelectedNode(null);
       await reload();
+    } catch {
+      // A thrown fetch (network failure) or a non-JSON error page must show
+      // an error instead of an unhandled rejection.
+      setError("Save failed");
     } finally {
       setBusy(false);
     }
@@ -2047,7 +2061,7 @@ export function AiFlowsManager({
                 setEditorBaseline(null);
                 // Salvage notes and the AI description belong to the draft
                 // being abandoned.
-                setAiWarnings([]);
+                resetEditorMessages();
                 setAiPrompt("");
                 setSelectedNode(null);
               }}
@@ -2064,7 +2078,7 @@ export function AiFlowsManager({
           </p>
         )}
 
-        {aiWarnings.length > 0 && (
+        {aiWarnings.length > 0 && !(aiWarningsFromSave && editorDirty) && (
           <div className="rounded-md border border-amber-300/40 bg-amber-300/5 px-3 py-2 text-sm text-amber-200">
             <p className="font-medium">
               {aiWarningsFromSave
@@ -3411,7 +3425,7 @@ export function AiFlowsManager({
         )}
         <button
           onClick={() => {
-            setAiWarnings([]);
+            resetEditorMessages();
             const fresh = emptyEditor(businessTimezone);
             setEditor(fresh);
             // A pristine new flow isn't dirty until the owner types something.
@@ -3443,7 +3457,7 @@ export function AiFlowsManager({
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
-            setAiWarnings([]);
+            resetEditorMessages();
             const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
@@ -3462,7 +3476,7 @@ export function AiFlowsManager({
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
-            setAiWarnings([]);
+            resetEditorMessages();
             const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
@@ -3481,7 +3495,7 @@ export function AiFlowsManager({
           onEdit={(flowId) => {
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
-            setAiWarnings([]);
+            resetEditorMessages();
             const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
@@ -3600,7 +3614,7 @@ export function AiFlowsManager({
                 </button>
                 <button
                   onClick={() => {
-                    setAiWarnings([]);
+                    resetEditorMessages();
                     const opened = editorFromRow(row, businessTimezone);
                     setEditor(opened);
                     // Opening a saved flow starts clean; edits make it dirty.
