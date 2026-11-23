@@ -1333,6 +1333,32 @@ describe("sweepSmsTriggerHealth", () => {
     expect(call.summary).toContain("still has not started");
   });
 
+  it("skips a non-incident state row instead of letting it shadow an open warning", async () => {
+    const openedAt = new Date(NOW_MS - 30 * 60_000).toISOString();
+    const { db } = healthDb({
+      flows: { data: [cueFlow()], error: null },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      watermarksByBusiness: { [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 10 * 60_000)], error: null } },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow("sms_sent", "flow-1", new Date(NOW_MS - 60_000).toISOString()),
+            stateRow("aiflow_sms_trigger_missed", "flow-1", openedAt, {
+              streak: 1,
+              opened_at: openedAt
+            }, "warn"),
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ missed: 1, pending: 0, alerted: 0, escalated: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
   it("skips a trigger whose from_matches refs throw instead of resolving", async () => {
     const refFlow = {
       id: "flow-ref",
