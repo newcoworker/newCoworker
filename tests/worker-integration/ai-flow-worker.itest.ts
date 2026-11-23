@@ -1251,6 +1251,105 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(await outboundTo(biz)).toEqual([]);
   });
 
+  it("a toRef contact is never inferred from the run's lead address", async () => {
+    // Round 13: the same 701 contact as the round-12 toRef test, but
+    // the run's vars carry a lead address in Ohio. Before the fix the
+    // toRef fallback ran the shared inference with the lead address, so
+    // the ref contact came out America/New_York with source address, that
+    // zone was persisted onto their contacts row, and the send went out
+    // on the New York clock. After the fix the toRef call passes no
+    // address, so the saved contact is inferred only from its own stored
+    // zone and phone: the 701 split code defers on the Chicago/Denver
+    // intersection and the contacts row is never updated.
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT 701 toRef lead address");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_701, {
+      timezone: "America/Los_Angeles",
+      timezone_source: "location"
+    });
+    const { data: contactRow, error: contactErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD_701)
+      .single();
+    expect(contactErr).toBeNull();
+    const contactId = (contactRow as { id: string }).id;
+    const chicagoHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    const def = {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "text",
+          type: "send_sms",
+          toRef: { source: "contact", id: contactId },
+          body: "Hi, following up",
+          quietHours: {
+            timezone: "recipient",
+            noSendAfter: hh(chicagoHour - 1),
+            resumeAt: hh(chicagoHour + 1)
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    // Webhook run: no trigger sender and no lead_phone in vars, so no
+    // phone key names the recipient and the toRef fallback decides the
+    // recipient clock. The vars DO carry a lead address in Ohio, which
+    // must not feed the saved contact's inference.
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      biz,
+      {
+        channel: "webhook",
+        windowText: "New integration lead. Please follow up."
+      },
+      { lead_address: "12 Main St, Columbus, Ohio" }
+    );
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["send_sms", "pending"]]);
+    expect((steps[0].result as { reason?: string }).reason).toBe("sms_quiet_hours");
+    expect(await outboundTo(biz)).toEqual([]);
+    // The contacts row must still say what it said before the run: the
+    // inference found no unique zone, so nothing was persisted.
+    const { data: afterRow, error: afterErr } = await db
+      .from("contacts")
+      .select("timezone, timezone_source")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD_701)
+      .single();
+    expect(afterErr).toBeNull();
+    expect((afterRow as { timezone?: string | null }).timezone).toBe(
+      "America/Los_Angeles"
+    );
+    expect((afterRow as { timezone_source?: string | null }).timezone_source).toBe(
+      "location"
+    );
+  });
+
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
     // No business timezone and no contact timezone: quiet hours resolve

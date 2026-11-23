@@ -392,6 +392,9 @@ describe("zonesForAddress", () => {
     expect(zonesForAddress("123 Main St")).toEqual([]);
     expect(zonesForAddress("")).toEqual([]);
     expect(zonesForAddress(null)).toEqual([]);
+    // Degenerate inputs that are only a suffix: nothing left to match.
+    expect(zonesForAddress(".")).toEqual([]);
+    expect(zonesForAddress(", USA")).toEqual([]);
   });
 
   it("never reads a state name in the street part; only the trailing city/state position counts", () => {
@@ -419,6 +422,31 @@ describe("zonesForAddress", () => {
     ]);
     expect(zonesForAddress("789 Pine St, Charlotte, North Carolina 28202")).toEqual([
       "America/New_York"
+    ]);
+  });
+
+  it("ignores a trailing country or period before matching the state", () => {
+    // A trailing ", USA", ", United States" or period carries no state:
+    // the same address without the suffix must resolve the same way.
+    expect(zonesForAddress("123 Main St, Fargo, North Dakota, USA")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+    expect(
+      zonesForAddress("123 Main St, Fargo, North Dakota, United States")
+    ).toEqual(["America/Chicago", "America/Denver"]);
+    expect(zonesForAddress("123 Main St, Fargo, North Dakota.")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+    expect(zonesForAddress("123 Main St, Fargo, ND, USA")).toEqual([
+      "America/Chicago",
+      "America/Denver"
+    ]);
+    // The ZIP-anchored read never needed the suffix stripped.
+    expect(zonesForAddress("123 Main St, Fargo, ND 58102, USA")).toEqual([
+      "America/Chicago",
+      "America/Denver"
     ]);
   });
 });

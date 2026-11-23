@@ -709,18 +709,30 @@ export function zonesForUsState(state: string | null | undefined): string[] {
  * Candidate zones for a free-text US address. Reads a state abbreviation
  * anchored to a ZIP code ("Fargo, ND 58102") or trailing after a comma
  * ("Fargo, ND"), or a spelled-out state name in the trailing city/state
- * position ("Fargo, North Dakota", "Austin, Texas 78701"). A bare trailing
- * two-letter token with no comma is NOT read: a street suffix like "Ct"
- * would misread as Connecticut. A spelled-out name is likewise only read
- * in the trailing segment (after the last comma, or the whole string when
- * there is no comma) as its final word(s), optionally followed by a ZIP:
- * a street name is also a state name ("Washington Blvd", "Indiana Ave",
- * "Georgia Ave"), so scanning the whole address would persist the wrong
- * zone. [] when no state is found.
+ * position ("Fargo, North Dakota", "Austin, Texas 78701"). A trailing
+ * country (", USA", ", United States") or period is ignored before
+ * matching, so "Fargo, North Dakota, USA" reads the same as the bare
+ * form. A bare trailing two-letter token with no comma is NOT read: a
+ * street suffix like "Ct" would misread as Connecticut. A spelled-out
+ * name is likewise only read in the trailing segment (after the last
+ * comma, or the whole string when there is no comma) as its final
+ * word(s), optionally followed by a ZIP: a street name is also a state
+ * name ("Washington Blvd", "Indiana Ave", "Georgia Ave"), so scanning
+ * the whole address would persist the wrong zone. [] when no state is
+ * found.
  */
 export function zonesForAddress(address: string | null | undefined): string[] {
   if (typeof address !== "string" || !address.trim()) return [];
-  const text = address.trim();
+  // A trailing country or period carries no state: "Fargo, North Dakota,
+  // USA" and "Fargo, North Dakota." name the same state as the bare form,
+  // so strip the suffix before matching. The strip runs once, after the
+  // period, so "Fargo, North Dakota, USA." loses both.
+  const text = address
+    .trim()
+    .replace(/\.\s*$/, "")
+    .replace(/,\s*(USA|United States)\s*$/i, "")
+    .trim();
+  if (!text) return [];
   const upper = text.toUpperCase();
   const zipAnchored = /\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b/.exec(upper);
   if (zipAnchored && US_STATE_TIMEZONES[zipAnchored[1]]) {

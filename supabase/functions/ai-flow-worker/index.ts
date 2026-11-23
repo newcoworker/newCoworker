@@ -1066,6 +1066,11 @@ async function logRecoveryClaimKept(
  * is persisted onto the contacts row (never over an owner/contact_said
  * zone). Best-effort like the language read: a failure leaves the zone
  * unset and the business zone decides, it never fails the claim.
+ * addressOverride selects the address the inference may use: undefined
+ * (the default) reads the lead address from vars, null uses no address
+ * at all. A caller naming a fixed saved contact passes null, the run's
+ * lead address is not that contact's address and must never feed their
+ * inference or be persisted onto their row.
  */
 async function applyContactTimezoneInference(
   supabase: Supabase,
@@ -1074,12 +1079,16 @@ async function applyContactTimezoneInference(
   storedZone: string | null,
   storedSource: string | null,
   phone: string,
-  persistContext: ContactTimezonePersistContext
+  persistContext: ContactTimezonePersistContext,
+  addressOverride?: string | null
 ): Promise<void> {
   const inference = inferContactTimezone({
     storedZone,
     storedSource,
-    address: leadAddressFromVars(scope.vars),
+    address:
+      addressOverride === undefined
+        ? leadAddressFromVars(scope.vars)
+        : addressOverride,
     phone
   });
   // The helper owns both scope fields: whichever it does not set, it
@@ -1687,20 +1696,18 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // active branch path: never an earlier step, and never a step in an
   // untaken branch arm, which cannot name the recipient of the sends still
   // to come. Run the same inference the claim start runs on the ref's
-  // stored zone and phone: a weak stored zone is overridden by a unique
-  // address or area-code inference, and an ambiguous inference sets
-  // candidate zones instead of leaving the send to fall through to the
-  // step literal, the location, or the business clock. The fallback never
+  // stored zone and phone, and nothing else: the recipient is a fixed
+  // saved contact, so the run's lead address must not feed the inference
+  // or be persisted onto their row. A weak stored zone is overridden by a
+  // unique area-code inference, and an ambiguous inference sets candidate
+  // zones instead of leaving the send to fall through to the step
+  // literal, the location, or the business clock. The fallback never
   // runs while a phone key exists: a phone key names the recipient even
   // when its row has no stored zone, so the toRef contact's clock is never
-  // borrowed while one exists (#2262). The same gate is on #2266's
-  // contact-ref fallback (no contact zone set, no phone key remembered),
-  // so whichever of #2307 and #2266 merges second rebases onto this one
-  // consistent rule, not two: the first fallback to set a zone wins, and
-  // a later one does not re-run inference on a different ref and override
-  // it. Best-effort, like the phone-key read: no such step leaves the zone
-  // unset, and the location, then the business clock decides.
-  if (!contactPhoneKey() && !scope.contactTimezone && !contactZonePhoneKey) {
+  // borrowed while one exists (#2262). Best-effort, like the phone-key
+  // read: no such step leaves the zone unset, and the location, then the
+  // business clock decides.
+  if (!contactPhoneKey()) {
     const refEntry = flat.find(
       (e, i) =>
         i >= resolvedIndex &&
@@ -1715,7 +1722,10 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         if (hit) {
           // The ref row exists (it was just resolved), so the persist is
           // an update, never an insert; when the ref is an employee with
-          // no contacts row, the update is a silent no-op.
+          // no contacts row, the update is a silent no-op. The address
+          // override is null: the saved contact is inferred only from
+          // their own stored zone and phone, never from the run's lead
+          // address.
           await applyContactTimezoneInference(
             supabase,
             run.business_id,
@@ -1723,7 +1733,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             hit.timezone ?? null,
             hit.timezoneSource ?? null,
             hit.phone,
-            { exists: true, primaryE164: hit.phone }
+            { exists: true, primaryE164: hit.phone },
+            null
           );
         }
       } catch (e) {
