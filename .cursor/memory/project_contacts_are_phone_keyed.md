@@ -28,8 +28,11 @@ by both the Edge worker and the Next app: `emailContactKey`, `contactKeyEmail`,
    closed, but code that reads the column raw does not.
 2. **Never put an email key in a PostgREST `.or()` filter.** Use
    `contactAliasOrFilter`, which returns null for an email key so the caller
-   uses `.eq("customer_e164", key)`. `alias_e164s` only ever collects NUMBERS a
-   merge folded away, so the alias arm could not match an address anyway.
+   uses `.eq("customer_e164", key)`. `alias_e164s` collects numbers only,
+   never an address: numbers a merge folded away, and phones an import
+   attached (a new number whose email matches an existing phone-keyed
+   customer is recorded there by the CSV import's email cross-conflict).
+   So the alias arm could not match an address anyway.
 
 A DB CHECK (`contacts_email_key_matches_email`) ties an `email:<addr>` row to
 `<addr>` in its own `email` column, and `record_customer_interaction` fills that

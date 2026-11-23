@@ -18,6 +18,7 @@
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
+import { emailIlikePattern } from "../supabase/functions/_shared/contact_key.ts";
 import { usablePhoneAlias } from "../src/lib/contacts/phone-primary.ts";
 import { loadEnv } from "./_shared.ts";
 
@@ -56,11 +57,14 @@ async function resolveTenant(db: SupabaseClient, raw: string): Promise<{ id: str
     if (!data) fail(`no business with id ${raw}`, 2);
     return data as { id: string; name: string };
   }
-  const exact = await db.from("businesses").select("id, name").ilike("name", raw);
+  // Escape ilike wildcards so a business name containing % or _ matches
+  // literally instead of matching other tenants.
+  const escaped = emailIlikePattern(raw);
+  const exact = await db.from("businesses").select("id, name").ilike("name", escaped);
   if (exact.error) fail(`tenant lookup: ${exact.error.message}`);
   let rows = (exact.data ?? []) as Array<{ id: string; name: string }>;
   if (rows.length === 0) {
-    const fuzzy = await db.from("businesses").select("id, name").ilike("name", `%${raw}%`);
+    const fuzzy = await db.from("businesses").select("id, name").ilike("name", `%${escaped}%`);
     if (fuzzy.error) fail(`tenant lookup: ${fuzzy.error.message}`);
     rows = (fuzzy.data ?? []) as Array<{ id: string; name: string }>;
   }
@@ -110,6 +114,14 @@ function sampleOf(rows: Candidate[]): unknown[] {
   }));
 }
 
+function byTenantCounts(rows: Candidate[]): Array<{ business_id: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.business_id, (counts.get(row.business_id) ?? 0) + 1);
+  return [...counts.entries()]
+    .map(([business_id, count]) => ({ business_id, count }))
+    .sort((a, b) => b.count - a.count);
+}
+
 async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");
   const dryFlag = process.argv.includes("--dry-run");
@@ -130,6 +142,7 @@ async function main(): Promise<void> {
     mode: apply ? "apply" : "dry-run",
     tenant: tenant ? { id: tenant.id, name: tenant.name } : "all",
     before: before.length,
+    byTenant: byTenantCounts(before),
     sample: sampleOf(before)
   };
 
@@ -141,7 +154,6 @@ async function main(): Promise<void> {
 
   let promoted = 0;
   let merged = 0;
-  let already = 0;
   const failures: string[] = [];
   for (const row of before) {
     const { data, error } = await db.rpc("promote_email_contact_to_phone", {
@@ -169,12 +181,8 @@ async function main(): Promise<void> {
   }
 
   const after = await loadCandidates(db, tenant?.id ?? null);
-  // A row whose phone was already primary before this pass is not in `before`.
-  // Count it only so a partial retry is visible next to the write totals.
-  already = before.length - promoted - merged - failures.length;
   report.promoted = promoted;
   report.merged = merged;
-  report.unchanged = already;
   report.failed = failures.length;
   report.failures = failures.slice(0, 20);
   report.after = after.length;
