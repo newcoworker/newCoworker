@@ -117,7 +117,7 @@ export const RESIDENCY_WINDOWS_OUT_OF_SCOPE = [
     reads: "email_log + sms_inbound_jobs, the reply cutoff for a nurture pause",
     /** Pinned by the lockstep test: the pause default is a deferral length. */
     evidenceFile: "supabase/functions/_shared/follow_up_cadence.ts",
-    evidence: "facts.pauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS",
+    evidence: "flowPauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS",
     why:
       "a pause length, not a recency window: it sets how long a reply defers the series, and " +
       "the reply cutoff it feeds starts at the run's own recorded pause and excludes the " +

@@ -211,7 +211,8 @@ export type CadenceFacts = {
   marketingUnsubscribed?: boolean;
   /**
    * Nurture only: days a reply pauses the series (flow pauseOnResponse,
-   * else the nurture default). Null outside nurture mode.
+   * else the cadence's pauseDays, else the nurture default). Null outside
+   * nurture mode.
    */
   pauseDays?: number | null;
 };
@@ -454,6 +455,21 @@ export function pauseOnResponseDays(options: unknown): number | null {
   const days = (raw as { days?: unknown }).days;
   if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30) return null;
   return days;
+}
+
+/**
+ * Days a reply pauses a nurture cadence: a flow pauseOnResponse wins,
+ * then the cadence's own pauseDays, then the 5-day default. The worker
+ * and the decision layer must agree, or the pause the worker stamps and
+ * the pause the decision defers on disagree. The cadence value is
+ * validated to 1..30 by cadenceProblems before a cadence reaches here,
+ * so no re-check is needed.
+ */
+export function nurturePauseDays(
+  cadence: LeadFollowUpCadence,
+  flowPauseDays: number | null
+): number {
+  return flowPauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS;
 }
 
 function stateKey(stepId: string, suffix: string): string {
@@ -1042,7 +1058,11 @@ const REFUSAL_PHRASES = [
  * not a pattern here: it needs its object and its mood checked, so
  * hasUnsubscribeOptOut handles it. A match preceded directly by
  * dont, do not, never or nunca does not count: "please dont stop texting
- * me" is asking us to continue. "remove me from" is not a pattern here:
+ * me" is asking us to continue. Neither does one preceded by those words
+ * plus "ever" ("dont ever stop texting me"), unless the match itself
+ * starts with "do not" or "dont": "Never, ever, do not contact me" is an
+ * opt-out, the "ever" there intensifies the refusal instead of negating
+ * it. "remove me from" is not a pattern here:
  * it needs its object checked, so hasRemoveMeOptOut handles it.
  */
 const OPT_OUT_PATTERNS: readonly RegExp[] = [
@@ -1092,7 +1112,17 @@ function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
   const words = before.split(" ");
   const last = words[words.length - 1];
   if (last === "dont" || last === "never" || last === "nunca") return true;
-  return words.length >= 2 && words[words.length - 2] === "do" && last === "not";
+  if (words.length >= 2 && words[words.length - 2] === "do" && last === "not") return true;
+  // "dont ever stop texting me" asks us to continue: "ever" between the
+  // negator and the stop verb does not break the negation. But the match
+  // itself may start with a negation ("do not contact me"), and then the
+  // "ever" intensifies the refusal instead of negating it ("Never, ever,
+  // do not contact me" is an opt-out), so the "ever" rule does not apply
+  // to a match that starts with "do not" or "dont".
+  if (/(?:^| )(dont|never|nunca|do not) ever$/.test(before)) {
+    return !/^(do not|dont)\b/.test(cleaned.slice(matchIndex));
+  }
+  return false;
 }
 
 /**
@@ -1577,8 +1607,7 @@ export function decideFollowUp(input: {
       // stamps the pause var too, so a reply during the pause extends it
       // and the inbound path parks the run; this is the backstop when the
       // var was never stamped.
-      const days =
-        facts.pauseDays ?? cadence.nurture?.pauseDays ?? NURTURE_DEFAULT_PAUSE_DAYS;
+      const days = nurturePauseDays(cadence, facts.pauseDays);
       return defer("paused", pushOutOfQuiet(cadence, facts.nowMs + days * DAY_MS), state);
     }
     return { action: "done", reason: "human_replied", state };

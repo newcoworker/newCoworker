@@ -15,6 +15,7 @@ import {
   decideFollowUp,
   emptyCadenceState,
   nurtureEnteredOnSend,
+  nurturePauseDays,
   parseLeadFollowUpCadence,
   readCadenceState,
   topReplyText,
@@ -754,6 +755,11 @@ describe("classifyCadenceReply", () => {
     ["nope, maybe in the summer", "other"],
     ["nah, call me in the winter", "other"],
     ["not interested in listing right now", "other"],
+    // "never" and "ever" only make a refusal permanent; on their own
+    // they do not create one. A statement about never selling is about
+    // the property, not a refusal of contact, so the series keeps going.
+    ["I will never sell", "other"],
+    ["Not selling. Ever.", "other"],
     // Deliberate: a refusal with a time qualifier is a timing objection,
     // so it keeps nurturing instead of ending the series.
     ["not interested right now", "other"],
@@ -788,6 +794,9 @@ describe("classifyCadenceReply", () => {
     ["Please don't remove me from your list", "other"],
     ["Do not stop texting me", "other"],
     ["Never stop texting me, I love the updates", "other"],
+    // "dont ever stop" asks us to continue: "ever" between the negator
+    // and the stop verb does not break the negation.
+    ["dont ever stop texting me lol", "other"],
     ["sí, me interesa", "other"],
     ["me interesa, cuéntame más", "other"],
     // "remove me from" counts only when its object is our list, texts,
@@ -799,6 +808,10 @@ describe("classifyCadenceReply", () => {
     ["unsubscribe from Zillow alerts", "other"],
     ["how do I unsubscribe?", "other"],
     ["How do I unsubscribe from your list?", "other"],
+    // The "how do I" question guard is about the phrasing, not the
+    // punctuation: a bare "how do i unsubscribe" asks how, with or
+    // without the question mark.
+    ["how do i unsubscribe", "other"],
     ["I didn't unsubscribe", "other"],
     ["I did not unsubscribe", "other"],
     ["Please don't unsubscribe me", "other"]
@@ -806,6 +819,24 @@ describe("classifyCadenceReply", () => {
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
     expect(classifyCadenceReply(text)).toBe(expected);
+  });
+});
+
+describe("nurturePauseDays", () => {
+  // One precedence, shared by the worker and the decision layer: a flow
+  // pauseOnResponse wins, then the cadence's own pauseDays, then the
+  // 5-day default. The worker used to read only the flow value (or the
+  // default), so a cadence that set pauseDays still paused 5 days.
+  it("prefers the flow pauseOnResponse over the cadence pauseDays", () => {
+    expect(nurturePauseDays(nurtureCadence({}, { pauseDays: 14 }), 3)).toBe(3);
+  });
+
+  it("uses the cadence pauseDays when the flow sets none", () => {
+    expect(nurturePauseDays(nurtureCadence({}, { pauseDays: 14 }), null)).toBe(14);
+  });
+
+  it("falls back to the 5-day default when neither is set", () => {
+    expect(nurturePauseDays(nurtureCadence(), null)).toBe(5);
   });
 });
 

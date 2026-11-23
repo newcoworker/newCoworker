@@ -323,8 +323,8 @@ import {
   defaultFirstWeekCadence,
   followUpHumanReplied,
   isNurtureCadence,
-  NURTURE_DEFAULT_PAUSE_DAYS,
   nurtureEnteredOnSend,
+  nurturePauseDays,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
@@ -4196,11 +4196,12 @@ async function followUpCadenceStep(
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
   const pauseTrigger = readResponsePauseTrigger(scope.vars);
   // Nurture pauses on every reply by default (5 days); a flow
-  // pauseOnResponse wins when one is set. The effective pause length is
-  // what responsePauseStartedAtMs subtracts, or the reply that opened the
+  // pauseOnResponse wins when one is set, then the cadence's own
+  // pauseDays. The effective pause length is what
+  // responsePauseStartedAtMs subtracts, or the reply that opened the
   // pause counts again when the run wakes.
   const pauseDays = nurture
-    ? (pauseOnResponseDays(scope.definition?.options) ?? NURTURE_DEFAULT_PAUSE_DAYS)
+    ? nurturePauseDays(cadence, pauseOnResponseDays(scope.definition?.options))
     : pauseOnResponseDays(scope.definition?.options);
   const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
   let replyTrigger: FoundHumanReply | null = null;

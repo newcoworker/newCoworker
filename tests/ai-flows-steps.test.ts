@@ -3619,13 +3619,34 @@ describe("followUpCadenceStep: a nurture pause uses the nurture default for the 
     // a reply, so the cutoff must use the pause length the nurture pause
     // actually applies: with the flow-only days (null) the cutoff is 0,
     // the reply that opened the pause counts again at the pause-end wake,
-    // and the series re-pauses forever instead of resuming.
+    // and the series re-pauses forever instead of resuming. The default
+    // now lives in nurturePauseDays (flow, then cadence, then 5 days),
+    // which the worker calls here; the helper's own tests pin the
+    // fallback.
     const fs = await import("node:fs/promises");
     const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
     const start = src.indexOf("async function followUpCadenceStep(");
     const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
-    expect(body).toContain("?? NURTURE_DEFAULT_PAUSE_DAYS");
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
     expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+  });
+});
+
+describe("followUpCadenceStep: a nurture reply pauses for the cadence's own pauseDays", () => {
+  it("honors cadence.nurture.pauseDays when the flow sets no pauseOnResponse", async () => {
+    // #2300 round 5: the worker paused 5 days on every nurture reply
+    // even when the cadence set its own pauseDays, because it read only
+    // the flow's pauseOnResponse (or the 5-day default). The decision
+    // layer already fell back to cadence.nurture.pauseDays, so the two
+    // disagreed: the worker stamped a 5-day pause while the decision
+    // deferred for the cadence's own length. The flow-only expression
+    // must be gone, not just supplemented.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
+    expect(body).not.toContain("pauseOnResponseDays(scope.definition?.options) ?? NURTURE_DEFAULT_PAUSE_DAYS");
   });
 });
 
