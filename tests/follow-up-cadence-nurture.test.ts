@@ -1151,7 +1151,27 @@ describe("classifyCadenceReply", () => {
     // Round 11, item 4 (optional): "gracias" is a polite word, and
     // "message me on whatsapp" is a requested channel.
     ["no mas textos gracias", "not_interested"],
-    ["Don't text me, message me on whatsapp", "other"]
+    ["Don't text me, message me on whatsapp", "other"],
+    // Round 12, item 1: "jamas" joins "nunca" in the never opt-out
+    // pattern, and "(no|nunca|jamas) (me )?vuelva[ns]? a ..." covers
+    // "jamas me vuelvas a escribir". Bare "jamas" is not a widener
+    // (like bare "nunca"), so "jamas ... hasta enero" still pauses.
+    ["Jamás me escribas", "not_interested"],
+    ["jamas me llames", "not_interested"],
+    ["Jamás me vuelvas a escribir", "not_interested"],
+    ["Jamás me escribas hasta enero", "other"],
+    // Round 12, item 2: "thanks for everything", "thank you for
+    // everything" and "gracias por todo" are polite sign-offs.
+    ["No mas mensajes, gracias por todo", "not_interested"],
+    ["No more texts, thanks for everything", "not_interested"],
+    // Round 12, item 3: a "despues de las <time>" redirect gated by
+    // the widener, mirroring "antes de las".
+    ["nunca me llames despues de las 8", "other"],
+    ["nunca mas me llames despues de las 8", "not_interested"],
+    // Round 12, item 4: the joiner skip handles two-word joiners
+    // ("and or", "or to") before the second number, not just one.
+    ["stop texting me after 2 and or 3 times", "not_interested"],
+    ["stop texting me after 2 or to 3 times", "not_interested"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {

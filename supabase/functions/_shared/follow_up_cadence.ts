@@ -1079,8 +1079,10 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   // email me" and "dont call or text me" refuse every channel listed,
   // not just the first.
   /\b(do not|dont|never) ((text|call|email|message|contact)(ing)?( or| and)? ?)+(me|us)\b/g,
-  // "no me vuelvas a escribir" (do not write to me again).
-  /\bno (me )?vuelva[ns]? a (escribir|llamar|contactar)(me)?\b/g,
+  // "no me vuelvas a escribir" (do not write to me again), and the
+  // same refusal with "nunca" or "jamas" in front: "jamas me vuelvas
+  // a escribir" ends the series too.
+  /\b(no|nunca|jamas) (me )?vuelva[ns]? a (escribir|llamar|contactar)(me)?\b/g,
   // An imperative followed by never is a refusal, not a redirect:
   // "llamame nunca" means never call me.
   /\b(llamame|escribeme|mandame) (nunca|jamas|never)\b/g,
@@ -1102,11 +1104,15 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
  * opt-out even though "never" sits just before it. "nunca mas" is the
  * same refusal in the second person: "nunca mas me escribas" ends the
  * series, while bare "nunca me escribas hasta enero" still pauses
- * (the "hasta" redirect fires there).
+ * (the "hasta" redirect fires there). "jamas" reads the same way:
+ * "jamas me escribas" ends the series, while bare "jamas me escribas
+ * hasta enero" still pauses, because bare "jamas" is not a widener
+ * (only "jamas mas" is, like "nunca mas"). The pattern covers
+ * "jamas mas" too, mirroring "nunca mas".
  */
 const NEVER_OPT_OUT_PATTERNS: readonly RegExp[] = [
   /\b(never( ever)?|dont ever|do not ever) (text|contact|call|message|email) (me|us)( again)?\b/,
-  /\bnunca( mas)? me (llamen|escriban|contacten|llames|escribas|contactes)\b/
+  /\b(nunca|jamas)( mas)? me (llamen|escriban|contacten|llames|escribas|contactes)\b/
 ];
 
 /** True when the words after "from" name our own list, texts, contacts or mailing, or "this". */
@@ -1149,14 +1155,18 @@ function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
 /**
  * True when the rest after an opt-out match is empty or only polite
  * words. "remove my number please" is still an opt-out; "remove my
- * number from the listing" is about the listing, not us.
+ * number from the listing" is about the listing, not us. A polite
+ * unit is one word, or one of the multi-word sign-offs ("thanks for
+ * everything", "thank you for everything", "gracias por todo").
  */
 function isOnlyPoliteWords(rest: string): boolean {
   const trimmed = rest.trim();
   if (!trimmed) return true;
   // "por favor" is a polite word too ("no mas mensajes por favor"),
-  // and so is "gracias" ("no mas textos gracias").
-  return /^(please|pls|thanks|thank you|ok|now|already|it|por favor|gracias)( (please|pls|thanks|thank you|ok|now|already|it|por favor|gracias))*$/.test(trimmed);
+  // and so is "gracias" ("no mas textos gracias"). The longer
+  // phrases come first so the alternation prefers them over their
+  // prefixes ("thanks", "thank you", "gracias").
+  return /^(?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias)(?: (?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias))*$/.test(trimmed);
 }
 
 /**
@@ -1167,7 +1177,8 @@ function isOnlyPoliteWords(rest: string): boolean {
  * "better to (text|call|email)", "mejor" with a channel/time/place word
  * after it (but not "mejor por favor"), "escribeme / llamame / mandame"
  * (optionally with a message or email, but not when followed by nunca /
- * jamas / never), "tan tarde", "antes de las <time>", "after/before" a
+ * jamas / never), "tan tarde", "antes de las <time>", "despues de las
+ * <time>", "after/before" a
  * clock time (never a number followed by a count noun like messages or
  * times, and "after 2 or 3 times" counts the word after the second
  * number), "at work" right after a channel verb, "about <topic>"
@@ -1190,9 +1201,9 @@ function isOnlyPoliteWords(rest: string): boolean {
  * span does not count, and a permanent word ("ever", "any day",
  * "again", ...) makes the weekday, today, until and after-time forms
  * part of the refusal instead of a redirect, while a widener ("nunca
- * mas", "jamas", "para siempre", "ni hasta", ...) does the same for
- * the "tan tarde", "antes de las" and "hasta" forms (bare "nunca" is
- * not a widener). "just / only / i prefer"
+ * mas", "jamas mas", "para siempre", "ni hasta", ...) does the same for
+ * the "tan tarde", "antes de las", "despues de las" and "hasta" forms
+ * (bare "nunca" and bare "jamas" are not wideners). "just / only / i prefer"
  * count only with a redirect-only tail, "use" only with 7 or more
  * digits, "mejor por" only with a channel and "mejor en" only with
  * "la (manana|tarde|noche)" or "otro momento", and "after/before" a
@@ -1330,12 +1341,13 @@ function hasAfterBeforeClockTime(cleaned: string): boolean {
     // "after 2 or 3 times": the joiner ("or", "and", "to") joins two
     // numbers, so skip it and the next number, then check what
     // follows. Nothing after the second number is still a clock
-    // time ("call after 5 or 6"); a count noun is not.
-    if (
-      (words[0] === "or" || words[0] === "and" || words[0] === "to") &&
-      /^\d+$/.test(words[1] ?? "")
-    ) {
-      const rest = words.slice(2).join(" ");
+    // time ("call after 5 or 6"); a count noun is not. A two-word
+    // joiner ("and or", "or to") counts the same way, so skip up to
+    // two joiner words before the second number.
+    let skip = 0;
+    while (skip < 2 && (words[skip] === "or" || words[skip] === "and" || words[skip] === "to")) skip++;
+    if (skip > 0 && /^\d+$/.test(words[skip] ?? "")) {
+      const rest = words.slice(skip + 1).join(" ");
       if (!rest) return true;
       if (NON_NOUN_AFTER_TIME.has(rest.split(" ")[0])) return true;
       continue;
@@ -1356,13 +1368,14 @@ function hasRedirect(cleaned: string): boolean {
   // "ever" from matching inside it.
   const refused = negatedChannels(cleaned);
   const hasPermanentWord = /\b(ever|any( other)? day|anytime|at all|forever|again|nunca|jamas)\b/.test(cleaned);
-  // A widener makes the "tan tarde", "antes de las" and "hasta"
-  // forms part of the refusal instead of a redirect: "nunca mas me
-  // escribas hasta enero" ends the series, while "nunca me escribas
-  // hasta enero" pauses it. Bare "nunca" is not a widener, and this
-  // is not the permanent-word list: the weekday, today, until and
-  // after-time forms keep their own gate.
-  const hasWidener = /\b(ever|any( other)? day|anytime|at all|forever|again|nunca mas|jamas|para siempre|ni hasta)\b/.test(cleaned);
+  // A widener makes the "tan tarde", "antes de las", "despues de
+  // las" and "hasta" forms part of the refusal instead of a redirect:
+  // "nunca mas me escribas hasta enero" ends the series, while
+  // "nunca me escribas hasta enero" pauses it. Bare "nunca" and bare
+  // "jamas" are not wideners (only "nunca mas" and "jamas mas" are),
+  // and this is not the permanent-word list: the weekday, today,
+  // until and after-time forms keep their own gate.
+  const hasWidener = /\b(ever|any( other)? day|anytime|at all|forever|again|nunca mas|jamas mas|para siempre|ni hasta)\b/.test(cleaned);
   if (/\binstead\b(?! of\b)/.test(cleaned)) return true;
   if (/\b(text|call|email) is better\b/.test(cleaned)) return true;
   if (/\bbetter to (text|call|email)\b/.test(cleaned)) return true;
@@ -1382,11 +1395,13 @@ function hasRedirect(cleaned: string): boolean {
   if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never)\b)/.test(cleaned)) return true;
   if (!hasWidener && padded.includes(" tan tarde ")) return true;
   if (!hasWidener && /\bantes de la[s]? \d+\b/.test(cleaned)) return true;
+  if (!hasWidener && /\bdespues de la[s]? \d+\b/.test(cleaned)) return true;
   // After/before a clock time counts, never a number followed by a
   // count noun. A permanent word gates both forms: "Never text me
   // again after 2 warnings" is a refusal, "call after 5" is a pause.
-  // "antes de las" above is gated by the widener, not by the
-  // permanent word: "nunca me llamen antes de las 9" still pauses.
+  // "antes de las" and "despues de las" above are gated by the
+  // widener, not by the permanent word: "nunca me llamen antes de
+  // las 9" still pauses.
   if (
     !hasPermanentWord &&
     /\b(after|before) (\d+(am|pm)|morning|afternoon|evening|night|tomorrow|work|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(cleaned)
