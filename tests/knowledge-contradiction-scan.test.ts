@@ -359,6 +359,191 @@ describe("knowledge-contradiction scan", () => {
     expect(deps.scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("does not re-open a settled price conflict when the owner confirmed a typed-in value", async () => {
+    // The BDD case: the owner confirmed $150/week, a value neither
+    // detected cluster held (free text, not a pick). The live sources
+    // now agree on $150/week; only the sent email still says
+    // $800/month. The rehash guard must still recognize the settled
+    // value instead of treating the typed-in confirm as no confirm.
+    const resolvedRow = {
+      id: "conflict-price",
+      business_id: BIZ,
+      fact_key: "price",
+      status: "resolved",
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } },
+            { source: "memory", location: "memory.md", excerpt: "$100/week", ref: { kind: "memory" } }
+          ]
+        },
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "$200/week",
+              ref: { kind: "flow", flowId: FLOW_ID, flowName: "KYP Leads", stepId: "send_sms", field: "body" }
+            }
+          ]
+        },
+        {
+          displayValue: "$800/month",
+          displayValues: ["$800/month"],
+          normalized: 800,
+          locations: [
+            {
+              source: "email_outbound",
+              location: "sent email 2026-11-18",
+              excerpt: "$800/month",
+              ref: { kind: "outbound", table: "email_log", rowId: "email-1" }
+            }
+          ]
+        }
+      ],
+      resolution: {
+        confirmedValue: "$150/week",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $150/week.",
+        soul_md: "",
+        memory_md: "The owner confirmed the price is $150/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "KYP Leads",
+          enabled: true,
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [{ id: "send_sms", type: "send_sms", body: "Your first week is just $150/week." }]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        } as unknown as AiFlowRow
+      ]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "email-1",
+            subject: "Welcome",
+            body_preview: "Welcome! Your membership is $800/month.",
+            created_at: "2026-11-18T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow])
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("does not re-open a settled policy conflict when the owner confirmed a typed-in claim", async () => {
+    // The policy analogue of the typed-in price: the owner confirmed
+    // "store credit only", a claim neither detected cluster held. The
+    // live sources now state it; only the sent email still says "no
+    // refunds". A bare policy claim extracts to nothing, so the guard
+    // compares it by its lowercased statement.
+    const resolvedRow = {
+      id: "conflict-policy",
+      business_id: BIZ,
+      fact_key: "policy:refund",
+      status: "resolved",
+      values: [
+        {
+          displayValue: "full refund",
+          displayValues: ["full refund"],
+          normalized: "full refund",
+          locations: []
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: []
+        }
+      ],
+      resolution: {
+        confirmedValue: "store credit only",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Policies\nWe offer store credit only.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow]),
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true,
+        facts: [
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "store credit only",
+            normalized: "store credit only",
+            confidence: "high",
+            source: "identity",
+            location: "identity.md",
+            excerpt: "We offer store credit only.",
+            ref: { kind: "identity" }
+          },
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "no refunds",
+            normalized: "no refunds",
+            confidence: "high",
+            source: "email_outbound",
+            location: "sent email",
+            excerpt: "No refunds.",
+            ref: { kind: "outbound", table: "email_log", rowId: "em-1" }
+          }
+        ]
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
   it("does not re-open a settled policy conflict when only sent history states the old claim", async () => {
     const resolvedRow = {
       id: "conflict-policy",

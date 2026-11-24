@@ -51,6 +51,7 @@ import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type ConflictValue, type DetectedConflict } from "./detect";
+import { extractFacts } from "./extract";
 import {
   detectPolicyConflicts,
   extractPolicyFacts,
@@ -454,13 +455,41 @@ const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
  * The confirmed value, in the comparable form the row itself stored:
  * the cluster it came from. A bare confirmed value ("9am-5pm", policy
  * text) never re-extracts to the row's fact key, so the stored cluster
- * is the only form that works for every kind. A confirmed value that
- * matches no stored cluster (the owner typed a new value) cannot be
- * compared, so the guard does not suppress it. displayValues always
- * carries the representative spelling, so one includes covers it.
+ * is the form that works for every kind. But the owner may confirm a
+ * typed-in value no stored cluster holds (BDD: $150/week, free text,
+ * not a pick): then no stored cluster contains it, and the guard would
+ * skip the row and re-open the settled conflict. Build the cluster
+ * from the confirmed value itself in that case: a deterministic value
+ * extracts to its comparable form, and a policy claim compares by its
+ * lowercased statement, the form detection stores. The fact key is
+ * never re-extracted: the guard already matched the row by its stored
+ * fact key.
  */
-function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue | undefined {
-  return (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
+function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue {
+  const stored = (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
+  if (stored) return stored;
+  const extracted = extractFacts({
+    source: "identity",
+    location: "confirmed value",
+    ref: { kind: "identity" },
+    text: confirmedValue
+  })[0];
+  if (extracted) {
+    return {
+      displayValue: confirmedValue,
+      displayValues: [confirmedValue],
+      normalized: extracted.normalized,
+      rangeHigh: extracted.rangeHigh,
+      unit: extracted.unit,
+      locations: []
+    };
+  }
+  return {
+    displayValue: confirmedValue,
+    displayValues: [confirmedValue],
+    normalized: confirmedValue.toLowerCase().replace(/\s+/g, " ").replace(/[.?!]+$/g, "").trim(),
+    locations: []
+  };
 }
 
 /**
@@ -481,7 +510,6 @@ function conflictRehashesResolved(
   for (const row of resolvedRows) {
     if (row.fact_key !== conflict.factKey || !row.resolution) continue;
     const confirmed = confirmedCluster(row, row.resolution.confirmedValue);
-    if (!confirmed) continue;
     let agrees = false;
     let allDisagreeingOutboundOnly = true;
     for (const value of conflict.values) {
