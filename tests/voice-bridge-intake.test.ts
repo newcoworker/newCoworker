@@ -1627,12 +1627,17 @@ describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () 
     expect(line).toContain('"Thanks. I\'ll try them again another time."');
   });
 
-  it("when the lead comes to the phone, greet them with the opening line and continue", () => {
+  it("when the lead comes to the phone, introduce yourself once in a short line and continue", () => {
+    // Round 10: the old "greet them naturally with your opening line as
+    // if the call just began" conflicted with the say-once rule the
+    // opener was already spent on the gatekeeper. The lead now gets one
+    // short introduction, matching the gatekeeper handoff exception.
     const line = gatekeeperLine("BA Fitness");
     expect(line).toContain("When the lead comes to the phone");
     expect(line).toContain('"hello"');
     expect(line).toContain('"speaking"');
-    expect(line).toContain("greet them naturally with your opening line");
+    expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
+    expect(line).not.toContain("as if the call just began");
     expect(line).toContain("continue the conversation");
     expect(line).toContain("Only if the gatekeeper clearly says");
     expect(line).toContain("not available");
@@ -2692,5 +2697,46 @@ describe("intakeSystemInstruction: #2296 opener-once exception for the gatekeepe
     const cue = coordinatorGreetingCue("Hi, this is BA Fitness calling about your home.", "inbound");
     expect(cue).toContain("say it only once");
     expect(cue).not.toContain(exception);
+  });
+});
+
+/**
+ * #2296 round 10 (NCPO review of 0d2e9c6, Nov 23): the gatekeeper
+ * exception leaked onto the ungated inbound prompt. GATEKEEPER_OPENER_
+ * EXCEPTION is appended to the shared greetOnce string, so the inbound
+ * seller prompt mentions a gatekeeper handoff even though rounds 7 and 8
+ * kept the gatekeeper rule off that path. The exception now ships only
+ * where gatekeeperLine ships, under one shared condition, and
+ * gatekeeperLine itself says to introduce the lead once in a short line
+ * instead of greeting them as if the call just began.
+ */
+describe("intakeSystemInstruction: #2296 round 10 gatekeeper exception only where a gatekeeper can answer", () => {
+  const exception = GATEKEEPER_OPENER_EXCEPTION;
+  const sayOnce =
+    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is. ";
+
+  it("the ungated inbound prompt carries neither the exception nor the word gatekeeper", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(exception);
+    expect(instr).not.toContain("gatekeeper");
+  });
+
+  it("the outbound, transfer and ivr-gated prompts still carry the exception right after the say-once rule", () => {
+    const transfer = intakeSystemInstruction(
+      "BA Fitness", undefined, "America/Denver", [], true, { agentName: "Dave" }, false, undefined, undefined, true, false, undefined, false
+    );
+    for (const instr of [assemblePaths().outbound, transfer, assemblePaths().ivrGatedInbound]) {
+      expect(instr).toContain(exception);
+      // Right after the say-once rule: the exception is part of greetOnce,
+      // so the text between the rule and the exception is only the rule's
+      // own tail, never another rule.
+      expect(instr.slice(instr.indexOf("Say your opening line only ONCE"), instr.indexOf(exception))).toBe(sayOnce);
+    }
+  });
+
+  it("gatekeeperLine no longer says to greet the lead as if the call just began", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).not.toContain("as if the call just began");
+    expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
   });
 });

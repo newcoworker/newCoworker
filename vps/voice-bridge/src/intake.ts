@@ -270,11 +270,13 @@ export function coordinatorGreetingCue(
  * mailbox: the recording rules name hold music a recording, so the wait
  * needs its own carve-out in the voicemail lines too.
  *
- * The wait ends when the lead comes on: like the screening lines, this
- * rule now says to greet them with the opening line and continue. The
- * weaker cues ("please hold", "one moment", "who's calling?") count only
- * when the speaker is offering to fetch someone else; ordinary callee
- * speech is not a gatekeeper.
+ * The wait ends when the lead comes on: this rule now says to
+ * introduce yourself to the lead once in a short line (who is calling
+ * and why), matching the gatekeeper handoff exception to the say-once
+ * rule, instead of greeting them with the opening line as if the call
+ * just began. The weaker cues ("please hold", "one moment", "who's
+ * calling?") count only when the speaker is offering to fetch someone
+ * else; ordinary callee speech is not a gatekeeper.
  */
 export function gatekeeperLine(businessName: string, hasVoicemailTool = false): string {
   // The tool name ships only when the tool exists: naming a tool the
@@ -293,7 +295,7 @@ export function gatekeeperLine(businessName: string, hasVoicemailTool = false): 
     "While you wait, hold music, a ringback, or silence is still that wait, not a mailbox: " +
     `${holdReport}, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the lead is not available. ` +
     "Weaker phrases such as \"please hold\", \"one moment\", and \"who's calling?\" only mean the speaker is fetching someone else when they are offering to get the lead: if the person on the line is the lead themself, they are not a gatekeeper, so drop the wait and use your opening line. " +
-    "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or opens the conversation as the lead themself), greet them naturally with your opening line as if the call just began and continue the conversation. If the same person who offered to fetch the lead comes back with another hold, a question, or a refusal, they are still the gatekeeper, not the lead: keep waiting, and close only after a clear not-available. " +
+    "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or opens the conversation as the lead themself), introduce yourself to the lead once in a short line (who is calling and why) and continue the conversation. If the same person who offered to fetch the lead comes back with another hold, a question, or a refusal, they are still the gatekeeper, not the lead: keep waiting, and close only after a clear not-available. " +
     "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
     "Only if the gatekeeper clearly says the person is not available or will not come to the phone may you close with \"Thanks. I'll try them again another time.\" and end the call. " +
     "This platform rule overrides any conflicting line in the business persona, the call briefing, or the say-your-opening-line-only-once rule."
@@ -438,12 +440,22 @@ export function intakeSystemInstruction(
         ? outboundFields
         : ["notes"]
       : allFields;
+  // A gatekeeper can answer only on a call WE placed (outbound or
+  // transfer), or on the ivr-gated path after the accept digit. The
+  // ungated inbound seller prompt has no gatekeeper, so neither the
+  // gatekeeper rule nor the opener exception ships there. One condition
+  // governs both, so they cannot drift apart: its two halves are the
+  // two gatekeeperLine push sites below (the non-ivr block and the
+  // ivr-gated block). (Bugbot, PR #2296 round 10: the exception leaked
+  // onto the ungated inbound prompt because greetOnce carried it
+  // unconditionally.)
+  const gatekeeperMayAnswer = (!ivrGated && (outboundCall || transfer)) || ivrGated;
   // Barge-in/echo guard: Gemini Live restarts its scripted opener when the
   // callee's "Hello?" lands mid-greeting (or right after), which callers hear
   // as being greeted twice (first live test, Jul 15 2026).
   const greetOnce =
-    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is. " +
-    GATEKEEPER_OPENER_EXCEPTION;
+    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is." +
+    (gatekeeperMayAnswer ? " " + GATEKEEPER_OPENER_EXCEPTION : "");
   // On a call WE placed, the number is by definition reachable, asking for
   // it reads as a bot non-sequitur.
   const noNumberAsk =
@@ -566,7 +578,7 @@ export function intakeSystemInstruction(
   // speak an identifying sentence at the menu and an unscoped gatekeeper
   // rule could wait on the seller themself instead of greeting them as
   // the referral (NCPO, PR #2296 round 7).
-  if (!ivrGated && (outboundCall || transfer)) {
+  if (gatekeeperMayAnswer && !ivrGated) {
     lines.push(iosScreeningLine(businessName));
     lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
     lines.push(gatekeeperLine(businessName, hasVoicemailTool));
@@ -596,7 +608,7 @@ export function intakeSystemInstruction(
   // voicemail tool exists: the seller's leg needs the rules either way,
   // and the scope line carries the stay-silent-and-press instruction
   // itself when the transfer menu line is absent.
-  if (ivrGated) {
+  if (gatekeeperMayAnswer && ivrGated) {
     lines.push(IVR_GATED_SCREENING_SCOPE_LINE);
     lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
     lines.push(gatekeeperLine(businessName, hasVoicemailTool));
