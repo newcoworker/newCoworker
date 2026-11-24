@@ -399,6 +399,39 @@ describe("knowledge-contradiction extract", () => {
     }
   });
 
+  it("does not extract ordinary sentences as addresses, and keeps real abbreviated addresses", () => {
+    // NCPO (J9T5): ordinary sentences still extract as addresses.
+    // A period is allowed only after a short abbreviation (N., W.,
+    // St.), so "2 days. Visit Main St" no longer matches on the
+    // period. And a street-name word may not be a common lowercase
+    // function word (on, of, at, in, for, the, and, to, with), so
+    // "3 dogs on Main St", "5 stars on Google Place" and "4 kinds of
+    // court" no longer match on the shared words either.
+    for (const text of [
+      "3 dogs on Main St",
+      "2 days. Visit Main St",
+      "5 stars on Google Place",
+      "4 kinds of court"
+    ]) {
+      const facts = extractFacts(input(text));
+      expect(facts.filter((fact) => fact.factKey === "address")).toHaveLength(0);
+    }
+    for (const text of [
+      "123 N. Main St",
+      "10 St. Louis Ave",
+      "1600 Martin Luther King Jr Boulevard"
+    ]) {
+      const facts = extractFacts(input(`Visit us at ${text}.`));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.factKey).toBe("address");
+      expect(facts[0]?.displayValue).toBe(text);
+    }
+    const reached = extractFacts(input("Open 7 days at 100 Main St"));
+    expect(reached).toHaveLength(1);
+    expect(reached[0]?.factKey).toBe("address");
+    expect(reached[0]?.displayValue).toBe("100 Main St");
+  });
+
   it("ignores template placeholders", () => {
     const facts = extractFacts(input("Your price is {{vars.price}} per week."));
     expect(facts).toHaveLength(0);

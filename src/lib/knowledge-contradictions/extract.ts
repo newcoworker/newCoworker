@@ -216,17 +216,22 @@ const STREET_SUFFIX =
   "(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl)";
 /**
  * A street address: the house number, then one to four street-name
- * words, then a street suffix. Two guards keep an earlier number
- * from swallowing the address: every street-name word must start
- * with a letter, so a later number ("100" in "Open 7 days at 100
- * Main St") can never sit inside the body, and at least one word is
- * required, so "St." as a name ("10 St. Louis Ave") cannot match as
- * the suffix. Words may end with an abbreviation period ("123 N.
- * Main St"), and four words still cover long names ("Martin Luther
- * King Jr Boulevard").
+ * words, then a street suffix. Three guards keep an earlier number
+ * from swallowing the address and ordinary sentences from matching
+ * as one: every street-name word must start with a letter, so a
+ * later number ("100" in "Open 7 days at 100 Main St") can never sit
+ * inside the body; a word may end with a period only when it is a
+ * short abbreviation of one or two letters ("N.", "W.", "St."), so
+ * "2 days. Visit Main St" cannot match on the period; and a
+ * street-name word may not be a common lowercase function word (on,
+ * of, at, in, for, the, and, to, with), so "3 dogs on Main St",
+ * "5 stars on Google Place" and "4 kinds of court" cannot match on
+ * the shared words. At least one word is required, so "St." as a name
+ * ("10 St. Louis Ave") cannot match as the suffix, and four words
+ * still cover long names ("Martin Luther King Jr Boulevard").
  */
 const ADDRESS_RE = new RegExp(
-  `\\b(\\d{1,6}\\s+(?:[A-Za-z][A-Za-z'-]*\\.?\\s+){1,4}?\\b${STREET_SUFFIX})\\b`,
+  `\\b(\\d{1,6}\\s+(?:(?!(?:on|of|at|in|for|the|and|to|with)\\b)(?:[A-Za-z][A-Za-z'-]*\\s+|[A-Za-z]{1,2}\\.\\s+)){1,4}?\\b${STREET_SUFFIX})\\b`,
   "gi"
 );
 
