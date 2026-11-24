@@ -97,8 +97,13 @@ export type CustomerMemoryRow = {
   /**
    * Numbers an import carried for this contact's email that did not match
    * the established phone. Review-only: never a send target.
+   *
+   * Optional: rows built from the customer_memories VIEW never select this
+   * column (no migration adds it there), so a view-built row carries
+   * undefined. Rows read from the contacts table carry the real value.
+   * Every reader must go through mismatchPhones() below, never the field.
    */
-  imported_phone_mismatches: string[];
+  imported_phone_mismatches?: string[];
   /** Free-form owner-defined labels (max MAX_CONTACT_TAGS). Never null (DB default {}). */
   tags: string[];
   /** Roster member (ai_flow_team_members.id) who owns this contact; null = unowned. */
@@ -112,6 +117,18 @@ export type CustomerMemoryRow = {
 /** Tag caps (mirrored by the contacts_tags_cap_chk DB constraint). */
 export const MAX_CONTACT_TAGS = 25;
 export const MAX_CONTACT_TAG_LENGTH = 40;
+
+/**
+ * The review list for a row, defaulting to empty. The customer_memories
+ * VIEW never selects imported_phone_mismatches, so a view-built row has
+ * undefined here; the customer page and the review UI treat that as "none
+ * waiting", never as a crash. Contacts-table reads carry the real value.
+ */
+export function mismatchPhones(
+  row: Pick<CustomerMemoryRow, "imported_phone_mismatches">
+): string[] {
+  return row.imported_phone_mismatches ?? [];
+}
 
 /**
  * Normalize a tag list the way every write path must: trim, drop empties,

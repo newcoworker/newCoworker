@@ -38,7 +38,7 @@ const DATASETS: { type: CsvType; title: string; blurb: string }[] = [
     type: "contacts",
     title: "Contacts",
     blurb:
-      "Everyone in the directory: customers, companies, testers. Import matches by phone number or email: a row whose email matches an existing contact merges into it instead of creating a duplicate."
+      "Everyone in the directory: customers, companies, testers. Import matches by phone number or email: a row whose email matches an email-only contact moves onto its phone instead of creating a duplicate; a row whose email matches a contact with a different phone is flagged for review instead of being added."
   },
   {
     type: "employees",
@@ -205,7 +205,13 @@ export function CsvImportExport({ businessId }: Props) {
                       <li key={i} className="text-[11px] text-amber-200">
                         Row {m.row}: {m.email} already belongs to {m.establishedPhone}; the
                         imported number {m.importedPhone} was kept for review and not added to
-                        the contact.
+                        the contact.{" "}
+                        <a
+                          href={`/dashboard/customers/${encodeURIComponent(m.establishedPhone)}#imported-phones`}
+                          className="text-signal-teal hover:underline"
+                        >
+                          Review it →
+                        </a>
                       </li>
                     ))}
                   </ul>
@@ -237,9 +243,10 @@ export function CsvImportExport({ businessId }: Props) {
       <p className="text-xs text-parchment/40">
         Imports match rows by phone number or email: existing entries are updated (blank cells
         leave the current value untouched) and new numbers are created. A row whose email matches
-        an existing contact merges into it; if that contact already has a different phone, the
-        imported number is flagged for review instead of being added. Download a template to see
-        the expected columns; files are capped at 2,000 rows.
+        an email-only contact merges onto that phone instead of creating a duplicate. A row whose
+        email matches a contact that already has a different phone is held for review instead of
+        being folded in: the imported number is flagged on that contact and never added. Download
+        a template to see the expected columns; files are capped at 2,000 rows.
       </p>
     </div>
   );

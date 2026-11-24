@@ -49,7 +49,7 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 const ALL_COLUMNS =
   "id,business_id,customer_e164,type,name_source,sms_reply_mode,display_name,email,summary_md,pinned_md," +
   "interaction_count,total_interaction_count,last_interaction_at," +
-  "last_summarized_at,last_channel,alias_e164s,tags,owner_employee_id,birthday,created_at,updated_at";
+  "last_summarized_at,last_channel,alias_e164s,imported_phone_mismatches,tags,owner_employee_id,birthday,created_at,updated_at";
 
 export async function getCustomerMemory(
   businessId: string,

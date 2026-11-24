@@ -1,0 +1,286 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  addMismatchAsAlias,
+  dismissMismatchPhone,
+  listContactsWithPhoneMismatches,
+  MismatchRefusedError,
+  useMismatchNumber
+} from "@/lib/contacts/phone-mismatches";
+import {
+  mismatchPhones,
+  type CustomerMemoryRow
+} from "@/lib/customer-memory/types";
+
+/**
+ * Fail-first coverage for the imported-phone review actions (PR #2320
+ * item 3) and the optional mismatches field (item 6). Same scripted-builder
+ * approach as tests/contacts-identity.test.ts: every Supabase call consumes
+ * the next scripted result in call order, so the call sequence is pinned.
+ * All numbers and addresses are synthetic fixtures.
+ */
+
+const BIZ = "00000000-0000-0000-0000-000000000001";
+const ESTABLISHED = "+16025550001";
+const IMPORTED = "+16025550002";
+const OTHER = "+16025550003";
+
+type CallLog = { name: string; args: unknown[] };
+type Scripted = { data?: unknown; error?: unknown };
+
+function makeDb(results: Scripted[]) {
+  const log: { table: string; calls: CallLog[] }[] = [];
+  const rpcCalls: Array<{ fn: string; args: unknown }> = [];
+  let idx = 0;
+  const next = () => results[idx++] ?? { data: null, error: null };
+  const rpc = async (fn: string, args: unknown) => {
+    rpcCalls.push({ fn, args });
+    return next();
+  };
+  const from = (table: string) => {
+    const calls: CallLog[] = [];
+    log.push({ table, calls });
+    const builder: Record<string, unknown> = {};
+    for (const m of [
+      "select",
+      "insert",
+      "update",
+      "delete",
+      "eq",
+      "or",
+      "ilike",
+      "limit",
+      "neq",
+      "order"
+    ]) {
+      builder[m] = (...args: unknown[]) => {
+        calls.push({ name: m, args });
+        return builder;
+      };
+    }
+    builder["maybeSingle"] = async () => {
+      calls.push({ name: "maybeSingle", args: [] });
+      return next();
+    };
+    builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
+    return builder;
+  };
+  return { db: { from, rpc } as never, log, rpcCalls };
+}
+
+const CONTACT_ROW = {
+  id: "contact-1",
+  customer_e164: ESTABLISHED,
+  display_name: "Jane Example",
+  imported_phone_mismatches: [IMPORTED, OTHER],
+  alias_e164s: [] as string[]
+};
+
+function loadResult(row: unknown = CONTACT_ROW) {
+  return { data: row, error: null };
+}
+
+function dncAbsent() {
+  return { data: [], error: null };
+}
+
+function optOutAbsent() {
+  return { data: false, error: null };
+}
+
+describe("useMismatchNumber", () => {
+  it("rekeys onto the imported number keeping history (bare row + merge, old number becomes alias)", async () => {
+    const { db, log, rpcCalls } = makeDb([
+      loadResult(), // load contact
+      optOutAbsent(), // sms_is_opted_out
+      dncAbsent(), // do-not-contact read
+      { data: null, error: null }, // no other contact owns the number
+      { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null }, // merge rpc
+      { error: null } // carry remaining mismatches to the survivor
+    ]);
+    const result = await useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    expect(result.remaining).toEqual([OTHER]);
+    expect(rpcCalls).toContainEqual({
+      fn: "merge_customer_memories",
+      args: { p_business_id: BIZ, p_from_e164: ESTABLISHED, p_into_e164: IMPORTED }
+    });
+    const insert = log.flatMap((t) => t.calls).find((c) => c.name === "insert");
+    expect(insert?.args[0]).toEqual({ business_id: BIZ, customer_e164: IMPORTED });
+    const updates = log.flatMap((t) => t.calls).filter((c) => c.name === "update");
+    expect(updates[updates.length - 1]?.args[0]).toEqual({
+      imported_phone_mismatches: [OTHER]
+    });
+  });
+
+  it("refuses when the number is opted out, and performs no rekey", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      { data: true, error: null } // sms_is_opted_out
+    ]);
+    let caught: unknown;
+    try {
+      await useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(MismatchRefusedError);
+    expect(caught).toMatchObject({ reason: "opted_out" });
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("refuses when the number is on do-not-contact, and performs no rekey", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      {
+        data: [
+          {
+            do_not_contact: true,
+            do_not_contact_at: "2026-11-20T00:00:00Z",
+            do_not_contact_reason: null,
+            do_not_contact_quote: "stop calling me",
+            do_not_contact_source: "sms",
+            do_not_contact_source_id: null
+          }
+        ],
+        error: null
+      }
+    ]);
+    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "do_not_contact"
+    });
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("fails closed when the opt-out check errors, and performs no rekey", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      { data: null, error: { message: "opt-out read failed" } }
+    ]);
+    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /opt-out/i
+    );
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("refuses when another contact already owns the number", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: { id: "contact-2" }, error: null } // owned by someone else
+    ]);
+    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "already_exists"
+    });
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("removes the bare temp row when the merge fails", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      { data: null, error: { message: "merge failed" } }, // merge rpc
+      { error: null } // bare row cleanup delete
+    ]);
+    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /merge failed/
+    );
+    expect(log.flatMap((t) => t.calls).some((c) => c.name === "delete")).toBe(true);
+  });
+});
+
+describe("addMismatchAsAlias", () => {
+  it("adds the number as an alias without rekeying, and clears it from review", async () => {
+    const { db, log, rpcCalls } = makeDb([
+      loadResult(),
+      { error: null } // alias + mismatches update
+    ]);
+    const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.aliases).toEqual([IMPORTED]);
+    expect(result.remaining).toEqual([OTHER]);
+    expect(rpcCalls).toEqual([]);
+    const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
+    expect(update?.args[0]).toEqual({
+      alias_e164s: [IMPORTED],
+      imported_phone_mismatches: [OTHER]
+    });
+  });
+
+  it("does not duplicate an alias that is already on the profile", async () => {
+    const { db, log } = makeDb([
+      loadResult({ ...CONTACT_ROW, alias_e164s: [IMPORTED] }),
+      { error: null }
+    ]);
+    const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.aliases).toEqual([IMPORTED]);
+    const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
+    expect((update?.args[0] as { alias_e164s: string[] }).alias_e164s).toEqual([IMPORTED]);
+  });
+});
+
+describe("dismissMismatchPhone", () => {
+  it("clears only that number, keeping the other pending mismatch", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      { error: null }
+    ]);
+    const result = await dismissMismatchPhone(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result).toEqual([OTHER]);
+    const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
+    expect(update?.args[0]).toEqual({ imported_phone_mismatches: [OTHER] });
+  });
+
+  it("throws not_pending when the number is not on the review list", async () => {
+    const { db, log } = makeDb([loadResult()]);
+    await expect(
+      dismissMismatchPhone(db, BIZ, ESTABLISHED, "+16025559999")
+    ).rejects.toMatchObject({ reason: "not_pending" });
+    expect(log.flatMap((t) => t.calls).some((c) => c.name === "update")).toBe(false);
+  });
+});
+
+describe("listContactsWithPhoneMismatches", () => {
+  it("returns only contacts with a non-empty mismatches list", async () => {
+    const { db, log } = makeDb([
+      {
+        data: [
+          { customer_e164: ESTABLISHED, display_name: "Jane Example", imported_phone_mismatches: [IMPORTED] },
+          { customer_e164: "+16025550009", display_name: null, imported_phone_mismatches: [OTHER] }
+        ],
+        error: null
+      }
+    ]);
+    const rows = await listContactsWithPhoneMismatches(db, BIZ);
+    expect(rows).toEqual([
+      { customerE164: ESTABLISHED, displayName: "Jane Example", mismatches: [IMPORTED] },
+      { customerE164: "+16025550009", displayName: null, mismatches: [OTHER] }
+    ]);
+    const neq = log.flatMap((t) => t.calls).find((c) => c.name === "neq");
+    expect(neq?.args).toEqual(["imported_phone_mismatches", "{}"]);
+  });
+});
+
+describe("mismatchPhones (item 6: view-shaped rows carry no field)", () => {
+  it("treats a view-shaped row with no mismatches field as empty", () => {
+    // A row built from the customer_memories VIEW never selects
+    // imported_phone_mismatches, so the field is absent, not [].
+    const viewRow: Pick<CustomerMemoryRow, "customer_e164" | "imported_phone_mismatches"> = {
+      customer_e164: ESTABLISHED
+    };
+    expect(mismatchPhones(viewRow)).toEqual([]);
+  });
+
+  it("passes the real value through for a contacts-table row", () => {
+    const row: Pick<CustomerMemoryRow, "customer_e164" | "imported_phone_mismatches"> = {
+      customer_e164: ESTABLISHED,
+      imported_phone_mismatches: [IMPORTED]
+    };
+    expect(mismatchPhones(row)).toEqual([IMPORTED]);
+  });
+});
