@@ -22,8 +22,13 @@ import { extractFacts, replaceExactMoneySpellings } from "./extract";
 import type { ExtractedFact } from "./extract";
 import type { KnowledgeConflictRow } from "./store";
 
-/** Marker written over a contested value inside knowledge text. */
-const UNCONFIRMED_MARKER = "[unconfirmed]";
+/**
+ * Marker written over a contested value inside knowledge text. The
+ * identity splice core refuses to persist it: it is a redaction, not
+ * a value, and saving it would overwrite the real price with the
+ * placeholder.
+ */
+export const UNCONFIRMED_MARKER = "[unconfirmed]";
 
 /**
  * Every spelling of every disputed value in the open conflicts,

@@ -16,6 +16,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { UNCONFIRMED_MARKER } from "@/lib/knowledge-contradictions/holdoff";
 import { checkRemovalConfirmation } from "@/lib/knowledge-tools/removal-confirm";
 import { patchBusinessConfig } from "@/lib/db/configs";
 import { BUSINESS_CONFIG_IDENTITY_MD_MAX_CHARS } from "@/lib/vault/business-config-markdown-limits";
@@ -318,6 +319,19 @@ export async function updateBusinessKnowledgeCore(
   args: KnowledgeUpdateArgs,
   deps: KnowledgeCoreDeps = {}
 ): Promise<KnowledgeUpdateResult> {
+  // The [unconfirmed] marker is a redaction, not a value: while a
+  // conflict is open the get tool returns disputed values marked this
+  // way, and a section replace built from that read would save the
+  // literal marker over the real prices. Refuse any content carrying
+  // it, on replace and on append, before any read or write: the owner
+  // has to confirm the value first.
+  if (args.content.includes(UNCONFIRMED_MARKER)) {
+    return {
+      ok: false,
+      message:
+        "Refused: the new section text contains [unconfirmed], which marks a value the owner has not settled. It is a redaction marker, not a real value. Ask the owner to confirm the value first, then write the confirmed value."
+    };
+  }
   const { readIdentity, patchConfig, scheduleGraphExtract, scheduleVault } = resolveDeps(deps);
   // Throws on a failed read (surfaced as a generic tool error). exists:false
   // is a CONFIRMED empty state: replace refuses naturally ("the document is

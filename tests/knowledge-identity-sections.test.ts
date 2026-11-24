@@ -382,6 +382,36 @@ describe("readBusinessKnowledge / updateBusinessKnowledgeCore", () => {
     expect(scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("refuses section content containing the [unconfirmed] redaction marker", async () => {
+    // Bugbot (new thread): while a conflict is open the get tool
+    // returns disputed values as [unconfirmed], and its description
+    // told the model to edit from that read. A replace built from it
+    // would save the literal marker over the real prices. The core
+    // refuses any content carrying the marker, on replace and on
+    // append, before any read or write.
+    const replace = await updateBusinessKnowledgeCore(
+      BIZ,
+      {
+        mode: "replace",
+        sectionHeading: "Pricing",
+        content: "Consults are [unconfirmed]."
+      },
+      deps
+    );
+    expect(replace.ok).toBe(false);
+    if (!replace.ok) expect(replace.message).toMatch(/\[unconfirmed\]/);
+    const append = await updateBusinessKnowledgeCore(
+      BIZ,
+      { mode: "append_section", content: "## Pricing\nConsults are [unconfirmed]." },
+      deps
+    );
+    expect(append.ok).toBe(false);
+    if (!append.ok) expect(append.message).toMatch(/\[unconfirmed\]/);
+    expect(patchConfig).not.toHaveBeenCalled();
+    expect(scheduleGraphExtract).not.toHaveBeenCalled();
+    expect(scheduleVault).not.toHaveBeenCalled();
+  });
+
   it("an unconfirmed replace that removes lines stages the diff and writes nothing", async () => {
     const result = await updateBusinessKnowledgeCore(
       BIZ,
