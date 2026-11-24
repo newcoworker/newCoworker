@@ -165,7 +165,7 @@ export async function listContactsWithPhoneMismatches(
  * are carried onto the surviving row (the merge deletes the old row, and
  * the bare temp row carries none of them).
  */
-export async function useMismatchNumber(
+export async function applyMismatchNumber(
   db: SupabaseClient,
   businessId: string,
   customerE164: string,
@@ -205,7 +205,7 @@ export async function useMismatchNumber(
     ? ownerBase.or(ownerFilter)
     : ownerBase.eq("customer_e164", phone)
   ).maybeSingle();
-  if (ownerErr) throw new Error(`useMismatchNumber: ${ownerErr.message}`);
+  if (ownerErr) throw new Error(`applyMismatchNumber: ${ownerErr.message}`);
   if (owner) {
     throw new MismatchRefusedError(
       "already_exists",
@@ -226,7 +226,7 @@ export async function useMismatchNumber(
         `${phone} already belongs to another contact, so this contact cannot be rekeyed onto it.`
       );
     }
-    throw new Error(`useMismatchNumber: ${insErr.message}`);
+    throw new Error(`applyMismatchNumber: ${insErr.message}`);
   }
   let survivor;
   try {
@@ -252,7 +252,7 @@ export async function useMismatchNumber(
     .from("contacts")
     .update({ imported_phone_mismatches: remaining })
     .eq("id", survivor.id);
-  if (carryErr) throw new Error(`useMismatchNumber: ${carryErr.message}`);
+  if (carryErr) throw new Error(`applyMismatchNumber: ${carryErr.message}`);
   return { newE164: phone, remaining };
 }
 

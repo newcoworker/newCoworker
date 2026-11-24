@@ -28,7 +28,7 @@ import {
   addMismatchAsAlias,
   dismissMismatchPhone,
   MismatchRefusedError,
-  useMismatchNumber
+  applyMismatchNumber
 } from "@/lib/contacts/phone-mismatches";
 import { classifyContactKey } from "../../../../../../../supabase/functions/_shared/contact_key";
 
@@ -85,7 +85,7 @@ export async function POST(
 
     try {
       if (body.action === "use") {
-        const result = await useMismatchNumber(db, businessId, customerE164, body.phone);
+        const result = await applyMismatchNumber(db, businessId, customerE164, body.phone);
         return successResponse({
           mismatches: result.remaining,
           customerE164: result.newE164

@@ -5,7 +5,7 @@ import {
   dismissMismatchPhone,
   listContactsWithPhoneMismatches,
   MismatchRefusedError,
-  useMismatchNumber
+  applyMismatchNumber
 } from "@/lib/contacts/phone-mismatches";
 import {
   mismatchPhones,
@@ -88,7 +88,7 @@ function optOutAbsent() {
   return { data: false, error: null };
 }
 
-describe("useMismatchNumber", () => {
+describe("applyMismatchNumber", () => {
   it("rekeys onto the imported number keeping history (bare row + merge, old number becomes alias)", async () => {
     const { db, log, rpcCalls } = makeDb([
       loadResult(), // load contact
@@ -99,7 +99,7 @@ describe("useMismatchNumber", () => {
       { data: { id: "contact-1", customer_e164: IMPORTED }, error: null }, // merge rpc
       { error: null } // carry remaining mismatches to the survivor
     ]);
-    const result = await useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.newE164).toBe(IMPORTED);
     expect(result.remaining).toEqual([OTHER]);
     expect(rpcCalls).toContainEqual({
@@ -121,7 +121,7 @@ describe("useMismatchNumber", () => {
     ]);
     let caught: unknown;
     try {
-      await useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+      await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
     } catch (err) {
       caught = err;
     }
@@ -148,7 +148,7 @@ describe("useMismatchNumber", () => {
         error: null
       }
     ]);
-    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
       reason: "do_not_contact"
     });
     expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
@@ -159,7 +159,7 @@ describe("useMismatchNumber", () => {
       loadResult(),
       { data: null, error: { message: "opt-out read failed" } }
     ]);
-    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
       /opt-out/i
     );
     expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
@@ -172,7 +172,7 @@ describe("useMismatchNumber", () => {
       dncAbsent(),
       { data: { id: "contact-2" }, error: null } // owned by someone else
     ]);
-    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
       reason: "already_exists"
     });
     expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
@@ -188,7 +188,7 @@ describe("useMismatchNumber", () => {
       { data: null, error: { message: "merge failed" } }, // merge rpc
       { error: null } // bare row cleanup delete
     ]);
-    await expect(useMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
       /merge failed/
     );
     expect(log.flatMap((t) => t.calls).some((c) => c.name === "delete")).toBe(true);
