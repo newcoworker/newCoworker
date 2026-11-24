@@ -24,13 +24,12 @@ import {
   splitIdentitySections
 } from "@/lib/knowledge-tools/identity-sections";
 import { formatHoldOffNote } from "@/lib/knowledge-contradictions/holdoff";
-import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
+import { scanAllBusinesses } from "@/lib/knowledge-contradictions/scan";
 import type { PolicyExtractResult } from "@/lib/knowledge-contradictions/policy";
 import {
   resolveConflict,
   revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
-import { conflictSignature } from "@/lib/knowledge-contradictions/store";
 import type {
   ConflictResolution,
   KnowledgeConflictRow
@@ -88,12 +87,14 @@ describe("KYP pricing contradiction, end to end", () => {
         email: [{ id: "email-1", subject: "Welcome", body_preview: tenant.sentEmail, created_at: "2026-11-18T00:00:00Z" }]
       })),
       findMatching: vi.fn(async (_biz: string, detected: DetectedConflict) =>
-        conflicts.find(
-          (row) =>
-            row.status === "open" &&
-            conflictSignature(row.fact_key, row.values) ===
-              conflictSignature(detected.factKey, detected.values)
-        ) ?? null
+        conflicts.find((row) => {
+          // Same disagreement: the fact key plus the sorted normalized
+          // values of every cluster, in any order.
+          if (row.status !== "open" || row.fact_key !== detected.factKey) return false;
+          const stored = row.values.map((v) => String(v.normalized)).sort();
+          const found = detected.values.map((v) => String(v.normalized)).sort();
+          return stored.length === found.length && stored.every((v, i) => v === found[i]);
+        }) ?? null
       ),
       listResolved: vi.fn(async () => conflicts.filter((c) => c.status === "resolved")),
       insert: vi.fn(async (_biz: string, detected: DetectedConflict) => {
@@ -138,10 +139,17 @@ describe("KYP pricing contradiction, end to end", () => {
       extractPolicies: vi.fn(async (): Promise<PolicyExtractResult> => ({ ok: true, facts: [] })),
       now: () => new Date("2026-11-20T15:00:00Z")
     };
+    // scanBusiness is internal now: the sweep runs through the public
+    // fleet entry, which scans this one live tenant.
+    const sweep = () =>
+      scanAllBusinesses({
+        ...scanDeps,
+        listBusinesses: vi.fn(async () => [{ id: BIZ, status: "online" } as never])
+      });
 
     // ── When: the daily scan runs ─────────────────────────────────────
-    const first = await scanBusiness(BIZ, scanDeps);
-    expect(first.conflictsFound).toBe(1);
+    const first = await sweep();
+    expect(first.scanned).toBe(1);
     expect(first.newConflicts).toBe(1);
     expect(conflicts).toHaveLength(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
@@ -159,7 +167,7 @@ describe("KYP pricing contradiction, end to end", () => {
     expect(note).not.toContain("$800/month");
 
     // ── When: the scan runs again ────────────────────────────────────
-    const second = await scanBusiness(BIZ, scanDeps);
+    const second = await sweep();
     expect(second.newConflicts).toBe(0);
     expect(second.deduped).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
@@ -280,8 +288,8 @@ describe("KYP pricing contradiction, end to end", () => {
     // ── When: the daily scan runs again after the confirm ─────────────
     // The sent email still says $800/month, but the owner settled
     // $150/week, so the sweep must not open a new conflict or alert again.
-    const third = await scanBusiness(BIZ, scanDeps);
-    expect(third.conflictsFound).toBe(1);
+    const third = await sweep();
+    expect(third.scanned).toBe(1);
     expect(third.newConflicts).toBe(0);
     expect(third.deduped).toBe(1);
     expect(third.alertsSent).toBe(0);
