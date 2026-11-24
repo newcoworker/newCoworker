@@ -181,23 +181,48 @@ function contentWords(text: string): string[] {
  * the same way it was first stored.
  */
 /**
- * Whether the sentence's negation negates the claim: some clause of
- * the sentence (split on commas, semicolons, and the coordinating
- * conjunctions and/but/or) holds both the negation token and a
- * content word of the claim. A "no" about something else does not
- * negate the claim ("Full refund within 30 days, no questions
- * asked." still states the refund), and a negated claim does not
- * ground in a sentence whose "no" belongs to another clause ("We
- * offer refunds, no questions asked."). A "not" before the claim
- * word counts too ("Refunds are not available." negates refunds),
+ * Whether the sentence's negation negates the claim. Clauses split on
+ * commas, semicolons, and "and"/"but", which start a new independent
+ * clause: a "no" about something else does not negate the claim
+ * ("Full refund within 30 days, no questions asked." still states
+ * the refund), and a negated claim does not ground in a sentence
+ * whose "no" belongs to another clause ("We offer refunds, no
+ * questions asked."). Inside one clause, a negation scopes forward
+ * across "or", which joins things the one negation covers ("No
+ * refunds or exchanges." negates exchanges too), but never backward
+ * across it ("Free shipping or no refunds." still states free
+ * shipping). A clause-final "none" or "nothing" is anaphoric: it
+ * refers back to a claim word in an earlier clause ("For refunds, we
+ * have none." negates refunds). A "not" before the claim word
+ * counts too ("Refunds are not available." negates refunds),
  * because the clause holds both.
  */
 function sentenceNegatesClaim(sentence: string, claimWords: ReadonlySet<string>): boolean {
-  for (const clause of sentence.split(/[,;]|\s+and\s+|\s+but\s+|\s+or\s+/i)) {
-    const clauseWords = contentWords(clause);
+  const clauses = sentence.split(/[,;]|\s+and\s+|\s+but\s+/i);
+  for (let c = 0; c < clauses.length; c++) {
+    const clause = clauses[c] as string;
+    const segments = clause.split(/\s+or\s+/i).map((segment) => contentWords(segment));
+    for (let s = 0; s < segments.length; s++) {
+      const segmentWords = segments[s] as string[];
+      if (!segmentWords.includes(NEGATION_TOKEN)) continue;
+      for (let t = s; t < segments.length; t++) {
+        const laterWords = segments[t] as string[];
+        if (laterWords.some((word) => word !== NEGATION_TOKEN && claimWords.has(word))) {
+          return true;
+        }
+      }
+    }
+    const lastSegmentWords = segments[segments.length - 1] as string[];
     if (
-      clauseWords.includes(NEGATION_TOKEN) &&
-      clauseWords.some((word) => word !== NEGATION_TOKEN && claimWords.has(word))
+      lastSegmentWords[lastSegmentWords.length - 1] === NEGATION_TOKEN &&
+      /\b(none|nothing)\b[^a-z0-9]*$/i.test(clause) &&
+      clauses
+        .slice(0, c)
+        .some((earlier) =>
+          contentWords(earlier).some(
+            (word) => word !== NEGATION_TOKEN && claimWords.has(word)
+          )
+        )
     ) {
       return true;
     }

@@ -176,6 +176,33 @@ describe("knowledge-contradiction detect", () => {
     expect(groundingSentence("no refunds", "We offer refunds.")).toBeUndefined();
   });
 
+  it("does not split a negation off from the words it governs", () => {
+    // Bugbot (new thread on the clause-scoped polarity fix): splitting
+    // on "or" cut "No refunds or exchanges." in two, so the
+    // "exchanges" clause looked positive, and "For refunds, we have
+    // none." put the negation and the claim word in different clauses.
+    // A negation scopes forward across "or", and an anaphoric "none"
+    // refers back to a claim word in an earlier clause.
+    expect(groundingSentence("exchanges", "No refunds or exchanges.")).toBeUndefined();
+    expect(groundingSentence("no refunds", "No refunds or exchanges.")).toBe(
+      "No refunds or exchanges."
+    );
+    expect(groundingSentence("no refunds", "For refunds, we have none.")).toBe(
+      "For refunds, we have none."
+    );
+    expect(groundingSentence("refunds", "For refunds, we have none.")).toBeUndefined();
+    // The earlier clause cases still hold.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "Full refund within 30 days, no questions asked."
+      )
+    ).toBe("Full refund within 30 days, no questions asked.");
+    expect(groundingSentence("free returns", "Free returns and no refunds.")).toBe(
+      "Free returns and no refunds."
+    );
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);
