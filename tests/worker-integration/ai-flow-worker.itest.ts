@@ -1773,7 +1773,11 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     const flowId = await createFlow(db, biz, def);
     const runId = await enqueueRun(db, flowId, biz, { ...TRIGGER, starts_at: eventStart });
 
-    await tickWorker();
+    // settleRun, not a single tickWorker: one tick claims at most 3 runs
+    // across all businesses (CLAIM_LIMIT), so with the whole worker
+    // integration suite ticking the same local stack the run may not be
+    // claimed on the first tick and would still read "queued".
+    await settleRun(runId);
 
     const run = await getRun(db, runId);
     expect(run.status).toBe("done");
