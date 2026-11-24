@@ -676,7 +676,15 @@ export async function loadStoppedRuns(
       break;
     }
   }
-  if (runs.length > ceiling) runs.length = ceiling;
+  if (runs.length > ceiling) {
+    // More rows were loaded than the ceiling allows: those extra rows are
+    // themselves proof the list is partial, even when the peek came back
+    // empty or the last page was short and broke the loop before any
+    // ceiling check. Truncating without this note would silently drop
+    // runs (Bugbot thread on the r4 head).
+    runs.length = ceiling;
+    incomplete = true;
+  }
   return { runs, incomplete };
 }
 

@@ -1207,6 +1207,38 @@ describe("loadStoppedRuns", () => {
     ).rejects.toThrow("boom");
   });
 
+  it("marks incomplete when a page overshoots the ceiling and the peek is empty", async () => {
+    // 6 rows, pageSize 3, ceiling 5: pages of 3 and 3 push runs to 6, the
+    // peek past the ceiling finds nothing, but the 6th loaded row is
+    // itself proof the list is partial, so the truncate must not be silent.
+    const rows = Array.from({ length: 6 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 3,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
+  it("marks incomplete when a short last page overshoots the ceiling", async () => {
+    // 7 rows in one short page of 10, ceiling 5: the loop breaks on the
+    // short page before any ceiling check, so the truncate after the loop
+    // must still mark the list incomplete.
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 10,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
   it("does not mark incomplete when the peek past the ceiling is empty", async () => {
     const rows = Array.from({ length: 4 }, (_, i) =>
       canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
