@@ -82,7 +82,23 @@ describe("timeWindowDecision", () => {
 
   it("fails closed on an unresolvable zone and open on a window it cannot read", () => {
     expect(timeWindowDecision(phx(3, 0), { timezone: "Not/AZone", start: "09:00", end: "17:00" }))
-      .toEqual({ allowed: false, resumeAtMs: phx(3, 0) + 60 * 60 * 1000 });
+      .toEqual({
+        allowed: false,
+        resumeAtMs: phx(3, 0) + 60 * 60 * 1000,
+        unresolvedZone: true
+      });
+    // An empty zone is unresolvable the same way.
+    expect(timeWindowDecision(phx(3, 0), { timezone: "", start: "09:00", end: "17:00" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(3, 0) + 60 * 60 * 1000,
+      unresolvedZone: true
+    });
+    // A genuine close in a readable zone carries no unresolved flag: the
+    // clock really is outside the window.
+    expect(timeWindowDecision(phx(18, 0), BUSINESS_HOURS)).toEqual({
+      allowed: false,
+      resumeAtMs: phx(9, 0) + 24 * 60 * 60_000
+    });
     expect(timeWindowDecision(phx(3, 0), { timezone: PHX, start: "nope", end: "17:00" })).toEqual({
       allowed: true
     });
@@ -185,10 +201,15 @@ describe("timeWindowDecisionMultiZone", () => {
         ...cfg,
         timezones: ["America/Chicago", "Not/AZone"]
       })
-    ).toEqual({ allowed: false, resumeAtMs: utc(7, 0) + 60 * 60 * 1000 });
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utc(7, 0) + 60 * 60 * 1000,
+      unresolvedZone: true
+    });
     expect(timeWindowDecisionMultiZone(utc(7, 0), { ...cfg, timezones: [] })).toEqual({
       allowed: false,
-      resumeAtMs: utc(7, 0) + 60 * 60 * 1000
+      resumeAtMs: utc(7, 0) + 60 * 60 * 1000,
+      unresolvedZone: true
     });
   });
 });

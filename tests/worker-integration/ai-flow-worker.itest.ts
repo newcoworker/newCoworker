@@ -1656,6 +1656,65 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(steps[1].result).toEqual({ outcome: "not_placed", reason: "no_telnyx_connection" });
   });
 
+  it("a call step with an unresolvable callWindow zone defers instead of skipping", async () => {
+    // JeRa: an unresolvable callWindow zone fails closed as allowed: false,
+    // and with outside: "skip" placeAiCallStep treated that like a known
+    // closed window and dropped the call. Fail-closed is a one-hour
+    // deferral, not a permanent skip; skip is only for a clock that is
+    // actually outside the window. The 999 area code infers no candidate
+    // zones, and the business has no timezone, so the "recipient" window
+    // never resolves. On the old code the step skips here with
+    // outside_call_window; after the fix the run defers with call_window
+    // and the step stays pending.
+    const LEAD_999 = "+19995550100";
+    const biz = await seedBusiness(db, "IT unresolvable callWindow");
+    await seedContact(db, biz, LEAD_999);
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "call",
+          type: "place_ai_call",
+          toVar: "lead_phone",
+          personaTemplate: "Hi, is now a good time?",
+          notifyE164: BUSINESS_DID,
+          callWindow: {
+            timezone: "recipient",
+            start: "09:00",
+            end: "17:00",
+            outside: "skip"
+          }
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_999,
+      windowText: `New integration lead. Phone: ${LEAD_999}. Please follow up.`
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("queued");
+    expect(run.earliest_claim_at).not.toBeNull();
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["place_ai_call", "pending"]
+    ]);
+    expect((steps[1].result as { reason?: string }).reason).toBe("call_window");
+  });
+
   it("a locked quiet-hours window keeps the approval gate from offering the bypass", async () => {
     // Round 15: the approval-gate bypass passed candidateTimezones even
     // when the later send_sms step locked its zone, so a locked Denver

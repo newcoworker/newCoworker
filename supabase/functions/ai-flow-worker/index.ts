@@ -13021,7 +13021,10 @@ async function placeAiCallStep(
         })
       : timeWindowDecision(Date.now(), { ...action.callWindow, timezone: windowZone });
     if (!decision.allowed) {
-      if (action.callWindow.outside === "skip") {
+      // An unresolvable zone fails closed as a one-hour deferral, not a
+      // permanent skip: skip is only for a clock that is actually outside
+      // the window. A zone that resolves later must get its call.
+      if (action.callWindow.outside === "skip" && !decision.unresolvedZone) {
         return skipNotPlaced(CALL_REASON.OUTSIDE_CALL_WINDOW);
       }
       return {

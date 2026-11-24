@@ -273,7 +273,19 @@ export type FlowTimeWindowConfig = {
 
 export type TimeWindowDecision =
   | { allowed: true }
-  | { allowed: false; resumeAtMs: number; resumeTimeZone?: string };
+  | {
+      allowed: false;
+      resumeAtMs: number;
+      resumeTimeZone?: string;
+      /**
+       * True when the zone itself could not be read, so the deferral is the
+       * one-hour fail-closed retry rather than a real window close. Callers
+       * that permanently skip outside the window (place_ai_call with
+       * outside: "skip") must defer instead: skip is only for a clock that
+       * is actually outside the window.
+       */
+      unresolvedZone?: boolean;
+    };
 
 /**
  * Flow-level time window: may a communication step execute right now? Allowed
@@ -294,7 +306,11 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
   const clock = zonedClock(nowMs, cfg.timezone);
   const weekday = zonedWeekday(nowMs, cfg.timezone);
   if (!clock || weekday === null) {
-    return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
   }
   const days =
     cfg.daysOfWeek && cfg.daysOfWeek.length > 0
@@ -343,11 +359,19 @@ export function timeWindowDecisionMultiZone(
   if (start === null || end === null || start === end) return { allowed: true };
   const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
   if (zones.length === 0) {
-    return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
   }
   for (const zone of zones) {
     if (zonedClock(nowMs, zone) === null || zonedWeekday(nowMs, zone) === null) {
-      return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+      return {
+        allowed: false,
+        resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+        unresolvedZone: true
+      };
     }
   }
   let atMs = nowMs;
