@@ -78,8 +78,11 @@ THREAD_BLOCK_MARKER="e2e-gate-thread-block"
 # The pre-marker thread-block failure text: before the distinct marker
 # existed, e2e-gate.sh failed on open threads with "e2e gate: N unresolved
 # review thread(s)...", so PRs blocked before this PR merges carry that
-# instead of the marker.
-LEGACY_GATE_TEXT="e2e gate:"
+# instead of the marker. The match is narrowed to that shape on purpose:
+# the gate's other errors ("e2e gate: check(s) failed", "commit status(es)
+# failed", "timed out") are real failures, not thread blocks, and must
+# never trigger a re-run. This is a regex, matched with grep -E.
+LEGACY_GATE_TEXT="e2e gate: [0-9]+ unresolved review thread"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
@@ -448,11 +451,12 @@ rerun_gate_held() {
 
   # A gate-held job may only fail or skip. A failed job must carry the
   # thread-gate marker (the distinct annotation e2e-gate.sh emits when it
-  # fails on unresolved threads) or the legacy "e2e gate:" failure text, so
-  # PRs blocked before the marker existed are covered. A skipped job (the
-  # E2E job, whose deploy dependency failed) needs no marker. Anything
-  # else (cancelled, neutral, timed_out, action_required) is not a
-  # thread-gate shape, and a failed job without a marker is a real failure.
+  # fails on unresolved threads) or the legacy "e2e gate: N unresolved
+  # review thread(s)" failure text, so PRs blocked before the marker
+  # existed are covered. A skipped job (the E2E job, whose deploy
+  # dependency failed) needs no marker. Anything else (cancelled, neutral,
+  # timed_out, action_required) is not a thread-gate shape, and a failed
+  # job without a marker is a real failure.
   failed_run_id=""
   saw_failure=""
   while IFS=$'\t' read -r id name conclusion details_url; do
@@ -467,7 +471,7 @@ rerun_gate_held() {
         fi
         saw_failure=1
         annotations=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[] | .message' 2>/dev/null || true)
-        if ! printf '%s' "$annotations" | grep -qF -e "$THREAD_BLOCK_MARKER" -e "$LEGACY_GATE_TEXT"; then
+        if ! printf '%s' "$annotations" | grep -qE -e "$THREAD_BLOCK_MARKER" -e "$LEGACY_GATE_TEXT"; then
           return 1
         fi
         if [ -z "$failed_run_id" ]; then
