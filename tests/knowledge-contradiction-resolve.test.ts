@@ -613,6 +613,34 @@ describe("knowledge-contradiction resolve", () => {
     );
   });
 
+  it("replaces the whole policy sentence when it contains a dollar amount, not just the amount", async () => {
+    // Bugbot (new thread): the policy excerpt is a whole grounded
+    // sentence, but excerptFact took the first deterministic fact in
+    // it. A sentence with a dollar amount went down the money path,
+    // replacing only the amount with the confirmed policy text and
+    // garbling the sentence.
+    const conflict = policyRefundConflict(
+      "Our cancellation fee is $50 and there are no refunds.",
+      true
+    );
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc =
+      "## Policies\nOur cancellation fee is $50 and there are no refunds.";
+    harness.state.soulDoc = "Our policy is no refunds.";
+    const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.updateKnowledge).toHaveBeenCalledWith(BIZ, {
+      mode: "replace",
+      sectionIndex: 0,
+      content: "no refunds",
+      confirmRemoval: true
+    });
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Our cancellation fee is $50 and there are no refunds.");
+    expect(identityEdit?.after).toBe("no refunds");
+  });
+
   it("refuses a memory fact that changed since detection", async () => {
     const factConflict: KnowledgeConflictRow = {
       ...kypConflict(),

@@ -157,7 +157,14 @@ function staleSpellingsIn(
   claim?: string
 ): string[] {
   const fact = excerptFact(location);
-  if (!fact) {
+  // A policy location's excerpt is a whole grounded sentence, not a
+  // money mention: a dollar amount inside it ("Cancellation fee is
+  // $50, no refunds.") is not the stale value, and the money path
+  // would replace only the amount with the confirmed policy text and
+  // garble the sentence. Policy locations (claim present) take the
+  // sentence path below: the whole sentence is the stale spelling,
+  // or the re-scanned sentence when the span moved.
+  if (!fact || claim !== undefined) {
     if (text.includes(location.excerpt) && location.excerpt !== confirmedValue) {
       return [location.excerpt];
     }
@@ -201,7 +208,14 @@ function replaceStaleSpellings(
   claim?: string
 ): string {
   const fact = excerptFact(location);
-  if (fact && fact.kind === "price" && typeof fact.normalized === "number") {
+  // Same guard as staleSpellingsIn: a policy location never takes the
+  // money path, even when its sentence holds a dollar amount.
+  if (
+    fact &&
+    fact.kind === "price" &&
+    typeof fact.normalized === "number" &&
+    claim === undefined
+  ) {
     return replaceExactMoneySpellings(
       text,
       fact.factKey,
