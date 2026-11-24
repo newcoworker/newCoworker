@@ -259,6 +259,11 @@ import {
   readContactRetryState
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
+import {
+  flowHasFollowUpCall,
+  inheritLeadAddressFromPriorRuns,
+  runNeedsLeadAddress
+} from "../_shared/ai_flows/lead_address_inherit.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import {
   applyStandardLeadHeader,
@@ -1298,6 +1303,25 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // appears mid-run gets it refreshed by its upsert_customer step instead.
   // Persisted via buildContext like every other var, so a park/resume keeps
   // whatever the run has learned.
+  // Follow-up cadence street: a fresh cadence run for a portal lead carries
+  // lead_address "not given" while the intake run for the same lead already
+  // holds the street, so the owner call summary prints no Address line.
+  // Inherit the street from the newest prior run for the same lead, but
+  // only for flows that place calls or run a follow-up cadence, and only
+  // when this run holds no real street yet. A resume never clobbers a
+  // street the run already stored, and a read failure fails open to no
+  // inheritance. Persisted via buildContext like every other var, so the
+  // call briefing, the cadence texts, and the voice-bridge owner summary
+  // (which reads the live run vars at hangup) all see it.
+  if (!testMode && flowHasFollowUpCall(def) && runNeedsLeadAddress(scope.vars)) {
+    const inherited = await inheritLeadAddressFromPriorRuns(
+      supabase,
+      run.business_id,
+      run.id,
+      scope.vars
+    );
+    if (inherited) scope.vars.lead_address = inherited;
+  }
   if (scope.vars.contact_language === undefined) {
     const triggerFrom = typeof scope.trigger.from === "string" ? scope.trigger.from : "";
     const groupLead =
