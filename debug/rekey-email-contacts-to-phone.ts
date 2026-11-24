@@ -15,6 +15,11 @@
  *   tsx debug/rekey-email-contacts-to-phone.ts --tenant "BA Fitness"
  *   tsx debug/rekey-email-contacts-to-phone.ts --tenant <business-uuid> --apply
  *   tsx debug/rekey-email-contacts-to-phone.ts --dry-run
+ *
+ * --apply refuses when the dry-run prediction shows any merges, unless
+ * --allow-merge is passed. --expect <n> aborts before writing when the
+ * candidate count differs from n, so a condition like "same N contacts and
+ * 0 merges" is enforced at write time, not just by whoever runs it.
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
@@ -165,6 +170,31 @@ export function byTenantReport(
   return [...byId.values()].sort((a, b) => b.count - a.count);
 }
 
+export type ApplyGuardOptions = { allowMerge: boolean; expect: number | null };
+
+/**
+ * The pre-write guard for --apply: refuse when the dry-run prediction shows
+ * any merges (unless --allow-merge was passed), and refuse when --expect <n>
+ * does not match the candidate count, so a condition like "same N contacts
+ * and 0 merges" is enforced at write time, not just by whoever runs it.
+ * Returns the refusal message, or null when the write may proceed. Pure, so
+ * the refusal math is unit-testable without a database.
+ */
+export function checkApplyGuard(
+  before: number,
+  byTenant: Array<{ predictedMerge: number }>,
+  opts: ApplyGuardOptions
+): string | null {
+  if (opts.expect !== null && before !== opts.expect) {
+    return `Refusing --apply: --expect ${opts.expect} does not match ${before} candidate(s).`;
+  }
+  const predictedMerges = byTenant.reduce((n, entry) => n + entry.predictedMerge, 0);
+  if (predictedMerges > 0 && !opts.allowMerge) {
+    return `Refusing --apply: ${predictedMerges} merge(s) predicted. Pass --allow-merge to proceed.`;
+  }
+  return null;
+}
+
 /**
  * The phone keys that already exist as contacts for the candidates' phones,
  * as "business_id:phone". A candidate whose phone is in this set would merge
@@ -213,7 +243,7 @@ export async function loadExistingPhoneKeys(
   return keys;
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   loadEnv();
   const apply = process.argv.includes("--apply");
   const dryFlag = process.argv.includes("--dry-run");
@@ -221,6 +251,15 @@ async function main(): Promise<void> {
   const tenantArg = arg("tenant");
   if (apply && !tenantArg) {
     fail("--apply requires --tenant <uuid or business name>. Refusing a fleet-wide write.", 2);
+  }
+  const allowMerge = process.argv.includes("--allow-merge");
+  const expectArg = arg("expect");
+  let expect: number | null = null;
+  if (expectArg !== null) {
+    expect = Number(expectArg);
+    if (!Number.isInteger(expect) || expect < 0) {
+      fail("--expect takes a non-negative integer.", 2);
+    }
   }
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "";
@@ -231,11 +270,12 @@ async function main(): Promise<void> {
   const tenant = tenantArg ? await resolveTenant(db, tenantArg) : null;
   const before = await loadCandidates(db, tenant?.id ?? null);
   const existingPhoneKeys = await loadExistingPhoneKeys(db, tenant?.id ?? null, before);
+  const tenantReport = byTenantReport(before, existingPhoneKeys);
   const report: Record<string, unknown> = {
     mode: apply ? "apply" : "dry-run",
     tenant: tenant ? { id: tenant.id, name: tenant.name } : "all",
     before: before.length,
-    byTenant: byTenantReport(before, existingPhoneKeys),
+    byTenant: tenantReport,
     sample: sampleOf(before)
   };
 
@@ -243,6 +283,16 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(report, null, 2));
     if (before.length > 0) console.log("\nRe-run with --apply --tenant <name or uuid> to write.");
     return;
+  }
+
+  // Pre-write guard, before any rpc call: refuse on predicted merges unless
+  // --allow-merge, and refuse when --expect does not match the candidate
+  // count. The report is printed first so the operator sees the prediction
+  // behind the refusal.
+  const guard = checkApplyGuard(before.length, tenantReport, { allowMerge, expect });
+  if (guard) {
+    console.log(JSON.stringify(report, null, 2));
+    fail(guard);
   }
 
   let promoted = 0;
