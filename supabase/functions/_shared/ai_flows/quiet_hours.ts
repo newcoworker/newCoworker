@@ -524,7 +524,7 @@ export function calendarReminderHoldDecision(input: {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { action: "hold" };
   const saysToday = todayUpcoming(input.body);
-  const zone = (input.timeZone ?? "").trim();
+  const zone = input.timeZone.trim();
   const dayKnown = zone !== "" && zonedCalendarDate(input.nowMs, zone) !== null;
   const wrongDay = (ms: number) => saysToday && dayKnown && !sameLocalDay(ms, start, zone);
   if (input.nowMs >= start) {

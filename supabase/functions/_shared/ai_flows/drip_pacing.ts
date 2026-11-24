@@ -93,7 +93,7 @@ export function dripFloorMs(nowMs: number, window?: DripWindow | null): number {
   // push the floor an hour out for it: the worker's own window check
   // enforces the window when the run is claimed. A genuinely unreadable
   // zone still fails closed below.
-  const zone = (window.timezone ?? "").trim();
+  const zone = window.timezone.trim();
   if (!zone || zone.toLowerCase() === "recipient") return nowMs;
   const decision = timeWindowDecision(nowMs, window);
   return decision.allowed ? nowMs : decision.resumeAtMs;
