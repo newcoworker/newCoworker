@@ -98,6 +98,56 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(call.thinkingLevel).toBe("low");
   });
 
+  it("keeps the same claim from two sources, so both locations are recorded", async () => {
+    // lupe (new thread): the dedupe key ignored the source, so when
+    // identity.md and a flow step both stated "no refunds", only the
+    // first location was kept. The second source's location was then
+    // never rewritten, and the next scan could re-open the conflict.
+    // A claim repeated within one source still dedupes.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 1 },
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "No refunds, ever."
+        },
+        {
+          source: "flow",
+          location: "flow KYP Leads, step send_sms (send_sms)",
+          ref: {
+            kind: "flow",
+            flowId: "b8cf86d6-0000-4000-8000-000000000000",
+            flowName: "KYP Leads",
+            stepId: "send_sms",
+            field: "body"
+          },
+          text: "No refunds on sale items."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.facts).toHaveLength(2);
+    expect(result.facts.map((fact) => fact.location)).toEqual([
+      "identity.md",
+      "flow KYP Leads, step send_sms (send_sms)"
+    ]);
+  });
+
   it("stores the verbatim source sentence as the excerpt, not the model's canonical claim", async () => {
     process.env.GOOGLE_API_KEY = "test-key";
     const generate = vi.fn().mockResolvedValue({

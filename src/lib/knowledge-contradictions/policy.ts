@@ -404,7 +404,11 @@ export async function extractPolicyFacts(
     // unresolvable row.
     const span = groundingSentence(statement, source.text);
     if (!span) continue;
-    const dedupeKey = `${policyFactKey(rawFact.kind)}|${normalized}`;
+    // Dedupe per source: the same claim stated by two sources is two
+    // locations of one conflict, and dropping the second leaves a
+    // live spot the resolve never rewrites. A claim repeated within
+    // one source still dedupes.
+    const dedupeKey = `${rawFact.sourceIndex}|${policyFactKey(rawFact.kind)}|${normalized}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
     facts.push({
