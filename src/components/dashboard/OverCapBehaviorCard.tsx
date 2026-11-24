@@ -9,10 +9,9 @@
  * on the dashboard. The Buy more button goes to Billing in either mode;
  * buying restores the main model automatically because the cap rises.
  *
- * The over-cap highlight is an approximation from the allowance snapshot:
- * overage means spend has passed the cap plus packs, and plan spend at or
- * over the cap with no pack balance left means the same. It only changes
- * the badge, never the setting itself.
+ * The over-cap highlight comes from isChatOverCap in
+ * src/lib/plans/over-cap.ts, computed by the server page. It must not live
+ * in this "use client" file, or the server call throws.
  */
 
 import { useState } from "react";
@@ -22,14 +21,6 @@ import { Badge } from "@/components/ui/Badge";
 import { Card } from "@/components/ui/Card";
 import { parseEnvelope } from "@/lib/client/api-envelope";
 import type { OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
-import type { AllowanceSnapshot } from "@/lib/plans/allowance-snapshot";
-
-export function isChatOverCap(snapshot: AllowanceSnapshot | null): boolean {
-  if (!snapshot || snapshot.planCap == null) return false;
-  if (snapshot.overageUnits > 0) return true;
-  const packRemaining = snapshot.packs.reduce((sum, pack) => sum + pack.remaining, 0);
-  return snapshot.planUsed >= snapshot.planCap && packRemaining <= 0;
-}
 
 type Props = {
   businessId: string;
