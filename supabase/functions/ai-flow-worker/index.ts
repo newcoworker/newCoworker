@@ -1106,7 +1106,11 @@ async function applyContactTimezoneInference(
     scope.contactTimezone = undefined;
     scope.contactTimezoneCandidates = undefined;
   }
-  if (inference.persist && persistContext.readError !== true) {
+  // A test run must not create a real contact or overwrite a live zone:
+  // the scope fields above still apply (the inference itself is sound
+  // for this run's own decisions), only the persist is skipped,
+  // mirroring the read-error rule and the lead-filing testMode guard.
+  if (inference.persist && persistContext.readError !== true && !scope.testMode) {
     // A failed contact read leaves exists as a guess: the row may really
     // hold an owner or contact_said zone, so no write goes out on it. The
     // scope fields above still apply (the inference itself is sound), only

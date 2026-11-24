@@ -359,6 +359,32 @@ describe("test-mode runs", () => {
       .eq("business_id", biz);
     expect(outbound ?? []).toHaveLength(0);
   });
+
+  it("does not persist an inferred timezone onto contacts", async () => {
+    // Bugbot c67K36I: the claim-start inference persists a unique
+    // area-code zone even in test mode, so a test send created a real
+    // contact row (or overwrote a live zone). No contact row exists
+    // for the 416 lead, so on old code the persist inserts one.
+    const biz = await seedBusiness(db, "IT testmode no tz persist");
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        { id: "text", type: "send_sms", to: "{{vars.lead_phone}}", body: "Hi {{vars.lead_phone}}!" }
+      ]),
+      false // disabled, test runs must still execute
+    );
+    const runId = await enqueueRun(db, flowId, biz, { ...TRIGGER, test_mode: true });
+    await settleRun(runId);
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const { data: contacts } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD);
+    expect(contacts ?? []).toHaveLength(0);
+  });
 });
 
 describe("contact timezone refresh after a late phone (same claim)", () => {
