@@ -16,7 +16,7 @@ name: lupe
 # projects over 2 dollars after the first chunk, and a second dispatched
 # run leaves a cancelled lupe check that blocks auto-merge. Remove the
 # 2206 clause after that pull request merges.
-# v0.2.2-nc.8 also fails a single chunk whose actual cost is over that
+# v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
 # cap. The pull_request cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run checks out the target PR head from the API. The ref that
@@ -213,7 +213,7 @@ jobs:
 
           dest="$RUNNER_TEMP/lupe"
           rm -rf "$dest"
-          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.8 \
+          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.9 \
             https://github.com/newcoworker/lupe.git "$dest"
           git -C "$dest" sparse-checkout set apps/action
           test -f "$dest/apps/action/dist/index.js"
