@@ -16,7 +16,7 @@ import {
 import { spanHash } from "@/lib/knowledge-contradictions/detect";
 import { GeminiEmptyError } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
-import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
+import { scanAllBusinesses } from "@/lib/knowledge-contradictions/scan";
 
 const BIZ = "biz-1";
 
@@ -798,11 +798,18 @@ describe("knowledge-contradiction policy scan gate", () => {
       now: () => new Date("2026-11-20T15:00:00Z"),
       ...overrides
     };
-    return { deps, dispatch, insert };
+    // scanBusiness is internal now: the sweep runs through the public
+    // fleet entry, which scans this one live tenant.
+    const sweep = () =>
+      scanAllBusinesses({
+        ...deps,
+        listBusinesses: vi.fn(async () => [{ id: BIZ, status: "online" } as never])
+      });
+    return { deps, dispatch, insert, sweep };
   }
 
   it("stores and alerts a high-confidence policy disagreement", async () => {
-    const { deps, dispatch, insert } = baseDeps({
+    const { deps, dispatch, insert, sweep } = baseDeps({
       fetchConfig: vi.fn().mockResolvedValue({
         identity_md: "We offer a full refund within 30 days.",
         soul_md: "No refunds, ever.",
@@ -824,8 +831,8 @@ describe("knowledge-contradiction policy scan gate", () => {
         ]
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep();
+    expect(result.scanned).toBe(1);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -837,7 +844,7 @@ describe("knowledge-contradiction policy scan gate", () => {
   });
 
   it("drops a low-confidence policy detection: no store, no alert", async () => {
-    const { deps, dispatch, insert } = baseDeps({
+    const { deps, dispatch, insert, sweep } = baseDeps({
       extractPolicies: vi.fn().mockResolvedValue({
         ok: true,
         facts: [
@@ -853,8 +860,8 @@ describe("knowledge-contradiction policy scan gate", () => {
         ]
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(0);
+    const result = await sweep();
+    expect(result.scanned).toBe(1);
     expect(result.newConflicts).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
@@ -863,7 +870,7 @@ describe("knowledge-contradiction policy scan gate", () => {
   });
 
   it("does not flag a KYP-style policy non-conflict in the scan", async () => {
-    const { deps, dispatch, insert } = baseDeps({
+    const { deps, dispatch, insert, sweep } = baseDeps({
       extractPolicies: vi.fn().mockResolvedValue({
         ok: true,
         facts: [
@@ -878,15 +885,15 @@ describe("knowledge-contradiction policy scan gate", () => {
         ]
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(0);
+    const result = await sweep();
+    expect(result.scanned).toBe(1);
     expect(result.newConflicts).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("a failed policy extraction never blocks the deterministic scan", async () => {
-    const { deps, dispatch, insert } = baseDeps({
+    const { deps, dispatch, insert, sweep } = baseDeps({
       fetchConfig: vi.fn().mockResolvedValue({
         identity_md: "Our weekly rate is $100/week.",
         soul_md: "Our weekly rate is $200/week.",
@@ -896,8 +903,8 @@ describe("knowledge-contradiction policy scan gate", () => {
       }),
       extractPolicies: vi.fn().mockResolvedValue({ ok: false, error: "generation_failed" })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep();
+    expect(result.scanned).toBe(1);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
