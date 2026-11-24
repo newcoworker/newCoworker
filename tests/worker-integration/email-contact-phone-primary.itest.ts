@@ -149,7 +149,8 @@ describe("email contact phone primary", () => {
     expect(result.via).toBe("phone_mismatch");
     expect(result.mismatch).toEqual({
       importedPhone: "+16025551234",
-      establishedPhone: "+15550009999"
+      establishedPhone: "+15550009999",
+      contactId: result.contactId
     });
 
     const row = await must(
