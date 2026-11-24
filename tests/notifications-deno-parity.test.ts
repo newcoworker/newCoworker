@@ -409,6 +409,9 @@ describe("the digest lists contact opt-outs (STOP)", () => {
     expect(block).toContain('.gte("do_not_contact_at", sinceIso)');
     expect(block).toContain(".limit(25)");
     expect(block).toContain("contactOptOutsFromRows(");
+    // The aliases travel with the opt-out so a merged contact whose run
+    // context holds the alias still gets its Stopped list.
+    expect(block).toContain("alias_e164s");
     // No notification filter in the block: the section must not depend on
     // dashboard delivery, the opt_out_sms_alerts toggle, or the category.
     expect(block).not.toContain('.eq("kind", "do_not_contact")');

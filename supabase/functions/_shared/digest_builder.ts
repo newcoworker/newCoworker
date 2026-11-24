@@ -67,6 +67,12 @@ export type DigestContactOptOut = {
   at: string;
   /** The opt-out keyword as texted, defaulting to "STOP". */
   quote?: string;
+  /**
+   * Merged-contact alias numbers, when any. Matching only, never displayed:
+   * attachStoppedFlows matches a run whose context holds any of these, and
+   * the renderer prints opt.phone only.
+   */
+  aliases?: string[];
   /** Follow-up flows the opt-out stopped, when any. */
   stoppedFlows?: string[];
 };
@@ -508,6 +514,7 @@ export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
     if (!row || typeof row !== "object") continue;
     const record = row as {
       customer_e164?: unknown;
+      alias_e164s?: unknown;
       display_name?: unknown;
       do_not_contact_at?: unknown;
       do_not_contact_quote?: unknown;
@@ -527,7 +534,20 @@ export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
       record.do_not_contact_quote.trim()
         ? record.do_not_contact_quote.trim()
         : "STOP";
-    out.push({ name, phone, at, quote });
+    // Aliases ride along for matching only: a merged contact whose run
+    // context holds the alias still gets its Stopped list. Trimmed, blank
+    // entries dropped, deduped; a row with no real alias keeps its exact
+    // shape, with no aliases key.
+    const aliases: string[] = [];
+    if (Array.isArray(record.alias_e164s)) {
+      for (const alias of record.alias_e164s) {
+        if (typeof alias !== "string") continue;
+        const trimmed = alias.trim();
+        if (!trimmed || aliases.includes(trimmed)) continue;
+        aliases.push(trimmed);
+      }
+    }
+    out.push(aliases.length > 0 ? { name, phone, at, quote, aliases } : { name, phone, at, quote });
   }
   return out;
 }
@@ -579,7 +599,9 @@ function stoppedRunFlowName(run: { ai_flows?: unknown }): string {
  * lists once. A run with no flow name lists as "AiFlow", the same fallback
  * the AiFlow recap uses. Contacts with no matching run are returned
  * unchanged, with no stoppedFlows key, so the renderer shows no Stopped
- * line for them.
+ * line for them. A run matches a contact through its primary number or
+ * any of its aliases (see DigestContactOptOut.aliases); the alias set is
+ * per contact, so one contact's alias can never attach a run to another.
  */
 export function attachStoppedFlows(
   optOuts: DigestContactOptOut[],
@@ -587,10 +609,15 @@ export function attachStoppedFlows(
 ): DigestContactOptOut[] {
   if (!Array.isArray(runs) || runs.length === 0) return optOuts;
   const byPhone = new Map<string, string[]>();
-  for (const run of runs) {
+  // First run index per flow name, so a contact matched through several
+  // keys (primary plus aliases) still lists flows newest first.
+  const firstSeen = new Map<string, number>();
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
     if (!run || typeof run !== "object") continue;
     const record = run as { context?: unknown; ai_flows?: unknown };
     const name = stoppedRunFlowName(record);
+    if (!firstSeen.has(name)) firstSeen.set(name, i);
     for (const phone of stoppedRunPhones(record.context)) {
       const list = byPhone.get(phone) ?? [];
       if (!list.includes(name)) list.push(name);
@@ -598,8 +625,22 @@ export function attachStoppedFlows(
     }
   }
   return optOuts.map((opt) => {
-    const flows = byPhone.get(opt.phone);
-    if (!flows) return opt;
+    // A run attaches when any of its four context phones equals the
+    // contact's primary or one of its aliases. The key set is per contact,
+    // so contact A's alias can never attach a run to contact B. Blank
+    // alias entries match nothing (stoppedRunPhones drops blanks).
+    const flows: string[] = [];
+    for (const key of [opt.phone, ...(opt.aliases ?? [])]) {
+      const names = byPhone.get(key);
+      if (!names) continue;
+      for (const name of names) {
+        if (!flows.includes(name)) flows.push(name);
+      }
+    }
+    if (flows.length === 0) return opt;
+    // Every name in flows came from byPhone, so it is in firstSeen: the
+    // non-null assertions hold by construction.
+    flows.sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
     return { ...opt, stoppedFlows: flows };
   });
 }

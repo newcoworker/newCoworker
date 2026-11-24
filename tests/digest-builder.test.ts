@@ -525,6 +525,45 @@ describe("contactOptOutsFromRows", () => {
       }
     ]);
   });
+
+  it("carries trimmed, deduped aliases, and drops blank-only lists", () => {
+    // alias_e164s is matching-only data for attachStoppedFlows: a merged
+    // contact whose run context holds the alias still gets its Stopped list.
+    // Blank or whitespace entries carry no signal and must not produce an
+    // aliases key, so rows without real aliases keep their exact shape.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15551234567",
+          display_name: "Merged Person",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: "STOP",
+          alias_e164s: [" +15550001111 ", "+15550001111", " +15552223333 ", " ", "", 123, null]
+        },
+        {
+          customer_e164: "+15559876543",
+          display_name: "Blank Aliases",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "STOP",
+          alias_e164s: [" ", "", "   "]
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Merged Person",
+        phone: "+15551234567",
+        at: "2026-11-23T10:00:00Z",
+        quote: "STOP",
+        aliases: ["+15550001111", "+15552223333"]
+      },
+      {
+        name: "Blank Aliases",
+        phone: "+15559876543",
+        at: "2026-11-23T11:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+  });
 });
 
 describe("digest_builder windowLabel", () => {
@@ -671,6 +710,87 @@ describe("attachStoppedFlows", () => {
     expect(model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines).toEqual([
       'Test Person (+15551234567) texted "STOP". Stopped: Follow up, Nurture'
     ]);
+  });
+
+  it("attaches a run whose context holds the alias, not the primary", () => {
+    // A merged contact whose run context holds the alias gets a named
+    // opt-out line but no Stopped list unless the alias matches too.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Alias flow"] }]);
+  });
+
+  it("still attaches on the primary when aliases are present", () => {
+    // Pin: adding aliases must not change primary matching.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [stoppedRun()]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("never attaches contact A's alias to contact B", () => {
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut, otherOptOut], [
+      stoppedRun({
+        context: { trigger: { from: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    expect(out).toEqual([
+      { ...aliasedOptOut, stoppedFlows: ["Alias flow"] },
+      otherOptOut
+    ]);
+    expect("stoppedFlows" in out[1]).toBe(false);
+  });
+
+  it("lists the same flow once when it matches through primary and alias", () => {
+    // The same flow stopped two runs of the contact, one holding the
+    // primary, one holding the alias: one entry, newest first.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({ ai_flows: { name: "Follow up" } }),
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Follow up" }
+      })
+    ]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("ignores blank or whitespace aliases when matching", () => {
+    // Blank alias entries carry no signal; they must not break matching on
+    // the real alias or the primary.
+    const aliasedOptOut = { ...baseOptOut, aliases: [" ", "", "+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { trigger: { from: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      }),
+      stoppedRun({ ai_flows: { name: "Primary flow" } })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["Alias flow", "Primary flow"]);
+  });
+
+  it("never displays aliases in the rendered line", () => {
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const contactOptOuts = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    const lines = model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines;
+    expect(lines).toEqual(['Test Person (+15551234567) texted "STOP". Stopped: Alias flow']);
+    expect(lines?.join(" ")).not.toContain("+15550001111");
   });
 });
 

@@ -397,7 +397,7 @@ async function fetchActivity(
   try {
     const contactRes = await supa
       .from("contacts")
-      .select("customer_e164, display_name, do_not_contact_at, do_not_contact_quote")
+      .select("customer_e164, alias_e164s, display_name, do_not_contact_at, do_not_contact_quote")
       .eq("business_id", businessId)
       .eq("do_not_contact", true)
       .gte("do_not_contact_at", sinceIso)
