@@ -53,7 +53,7 @@ import type {
   FactKind,
   FactSourceKind
 } from "./extract";
-import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
+import { factValuesAgree, groundingSentence, spanHash, type ConflictValue, type DetectedConflict } from "./detect";
 
 /** Policy families the model may extract. Nothing else is a policy fact. */
 type PolicyKind = "refund" | "cancellation" | "guarantee" | "promo";
@@ -79,6 +79,8 @@ export type PolicyFact = {
   source: FactSourceKind;
   location: string;
   excerpt: string;
+  /** Content hash of the excerpt, the verbatim span the claim was grounded in. */
+  spanHash?: string;
   ref: ConflictLocationRef;
 };
 
@@ -149,6 +151,7 @@ function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
     source: fact.source,
     location: fact.location,
     excerpt: fact.excerpt,
+    ...(fact.spanHash ? { spanHash: fact.spanHash } : {}),
     ref: fact.ref
   };
 }
@@ -392,6 +395,15 @@ export async function extractPolicyFacts(
     const source = bounded[rawFact.sourceIndex];
     if (!source) continue;
     const normalized = normalizePolicyStatement(statement);
+    // The span: the verbatim sentence in the source that states the
+    // claim. A model claim is a canonicalization, not source text, so
+    // storing it as the excerpt leaves resolve with nothing it can
+    // find in the live text: the confirm rolls back and the conflict
+    // and its hold-off stay open forever. A claim no sentence grounds
+    // is dropped: an ungroundable fact would only ever produce an
+    // unresolvable row.
+    const span = groundingSentence(statement, source.text);
+    if (!span) continue;
     const dedupeKey = `${policyFactKey(rawFact.kind)}|${normalized}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -404,7 +416,8 @@ export async function extractPolicyFacts(
       confidence: rawFact.confidence,
       source: source.source,
       location: source.location,
-      excerpt: statement,
+      excerpt: span,
+      spanHash: spanHash(span),
       ref: source.ref
     });
   }

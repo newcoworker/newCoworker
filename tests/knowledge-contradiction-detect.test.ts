@@ -3,6 +3,7 @@ import {
   clusterFacts,
   conflictQuestion,
   detectConflicts,
+  groundingSentence,
   type ConflictSource
 } from "@/lib/knowledge-contradictions/detect";
 import { extractFacts } from "@/lib/knowledge-contradictions/extract";
@@ -50,6 +51,34 @@ function source(text: string, location = "identity.md"): ConflictSource {
 }
 
 describe("knowledge-contradiction detect", () => {
+  it("grounds a paraphrased policy claim in the verbatim sentence that states it", () => {
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "We offer a full refund within 30 days of purchase. Shipping is free."
+      )
+    ).toBe("We offer a full refund within 30 days of purchase.");
+    // The claim's words are scattered through the sentence, not a
+    // verbatim phrase, and the other sentence shares nothing.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "We give you your money back in full within 30 days. Shipping is free."
+      )
+    ).toBe("We give you your money back in full within 30 days.");
+  });
+
+  it("grounds nothing when no sentence states the claim", () => {
+    expect(
+      groundingSentence(
+        "free returns for a year",
+        "We offer a full refund within 30 days of purchase."
+      )
+    ).toBeUndefined();
+    expect(groundingSentence("", "We offer a full refund within 30 days.")).toBeUndefined();
+    expect(groundingSentence("full refund within 30 days", "")).toBeUndefined();
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);

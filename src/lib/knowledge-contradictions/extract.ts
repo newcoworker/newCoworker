@@ -69,6 +69,8 @@ export type ConflictLocation = {
   location: string;
   /** The exact matched text, e.g. "$100/week". */
   excerpt: string;
+  /** Content hash of the excerpt, when the excerpt is a stored verbatim span. */
+  spanHash?: string;
   ref: ConflictLocationRef;
 };
 

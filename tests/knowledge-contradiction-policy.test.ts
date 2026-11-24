@@ -13,6 +13,7 @@ import {
   extractPolicyFacts,
   type PolicyFact
 } from "@/lib/knowledge-contradictions/policy";
+import { spanHash } from "@/lib/knowledge-contradictions/detect";
 import { GeminiEmptyError } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { scanBusiness } from "@/lib/knowledge-contradictions/scan";
@@ -95,6 +96,70 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(call.responseMimeType).toBe("application/json");
     expect(call.temperature).toBe(0);
     expect(call.thinkingLevel).toBe("low");
+  });
+
+  it("stores the verbatim source sentence as the excerpt, not the model's canonical claim", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "Full refund within 30 days", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days of purchase. Shipping is free."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.facts).toHaveLength(1);
+    // The model claim is a canonicalization, not source text: the
+    // stored span is the verbatim sentence it came from, with a hash
+    // of that exact text, so resolve can find it in the live text
+    // instead of rolling back and leaving the conflict and its
+    // hold-off open forever.
+    expect(result.facts[0]?.statement).toBe("Full refund within 30 days");
+    expect(result.facts[0]?.excerpt).toBe("We offer a full refund within 30 days of purchase.");
+    expect(result.facts[0]?.spanHash).toBe(spanHash("We offer a full refund within 30 days of purchase."));
+  });
+
+  it("drops a policy fact no sentence in its source grounds", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "Free returns for a year", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days of purchase."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // The claim is nowhere in the source: storing it would only ever
+    // produce a conflict resolve cannot find, so it is dropped.
+    expect(result.facts).toHaveLength(0);
   });
 
   it("labels cancellation, guarantee, and promo facts from the model reply", async () => {
@@ -264,6 +329,50 @@ describe("knowledge-contradiction policy detection", () => {
     ]);
     expect(conflict.confidence).toBe("high");
     expect(conflict.alertable).toBe(true);
+  });
+
+  it("carries the verbatim span and its hash onto the stored conflict's locations", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "Full refund within 30 days", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days of purchase."
+        },
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "No refunds, ever."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const conflicts = detectPolicyConflicts(result.facts);
+    expect(conflicts).toHaveLength(1);
+    const locations = conflicts[0]?.values.flatMap((value) => value.locations) ?? [];
+    expect(locations).toHaveLength(2);
+    // Each location stores the verbatim sentence (not the model's
+    // canonical claim) and the hash of that exact text: the span
+    // record resolve works against.
+    expect(locations[0]?.excerpt).toBe("We offer a full refund within 30 days of purchase.");
+    expect(locations[0]?.spanHash).toBe(spanHash("We offer a full refund within 30 days of purchase."));
+    expect(locations[1]?.excerpt).toBe("No refunds, ever.");
+    expect(locations[1]?.spanHash).toBe(spanHash("No refunds, ever."));
   });
 
   it("flags a clear promo disagreement", () => {

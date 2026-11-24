@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
-import { detectConflicts } from "@/lib/knowledge-contradictions/detect";
+import { detectConflicts, spanHash } from "@/lib/knowledge-contradictions/detect";
 import type { MemoryFactRow } from "@/lib/memory/graph-db";
 import {
   replaceIdentitySection,
@@ -496,6 +496,121 @@ describe("knowledge-contradiction resolve", () => {
     expect(undone.ok).toBe(true);
     expect(harness.deps.replaceFact).not.toHaveBeenCalled();
     expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  /**
+   * A policy:refund conflict. The identity location states the stale
+   * claim; the soul location already says the confirmed value, so it
+   * is left alone. The caller sets the identity excerpt: a paraphrase
+   * (the old detection) or the verbatim sentence the source has since
+   * moved on from.
+   */
+  function policyRefundConflict(identityExcerpt: string, withSpanHash: boolean): KnowledgeConflictRow {
+    return {
+      id: "conflict-1",
+      business_id: BIZ,
+      fact_key: "policy:refund",
+      fact_label: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: identityExcerpt,
+              ...(withSpanHash ? { spanHash: spanHash(identityExcerpt) } : {}),
+              ref: { kind: "identity" }
+            }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            {
+              source: "soul",
+              location: "soul.md",
+              excerpt: "no refunds",
+              ref: { kind: "soul" }
+            }
+          ]
+        }
+      ],
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: "2026-11-20T15:05:00Z",
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z"
+    };
+  }
+
+  it("confirms a policy conflict end to end when the stored excerpt is a paraphrase: it re-scans the live source", async () => {
+    const conflict = policyRefundConflict("full refund within 30 days", false);
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Policies\nWe give you your money back in full within 30 days.";
+    harness.state.soulDoc = "Our policy is no refunds.";
+    const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    // The stored excerpt is the model's canonical claim, which the
+    // live text never states verbatim: the old code rolled back here
+    // and the conflict and its hold-off stayed open forever. The
+    // resolve re-scans the live source for the sentence that states
+    // the claim and replaces that sentence instead.
+    expect(harness.deps.updateKnowledge).toHaveBeenCalledWith(BIZ, {
+      mode: "replace",
+      sectionIndex: 0,
+      content: "no refunds",
+      confirmRemoval: true
+    });
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("We give you your money back in full within 30 days.");
+    expect(identityEdit?.after).toBe("no refunds");
+    expect(result.message).toBe(
+      "Confirmed no refunds. 1 location updated, 1 location had nothing left to rewrite."
+    );
+    // The hold-off clears: the conflict is marked resolved.
+    expect(harness.deps.markResolved).toHaveBeenCalledWith(
+      "conflict-1",
+      expect.objectContaining({ confirmedValue: "no refunds" })
+    );
+  });
+
+  it("re-scans the live source when the stored verbatim span moved since detection", async () => {
+    const conflict = policyRefundConflict(
+      "We offer a full refund within 30 days of purchase.",
+      true
+    );
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Policies\nWe give you your money back in full within 30 days.";
+    harness.state.soulDoc = "Our policy is no refunds.";
+    const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    // The stored span is verbatim, but the owner rewrote the sentence
+    // since detection: the old span is gone, so the resolve finds the
+    // sentence that now states the claim instead of failing.
+    expect(harness.deps.updateKnowledge).toHaveBeenCalledWith(BIZ, {
+      mode: "replace",
+      sectionIndex: 0,
+      content: "no refunds",
+      confirmRemoval: true
+    });
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("We give you your money back in full within 30 days.");
+    expect(identityEdit?.after).toBe("no refunds");
+    expect(harness.deps.markResolved).toHaveBeenCalledWith(
+      "conflict-1",
+      expect.objectContaining({ confirmedValue: "no refunds" })
+    );
   });
 
   it("refuses a memory fact that changed since detection", async () => {

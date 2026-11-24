@@ -82,6 +82,72 @@ export function policyClaimsAgree(a: string, b: string): boolean {
   return a.includes(b) || b.includes(a);
 }
 
+/**
+ * Split text into verbatim sentence units: a sentence ends at . ! or ?
+ * followed by whitespace, and a line break is also a boundary, so a
+ * line-structured doc (one claim per line) splits the same way as
+ * prose. Each unit keeps its exact text, punctuation included.
+ */
+export function splitSentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+}
+
+/** Words of a claim, normalized for matching: lowercase, punctuation stripped. */
+function claimWords(statement: string): string[] {
+  return statement
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((word) => word !== "");
+}
+
+/**
+ * The verbatim sentence in `text` that states `statement`, by
+ * content-word overlap: the sentence sharing the most of the claim's
+ * words, when it shares at least half of them. A model claim is a
+ * canonicalization, not source text, so the sentence is the span a
+ * conflict stores and resolve replaces; a claim no sentence states
+ * is ungrounded, not a span. The same function grounds a fact at
+ * detection and re-scans the live source at resolve, so a span that
+ * moved since detection is found the same way it was first stored.
+ */
+export function groundingSentence(statement: string, text: string): string | undefined {
+  const words = new Set(claimWords(statement));
+  if (words.size === 0) return undefined;
+  let best: string | undefined;
+  let bestScore = 0;
+  for (const sentence of splitSentences(text)) {
+    const sentenceWords = new Set(claimWords(sentence));
+    let shared = 0;
+    for (const word of words) if (sentenceWords.has(word)) shared += 1;
+    const score = shared / words.size;
+    if (score > bestScore) {
+      bestScore = score;
+      best = sentence;
+    }
+  }
+  if (best === undefined || bestScore < 0.5) return undefined;
+  return best;
+}
+
+/**
+ * Content hash of a stored span (FNV-1a, hex): the span record's
+ * fingerprint, so a later read can tell whether the exact text that
+ * was stored is still the text at that spot. Not a security hash;
+ * change detection only.
+ */
+export function spanHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
 /** Standalone negation words that flip a claim's polarity. */
 const NEGATION_WORDS: ReadonlySet<string> = new Set([
   "no",

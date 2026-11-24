@@ -40,6 +40,7 @@ import {
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import type { ConflictValue, DetectedConflict } from "./detect";
+import { groundingSentence } from "./detect";
 import {
   extractFacts,
   moneySpellings,
@@ -141,17 +142,36 @@ function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
  * else, the excerpt itself when present. The confirmed value itself is
  * never a stale spelling: it may be another spelling of the old value
  * and must not be flagged as a leftover.
+ *
+ * A policy location carries a `claim` (the cluster's canonical claim).
+ * When the stored span is gone from the live text, the source moved
+ * since detection, or the row predates verbatim spans and holds the
+ * model's paraphrase: re-scan the live text for the sentence that
+ * still states the claim instead of failing. A sentence that already
+ * says the confirmed value is not stale.
  */
 function staleSpellingsIn(
   text: string,
   location: ConflictLocation,
-  confirmedValue: string
+  confirmedValue: string,
+  claim?: string
 ): string[] {
   const fact = excerptFact(location);
   if (!fact) {
-    return location.excerpt === confirmedValue || !text.includes(location.excerpt)
-      ? []
-      : [location.excerpt];
+    if (text.includes(location.excerpt) && location.excerpt !== confirmedValue) {
+      return [location.excerpt];
+    }
+    if (claim) {
+      const rescanned = groundingSentence(claim, text);
+      if (
+        rescanned &&
+        rescanned !== confirmedValue &&
+        !rescanned.includes(confirmedValue)
+      ) {
+        return [rescanned];
+      }
+    }
+    return [];
   }
   const found =
     fact.kind === "price" && typeof fact.normalized === "number"
@@ -177,7 +197,8 @@ function staleSpellingsIn(
 function replaceStaleSpellings(
   text: string,
   location: ConflictLocation,
-  confirmedValue: string
+  confirmedValue: string,
+  claim?: string
 ): string {
   const fact = excerptFact(location);
   if (fact && fact.kind === "price" && typeof fact.normalized === "number") {
@@ -193,7 +214,7 @@ function replaceStaleSpellings(
     );
   }
   let next = text;
-  for (const spelling of staleSpellingsIn(text, location, confirmedValue)) {
+  for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim)) {
     next = replaceAll(next, spelling, confirmedValue);
   }
   return next;
@@ -203,9 +224,10 @@ function replaceStaleSpellings(
 function hasStaleSpelling(
   text: string,
   location: ConflictLocation,
-  confirmedValue: string
+  confirmedValue: string,
+  claim?: string
 ): boolean {
-  return staleSpellingsIn(text, location, confirmedValue).length > 0;
+  return staleSpellingsIn(text, location, confirmedValue, claim).length > 0;
 }
 
 /**
@@ -264,12 +286,13 @@ async function rewriteIdentityLocation(
   businessId: string,
   location: ConflictLocation,
   confirmedValue: string,
-  deps: ResolvedDeps
+  deps: ResolvedDeps,
+  claim?: string
 ): Promise<ConflictEditRecord[]> {
   const read = await deps.readKnowledge(businessId);
   const sections = read.sections;
   const targets = sections.filter(
-    (section) => staleSpellingsIn(section.content, location, confirmedValue).length > 0
+    (section) => staleSpellingsIn(section.content, location, confirmedValue, claim).length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
@@ -283,8 +306,8 @@ async function rewriteIdentityLocation(
   const planned: Array<{ index: number; before: string; after: string }> = [];
   for (const target of targets) {
     const before = target.content;
-    const after = replaceStaleSpellings(before, location, confirmedValue);
-    if (hasStaleSpelling(after, location, confirmedValue)) {
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim);
+    if (hasStaleSpelling(after, location, confirmedValue, claim)) {
       return [
         failedEdit(
           location,
@@ -330,13 +353,14 @@ async function rewriteDocLocation(
   location: ConflictLocation,
   confirmedValue: string,
   field: "soul_md" | "memory_md",
-  deps: ResolvedDeps
+  deps: ResolvedDeps,
+  claim?: string
 ): Promise<ConflictEditRecord[]> {
   const config = await deps.readConfig(businessId);
   const doc = config?.[field] ?? "";
   const sections = splitIdentitySections(doc);
   const targets = sections.filter(
-    (section) => staleSpellingsIn(sectionBody(section), location, confirmedValue).length > 0
+    (section) => staleSpellingsIn(sectionBody(section), location, confirmedValue, claim).length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => sectionBody(section).includes(confirmedValue));
@@ -353,8 +377,8 @@ async function rewriteDocLocation(
   const planned: Array<{ before: string; after: string }> = [];
   for (const target of targets) {
     const before = sectionBody(target);
-    const after = replaceStaleSpellings(before, location, confirmedValue);
-    if (hasStaleSpelling(after, location, confirmedValue)) {
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim);
+    if (hasStaleSpelling(after, location, confirmedValue, claim)) {
       return [
         failedEdit(
           location,
@@ -385,7 +409,8 @@ async function rewriteFlowLocation(
   location: ConflictLocation,
   confirmedValue: string,
   actor: string,
-  deps: ResolvedDeps
+  deps: ResolvedDeps,
+  claim?: string
 ): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
@@ -409,14 +434,14 @@ async function rewriteFlowLocation(
     return [failedEdit(location, "The step moved since detection, so this spot was left unchanged.")];
   }
   const before = step[ref.field] as string;
-  if (staleSpellingsIn(before, location, confirmedValue).length === 0) {
+  if (staleSpellingsIn(before, location, confirmedValue, claim).length === 0) {
     if (before.includes(confirmedValue)) {
       return [alreadyConfirmedEdit(location, before)];
     }
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
   }
-  const after = replaceStaleSpellings(before, location, confirmedValue);
-  if (hasStaleSpelling(after, location, confirmedValue)) {
+  const after = replaceStaleSpellings(before, location, confirmedValue, claim);
+  if (hasStaleSpelling(after, location, confirmedValue, claim)) {
     return [
       failedEdit(
         location,
@@ -530,17 +555,18 @@ async function rewriteLocation(
   location: ConflictLocation,
   confirmedValue: string,
   actor: string,
-  deps: ResolvedDeps
+  deps: ResolvedDeps,
+  claim?: string
 ): Promise<ConflictEditRecord[]> {
   switch (location.ref.kind) {
     case "identity":
-      return rewriteIdentityLocation(businessId, location, confirmedValue, deps);
+      return rewriteIdentityLocation(businessId, location, confirmedValue, deps, claim);
     case "soul":
-      return rewriteDocLocation(businessId, location, confirmedValue, "soul_md", deps);
+      return rewriteDocLocation(businessId, location, confirmedValue, "soul_md", deps, claim);
     case "memory":
-      return rewriteDocLocation(businessId, location, confirmedValue, "memory_md", deps);
+      return rewriteDocLocation(businessId, location, confirmedValue, "memory_md", deps, claim);
     case "flow":
-      return rewriteFlowLocation(businessId, location, confirmedValue, actor, deps);
+      return rewriteFlowLocation(businessId, location, confirmedValue, actor, deps, claim);
     case "memory_fact":
       return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps);
     case "outbound":
@@ -553,8 +579,13 @@ async function rewriteLocation(
   }
 }
 
-function allLocations(conflict: KnowledgeConflictRow): ConflictLocation[] {
-  return (conflict.values as DetectedConflict["values"]).flatMap((value) => value.locations);
+function allLocations(conflict: KnowledgeConflictRow): Array<{
+  value: ConflictValue;
+  location: ConflictLocation;
+}> {
+  return (conflict.values as DetectedConflict["values"]).flatMap((value) =>
+    value.locations.map((location) => ({ value, location }))
+  );
 }
 
 function summarizeEdits(edits: ConflictEditRecord[]): string {
@@ -618,7 +649,12 @@ export async function resolveConflict(
   // Rewrite each (subject, predicate) once; the extras have nothing
   // separate left to rewrite.
   const rewrittenMemoryFacts = new Set<string>();
-  for (const location of allLocations(conflict)) {
+  // A policy location's re-scan needs the cluster's canonical claim to
+  // find the sentence that states it; deterministic locations never
+  // re-scan (their excerpts are verbatim by construction), so only
+  // policy conflicts pass a claim.
+  const isPolicy = conflict.fact_key.startsWith("policy:");
+  for (const { value, location } of allLocations(conflict)) {
     if (location.ref.kind === "memory_fact") {
       const key = `${location.ref.subjectEntityId}|${location.ref.predicate}`;
       if (rewrittenMemoryFacts.has(key)) {
@@ -632,7 +668,16 @@ export async function resolveConflict(
       }
       rewrittenMemoryFacts.add(key);
     }
-    edits.push(...(await rewriteLocation(businessId, location, confirmedValue, actor, resolved)));
+    edits.push(
+      ...(await rewriteLocation(
+        businessId,
+        location,
+        confirmedValue,
+        actor,
+        resolved,
+        isPolicy ? value.displayValue : undefined
+      ))
+    );
   }
   const failed = edits.filter((edit) => edit.status === "failed");
   if (failed.length > 0) {
