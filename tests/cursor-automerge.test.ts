@@ -159,13 +159,23 @@ fi
 
 if [[ "\$endpoint" == *"/issues/"*"/comments" ]]; then
   # The real API returns 30 comments per page. Without --paginate the
-  # script sees only the first page; with it, all pages. The stub mirrors
-  # that so a sticky past comment 30 only resolves when the script
-  # paginates the read.
+  # script sees only the first page. With --paginate, gh prints one JSON
+  # array per page, and --jq is applied to each page in turn, so a "last"
+  # in the filter only ever sees one page. The stub mirrors that, so a
+  # sticky past comment 30 only resolves when the script paginates, and
+  # a "last" across pages only works when the script concatenates the
+  # pages (jq -s) before filtering.
+  raw="\$(cat "$STUB_DIR/issue-comments.json")"
   if printf '%s\n' "\$@" | grep -q -- "--paginate"; then
-    apply_jq "\$(cat "$STUB_DIR/issue-comments.json")"
+    total=\$(printf '%s' "$raw" | jq 'length')
+    start=0
+    while [ "$start" -lt "$total" ]; do
+      page=\$(printf '%s' "$raw" | jq -c ".[\$start:\$((start + 30))]")
+      apply_jq "$page"
+      start=$((start + 30))
+    done
   else
-    apply_jq "\$(jq -c '.[0:30]' "$STUB_DIR/issue-comments.json")"
+    apply_jq "\$(printf '%s' "$raw" | jq -c '.[0:30]')"
   fi
   exit 0
 fi
@@ -188,7 +198,7 @@ if [[ "\$endpoint" == *"/rerun-failed-jobs" ]]; then
   # A re-run starts a new attempt of the same workflow run, so a second
   # evaluation sees it in progress and does not re-run again.
   if [ -f "$STUB_DIR/workflow-run.json" ]; then
-    jq '.run_attempt = 2 | .status = "in_progress"' "$STUB_DIR/workflow-run.json" > "$STUB_DIR/workflow-run.json.tmp" && mv "$STUB_DIR/workflow-run.json.tmp" "$STUB_DIR/workflow-run.json" || true
+    jq '.run_attempt = ((.run_attempt // 1) + 1) | .status = "in_progress"' "$STUB_DIR/workflow-run.json" > "$STUB_DIR/workflow-run.json.tmp" && mv "$STUB_DIR/workflow-run.json.tmp" "$STUB_DIR/workflow-run.json" || true
   fi
   printf '%s\\n' '{"id":999,"run_attempt":2,"status":"in_progress"}'
   exit 0
@@ -1234,6 +1244,12 @@ describe("cursor-automerge.sh", () => {
     ]);
   }
 
+  // Annotations carrying one exact e2e-gate.sh message, for the gate-error
+  // shapes that must never trigger a re-run.
+  function gateAnnotations(sb: Sandbox, message: string) {
+    writeJson(sb, "annotations.json", [{ message }]);
+  }
+
   it("re-runs a gate-held job that failed only on the thread gate, once, when threads are now resolved", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 70);
@@ -1288,9 +1304,28 @@ describe("cursor-automerge.sh", () => {
 
   // filter=latest returns only the latest attempt per check, so "once" is
   // tracked by the workflow run attempt, not by counting same-name runs.
-  it("does not re-run a gate-held job whose workflow run is already on attempt 2", () => {
+  // A thread that reopens after attempt 2 gets one more re-run (attempt 3);
+  // attempt 3 is the cap, so a run already there never re-runs again.
+  it("does not re-run a gate-held job whose workflow run is already on attempt 3", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 73);
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" }
+    ]);
+    threadBlockAnnotations(sb);
+    seedWorkflowRun(sb, { run_attempt: 3 });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/already on attempt 3/);
+    expect(res.out).toMatch(/capped at 3 attempts/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  it("re-runs a gate-held job whose workflow run is already on attempt 2 when threads are now resolved", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 74);
     gateHeldChecks(sb, [
       { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
       { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" }
@@ -1299,9 +1334,9 @@ describe("cursor-automerge.sh", () => {
     seedWorkflowRun(sb, { run_attempt: 2 });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/already on attempt 2/);
+    expect(res.out).toMatch(/re-ran the gate-held job/);
     expect(res.merges).toBe("");
-    expect(res.reruns).toBe("");
+    expect(res.reruns).toMatch(/actions\/runs\/999\/rerun-failed-jobs/);
   });
 
   // A failed required check leaves the PR BLOCKED, so the rerun check runs
@@ -1338,6 +1373,94 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/re-ran the gate-held job/);
     expect(res.merges).toBe("");
     expect(res.reruns).toMatch(/actions\/runs\/999\/rerun-failed-jobs/);
+  });
+
+  // The exact #2322 shape: Vercel Deploy failed on the thread gate, and
+  // both E2E and IndexNow ping are skipped, because IndexNow needs
+  // vercel-deploy. A skipped IndexNow is gate-held; a failed one is not.
+  it("re-runs the exact #2322 shape: Vercel Deploy failed, E2E and IndexNow both skipped", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 87, { mergeStateStatus: "BLOCKED" });
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" },
+      { name: "IndexNow ping", status: "completed", conclusion: "skipped", id: 103, started_at: "2026-11-23T23:07:00Z", created_at: "2026-11-23T23:07:00Z" }
+    ]);
+    gateAnnotations(sb, "e2e gate: 1 unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help).");
+    seedWorkflowRun(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/re-ran the gate-held job/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toMatch(/actions\/runs\/999\/rerun-failed-jobs/);
+  });
+
+  it("does not re-run when IndexNow ping failed, even with a gate-looking annotation", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 88, { mergeStateStatus: "BLOCKED" });
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" },
+      { name: "IndexNow ping", status: "completed", conclusion: "failure", id: 103, started_at: "2026-11-23T23:07:00Z", created_at: "2026-11-23T23:07:00Z" }
+    ]);
+    gateAnnotations(sb, "e2e gate: 1 unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help).");
+    seedWorkflowRun(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  // The legacy match is narrowed to the thread-block shape only. The
+  // gate's other errors share the "e2e gate:" prefix but are real
+  // failures, so none of them may trigger a re-run.
+  it("does not re-run when Vercel Deploy failed with 'e2e gate: check(s) failed'", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 89, { mergeStateStatus: "BLOCKED" });
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" }
+    ]);
+    gateAnnotations(sb, "e2e gate: check(s) failed, Tests");
+    seedWorkflowRun(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  it("does not re-run when Vercel Deploy failed with 'e2e gate: commit status(es) failed'", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 90, { mergeStateStatus: "BLOCKED" });
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" }
+    ]);
+    gateAnnotations(sb, "e2e gate: commit status(es) failed, ci");
+    seedWorkflowRun(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  it("does not re-run when Vercel Deploy failed with 'e2e gate: timed out'", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 91, { mergeStateStatus: "BLOCKED" });
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "E2E (live AI + AiFlows)", status: "completed", conclusion: "skipped", id: 102, started_at: "2026-11-23T23:06:00Z", created_at: "2026-11-23T23:06:00Z" }
+    ]);
+    gateAnnotations(sb, "e2e gate: timed out after 10m waiting on: Tests");
+    seedWorkflowRun(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
   });
 
   it("does not re-run while the workflow run is still in progress", () => {
@@ -1431,6 +1554,29 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.merges).toMatch(/pr merge 86 /);
+  });
+
+  // The sticky read must see all pages at once: an older sticky for a
+  // previous head on page 1 and the current-head sticky at comment 31
+  // must resolve to the current head. With jq applied page by page, the
+  // `last` in the filter returns one sha per page and the read refuses.
+  it("uses the newest lupe sticky when an older sticky sits on an earlier page", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 92);
+    const oldSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const comments: unknown[] = Array.from({ length: 29 }, (_, i) => ({
+      user: { login: `filler-${i}`, type: "User" },
+      body: `filler comment ${i}`
+    }));
+    comments.push(lupeSticky(oldSha));
+    comments.push(lupeSticky(SHA));
+    for (let i = 0; i < 4; i++) {
+      comments.push({ user: { login: `filler-late-${i}`, type: "User" }, body: `late filler ${i}` });
+    }
+    seedComments(sb, comments);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 92 /);
   });
 
   it("resolves the PR from the commit when HEAD_BRANCH is empty", () => {

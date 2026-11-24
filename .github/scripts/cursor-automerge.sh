@@ -68,7 +68,12 @@ POLL_SECONDS="${POLL_SECONDS:-30}"
 UNKNOWN_POLL_BUDGET_SECONDS="${UNKNOWN_POLL_BUDGET_SECONDS:-75}"
 UNKNOWN_POLL_SLEEPS="${UNKNOWN_POLL_SLEEPS:-2 4 8 16 32}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
-GATE_HELD_CHECKS="${GATE_HELD_CHECKS:-[\"Vercel Deploy\",\"E2E (live AI + AiFlows)\"]}"
+# Jobs that fail only because the e2e thread gate failed: Vercel Deploy
+# fails on unresolved threads, E2E is skipped when its deploy dependency
+# fails, and IndexNow ping needs vercel-deploy (ci.yml), so it is always
+# skipped in that shape too. IndexNow is gate-held only when skipped: a
+# failed IndexNow is a real failure, never a thread-gate shape.
+GATE_HELD_CHECKS="${GATE_HELD_CHECKS:-[\"Vercel Deploy\",\"E2E (live AI + AiFlows)\",\"IndexNow ping\"]}"
 THREAD_BLOCK_MARKER="e2e-gate-thread-block"
 # The pre-marker thread-block failure text: before the distinct marker
 # existed, e2e-gate.sh failed on open threads with "e2e gate: N unresolved
@@ -454,6 +459,12 @@ rerun_gate_held() {
     [ -n "$id" ] || continue
     case "$conclusion" in
       failure)
+        # IndexNow ping is gate-held only when skipped. A failed IndexNow
+        # is a real failure, never a thread-gate shape, so it never
+        # triggers a re-run even if its annotations look gate-like.
+        if [ "$name" = "IndexNow ping" ]; then
+          return 1
+        fi
         saw_failure=1
         annotations=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[] | .message' 2>/dev/null || true)
         if ! printf '%s' "$annotations" | grep -qF -e "$THREAD_BLOCK_MARKER" -e "$LEGACY_GATE_TEXT"; then
