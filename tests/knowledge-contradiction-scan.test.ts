@@ -1297,6 +1297,16 @@ describe("knowledge-contradiction scan", () => {
     expect(boundary.result.alertsSent).toBe(1);
     expect(boundary.dispatch).toHaveBeenCalledTimes(1);
 
+    // Never alerted and undated: no date means it cannot be shown
+    // stale, so it retries with a fresh send.
+    const undated = await run({
+      alerted_at: null,
+      dispatched_at: null,
+      detected_at: ""
+    });
+    expect(undated.result.alertsSent).toBe(1);
+    expect(undated.dispatch).toHaveBeenCalledTimes(1);
+
     // Never alerted, detected one second past the window: stays silent.
     const stale = await run({
       alerted_at: null,
