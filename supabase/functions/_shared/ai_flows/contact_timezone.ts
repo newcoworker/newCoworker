@@ -763,6 +763,13 @@ export function zonesForAddress(address: string | null | undefined): string[] {
     .map((part) => part.trim())
     .filter(Boolean);
   const trailingSegment = segments[segments.length - 1] ?? "";
+  // The segment just before the trailing one, if there is one: undefined
+  // for a bare name with no comma ("Washington"). Kept as a value (not
+  // inlined with ?? "") so the no-previous-segment case is a real branch
+  // the tests cover, not dead code: the repo enforces 100% branch
+  // coverage, and a ?? fallback here is never taken (the length-1 case
+  // short-circuits before it is read).
+  const prevSegment = segments.at(-2);
   const zipAnchored = /\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b/.exec(
     trailingSegment.toUpperCase()
   );
@@ -794,8 +801,7 @@ export function zonesForAddress(address: string | null | undefined): string[] {
       if (
         trailingSegment.toLowerCase() === name &&
         BARE_STATE_NAME_AMBIGUOUS[name] &&
-        (segments.length === 1 ||
-          /\d/.test(segments[segments.length - 2] ?? ""))
+        (prevSegment === undefined || /\d/.test(prevSegment))
       ) {
         return [...BARE_STATE_NAME_AMBIGUOUS[name]];
       }
