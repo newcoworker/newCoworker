@@ -7,6 +7,12 @@
  * Used as one of the two pieces of evidence that may arm a bridge-side
  * beep speak: Telnyx `machine_detected` alone is provisional under iOS
  * screening, so a tone in the Goertzel band is not enough.
+ *
+ * "please hold" is deliberately ABSENT: a live gatekeeper says it while
+ * fetching the person (BA Fitness, call 10f2aa1d, 2026-11-17: "I'll see if
+ * this person is available."), so the phrase alone must never stamp the leg
+ * as a machine. A carrier hold announcement is still caught by
+ * "your call is important".
  */
 export const MACHINE_PHRASES = [
   "press one",
@@ -21,7 +27,6 @@ export const MACHINE_PHRASES = [
   "re-record",
   "voicemail",
   "is not available",
-  "please hold",
   "your call is important"
 ];
 

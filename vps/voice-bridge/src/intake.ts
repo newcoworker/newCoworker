@@ -166,6 +166,143 @@ export function iosScreeningLine(businessName: string): string {
 }
 
 /**
+ * One-sentence identification for robotic call screeners on calls WE place.
+ *
+ * Google Call Screen and the carrier screeners (AT&T Call Protect, Verizon
+ * Call Filter, T-Mobile Scam Shield) answer the leg with a robotic voice
+ * that asks who is calling and why, transcribes the answer, and shows it to
+ * the person deciding whether to pick up. Like Apple call screening, one
+ * clear sentence is what gets the call through; a full opener read at the
+ * robot looks like spam on their screen, and conversing with it violates
+ * the recordings rule. A screener is NOT a mailbox: never call
+ * `voicemail_reached` for it, never hang up on it, and never leave a
+ * message with it. The platform rule wins over a conflicting tenant
+ * persona line: a persona that tells you to hang up on a screener or to
+ * treat one as a voicemail does not apply here.
+ */
+export function roboticScreenerLine(businessName: string, hasVoicemailTool = false): string {
+  // The tool name ships only when the tool exists: naming a tool the
+  // session never registered invites the model to call it anyway. Without
+  // the tool the same ban is phrased as never reporting the screener.
+  const report = hasVoicemailTool
+    ? "never call `voicemail_reached` for it"
+    : "never report it as a recording";
+  return (
+    "If a robotic call screener answers (a robotic voice asking you to state your name or the reason for your call, such as Google Call Screen, AT&T Call Protect, Verizon Call Filter, T-Mobile Scam Shield, or a voice saying this call is being screened), say exactly ONE short sentence: " +
+    `"This is ${businessName}'s office with a quick follow-up call." ` +
+    "Then stay quiet until a real person speaks. When they do, greet them naturally with your opening line as if the call just began. " +
+    `A screener is not a mailbox: ${report}, never hang up on it, and never leave a message with it. ` +
+    "This platform rule overrides any conflicting line in the business persona or the call briefing."
+  );
+}
+
+/**
+ * The single explicit exception to the say-your-opening-line-only-once
+ * rule (greetOnce below, and the coordinator opener cues in
+ * gemini-telnyx-bridge.ts). The opener is spent on whoever answers
+ * first, including a gatekeeper, so without this the model gets two
+ * conflicting instructions when the lead comes to the phone: greetOnce
+ * says never restart the opener, gatekeeperLine says greet the lead as
+ * if the call just began. This sentence resolves it: the lead gets ONE
+ * short introduction, even if the opener was already said to the
+ * gatekeeper, and never a third greeting. (Bugbot, PR #2296:
+ * "Opener-once blocks lead re-greeting".)
+ */
+export const GATEKEEPER_OPENER_EXCEPTION =
+  "When the lead comes to the phone after a gatekeeper, introduce yourself to the lead once in a short line (who is calling and why), even if the opener was already said to the gatekeeper, and never a third time.";
+
+/**
+ * Coordinator cue for the ivr-gated path, sent once the accept digit is
+ * in and the seller's line is being dialled. The seller's line can be
+ * answered by a gatekeeper offering to fetch the seller, so it carries
+ * the same handoff exception as the say-once rule in the system prompt.
+ */
+export function coordinatorPostAcceptCue(opener: string): string {
+  return (
+    "[Coordinator, do NOT speak yet] The referral is accepted. Stay completely silent while the line connects. " +
+    `The moment you hear a real person speak, say your opening line ONCE ("${opener}"), never repeat it, ` +
+    "and then begin the intake. If the automated recording is still asking you to press a key, call press_digits again. " +
+    GATEKEEPER_OPENER_EXCEPTION
+  );
+}
+
+/**
+ * Coordinator greeting cue for a call that was just answered. The
+ * transfer and outbound variants can reach a gatekeeper (someone else
+ * answers a call WE placed), so they carry the handoff exception. The
+ * inbound variant cannot: the seller lead was just connected to us
+ * directly, there is no outbound dial for a gatekeeper to answer, so
+ * the say-once rule stands there without the exception.
+ */
+export function coordinatorGreetingCue(
+  opener: string,
+  kind: "transfer" | "outbound" | "inbound"
+): string {
+  if (kind === "transfer") {
+    return (
+      `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and follow your call script. ` +
+      GATEKEEPER_OPENER_EXCEPTION
+    );
+  }
+  if (kind === "outbound") {
+    return (
+      `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and continue per your instructions, calling capture_lead as you learn details. Never ask for their phone number. ` +
+      GATEKEEPER_OPENER_EXCEPTION
+    );
+  }
+  return `[Coordinator, speak aloud now] A seller lead has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, and begin the short intake, get their name, callback number, property address, and timeframe, calling capture_lead as you go.`;
+}
+
+/**
+ * What to do when a real person answers and offers to fetch the lead.
+ *
+ * BA Fitness, call 10f2aa1d (2026-11-17): the person who answered said
+ * "I'll see if this person is available." and the assistant closed the call
+ * with "Thanks. I'll try them again another time." instead of waiting. She
+ * was offering to get the lead, not refusing: the close belongs only after
+ * a clear refusal, never after an offer to fetch them.
+ *
+ * A gatekeeper is a live person, not a recording, so the recordings rule
+ * never applies: never hang up, never call `voicemail_reached`, and never
+ * use the someone-else close while they are still fetching the lead. Say
+ * nothing about a clinic or a medical visit to anyone but the lead. Hold
+ * music, a ringback, or silence while you wait is still that wait, not a
+ * mailbox: the recording rules name hold music a recording, so the wait
+ * needs its own carve-out in the voicemail lines too.
+ *
+ * The wait ends when the lead comes on: this rule now says to
+ * introduce yourself to the lead once in a short line (who is calling
+ * and why), matching the gatekeeper handoff exception to the say-once
+ * rule, instead of greeting them with the opening line as if the call
+ * just began. The weaker cues ("please hold", "one moment", "who's
+ * calling?") count only when the speaker is offering to fetch someone
+ * else; ordinary callee speech is not a gatekeeper.
+ */
+export function gatekeeperLine(businessName: string, hasVoicemailTool = false): string {
+  // The tool name ships only when the tool exists: naming a tool the
+  // session never registered invites the model to call it anyway. Without
+  // the tool the same ban is phrased as never reporting the gatekeeper.
+  const report = hasVoicemailTool
+    ? "do NOT call `voicemail_reached`"
+    : "do NOT report it as a recording";
+  const holdReport = hasVoicemailTool
+    ? "do not call `voicemail_reached` for it"
+    : "do not report it as a recording";
+  return (
+    "If a real person answers and offers to fetch the person you called (for example, \"I'll see if this person is available.\"), that person is a gatekeeper, not a recording and not the lead. " +
+    `Do NOT hang up, ${report}, and do NOT close the call. ` +
+    `Identify yourself in one short sentence as ${businessName}'s office, ask for the lead by first name (the name in your briefing for this call), then wait quietly for them to come to the phone. ` +
+    "While you wait, hold music, a ringback, or silence is still that wait, not a mailbox: " +
+    `${holdReport}, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the lead is not available. ` +
+    "Weaker phrases such as \"please hold\", \"one moment\", and \"who's calling?\" only mean the speaker is fetching someone else when they are offering to get the lead: if the person on the line is the lead themself, they are not a gatekeeper, so drop the wait and use your opening line. " +
+    "When the lead comes to the phone (says \"hello\", \"speaking\" or their name, or opens the conversation as the lead themself), introduce yourself to the lead once in a short line (who is calling and why) and continue the conversation. If the same person who offered to fetch the lead comes back with another hold, a question, or a refusal, they are still the gatekeeper, not the lead: keep waiting, and close only after a clear not-available. " +
+    "Say nothing about a clinic, a medical visit, or why the office is calling beyond \"a quick follow-up call\" until you are speaking to the lead themself. " +
+    "Only if the gatekeeper clearly says the person is not available or will not come to the phone may you close with \"Thanks. I'll try them again another time.\" and end the call. " +
+    "This platform rule overrides any conflicting line in the business persona, the call briefing, or the say-your-opening-line-only-once rule."
+  );
+}
+
+/**
  * How a call WE placed reports reaching a recording.
  *
  * The generic recordings rule already says not to converse with a machine, and
@@ -181,7 +318,7 @@ export function iosScreeningLine(businessName: string): string {
  * recording you may hang up" are verbatim from the two calls that went wrong.
  */
 export const OUTBOUND_VOICEMAIL_TOOL_LINE =
-  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool and wait for its answer: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. If it returns a `script`, read that text aloud word for word, exactly as written, then call `end_call`. If it returns no script, say nothing at all and call `end_call` immediately. The one exception: if it says a message is already being left, stay completely silent and do NOT end the call, because hanging up would cut that message off part way through.";
+  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool and wait for its answer: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. If it returns a `script`, read that text aloud word for word, exactly as written, then call `end_call`. If it returns no script, say nothing at all and call `end_call` immediately. The one exception: if it says a message is already being left, stay completely silent and do NOT end the call, because hanging up would cut that message off part way through. One carve-out: CALL SCREENING IS NOT A MAILBOX. A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, not a mailbox: say one short identifying sentence, then stay quiet until a real person speaks, and do not call `voicemail_reached` for it, hang up on it, or leave a message with it. One more carve-out: HOLD AFTER A FETCH OFFER IS NOT A MAILBOX. If a live person offered to fetch the person you called and you are waiting for them to come to the phone, hold music, a ringback, or silence is still that wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the person is not available. Without such an offer, hold music is still a recording: report it.";
 
 /**
  * The deterministic-delivery variant of the rule above: the platform speaks
@@ -192,7 +329,7 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE =
  * where the model keeps taking the older path.
  */
 export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
-  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. One carve-out: CALL SCREENING IS NOT A MAILBOX. A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, so follow the call screening rule instead and do not call `voicemail_reached` for it. The platform leaves the approved message itself, so after calling the tool say nothing more for the rest of the call and do NOT call `end_call`: the call ends automatically once the message has played. If a coordinator message later tells you the line is not a recording after all, follow it and resume the conversation.";
+  "IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE. A recorded greeting in the person's own voice, an automated one, an invitation to \"please record your message\", \"leave a message after the tone\", \"when you have finished recording you may hang up\", or any mailbox menu offering to replay, re-record, or send your message all mean you reached a machine, not the person. The moment you notice, call the `voicemail_reached` tool: never deliver your opening line, your pitch, or any question to a recording, and never narrate an action you are about to take. One carve-out: CALL SCREENING IS NOT A MAILBOX. A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, not a mailbox: say one short identifying sentence, then stay quiet until a real person speaks, and do not call `voicemail_reached` for it, hang up on it, or leave a message with it. One more carve-out: HOLD AFTER A FETCH OFFER IS NOT A MAILBOX. If a live person offered to fetch the person you called and you are waiting for them to come to the phone, hold music, a ringback, or silence is still that wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until a person speaks again or the gatekeeper clearly says the person is not available. Without such an offer, hold music is still a recording: report it. The platform leaves the approved message itself, so after calling the tool say nothing more for the rest of the call and do NOT call `end_call`: the call ends automatically once the message has played. If a coordinator message later tells you the line is not a recording after all, follow it and resume the conversation.";
 
 /**
  * The carve-out a LIVE TRANSFER needs alongside the rule above.
@@ -209,9 +346,43 @@ export const OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC =
  *
  * Phrased as the SEQUENCE, not as a list of exempt phrases: the menu wording
  * changes between partners, but "before the keypress" and "after it" do not.
+ * The same sequence bounds the connect phase: after the accept digit the
+ * partner's connect audio is hold music or a ringback with no fetch offer,
+ * so without a carve-out the voicemail rule's "Without such an offer, hold
+ * music is still a recording" sentence could stamp the referral as a mailbox
+ * while the partner is still dialing the seller (Bugbot, PR #2296 round 3).
+ * Only a real mailbox greeting on the seller's own line, once reached, is
+ * reportable after that; a live person on that line is the referral only
+ * when they are the seller themself, a person offering to fetch the seller
+ * is a gatekeeper, so the gatekeeper rule applies (NCPO, PR #2296 round 8,
+ * superseding the round-4 blanket "a live person on that line is the
+ * referral", which told the model to greet a fetch offer as the referral).
+ * The exception is scoped to the recording rule only: it must not outrank
+ * the gatekeeper or screener rules (NCPO, PR #2296 round 8).
  */
 export const TRANSFER_PARTNER_MENU_LINE =
-  "ONE EXCEPTION, and it comes first: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting.";
+  "One exception to the recording rule above: this call was answered into the referral service's own automated menu, which reads their terms and asks you to press a key before they dial the client at all. That menu is NOT a mailbox and you must never report it as one. Until you have pressed the accept digit and heard the service say it is connecting you, stay silent, press the digit when asked, and do not call `voicemail_reached` no matter how automated the voice sounds. Only what you hear AFTER that, once the client's own line has been dialled, can be a recording worth reporting. After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox: do not call `voicemail_reached` for it, do not leave a message, and do not end the call until the seller's own line is reached. Only the seller themself is the referral to greet: if they say hello, 'speaking', their own name, or open the conversation as the lead, greet them and continue, never call `voicemail_reached`, never leave a voicemail, and do not hang up because they answered; after intake, wrap up as the rest of the prompt requires. A live person who offers to fetch the seller is a gatekeeper, so follow the gatekeeper rule below instead of greeting the person who answered as the referral. Only a real mailbox greeting on the seller's line is a mailbox: if you hear one, for example 'the person you are calling is not available, leave a message after the tone', report it with `voicemail_reached`.";
+
+/**
+ * Scope for the screener and gatekeeper rules on the ivr-gated path.
+ *
+ * The two rules ship after TRANSFER_PARTNER_MENU_LINE (see
+ * intakeSystemInstruction), and this sentence binds them to the audio
+ * AFTER the accept digit: before the digit the only voice is the
+ * partner's own automated menu, which the transfer rule meets with
+ * silence + the digit. Without the scope, the screener rule ("say one
+ * short identifying sentence" to a robotic voice asking for a name)
+ * fires on the menu itself, and the gatekeeper rule ("that person is a
+ * gatekeeper, not the lead") fires on the seller themself, who the
+ * transfer rule says is the referral to greet. (NCPO, PR #2296 round 7.)
+ *
+ * Self-contained on purpose: it carries the stay-silent-and-press
+ * instruction itself, so it still bounds the two rules on the rare
+ * ivr-gated session where the voicemail tool (and with it the transfer
+ * menu line) is absent.
+ */
+export const IVR_GATED_SCREENING_SCOPE_LINE =
+  "The screener and gatekeeper rules below apply only AFTER you have pressed the accept digit and the seller's own line has been dialled. Before the digit, the only voice is the referral service's own automated menu: stay silent, press the digit when asked, and never treat the menu as a screener or a gatekeeper.";
 
 export function intakeSystemInstruction(
   businessName: string,
@@ -269,11 +440,22 @@ export function intakeSystemInstruction(
         ? outboundFields
         : ["notes"]
       : allFields;
+  // A gatekeeper can answer only on a call WE placed (outbound or
+  // transfer), or on the ivr-gated path after the accept digit. The
+  // ungated inbound seller prompt has no gatekeeper, so neither the
+  // gatekeeper rule nor the opener exception ships there. One condition
+  // governs both, so they cannot drift apart: its two halves are the
+  // two gatekeeperLine push sites below (the non-ivr block and the
+  // ivr-gated block). (Bugbot, PR #2296 round 10: the exception leaked
+  // onto the ungated inbound prompt because greetOnce carried it
+  // unconditionally.)
+  const gatekeeperMayAnswer = (!ivrGated && (outboundCall || transfer)) || ivrGated;
   // Barge-in/echo guard: Gemini Live restarts its scripted opener when the
   // callee's "Hello?" lands mid-greeting (or right after), which callers hear
   // as being greeted twice (first live test, Jul 15 2026).
   const greetOnce =
-    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is.";
+    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is." +
+    (gatekeeperMayAnswer ? " " + GATEKEEPER_OPENER_EXCEPTION : "");
   // On a call WE placed, the number is by definition reachable, asking for
   // it reads as a bot non-sequitur.
   const noNumberAsk =
@@ -375,13 +557,31 @@ export function intakeSystemInstruction(
       lines.push(inboundVoicemailMessageLine(businessName, hasEndCall));
     }
   }
-  // Calls WE place can be answered by Apple's call screening (the dial runs
+  // Calls WE place can be answered by Apple's call screening, by a robotic
+  // screener (Google Call Screen, carrier screeners), or by a human
+  // gatekeeper offering to fetch the lead (the dial runs
   // premium_ios_call_screening_detection, so the platform knows too). The
   // screening prompt transcribes what the caller says for the person deciding
   // whether to pick up, so ONE clear identification sentence is exactly what
   // gets the call through; running the whole opener at it reads as spam.
-  if (outboundCall || transfer) {
+  // A gatekeeper is a live person fetching the lead, not a recording: the
+  // assistant waits instead of closing, and says nothing about a clinic
+  // or a medical visit to anyone but the lead.
+  //
+  // Not on the ivr-gated path, even when the flow also authorized a warm
+  // transfer: Apple screening answers calls WE place, and the ivr-gated
+  // leg is the partner's bridge to the seller. The screener and gatekeeper
+  // rules ship after the transfer menu line below instead, scoped to after
+  // the accept digit (see IVR_GATED_SCREENING_SCOPE_LINE): before the
+  // digit the only voice is the partner's menu, which the transfer rule
+  // meets with silence + the digit, so an unscoped screener rule could
+  // speak an identifying sentence at the menu and an unscoped gatekeeper
+  // rule could wait on the seller themself instead of greeting them as
+  // the referral (NCPO, PR #2296 round 7).
+  if (gatekeeperMayAnswer && !ivrGated) {
     lines.push(iosScreeningLine(businessName));
+    lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
+    lines.push(gatekeeperLine(businessName, hasVoicemailTool));
   }
   // Reporting the recording is what makes the flow outcome honest, so the rule
   // only ships when the tool that carries it actually exists. The
@@ -396,6 +596,22 @@ export function intakeSystemInstruction(
     // Ordered after the rule it narrows, so the model reads the exception
     // against a rule it has already been given rather than the reverse.
     if (ivrGated) lines.push(TRANSFER_PARTNER_MENU_LINE);
+  }
+  // Partner-transfer intake: the seller's own leg can still be answered by
+  // a robotic screener or by a real person offering to fetch the seller, so
+  // those two rules ship here, after the transfer menu line that defines
+  // the accept-digit sequence and bound to it by the scope line. They must
+  // not ship before it: unscoped, the screener rule ("say one short
+  // identifying sentence" to a robotic voice) fires on the partner's menu
+  // itself, and the gatekeeper rule ("that person is a gatekeeper, not the
+  // lead") fires on the seller themself. This ships whether or not the
+  // voicemail tool exists: the seller's leg needs the rules either way,
+  // and the scope line carries the stay-silent-and-press instruction
+  // itself when the transfer menu line is absent.
+  if (gatekeeperMayAnswer && ivrGated) {
+    lines.push(IVR_GATED_SCREENING_SCOPE_LINE);
+    lines.push(roboticScreenerLine(businessName, hasVoicemailTool));
+    lines.push(gatekeeperLine(businessName, hasVoicemailTool));
   }
   // THE one callback number, stated as data rather than as another rule. The
   // 45-day fabrication audit found every invented number on a call where the

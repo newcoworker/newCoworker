@@ -1,22 +1,31 @@
 import { describe, it, expect } from "vitest";
 import {
   composeIntakeLeadSms,
+  coordinatorGreetingCue,
+  coordinatorPostAcceptCue,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
+  gatekeeperLine,
+  GATEKEEPER_OPENER_EXCEPTION,
   HOME_VALUE_LINE,
   INBOUND_VOICEMAIL_RECOGNITION_LINE,
   inboundVoicemailMessageLine,
   inboundVoicemailScript,
   intakeSystemInstruction,
   iosScreeningLine,
+  IVR_GATED_SCREENING_SCOPE_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
+  roboticScreenerLine,
   STAR_ROW,
   streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE,
   voicemailMessageBeingLeft
 } from "../vps/voice-bridge/src/intake";
+import { looksMachineGenerated as bridgeLooksMachineGenerated } from "../vps/voice-bridge/src/machine-phrases";
+import { looksMachineGenerated as edgeLooksMachineGenerated } from "../supabase/functions/_shared/call_integrity.ts";
+import { shouldSpeakOnBridgeBeep } from "../vps/voice-bridge/src/voicemail-mode";
 import {
   END_CALL_STAY_SILENT,
   NO_INVENTED_CONTACT_LINE,
@@ -1447,6 +1456,232 @@ describe("intakeSystemInstruction: Apple call screening identification", () => {
 });
 
 /**
+ * Robotic screeners and human gatekeepers on calls WE place.
+ *
+ * BA Fitness, call 10f2aa1d (2026-11-17): the person who answered said
+ * "I'll see if this person is available." and the assistant closed the call
+ * with "Thanks. I'll try them again another time." instead of waiting. She
+ * was offering to get the lead, not refusing. A screener (Google Call
+ * Screen, AT&T Call Protect, Verizon Call Filter, T-Mobile Scam Shield) is
+ * a robot fronting a real person, and a gatekeeper is a live person fetching
+ * the lead: neither is a mailbox, so neither gets a hangup, a
+ * `voicemail_reached` report, or the someone-else close. The close belongs
+ * only after a clear "not available" or "will not come to the phone".
+ */
+describe("intakeSystemInstruction: robotic screeners and human gatekeepers", () => {
+  const outboundInstruction = () =>
+    intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true, undefined, true, undefined, undefined, true);
+  const transferInstruction = () =>
+    intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true, {
+      agentName: "Dave"
+    });
+
+  it("Gail's exact line means wait, not the someone-else close", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("I'll see if this person is available.");
+    expect(line).toContain("Do NOT hang up");
+    expect(line).toContain("do NOT call `voicemail_reached`");
+    expect(line).toContain("wait quietly for them to come to the phone");
+    for (const instr of [outboundInstruction(), transferInstruction()]) {
+      expect(instr).toContain("I'll see if this person is available.");
+      expect(instr).toContain("wait quietly for them to come to the phone");
+    }
+  });
+
+  it("Google Call Screen gets the one-sentence identification and no voicemail report", () => {
+    const line = roboticScreenerLine("BA Fitness", true);
+    expect(line).toContain("Google Call Screen");
+    expect(line).toContain("say exactly ONE short sentence");
+    expect(line).toContain('"This is BA Fitness\'s office with a quick follow-up call."');
+    expect(line).toContain("never call `voicemail_reached` for it");
+    expect(line).toContain("never hang up on it");
+    for (const instr of [outboundInstruction(), transferInstruction()]) {
+      expect(instr).toContain("Google Call Screen");
+    }
+  });
+
+  it("without the voicemail tool the lines never name it", () => {
+    expect(roboticScreenerLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(roboticScreenerLine("BA Fitness")).toContain("never report it as a recording");
+    expect(gatekeeperLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(gatekeeperLine("BA Fitness")).toContain("do NOT report it as a recording");
+  });
+
+  it("carrier screeners get the same treatment", () => {
+    const line = roboticScreenerLine("BA Fitness");
+    for (const carrier of ["AT&T Call Protect", "Verizon Call Filter", "T-Mobile Scam Shield"]) {
+      expect(line).toContain(carrier);
+    }
+    expect(line).toContain("this call is being screened");
+    expect(line).toContain("stay quiet until a real person speaks");
+  });
+
+  it("weak cues count only when the speaker is offering to fetch the lead", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain('"please hold"');
+    expect(line).toContain("one moment");
+    // Round 5: "stay on the line" is no longer a fetch-offer example,
+    // carrier/IVR recordings say it constantly.
+    expect(line).not.toContain("stay on the line");
+    expect(line).toContain("who's calling?");
+    expect(line).toContain(
+      "only mean the speaker is fetching someone else when they are offering to get the lead"
+    );
+    expect(line).toContain("if the person on the line is the lead themself");
+    expect(line).toContain("drop the wait and use your opening line");
+    expect(line).toContain("ask for the lead by first name");
+    expect(line).toContain("Say nothing about a clinic, a medical visit");
+    expect(line).toContain("This platform rule overrides any conflicting line");
+    expect(roboticScreenerLine("BA Fitness")).toContain(
+      "This platform rule overrides any conflicting line"
+    );
+  });
+
+  it("a true mailbox still reports voicemail", () => {
+    const instr = outboundInstruction();
+    expect(instr).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    expect(instr).toContain("call the `voicemail_reached` tool");
+    const deterministic = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true,
+      false,
+      undefined,
+      true
+    );
+    expect(deterministic).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC);
+    expect(deterministic).toContain("CALL SCREENING IS NOT A MAILBOX");
+    expect(bridgeLooksMachineGenerated("Please leave a message after the tone")).toBe(true);
+    expect(edgeLooksMachineGenerated("Please leave a message after the tone")).toBe(true);
+    expect(bridgeLooksMachineGenerated("Your call is important to us, please hold")).toBe(true);
+  });
+
+  it("hold music after a fetch offer is still the wait, not a mailbox", () => {
+    // Bugbot on #2296: gatekeeperLine banned voicemail_reached while
+    // someone fetches the lead, but the recording rules still named hold
+    // music a recording, so the live wait could be stamped as voicemail.
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("hold music, a ringback, or silence is still that wait, not a mailbox");
+    expect(line).toContain("do not call `voicemail_reached` for it");
+    expect(line).toContain("do not leave a message");
+    expect(line).toContain("until a person speaks again");
+    expect(line).toContain("the gatekeeper clearly says the lead is not available");
+    for (const voicemailLine of [
+      OUTBOUND_VOICEMAIL_TOOL_LINE,
+      OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC
+    ]) {
+      expect(voicemailLine).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+      expect(voicemailLine).toContain("If a live person offered to fetch the person you called");
+      expect(voicemailLine).toContain(
+        "hold music, a ringback, or silence is still that wait, not a mailbox"
+      );
+    }
+    // Without the tool the hold carve-out never names it, like the rest
+    // of the gatekeeper line.
+    expect(gatekeeperLine("BA Fitness")).toContain("still that wait, not a mailbox");
+    expect(gatekeeperLine("BA Fitness")).not.toContain("voicemail_reached");
+    expect(outboundInstruction()).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+    const deterministic = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true,
+      false,
+      undefined,
+      true
+    );
+    expect(deterministic).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+  });
+
+  it("a true mailbox with no prior offer still reports voicemail", () => {
+    // The hold carve-out is scoped to a wait after a live fetch offer:
+    // carrier hold with no offer is still a recording.
+    for (const voicemailLine of [
+      OUTBOUND_VOICEMAIL_TOOL_LINE,
+      OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC
+    ]) {
+      expect(voicemailLine).toContain("IF YOU REACH A RECORDING, REPORT IT BEFORE YOU SAY ANYTHING ELSE");
+      expect(voicemailLine).toContain("call the `voicemail_reached` tool");
+      expect(voicemailLine).toContain("Without such an offer, hold music is still a recording");
+    }
+  });
+
+  it("a clear not-here may use the someone-else close", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain("Only if the gatekeeper clearly says");
+    expect(line).toContain("not available");
+    expect(line).toContain("will not come to the phone");
+    expect(line).toContain('"Thanks. I\'ll try them again another time."');
+  });
+
+  it("when the lead comes to the phone, introduce yourself once in a short line and continue", () => {
+    // Round 10: the old "greet them naturally with your opening line as
+    // if the call just began" conflicted with the say-once rule the
+    // opener was already spent on the gatekeeper. The lead now gets one
+    // short introduction, matching the gatekeeper handoff exception.
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).toContain("When the lead comes to the phone");
+    expect(line).toContain('"hello"');
+    expect(line).toContain('"speaking"');
+    expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
+    expect(line).not.toContain("as if the call just began");
+    expect(line).toContain("continue the conversation");
+    expect(line).toContain("Only if the gatekeeper clearly says");
+    expect(line).toContain("not available");
+    expect(line).toContain('"Thanks. I\'ll try them again another time."');
+  });
+
+  it("an AMD machine verdict plus a gatekeeper transcript must not force a hangup", () => {
+    const gatekeeperSpeech = "Please hold. I'll see if this person is available.";
+    expect(bridgeLooksMachineGenerated(gatekeeperSpeech)).toBe(false);
+    expect(edgeLooksMachineGenerated(gatekeeperSpeech)).toBe(false);
+    expect(bridgeLooksMachineGenerated("Please hold")).toBe(false);
+    expect(edgeLooksMachineGenerated("Please hold")).toBe(false);
+    expect(
+      shouldSpeakOnBridgeBeep({
+        iosScreening: false,
+        alreadyClaimed: false,
+        voicemailReached: false,
+        heardMachinePhrase: bridgeLooksMachineGenerated(gatekeeperSpeech)
+      })
+    ).toBe("no_verdict");
+    expect(
+      shouldSpeakOnBridgeBeep({
+        iosScreening: false,
+        alreadyClaimed: false,
+        voicemailReached: false,
+        heardMachinePhrase: bridgeLooksMachineGenerated("Please leave a message after the tone")
+      })
+    ).toBe("speak");
+  });
+
+  it("the inbound live-transfer persona does not carry the outbound screener lines", () => {
+    const inbound = intakeSystemInstruction("BA Fitness", undefined, "America/Denver", [], true);
+    expect(inbound).not.toContain("Google Call Screen");
+    expect(inbound).not.toContain("I'll see if this person is available.");
+  });
+
+  it("carries no em dash", () => {
+    expect(roboticScreenerLine("BA Fitness")).not.toMatch(/—/);
+    expect(gatekeeperLine("BA Fitness")).not.toMatch(/—/);
+    expect(outboundInstruction()).not.toMatch(/—/);
+  });
+});
+
+/**
  * Reporting a recording on calls WE placed.
  *
  * Carrier AMD is primary and it guesses wrong on personal greetings: it read
@@ -1573,6 +1808,66 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not call `voicemail_reached`");
   });
 
+  it("post-accept connect hold is the wait, not a mailbox", () => {
+    // Bugbot on #2296 round 3: after the accept digit the partner's connect
+    // audio is hold music with no fetch offer, so the voicemail rule's
+    // "Without such an offer, hold music is still a recording" sentence
+    // could stamp the referral as a mailbox while the partner is still
+    // dialing the seller.
+    // Bugbot on #2296 round 4: the old last sentence made a live seller
+    // reportable as voicemail, which drops the referral. Only a real
+    // mailbox greeting on the seller's line is reportable after that.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not call `voicemail_reached` for it");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not leave a message");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("until the seller's own line is reached");
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("is what can be reported");
+    // Round 8: only the seller themself is the referral to greet. A live
+    // person offering to fetch the seller is a gatekeeper, not the
+    // referral, so the old blanket sentence is gone.
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
+      "A live person speaking on the seller's line is the referral"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only the seller themself is the referral to greet"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "A live person who offers to fetch the seller is a gatekeeper"
+    );
+    // Follow-up after round-8 PASS: point at the gatekeeper rule below
+    // instead of telling the model to wait for the seller to come to the
+    // phone, which reads as waiting passively rather than following the
+    // gatekeeper rule.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "so follow the gatekeeper rule below"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
+      "wait for the seller to come to the phone"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("greet them and continue");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
+    // Round 5: "never hang up" is too absolute, inbound live-transfer
+    // intake still needs a goodbye plus end_call after capture.
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("never hang up");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "after intake, wrap up as the rest of the prompt requires"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("report it with `voicemail_reached`");
+    expect(gated).toContain(TRANSFER_PARTNER_MENU_LINE);
+    // The carve-out is what the model reads for the connect phase, and it
+    // comes after the rule it narrows.
+    expect(gated.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeGreaterThan(
+      gated.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+  });
+
   it("states the exception AFTER the rule it narrows", () => {
     expect(gated.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)).toBeGreaterThanOrEqual(0);
     expect(gated.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeGreaterThan(
@@ -1642,6 +1937,370 @@ describe("intakeSystemInstruction: the partner menu is not a mailbox", () => {
     expect(script).not.toMatch(/\$/);
     expect(script).not.toMatch(/—/);
     expect(script).toContain("Amy Laidlaw Real Estate");
+  });
+});
+
+/**
+ * #2296 round 5 (NCPO review of 43716f4a): fourth round of late Bugbot
+ * findings on prompt wording. One failing-first test per thread.
+ */
+describe("intakeSystemInstruction: #2296 round 5 prompt wording", () => {
+  it("a recording saying only 'stay on the line' is not a fetch offer (c66Vu3B)", () => {
+    // Carrier/IVR recordings say "stay on the line" constantly, so it must
+    // not count as a strong fetch offer: only a live person offering to
+    // fetch the lead opens the wait. "please hold" and "stay on the line"
+    // stay out of MACHINE_PHRASES for the same reason.
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).not.toContain("stay on the line");
+    expect(line).toContain("I'll see if this person is available.");
+    expect(line).toContain("If a real person answers and offers to fetch");
+    expect(bridgeLooksMachineGenerated("stay on the line")).toBe(false);
+    expect(edgeLooksMachineGenerated("stay on the line")).toBe(false);
+    expect(bridgeLooksMachineGenerated("please hold")).toBe(false);
+    // Hold music after a recording-only "stay on the line" is still a
+    // recording: the carve-out needs a live person's offer.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("If a live person offered to fetch");
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "Without such an offer, hold music is still a recording"
+    );
+  });
+
+  it("the non-deterministic voicemail line carries the screening carve-out (c66Vu3G)", () => {
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("CALL SCREENING IS NOT A MAILBOX");
+    // Round 6 inlined the behavior in the line itself: the old "follow the
+    // call screening rule instead" dangled on the inbound paths, where the
+    // screening rule never ships.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "A robotic voice asking you to state your name or the reason for your call is screening for a real person who is listening, not a mailbox: say one short identifying sentence, then stay quiet until a real person speaks, and do not call `voicemail_reached` for it, hang up on it, or leave a message with it"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).not.toContain("follow the call screening rule");
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("do not call `voicemail_reached` for it");
+    // The no-offer hold rule still stands for real mailboxes.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain(
+      "Without such an offer, hold music is still a recording"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE).toContain("HOLD AFTER A FETCH OFFER IS NOT A MAILBOX");
+    // In the assembled unscripted-outbound prompt the screening rule still
+    // comes first, ahead of the line that now restates its behavior.
+    const instr = intakeSystemInstruction(
+      "BA Fitness",
+      undefined,
+      "America/Denver",
+      [],
+      true,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      true
+    );
+    expect(instr).toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    // The deterministic line carries the same inlined behavior.
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).toContain(
+      "CALL SCREENING IS NOT A MAILBOX"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).toContain(
+      "say one short identifying sentence, then stay quiet until a real person speaks"
+    );
+    expect(OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC).not.toContain(
+      "follow the call screening rule"
+    );
+  });
+
+  it("a returning gatekeeper is still the gatekeeper, not the lead (c66Vu3K)", () => {
+    const line = gatekeeperLine("BA Fitness");
+    expect(line).not.toContain("or starts talking");
+    expect(line).toContain("opens the conversation as the lead");
+    expect(line).toContain('says "hello"');
+    expect(line).toContain('"speaking"');
+    expect(line).toContain("their name");
+    expect(line).toContain("If the same person who offered to fetch");
+    expect(line).toContain("keep waiting");
+    expect(line).toContain("close only after a clear not-available");
+  });
+
+  it("a live seller on the transfer line is not a 'never hang up' absolute (c66Vu3O)", () => {
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("never hang up");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "after intake, wrap up as the rest of the prompt requires"
+    );
+    // The real-mailbox sentence is untouched.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("report it with `voicemail_reached`");
+  });
+});
+
+// The four assembled paths, in the same argument order the bridge passes
+// them (gemini-telnyx-bridge.ts). hasVoicemailTool is true on every path
+// that can reach a recording, and hasEndCall is true so the goodbye rule
+// ships too. Hoisted to module scope so the round-7 tests reuse the same
+// paths instead of rebuilding them (r7 assemblePaths fix).
+//
+// The ivr-gated path passes the transfer object the bridge passes on a
+// real takeover session: the bridge passes
+// `intake.allowTransfer ? { agentName } : undefined`, and a takeover
+// session authorizes a warm transfer, so the deployed ivr-gated prompt
+// is built WITH transfer set. Passing undefined here hid that the
+// screening block shipped Apple call screening on the partner's leg
+// whenever transfer was set (r7).
+//
+// The ungated inbound path passes hasVoicemailTool=false: the bridge
+// registers `voicemail_reached` only on outbound calls and transfer-
+// gated sessions (index.ts), so an ungated inbound leg never has the
+// tool and its prompt must not arm it (r8).
+function assemblePaths(): Record<string, string> {
+  const base = {
+    business: "BA Fitness",
+    tz: "America/Denver",
+  };
+  return {
+    outbound: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, false
+    ),
+    outboundDeterministic: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, true, undefined, undefined, true, false, undefined, true
+    ),
+    inboundUngated: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, undefined, false, undefined, undefined, false, false, undefined, false
+    ),
+    ivrGatedInbound: intakeSystemInstruction(
+      base.business, undefined, base.tz, [], true, { agentName: "Dave" }, false, undefined, undefined, true, true, undefined, false
+    ),
+  };
+}
+
+/**
+ * #2296 round 6 (NCPO review of a93e76f3): the screening carve-out in both
+ * OUTBOUND lines pointed at "the call screening rule", which only ships on
+ * calls WE place. On the inbound paths the reference dangled: the model was
+ * told to follow a rule it was never given. The behavior is now inlined in
+ * the lines themselves, and the screener and gatekeeper lines ship on the
+ * ivr-gated inbound path too. One failing-first test per brief item.
+ */
+describe("intakeSystemInstruction: #2296 round 6 screening rule inlined", () => {
+
+  it("no path dangles 'follow the call screening rule instead'; the behavior is inlined", () => {
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      expect(instr, name).not.toContain("follow the call screening rule");
+    }
+    // The behavior itself ships in the OUTBOUND line on every path that
+    // can reach a recording, so the carve-out needs no rule from
+    // elsewhere in the prompt. The ungated inbound path has no voicemail
+    // tool (the bridge never registers it there), so it carries neither
+    // the line nor the sentence it inlines: no test may require the
+    // outbound screening sentence on that path (r8).
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      if (!instr.includes(OUTBOUND_VOICEMAIL_TOOL_LINE)) continue;
+      expect(instr, name).toContain("say one short identifying sentence");
+      expect(instr, name).toContain("stay quiet until a real person speaks");
+      expect(instr, name).toContain(
+        "do not call `voicemail_reached` for it, hang up on it, or leave a message with it"
+      );
+    }
+    // Both constants carry the inlined behavior, not the reference.
+    for (const line of [OUTBOUND_VOICEMAIL_TOOL_LINE, OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC]) {
+      expect(line).not.toContain("follow the call screening rule");
+      expect(line).toContain("CALL SCREENING IS NOT A MAILBOX");
+      expect(line).toContain("say one short identifying sentence");
+    }
+  });
+
+  it("every rule a path's prompt refers to is present in that prompt", () => {
+    // A reference names a rule; the rule's own text must ship on the same
+    // path, or the model is told to follow instructions it was never
+    // given. The table is the whole set of "follow the X rule" references
+    // the assembled intake prompt can contain.
+    const references: Array<{ reference: string; required: string }> = [
+      {
+        reference: "follow the recording rule",
+        required: "Recordings are not people",
+      },
+      {
+        reference: "wrap up as the rest of the prompt requires",
+        required: "Only end the call once the conversation is genuinely over",
+      },
+      {
+        reference: "follow the call screening rule",
+        required: "say one short identifying sentence",
+      },
+    ];
+    for (const [name, instr] of Object.entries(assemblePaths())) {
+      for (const { reference, required } of references) {
+        if (instr.includes(reference)) {
+          expect(instr, `${name}: "${reference}" needs "${required}"`).toContain(required);
+        }
+      }
+    }
+  });
+
+  it("the ivr-gated inbound prompt ships the screener and gatekeeper lines, not Apple screening", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr).toContain(gatekeeperLine("BA Fitness", true));
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+    // Round 7 supersedes the round-6 ordering for this path: the screening
+    // rules no longer land before the voicemail rule. They land after the
+    // transfer menu line that defines the accept-digit sequence, scoped to
+    // after the digit by IVR_GATED_SCREENING_SCOPE_LINE, so the model never
+    // applies them to the partner's menu itself.
+    expect(instr.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeLessThan(
+      instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)
+    );
+    expect(instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)).toBeLessThan(
+      instr.indexOf(roboticScreenerLine("BA Fitness", true))
+    );
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(gatekeeperLine("BA Fitness", true))
+    );
+    // The transfer menu line still ships on this path.
+    expect(instr).toContain(TRANSFER_PARTNER_MENU_LINE);
+    // The plain inbound path still does not carry the outbound lines: only
+    // the ivr gate opens them.
+    expect(assemblePaths().inboundUngated).not.toContain(roboticScreenerLine("BA Fitness", true));
+    expect(assemblePaths().inboundUngated).not.toContain(gatekeeperLine("BA Fitness", true));
+  });
+});
+
+/**
+ * #2296 round 7 (NCPO range-diff, Nov 23): at 9840d7ac the screener and
+ * gatekeeper lines shipped BEFORE TRANSFER_PARTNER_MENU_LINE, unscoped.
+ * Read top-down, the model met the screener rule ("say one short
+ * identifying sentence" to a robotic voice) and the gatekeeper rule
+ * ("that person is a gatekeeper, not the lead") before the rule that
+ * says the pre-accept audio is only the partner's menu, to be met with
+ * silence + the digit. The two rules now ship after the transfer menu
+ * line, bound to the post-accept audio by IVR_GATED_SCREENING_SCOPE_LINE.
+ * Round 8 rewords the transfer line itself (see the round-8 describe
+ * below): the referral is the seller themself, a fetch offer is a
+ * gatekeeper, and the exception is scoped to the recording rule only.
+ *
+ * The assemblePaths fix rides along: ivrGatedInbound now passes the
+ * transfer object the bridge passes on a real takeover session, so the
+ * tests assemble the deployed configuration instead of a transfer-less
+ * one that hid the Apple-screening leak (the screening block shipped
+ * iosScreeningLine whenever transfer was set).
+ */
+describe("intakeSystemInstruction: #2296 round 7 ivr-gated screening scoped to after the accept digit", () => {
+  it("the ivr-gated prompt scopes the screener and gatekeeper lines to after the accept digit", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(IVR_GATED_SCREENING_SCOPE_LINE);
+    expect(IVR_GATED_SCREENING_SCOPE_LINE).toContain("only AFTER you have pressed the accept digit");
+    // Reading order matches the call sequence: the transfer menu line
+    // defines the accept digit first, then the scope binds the next two
+    // rules to the audio after it.
+    expect(instr.indexOf(TRANSFER_PARTNER_MENU_LINE)).toBeLessThan(
+      instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)
+    );
+    expect(instr.indexOf(IVR_GATED_SCREENING_SCOPE_LINE)).toBeLessThan(
+      instr.indexOf(roboticScreenerLine("BA Fitness", true))
+    );
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(gatekeeperLine("BA Fitness", true))
+    );
+  });
+
+  it("Apple screening stays off the ivr-gated leg even when a warm transfer is authorized", () => {
+    // assemblePaths builds ivrGatedInbound WITH transfer set, mirroring
+    // the bridge on a real takeover session.
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+    // And the same holds without transfer: the screening block is gated
+    // on the path, not on the transfer flag.
+    const noTransfer = intakeSystemInstruction(
+      "BA Fitness", undefined, "America/Denver", [], true, undefined, false, undefined, undefined, true, true, undefined, false
+    );
+    expect(noTransfer).not.toContain(iosScreeningLine("BA Fitness"));
+    // Control: outbound still ships it.
+    expect(assemblePaths().outbound).toContain(iosScreeningLine("BA Fitness"));
+  });
+
+  it("the outbound path keeps the screening rules before the voicemail rule they narrow", () => {
+    const instr = assemblePaths().outbound;
+    expect(instr.indexOf(roboticScreenerLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+    expect(instr.indexOf(gatekeeperLine("BA Fitness", true))).toBeLessThan(
+      instr.indexOf(OUTBOUND_VOICEMAIL_TOOL_LINE)
+    );
+  });
+
+  it("the ungated inbound path still carries no screening rules at all", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(IVR_GATED_SCREENING_SCOPE_LINE);
+    expect(instr).not.toContain(roboticScreenerLine("BA Fitness", true));
+    expect(instr).not.toContain(gatekeeperLine("BA Fitness", true));
+    expect(instr).not.toContain(iosScreeningLine("BA Fitness"));
+  });
+});
+
+/**
+ * #2296 round 8 (NCPO review of 9840d7ac, Nov 23): round 7 is a BLOCK.
+ * The screener scope and iOS leak fixes pass, but 2 of 4 items were not
+ * done: TRANSFER_PARTNER_MENU_LINE still said "A live person speaking on
+ * the seller's line is the referral: greet them and continue" and "ONE
+ * EXCEPTION, and it comes first". The first sentence tells the model to
+ * greet ANY live person on the seller's line as the referral, including
+ * a person offering to fetch the seller, whom the gatekeeper rule says
+ * to wait on. The second claims to outrank the gatekeeper and screener
+ * rules. Both are fixed here: only the seller themself is the referral
+ * to greet, a fetch offer is a gatekeeper, and the exception is scoped
+ * to the recording rule only.
+ *
+ * The assemblePaths fix rides along: inboundUngated now passes
+ * hasVoicemailTool=false, matching the bridge (index.ts: the voicemail
+ * tool is registered only on outbound calls and transfer-gated
+ * sessions), so the tests assemble the deployed configuration instead
+ * of one that arms `voicemail_reached` on a leg where it never exists.
+ */
+describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself, exception scoped to the recording rule", () => {
+  it("the assembled ivr-gated prompt treats a fetch offer as a gatekeeper, not the referral", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    // The transfer line itself names the fetch offer a gatekeeper.
+    expect(instr).toContain("A live person who offers to fetch the seller is a gatekeeper");
+    // And the gatekeeper rule ships, scoped to after the accept digit.
+    expect(instr).toContain(gatekeeperLine("BA Fitness", true));
+    // The old blanket referral sentence is gone everywhere on this path.
+    expect(instr).not.toContain("A live person speaking on the seller's line is the referral");
+  });
+
+  it("TRANSFER_PARTNER_MENU_LINE no longer claims the referral or comes first", () => {
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain(
+      "A live person speaking on the seller's line is the referral"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).not.toContain("comes first");
+    // The exception is scoped to the recording rule only.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("One exception to the recording rule above");
+    // Only the seller themself is the referral to greet.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("Only the seller themself is the referral to greet");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("open the conversation as the lead");
+    // The kept sentences survive.
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never call `voicemail_reached`");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("never leave a voicemail");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain("do not hang up because they answered");
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "After the accept digit, hold music or a ringback while the service is connecting you is still the wait, not a mailbox"
+    );
+    expect(TRANSFER_PARTNER_MENU_LINE).toContain(
+      "Only a real mailbox greeting on the seller's line is a mailbox"
+    );
+  });
+
+  it("inboundUngated does not arm the voicemail tool", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    // No test may require the outbound screening sentence here: the tool
+    // rule that carries it never ships on this leg.
+    expect(instr).not.toContain("say one short identifying sentence");
+    // The ivr-gated path still ships the tool rule, with transfer on.
+    expect(assemblePaths().ivrGatedInbound).toContain(OUTBOUND_VOICEMAIL_TOOL_LINE);
+    expect(assemblePaths().ivrGatedInbound).toContain(TRANSFER_PARTNER_MENU_LINE);
   });
 });
 
@@ -1978,5 +2637,106 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
       voicemail: { detected: true, messageLeft: true, messageBeingLeft: true }
     });
     expect(text).toContain("Outcome: reached voicemail, left the scripted message");
+  });
+});
+
+/**
+ * #2296 Bugbot thread fix (NCPO brief, Nov 23): "Opener-once blocks lead
+ * re-greeting". The say-the-opener-once rule (greetOnce) spends the opener
+ * on whoever answers first, including a gatekeeper. gatekeeperLine then
+ * says to greet the lead with the opening line as if the call just began,
+ * but its override sentence only covers persona and briefing lines. The
+ * model gets two conflicting instructions and may never introduce itself
+ * to the real lead. The fix makes the gatekeeper handoff a single
+ * explicit exception everywhere the say-once rule appears.
+ */
+describe("intakeSystemInstruction: #2296 opener-once exception for the gatekeeper handoff", () => {
+  const exception = GATEKEEPER_OPENER_EXCEPTION;
+
+  it("the assembled outbound prompt carries the exception after the say-once rule", () => {
+    const instr = assemblePaths().outbound;
+    expect(instr).toContain(exception);
+    expect(instr.indexOf(exception)).toBeGreaterThan(
+      instr.indexOf("Say your opening line only ONCE")
+    );
+  });
+
+  it("the assembled ivr-gated prompt carries the exception after the say-once rule", () => {
+    const instr = assemblePaths().ivrGatedInbound;
+    expect(instr).toContain(exception);
+    expect(instr.indexOf(exception)).toBeGreaterThan(
+      instr.indexOf("Say your opening line only ONCE")
+    );
+  });
+
+  it("the gatekeeper override names the say-it-once rule as well as persona and briefing", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).toContain("This platform rule overrides any conflicting line");
+    expect(line).toContain("say-your-opening-line-only-once rule");
+  });
+
+  it("the coordinator post-accept cue carries the exception", () => {
+    const cue = coordinatorPostAcceptCue("Hi, this is BA Fitness calling about your home.");
+    expect(cue).toContain("say your opening line ONCE");
+    expect(cue).toContain(exception);
+  });
+
+  it("the coordinator greeting cues that can reach a gatekeeper carry the exception", () => {
+    const opener = "Hi, this is BA Fitness calling about your home.";
+    for (const kind of ["transfer", "outbound"] as const) {
+      const cue = coordinatorGreetingCue(opener, kind);
+      expect(cue).toContain("Say your opening line ONCE");
+      expect(cue).toContain(exception);
+    }
+  });
+
+  it("the coordinator greeting cue for a directly connected lead needs no gatekeeper exception", () => {
+    // Inbound: the seller lead was just connected to us, there is no
+    // outbound dial for a gatekeeper to answer, so the say-once rule
+    // stands without the handoff exception.
+    const cue = coordinatorGreetingCue("Hi, this is BA Fitness calling about your home.", "inbound");
+    expect(cue).toContain("say it only once");
+    expect(cue).not.toContain(exception);
+  });
+});
+
+/**
+ * #2296 round 10 (NCPO review of 0d2e9c6, Nov 23): the gatekeeper
+ * exception leaked onto the ungated inbound prompt. GATEKEEPER_OPENER_
+ * EXCEPTION is appended to the shared greetOnce string, so the inbound
+ * seller prompt mentions a gatekeeper handoff even though rounds 7 and 8
+ * kept the gatekeeper rule off that path. The exception now ships only
+ * where gatekeeperLine ships, under one shared condition, and
+ * gatekeeperLine itself says to introduce the lead once in a short line
+ * instead of greeting them as if the call just began.
+ */
+describe("intakeSystemInstruction: #2296 round 10 gatekeeper exception only where a gatekeeper can answer", () => {
+  const exception = GATEKEEPER_OPENER_EXCEPTION;
+  const sayOnce =
+    "Say your opening line only ONCE. If they speak while you're saying it, or you were interrupted, never restart it, acknowledge what they said and continue from where the conversation actually is. ";
+
+  it("the ungated inbound prompt carries neither the exception nor the word gatekeeper", () => {
+    const instr = assemblePaths().inboundUngated;
+    expect(instr).not.toContain(exception);
+    expect(instr).not.toContain("gatekeeper");
+  });
+
+  it("the outbound, transfer and ivr-gated prompts still carry the exception right after the say-once rule", () => {
+    const transfer = intakeSystemInstruction(
+      "BA Fitness", undefined, "America/Denver", [], true, { agentName: "Dave" }, false, undefined, undefined, true, false, undefined, false
+    );
+    for (const instr of [assemblePaths().outbound, transfer, assemblePaths().ivrGatedInbound]) {
+      expect(instr).toContain(exception);
+      // Right after the say-once rule: the exception is part of greetOnce,
+      // so the text between the rule and the exception is only the rule's
+      // own tail, never another rule.
+      expect(instr.slice(instr.indexOf("Say your opening line only ONCE"), instr.indexOf(exception))).toBe(sayOnce);
+    }
+  });
+
+  it("gatekeeperLine no longer says to greet the lead as if the call just began", () => {
+    const line = gatekeeperLine("BA Fitness", true);
+    expect(line).not.toContain("as if the call just began");
+    expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
   });
 });
