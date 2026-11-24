@@ -169,8 +169,13 @@ export function byTenantReport(
  * The phone keys that already exist as contacts for the candidates' phones,
  * as "business_id:phone". A candidate whose phone is in this set would merge
  * into the existing phone-keyed contact instead of promoting in place.
+ *
+ * Exported for the unit suite (see the pagination tests): the scan pages
+ * within each 500-phone chunk because PostgREST caps a single response at
+ * 1000 rows, and without --tenant the same phone can exist in many
+ * businesses, so one unpaged select would silently truncate the result.
  */
-async function loadExistingPhoneKeys(
+export async function loadExistingPhoneKeys(
   db: SupabaseClient,
   businessId: string | null,
   candidates: Candidate[]
@@ -179,12 +184,22 @@ async function loadExistingPhoneKeys(
   const keys = new Set<string>();
   for (let i = 0; i < phones.length; i += 500) {
     const chunk = phones.slice(i, i + 500);
-    let query = db.from("contacts").select("business_id, customer_e164").in("customer_e164", chunk);
-    if (businessId) query = query.eq("business_id", businessId);
-    const { data, error } = await query;
-    if (error) fail(`phone key scan: ${error.message}`);
-    for (const row of (data ?? []) as Array<{ business_id: string; customer_e164: string }>) {
-      keys.add(`${row.business_id}:${row.customer_e164}`);
+    // Page within the chunk: PostgREST caps a single response at 1000
+    // rows, and without --tenant the same phone can exist in many
+    // businesses, so one unpaged select would silently truncate the
+    // result and undercount predictedMerge. A full page just fetches the
+    // next range; the loop ends only on a short page (including empty),
+    // so no truncation is possible and no fail-loudly guard is needed.
+    for (let offset = 0; ; offset += PAGE) {
+      let query = db.from("contacts").select("business_id, customer_e164").in("customer_e164", chunk);
+      if (businessId) query = query.eq("business_id", businessId);
+      const { data, error } = await query.range(offset, offset + PAGE - 1);
+      if (error) fail(`phone key scan: ${error.message}`);
+      const page = (data ?? []) as Array<{ business_id: string; customer_e164: string }>;
+      for (const row of page) {
+        keys.add(`${row.business_id}:${row.customer_e164}`);
+      }
+      if (page.length < PAGE) break;
     }
   }
   return keys;

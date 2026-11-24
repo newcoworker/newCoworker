@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { byTenantReport, resolveTenant } from "../debug/rekey-email-contacts-to-phone";
+import { byTenantReport, loadExistingPhoneKeys, resolveTenant } from "../debug/rekey-email-contacts-to-phone";
 
 /**
  * Coverage for the rekey script's tenant lookup
@@ -281,5 +281,124 @@ describe("module import leaves .env credentials unset", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("loadExistingPhoneKeys", () => {
+  type ContactRow = { business_id: string; customer_e164: string };
+
+  /**
+   * Minimal Supabase client over an in-memory contacts table, with
+   * PostgREST's 1000-row response cap simulated faithfully: a single
+   * response never carries more than 1000 rows, however wide the
+   * requested range is.
+   */
+  function makeContactsDb(rows: ContactRow[]): { db: SupabaseClient; rangeCalls: () => number } {
+    let rangeCalls = 0;
+    const db = {
+      from(table: string) {
+        if (table !== "contacts") throw new Error(`unexpected table ${table}`);
+        let filtered = [...rows];
+        let rangeStart = 0;
+        let rangeEnd = Number.POSITIVE_INFINITY;
+        const builder: Record<string, unknown> = {
+          select() {
+            return builder;
+          },
+          in(col: string, values: string[]) {
+            filtered = filtered.filter((r) => values.includes((r as Record<string, string>)[col]!));
+            return builder;
+          },
+          eq(col: string, value: string) {
+            filtered = filtered.filter((r) => (r as Record<string, string>)[col] === value);
+            return builder;
+          },
+          range(from: number, to: number) {
+            rangeCalls += 1;
+            rangeStart = from;
+            rangeEnd = to;
+            return builder;
+          },
+          then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
+            const page = filtered.slice(rangeStart, rangeEnd + 1).slice(0, 1000);
+            return Promise.resolve({ data: page, error: null }).then(resolve, reject);
+          }
+        };
+        return builder;
+      }
+    } as unknown as SupabaseClient;
+    return { db, rangeCalls: () => rangeCalls };
+  }
+
+  function candidate(phone: string, businessId: string) {
+    return {
+      id: `id-${businessId.slice(0, 8)}-${phone.slice(-4)}`,
+      business_id: businessId,
+      customer_e164: `email:${phone}@example.com`,
+      email: `${phone}@example.com`,
+      display_name: null,
+      alias_e164s: [phone],
+      do_not_contact: false,
+      phone
+    };
+  }
+
+  const BIZ_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const BIZ_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const BIZ_C = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+  function phones(n: number): string[] {
+    return Array.from({ length: n }, (_, i) => `+1602555${String(1000 + i).padStart(4, "0")}`);
+  }
+
+  it("paginates past PostgREST's 1000-row cap without --tenant", async () => {
+    // FAILS on the old code: one unpaged select per 500-phone chunk, so
+    // the 1500 matching rows (500 phones in each of 3 businesses) come
+    // back truncated to 1000 and predictedMerge is silently undercounted.
+    const ps = phones(500);
+    const rows: ContactRow[] = [];
+    for (const biz of [BIZ_A, BIZ_B, BIZ_C]) {
+      for (const phone of ps) rows.push({ business_id: biz, customer_e164: phone });
+    }
+    const { db, rangeCalls } = makeContactsDb(rows);
+    const keys = await loadExistingPhoneKeys(db, null, ps.map((phone) => candidate(phone, BIZ_A)));
+    expect(keys.size).toBe(1500);
+    expect(keys.has(`${BIZ_C}:${ps[499]!}`)).toBe(true);
+    expect(rangeCalls()).toBeGreaterThan(1);
+  });
+
+  it("stops after a full final page", async () => {
+    // Exactly 1000 matching rows: the first page is full, the second
+    // comes back empty, and the scan terminates with all 1000 keys.
+    const ps = phones(500);
+    const rows: ContactRow[] = [];
+    for (const biz of [BIZ_A, BIZ_B]) {
+      for (const phone of ps) rows.push({ business_id: biz, customer_e164: phone });
+    }
+    const { db, rangeCalls } = makeContactsDb(rows);
+    const keys = await loadExistingPhoneKeys(db, null, ps.map((phone) => candidate(phone, BIZ_A)));
+    expect(keys.size).toBe(1000);
+    expect(rangeCalls()).toBe(2);
+  });
+
+  it("a small result set needs one short page", async () => {
+    const ps = phones(3);
+    const rows: ContactRow[] = ps.map((phone) => ({ business_id: BIZ_A, customer_e164: phone }));
+    const { db, rangeCalls } = makeContactsDb(rows);
+    const keys = await loadExistingPhoneKeys(db, null, ps.map((phone) => candidate(phone, BIZ_A)));
+    expect(keys).toEqual(new Set(ps.map((phone) => `${BIZ_A}:${phone}`)));
+    expect(rangeCalls()).toBe(1);
+  });
+
+  it("still scopes to one tenant when --tenant is passed", async () => {
+    const ps = phones(500);
+    const rows: ContactRow[] = [];
+    for (const biz of [BIZ_A, BIZ_B]) {
+      for (const phone of ps) rows.push({ business_id: biz, customer_e164: phone });
+    }
+    const { db } = makeContactsDb(rows);
+    const keys = await loadExistingPhoneKeys(db, BIZ_A, ps.map((phone) => candidate(phone, BIZ_A)));
+    expect(keys.size).toBe(500);
+    expect([...keys].every((key) => key.startsWith(`${BIZ_A}:`))).toBe(true);
   });
 });
