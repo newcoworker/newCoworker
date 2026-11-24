@@ -369,6 +369,104 @@ describe("knowledge-contradiction store", () => {
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, agedOut)).toBe(false);
   });
 
+  it("matches a policy row when the wording drifts slightly between scans, with no re-alert", async () => {
+    // First scan: "full refund" (identity) against "no refunds" (memory).
+    const db = new FakeDb();
+    const first: DetectedConflict = {
+      factKey: "policy:refund",
+      factLabel: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund",
+          displayValues: ["full refund"],
+          normalized: "full refund",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "We offer a full refund.", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "No refunds.", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const row = await insertConflict(BIZ, first, db as never);
+    // Second scan: the model's wording drifted to a more specific
+    // spelling of the same "full refund" claim. Detection clusters
+    // these by substring agreement, so the stored row must match the
+    // same way: an exact match means no value update and no re-alert.
+    const drifted: DetectedConflict = {
+      ...first,
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: first.values[0]?.locations ?? []
+        },
+        first.values[1] as (typeof first.values)[number]
+      ]
+    };
+    const match = await findMatchingConflict(BIZ, drifted, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(matchConflictRow(match as KnowledgeConflictRow, drifted)).toBe("exact");
+    expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, drifted)).toBe(false);
+  });
+
+  it("still matches a resolved policy row when the wording drifts, so no duplicate row opens", async () => {
+    const db = new FakeDb();
+    const first: DetectedConflict = {
+      factKey: "policy:refund",
+      factLabel: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund",
+          displayValues: ["full refund"],
+          normalized: "full refund",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "We offer a full refund.", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "No refunds.", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const row = await insertConflict(BIZ, first, db as never);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "full refund", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const drifted: DetectedConflict = {
+      ...first,
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: first.values[0]?.locations ?? []
+        },
+        first.values[1] as (typeof first.values)[number]
+      ]
+    };
+    const match = await findMatchingConflict(BIZ, drifted, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(match?.status).toBe("resolved");
+    expect(matchConflictRow(match as KnowledgeConflictRow, drifted)).toBe("exact");
+  });
+
   it("matches an open row with a new disagreeing value as an update, and clears both alert stamps on update", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);

@@ -53,7 +53,7 @@ import type {
   FactKind,
   FactSourceKind
 } from "./extract";
-import type { ConflictValue, DetectedConflict } from "./detect";
+import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
 
 /** Policy families the model may extract. Nothing else is a policy fact. */
 type PolicyKind = "refund" | "cancellation" | "guarantee" | "promo";
@@ -144,132 +144,6 @@ function minConfidence(confidences: PolicyConfidence[]): PolicyConfidence {
   return lowest;
 }
 
-/**
- * Whether two canonical claims in the same policy kind clearly
- * disagree. Equal claims agree, and a vague claim that is a substring
- * of a specific one agrees too: "full refund" beside "full refund
- * within 30 days" is vagueness, not a contradiction. The one
- * exception is polarity: a claim that adds or removes a negation
- * ("refunds" beside "no refunds") disagrees, even though one is a
- * substring of the other. Anything else that differs is a clear
- * disagreement, because the model was told to canonicalize spellings
- * of the same claim to one form.
- */
-function policyClaimsAgree(a: string, b: string): boolean {
-  if (a === b) return true;
-  if (a.length === 0 || b.length === 0) return false;
-  if (polarityFlipped(a, b)) return false;
-  return a.includes(b) || b.includes(a);
-}
-
-/** Standalone negation words that flip a claim's polarity. */
-const NEGATION_WORDS: ReadonlySet<string> = new Set([
-  "no",
-  "not",
-  "never",
-  "without",
-  "none",
-  "non",
-  "cannot"
-]);
-
-/**
- * Whether one whitespace-separated token negates the claim. "non"
- * counts as a negation prefix (hyphenated or not) and as a standalone
- * word, so "non-refundable", "nonrefundable", and "non refundable"
- * all negate "refundable". Words that merely start with "no"
- * ("normal", "north") are not negations.
- */
-function isNegationToken(token: string): boolean {
-  if (NEGATION_WORDS.has(token)) return true;
-  if (token.startsWith("no-") || token.startsWith("non")) return true;
-  return token.includes("n't");
-}
-
-/** Whether a normalized claim contains any negation marker. */
-function hasNegation(statement: string): boolean {
-  return statement.split(" ").some(isNegationToken);
-}
-
-/**
- * A claim with its negation markers removed, so two claims that
- * differ only by polarity compare equal. A "no-" or "non-" prefix
- * is stripped and the rest of the word kept ("non-refundable" to
- * "refundable"); an unhyphenated "non" prefix is stripped the same
- * way ("nonrefundable" to "refundable"); other negation tokens are
- * dropped. A word that IS a negation token ("none", "non") is left
- * for the filter to drop: slicing "none" would leave "e".
- */
-function stripNegation(statement: string): string {
-  return statement
-    .split(" ")
-    .map((token) => {
-      if (NEGATION_WORDS.has(token)) return token;
-      if (token.startsWith("no-") || token.startsWith("non-")) {
-        return token.slice(token.indexOf("-") + 1);
-      }
-      if (token.startsWith("non") && token.length > 3) {
-        return token.slice(3);
-      }
-      return token;
-    })
-    .filter((token) => !isNegationToken(token))
-    .join(" ");
-}
-
-/**
- * Whether two claims differ only by polarity: one is negated and the
- * other is not, and the claims match once the negation is removed
- * (equal, or one a substring of the other). "refunds" beside "no
- * refunds" flips; "no refunds" beside "no refunds within 30 days"
- * does not, because both are negated. An "un" prefix also flips when
- * its remainder matches the other claim ("unrefundable" beside
- * "refundable").
- */
-function polarityFlipped(a: string, b: string): boolean {
-  if (hasNegation(a) !== hasNegation(b)) {
-    const strippedA = stripNegation(a);
-    const strippedB = stripNegation(b);
-    if (
-      strippedA.length > 0 &&
-      strippedB.length > 0 &&
-      (strippedA.includes(strippedB) || strippedB.includes(strippedA))
-    ) {
-      return true;
-    }
-  }
-  return unPrefixFlipped(a, b);
-}
-
-/**
- * Whether one claim negates the other with an "un" prefix
- * ("unrefundable" beside "refundable"). "un" only flips when the
- * remainder matches a token in the other claim, so "until", "under",
- * and "unless" never flip, and a shared "un" word ("unlimited"
- * beside "unlimited") never flips either.
- */
-function unPrefixFlipped(a: string, b: string): boolean {
-  const strippedA = stripUnPrefix(a, b);
-  const strippedB = stripUnPrefix(b, a);
-  // Exactly one side changed: the "un" word is on one side only.
-  if ((strippedA !== a) === (strippedB !== b)) return false;
-  return strippedA.includes(strippedB) || strippedB.includes(strippedA);
-}
-
-function stripUnPrefix(statement: string, other: string): string {
-  const otherTokens = new Set(other.split(" "));
-  return statement
-    .split(" ")
-    .map((token) => {
-      if (token.startsWith("un") && token.length > 2 && !otherTokens.has(token)) {
-        const remainder = token.slice(2);
-        if (otherTokens.has(remainder)) return remainder;
-      }
-      return token;
-    })
-    .join(" ");
-}
-
 function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
   return {
     source: fact.source,
@@ -301,7 +175,10 @@ export function detectPolicyConflicts(facts: PolicyFact[]): PolicyConflict[] {
     const clusters: Cluster[] = [];
     for (const fact of group) {
       const anchor = clusters.find((cluster) =>
-        policyClaimsAgree(fact.normalized, cluster.anchor.normalized)
+        factValuesAgree(
+          { kind: "policy", normalized: fact.normalized },
+          { kind: "policy", normalized: cluster.anchor.normalized }
+        )
       );
       if (anchor) {
         anchor.members.push(fact);
