@@ -438,7 +438,7 @@ function moneyUnit(raw: string | undefined): MoneyUnit {
 }
 
 /** Monthly equivalent of a rate, or null when the unit has no monthly form. */
-export function monthlyEquivalent(amount: number, unit: MoneyUnit): number | null {
+function monthlyEquivalent(amount: number, unit: MoneyUnit): number | null {
   switch (unit) {
     case "week":
       return (amount * 52) / 12;
@@ -492,7 +492,7 @@ function normalizeAddress(raw: string): string {
  * digit run inside one must not read as a phone number. Strip them before
  * extracting; the literal template text around them still scans.
  */
-export function stripTemplatePlaceholders(text: string): string {
+function stripTemplatePlaceholders(text: string): string {
   return text.replace(/\{\{[^}]*\}\}/g, " ");
 }
 

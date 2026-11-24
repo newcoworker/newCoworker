@@ -101,7 +101,7 @@ export function redactContestedValues(text: string, conflicts: KnowledgeConflict
  * The prompt line for one open conflict. Names the fact and where the
  * disagreement lives, never the values themselves.
  */
-export function holdOffLineForConflict(conflict: KnowledgeConflictRow): string {
+function holdOffLineForConflict(conflict: KnowledgeConflictRow): string {
   const places = [
     ...new Set(conflict.values.flatMap((value) => value.locations.map((loc) => loc.location)))
   ].join(", ");
@@ -118,14 +118,4 @@ export function formatHoldOffNote(conflicts: KnowledgeConflictRow[]): string | n
   if (conflicts.length === 0) return null;
   const lines = conflicts.map(holdOffLineForConflict);
   return `UNCONFIRMED FACTS (this overrides the business configuration below; do not quote these facts, the owner has not settled them):\n${lines.join("\n")}`;
-}
-
-/** Fact keys with an open conflict, for callers that only need the keys. */
-export function openConflictFactKeys(conflicts: KnowledgeConflictRow[]): string[] {
-  return conflicts.filter((row) => row.status === "open").map((row) => row.fact_key);
-}
-
-/** Whether this fact key has an open conflict. */
-export function isFactHeldOff(factKey: string, conflicts: KnowledgeConflictRow[]): boolean {
-  return conflicts.some((row) => row.status === "open" && row.fact_key === factKey);
 }

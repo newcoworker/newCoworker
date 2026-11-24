@@ -83,7 +83,7 @@ export type ResolveConflictResult = {
 };
 
 /** Confirmed values are short single-line strings, never empty. */
-export function validateConfirmedValue(raw: string): { ok: true; value: string } | { ok: false; message: string } {
+function validateConfirmedValue(raw: string): { ok: true; value: string } | { ok: false; message: string } {
   const value = raw.trim();
   if (value === "") return { ok: false, message: "Pick one of the values found, or type the current value." };
   if (value.length > 200) {

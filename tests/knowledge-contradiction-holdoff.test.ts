@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   formatHoldOffNote,
-  holdOffLineForConflict,
-  isFactHeldOff,
-  openConflictFactKeys,
   redactContestedValues
 } from "@/lib/knowledge-contradictions/holdoff";
 import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
@@ -62,7 +59,7 @@ function row(overrides: Partial<KnowledgeConflictRow> = {}): KnowledgeConflictRo
 
 describe("knowledge-contradiction holdoff", () => {
   it("names the fact and where it lives, never the contested values", () => {
-    const line = holdOffLineForConflict(row());
+    const line = formatHoldOffNote([row()]) ?? "";
     expect(line).toContain("Do not quote the business's price");
     expect(line).toContain("identity.md");
     expect(line).toContain("flow KYP Leads, step send_sms (send_sms)");
@@ -229,12 +226,5 @@ describe("knowledge-contradiction holdoff", () => {
     expect(formatHoldOffNote([])).toBeNull();
   });
 
-  it("lists open fact keys and answers held-off checks", () => {
-    const open = row();
-    const resolved = row({ id: "conflict-2", fact_key: "hours", status: "resolved" });
-    expect(openConflictFactKeys([open, resolved])).toEqual(["price"]);
-    expect(isFactHeldOff("price", [open, resolved])).toBe(true);
-    expect(isFactHeldOff("hours", [open, resolved])).toBe(false);
-    expect(isFactHeldOff("price", [])).toBe(false);
-  });
 });
+

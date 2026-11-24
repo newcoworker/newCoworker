@@ -67,19 +67,7 @@ export type KnowledgeConflictRow = {
   updated_at: string;
 };
 
-/**
- * Dedupe signature: the fact key plus the sorted normalized values of
- * every disagreeing cluster. Kept for callers that need a stable
- * string form of a disagreement; findMatchingConflict no longer uses
- * it, because a cluster's anchor (its lowest member) shifts when an
- * agreeing spelling ages out of the scan window.
- */
-export function conflictSignature(factKey: string, values: DetectedConflict["values"]): string {
-  const parts = values.map((v) => String(v.normalized)).sort();
-  return `${factKey}|${parts.join(",")}`;
-}
-
-export type ConflictMatchKind = "exact" | "update" | "none";
+type ConflictMatchKind = "exact" | "update" | "none";
 
 /**
  * How one stored row relates to a new detection of the same fact key.
@@ -96,7 +84,7 @@ export type ConflictMatchKind = "exact" | "update" | "none";
  *   none   - no agreeing pair, or a resolved row that is not an exact
  *            match: a new value after resolution is a new conflict.
  */
-export function matchConflictRow(
+function matchConflictRow(
   row: KnowledgeConflictRow,
   detected: DetectedConflict
 ): ConflictMatchKind {
@@ -159,22 +147,6 @@ export async function listOpenConflicts(
     .eq("status", "open")
     .order("detected_at", { ascending: true });
   if (error) throw new Error(`listOpenConflicts: ${error.message}`);
-  return (data ?? []) as KnowledgeConflictRow[];
-}
-
-export async function listConflicts(
-  businessId: string,
-  opts: { status?: ConflictStatus } = {},
-  client?: SupabaseClient
-): Promise<KnowledgeConflictRow[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const base = db
-    .from("knowledge_conflicts")
-    .select()
-    .eq("business_id", businessId)
-    .order("detected_at", { ascending: false });
-  const { data, error } = await (opts.status ? base.eq("status", opts.status) : base);
-  if (error) throw new Error(`listConflicts: ${error.message}`);
   return (data ?? []) as KnowledgeConflictRow[];
 }
 

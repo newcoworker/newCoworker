@@ -88,7 +88,7 @@ const OUTBOUND_WINDOW_DAYS = 14;
  * shouldRetryAlert). A value update is not a re-dispatch (it carries
  * a new value the owner has not seen), so the cap does not apply to it.
  */
-export const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
+const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
 
 /**
  * Per-tenant bound on the policy-extraction model call (fix 4). The
@@ -99,10 +99,10 @@ export const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
  * generation_failed and the deterministic scan still runs, so the
  * abort costs one tenant's policy facts, never the sweep.
  */
-export const POLICY_EXTRACT_TIMEOUT_MS = 30_000;
+const POLICY_EXTRACT_TIMEOUT_MS = 30_000;
 
 /** The route's maxDuration (see the sweep route): the sweep must finish inside this. */
-export const SWEEP_ROUTE_CAP_MS = 150_000;
+const SWEEP_ROUTE_CAP_MS = 150_000;
 
 /**
  * Worst-case batch reserve (fix 4): one bounded model call plus the
@@ -110,7 +110,7 @@ export const SWEEP_ROUTE_CAP_MS = 150_000;
  * only when this much time still fits under the route cap, so a run
  * that stops early still writes its resume row.
  */
-export const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
+const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
 
 /**
  * Whether an open, never-alerted row still needs an alert attempt.
@@ -124,7 +124,7 @@ export const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
  *   - neither set: the dispatch never landed, so the scan may dispatch
  *     again only inside the re-dispatch window after detection.
  */
-export function shouldRetryAlert(
+function shouldRetryAlert(
   row: Pick<KnowledgeConflictRow, "alerted_at" | "dispatched_at" | "detected_at">,
   now: Date
 ): boolean {
@@ -149,7 +149,7 @@ type OutboundEmailRow = {
   created_at: string;
 };
 
-export type RecentOutbound = { sms: OutboundSmsRow[]; email: OutboundEmailRow[] };
+type RecentOutbound = { sms: OutboundSmsRow[]; email: OutboundEmailRow[] };
 
 type ListOutboundDeps = {
   client?: SupabaseClient;
@@ -165,7 +165,7 @@ type ListOutboundDeps = {
  * A box read failure surfaces loudly: falling back to central would
  * quietly scan a 72-hour stub as if it were the full 14 days.
  */
-export async function listRecentOutboundMessages(
+async function listRecentOutboundMessages(
   businessId: string,
   sinceIso: string,
   deps: ListOutboundDeps = {}
@@ -246,7 +246,7 @@ async function readCentralOutbound(
 }
 
 /** One outbound text field of one flow step, for the detector. */
-export type FlowStepText = {
+type FlowStepText = {
   stepId: string;
   stepType: string;
   field: "body" | "subject";
@@ -258,7 +258,7 @@ export type FlowStepText = {
  * reply_to_comment bodies and send_email subjects and bodies. Anything
  * else in a step (recipients, windows, vars) cannot state a price.
  */
-export function collectFlowStepTexts(definition: unknown): FlowStepText[] {
+function collectFlowStepTexts(definition: unknown): FlowStepText[] {
   if (!definition || typeof definition !== "object") return [];
   const steps = (definition as { steps?: unknown }).steps;
   if (!Array.isArray(steps)) return [];
@@ -569,9 +569,9 @@ function conflictRehashesResolved(
  * message actually left in this run: alertsSent counts sends, not
  * stamp-only retries.
  */
-export type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean; sent: boolean };
+type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean; sent: boolean };
 
-export async function dispatchConflictAlert(
+async function dispatchConflictAlert(
   businessId: string,
   conflict: DetectedConflict,
   rowId: string,
@@ -596,7 +596,7 @@ export async function dispatchConflictAlert(
   }
 }
 
-export async function stampConflictAlerted(
+async function stampConflictAlerted(
   businessId: string,
   rowId: string,
   markAlerted: ReturnType<typeof resolveScanDeps>["markAlerted"]
@@ -681,7 +681,7 @@ async function releaseAlertDispatch(
  * dispatch landed (alreadyDispatched), the claim and the dispatch
  * are skipped and only the stamp runs. See the semantics note above.
  */
-export async function alertConflict(
+async function alertConflict(
   businessId: string,
   conflict: DetectedConflict,
   rowId: string,
@@ -711,7 +711,7 @@ export async function alertConflict(
  * or a later insert fails, after the conflicts already stored in this
  * run have been vault-synced.
  */
-export async function scanBusiness(
+async function scanBusiness(
   businessId: string,
   deps: ScanBusinessDeps = {}
 ): Promise<ScanBusinessResult> {

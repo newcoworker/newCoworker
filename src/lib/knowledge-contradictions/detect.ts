@@ -416,7 +416,7 @@ function toLocation(fact: ExtractedFact): ConflictLocation {
  * across week/month/year conversions), so nearby prices stay separate
  * clusters instead of bridging through the middle.
  */
-export function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
+function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
   const ordered = [...facts].sort((a, b) => {
     if (typeof a.normalized === "number" && typeof b.normalized === "number") {
       return a.normalized - b.normalized;
