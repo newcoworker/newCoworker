@@ -675,4 +675,103 @@ describe("apply guards", () => {
     await runMain(["--tenant", BIZ_A, "--apply", "--expect", "2"]);
     expect(rpcCalls).toHaveLength(2);
   });
+
+  it("a valueless --expect is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") returns null when the next word
+    // is missing, so expect stays null, the guard is skipped, and main()
+    // proceeds to the write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect followed by another flag is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") returns null when the next word
+    // starts with "--", so expect stays null, the guard is skipped, and
+    // main() proceeds to the write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--expect", "--apply"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect=abc is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") looks for the exact token
+    // "--expect" and never sees "--expect=abc", so expect stays null, the
+    // guard is skipped, and main() proceeds to the write loop and calls
+    // the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect=abc"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect=2 proceeds with 2 contacts", async () => {
+    // Pin: the equals form is accepted and the count guard holds, so the
+    // write loop runs. Passes on the old code too, for the wrong reason:
+    // the old arg() never sees "--expect=2", so expect stays null and the
+    // guard is skipped entirely.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await runMain(["--tenant", BIZ_A, "--apply", "--expect=2"]);
+    expect(rpcCalls).toHaveLength(2);
+  });
+
+  it("--expect=3 refuses when there are 2 candidates, with no writes", async () => {
+    // FAILS on the old code: arg("expect") never sees "--expect=3", so
+    // expect stays null, the guard is skipped, and main() proceeds to the
+    // write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect=3"])).rejects.toThrow(
+      "process.exit(1)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect 3"));
+    expect(rpcCalls).toHaveLength(0);
+  });
 });

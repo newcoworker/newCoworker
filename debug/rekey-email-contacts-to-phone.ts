@@ -52,6 +52,35 @@ function arg(name: string): string | null {
     : null;
 }
 
+/**
+ * Strict --expect parsing: only "--expect N" and "--expect=N" with digits
+ * only. Any other --expect form is a usage error, exit 2, before any
+ * Supabase connection: the loose arg() helper returned null for a valueless
+ * --expect, for --expect followed by another flag, and for "--expect=5"
+ * (never seen at all), so expect stayed null and the guard was silently
+ * skipped while --apply wrote.
+ */
+function parseExpect(): number | null {
+  for (let i = 0; i < process.argv.length; i++) {
+    const token = process.argv[i]!;
+    if (token === "--expect") {
+      const value = process.argv[i + 1];
+      if (value === undefined || !/^\d+$/.test(value)) {
+        fail("--expect takes a non-negative integer: pass --expect <n> or --expect=<n>.", 2);
+      }
+      return Number(value);
+    }
+    if (token.startsWith("--expect=")) {
+      const value = token.slice("--expect=".length);
+      if (!/^\d+$/.test(value)) {
+        fail("--expect takes a non-negative integer: pass --expect <n> or --expect=<n>.", 2);
+      }
+      return Number(value);
+    }
+  }
+  return null;
+}
+
 function fail(message: string, code = 1): never {
   console.error(message);
   process.exit(code);
@@ -253,14 +282,7 @@ export async function main(): Promise<void> {
     fail("--apply requires --tenant <uuid or business name>. Refusing a fleet-wide write.", 2);
   }
   const allowMerge = process.argv.includes("--allow-merge");
-  const expectArg = arg("expect");
-  let expect: number | null = null;
-  if (expectArg !== null) {
-    expect = Number(expectArg);
-    if (!Number.isInteger(expect) || expect < 0) {
-      fail("--expect takes a non-negative integer.", 2);
-    }
-  }
+  const expect = parseExpect();
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "";
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
