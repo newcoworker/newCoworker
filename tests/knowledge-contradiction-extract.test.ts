@@ -3,9 +3,7 @@ import {
   extractFacts,
   moneySpellings,
   moneyValuesAgree,
-  monthlyEquivalent,
   replaceExactMoneySpellings,
-  stripTemplatePlaceholders,
   type ExtractInput
 } from "@/lib/knowledge-contradictions/extract";
 
@@ -435,21 +433,21 @@ describe("knowledge-contradiction extract", () => {
   it("ignores template placeholders", () => {
     const facts = extractFacts(input("Your price is {{vars.price}} per week."));
     expect(facts).toHaveLength(0);
-    expect(stripTemplatePlaceholders("a {{vars.x}} b")).toBe("a   b");
   });
 
   it("returns nothing for text with no comparable facts", () => {
     expect(extractFacts(input("We love helping our customers."))).toHaveLength(0);
   });
 
-  it("converts every rate unit to monthly", () => {
-    expect(monthlyEquivalent(100, "week")).toBeCloseTo((100 * 52) / 12, 5);
-    expect(monthlyEquivalent(100, "day")).toBe(3000);
-    expect(monthlyEquivalent(100, "month")).toBe(100);
-    expect(monthlyEquivalent(1200, "year")).toBe(100);
-    expect(monthlyEquivalent(50, "hour")).toBeNull();
-    expect(monthlyEquivalent(50, "session")).toBeNull();
-    expect(monthlyEquivalent(50, null)).toBeNull();
+  it("leaves non-recurring rates unconverted", () => {
+    // The monthly conversion is internal now: an hourly, per-session,
+    // or unitless amount keeps its raw number as normalized, while
+    // week, day, month and year convert (pinned by the extraction
+    // tests above: $100/week normalizes to (100*52)/12, $25/day to
+    // 750, $1200/year to 100).
+    expect(extractFacts(input("Tutoring is $50/hour."))[0]?.normalized).toBe(50);
+    expect(extractFacts(input("Drop-in is $50/session."))[0]?.normalized).toBe(50);
+    expect(extractFacts(input("Setup is $500."))[0]?.normalized).toBe(500);
   });
 
   it("agrees only on an exact match for the same unit, within 1 percent across week, month, and year", () => {
