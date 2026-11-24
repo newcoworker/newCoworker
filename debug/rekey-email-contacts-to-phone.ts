@@ -49,7 +49,7 @@ function fail(message: string, code = 1): never {
   process.exit(code);
 }
 
-async function resolveTenant(db: SupabaseClient, raw: string): Promise<{ id: string; name: string }> {
+export async function resolveTenant(db: SupabaseClient, raw: string): Promise<{ id: string; name: string }> {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (uuid.test(raw)) {
     const { data, error } = await db.from("businesses").select("id, name").eq("id", raw).maybeSingle();
@@ -57,13 +57,24 @@ async function resolveTenant(db: SupabaseClient, raw: string): Promise<{ id: str
     if (!data) fail(`no business with id ${raw}`, 2);
     return data as { id: string; name: string };
   }
-  // Escape ilike wildcards so a business name containing % or _ matches
-  // literally instead of matching other tenants.
-  const escaped = emailIlikePattern(raw);
-  const exact = await db.from("businesses").select("id, name").ilike("name", escaped);
+  // Exact name match first, with .eq, NOT ilike: PostgREST translates `*`
+  // to `%` while parsing a like/ilike pattern, before SQL ever sees it, so
+  // a business name containing `*` cannot be escaped (see the
+  // isEmailKeyAddress comment in contact_key.ts, which refuses `*` in email
+  // keys for this reason). An ilike exact step would let "Zq*Escape Gym"
+  // match "ZqXEscape Gym" and rekey the WRONG tenant's contacts. `%` and
+  // `_` are still escaped by emailIlikePattern for the fuzzy step below.
+  const exact = await db.from("businesses").select("id, name").eq("name", raw);
   if (exact.error) fail(`tenant lookup: ${exact.error.message}`);
   let rows = (exact.data ?? []) as Array<{ id: string; name: string }>;
   if (rows.length === 0) {
+    if (raw.includes("*")) {
+      fail(
+        `no business named exactly "${raw}", and the name contains "*" which cannot be used in a pattern match; use the exact business name or the business UUID`,
+        2
+      );
+    }
+    const escaped = emailIlikePattern(raw);
     const fuzzy = await db.from("businesses").select("id, name").ilike("name", `%${escaped}%`);
     if (fuzzy.error) fail(`tenant lookup: ${fuzzy.error.message}`);
     rows = (fuzzy.data ?? []) as Array<{ id: string; name: string }>;
@@ -114,12 +125,66 @@ function sampleOf(rows: Candidate[]): unknown[] {
   }));
 }
 
-function byTenantCounts(rows: Candidate[]): Array<{ business_id: string; count: number }> {
-  const counts = new Map<string, number>();
-  for (const row of rows) counts.set(row.business_id, (counts.get(row.business_id) ?? 0) + 1);
-  return [...counts.entries()]
-    .map(([business_id, count]) => ({ business_id, count }))
-    .sort((a, b) => b.count - a.count);
+/**
+ * Per-tenant dry-run counts, from the pre-apply candidates plus the set of
+ * phone keys that already exist as contacts.
+ *
+ * predictedMerge is the dry-run prediction of the apply-time "merged"
+ * count: a candidate merges when a phone-keyed contact with its phone
+ * already exists in the same business, or when an earlier candidate in the
+ * same business already claimed that phone (at apply time the first one
+ * promotes in place and the later ones fold into it). Pure, so the report
+ * math is unit-testable without a database.
+ */
+export function byTenantReport(
+  rows: Array<Pick<Candidate, "business_id" | "phone" | "do_not_contact">>,
+  existingPhoneKeys: ReadonlySet<string>
+): Array<{ business_id: string; count: number; doNotContact: number; predictedMerge: number }> {
+  const seenPhones = new Set<string>();
+  const byId = new Map<
+    string,
+    { business_id: string; count: number; doNotContact: number; predictedMerge: number }
+  >();
+  for (const row of rows) {
+    const key = `${row.business_id}:${row.phone}`;
+    const entry = byId.get(row.business_id) ?? {
+      business_id: row.business_id,
+      count: 0,
+      doNotContact: 0,
+      predictedMerge: 0
+    };
+    entry.count += 1;
+    if (row.do_not_contact === true) entry.doNotContact += 1;
+    if (existingPhoneKeys.has(key) || seenPhones.has(key)) entry.predictedMerge += 1;
+    seenPhones.add(key);
+    byId.set(row.business_id, entry);
+  }
+  return [...byId.values()].sort((a, b) => b.count - a.count);
+}
+
+/**
+ * The phone keys that already exist as contacts for the candidates' phones,
+ * as "business_id:phone". A candidate whose phone is in this set would merge
+ * into the existing phone-keyed contact instead of promoting in place.
+ */
+async function loadExistingPhoneKeys(
+  db: SupabaseClient,
+  businessId: string | null,
+  candidates: Candidate[]
+): Promise<Set<string>> {
+  const phones = [...new Set(candidates.map((row) => row.phone))];
+  const keys = new Set<string>();
+  for (let i = 0; i < phones.length; i += 500) {
+    const chunk = phones.slice(i, i + 500);
+    let query = db.from("contacts").select("business_id, customer_e164").in("customer_e164", chunk);
+    if (businessId) query = query.eq("business_id", businessId);
+    const { data, error } = await query;
+    if (error) fail(`phone key scan: ${error.message}`);
+    for (const row of (data ?? []) as Array<{ business_id: string; customer_e164: string }>) {
+      keys.add(`${row.business_id}:${row.customer_e164}`);
+    }
+  }
+  return keys;
 }
 
 async function main(): Promise<void> {
@@ -138,11 +203,12 @@ async function main(): Promise<void> {
 
   const tenant = tenantArg ? await resolveTenant(db, tenantArg) : null;
   const before = await loadCandidates(db, tenant?.id ?? null);
+  const existingPhoneKeys = await loadExistingPhoneKeys(db, tenant?.id ?? null, before);
   const report: Record<string, unknown> = {
     mode: apply ? "apply" : "dry-run",
     tenant: tenant ? { id: tenant.id, name: tenant.name } : "all",
     before: before.length,
-    byTenant: byTenantCounts(before),
+    byTenant: byTenantReport(before, existingPhoneKeys),
     sample: sampleOf(before)
   };
 
@@ -190,7 +256,9 @@ async function main(): Promise<void> {
   if (failures.length > 0) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && process.argv[1].endsWith("rekey-email-contacts-to-phone.ts")) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
