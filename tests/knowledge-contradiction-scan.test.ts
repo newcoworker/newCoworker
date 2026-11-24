@@ -245,7 +245,22 @@ describe("knowledge-contradiction scan", () => {
       business_id: BIZ,
       fact_key: "price",
       status: "resolved",
-      values: [],
+      values: [
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          unit: "week",
+          locations: []
+        },
+        {
+          displayValue: "$800/month",
+          displayValues: ["$800/month"],
+          normalized: 800,
+          unit: "month",
+          locations: []
+        }
+      ],
       resolution: {
         confirmedValue: "$150/week",
         confirmedBy: "owner-1",
@@ -285,13 +300,165 @@ describe("knowledge-contradiction scan", () => {
     expect(deps.scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("does not re-open a settled Saturday hours conflict when only sent history states the old range", async () => {
+    const resolvedRow = {
+      id: "conflict-hours",
+      business_id: BIZ,
+      fact_key: "hours:saturday",
+      status: "resolved",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: []
+        },
+        {
+          displayValue: "8am-4pm",
+          displayValues: ["8am-4pm"],
+          normalized: "480-960",
+          locations: []
+        }
+      ],
+      resolution: {
+        confirmedValue: "9am-5pm",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Hours\nSaturday hours are 9am-5pm.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [],
+        email: [
+          {
+            id: "em-1",
+            subject: "Hours",
+            body_preview: "Our Saturday hours are 10am-4pm.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow])
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("does not re-open a settled policy conflict when only sent history states the old claim", async () => {
+    const resolvedRow = {
+      id: "conflict-policy",
+      business_id: BIZ,
+      fact_key: "policy:refund",
+      status: "resolved",
+      values: [
+        {
+          displayValue: "full refund",
+          displayValues: ["full refund"],
+          normalized: "full refund",
+          locations: []
+        },
+        {
+          displayValue: "50% off first month",
+          displayValues: ["50% off first month"],
+          normalized: "50% off first month",
+          locations: []
+        }
+      ],
+      resolution: {
+        confirmedValue: "full refund",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Policies\nWe offer a full refund.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+      listResolved: vi.fn().mockResolvedValue([resolvedRow]),
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true,
+        facts: [
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "full refund",
+            normalized: "full refund",
+            confidence: "high",
+            source: "identity",
+            location: "identity.md",
+            excerpt: "We offer a full refund.",
+            ref: { kind: "identity" }
+          },
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "no refunds",
+            normalized: "no refunds",
+            confidence: "high",
+            source: "email_outbound",
+            location: "sent email",
+            excerpt: "No refunds.",
+            ref: { kind: "outbound", table: "email_log", rowId: "em-1" }
+          }
+        ]
+      })
+    });
+    const result = await scanBusiness(BIZ, deps);
+    expect(result.conflictsFound).toBe(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
   it("still alerts when a live value moved on after the confirmation", async () => {
     const resolvedRow = {
       id: "conflict-0",
       business_id: BIZ,
       fact_key: "price",
       status: "resolved",
-      values: [],
+      values: [
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          unit: "week",
+          locations: []
+        },
+        {
+          displayValue: "$800/month",
+          displayValues: ["$800/month"],
+          normalized: 800,
+          unit: "month",
+          locations: []
+        }
+      ],
       resolution: {
         confirmedValue: "$150/week",
         confirmedBy: "owner-1",

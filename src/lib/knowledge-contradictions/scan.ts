@@ -50,8 +50,7 @@ import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
-import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type DetectedConflict } from "./detect";
-import { extractFacts } from "./extract";
+import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type ConflictValue, type DetectedConflict } from "./detect";
 import {
   detectPolicyConflicts,
   extractPolicyFacts,
@@ -452,6 +451,19 @@ async function gatherSources(
 const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
 
 /**
+ * The confirmed value, in the comparable form the row itself stored:
+ * the cluster it came from. A bare confirmed value ("9am-5pm", policy
+ * text) never re-extracts to the row's fact key, so the stored cluster
+ * is the only form that works for every kind. A confirmed value that
+ * matches no stored cluster (the owner typed a new value) cannot be
+ * compared, so the guard does not suppress it. displayValues always
+ * carries the representative spelling, so one includes covers it.
+ */
+function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue | undefined {
+  return (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
+}
+
+/**
  * Whether this detected conflict is only the echo of one the owner
  * already settled. Sent messages are never rewritten, so the old value
  * stays in the 14-day window and keeps disagreeing with the confirmed
@@ -468,12 +480,7 @@ function conflictRehashesResolved(
 ): boolean {
   for (const row of resolvedRows) {
     if (row.fact_key !== conflict.factKey || !row.resolution) continue;
-    const confirmed = extractFacts({
-      source: "identity",
-      location: "confirmed value",
-      ref: { kind: "identity" },
-      text: row.resolution.confirmedValue
-    }).find((fact) => fact.factKey === conflict.factKey);
+    const confirmed = confirmedCluster(row, row.resolution.confirmedValue);
     if (!confirmed) continue;
     let agrees = false;
     let allDisagreeingOutboundOnly = true;
@@ -486,7 +493,12 @@ function conflictRehashesResolved(
             rangeHigh: value.rangeHigh,
             unit: value.unit
           },
-          confirmed
+          {
+            kind: row.kind,
+            normalized: confirmed.normalized,
+            rangeHigh: confirmed.rangeHigh,
+            unit: confirmed.unit
+          }
         )
       ) {
         agrees = true;
