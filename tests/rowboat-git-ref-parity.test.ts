@@ -7,7 +7,7 @@ const ROOT = join(__dirname, "..");
 // The pinned brianlane/rowboat commit that production bootstrap and the
 // integration compose files build from. Update this (and the five places
 // below) together when the pin is deliberately bumped.
-const EXPECTED_ROWBOAT_GIT_REF = "db4625aa7d34fab0dd7f11a88bf3215ba22d617a";
+const EXPECTED_ROWBOAT_GIT_REF = "e24e3213f459551d03bebd8e351be7005137ea95";
 
 function read(rel: string): string {
   return fs.readFileSync(join(ROOT, rel), "utf8");

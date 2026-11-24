@@ -55,7 +55,7 @@ services:
     build:
       # Mirrors the bootstrap.sh fork pin; same SHA as
       # vps/integration/real/rowboat-git-ref.
-      context: https://github.com/brianlane/rowboat.git#db4625aa7d34fab0dd7f11a88bf3215ba22d617a:apps/rowboat
+      context: https://github.com/brianlane/rowboat.git#e24e3213f459551d03bebd8e351be7005137ea95:apps/rowboat
       dockerfile: Dockerfile
     image: rowboat-integration:local
     restart: "no"

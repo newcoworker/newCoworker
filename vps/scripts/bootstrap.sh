@@ -45,7 +45,7 @@ LOG_FILE="/var/log/newcoworker-bootstrap.log"
 # Override via env if you ever need to bump (test on a fresh VPS first):
 #   ROWBOAT_GIT_URL=... ROWBOAT_GIT_REF=... bash bootstrap.sh
 ROWBOAT_GIT_URL="${ROWBOAT_GIT_URL:-https://github.com/brianlane/rowboat.git}"
-ROWBOAT_GIT_REF="${ROWBOAT_GIT_REF:-db4625aa7d34fab0dd7f11a88bf3215ba22d617a}"
+ROWBOAT_GIT_REF="${ROWBOAT_GIT_REF:-e24e3213f459551d03bebd8e351be7005137ea95}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
 
