@@ -7,7 +7,8 @@ import { buildHqInboxTriageDefinition } from "../../scripts/oneshot/hq-inbox-tri
 import {
   buildEmailThreadContext,
   EMAIL_THREAD_REPLY_MARKER,
-  emailTriggerScope
+  emailTriggerScope,
+  formatRelationshipHint
 } from "@/lib/ai-flows/trigger-eval";
 import { geminiJson } from "./gemini";
 
@@ -597,4 +598,87 @@ describe("HQ inbox classify: a partner follow-up is not a sales lead", () => {
     expect(String(scope.windowText)).toContain("playbook");
     expect(String(scope.windowText)).toContain("Existing contact Luis Casas");
   });
+});
+
+describe("HQ inbox classify: a known vendor's mail is still judged on content", () => {
+  /**
+   * The Nov 23 2026 live symptom. A vendor promo from a sender with about
+   * 11 prior emails classified vendor_partner and paged the owner, and a
+   * vendor "Action required: surcharge starting Dec 1" notice did the same.
+   * The [relationship] hint says WHO the sender is, not WHAT this mail is,
+   * and the stage-1 question used to turn any existing relationship into
+   * vendor_partner. Both cases go through the REAL scope, with the REAL
+   * relationship hint the poller formats, so if the scope stopped attaching
+   * it the tests would fail the way production would. Synthetic vendor: no
+   * real partner's name or address appears here.
+   */
+  const VENDOR_THREAD_CONTEXT = buildEmailThreadContext(
+    [
+      {
+        from: "acme-widgets@example.com",
+        date: "2026-11-10",
+        snippet: "Your order #8842 has shipped. Tracking is in your account."
+      },
+      {
+        from: "acme-widgets@example.com",
+        date: "2026-11-18",
+        snippet: "Your invoice for order #8910 is attached. Thanks for your business."
+      }
+    ],
+    formatRelationshipHint({
+      senderEmail: "acme-widgets@example.com",
+      contactName: "Acme Widgets",
+      hasContact: true,
+      priorCount: 11,
+      lastDate: "2026-11-18"
+    })
+  );
+
+  const vendorMail = (subject: string, body: string) =>
+    String(
+      emailTriggerScope({
+        id: "m-acme",
+        fromEmail: "acme-widgets@example.com",
+        subject,
+        bodyText: body,
+        threadId: "t-acme",
+        weRepliedOnThread: false,
+        threadContext: VENDOR_THREAD_CONTEXT
+      }).windowText
+    );
+
+  it(
+    "a known vendor's promo with sender history stays bulk, not vendor_partner",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classify(
+        vendorMail(
+          "Our biggest sale of the year starts now",
+          "Save 30% on all widgets this week only. Shop the sale now. Unsubscribe any time."
+        )
+      );
+      expect(kind).toBe("automated_bulk");
+    }
+  );
+
+  it(
+    "a known vendor's action-required surcharge notice is routine, not a page",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      // Expected tier, justified: a surcharge taking effect Dec 1 is a
+      // future cost change with no concrete action (no reply, no
+      // verification, no build to send, no amount due today). It is the
+      // same shape as the renewal reminder this suite already files as
+      // notice, not a live outage, security problem, or failed payment,
+      // and not an invoice we owe. The "Action required" subject is the
+      // sender's framing, not a real ask.
+      const kind = await classify(
+        vendorMail(
+          "Action required: surcharge starting Dec 1",
+          "Starting December 1, a 3% surcharge applies to all widget orders to cover rising materials costs. No action is needed from you; the surcharge appears automatically on future invoices."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
 });
