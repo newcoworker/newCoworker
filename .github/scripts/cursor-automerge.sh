@@ -26,17 +26,19 @@
 #     SHA). A draft skip SUCCESS, or a sticky for an earlier head, does
 #     not satisfy the gate. Only a comment by github-actions[bot] counts.
 #   - When the only non-success checks are the gate-held jobs (Vercel
-#     Deploy, E2E) that failed on the e2e thread gate, and the threads are
-#     now resolved, the gate re-runs those jobs once per workflow run
-#     attempt instead of leaving the PR blocked forever. The rerun check
-#     runs before the CLEAN refusal: a failed required check always leaves
-#     the PR BLOCKED, so a CLEAN-only rerun could never fire on a real PR.
-#     A failed job must carry the thread-gate marker or the legacy
-#     "e2e gate:" text (PRs blocked before the marker existed carry that
-#     instead); a skipped job needs no marker. "Once" is tracked by the
-#     workflow run attempt (run_attempt > 1) and by whether a run is still
-#     in progress, because filter=latest hides the earlier attempt after a
-#     re-run, so counting same-name runs would re-run on every sweep.
+#     Deploy, E2E, IndexNow ping when skipped) that failed on the e2e
+#     thread gate, and the threads are now resolved, the gate re-runs
+#     those jobs, capped at 3 attempts per workflow run, instead of
+#     leaving the PR blocked forever. The rerun check runs before the
+#     CLEAN refusal: a failed required check always leaves the PR BLOCKED,
+#     so a CLEAN-only rerun could never fire on a real PR. A failed job
+#     must carry the thread-gate marker or the legacy "e2e gate: N
+#     unresolved review thread(s)" text (PRs blocked before the marker
+#     existed carry that instead); a skipped job needs no marker. The cap
+#     is tracked by the workflow run attempt (run_attempt > 2 refuses) and
+#     by whether a run is still in progress, because filter=latest hides
+#     the earlier attempt after a re-run, so counting same-name runs
+#     would re-run on every sweep.
 #   - GitHub computes that state lazily. Right after a push or a base
 #     move, mergeStateStatus is UNKNOWN and mergeable is null (gh reports
 #     the null as UNKNOWN). That is not a refusal. Poll until it is
@@ -427,20 +429,22 @@ unresolved_thread_count() {
     --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
 }
 
-# Re-run gate-held jobs that failed only on the e2e thread gate, once per
-# workflow run attempt. Prints the skip reason and returns 0 when a re-run
-# was actually triggered. Returns 1 when this is not a rerun case (a real
-# failure, a job already re-run, a run still in progress, or threads still
-# open), so the caller refuses normally. Arguments: pr number and the
-# non-success check runs (newline-separated JSON, as produced by
-# gate_reasons). The re-run goes through the Actions API
+# Re-run gate-held jobs that failed only on the e2e thread gate, capped at
+# 3 attempts per workflow run. Prints the skip reason and returns 0 when a
+# re-run was actually triggered. Returns 1 when this is not a rerun case (a
+# real failure, a run already at the attempt cap, a run still in progress,
+# or threads still open), so the caller refuses normally. Arguments: pr
+# number and the non-success check runs (newline-separated JSON, as produced
+# by gate_reasons). The re-run goes through the Actions API
 # (POST actions/runs/{run_id}/rerun-failed-jobs, run id taken from a failed
 # job's details_url), which also re-runs the skipped E2E job: the
 # check-runs rerequest endpoint is for a GitHub App's own check runs and
-# cannot re-run an Actions workflow. "Once" is tracked by the workflow run
-# attempt (run_attempt > 1) and by whether a run is still in progress:
-# filter=latest hides the earlier attempt after a re-run, so counting
-# same-name runs would re-run on every hourly sweep.
+# cannot re-run an Actions workflow. The cap is tracked by the workflow run
+# attempt (run_attempt > 2 refuses) and by whether a run is still in
+# progress: filter=latest hides the earlier attempt after a re-run, so
+# counting same-name runs would re-run on every sweep. A thread that
+# reopens after attempt 2 gets one more re-run (attempt 3); after that the
+# PR strands for a manual re-run.
 rerun_gate_held() {
   local pr="$1" not_success="$2"
   local id name conclusion details_url annotations unresolved
@@ -500,18 +504,18 @@ rerun_gate_held() {
     return 1
   fi
 
-  # A run already on attempt 2, or still in progress, was already re-run
-  # (or is being re-run): the Ready event run and the hourly sweep use
-  # different concurrency groups, so this is what stops the second
-  # evaluation from re-running the same jobs again.
+  # A run already on attempt 3 (the cap), or still in progress, was
+  # already re-run twice (or is being re-run): the Ready event run and the
+  # hourly sweep use different concurrency groups, so this is what stops
+  # the second evaluation from re-running the same jobs again.
   if ! run_json=$(gh api "repos/$REPO/actions/runs/$failed_run_id" 2>&1); then
     echo "PR #$pr could not read workflow run $failed_run_id to check for a prior re-run: $run_json"
     return 1
   fi
   run_attempt=$(printf '%s' "$run_json" | jq -r '.run_attempt // 1')
   run_status=$(printf '%s' "$run_json" | jq -r '.status // empty')
-  if [ "$run_attempt" -gt 1 ]; then
-    echo "PR #$pr workflow run $failed_run_id is already on attempt $run_attempt; not re-running the gate-held job(s) again"
+  if [ "$run_attempt" -gt 2 ]; then
+    echo "PR #$pr workflow run $failed_run_id is already on attempt $run_attempt (capped at 3 attempts); not re-running the gate-held job(s) again"
     return 1
   fi
   case "$run_status" in
@@ -646,8 +650,9 @@ gate_reasons() {
     '.[] | select(.name != $n) | select(.conclusion != "success")')
   if [ -n "$not_success" ]; then
     # A PR whose only non-success checks are gate-held jobs that failed
-    # on the e2e thread gate, with the threads now resolved, gets one
-    # re-run of those jobs instead of staying blocked forever. This runs
+    # on the e2e thread gate, with the threads now resolved, gets a
+    # re-run of those jobs (capped at 3 attempts per workflow run)
+    # instead of staying blocked forever. This runs
     # on CLEAN and on BLOCKED: a failed required check blocks the merge
     # state, so a CLEAN-only rerun could never fire on a real PR.
     if [ "$merge_state" = "CLEAN" ] || [ "$merge_state" = "BLOCKED" ]; then
