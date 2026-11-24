@@ -151,7 +151,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             name: "email_importance",
             description:
-              "How much this needs Brian, 1-10 only. 1-2 bulk; 3-4 routine notices, sign-in FYIs, OTPs, host expired or renew-now; 5-6 awaited result or cost change; 7-8 customer awaiting reply; 9-10 only a live outage, suspension we still run, failed payment we keep, or confirmed unauthorized access."
+              "How much this needs Brian, 1-10 only. 1-2 bulk; 3-4 routine notices, sign-in FYIs, OTPs, host expired or renew-now; 5-6 awaited result or cost change; 7-8 customer awaiting reply; 9-10 only a live outage, security alert, suspension we still run, or failed payment."
           },
           {
             name: "email_gist",
@@ -184,10 +184,25 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * the poller now attaches (prior messages plus a relationship hint)
          * is what lets the model see that; the question is the instruction
          * that tells it what to do with it.
+         *
+         * The last sentence is the Nov 23 2026 correction to that fix: the
+         * relationship hint says WHO the sender is, not WHAT this mail is.
+         * A bulk promo, newsletter, price change, or vendor notice from a
+         * sender we already know is other_mail, not vendor_partner. Without
+         * the carve-out the marker rule promoted every vendor promo and
+         * every vendor service notice to the partner tier, which pages the
+         * owner for mail that belongs in stage 2. The first carve-out
+         * wording still let a surcharge notice through as vendor_partner
+         * on both passes of live run 45293101319, so it now names price
+         * changes explicitly, and the vendor_partner description below
+         * disclaims bulk and vendor notices outright. The relationship
+         * signal decides only the sales_lead vs vendor_partner split;
+         * content signals decide the detail tier even when the sender has
+         * history.
          */
         type: "classify",
         question:
-          "What kind of email is this? A [Contact form] subject is not by itself a sales signal. If quoted thread text or a [thread] marker shows a vendor, partner, or existing relationship, pick vendor_partner, not sales_lead.",
+          "What kind of email is this? A [Contact form] subject is not by itself a sales signal. If quoted thread text or a [thread] marker shows a vendor or partner relationship, pick vendor_partner, not sales_lead. A bulk promo, newsletter, price change, or vendor notice is other_mail, not vendor_partner.",
         categories: [
           {
             value: "sales_lead",
@@ -197,7 +212,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "vendor_partner",
             description:
-              "A vendor, partner, agency, introducer, or existing working relationship. Follow-ups, playbooks, status updates, or collaboration asks from people we already correspond with. Not a new sales lead."
+              "A vendor, partner, or existing working relationship. Follow-ups, playbooks, status updates, or collaboration asks from people we correspond with. Not a new sales lead. Not bulk or vendor notices."
           },
           {
             value: "other_mail",
@@ -214,14 +229,26 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * other_mail, and overwrites email_kind with the fine tier, so every
          * branch arm and organize step below reads the same var as before.
          *
-         * The descriptions are the live November wording, shorter and more
-         * operational than the August ones they replace: each tier now says
-         * what it IS in the sender's vocabulary ("host plan-expired, KVM
-         * ended") rather than what it is NOT. The hosting carve-outs survive
-         * the move: billing-posture.ts owns fleet renewals, so a hosting
-         * notice is never billing and never important, whatever it asks for
-         * (Aug 6 and Aug 20 2026 both paged Brian about boxes flagged
-         * never_renew precisely so they would lapse).
+         * The November rewrite made the descriptions shorter and more
+         * operational, each tier saying what it IS in the sender's
+         * vocabulary ("host plan-expired, KVM ended") rather than what it
+         * is NOT. That rewrite dropped the general action cue ("asks us to
+         * do, verify or respond"), the named cases (outage, incident,
+         * security alert, breakage), and the conversation cue from
+         * automated_important, and gave its neighbours money-urgent
+         * vocabulary ("pay hygiene" in notice, "failed payment we keep"
+         * in important). The Nov 23 nightly caught all six pinned rows
+         * moving at once: verification requests, the OAuth ack, and the
+         * app-review rejection lost their tier, the security alert fell
+         * to notice, the bland notice on a live thread went routine, and
+         * a real bill was claimed by both neighbours. The important and
+         * notice descriptions are therefore restored to the August
+         * wording, which scored 12/12 on every pinned case including
+         * both hosting neighbours. The hosting carve-outs survive the
+         * move: billing-posture.ts owns fleet renewals, so a hosting
+         * notice is never billing and never important, whatever it asks
+         * for (Aug 6 and Aug 20 2026 both paged Brian about boxes
+         * flagged never_renew precisely so they would lapse).
          *
          * automated_review is still here, and still silent: a platform
          * outcome that is DONE and needs no reply. An outcome that still
@@ -246,7 +273,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "automated_important",
             description:
-              "Decide NOW: live outage, suspension of a service we still run, failed payment we keep. Login ONLY if it asserts compromise. NEVER sign-in FYIs. NEVER host plan-expired, KVM ended, or renew-now asks."
+              "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
           },
           {
             value: "billing_receipt",
@@ -266,7 +293,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "automated_notice",
             description:
-              "No SMS: digests, OTPs, password reminders, pay hygiene without a failed charge, statement-ready with no receipt, sign-in FYIs, host plan-expired, KVM ended, and renew-now asks."
+              "Routine mail that asks nothing of us, not part of a conversation we are in: alert copies, calendar invites, digests. ANY hosting renewal or server notice, even canceled or asking us to restore"
           }
         ],
         saveAs: "email_kind"
