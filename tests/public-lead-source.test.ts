@@ -307,7 +307,12 @@ describe("tenant A per-business display name", () => {
     expect(overrideDisplayName("", { ReferralExchange: "Realestateagents.com" })).toBeNull();
     expect(overrideDisplayName("   ", { ReferralExchange: "Realestateagents.com" })).toBeNull();
     expect(overrideDisplayName("ReferralExchange", { ReferralExchange: "" })).toBeNull();
-    expect(overrideDisplayName("ReferralExchange", { ReferralExchange: 4 })).toBeNull();
+    expect(
+      overrideDisplayName(
+        "ReferralExchange",
+        { ReferralExchange: 4 } as unknown as PublicLeadSourceOverrides
+      )
+    ).toBeNull();
     expect(
       overrideDisplayName("ReferralExchange", { ReferralExchange: "Realestateagents.com" })
     ).toBe("Realestateagents.com");
