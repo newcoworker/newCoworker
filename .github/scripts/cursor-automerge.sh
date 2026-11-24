@@ -27,8 +27,16 @@
 #     not satisfy the gate. Only a comment by github-actions[bot] counts.
 #   - When the only non-success checks are the gate-held jobs (Vercel
 #     Deploy, E2E) that failed on the e2e thread gate, and the threads are
-#     now resolved, the gate re-requests those jobs once per head SHA
-#     instead of leaving the PR blocked forever.
+#     now resolved, the gate re-runs those jobs once per workflow run
+#     attempt instead of leaving the PR blocked forever. The rerun check
+#     runs before the CLEAN refusal: a failed required check always leaves
+#     the PR BLOCKED, so a CLEAN-only rerun could never fire on a real PR.
+#     A failed job must carry the thread-gate marker or the legacy
+#     "e2e gate:" text (PRs blocked before the marker existed carry that
+#     instead); a skipped job needs no marker. "Once" is tracked by the
+#     workflow run attempt (run_attempt > 1) and by whether a run is still
+#     in progress, because filter=latest hides the earlier attempt after a
+#     re-run, so counting same-name runs would re-run on every sweep.
 #   - GitHub computes that state lazily. Right after a push or a base
 #     move, mergeStateStatus is UNKNOWN and mergeable is null (gh reports
 #     the null as UNKNOWN). That is not a refusal. Poll until it is
@@ -62,6 +70,11 @@ UNKNOWN_POLL_SLEEPS="${UNKNOWN_POLL_SLEEPS:-2 4 8 16 32}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
 GATE_HELD_CHECKS="${GATE_HELD_CHECKS:-[\"Vercel Deploy\",\"E2E (live AI + AiFlows)\"]}"
 THREAD_BLOCK_MARKER="e2e-gate-thread-block"
+# The pre-marker thread-block failure text: before the distinct marker
+# existed, e2e-gate.sh failed on open threads with "e2e gate: N unresolved
+# review thread(s)...", so PRs blocked before this PR merges carry that
+# instead of the marker.
+LEGACY_GATE_TEXT="e2e gate:"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
@@ -380,7 +393,9 @@ wait_for_merge_state() {
 # for a real lupe review.
 lupe_sticky_sha() {
   local pr="$1"
-  gh api "repos/$REPO/issues/$pr/comments" --jq '
+  # Paginate: a PR can carry more than one page of comments, and a sticky
+  # past comment 30 must still be found.
+  gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '
     [ .[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot")
       | .body | select(test("lupe-state:"))
       | (capture("lastReviewedSha\" *: *\"(?<sha>[0-9a-f]+)\"") | .sha // empty) ]
@@ -401,16 +416,24 @@ unresolved_thread_count() {
     --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
 }
 
-# Re-request gate-held jobs that failed only on the e2e thread gate, once
-# per head SHA. Prints the skip reason and returns 0 when a re-run was
-# actually triggered. Returns 1 when this is not a rerun case (a real
-# failure, a job already re-run on this head, or threads still open), so
-# the caller refuses normally. Arguments: pr number, the non-success check
-# runs (newline-separated JSON, as produced by gate_reasons), and all check
-# runs on the head (same shape, before the latest-per-name collapse).
+# Re-run gate-held jobs that failed only on the e2e thread gate, once per
+# workflow run attempt. Prints the skip reason and returns 0 when a re-run
+# was actually triggered. Returns 1 when this is not a rerun case (a real
+# failure, a job already re-run, a run still in progress, or threads still
+# open), so the caller refuses normally. Arguments: pr number and the
+# non-success check runs (newline-separated JSON, as produced by
+# gate_reasons). The re-run goes through the Actions API
+# (POST actions/runs/{run_id}/rerun-failed-jobs, run id taken from a failed
+# job's details_url), which also re-runs the skipped E2E job: the
+# check-runs rerequest endpoint is for a GitHub App's own check runs and
+# cannot re-run an Actions workflow. "Once" is tracked by the workflow run
+# attempt (run_attempt > 1) and by whether a run is still in progress:
+# filter=latest hides the earlier attempt after a re-run, so counting
+# same-name runs would re-run on every hourly sweep.
 rerun_gate_held() {
-  local pr="$1" not_success="$2" checks="$3"
-  local id name count annotations unresolved ids
+  local pr="$1" not_success="$2"
+  local id name conclusion details_url annotations unresolved
+  local run_id run_json run_attempt run_status rerun_out failed_run_id saw_failure
 
   # Every non-success check must be a gate-held job.
   if [ -n "$(printf '%s' "$not_success" | jq -s -r --argjson held "$GATE_HELD_CHECKS" \
@@ -418,23 +441,73 @@ rerun_gate_held() {
     return 1
   fi
 
-  # Every failed gate-held job must carry the thread-gate marker (the
-  # distinct annotation e2e-gate.sh emits when it fails on unresolved
-  # threads) and must not have been re-run already on this head SHA.
-  ids=""
-  while IFS=$'\t' read -r id name; do
+  # A gate-held job may only fail or skip. A failed job must carry the
+  # thread-gate marker (the distinct annotation e2e-gate.sh emits when it
+  # fails on unresolved threads) or the legacy "e2e gate:" failure text, so
+  # PRs blocked before the marker existed are covered. A skipped job (the
+  # E2E job, whose deploy dependency failed) needs no marker. Anything
+  # else (cancelled, neutral, timed_out, action_required) is not a
+  # thread-gate shape, and a failed job without a marker is a real failure.
+  failed_run_id=""
+  saw_failure=""
+  while IFS=$'\t' read -r id name conclusion details_url; do
     [ -n "$id" ] || continue
-    count=$(printf '%s' "$checks" | jq -s -r --arg n "$name" \
-      '[.[] | select(.name == $n)] | length')
-    if [ "$count" -gt 1 ]; then
+    case "$conclusion" in
+      failure)
+        saw_failure=1
+        annotations=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[] | .message' 2>/dev/null || true)
+        if ! printf '%s' "$annotations" | grep -qF -e "$THREAD_BLOCK_MARKER" -e "$LEGACY_GATE_TEXT"; then
+          return 1
+        fi
+        if [ -z "$failed_run_id" ]; then
+          failed_run_id=$(printf '%s' "$details_url" | sed -n 's|.*/actions/runs/\([0-9][0-9]*\)/.*|\1|p')
+        fi
+        ;;
+      skipped)
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done < <(printf '%s' "$not_success" | jq -s -r '.[] | "\(.id)\t\(.name)\t\(.conclusion // "")\t\(.details_url // "")"')
+
+  # At least one failed gate-held job is required: all-skipped is not a
+  # rerun case, nothing failed. And the failed job must belong to a GitHub
+  # Actions run we can re-run.
+  if [ -z "$saw_failure" ]; then
+    return 1
+  fi
+  if [ -z "$failed_run_id" ]; then
+    echo "PR #$pr gate-held job(s) failed on the thread gate but no failed job has an Actions run id in its details_url; refusing to re-run"
+    return 1
+  fi
+
+  # A run already on attempt 2, or still in progress, was already re-run
+  # (or is being re-run): the Ready event run and the hourly sweep use
+  # different concurrency groups, so this is what stops the second
+  # evaluation from re-running the same jobs again.
+  if ! run_json=$(gh api "repos/$REPO/actions/runs/$failed_run_id" 2>&1); then
+    echo "PR #$pr could not read workflow run $failed_run_id to check for a prior re-run: $run_json"
+    return 1
+  fi
+  run_attempt=$(printf '%s' "$run_json" | jq -r '.run_attempt // 1')
+  run_status=$(printf '%s' "$run_json" | jq -r '.status // empty')
+  if [ "$run_attempt" -gt 1 ]; then
+    echo "PR #$pr workflow run $failed_run_id is already on attempt $run_attempt; not re-running the gate-held job(s) again"
+    return 1
+  fi
+  case "$run_status" in
+    completed)
+      ;;
+    "")
+      echo "PR #$pr workflow run $failed_run_id returned no status; refusing to re-run"
       return 1
-    fi
-    annotations=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[] | .message' 2>/dev/null || true)
-    if ! printf '%s' "$annotations" | grep -q "$THREAD_BLOCK_MARKER"; then
+      ;;
+    *)
+      echo "PR #$pr workflow run $failed_run_id is still $run_status; not re-running while a run is in progress"
       return 1
-    fi
-    ids="${ids}${ids:+ }$id"
-  done < <(printf '%s' "$not_success" | jq -s -r '.[] | "\(.id)\t\(.name)"')
+      ;;
+  esac
 
   # No re-run while any review thread is still open.
   unresolved=$(unresolved_thread_count "$pr")
@@ -442,9 +515,13 @@ rerun_gate_held() {
     return 1
   fi
 
-  for id in $ids; do
-    gh api --method POST "repos/$REPO/check-runs/$id/rerequest" >/dev/null 2>&1 || return 1
-  done
+  # Re-run the failed jobs (and their dependents, so the skipped E2E job
+  # runs too). API errors fail loudly instead of being swallowed: a
+  # silent refusal here would leave the PR blocked with no trace.
+  if ! rerun_out=$(gh api --method POST "repos/$REPO/actions/runs/$failed_run_id/rerun-failed-jobs" 2>&1); then
+    echo "PR #$pr failed to re-run workflow run $failed_run_id: $rerun_out"
+    return 1
+  fi
   echo "PR #$pr re-ran the gate-held job(s) that failed only on the thread gate; re-evaluating on the next sweep"
   return 0
 }
@@ -472,20 +549,21 @@ gate_reasons() {
     return 0
   fi
 
-  if [ "$merge_state" != "CLEAN" ]; then
-    echo "PR #$pr mergeStateStatus is $merge_state, not CLEAN"
-    return 0
-  fi
-
+  # Read checks before the CLEAN refusal: a failed required check always
+  # leaves the PR BLOCKED, so the gate-held rerun below must be reachable
+  # on BLOCKED too. The lupe and sticky gates still apply first, so a
+  # rerun never fires for a PR whose review has not passed on this head.
   checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
-    --jq '.check_runs[] | {name, status, conclusion, id, started_at, created_at}')
+    --jq '.check_runs[] | {name, status, conclusion, id, started_at, details_url}')
 
-  # Collapse to the latest run per check name: the most recently created
-  # (or started when created_at is absent), including runs still queued or
-  # in progress. Collapsing to the latest completed run only would hide a
-  # queued real lupe review behind an earlier draft skip SUCCESS.
+  # Collapse to the latest run per check name: the most recently started
+  # (a run that has not started yet sorts last), including runs still
+  # queued or in progress, with the id breaking started_at ties. Check
+  # runs have no created_at, so it is not part of the key. Collapsing to
+  # the latest completed run only would hide a queued real lupe review
+  # behind an earlier draft skip SUCCESS.
   latest=$(printf '%s' "${checks:-}" | jq -s -c '
-    sort_by(.name, (.created_at // .started_at // ""))
+    sort_by(.name, (.started_at // "9999"), .id)
     | group_by(.name)
     | map(.[-1]) | .[]')
 
@@ -542,14 +620,23 @@ gate_reasons() {
   not_success=$(printf '%s' "$filtered" | jq -s -c --arg n "$BUGBOT_CHECK" \
     '.[] | select(.name != $n) | select(.conclusion != "success")')
   if [ -n "$not_success" ]; then
-    # A Ready PR whose only non-success checks are gate-held jobs that
-    # failed on the e2e thread gate, with the threads now resolved, gets
-    # one re-run of those jobs instead of staying blocked forever.
-    if rerun_gate_held "$pr" "$not_success" "$checks"; then
-      return 0
+    # A PR whose only non-success checks are gate-held jobs that failed
+    # on the e2e thread gate, with the threads now resolved, gets one
+    # re-run of those jobs instead of staying blocked forever. This runs
+    # on CLEAN and on BLOCKED: a failed required check blocks the merge
+    # state, so a CLEAN-only rerun could never fire on a real PR.
+    if [ "$merge_state" = "CLEAN" ] || [ "$merge_state" = "BLOCKED" ]; then
+      if rerun_gate_held "$pr" "$not_success"; then
+        return 0
+      fi
     fi
     echo "PR #$pr has a non-success check"
     printf '%s' "$not_success" | jq -s -r '.[] | "  - \(.name): \(.conclusion // "n/a")"'
+    return 0
+  fi
+
+  if [ "$merge_state" != "CLEAN" ]; then
+    echo "PR #$pr mergeStateStatus is $merge_state, not CLEAN"
     return 0
   fi
 
