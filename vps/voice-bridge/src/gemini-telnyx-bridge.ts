@@ -3266,7 +3266,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             briefedNote = next;
             if (!delta) return;
             session.sendRealtimeInput({
-              text: midCallLeadBrief(delta)
+              text: midCallLeadBrief(delta, opts.leadSourceDisplayNames)
             });
             console.log("gemini-bridge: mid-call brief delivered", {
               callControlId: opts.callControlId,

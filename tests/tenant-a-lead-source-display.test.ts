@@ -4,6 +4,7 @@ import {
   intakeOpener,
   intakeSystemInstruction
 } from "../vps/voice-bridge/src/intake";
+import { midCallLeadBrief } from "../vps/voice-bridge/src/public-lead-source";
 import { systemInstructionForBusiness } from "../vps/voice-bridge/src/system-instruction";
 
 const TENANT_A = { ReferralExchange: "Realestateagents.com" };
@@ -113,5 +114,60 @@ describe("tenant A per-business display name on voice surfaces", () => {
     expect(instruction).not.toContain("RealRealEstateAgents");
     // The never-say line names the internal name as forbidden.
     expect(instruction).toContain('Never say "ReferralExchange"');
+  });
+
+  it("owner SMS shows exactly Realestateagents.com for a bare vendor source and a garbled web_source", () => {
+    const summary = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+14805559876",
+      known: { name: "Sheryl Grantham", leadSource: "ReferralExchange" },
+      flowContextNote: "New lead (source: ReferralExchange) from RealRealEstateAgents.com about selling.",
+      runVars: { ...SEEDED, web_source: "RealRealEstateAgents.com" }
+    });
+    expect(summary).toContain("Lead source: Realestateagents.com");
+    expect(summary).toContain(
+      "Call briefing: New lead (source: Realestateagents.com) from Realestateagents.com about selling."
+    );
+    expect(summary).not.toContain("ReferralExchange");
+    expect(summary).not.toContain("RealEstateAgents.com");
+    expect(summary).not.toContain("RealRealEstateAgents");
+  });
+
+  it("owner SMS is unchanged without an override, bare vendor name included", () => {
+    const summary = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+14805559876",
+      known: { name: "Sheryl Grantham", leadSource: "ReferralExchange" },
+      flowContextNote: "New lead (source: ReferralExchange) from RealRealEstateAgents.com about selling.",
+      runVars: { web_source: "RealRealEstateAgents.com" }
+    });
+    expect(summary).toContain("Lead source: ReferralExchange");
+    expect(summary).toContain(
+      "Call briefing: New lead (source: ReferralExchange) from RealEstateAgents.com about selling."
+    );
+    expect(summary).not.toContain("Realestateagents.com");
+  });
+
+  it("mid-call briefing shows the tenant spelling with the override, built-in without", () => {
+    const delta = "New lead (source: ReferralExchange) about selling.";
+    const briefed = midCallLeadBrief(delta, TENANT_A);
+    expect(briefed).toContain("(source: Realestateagents.com)");
+    expect(briefed).toContain('When you tell them where they inquired, say "Realestateagents.com"');
+    // The never-say line names the internal name as forbidden: the model is
+    // told to say the tenant spelling instead.
+    expect(briefed).toContain('Never say "ReferralExchange"');
+    expect(briefed).not.toContain("RealEstateAgents.com");
+    const builtIn = midCallLeadBrief(delta);
+    expect(builtIn).toContain("(source: RealEstateAgents.com)");
+    expect(builtIn).toContain('When you tell them where they inquired, say "RealEstateAgents.com"');
+    expect(builtIn).toContain('Never say "ReferralExchange"');
   });
 });

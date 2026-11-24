@@ -25,6 +25,7 @@ import { smsSegmentCount } from "./sms-text-units.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
+  applyOwnerFacingSourceNames,
   canonicalizeLeadSourceMentions,
   canonicalLeadSourceName,
   leadSourceSpeechInstruction,
@@ -2325,9 +2326,16 @@ export function composeIntakeLeadSms(input: {
   // The briefing renders as the flow wrote it, with one exception: a
   // garbled source name inside it is canonicalized, so the owner never
   // reads "RealRealEstateAgents com" where the flow meant the site. A
-  // business with a display-name override sees its own spelling here.
+  // business with a display-name override sees its own spelling here, and
+  // the bare vendor name ("(source: ReferralExchange)") becomes the display
+  // name too, so the model-facing briefing never carries the internal name.
   if (note) {
-    lines.push(`Call briefing: ${canonicalizeLeadSourceMentions(note, sourceOverrides)}`);
+    lines.push(
+      `Call briefing: ${applyOwnerFacingSourceNames(
+        canonicalizeLeadSourceMentions(note, sourceOverrides),
+        sourceOverrides
+      )}`
+    );
   }
   if (input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
@@ -2372,6 +2380,12 @@ export function composeIntakeLeadSms(input: {
   // A captured field or briefing can still hold a flow reason code. Replace
   // it before the length cap so a sliced token cannot leak through.
   const guarded = guardOwnerFacingAlertText(withDigest);
+  // Safety net: a business with a display-name override never sees the
+  // internal vendor name anywhere in its owner-facing output, in whatever
+  // spelling the flow or the transcript used. A tenant with no override
+  // is unchanged. A second pass is a no-op, so the briefing line above
+  // already carrying the display name is untouched.
+  const named = applyOwnerFacingSourceNames(guarded, sourceOverrides);
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
@@ -2382,7 +2396,7 @@ export function composeIntakeLeadSms(input: {
   // briefing, and digest survive.
   const frame = (text: string): string =>
     input.starFrame ? `${STAR_ROW}\n${text.trim()}\n${STAR_ROW}` : text;
-  const trimmed = trimIntakeTranscriptMiddle(guarded, frame);
+  const trimmed = trimIntakeTranscriptMiddle(named, frame);
   const body = trimmed.length > budget ? trimmed.slice(0, budget) : trimmed;
   return frame(body);
 }

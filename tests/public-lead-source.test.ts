@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   applyLeadFacingSourceNames,
+  applyOwnerFacingSourceNames,
   canonicalizeExtractedSourceField,
   canonicalLeadSourceName,
   canonicalizeLeadSourceMentions,
@@ -96,6 +97,58 @@ describe("applyLeadFacingSourceNames", () => {
   it("a second pass changes nothing", () => {
     const once = applyLeadFacingSourceNames("through ReferralExchange");
     expect(applyLeadFacingSourceNames(once.text).text).toBe(once.text);
+  });
+});
+
+describe("applyOwnerFacingSourceNames", () => {
+  const overrides: PublicLeadSourceOverrides = {
+    ReferralExchange: "Realestateagents.com"
+  };
+
+  it("returns the text unchanged with no override set", () => {
+    expect(applyOwnerFacingSourceNames("New lead (source: ReferralExchange).")).toBe(
+      "New lead (source: ReferralExchange)."
+    );
+    expect(applyOwnerFacingSourceNames("New lead (source: ReferralExchange).", null)).toBe(
+      "New lead (source: ReferralExchange)."
+    );
+    expect(applyOwnerFacingSourceNames("New lead (source: ReferralExchange).", {})).toBe(
+      "New lead (source: ReferralExchange)."
+    );
+  });
+
+  it("rewrites the bare vendor name and the built-in spelling to the display name", () => {
+    expect(
+      applyOwnerFacingSourceNames("New lead (source: ReferralExchange) about selling.", overrides)
+    ).toBe("New lead (source: Realestateagents.com) about selling.");
+    expect(
+      applyOwnerFacingSourceNames("They came from RealEstateAgents.com.", overrides)
+    ).toBe("They came from Realestateagents.com.");
+  });
+
+  it("does not touch a source the tenant did not override", () => {
+    expect(applyOwnerFacingSourceNames("Lead from Clever and ReferralExchange.", overrides)).toBe(
+      "Lead from Clever and Realestateagents.com."
+    );
+  });
+
+  it("does not match the vendor name glued into a longer word", () => {
+    expect(applyOwnerFacingSourceNames("NotReferralExchangeExtra", overrides)).toBe(
+      "NotReferralExchangeExtra"
+    );
+  });
+
+  it("a second pass changes nothing", () => {
+    const once = applyOwnerFacingSourceNames("New lead (source: ReferralExchange).", overrides);
+    expect(applyOwnerFacingSourceNames(once, overrides)).toBe(once);
+  });
+
+  it("still rewrites the vendor name when the override equals the built-in spelling", () => {
+    expect(
+      applyOwnerFacingSourceNames("New lead (source: ReferralExchange).", {
+        ReferralExchange: "RealEstateAgents.com"
+      })
+    ).toBe("New lead (source: RealEstateAgents.com).");
   });
 });
 
@@ -426,8 +479,10 @@ describe("public lead source lockstep", () => {
     expect(intake).toContain("applyLeadFacingSourceNames");
     expect(system).toContain("applyLeadFacingSourceNames");
     expect(bridge).toContain("midCallLeadBrief(");
+    expect(bridge).toContain("midCallLeadBrief(delta, opts.leadSourceDisplayNames)");
     const ownerSms = readFileSync(join(ROOT, "vps/voice-bridge/src/intake.ts"), "utf8");
     const composer = ownerSms.slice(ownerSms.indexOf("export function composeIntakeLeadSms"));
     expect(composer).not.toContain("applyLeadFacingSourceNames");
+    expect(composer).toContain("applyOwnerFacingSourceNames");
   });
 });

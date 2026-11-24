@@ -8,7 +8,10 @@
  * ReferralExchange" names a vendor the public does not know.
  *
  * Owner summaries, the dashboard, and alerts to the owner keep the internal
- * name. Call this only on lead-facing speech and text.
+ * name, unless the business sets a display-name override: then owner-facing
+ * output shows the override spelling instead (applyOwnerFacingSourceNames),
+ * so the internal vendor name never reaches the owner for that tenant. Call
+ * this only on lead-facing speech and text.
  *
  * Matching is case-insensitive. "ReferralExchange", "Referral Exchange",
  * "referral-exchange", and "referralexchange" are one source. An unknown
@@ -245,8 +248,10 @@ export async function readLeadSourceDisplayNames(
  * RealEstateAgents.com (Kyla Bancroft, Rushab Shah, Omar Milflores). The
  * summary normalizes the value against this list instead of printing the
  * garble. An unknown source passes through trimmed, never remapped to a
- * guess. The internal vendor name stays as-is on owner text: only the
- * garbled spellings of the public site collapse to the site name.
+ * guess. The internal vendor name stays as-is on owner text unless the
+ * business sets a display-name override, in which case the override
+ * spelling shows instead: only the garbled spellings of the public site
+ * collapse to the site name.
  *
  * `internal` is the vendor label a per-business display-name override is
  * keyed by. The public site row carries the vendor name because the site
@@ -351,6 +356,43 @@ export function canonicalizeLeadSourceMentions(
  * name keeps its own spelling. A second pass is a no-op, which is what lets
  * the planner and the send path both apply this.
  */
+
+/**
+ * Owner-facing source names: when a business sets display names, the
+ * internal vendor name must never reach the owner in any spelling, on any
+ * owner-facing surface. Returns the text unchanged when no override is set,
+ * so a tenant without one is byte-identical. Only sources the tenant
+ * actually overrode are rewritten; a built-in source with no override
+ * keeps its built-in spelling.
+ *
+ * This is the owner-facing counterpart of applyLeadFacingSourceNames: the
+ * lead-facing rewrite runs on speech and text to the lead, this one runs
+ * on the owner summary and briefing. The owner SMS composer calls this,
+ * never applyLeadFacingSourceNames.
+ */
+export function applyOwnerFacingSourceNames(
+  text: string,
+  overrides?: PublicLeadSourceOverrides | null
+): string {
+  if (!text || !overrides) return text;
+  const overridden = new Set(
+    Object.keys(overrides)
+      .map((key) => matchKey(key.trim()))
+      .filter((key) => key.length > 0)
+  );
+  let next = text;
+  for (const rule of rulesFor(overrides)) {
+    if (!overridden.has(rule.key)) continue;
+    next = next.replace(sourceNameRegExp(rule.internalName), rule.publicName);
+    // A script that already says the built-in public spelling must say the
+    // tenant's spelling instead; replacing it with the same string is a
+    // no-op, which keeps a second pass a no-op.
+    if (rule.builtInPublicName !== rule.publicName) {
+      next = next.replace(sourceNameRegExp(rule.builtInPublicName), rule.publicName);
+    }
+  }
+  return next;
+}
 /**
  * Prose for one send. A lead gets the public site name. A teammate or the
  * owner keeps the internal vendor name. SMS and WhatsApp call this only
