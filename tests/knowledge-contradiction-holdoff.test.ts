@@ -88,15 +88,21 @@ describe("knowledge-contradiction holdoff", () => {
       "Our rate is $100/week."
     );
     expect(redactContestedValues("Nothing disputed here.", [open])).toBe("Nothing disputed here.");
-    // A blank spelling in a stored row is skipped, never redacted: without
+    // A blank excerpt in a stored row is skipped, never redacted: without
     // the guard, split("") would splice [unconfirmed] between every character.
-    const blankSpelling = row({
+    const blankExcerpt = row({
       values: [
-        { ...row().values[0], displayValues: ["$100/week", ""] },
+        {
+          ...row().values[0],
+          locations: [
+            ...row().values[0].locations,
+            { source: "identity", location: "identity.md", excerpt: "", ref: { kind: "identity" } }
+          ]
+        },
         row().values[1]
       ]
     } as Partial<KnowledgeConflictRow>);
-    expect(redactContestedValues("Our rate is $100/week.", [blankSpelling])).toBe(
+    expect(redactContestedValues("Our rate is $100/week.", [blankExcerpt])).toBe(
       "Our rate is [unconfirmed]."
     );
   });
@@ -143,6 +149,54 @@ describe("knowledge-contradiction holdoff", () => {
     expect(
       redactContestedValues("Setup is $100.50, budget is $100,000, fee is $100.", [amountRow])
     ).toBe("Setup is $100.50, budget is $100,000, fee is [unconfirmed].");
+  });
+
+  it("redacts each policy source's stored sentence, never the canonical claim", () => {
+    // NCPO (LEUH): the redaction used the model's canonical claim
+    // instead of the source text. "Refunds are not offered." states
+    // "no refunds" without containing those words, so it was never
+    // hidden, and "We offer a full refund within 30 days of
+    // purchase." was mangled to "We offer a [unconfirmed] of
+    // purchase." Redacting each stored sentence hides the whole thing.
+    const policy = row({
+      fact_key: "policy:refund",
+      fact_label: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: "We offer a full refund within 30 days of purchase.",
+              ref: { kind: "identity" }
+            }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            {
+              source: "soul",
+              location: "soul.md",
+              excerpt: "Refunds are not offered.",
+              ref: { kind: "soul" }
+            }
+          ]
+        }
+      ]
+    });
+    expect(
+      redactContestedValues(
+        "We offer a full refund within 30 days of purchase. Refunds are not offered.",
+        [policy]
+      )
+    ).toBe("[unconfirmed] [unconfirmed]");
   });
 
   it("redacts a non-money contested spelling with the plain fallback", () => {

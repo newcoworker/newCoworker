@@ -12,9 +12,9 @@
  * unconfirmed, so repeating them in the prompt would hand the model
  * the very number it must not quote. The same rule applies to the
  * identity, soul, and memory text around the note: redactContestedValues
- * marks every disputed spelling [unconfirmed] before the text reaches
- * the model, so the hold-off note is the only thing the model sees
- * about the fact, and it overrides the "quote from it freely" line
+ * marks every disputed source sentence [unconfirmed] before the text
+ * reaches the model, so the hold-off note is the only thing the model
+ * sees about the fact, and it overrides the "quote from it freely" line
  * that heads the owner context block when no conflict is open.
  */
 
@@ -31,47 +31,55 @@ import type { KnowledgeConflictRow } from "./store";
 export const UNCONFIRMED_MARKER = "[unconfirmed]";
 
 /**
- * Every spelling of every disputed value in the open conflicts,
- * longest first so a longer spelling is never partially redacted by a
- * shorter one it contains. Resolved conflicts are excluded: their
- * values are settled and quotable again.
+ * Every stored source sentence behind the open conflicts, longest
+ * first so a longer sentence is never partially redacted by a shorter
+ * one it contains. Resolved conflicts are excluded: their values are
+ * settled and quotable again. The location excerpt is the verbatim
+ * sentence the claim was grounded in, not the model's canonical claim:
+ * redacting the claim mangles the sentence that states it ("We offer
+ * a full refund within 30 days of purchase." becomes "We offer a
+ * [unconfirmed] of purchase.") and never hides a sentence the claim
+ * only paraphrases ("Refunds are not offered." states "no refunds"
+ * without containing those words). Redacting the stored sentence
+ * hides the whole thing.
  */
-function contestedSpellings(conflicts: KnowledgeConflictRow[]): string[] {
-  const spellings = new Set<string>();
+function contestedSentences(conflicts: KnowledgeConflictRow[]): string[] {
+  const sentences = new Set<string>();
   for (const conflict of conflicts) {
     if (conflict.status !== "open") continue;
     for (const value of conflict.values) {
-      for (const spelling of value.displayValues) {
-        if (spelling.trim() !== "") spellings.add(spelling);
+      for (const location of value.locations) {
+        if (location.excerpt.trim() !== "") sentences.add(location.excerpt);
       }
     }
   }
-  return [...spellings].sort((a, b) => b.length - a.length);
+  return [...sentences].sort((a, b) => b.length - a.length);
 }
 
 /**
- * Mark every contested value in a knowledge doc unconfirmed: each
- * disputed spelling is replaced with [unconfirmed], so the model never
- * sees the number it must not quote. Money spellings redact only
- * whole money mentions that are exact spellings of the disputed
- * value, so a range, decimal, or thousands-separated amount that
- * merely contains the disputed digits stays readable. Anything else
- * keeps the literal split/join. Text with no open conflict passes
- * through untouched.
+ * Mark every contested source sentence in a knowledge doc
+ * unconfirmed: each stored sentence is replaced with [unconfirmed],
+ * so the model never sees the claim it must not quote. A stored
+ * sentence that is itself one money mention redacts only whole money
+ * mentions, so a range, decimal, or thousands-separated amount that
+ * merely contains the disputed digits stays readable. Any longer
+ * sentence redacts whole, even when it contains a money mention: the
+ * sentence is the contested claim, not the amount. Text with no open
+ * conflict passes through untouched.
  */
 export function redactContestedValues(text: string, conflicts: KnowledgeConflictRow[]): string {
   let redacted = text;
-  for (const spelling of contestedSpellings(conflicts)) {
+  for (const sentence of contestedSentences(conflicts)) {
     const money = extractFacts({
       source: "identity",
-      location: "contested spelling",
+      location: "contested sentence",
       ref: { kind: "identity" },
-      text: spelling
+      text: sentence
     }).find(
       (fact): fact is ExtractedFact & { normalized: number } =>
         fact.kind === "price" && typeof fact.normalized === "number"
     );
-    if (money) {
+    if (money && money.displayValue === sentence.trim()) {
       redacted = replaceExactMoneySpellings(
         redacted,
         money.factKey,
@@ -83,7 +91,7 @@ export function redactContestedValues(text: string, conflicts: KnowledgeConflict
         UNCONFIRMED_MARKER
       );
     } else {
-      redacted = redacted.split(spelling).join(UNCONFIRMED_MARKER);
+      redacted = redacted.split(sentence).join(UNCONFIRMED_MARKER);
     }
   }
   return redacted;
