@@ -143,6 +143,34 @@ describe("api/dashboard/knowledge-conflicts route", () => {
     expect(res.status).toBe(401);
   });
 
+  it.each([["manager" as const], ["staff" as const]])(
+    "POST 403 when a %s user confirms",
+    async (role) => {
+      vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
+        businessId: BIZ,
+        role,
+        accessible: []
+      } as never);
+      const res = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, confirmedValue: "$200/week" }));
+      expect(res.status).toBe(403);
+      expect(resolveConflict).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([["manager" as const], ["staff" as const]])(
+    "POST 403 when a %s user undoes",
+    async (role) => {
+      vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
+        businessId: BIZ,
+        role,
+        accessible: []
+      } as never);
+      const res = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, revert: true }));
+      expect(res.status).toBe(403);
+      expect(revertConflictResolution).not.toHaveBeenCalled();
+    }
+  );
+
   it("POST resolves the conflict with the confirmed value", async () => {
     const res = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, confirmedValue: "$200/week" }));
     const body = await res.json();

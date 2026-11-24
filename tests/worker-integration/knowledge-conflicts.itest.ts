@@ -5,6 +5,7 @@
  * row with the service-role client and asserts the persisted shape, then
  * proves the anon key sees nothing.
  */
+import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -129,7 +130,53 @@ describe("knowledge_conflicts table", () => {
     expect(data).toBeNull();
   });
 
-  it("round 6: the dispatch claim is atomic against real Postgres", async () => {
+  it("keeps authenticated clients out too: no policy lets any login read rows", async () => {
+    // The table is service-role only: RLS is on with no policy for any
+    // role, so even a signed-in user gets 42501. The owner-only gate
+    // lives in the API route (ctx.role), not in RLS, and no login can
+    // bypass it through the Data API.
+    const biz = await seedBusiness(db, "Knowledge conflicts RLS authenticated");
+    const { error: insErr } = await db.from("knowledge_conflicts").insert({
+      business_id: biz,
+      fact_key: "price",
+      fact_label: "price",
+      kind: "price",
+      values: CONFLICT_VALUES,
+      status: "open"
+    });
+    expect(insErr).toBeNull();
+
+    const email = `kc-auth-${randomUUID().slice(0, 8)}@example.com`;
+    const loginSecret = randomUUID();
+    const created = await db.auth.admin.createUser({
+      email,
+      password: loginSecret,
+      email_confirm: true
+    });
+    expect(created.error).toBeNull();
+    const userId = created.data.user?.id ?? "";
+    expect(userId).not.toBe("");
+    try {
+      const signer = anonClient();
+      const signed = await signer.auth.signInWithPassword({ email, password: loginSecret });
+      expect(signed.error).toBeNull();
+      expect(signed.data.session).not.toBeNull();
+      const authenticated = anonClient();
+      const session = await authenticated.auth.setSession({
+        access_token: signed.data.session?.access_token ?? "",
+        refresh_token: signed.data.session?.refresh_token ?? ""
+      });
+      expect(session.error).toBeNull();
+      const { data, error } = await authenticated
+        .from("knowledge_conflicts")
+        .select("id")
+        .eq("business_id", biz);
+      expect(error?.code).toBe("42501");
+      expect(data).toBeNull();
+    } finally {
+      await db.auth.admin.deleteUser(userId);
+    }
+  });
     // The claim's truth is a PostgREST predicate (.is null) plus an
     // update-returning row count, so only the real database can prove
     // it: a mocked builder would happily return whatever it was told.
