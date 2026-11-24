@@ -115,4 +115,17 @@ describe("chat worker callRowboat jobId", () => {
     ).toHaveLength(2);
     expect(WORKER_SRC).not.toContain("startAgentOpts.jobId");
   });
+
+  it("wires the owner job id into the over-cap local call too", () => {
+    // The over-cap local turn runs on OwnerCoworkerLocal, which declares
+    // the dashboard edit tools, so its webhook tool calls must be
+    // job-scoped like the Gemini path. This is the only owner callRowboat
+    // site that builds its opts inline instead of sharing
+    // jobStartAgentOpts.
+    const localCallStart = WORKER_SRC.indexOf("const localResult = await callRowboat(");
+    expect(localCallStart).toBeGreaterThan(-1);
+    const localCall = WORKER_SRC.slice(localCallStart, WORKER_SRC.indexOf("});", localCallStart));
+    expect(localCall).toContain("startAgent: OWNER_CHAT_LOCAL_AGENT");
+    expect(localCall).toContain("jobId: job.id");
+  });
 });
