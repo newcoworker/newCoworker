@@ -381,6 +381,24 @@ describe("knowledge-contradiction extract", () => {
     expect(second[0]?.displayValue).toBe("100 Main St");
   });
 
+  it("does not reach a real address from an earlier number, and keeps abbreviated names", () => {
+    // lupe and Bugbot (new threads on the word-count fix): four words
+    // still reach "100 Main St" from "7" in "Open 7 days at 100 Main
+    // St", and banning periods dropped "123 N. Main St" entirely.
+    // Street-name words must start with a letter, so a later number
+    // can never be swallowed, and abbreviations keep their period.
+    const reached = extractFacts(input("Open 7 days at 100 Main St"));
+    expect(reached).toHaveLength(1);
+    expect(reached[0]?.factKey).toBe("address");
+    expect(reached[0]?.displayValue).toBe("100 Main St");
+    for (const text of ["123 N. Main St", "456 W. Elm Ave", "10 St. Louis Ave"]) {
+      const facts = extractFacts(input(`Visit us at ${text}.`));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.factKey).toBe("address");
+      expect(facts[0]?.displayValue).toBe(text);
+    }
+  });
+
   it("ignores template placeholders", () => {
     const facts = extractFacts(input("Your price is {{vars.price}} per week."));
     expect(facts).toHaveLength(0);

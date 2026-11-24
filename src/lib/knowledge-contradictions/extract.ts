@@ -215,16 +215,18 @@ const PHONE_RE = /(?:^|[^\d(])(\+?1?[-.\s(]*)(\d{3})[-.\s)]*(\d{3})[-.\s]*(\d{4}
 const STREET_SUFFIX =
   "(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|way|place|pl)";
 /**
- * A street address: the house number, then at most four words, then a
- * street suffix. The word count is the guard: a lazy character body
- * let the match start at any earlier number ("Open 7 days a week at
- * 100 Main St" extracted the whole run), and a period in the body let
- * it span sentences ("2 locations. Visit 100 Main St"). Words here
- * carry no periods, so a sentence boundary stops the match, and four
- * words still cover long names ("Martin Luther King Jr Boulevard").
+ * A street address: the house number, then one to four street-name
+ * words, then a street suffix. Two guards keep an earlier number
+ * from swallowing the address: every street-name word must start
+ * with a letter, so a later number ("100" in "Open 7 days at 100
+ * Main St") can never sit inside the body, and at least one word is
+ * required, so "St." as a name ("10 St. Louis Ave") cannot match as
+ * the suffix. Words may end with an abbreviation period ("123 N.
+ * Main St"), and four words still cover long names ("Martin Luther
+ * King Jr Boulevard").
  */
 const ADDRESS_RE = new RegExp(
-  `\\b(\\d{1,6}\\s+(?:[A-Za-z0-9'-]+\\s+){0,4}?\\b${STREET_SUFFIX})\\b`,
+  `\\b(\\d{1,6}\\s+(?:[A-Za-z][A-Za-z'-]*\\.?\\s+){1,4}?\\b${STREET_SUFFIX})\\b`,
   "gi"
 );
 
