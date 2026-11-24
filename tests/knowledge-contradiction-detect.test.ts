@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  clusterFacts,
   conflictQuestion,
   detectConflicts,
   groundingSentence,
@@ -371,18 +370,17 @@ describe("knowledge-contradiction detect", () => {
     expect(conflicts.map((c) => c.factKey)).toEqual(["hours", "phone", "price"]);
   });
 
-  it("never clusters facts of different kinds, even on the same key", () => {
-    const price = extractFacts(source("Rate $100/week."))[0] as NonNullable<
-      ReturnType<typeof extractFacts>[number]
-    >;
-    const hours = extractFacts(source("Open 9am-5pm."))[0] as NonNullable<
-      ReturnType<typeof extractFacts>[number]
-    >;
-    const clusters = clusterFacts([
-      price,
-      { ...hours, factKey: "price" }
+  it("never merges facts of different kinds into one conflict", () => {
+    // clusterFacts is internal now: the kind separation it enforced
+    // is pinned through detectConflicts, which keys facts by kind, so
+    // a price and hours never land in one conflict.
+    const conflicts = detectConflicts([
+      source("Rate $100/week. Open 9am-5pm."),
+      source("Rate $200/week. Open 8am-6pm.", "soul.md")
     ]);
-    expect(clusters).toHaveLength(2);
+    expect(conflicts.map((c) => c.factKey)).toEqual(["hours", "price"]);
+    expect(conflicts.find((c) => c.factKey === "price")?.values).toHaveLength(2);
+    expect(conflicts.find((c) => c.factKey === "hours")?.values).toHaveLength(2);
   });
 
   it("flags $100/week against $109/week as a conflict", () => {
@@ -412,14 +410,15 @@ describe("knowledge-contradiction detect", () => {
   });
 
   it("clusters nearby prices as separate values under exact agreement", () => {
-    const facts = [
-      ...extractFacts(source("Rate $100/week.")),
-      ...extractFacts(source("Rate $109/week.")),
-      ...extractFacts(source("Rate $118/week."))
-    ];
-    const clusters = clusterFacts(facts);
-    expect(clusters).toHaveLength(3);
-    expect(clusters.map((c) => c.displayValues)).toEqual([
+    // clusterFacts is internal now: the same clustering is pinned
+    // through detectConflicts, which groups one conflict's values.
+    const conflicts = detectConflicts([
+      source("Rate $100/week."),
+      source("Rate $109/week.", "soul.md"),
+      source("Rate $118/week.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValues)).toEqual([
       ["$100/week"],
       ["$109/week"],
       ["$118/week"]
