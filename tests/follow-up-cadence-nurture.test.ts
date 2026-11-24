@@ -1238,6 +1238,7 @@ describe("classifyCadenceReply", () => {
     ["we're NOT going with another agent", "other"],
     ["are you going with another broker?", "other"],
     ["Should I go with another agent?", "other"],
+    ["We're going with another agent?", "other"],
     ["my neighbor went with another agent", "other"],
     ["I might go with another realtor", "other"],
     ["going with another agent for now, maybe next year", "other"],
@@ -1260,6 +1261,7 @@ describe("classifyCadenceReply", () => {
     // Round 15, item 3: one shared goodbye list, so any tail made
     // only of goodbye words still pauses after a clock time.
     ["Don't text me after 5, muchas gracias", "other"],
+    ["Don't text me after 5 or 6, muchas gracias", "other"],
     ["Don't text me after 5, ok thanks", "other"],
     ["Don't text me after 5 thx", "other"],
     ["Don't text me after 5 ty", "other"],

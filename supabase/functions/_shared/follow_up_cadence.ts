@@ -1661,11 +1661,14 @@ const ANOTHER_AGENT_AFTER_BLOCKER =
  */
 function isAnotherAgentStatement(
   cleaned: string,
+  raw: string,
   index: number,
   length: number,
   spanish: boolean
 ): boolean {
-  if (cleaned.includes("?")) return false;
+  // The question mark lives in the raw text: cleanup strips it, so
+  // the cleaned text never has one.
+  if (raw.includes("?")) return false;
   const before = cleaned.slice(0, index).trim();
   const after = cleaned.slice(index + length);
   const beforeWords = before ? before.split(" ") : [];
@@ -1695,12 +1698,12 @@ function isAnotherAgentStatement(
  * gracias" end it; a negated, hedged, questioned, third-person
  * or time-limited mention only pauses.
  */
-function hasAnotherAgentOptOut(cleaned: string): boolean {
+function hasAnotherAgentOptOut(cleaned: string, raw: string): boolean {
   for (const match of cleaned.matchAll(/\b(go|going|went|gone) with another (agent|realtor|broker)\b/g)) {
-    if (isAnotherAgentStatement(cleaned, match.index, match[0].length, false)) return true;
+    if (isAnotherAgentStatement(cleaned, raw, match.index, match[0].length, false)) return true;
   }
   for (const match of cleaned.matchAll(/\b(?:nos )?(fuimos|vamos|firmamos) con otr[oa] agente\b/g)) {
-    if (isAnotherAgentStatement(cleaned, match.index, match[0].length, true)) return true;
+    if (isAnotherAgentStatement(cleaned, raw, match.index, match[0].length, true)) return true;
   }
   return false;
 }
@@ -1872,22 +1875,23 @@ function hasOptOutOptOut(cleaned: string): boolean {
  * not_interested only ends a nurture series. So an opt-out wins over a
  * redirect, unless the reply also carries an explicit positive request
  * for a different channel or time (hasRedirect), which makes it a
- * redirect instead.
+ * redirect instead. The raw text rides along for the one check the
+ * cleanup would erase: a question mark in the another-agent rule.
  */
-function hasOptOut(cleaned: string): boolean {
-  if (!hasHardOptOut(cleaned)) return false;
+function hasOptOut(cleaned: string, raw: string): boolean {
+  if (!hasHardOptOut(cleaned, raw)) return false;
   if (hasRedirect(cleaned)) return false;
   return true;
 }
 
 /** The opt-out checks, without the redirect rule: see hasOptOut. */
-function hasHardOptOut(cleaned: string): boolean {
+function hasHardOptOut(cleaned: string, raw: string): boolean {
   for (const pattern of NEVER_OPT_OUT_PATTERNS) {
     pattern.lastIndex = 0;
     if (pattern.exec(cleaned)) return true;
   }
   if (hasBareStopOptOut(cleaned)) return true;
-  if (hasAnotherAgentOptOut(cleaned)) return true;
+  if (hasAnotherAgentOptOut(cleaned, raw)) return true;
   if (hasBareStopVerbOptOut(cleaned)) return true;
   if (hasStopMessagesOptOut(cleaned)) return true;
   if (hasRemoveMeOptOut(cleaned)) return true;
@@ -2080,7 +2084,7 @@ export function classifyCadenceReply(text: string): "not_interested" | "other" {
   // (1) A hard opt-out ends the series wherever it appears, even next to
   // a deferral word ("unsubscribe until further notice") or a question
   // mark ("Why do you keep texting? Stop texting me").
-  if (hasOptOut(cleaned)) return "not_interested";
+  if (hasOptOut(cleaned, text)) return "not_interested";
   if (text.includes("?")) return "other";
   // A bare greeting in front ("hi, not interested") is not part of the
   // refusal. Only the greeting word is stripped, never a following word,
