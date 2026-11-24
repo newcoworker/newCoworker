@@ -4743,6 +4743,12 @@
     "calendarWarningSubject": "Warning: calendar checks are failing",
     "calendarWarningHeading": "Warning: calendar checks are failing",
     "calendarEscalationBody": "Calendar checks failed {count} times in the last hour and are still failing. This warning did not clear, so it is now a system error.",
+    "smsTriggerSubject": "An automation missed incoming texts",
+    "smsTriggerHeading": "An automation missed incoming texts",
+    "smsTriggerBody": "{count} incoming texts matched an automation in the last 24 hours, but it never started. Check the automation. Do not replay old texts unless you know they are still safe to send; some are time-sensitive.",
+    "smsTriggerWarningSubject": "Warning: an automation missed incoming texts",
+    "smsTriggerWarningHeading": "Warning: an automation missed incoming texts",
+    "smsTriggerEscalationBody": "{count} incoming texts matched an automation in the last 24 hours, but it still has not started. Check the automation. Do not replay old texts unless you know they are still safe to send; some are time-sensitive. This warning did not clear, so it is now a system error.",
     "openFlows": "Open automations",
     "openIntegrations": "Open integrations"
   }
