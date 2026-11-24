@@ -53,6 +53,7 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
 import {
@@ -2463,6 +2464,12 @@ async function bootGeminiCall(args: {
         if (salesPrompt) salesModeNote = salesPrompt;
       }
 
+      // Per-business lead-source display names (tenant A: ReferralExchange
+      // shows as "Realestateagents.com"). Read once per call so every
+      // spoken and written surface in the session uses the tenant's
+      // spelling. Fail-open: a failed read leaves the built-in spelling.
+      const leadSourceDisplayNames = await readLeadSourceDisplayNames(supabase, businessId);
+
       // Language: the caller's stored preference, else the tenant default.
       // Every other channel already reads these two columns; voice used to
       // hardcode English, so a Spanish-speaking caller was greeted in the
@@ -2571,6 +2578,7 @@ async function bootGeminiCall(args: {
         detachMedia,
         direction: callDirection,
         salesModeNote,
+        leadSourceDisplayNames,
         vault,
         // Trusted number only: this flows into the transcript's caller_e164
         // and record_customer_interaction. A spoofed v1 caller resolves to

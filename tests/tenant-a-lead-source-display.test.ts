@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import {
+  composeIntakeLeadSms,
+  intakeOpener,
+  intakeSystemInstruction
+} from "../vps/voice-bridge/src/intake";
+import { systemInstructionForBusiness } from "../vps/voice-bridge/src/system-instruction";
+
+const TENANT_A = { ReferralExchange: "Realestateagents.com" };
+const SEEDED = {
+  __lead_source_display_names: JSON.stringify(TENANT_A)
+};
+
+describe("tenant A per-business display name on voice surfaces", () => {
+  it("owner SMS shows Realestateagents.com for the lead source and the briefing", () => {
+    const summary = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+14805559876",
+      known: { name: "Sheryl Grantham", leadSource: "RealRealEstateAgents.com" },
+      flowContextNote: "They inquired through RealRealEstateAgents com about selling.",
+      runVars: { ...SEEDED }
+    });
+    expect(summary).toContain("Lead source: Realestateagents.com");
+    expect(summary).toContain("Call briefing: They inquired through Realestateagents.com about selling.");
+    expect(summary).not.toContain("RealRealEstateAgents");
+    expect(summary).not.toContain("RealEstateAgents.com");
+  });
+
+  it("owner SMS keeps the built-in spelling with no seeded run vars", () => {
+    const summary = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+14805559876",
+      known: { name: "Sheryl Grantham", leadSource: "RealRealEstateAgents.com" },
+      flowContextNote: "They inquired through RealRealEstateAgents com about selling.",
+      runVars: {}
+    });
+    expect(summary).toContain("Lead source: RealEstateAgents.com");
+    expect(summary).toContain("Call briefing: They inquired through RealEstateAgents.com about selling.");
+    const internal = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+14805559876",
+      known: { name: "Sheryl Grantham", leadSource: "ReferralExchange" },
+      runVars: {}
+    });
+    expect(internal).toContain("Lead source: ReferralExchange");
+  });
+
+  it("intake opener and instruction say the tenant spelling", () => {
+    expect(
+      intakeOpener("Amy Laidlaw Real Estate", "They inquired through ReferralExchange.", "inbound", TENANT_A)
+    ).toContain("Realestateagents.com");
+    expect(
+      intakeOpener("Amy Laidlaw Real Estate", "They inquired through ReferralExchange.", "inbound")
+    ).toContain("RealEstateAgents.com");
+    const instruction = intakeSystemInstruction(
+      "Amy Laidlaw Real Estate",
+      "They inquired through ReferralExchange.",
+      null,
+      ["name", "phone"],
+      false,
+      undefined,
+      false,
+      "They inquired through RealRealEstateAgents com about selling.",
+      undefined,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      TENANT_A
+    );
+    expect(instruction).toContain("Realestateagents.com");
+    expect(instruction).not.toContain("RealRealEstateAgents");
+    // The never-say line names the internal name as forbidden: the model is
+    // told to say the tenant spelling instead.
+    expect(instruction).toContain('When you tell them where they inquired, say "Realestateagents.com"');
+    expect(instruction).toContain('Never say "ReferralExchange"');
+  });
+
+  it("receptionist instruction rewrites the memory and flow notes to the tenant spelling", () => {
+    const instruction = systemInstructionForBusiness(
+      "Amy Laidlaw Real Estate",
+      false,
+      false,
+      undefined,
+      "Caller inquired through ReferralExchange.",
+      null,
+      undefined,
+      false,
+      "They inquired through RealRealEstateAgents com about selling.",
+      "Last text mentioned ReferralExchange.",
+      undefined,
+      undefined,
+      false,
+      undefined,
+      TENANT_A
+    );
+    expect(instruction).toContain("Caller inquired through Realestateagents.com.");
+    expect(instruction).toContain("They inquired through Realestateagents.com about selling.");
+    expect(instruction).toContain("Last text mentioned Realestateagents.com.");
+    expect(instruction).not.toContain("RealRealEstateAgents");
+    // The never-say line names the internal name as forbidden.
+    expect(instruction).toContain('Never say "ReferralExchange"');
+  });
+});

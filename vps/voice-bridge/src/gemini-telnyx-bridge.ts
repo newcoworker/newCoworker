@@ -23,7 +23,7 @@ import {
   intakeSystemInstruction,
   type CapturedLead
 } from "./intake.js";
-import { midCallLeadBrief } from "./public-lead-source.js";
+import { midCallLeadBrief, type PublicLeadSourceOverrides } from "./public-lead-source.js";
 import {
   createTranscriptRecorder,
   extractTranscriptionFrame,
@@ -526,6 +526,12 @@ export type GeminiBridgeOptions = {
    * is off, so the system instruction stays byte-identical.
    */
   salesModeNote?: string;
+  /**
+   * The business's lead-source display names (tenant A: ReferralExchange
+   * shows as "Realestateagents.com"). Read once per call in index.ts. Null
+   * when the business sets none, which keeps the built-in spelling.
+   */
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null;
   /**
    * When set, the session runs the HomeLight lead-intake persona instead of the
    * normal receptionist/staff personas (the live client was connected after both
@@ -2029,7 +2035,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         Boolean(ivrGate),
         intake.voicemailScript,
         Boolean(opts.deterministicVoicemail),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -2046,7 +2053,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         opts.languagePrefs,
         // Only teach the tool when it was actually declared above.
         declarations.some((d) => d.name === "start_translator_mode"),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       );
   numberGuard?.allowText(systemInstructionText);
 

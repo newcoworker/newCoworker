@@ -3,10 +3,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   applyLeadFacingSourceNames,
+  canonicalizeExtractedSourceField,
   canonicalLeadSourceName,
   canonicalizeLeadSourceMentions,
   leadSourceSpeechInstruction,
   midCallLeadBrief,
+  overridesFromVars,
+  parseLeadSourceDisplayNames,
   publicLeadSourceName,
   textForLead,
   type PublicLeadSourceOverrides
@@ -215,6 +218,120 @@ describe("canonicalizeLeadSourceMentions", () => {
   });
 });
 
+describe("tenant A per-business display name", () => {
+  const TENANT_A: PublicLeadSourceOverrides = { ReferralExchange: "Realestateagents.com" };
+
+  it("shows Realestateagents.com, exact case, for the internal name and its variants", () => {
+    expect(publicLeadSourceName("ReferralExchange", TENANT_A)).toBe("Realestateagents.com");
+    expect(publicLeadSourceName("Referral Exchange", TENANT_A)).toBe("Realestateagents.com");
+    expect(publicLeadSourceName("referralexchange", TENANT_A)).toBe("Realestateagents.com");
+    expect(publicLeadSourceName("referral-exchange", TENANT_A)).toBe("Realestateagents.com");
+  });
+
+  it("shows Realestateagents.com for the built-in public spelling too", () => {
+    expect(publicLeadSourceName("RealEstateAgents.com", TENANT_A)).toBe("Realestateagents.com");
+    expect(publicLeadSourceName("realestateagents.com", TENANT_A)).toBe("Realestateagents.com");
+  });
+
+  it("rewrites lead-facing prose to the tenant spelling", () => {
+    expect(
+      applyLeadFacingSourceNames("inquiry through ReferralExchange", TENANT_A).text
+    ).toBe("inquiry through Realestateagents.com");
+    expect(
+      applyLeadFacingSourceNames("inquiry through RealEstateAgents.com", TENANT_A).text
+    ).toBe("inquiry through Realestateagents.com");
+    expect(textForLead("inquiry through ReferralExchange", true, TENANT_A)).toBe(
+      "inquiry through Realestateagents.com"
+    );
+    expect(textForLead("inquiry through ReferralExchange", false, TENANT_A)).toBe(
+      "inquiry through ReferralExchange"
+    );
+  });
+
+  it("repairs the extractor garble to the tenant spelling on the owner summary name", () => {
+    expect(canonicalLeadSourceName("RealRealEstateAgents com", TENANT_A)).toBe(
+      "Realestateagents.com"
+    );
+    expect(canonicalLeadSourceName("RealRealEstateAgents.com", TENANT_A)).toBe(
+      "Realestateagents.com"
+    );
+    expect(canonicalLeadSourceName("RealEstateAgents.com", TENANT_A)).toBe(
+      "Realestateagents.com"
+    );
+    expect(canonicalLeadSourceName("ReferralExchange", TENANT_A)).toBe("Realestateagents.com");
+  });
+
+  it("repairs garbled mentions inside a briefing to the tenant spelling", () => {
+    expect(
+      canonicalizeLeadSourceMentions(
+        "They inquired through RealRealEstateAgents com about selling.",
+        TENANT_A
+      )
+    ).toBe("They inquired through Realestateagents.com about selling.");
+    expect(
+      canonicalizeLeadSourceMentions(
+        "They inquired through RealEstateAgents.com about selling.",
+        TENANT_A
+      )
+    ).toBe("They inquired through Realestateagents.com about selling.");
+  });
+
+  it("a tenant with no setting is unchanged", () => {
+    expect(publicLeadSourceName("ReferralExchange")).toBe("RealEstateAgents.com");
+    expect(publicLeadSourceName("ReferralExchange", null)).toBe("RealEstateAgents.com");
+    expect(publicLeadSourceName("ReferralExchange", {})).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("RealRealEstateAgents com")).toBe("RealEstateAgents.com");
+    expect(canonicalLeadSourceName("ReferralExchange")).toBe("ReferralExchange");
+    expect(canonicalizeLeadSourceMentions("They inquired through RealRealEstateAgents com.")).toBe(
+      "They inquired through RealEstateAgents.com."
+    );
+  });
+
+  it("parses the stored business_configs value into an overrides map", () => {
+    expect(parseLeadSourceDisplayNames({ ReferralExchange: "Realestateagents.com" })).toEqual({
+      ReferralExchange: "Realestateagents.com"
+    });
+    expect(
+      parseLeadSourceDisplayNames({ ReferralExchange: "Realestateagents.com", Zillow: 4 })
+    ).toEqual({ ReferralExchange: "Realestateagents.com" });
+    expect(parseLeadSourceDisplayNames(null)).toBeNull();
+    expect(parseLeadSourceDisplayNames({})).toBeNull();
+    expect(parseLeadSourceDisplayNames({ ReferralExchange: "   ", Zillow: 4 })).toBeNull();
+    expect(parseLeadSourceDisplayNames("nope")).toBeNull();
+    expect(parseLeadSourceDisplayNames([])).toBeNull();
+  });
+
+  it("reads the override from a seeded run var", () => {
+    expect(
+      overridesFromVars({
+        __lead_source_display_names: JSON.stringify({ ReferralExchange: "Realestateagents.com" })
+      })
+    ).toEqual({ ReferralExchange: "Realestateagents.com" });
+    expect(overridesFromVars({})).toBeNull();
+    expect(overridesFromVars({ __lead_source_display_names: "not json" })).toBeNull();
+    expect(overridesFromVars({ __lead_source_display_names: "{}" })).toBeNull();
+  });
+
+  it("canonicalizes web_source at extract time and leaves other fields alone", () => {
+    expect(
+      canonicalizeExtractedSourceField("web_source", "RealRealEstateAgents.com", TENANT_A)
+    ).toBe("Realestateagents.com");
+    expect(canonicalizeExtractedSourceField("web_source", "RealRealEstateAgents.com", TENANT_A)).toBe(
+      "Realestateagents.com"
+    );
+    expect(canonicalizeExtractedSourceField("web_source", "RealRealEstateAgents.com")).toBe(
+      "RealEstateAgents.com"
+    );
+    expect(canonicalizeExtractedSourceField("web_source", "Clever", TENANT_A)).toBe("Clever");
+    expect(canonicalizeExtractedSourceField("lead_source", "RealRealEstateAgents.com", TENANT_A)).toBe(
+      "RealRealEstateAgents.com"
+    );
+    expect(canonicalizeExtractedSourceField("lead_phone", "+14805550100", TENANT_A)).toBe(
+      "+14805550100"
+    );
+  });
+});
+
 describe("public lead source lockstep", () => {
   it("the voice bridge copy is the same file as the Deno module", () => {
     const deno = readFileSync(
@@ -248,8 +365,12 @@ describe("public lead source lockstep", () => {
       "utf8"
     );
     expect(steps).toContain("leadFacingCopy");
+    expect(steps).toContain("overridesFromVars");
     expect(worker).toContain("textForLead");
     expect(worker).not.toContain("applyLeadFacingSourceNames");
+    expect(worker).toContain("canonicalizeExtractedSourceField");
+    expect(worker).toContain("readLeadSourceDisplayNames");
+    expect(worker).toContain("LEAD_SOURCE_DISPLAY_NAMES_VAR");
     expect(sms).toContain("applyLeadFacingSourceNames");
     expect(sms).toContain("leadSourceSpeechInstruction");
     expect(intake).toContain("applyLeadFacingSourceNames");
