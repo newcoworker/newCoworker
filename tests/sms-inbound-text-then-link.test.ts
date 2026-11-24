@@ -40,11 +40,19 @@ describe("persist inbound before AiFlow trigger eval", () => {
     expect(pendingBlock).not.toMatch(/if \(persistErr\) \{\s*console\.error\("sms queue insert"/);
   });
 
-  it("skips appending the current inbound when the just-persisted job already has the same text", () => {
-    expect(webhook).toContain("lastFromSender.text !== current.text");
+  it("stamps the just-persisted row at the eval instant instead of appending a duplicate", () => {
+    expect(webhook).toContain(
+      'from "../_shared/ai_flows/correlation_window.ts"'
+    );
+    expect(webhook).toContain("buildCorrelationMessages({");
+    expect(webhook).toContain("messages: correlated");
     expect(webhook).toContain(
       "The webhook persists the job BEFORE evaluation so a sibling"
     );
+    // A 0-minute window drops a row stamped with its created_at, so the
+    // stamp (not a re-append) is what keeps the current text in the window.
+    expect(webhook).toContain("0-minute correlation");
+    expect(webhook).not.toContain("lastFromSender");
   });
 
   it("skips enqueue when an active run already carries this trigger URL", () => {

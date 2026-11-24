@@ -38,7 +38,7 @@ type KindFields = {
 
 function kindFields(
   copy: (typeof COPY)["en"],
-  kind: "queue" | "calendar" | "reclaim",
+  kind: "queue" | "calendar" | "reclaim" | "sms_trigger",
   amount: number
 ): KindFields {
   const value = String(amount);
@@ -66,6 +66,18 @@ function kindFields(
       ctaPath: "/dashboard/aiflows"
     };
   }
+  if (kind === "sms_trigger") {
+    return {
+      subject: copy.smsTriggerSubject,
+      warningSubject: copy.smsTriggerWarningSubject,
+      heading: copy.smsTriggerHeading,
+      warningHeading: copy.smsTriggerWarningHeading,
+      body: copy.smsTriggerBody.replaceAll("{count}", value),
+      escalationBody: copy.smsTriggerEscalationBody.replaceAll("{count}", value),
+      ctaLabel: copy.openFlows,
+      ctaPath: "/dashboard/aiflows"
+    };
+  }
   return {
     subject: copy.calendarSubject,
     warningSubject: copy.calendarWarningSubject,
@@ -79,7 +91,7 @@ function kindFields(
 }
 
 export function queueHealthEmail(
-  kind: "queue" | "calendar" | "reclaim",
+  kind: "queue" | "calendar" | "reclaim" | "sms_trigger",
   locale: AppLocale,
   amount: number,
   severity: HealthSeverity,

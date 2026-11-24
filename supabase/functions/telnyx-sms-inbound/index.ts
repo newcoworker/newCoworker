@@ -59,6 +59,7 @@ import {
   flowTriggers,
   isExecutableDefinition
 } from "../_shared/ai_flows/engine.ts";
+import { buildCorrelationMessages } from "../_shared/ai_flows/correlation_window.ts";
 import { resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import {
   looksLikeTimeframe,
@@ -301,14 +302,17 @@ async function evaluateAiFlows(
       atMs: Number.isFinite(atMs) ? atMs : current.nowMs
     });
   }
-  // Append the current inbound only when it is not already in the job
-  // rows. The webhook persists the job BEFORE evaluation so a sibling
-  // "text then link" webhook 35ms later can see it. Persisting first would
-  // double-count if we always pushed current on top.
-  const lastFromSender = [...messages].reverse().find((m) => m.from === current.from);
-  if (!lastFromSender || lastFromSender.text !== current.text) {
-    messages.push({ text: current.text, from: current.from, atMs: current.nowMs });
-  }
+  // Fold the current inbound into the loaded rows. The webhook persists the job BEFORE evaluation so a sibling
+  // "text then link" webhook 35ms later can see it. When the just-persisted row already carries the current
+  // text, buildCorrelationMessages stamps that row at the evaluation instant instead of appending a second
+  // copy: its created_at trails nowMs by the persist-then-eval gap, and a 0-minute correlation window would
+  // otherwise drop it and evaluate an empty window (Clever Cue Text, 122 missed LIVE TRANSFER texts). The
+  // stamp never double-counts: the text appears once, last, exactly as an append would place it.
+  const correlated = buildCorrelationMessages({
+    messages,
+    current: { text: current.text, from: current.from },
+    nowMs: current.nowMs
+  });
 
   const matched: MatchedAiFlow[] = [];
   for (const f of flows) {
@@ -331,7 +335,7 @@ async function evaluateAiFlows(
         console.error("ai_flows from_matches ref resolution", e);
         refValues = undefined;
       }
-      const res = evaluateSmsTrigger(trigger, { messages, nowMs: current.nowMs }, refValues);
+      const res = evaluateSmsTrigger(trigger, { messages: correlated, nowMs: current.nowMs }, refValues);
       if (res.matched) {
         matched.push({ id: f.id, def, url: res.url, windowText: res.windowText });
         break;
