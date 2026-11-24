@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
@@ -239,5 +243,43 @@ describe("byTenantReport", () => {
       { business_id: BIZ_B, count: 1, doNotContact: 0, predictedMerge: 0 }
     ]);
     expect(byTenantReport([], new Set())).toEqual([]);
+  });
+});
+
+describe("module import leaves .env credentials unset", () => {
+  it("importing the module does not reload credentials the unit setup stripped", async () => {
+    // tests/setup-env.ts deletes the live credentials so no unit test can
+    // reach a real service. The rekey module used to call loadEnv() at
+    // module scope, which re-read the repo .env on import and put them
+    // right back. Prove the import leaves them unset: a fresh .env in a
+    // temp cwd is the trap, and a fresh module registry re-runs the
+    // module-scope code against it.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rekey-env-"));
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".env"),
+        "SUPABASE_SERVICE_ROLE_KEY=test-key-from-dotenv\n" +
+          "NEXT_PUBLIC_SUPABASE_URL=https://example.supabase.co\n"
+      );
+      const prevCwd = process.cwd();
+      process.chdir(dir);
+      try {
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+        delete process.env.SUPABASE_URL;
+        vi.resetModules();
+        await import("../debug/rekey-email-contacts-to-phone");
+        expect(process.env.SUPABASE_SERVICE_ROLE_KEY).toBeUndefined();
+        expect(process.env.NEXT_PUBLIC_SUPABASE_URL).toBeUndefined();
+        expect(process.env.SUPABASE_URL).toBeUndefined();
+      } finally {
+        process.chdir(prevCwd);
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+        delete process.env.SUPABASE_URL;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

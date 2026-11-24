@@ -22,7 +22,10 @@ import { emailIlikePattern } from "../supabase/functions/_shared/contact_key.ts"
 import { usablePhoneAlias } from "../src/lib/contacts/phone-primary.ts";
 import { loadEnv } from "./_shared.ts";
 
-loadEnv();
+// loadEnv() runs inside main(), not at module scope: this module is
+// imported by the unit suite, and a module-scope call would re-read the
+// repo .env and put the live credentials back after tests/setup-env.ts
+// stripped them (see debug/audit-account.ts for the same pattern).
 
 type Candidate = {
   id: string;
@@ -188,6 +191,7 @@ async function loadExistingPhoneKeys(
 }
 
 async function main(): Promise<void> {
+  loadEnv();
   const apply = process.argv.includes("--apply");
   const dryFlag = process.argv.includes("--dry-run");
   if (apply && dryFlag) fail("Pass only one of --dry-run or --apply.", 2);
