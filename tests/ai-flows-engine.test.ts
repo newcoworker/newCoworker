@@ -1303,6 +1303,19 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
     expect(buildClassifyPrompt(categories, "x".repeat(9000)).length).toBeLessThan(6000);
   });
 
+  it("assembles the prompt in order: context, categories, then the message", () => {
+    // The model reads the question first, the category set second, and the
+    // message last; a reorder would let the message set the frame instead.
+    const prompt = buildClassifyPrompt(categories, "call me pls", "Why are they shopping?");
+    const contextAt = prompt.indexOf("Context: Why are they shopping?");
+    const categoriesAt = prompt.indexOf("Categories:");
+    const messageAt = prompt.indexOf("Message:");
+    expect(contextAt).toBeGreaterThan(-1);
+    expect(categoriesAt).toBeGreaterThan(contextAt);
+    expect(messageAt).toBeGreaterThan(categoriesAt);
+    expect(prompt.indexOf("call me pls")).toBeGreaterThan(messageAt);
+  });
+
   it("clips long text keeping the TAIL, the newest message is what's classified", () => {
     // windowText is oldest-first; head-keeping used to clip a lead's final
     // "stop texting me" out of the prompt entirely, misrouting the opt-out.

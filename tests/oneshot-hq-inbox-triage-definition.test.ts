@@ -270,19 +270,20 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     steps.find((s) => s.id === "s_classify_detail")?.categories?.find((c) => c.value === value);
 
   it("offers both an important and a routine automated category", () => {
-    // The November 2026 wording says what each tier IS in the sender's own
-    // vocabulary, not what it is NOT: the August "asks nothing of us" and
-    // "verify / approve / respond" phrasings are gone from the live copy,
-    // and the pins below assert what the live copy actually says.
-    expect(category("automated_important")?.description).toMatch(/decide now/i);
+    // The November 23 2026 restore puts the August wording back: the #2298
+    // "decide now" and "failed payment we keep" phrasings are gone from the
+    // live copy, and the pins below assert what the live copy actually says.
+    // #2298 moved money-urgent vocabulary into the important tier and
+    // dropped the action and conversation cues; the nightly regression (run
+    // 45271457088) showed that cost the tier its rows.
+    expect(category("automated_important")?.description).toMatch(/asks us to do, verify or respond/i);
     expect(category("automated_important")?.description).toMatch(/outage|suspension/i);
+    expect(category("automated_important")?.description).toMatch(/continues a conversation we are in/i);
     expect(category("automated_notice")?.description).toMatch(/digest|receipt/i);
     // Judged by whether it asks anything of us, never by who sent it.
-    expect(category("automated_notice")?.description).toMatch(/no sms/i);
+    expect(category("automated_notice")?.description).toMatch(/asks nothing of us/i);
     // The third tier: the only one that is ever destroyed.
     expect(category("automated_bulk")?.description).toMatch(/marketing|newsletter|promotion/i);
-    // "Action needed" mail belongs in the tier that texts and keeps.
-    expect(category("automated_important")?.description).toMatch(/failed payment we keep/i);
   });
 
   it("only labels the merely routine, leaving it in the inbox", () => {
@@ -337,12 +338,12 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     // about a service we run on. It must stay routine, because
     // src/lib/vps/billing-posture.ts owns fleet renewals and this classifier
     // cannot tell a box we are losing from one we chose to let lapse. The
-    // November wording names the case "host plan-expired" rather than
-    // "hosting renewal".
+    // #2298 wording named the case "host plan-expired" rather than "hosting
+    // renewal"; the November 23 2026 restore puts the August wording back.
     const cat = (v: string) =>
       (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
-    expect(cat("automated_notice")).toMatch(/host plan-expired/i);
+    expect(cat("automated_notice")).toMatch(/hosting renewal/i);
     expect(cat("automated_review")).not.toMatch(/renewal/i);
   });
 
@@ -361,16 +362,17 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
       (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
 
-    // The routine tier owns it in the sender's own vocabulary: the November
-    // wording names "host plan-expired" and "KVM ended" rather than the
-    // August "canceled" and "asking us to restore".
-    expect(cat("automated_notice")).toMatch(/host plan-expired/i);
-    expect(cat("automated_notice")).toMatch(/KVM ended/i);
+    // The routine tier owns it in the sender's own vocabulary: the #2298
+    // wording named "host plan-expired" and "KVM ended"; the November 23
+    // 2026 restore puts the August "hosting renewal" and "canceled or asking
+    // us to restore" back.
+    expect(cat("automated_notice")).toMatch(/hosting renewal/i);
+    expect(cat("automated_notice")).toMatch(/asking us to restore/i);
 
     // Both tiers that TEXT disclaim it. Excluding only one moves the false
     // alarm to the other rather than ending it.
     expect(cat("billing")).toMatch(/NOT hosting notices/i);
-    expect(cat("automated_important")).toMatch(/NEVER host plan-expired/i);
+    expect(cat("automated_important")).toMatch(/NOT hosting notices/i);
 
     // The guard must not swallow real money problems: no cron owns a declined
     // card, a dispute or an invoice we owe, so billing still claims those.
@@ -399,8 +401,9 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
       (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
         ?.description ?? "";
     expect(cat("automated_review")).toMatch(/done|finished|no reply|nothing further/i);
-    // And the tier that DOES page still owns what must be decided now.
-    expect(cat("automated_important")).toMatch(/decide now/i);
+    // And the tier that DOES page still owns what asks us to do, verify or
+    // respond: the #2298 "decide now" phrasing is gone in the restore.
+    expect(cat("automated_important")).toMatch(/asks us to do, verify or respond/i);
   });
 
   it("scores every filed message for the Emails page, and routes on none of it", () => {
@@ -576,6 +579,48 @@ describe("HQ inbox triage: two-stage classify keeps partner mail out of sales", 
     expect(stage1?.question).toMatch(/pick vendor_partner, not sales_lead/i);
     const sales = stage1?.categories?.find((c) => c.value === "sales_lead");
     expect(sales?.description).toMatch(/Not a vendor, partner/i);
+  });
+
+  it("carves bulk and routine vendor mail out of vendor_partner", () => {
+    // Nov 23 2026. The relationship hint says WHO the sender is, not WHAT
+    // this mail is, and the marker rule used to promote every vendor promo
+    // and every vendor service notice to the partner tier, which pages the
+    // owner for mail that belongs in stage 2. A bulk promo, newsletter,
+    // price change, or vendor notice is other_mail even from a sender we
+    // know; the relationship signal decides only the sales_lead vs
+    // vendor_partner split, and content signals decide the detail tier.
+    // The first carve-out wording (without "price change") still let a
+    // surcharge notice through as vendor_partner on both passes of live
+    // run 45293101319, so the question now names price changes and the
+    // vendor_partner description disclaims bulk and vendor notices.
+    expect(stage1?.question).toMatch(/bulk promo, newsletter, price change, or vendor notice/i);
+    expect(stage1?.question).toMatch(/is other_mail, not vendor_partner/i);
+    const vendor = stage1?.categories?.find((c) => c.value === "vendor_partner");
+    expect(vendor?.description).toMatch(/Not bulk or vendor notices/i);
+  });
+
+  it("keeps the action and conversation cues on automated_important", () => {
+    // Nov 23 2026. The November rewrite dropped the general action cue,
+    // the named cases, and the conversation cue from automated_important,
+    // and the Nov 23 nightly caught all six pinned rows moving at once.
+    // The description is the August wording that scored 12/12 on every
+    // pinned case, hosting exclusion included.
+    const important = stage2?.categories?.find((c) => c.value === "automated_important");
+    expect(important?.description).toMatch(/asks us to do, verify or respond/i);
+    expect(important?.description).toMatch(/outage, incident, security alert/i);
+    expect(important?.description).toMatch(/continues a conversation we are in/i);
+    expect(important?.description).toMatch(/NOT hosting notices/i);
+    const notice = stage2?.categories?.find((c) => c.value === "automated_notice");
+    expect(notice?.description).toMatch(/asks nothing of us/i);
+    expect(notice?.description).toMatch(/not part of a conversation we are in/i);
+    expect(notice?.description).toMatch(/ANY hosting renewal or server notice/i);
+    // The importance band is display-only, but the same rewrite narrowed
+    // its 9-10 band to confirmed unauthorized access, which would rank a
+    // genuine security alert as routine on the dashboard sort.
+    const field = (steps.find((s) => s.id === "s_extract")?.fields ?? []).find(
+      (f) => f.name === "email_importance"
+    );
+    expect(field?.description).toMatch(/9-10 only a live outage, security alert/i);
   });
 
   it("runs stage 2 only on other_mail and overwrites the same var", () => {
