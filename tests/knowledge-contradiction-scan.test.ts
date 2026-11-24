@@ -82,7 +82,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
 async function sweep(deps: ReturnType<typeof kypDeps>["deps"]) {
   return scanAllBusinesses({
     ...deps,
-    listBusinesses: vi.fn(async () => [{ id: BIZ, status: "online" }])
+    listBusinesses: vi.fn().mockResolvedValue([{ id: BIZ, status: "online" }])
   });
 }
 

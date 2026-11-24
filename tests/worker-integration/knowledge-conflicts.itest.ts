@@ -177,6 +177,8 @@ describe("knowledge_conflicts table", () => {
       await db.auth.admin.deleteUser(userId);
     }
   });
+
+  it("round 6: the dispatch claim is atomic against real Postgres", async () => {
     // The claim's truth is a PostgREST predicate (.is null) plus an
     // update-returning row count, so only the real database can prove
     // it: a mocked builder would happily return whatever it was told.
