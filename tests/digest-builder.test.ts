@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AI_FLOW_RECAP_MAX_RUNS,
   DIGEST_EVENT_LINKS_MAX,
+  attachStoppedFlows,
   buildAiFlowRecapLine,
   buildDigestEmailModel,
   buildDigestEventLinks,
@@ -530,6 +531,146 @@ describe("digest_builder windowLabel", () => {
   it("labels daily and weekly windows", () => {
     expect(windowLabel("daily")).toEqual({ title: "Daily summary", span: "the last 24 hours" });
     expect(windowLabel("weekly")).toEqual({ title: "Weekly summary", span: "the last 7 days" });
+  });
+});
+
+describe("attachStoppedFlows", () => {
+  const baseOptOut = {
+    name: "Test Person",
+    phone: "+15551234567",
+    at: "2026-11-23T10:00:00Z",
+    quote: "STOP"
+  };
+  const otherOptOut = {
+    name: "Other Person",
+    phone: "+15559876543",
+    at: "2026-11-23T11:00:00Z",
+    quote: "STOP"
+  };
+
+  function stoppedRun(overrides: Record<string, unknown> = {}) {
+    return {
+      context: { trigger: { from: "+15551234567" } },
+      created_at: "2026-11-23T10:05:00Z",
+      ai_flows: { name: "Follow up" },
+      ...overrides
+    };
+  }
+
+  it("attaches two flows to the contact that stopped them", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ ai_flows: { name: "Nurture" }, created_at: "2026-11-23T10:06:00Z" }),
+      stoppedRun({ ai_flows: { name: "Follow up" }, created_at: "2026-11-23T10:05:00Z" })
+    ]);
+    expect(out).toEqual([{ ...baseOptOut, stoppedFlows: ["Nurture", "Follow up"] }]);
+  });
+
+  it("leaves a contact with no in-flight runs without a Stopped line", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: { trigger: { from: "+15559999999" } } })
+    ]);
+    expect(out).toEqual([baseOptOut]);
+    expect("stoppedFlows" in out[0]).toBe(false);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts: out }
+    });
+    expect(model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines).toEqual([
+      'Test Person (+15551234567) texted "STOP"'
+    ]);
+  });
+
+  it("lists the same flow once when two runs of it were stopped", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ created_at: "2026-11-23T10:06:00Z" }),
+      stoppedRun({ created_at: "2026-11-23T10:05:00Z" })
+    ]);
+    expect(out).toEqual([{ ...baseOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("matches the contact phone in each of the four context fields", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: { trigger: { from: "+15551234567" } }, ai_flows: { name: "Trigger flow" } }),
+      stoppedRun({ context: { vars: { lead_phone: "+15551234567" } }, ai_flows: { name: "Vars flow" } }),
+      stoppedRun({ context: { waiting_reply: { from: "+15551234567" } }, ai_flows: { name: "Reply flow" } }),
+      stoppedRun({ context: { waiting_call: { to: "+15551234567" } }, ai_flows: { name: "Call flow" } })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["Trigger flow", "Vars flow", "Reply flow", "Call flow"]);
+  });
+
+  it("falls back to AiFlow when the run carries no flow name", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ ai_flows: null }),
+      stoppedRun({ ai_flows: [] }),
+      stoppedRun({ ai_flows: {} }),
+      stoppedRun({ ai_flows: "Follow up" }),
+      stoppedRun({ ai_flows: { name: "   " } }),
+      stoppedRun({ ai_flows: [{ name: "Array flow" }] })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["AiFlow", "Array flow"]);
+  });
+
+  it("ignores runs with no phone and rows that are not objects", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: null }),
+      stoppedRun({ context: "junk" }),
+      stoppedRun({ context: { trigger: "x" } }),
+      stoppedRun({ context: { trigger: { from: 12345 } } }),
+      stoppedRun({ context: { trigger: {} } }),
+      null,
+      "junk",
+      { context: { trigger: { from: "   " } }, ai_flows: { name: "Blank" } }
+    ]);
+    expect(out).toEqual([baseOptOut]);
+  });
+
+  it("returns the opt-outs unchanged when there are no runs", () => {
+    expect(attachStoppedFlows([baseOptOut], [])).toEqual([baseOptOut]);
+    expect(attachStoppedFlows([baseOptOut], null)).toEqual([baseOptOut]);
+    expect(attachStoppedFlows([baseOptOut], "junk")).toEqual([baseOptOut]);
+  });
+
+  it("attaches each contact only its own flows", () => {
+    const out = attachStoppedFlows([baseOptOut, otherOptOut], [
+      stoppedRun({ ai_flows: { name: "Follow up" } }),
+      stoppedRun({
+        context: { trigger: { from: "+15559876543" } },
+        ai_flows: { name: "Other flow" }
+      })
+    ]);
+    expect(out).toEqual([
+      { ...baseOptOut, stoppedFlows: ["Follow up"] },
+      { ...otherOptOut, stoppedFlows: ["Other flow"] }
+    ]);
+  });
+
+  it("renders the Stopped list end to end", () => {
+    const contactOptOuts = attachStoppedFlows(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15551234567",
+          display_name: "Test Person",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ]),
+      [
+        stoppedRun({ ai_flows: { name: "Follow up" } }),
+        stoppedRun({
+          ai_flows: { name: "Nurture" },
+          context: { vars: { lead_phone: " +15551234567 " } }
+        })
+      ]
+    );
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    expect(model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines).toEqual([
+      'Test Person (+15551234567) texted "STOP". Stopped: Follow up, Nurture'
+    ]);
   });
 });
 

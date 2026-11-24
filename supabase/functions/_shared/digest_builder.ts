@@ -497,7 +497,8 @@ export function outreachOptOutsFromRows(rows: unknown): DigestOutreachOptOut[] {
  * query returns one row per contact; dedupe here anyway so a repeated row
  * can never double-count. The name comes from the contact record, falling
  * back to the phone; the quote is the stored opt-out excerpt, defaulting to
- * "STOP". The flag carries no stopped-flows list, so none is populated.
+ * "STOP". The flag carries no stopped-flows list; attachStoppedFlows adds
+ * one from the canceled runs.
  */
 export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
   if (!Array.isArray(rows)) return [];
@@ -535,6 +536,72 @@ export function windowLabel(window: DigestWindow): { title: string; span: string
   return window === "weekly"
     ? { title: "Weekly summary", span: "the last 7 days" }
     : { title: "Daily summary", span: "the last 24 hours" };
+}
+
+/**
+ * Where a canceled run's context carries the contact phone: the trigger
+ * sender, the lead phone var, the number a reply is awaited from, and the
+ * number a call is awaited to. ai_flow_runs has no direct contact key (the
+ * columns are flow_id, business_id, status, context and run bookkeeping),
+ * so the normalized E.164 is the join key.
+ */
+const STOPPED_RUN_PHONE_PATHS: Array<readonly [string, string]> = [
+  ["trigger", "from"],
+  ["vars", "lead_phone"],
+  ["waiting_reply", "from"],
+  ["waiting_call", "to"]
+];
+
+function stoppedRunPhones(context: unknown): string[] {
+  if (!context || typeof context !== "object") return [];
+  const record = context as Record<string, unknown>;
+  const out: string[] = [];
+  for (const [section, field] of STOPPED_RUN_PHONE_PATHS) {
+    const part = record[section];
+    if (!part || typeof part !== "object") continue;
+    const value = (part as Record<string, unknown>)[field];
+    if (typeof value === "string" && value.trim()) out.push(value.trim());
+  }
+  return out;
+}
+
+function stoppedRunFlowName(run: { ai_flows?: unknown }): string {
+  const flow = Array.isArray(run.ai_flows) ? run.ai_flows[0] : run.ai_flows;
+  if (!flow || typeof flow !== "object") return "AiFlow";
+  const name = (flow as { name?: unknown }).name;
+  return typeof name === "string" && name.trim() ? name.trim() : "AiFlow";
+}
+
+/**
+ * Attach the stopped-flow names to parsed contact opt-outs, from the
+ * ai_flow_runs rows canceled by do_not_contact. Runs arrive newest first
+ * and the names keep that order, deduped, so the same flow stopped twice
+ * lists once. A run with no flow name lists as "AiFlow", the same fallback
+ * the AiFlow recap uses. Contacts with no matching run are returned
+ * unchanged, with no stoppedFlows key, so the renderer shows no Stopped
+ * line for them.
+ */
+export function attachStoppedFlows(
+  optOuts: DigestContactOptOut[],
+  runs: unknown
+): DigestContactOptOut[] {
+  if (!Array.isArray(runs) || runs.length === 0) return optOuts;
+  const byPhone = new Map<string, string[]>();
+  for (const run of runs) {
+    if (!run || typeof run !== "object") continue;
+    const record = run as { context?: unknown; ai_flows?: unknown };
+    const name = stoppedRunFlowName(record);
+    for (const phone of stoppedRunPhones(record.context)) {
+      const list = byPhone.get(phone) ?? [];
+      if (!list.includes(name)) list.push(name);
+      byPhone.set(phone, list);
+    }
+  }
+  return optOuts.map((opt) => {
+    const flows = byPhone.get(opt.phone);
+    if (!flows) return opt;
+    return { ...opt, stoppedFlows: flows };
+  });
 }
 
 export function buildDigestEmailModel(opts: {

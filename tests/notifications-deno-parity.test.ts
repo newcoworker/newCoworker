@@ -374,6 +374,23 @@ describe("the digest mails each address on its own", () => {
 
 describe("the digest lists contact opt-outs (STOP)", () => {
   /**
+   * The stopped-flows try/catch block: from its `try {` to just past the
+   * attach call, so the assertions pin THIS block (the contacts block above
+   * also has a try/catch, and its catch resets contactOptOuts to []).
+   */
+  function stoppedFlowsBlock(): string {
+    // Anchor on the attach call (unique to the runs block), then walk back
+    // to its query: the file has an earlier .from("ai_flow_runs") for the
+    // recap section, so indexOf would find the wrong one.
+    const a = DENO_DIGEST.indexOf("attachStoppedFlows(");
+    expect(a, "no attachStoppedFlows call found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const q = DENO_DIGEST.lastIndexOf('.from("ai_flow_runs")', a);
+    expect(q, "no stopped-flows runs query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const t = DENO_DIGEST.lastIndexOf("try {", q);
+    expect(t, "no try around the stopped-flows runs query").toBeGreaterThan(-1);
+    return DENO_DIGEST.slice(t, a + 400);
+  }
+  /**
    * (g) Textual on purpose, like the rest of this file: the digest IO is
    * Deno and cannot be imported here, so comparing the source is the only
    * mechanism available. The mapper itself is unit tested in
@@ -411,5 +428,46 @@ describe("the digest lists contact opt-outs (STOP)", () => {
     expect(block).toContain("try {");
     expect(block).toContain("catch (err)");
     expect(block).toContain("contactOptOuts = []");
+  });
+
+  it("filters both opt-out queries by business and orders newest first", () => {
+    // Contacts query: the business filter is the tenant scope, and the
+    // newest-first order is what the dedupe in contactOptOutsFromRows relies
+    // on to keep the most recent flag time.
+    const cStart = DENO_DIGEST.indexOf("contactOptOutsFromRows(");
+    expect(cStart, "no contact opt-out query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const cBlock = DENO_DIGEST.slice(Math.max(0, cStart - 1400), cStart + 40);
+    expect(cBlock).toContain('.eq("business_id", businessId)');
+    expect(cBlock).toContain('.order("do_not_contact_at", { ascending: false })');
+    // Runs query: same tenant scope, newest run first so the Stopped list
+    // reads most recent first.
+    const rBlock = stoppedFlowsBlock();
+    expect(rBlock).toContain('.eq("business_id", businessId)');
+    expect(rBlock).toContain('.order("created_at", { ascending: false })');
+  });
+
+  it("loads the stopped flows from canceled runs, not from a notice", () => {
+    const block = stoppedFlowsBlock();
+    expect(block).toContain('.from("ai_flow_runs")');
+    expect(block).toContain('ai_flows(name)');
+    expect(block).toContain('.eq("status", "canceled")');
+    expect(block).toContain('.eq("context->canceled->>by", "do_not_contact")');
+    expect(block).toContain('.gte("context->canceled->>at", sinceIso)');
+    expect(block).toContain("attachStoppedFlows(");
+    // No notification filter in the block: the Stopped list must not depend
+    // on dashboard delivery, so dashboard alerts off cannot suppress it.
+    expect(block).not.toContain('.eq("kind", "do_not_contact")');
+    expect(block).not.toContain('.eq("delivery_channel", "dashboard")');
+    expect(block).not.toContain('.eq("status", "sent")');
+  });
+
+  it("treats a failed stopped-flows read like a missing list, not a failed digest", () => {
+    // The runs read has its own try/catch, but unlike the contacts block
+    // its catch must NOT reset contactOptOuts: the contacts are already
+    // parsed, and a failed runs read sends the digest without Stopped lines.
+    const block = stoppedFlowsBlock();
+    expect(block).toContain("try {");
+    expect(block).toContain("catch (err)");
+    expect(block).not.toContain("contactOptOuts = []");
   });
 });

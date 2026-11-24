@@ -47,6 +47,7 @@ import { buildBrandedEmailHtml, type BrandedBodyBlock } from "../_shared/branded
 import { resolveDigestRecipientEmails } from "../_shared/notification_email_list.ts";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
 import {
+  attachStoppedFlows,
   buildDigestEmailModel,
   buildDigestEventLinks,
   contactOptOutsFromRows,
@@ -410,6 +411,36 @@ async function fetchActivity(
       err instanceof Error ? err.message : String(err)
     );
     contactOptOuts = [];
+  }
+
+  // The "Stopped: ..." list the contacts flag cannot carry: the flows each
+  // opt-out stopped. ai_flow_runs has the data with no migration (rows with
+  // status 'canceled' and context.canceled.by 'do_not_contact', joined to
+  // ai_flows for the name), matched per contact by normalized E.164 against
+  // the run context. Same window, still filtered by business_id, newest
+  // first. The window filters on the cancel time (context.canceled.at),
+  // not the run's creation: a long nurture run created before the window
+  // and canceled inside it still stopped for this opt-out. Own try/catch,
+  // same shape as the contacts block above, but its catch does NOT reset
+  // contactOptOuts: the contacts are already parsed, so a failed runs read
+  // sends the digest without Stopped lines instead of failing it.
+  try {
+    const runsRes = await supa
+      .from("ai_flow_runs")
+      .select("context, created_at, ai_flows(name)")
+      .eq("business_id", businessId)
+      .eq("status", "canceled")
+      .eq("context->canceled->>by", "do_not_contact")
+      .gte("context->canceled->>at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(100);
+    if (runsRes.error) throw new Error(runsRes.error.message);
+    contactOptOuts = attachStoppedFlows(contactOptOuts, runsRes.data);
+  } catch (err) {
+    console.error(
+      "contact opt-out stopped-flows digest",
+      err instanceof Error ? err.message : String(err)
+    );
   }
 
   const activity: DigestActivity = {
