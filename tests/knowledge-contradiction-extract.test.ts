@@ -348,6 +348,21 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe("123 main street");
   });
 
+  it("does not let an address match span leading prose or another sentence", () => {
+    // Bugbot (new thread): the address pattern started at any number
+    // and its body allowed periods, so "Open 7 days a week at 100 Main
+    // St" extracted the whole run as the address, and "2 locations.
+    // Visit 100 Main St" did the same. Only the real address extracts.
+    const first = extractFacts(input("Open 7 days a week at 100 Main St"));
+    expect(first).toHaveLength(1);
+    expect(first[0]?.factKey).toBe("address");
+    expect(first[0]?.displayValue).toBe("100 Main St");
+    const second = extractFacts(input("2 locations. Visit 100 Main St"));
+    expect(second).toHaveLength(1);
+    expect(second[0]?.factKey).toBe("address");
+    expect(second[0]?.displayValue).toBe("100 Main St");
+  });
+
   it("ignores template placeholders", () => {
     const facts = extractFacts(input("Your price is {{vars.price}} per week."));
     expect(facts).toHaveLength(0);
