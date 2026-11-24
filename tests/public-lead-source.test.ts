@@ -9,8 +9,10 @@ import {
   leadSourceSpeechInstruction,
   midCallLeadBrief,
   overridesFromVars,
+  overrideDisplayName,
   parseLeadSourceDisplayNames,
   publicLeadSourceName,
+  readLeadSourceDisplayNames,
   textForLead,
   type PublicLeadSourceOverrides
 } from "../supabase/functions/_shared/leads/public_lead_source";
@@ -299,6 +301,49 @@ describe("tenant A per-business display name", () => {
     expect(parseLeadSourceDisplayNames({ ReferralExchange: "   ", Zillow: 4 })).toBeNull();
     expect(parseLeadSourceDisplayNames("nope")).toBeNull();
     expect(parseLeadSourceDisplayNames([])).toBeNull();
+  });
+
+  it("overrideDisplayName returns null for an empty name or a blank value", () => {
+    expect(overrideDisplayName("", { ReferralExchange: "Realestateagents.com" })).toBeNull();
+    expect(overrideDisplayName("   ", { ReferralExchange: "Realestateagents.com" })).toBeNull();
+    expect(overrideDisplayName("ReferralExchange", { ReferralExchange: "" })).toBeNull();
+    expect(overrideDisplayName("ReferralExchange", { ReferralExchange: 4 })).toBeNull();
+    expect(
+      overrideDisplayName("ReferralExchange", { ReferralExchange: "Realestateagents.com" })
+    ).toBe("Realestateagents.com");
+  });
+
+  it("overridesFromVars returns null for missing vars", () => {
+    expect(overridesFromVars(null)).toBeNull();
+    expect(overridesFromVars(undefined)).toBeNull();
+  });
+
+  it("reads the per-business display name from business_configs, failing open to null", async () => {
+    const client = (row: unknown, error: unknown = null) => ({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: row, error })
+          })
+        })
+      })
+    });
+    expect(
+      await readLeadSourceDisplayNames(
+        client({ lead_source_display_names: { ReferralExchange: "Realestateagents.com" } }),
+        "business-id"
+      )
+    ).toEqual({ ReferralExchange: "Realestateagents.com" });
+    expect(await readLeadSourceDisplayNames(client(null), "business-id")).toBeNull();
+    expect(
+      await readLeadSourceDisplayNames(client(null, { message: "boom" }), "business-id")
+    ).toBeNull();
+    const throwing = {
+      from: () => {
+        throw new Error("boom");
+      }
+    };
+    expect(await readLeadSourceDisplayNames(throwing, "business-id")).toBeNull();
   });
 
   it("reads the override from a seeded run var", () => {

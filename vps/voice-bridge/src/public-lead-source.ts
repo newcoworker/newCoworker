@@ -180,7 +180,7 @@ export function parseLeadSourceDisplayNames(value: unknown): PublicLeadSourceOve
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const out: Record<string, string> = {};
   for (const [rawKey, rawValue] of Object.entries(value as Record<string, unknown>)) {
-    const key = typeof rawKey === "string" ? rawKey.trim() : "";
+    const key = rawKey.trim();
     const display = typeof rawValue === "string" ? rawValue.trim() : "";
     if (!key || !display) continue;
     out[key] = display;
