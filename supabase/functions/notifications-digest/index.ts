@@ -47,6 +47,7 @@ import { buildBrandedEmailHtml, type BrandedBodyBlock } from "../_shared/branded
 import { resolveDigestRecipientEmails } from "../_shared/notification_email_list.ts";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
 import {
+  attachStoppedFlows,
   buildDigestEmailModel,
   buildDigestEventLinks,
   contactOptOutsFromRows,
@@ -55,6 +56,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  loadStoppedRuns,
   outreachOptOutsFromRows,
   ownerDirectedSmsSourceNotIn,
   smsCounterpartFromPayload,
@@ -379,20 +381,28 @@ async function fetchActivity(
   }
 
   // Optional by design, same shape as the prospect block above: contacts who
-  // texted STOP in the window, read from the do_not_contact dashboard
-  // notices. The section renders whatever opt_out_sms_alerts is set to: the
-  // toggle silences the text leg only, never the summary.
+  // opted out (STOP) in the window, read from the contacts do_not_contact
+  // flag itself (do_not_contact_at), not from a delivered dashboard notice.
+  // A notice is only a delivery receipt: with dashboard_alerts or the system
+  // category off it is recorded skipped, so reading notices hid the opt-out
+  // from the owner the toggle promises it to (Bugbot thread
+  // PRRT_kwDOOKLE_c67HwJx on #2319), and a notice from before #2319 carries
+  // no stored contact name. The flag is the source of truth: the name comes
+  // from the contact record, and one row per contact means a second STOP in
+  // the window counts once. The toggle silences the text leg only, never the
+  // summary. Source: supabase/functions/_shared/do_not_contact.ts writes
+  // do_not_contact, do_not_contact_at, do_not_contact_reason,
+  // do_not_contact_quote, do_not_contact_source and do_not_contact_source_id
+  // on contacts when a contact opts out (applyDoNotContact).
   let contactOptOuts: DigestActivity["contactOptOuts"] = [];
   try {
     const contactRes = await supa
-      .from("notifications")
-      .select("created_at, payload")
+      .from("contacts")
+      .select("customer_e164, alias_e164s, display_name, do_not_contact_at, do_not_contact_quote")
       .eq("business_id", businessId)
-      .eq("kind", "do_not_contact")
-      .eq("delivery_channel", "dashboard")
-      .eq("status", "sent")
-      .gte("created_at", sinceIso)
-      .order("created_at", { ascending: false })
+      .eq("do_not_contact", true)
+      .gte("do_not_contact_at", sinceIso)
+      .order("do_not_contact_at", { ascending: false })
       .limit(25);
     if (contactRes.error) throw new Error(contactRes.error.message);
     contactOptOuts = contactOptOutsFromRows(contactRes.data);
@@ -402,6 +412,37 @@ async function fetchActivity(
       err instanceof Error ? err.message : String(err)
     );
     contactOptOuts = [];
+  }
+
+  // The "Stopped: ..." list the contacts flag cannot carry: the flows each
+  // opt-out stopped. ai_flow_runs has the data with no migration (rows with
+  // status 'canceled' and context.canceled.by 'do_not_contact', joined to
+  // ai_flows for the name), matched per contact by normalized E.164 against
+  // the run context. Same window, still filtered by business_id, newest
+  // cancel first. The window filters on the cancel time (context.canceled.at),
+  // not the run's creation: a long nurture run created before the window
+  // and canceled inside it still stopped for this opt-out. The load pages
+  // until exhausted (loadStoppedRuns, cancel time desc with the id
+  // tie-break), so no in-window cancel is dropped at a page boundary; if
+  // it hits its safety ceiling the Stopped lines carry an "(incomplete
+  // list)" note and the hit is logged. Own try/catch, same shape as the
+  // contacts block above, but its catch does NOT reset contactOptOuts:
+  // the contacts are already parsed, so a failed runs read sends the
+  // digest without Stopped lines instead of failing it.
+  try {
+    const { runs, incomplete } = await loadStoppedRuns(supa, businessId, sinceIso);
+    if (incomplete) {
+      console.error(
+        "contact opt-out stopped-flows digest",
+        "stopped-flows load hit the ceiling; the Stopped lists may be incomplete"
+      );
+    }
+    contactOptOuts = attachStoppedFlows(contactOptOuts, runs, { incomplete });
+  } catch (err) {
+    console.error(
+      "contact opt-out stopped-flows digest",
+      err instanceof Error ? err.message : String(err)
+    );
   }
 
   const activity: DigestActivity = {

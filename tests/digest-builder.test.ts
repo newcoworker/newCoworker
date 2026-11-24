@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   AI_FLOW_RECAP_MAX_RUNS,
   DIGEST_EVENT_LINKS_MAX,
+  STOPPED_RUNS_CEILING,
+  STOPPED_RUNS_PAGE_SIZE,
+  attachStoppedFlows,
   buildAiFlowRecapLine,
   buildDigestEmailModel,
   buildDigestEventLinks,
@@ -11,6 +14,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  loadStoppedRuns,
   OWNER_DIRECTED_SMS_SOURCES,
   ownerDirectedSmsSourceNotIn,
   routingSummary,
@@ -397,31 +401,54 @@ describe("digest email model contact opt-outs", () => {
       href: "/dashboard/customers/%2B15559876543"
     });
   });
+
+  it("(a) renders the Opt-outs section from the contact record alone, with no notification row involved", () => {
+    // (a) plus addendum (1) and (2): the section is built from the contacts
+    // do_not_contact flag, never from a delivered dashboard notice, so
+    // dashboard_alerts off and category_system off cannot suppress it, and
+    // dashboard on cannot duplicate it (one row per contact, see (c)).
+    const contactOptOuts = contactOptOutsFromRows([
+      {
+        customer_e164: "+15551234567",
+        display_name: "Test Person",
+        do_not_contact_at: "2026-11-23T10:00:00Z",
+        do_not_contact_quote: "STOP"
+      }
+    ]);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    const section = model.sections.find((s) => s.heading === "Opt-outs (1)");
+    expect(section?.lines).toEqual(['Test Person (+15551234567) texted "STOP"']);
+  });
 });
 
 describe("contactOptOutsFromRows", () => {
-  it("(g) keeps do_not_contact dashboard rows and drops the rest", () => {
+  it("(g) keeps contacts flagged do_not_contact and drops the rest", () => {
     expect(
       contactOptOutsFromRows([
         {
-          created_at: "2026-11-23T10:00:00Z",
-          payload: {
-            contact_name: " Test Person ",
-            contact_e164: " +15551234567 ",
-            quote: " STOP ",
-            stopped_flows: ["Follow up", "  ", 12]
-          }
+          customer_e164: " +15551234567 ",
+          display_name: " Test Person ",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: " STOP "
         },
         {
-          created_at: "2026-11-23T11:00:00Z",
-          payload: { about_e164: "+15559876543" }
+          customer_e164: "+15559876543",
+          display_name: "   ",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "Please stop now."
         },
         {
-          created_at: 12345,
-          payload: { contact_e164: "+15550001111", quote: "STOP" }
+          customer_e164: "+15550001111",
+          display_name: null,
+          do_not_contact_at: 12345,
+          do_not_contact_quote: ""
         },
-        { created_at: "2026-11-23T12:00:00Z", payload: { contact_name: "No phone" } },
-        { created_at: "2026-11-23T12:00:00Z", payload: null },
+        { customer_e164: "   ", display_name: "No phone" },
+        { display_name: "No phone either" },
         null,
         "junk"
       ])
@@ -430,14 +457,13 @@ describe("contactOptOutsFromRows", () => {
         name: "Test Person",
         phone: "+15551234567",
         at: "2026-11-23T10:00:00Z",
-        quote: "STOP",
-        stoppedFlows: ["Follow up"]
+        quote: "STOP"
       },
       {
         name: "+15559876543",
         phone: "+15559876543",
         at: "2026-11-23T11:00:00Z",
-        quote: "STOP"
+        quote: "Please stop now."
       },
       {
         name: "+15550001111",
@@ -449,12 +475,789 @@ describe("contactOptOutsFromRows", () => {
     expect(contactOptOutsFromRows(null)).toEqual([]);
     expect(contactOptOutsFromRows({})).toEqual([]);
   });
+
+  it("(b) shows the contact's name for an opt-out from before #2319", () => {
+    // No notification row exists for this contact at all: #2319's dashboard
+    // notice (the first to carry contact_name) was never written for it.
+    // The name comes from the contact record, so the digest lists the name
+    // instead of the number alone.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15552223333",
+          display_name: "Pre-2319 Person",
+          do_not_contact_at: "2026-11-20T09:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Pre-2319 Person",
+        phone: "+15552223333",
+        at: "2026-11-20T09:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+  });
+
+  it("(c) counts a second STOP from the same contact once", () => {
+    // A second STOP re-flags the same contact row, so the query returns one
+    // row per contact; a repeated row here must still collapse to one entry,
+    // keeping the most recent flag time.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15554445555",
+          display_name: "Twice Stopper",
+          do_not_contact_at: "2026-11-23T12:00:00Z",
+          do_not_contact_quote: "STOP"
+        },
+        {
+          customer_e164: "+15554445555",
+          display_name: "Twice Stopper",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Twice Stopper",
+        phone: "+15554445555",
+        at: "2026-11-23T12:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+  });
+
+  it("carries trimmed, deduped aliases, and drops blank-only lists", () => {
+    // alias_e164s is matching-only data for attachStoppedFlows: a merged
+    // contact whose run context holds the alias still gets its Stopped list.
+    // Blank or whitespace entries carry no signal and must not produce an
+    // aliases key, so rows without real aliases keep their exact shape.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15551234567",
+          display_name: "Merged Person",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: "STOP",
+          alias_e164s: [" +15550001111 ", "+15550001111", " +15552223333 ", " ", "", 123, null]
+        },
+        {
+          customer_e164: "+15559876543",
+          display_name: "Blank Aliases",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "STOP",
+          alias_e164s: [" ", "", "   "]
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Merged Person",
+        phone: "+15551234567",
+        at: "2026-11-23T10:00:00Z",
+        quote: "STOP",
+        aliases: ["+15550001111", "+15552223333"]
+      },
+      {
+        name: "Blank Aliases",
+        phone: "+15559876543",
+        at: "2026-11-23T11:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+  });
 });
 
 describe("digest_builder windowLabel", () => {
   it("labels daily and weekly windows", () => {
     expect(windowLabel("daily")).toEqual({ title: "Daily summary", span: "the last 24 hours" });
     expect(windowLabel("weekly")).toEqual({ title: "Weekly summary", span: "the last 7 days" });
+  });
+});
+
+describe("attachStoppedFlows", () => {
+  const baseOptOut = {
+    name: "Test Person",
+    phone: "+15551234567",
+    at: "2026-11-23T10:00:00Z",
+    quote: "STOP"
+  };
+  const otherOptOut = {
+    name: "Other Person",
+    phone: "+15559876543",
+    at: "2026-11-23T11:00:00Z",
+    quote: "STOP"
+  };
+
+  function stoppedRun(overrides: Record<string, unknown> = {}) {
+    return {
+      context: { trigger: { from: "+15551234567" } },
+      created_at: "2026-11-23T10:05:00Z",
+      ai_flows: { name: "Follow up" },
+      ...overrides
+    };
+  }
+
+  it("attaches two flows to the contact that stopped them", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ ai_flows: { name: "Nurture" }, created_at: "2026-11-23T10:06:00Z" }),
+      stoppedRun({ ai_flows: { name: "Follow up" }, created_at: "2026-11-23T10:05:00Z" })
+    ]);
+    expect(out).toEqual([{ ...baseOptOut, stoppedFlows: ["Nurture", "Follow up"] }]);
+  });
+
+  it("leaves a contact with no in-flight runs without a Stopped line", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: { trigger: { from: "+15559999999" } } })
+    ]);
+    expect(out).toEqual([baseOptOut]);
+    expect("stoppedFlows" in out[0]).toBe(false);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts: out }
+    });
+    expect(model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines).toEqual([
+      'Test Person (+15551234567) texted "STOP"'
+    ]);
+  });
+
+  it("lists the same flow once when two runs of it were stopped", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ created_at: "2026-11-23T10:06:00Z" }),
+      stoppedRun({ created_at: "2026-11-23T10:05:00Z" })
+    ]);
+    expect(out).toEqual([{ ...baseOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("matches the contact phone in each of the four context fields", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: { trigger: { from: "+15551234567" } }, ai_flows: { name: "Trigger flow" } }),
+      stoppedRun({ context: { vars: { lead_phone: "+15551234567" } }, ai_flows: { name: "Vars flow" } }),
+      stoppedRun({ context: { waiting_reply: { from: "+15551234567" } }, ai_flows: { name: "Reply flow" } }),
+      stoppedRun({ context: { waiting_call: { to: "+15551234567" } }, ai_flows: { name: "Call flow" } })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["Trigger flow", "Vars flow", "Reply flow", "Call flow"]);
+  });
+
+  it("falls back to AiFlow when the run carries no flow name", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ ai_flows: null }),
+      stoppedRun({ ai_flows: [] }),
+      stoppedRun({ ai_flows: {} }),
+      stoppedRun({ ai_flows: "Follow up" }),
+      stoppedRun({ ai_flows: { name: "   " } }),
+      stoppedRun({ ai_flows: [{ name: "Array flow" }] })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["AiFlow", "Array flow"]);
+  });
+
+  it("ignores runs with no phone and rows that are not objects", () => {
+    const out = attachStoppedFlows([baseOptOut], [
+      stoppedRun({ context: null }),
+      stoppedRun({ context: "junk" }),
+      stoppedRun({ context: { trigger: "x" } }),
+      stoppedRun({ context: { trigger: { from: 12345 } } }),
+      stoppedRun({ context: { trigger: {} } }),
+      null,
+      "junk",
+      { context: { trigger: { from: "   " } }, ai_flows: { name: "Blank" } }
+    ]);
+    expect(out).toEqual([baseOptOut]);
+  });
+
+  it("returns the opt-outs unchanged when there are no runs", () => {
+    expect(attachStoppedFlows([baseOptOut], [])).toEqual([baseOptOut]);
+    expect(attachStoppedFlows([baseOptOut], null)).toEqual([baseOptOut]);
+    expect(attachStoppedFlows([baseOptOut], "junk")).toEqual([baseOptOut]);
+  });
+
+  it("attaches each contact only its own flows", () => {
+    const out = attachStoppedFlows([baseOptOut, otherOptOut], [
+      stoppedRun({ ai_flows: { name: "Follow up" } }),
+      stoppedRun({
+        context: { trigger: { from: "+15559876543" } },
+        ai_flows: { name: "Other flow" }
+      })
+    ]);
+    expect(out).toEqual([
+      { ...baseOptOut, stoppedFlows: ["Follow up"] },
+      { ...otherOptOut, stoppedFlows: ["Other flow"] }
+    ]);
+  });
+
+  it("renders the Stopped list end to end", () => {
+    const contactOptOuts = attachStoppedFlows(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15551234567",
+          display_name: "Test Person",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ]),
+      [
+        stoppedRun({ ai_flows: { name: "Follow up" } }),
+        stoppedRun({
+          ai_flows: { name: "Nurture" },
+          context: { vars: { lead_phone: " +15551234567 " } }
+        })
+      ]
+    );
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    expect(model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines).toEqual([
+      'Test Person (+15551234567) texted "STOP". Stopped: Follow up, Nurture'
+    ]);
+  });
+
+  it("attaches a run whose context holds the alias, not the primary", () => {
+    // A merged contact whose run context holds the alias gets a named
+    // opt-out line but no Stopped list unless the alias matches too.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Alias flow"] }]);
+  });
+
+  it("still attaches on the primary when aliases are present", () => {
+    // Pin: adding aliases must not change primary matching.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [stoppedRun()]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("never attaches contact A's alias to contact B", () => {
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut, otherOptOut], [
+      stoppedRun({
+        context: { trigger: { from: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    expect(out).toEqual([
+      { ...aliasedOptOut, stoppedFlows: ["Alias flow"] },
+      otherOptOut
+    ]);
+    expect("stoppedFlows" in out[1]).toBe(false);
+  });
+
+  it("lists the same flow once when it matches through primary and alias", () => {
+    // The same flow stopped two runs of the contact, one holding the
+    // primary, one holding the alias: one entry, newest first.
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({ ai_flows: { name: "Follow up" } }),
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Follow up" }
+      })
+    ]);
+    expect(out).toEqual([{ ...aliasedOptOut, stoppedFlows: ["Follow up"] }]);
+  });
+
+  it("ignores blank or whitespace aliases when matching", () => {
+    // Blank alias entries carry no signal; they must not break matching on
+    // the real alias or the primary.
+    const aliasedOptOut = { ...baseOptOut, aliases: [" ", "", "+15550001111"] };
+    const out = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { trigger: { from: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      }),
+      stoppedRun({ ai_flows: { name: "Primary flow" } })
+    ]);
+    expect(out[0].stoppedFlows).toEqual(["Alias flow", "Primary flow"]);
+  });
+
+  it("never displays aliases in the rendered line", () => {
+    const aliasedOptOut = { ...baseOptOut, aliases: ["+15550001111"] };
+    const contactOptOuts = attachStoppedFlows([aliasedOptOut], [
+      stoppedRun({
+        context: { vars: { lead_phone: "+15550001111" } },
+        ai_flows: { name: "Alias flow" }
+      })
+    ]);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    const lines = model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines;
+    expect(lines).toEqual(['Test Person (+15551234567) texted "STOP". Stopped: Alias flow']);
+    expect(lines?.join(" ")).not.toContain("+15550001111");
+  });
+});
+
+describe("loadStoppedRuns", () => {
+  const BUSINESS = "biz-1";
+  const SINCE = "2026-11-23T00:00:00Z";
+  const TARGET_PHONE = "+15551234567";
+
+  type CanceledRunRow = {
+    id: string;
+    business_id: string;
+    status: string;
+    context: {
+      canceled: { by: string; at: string };
+      trigger?: { from: string };
+      vars?: { lead_phone: string };
+    };
+    created_at: string;
+    ai_flows: { name: string } | null;
+  };
+
+  function canceledRun(opts: {
+    id?: string;
+    businessId?: string;
+    phone?: string;
+    flowName?: string;
+    createdAt?: string;
+    cancelAt?: string;
+  } = {}): CanceledRunRow {
+    return {
+      id: opts.id ?? "run-001",
+      business_id: opts.businessId ?? BUSINESS,
+      status: "canceled",
+      context: {
+        canceled: { by: "do_not_contact", at: opts.cancelAt ?? "2026-11-23T10:00:00Z" },
+        trigger: { from: opts.phone ?? TARGET_PHONE }
+      },
+      created_at: opts.createdAt ?? "2026-11-23T09:00:00Z",
+      ai_flows: { name: opts.flowName ?? "Follow up" }
+    };
+  }
+
+  /**
+   * Minimal in-memory PostgREST stand-in: applies the loader's filters in
+   * order, then its orders, then the requested range, so the tests measure
+   * the loader's query shape (tenant scope, window, cancel-time order
+   * with the id tie-break) instead of reimplementing it. Every call is
+   * recorded so the tests can pin the query itself.
+   */
+  type FakeCall = {
+    table: string;
+    select: string;
+    filters: Array<{ op: "eq" | "gte"; column: string; value: string }>;
+    orders: Array<{ column: string; ascending: boolean }>;
+    range: [number, number];
+  };
+
+  function fakeColumnValue(row: CanceledRunRow, column: string): string {
+    const parts = column.split(/->>?/);
+    let cur: unknown = row;
+    for (const part of parts) {
+      if (!cur || typeof cur !== "object") return "";
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return typeof cur === "string" ? cur : "";
+  }
+
+  class FakeCanceledRunsTable {
+    private readonly client: FakeCanceledRunsClient;
+    private readonly table: string;
+
+    constructor(client: FakeCanceledRunsClient, table: string) {
+      this.client = client;
+      this.table = table;
+    }
+
+    select(columns: string): FakeCanceledRunsQuery {
+      const query = new FakeCanceledRunsQuery(this.client, this.table);
+      return query.select(columns);
+    }
+  }
+
+  class FakeCanceledRunsQuery {
+    private readonly client: FakeCanceledRunsClient;
+    private readonly table: string;
+    private selectCols = "";
+    private filters: FakeCall["filters"] = [];
+    private orders: FakeCall["orders"] = [];
+
+    constructor(client: FakeCanceledRunsClient, table: string) {
+      this.client = client;
+      this.table = table;
+    }
+
+    select(columns: string): this {
+      this.selectCols = columns;
+      return this;
+    }
+
+    eq(column: string, value: string): this {
+      this.filters.push({ op: "eq", column, value });
+      return this;
+    }
+
+    gte(column: string, value: string): this {
+      this.filters.push({ op: "gte", column, value });
+      return this;
+    }
+
+    order(column: string, opts: { ascending: boolean }): this {
+      this.orders.push({ column, ascending: opts.ascending });
+      return this;
+    }
+
+    async range(from: number, to: number): Promise<{
+      data: unknown;
+      error: { message: string } | null;
+    }> {
+      const pageIndex = this.client.calls.length;
+      this.client.calls.push({
+        table: this.table,
+        select: this.selectCols,
+        filters: this.filters,
+        orders: this.orders,
+        range: [from, to]
+      });
+      if (this.client.errorOnPage === pageIndex) {
+        return { data: null, error: { message: "boom" } };
+      }
+      if (this.client.nonArrayOnPage === pageIndex) {
+        return { data: null, error: null };
+      }
+      const kept = this.client.rows.filter((row) =>
+        this.filters.every(({ op, column, value }) => {
+          const actual = fakeColumnValue(row, column);
+          return op === "eq" ? actual === value : actual >= value;
+        })
+      );
+      const sorted = [...kept].sort((a, b) => {
+        for (const { column, ascending } of this.orders) {
+          const av = fakeColumnValue(a, column);
+          const bv = fakeColumnValue(b, column);
+          if (av === bv) continue;
+          return ascending ? (av < bv ? -1 : 1) : av < bv ? 1 : -1;
+        }
+        return 0;
+      });
+      return { data: sorted.slice(from, to + 1), error: null };
+    }
+  }
+
+  class FakeCanceledRunsClient {
+    readonly rows: CanceledRunRow[];
+    readonly calls: FakeCall[] = [];
+    errorOnPage?: number;
+    nonArrayOnPage?: number;
+
+    constructor(rows: CanceledRunRow[]) {
+      this.rows = rows;
+    }
+
+    from(table: string): FakeCanceledRunsTable {
+      return new FakeCanceledRunsTable(this, table);
+    }
+  }
+
+  function targetOptOut() {
+    return {
+      name: "Test Person",
+      phone: TARGET_PHONE,
+      at: "2026-11-23T10:00:00Z",
+      quote: "STOP"
+    };
+  }
+
+  it("pins the paging defaults: 100-row pages, 1000-row ceiling", () => {
+    expect(STOPPED_RUNS_PAGE_SIZE).toBe(100);
+    expect(STOPPED_RUNS_CEILING).toBe(1000);
+  });
+
+  it("keeps a created-before-the-window flow canceled inside it, past 100 newer-created runs", async () => {
+    // The regression: the old read ordered by created_at desc with
+    // .limit(100), so this target (created 10 days ago, canceled 1h ago)
+    // sorted last and dropped first. Cancel-time order keeps it.
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 100 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(101);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toContain("Target flow");
+    // The query itself: tenant scope, window on the cancel time, cancel
+    // time desc with the id tie-break, and id in the select.
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[0].table).toBe("ai_flow_runs");
+    expect(client.calls[0].select).toContain("id");
+    expect(client.calls[0].filters).toContainEqual({ op: "eq", column: "business_id", value: BUSINESS });
+    expect(client.calls[0].filters).toContainEqual({ op: "eq", column: "status", value: "canceled" });
+    expect(client.calls[0].filters).toContainEqual({
+      op: "eq",
+      column: "context->canceled->>by",
+      value: "do_not_contact"
+    });
+    expect(client.calls[0].filters).toContainEqual({
+      op: "gte",
+      column: "context->canceled->>at",
+      value: SINCE
+    });
+    expect(client.calls[0].orders).toEqual([
+      { column: "context->canceled->>at", ascending: false },
+      { column: "id", ascending: false }
+    ]);
+    expect(client.calls[0].range).toEqual([0, 99]);
+    expect(client.calls[1].range).toEqual([100, 199]);
+  });
+
+  it("keeps the same flow at exactly 100 in-window cancels", async () => {
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 99 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(100);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toContain("Target flow");
+  });
+
+  it("never skips or repeats rows tied on cancel time across a page boundary", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({
+        id: `run-${String(i + 1).padStart(3, "0")}`,
+        flowName: `Flow ${i + 1}`,
+        cancelAt: "2026-11-23T10:00:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 3 });
+    expect(incomplete).toBe(false);
+    expect((runs as CanceledRunRow[]).map((r) => r.id)).toEqual([
+      "run-007",
+      "run-006",
+      "run-005",
+      "run-004",
+      "run-003",
+      "run-002",
+      "run-001"
+    ]);
+  });
+
+  it("keeps the created-before, canceled-inside shape in the weekly 7d window", async () => {
+    const since = "2026-11-16T00:00:00Z";
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Weekly flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-21T10:00:00Z"
+    });
+    const tooOld = canceledRun({
+      id: "run-old",
+      flowName: "Old flow",
+      createdAt: "2026-11-10T09:00:00Z",
+      cancelAt: "2026-11-15T10:00:00Z"
+    });
+    const client = new FakeCanceledRunsClient([target, tooOld]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, since);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(1);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toEqual(["Weekly flow"]);
+  });
+
+  it("never lets another tenant's cancels attach or crowd out this tenant", async () => {
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 100 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        businessId: "biz-2",
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(1);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toEqual(["Target flow"]);
+  });
+
+  it("leaves a contact with no in-window cancels without a Stopped line", async () => {
+    const client = new FakeCanceledRunsClient([
+      canceledRun({ id: "run-other", phone: "+15559876543", flowName: "Other flow" })
+    ]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out).toEqual([targetOptOut()]);
+    expect("stoppedFlows" in out[0]).toBe(false);
+  });
+
+  it("marks the Stopped list incomplete when the ceiling is hit", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+    const out = attachStoppedFlows([targetOptOut()], runs, { incomplete });
+    expect(out[0].stoppedFlowsIncomplete).toBe(true);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts: out }
+    });
+    const lines = model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines;
+    expect(lines?.[0]).toContain("(incomplete list)");
+  });
+
+  it("does not mark incomplete when the load ends exactly at the ceiling", async () => {
+    const rows = Array.from({ length: 5 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(false);
+    const out = attachStoppedFlows([targetOptOut()], runs, { incomplete });
+    expect("stoppedFlowsIncomplete" in out[0]).toBe(false);
+  });
+
+  it("truncates to the ceiling when a page overshoots it", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 3,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
+  it("throws when a page read fails, so the digest sends without Stopped lines", async () => {
+    const client = new FakeCanceledRunsClient([
+      canceledRun({ id: "run-001" }),
+      canceledRun({ id: "run-002" }),
+      canceledRun({ id: "run-003" })
+    ]);
+    client.errorOnPage = 1;
+    await expect(
+      loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 2 })
+    ).rejects.toThrow("boom");
+  });
+
+  it("throws when the first page read fails", async () => {
+    const client = new FakeCanceledRunsClient([canceledRun({ id: "run-001" })]);
+    client.errorOnPage = 0;
+    await expect(loadStoppedRuns(client, BUSINESS, SINCE)).rejects.toThrow("boom");
+  });
+
+  it("throws when the ceiling peek read fails", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    client.errorOnPage = 2;
+    await expect(
+      loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 3, ceiling: 5 })
+    ).rejects.toThrow("boom");
+  });
+
+  it("marks incomplete when a page overshoots the ceiling and the peek is empty", async () => {
+    // 6 rows, pageSize 3, ceiling 5: pages of 3 and 3 push runs to 6, the
+    // peek past the ceiling finds nothing, but the 6th loaded row is
+    // itself proof the list is partial, so the truncate must not be silent.
+    const rows = Array.from({ length: 6 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 3,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
+  it("marks incomplete when a short last page overshoots the ceiling", async () => {
+    // 7 rows in one short page of 10, ceiling 5: the loop breaks on the
+    // short page before any ceiling check, so the truncate after the loop
+    // must still mark the list incomplete.
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 10,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
+  it("does not mark incomplete when the peek past the ceiling is empty", async () => {
+    const rows = Array.from({ length: 4 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 4
+    });
+    expect(runs).toHaveLength(4);
+    expect(incomplete).toBe(false);
+  });
+
+  it("treats a non-array page as an empty page", async () => {
+    const client = new FakeCanceledRunsClient([canceledRun({ id: "run-001" })]);
+    client.nonArrayOnPage = 0;
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(runs).toEqual([]);
+    expect(incomplete).toBe(false);
   });
 });
 

@@ -51,10 +51,14 @@ export type DigestOutreachOptOut = {
 };
 
 /**
- * A contact who opted out (STOP) during the window, read from the
- * do_not_contact dashboard notice rows. Distinct from
- * {@link DigestOutreachOptOut}: that is a prospect unsubscribing from
- * outreach email, this is a customer texting STOP to the business number.
+ * A contact who opted out (STOP) during the window, read from the contacts
+ * do_not_contact flag itself. Distinct from {@link DigestOutreachOptOut}:
+ * that is a prospect unsubscribing from outreach email, this is a customer
+ * texting STOP to the business number. The flag is the source of truth: a
+ * dashboard notice is only a delivery receipt, so an opt-out whose owner
+ * has dashboard alerts or the system category off, or whose notice predates
+ * #2319 (no stored contact name), still lists here, with the name from the
+ * contact record.
  */
 export type DigestContactOptOut = {
   /** Display name, falling back to the phone when the row carries none. */
@@ -63,8 +67,20 @@ export type DigestContactOptOut = {
   at: string;
   /** The opt-out keyword as texted, defaulting to "STOP". */
   quote?: string;
+  /**
+   * Merged-contact alias numbers, when any. Matching only, never displayed:
+   * attachStoppedFlows matches a run whose context holds any of these, and
+   * the renderer prints opt.phone only.
+   */
+  aliases?: string[];
   /** Follow-up flows the opt-out stopped, when any. */
   stoppedFlows?: string[];
+  /**
+   * Set when the stopped-flows load hit its safety ceiling, so the list
+   * may be partial; the renderer appends an "(incomplete list)" note to
+   * the Stopped line.
+   */
+  stoppedFlowsIncomplete?: boolean;
 };
 
 export type DigestActivity = {
@@ -487,49 +503,57 @@ export function outreachOptOutsFromRows(rows: unknown): DigestOutreachOptOut[] {
   return out;
 }
 
-/** do_not_contact dashboard notice rows, dropping anything without a phone. */
+/**
+ * contacts rows flagged do_not_contact, dropping anything without a phone.
+ * One entry per phone: a second STOP re-flags the same contact row, so the
+ * query returns one row per contact; dedupe here anyway so a repeated row
+ * can never double-count. The name comes from the contact record, falling
+ * back to the phone; the quote is the stored opt-out excerpt, defaulting to
+ * "STOP". The flag carries no stopped-flows list; attachStoppedFlows adds
+ * one from the canceled runs.
+ */
 export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
   if (!Array.isArray(rows)) return [];
   const out: DigestContactOptOut[] = [];
+  const seen = new Set<string>();
   for (const row of rows) {
     if (!row || typeof row !== "object") continue;
-    const record = row as { created_at?: unknown; payload?: unknown };
-    const payload =
-      record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
-        ? (record.payload as {
-            contact_name?: unknown;
-            contact_e164?: unknown;
-            about_e164?: unknown;
-            quote?: unknown;
-            stopped_flows?: unknown;
-          })
-        : {};
+    const record = row as {
+      customer_e164?: unknown;
+      alias_e164s?: unknown;
+      display_name?: unknown;
+      do_not_contact_at?: unknown;
+      do_not_contact_quote?: unknown;
+    };
     const phone =
-      typeof payload.contact_e164 === "string" && payload.contact_e164.trim()
-        ? payload.contact_e164.trim()
-        : typeof payload.about_e164 === "string"
-          ? payload.about_e164.trim()
-          : "";
+      typeof record.customer_e164 === "string" ? record.customer_e164.trim() : "";
     if (!phone) continue;
+    if (seen.has(phone)) continue;
+    seen.add(phone);
     const name =
-      typeof payload.contact_name === "string" && payload.contact_name.trim()
-        ? payload.contact_name.trim()
+      typeof record.display_name === "string" && record.display_name.trim()
+        ? record.display_name.trim()
         : phone;
-    const at = typeof record.created_at === "string" ? record.created_at : "";
+    const at = typeof record.do_not_contact_at === "string" ? record.do_not_contact_at : "";
     const quote =
-      typeof payload.quote === "string" && payload.quote.trim() ? payload.quote.trim() : "STOP";
-    const stoppedFlows = Array.isArray(payload.stopped_flows)
-      ? payload.stopped_flows
-          .filter((f): f is string => typeof f === "string" && f.trim() !== "")
-          .map((f) => f.trim())
-      : [];
-    out.push({
-      name,
-      phone,
-      at,
-      quote,
-      ...(stoppedFlows.length > 0 ? { stoppedFlows } : {})
-    });
+      typeof record.do_not_contact_quote === "string" &&
+      record.do_not_contact_quote.trim()
+        ? record.do_not_contact_quote.trim()
+        : "STOP";
+    // Aliases ride along for matching only: a merged contact whose run
+    // context holds the alias still gets its Stopped list. Trimmed, blank
+    // entries dropped, deduped; a row with no real alias keeps its exact
+    // shape, with no aliases key.
+    const aliases: string[] = [];
+    if (Array.isArray(record.alias_e164s)) {
+      for (const alias of record.alias_e164s) {
+        if (typeof alias !== "string") continue;
+        const trimmed = alias.trim();
+        if (!trimmed || aliases.includes(trimmed)) continue;
+        aliases.push(trimmed);
+      }
+    }
+    out.push(aliases.length > 0 ? { name, phone, at, quote, aliases } : { name, phone, at, quote });
   }
   return out;
 }
@@ -538,6 +562,191 @@ export function windowLabel(window: DigestWindow): { title: string; span: string
   return window === "weekly"
     ? { title: "Weekly summary", span: "the last 7 days" }
     : { title: "Daily summary", span: "the last 24 hours" };
+}
+
+/**
+ * Where a canceled run's context carries the contact phone: the trigger
+ * sender, the lead phone var, the number a reply is awaited from, and the
+ * number a call is awaited to. ai_flow_runs has no direct contact key (the
+ * columns are flow_id, business_id, status, context and run bookkeeping),
+ * so the normalized E.164 is the join key.
+ */
+const STOPPED_RUN_PHONE_PATHS: Array<readonly [string, string]> = [
+  ["trigger", "from"],
+  ["vars", "lead_phone"],
+  ["waiting_reply", "from"],
+  ["waiting_call", "to"]
+];
+
+function stoppedRunPhones(context: unknown): string[] {
+  if (!context || typeof context !== "object") return [];
+  const record = context as Record<string, unknown>;
+  const out: string[] = [];
+  for (const [section, field] of STOPPED_RUN_PHONE_PATHS) {
+    const part = record[section];
+    if (!part || typeof part !== "object") continue;
+    const value = (part as Record<string, unknown>)[field];
+    if (typeof value === "string" && value.trim()) out.push(value.trim());
+  }
+  return out;
+}
+
+function stoppedRunFlowName(run: { ai_flows?: unknown }): string {
+  const flow = Array.isArray(run.ai_flows) ? run.ai_flows[0] : run.ai_flows;
+  if (!flow || typeof flow !== "object") return "AiFlow";
+  const name = (flow as { name?: unknown }).name;
+  return typeof name === "string" && name.trim() ? name.trim() : "AiFlow";
+}
+
+/**
+ * Paging for the stopped-flows load. The Deno shell
+ * (../notifications-digest/index.ts) calls this; it lives here against a
+ * structural client type so the unit suite can drive it with an in-memory
+ * PostgREST stand-in, because the Deno file cannot be imported in vitest.
+ *
+ * The old read ordered by created_at desc with .limit(100), so a long
+ * nurture run created before the window and canceled inside it sorted last
+ * and dropped first. This orders by the cancel time desc with the id
+ * tie-break, so paging never skips or repeats a row at a page boundary,
+ * and pages until exhausted. The ceiling is a safety valve, never silent:
+ * hitting it returns incomplete: true, and the caller logs it and shows
+ * it on the Stopped lines.
+ */
+export const STOPPED_RUNS_PAGE_SIZE = 100;
+export const STOPPED_RUNS_CEILING = 1000;
+
+/**
+ * The supabase-js chain loadStoppedRuns needs, structurally typed so this
+ * module stays dependency-free (no supabase-js import) and unit testable.
+ * Two stages, matching the real client: .from() returns a table builder
+ * with only .select(), and .select() returns the filter builder carrying
+ * the eq/gte/order/range chain.
+ */
+export type StoppedRunsTable = {
+  select: (columns: string) => StoppedRunsQuery;
+};
+
+export type StoppedRunsQuery = {
+  eq: (column: string, value: string) => StoppedRunsQuery;
+  gte: (column: string, value: string) => StoppedRunsQuery;
+  order: (column: string, options: { ascending: boolean }) => StoppedRunsQuery;
+  range: (from: number, to: number) => PromiseLike<{
+    data: unknown;
+    error: { message: string } | null;
+  }>;
+};
+
+export type StoppedRunsClient = {
+  from: (table: string) => StoppedRunsTable;
+};
+
+export async function loadStoppedRuns(
+  client: StoppedRunsClient,
+  businessId: string,
+  sinceIso: string,
+  opts?: { pageSize?: number; ceiling?: number }
+): Promise<{ runs: unknown[]; incomplete: boolean }> {
+  const pageSize = opts?.pageSize ?? STOPPED_RUNS_PAGE_SIZE;
+  const ceiling = opts?.ceiling ?? STOPPED_RUNS_CEILING;
+  const fetchPage = (offset: number) =>
+    client
+      .from("ai_flow_runs")
+      .select("id, context, created_at, ai_flows(name)")
+      .eq("business_id", businessId)
+      .eq("status", "canceled")
+      .eq("context->canceled->>by", "do_not_contact")
+      .gte("context->canceled->>at", sinceIso)
+      .order("context->canceled->>at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+  const runs: unknown[] = [];
+  let incomplete = false;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await fetchPage(offset);
+    if (error) throw new Error(error.message);
+    const batch = Array.isArray(data) ? data : [];
+    runs.push(...batch);
+    if (batch.length < pageSize) break;
+    if (runs.length >= ceiling) {
+      // Full page at the ceiling: peek once to learn whether more rows
+      // exist, so ending exactly at the ceiling is not misreported.
+      const next = await fetchPage(offset + pageSize);
+      if (next.error) throw new Error(next.error.message);
+      if (Array.isArray(next.data) && next.data.length > 0) incomplete = true;
+      break;
+    }
+  }
+  if (runs.length > ceiling) {
+    // More rows were loaded than the ceiling allows: those extra rows are
+    // themselves proof the list is partial, even when the peek came back
+    // empty or the last page was short and broke the loop before any
+    // ceiling check. Truncating without this note would silently drop
+    // runs (Bugbot thread on the r4 head).
+    runs.length = ceiling;
+    incomplete = true;
+  }
+  return { runs, incomplete };
+}
+
+/**
+ * Attach the stopped-flow names to parsed contact opt-outs, from the
+ * ai_flow_runs rows canceled by do_not_contact. Runs arrive newest first
+ * and the names keep that order, deduped, so the same flow stopped twice
+ * lists once. A run with no flow name lists as "AiFlow", the same fallback
+ * the AiFlow recap uses. Contacts with no matching run are returned
+ * unchanged, with no stoppedFlows key, so the renderer shows no Stopped
+ * line for them. A run matches a contact through its primary number or
+ * any of its aliases (see DigestContactOptOut.aliases); the alias set is
+ * per contact, so one contact's alias can never attach a run to another.
+ * When opts.incomplete is set (the load hit its safety ceiling), every
+ * opt-out that gains a Stopped list also gains stoppedFlowsIncomplete, so
+ * the renderer can say the list may be partial.
+ */
+export function attachStoppedFlows(
+  optOuts: DigestContactOptOut[],
+  runs: unknown,
+  opts?: { incomplete?: boolean }
+): DigestContactOptOut[] {
+  if (!Array.isArray(runs) || runs.length === 0) return optOuts;
+  const byPhone = new Map<string, string[]>();
+  // First run index per flow name, so a contact matched through several
+  // keys (primary plus aliases) still lists flows newest first.
+  const firstSeen = new Map<string, number>();
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (!run || typeof run !== "object") continue;
+    const record = run as { context?: unknown; ai_flows?: unknown };
+    const name = stoppedRunFlowName(record);
+    if (!firstSeen.has(name)) firstSeen.set(name, i);
+    for (const phone of stoppedRunPhones(record.context)) {
+      const list = byPhone.get(phone) ?? [];
+      if (!list.includes(name)) list.push(name);
+      byPhone.set(phone, list);
+    }
+  }
+  return optOuts.map((opt) => {
+    // A run attaches when any of its four context phones equals the
+    // contact's primary or one of its aliases. The key set is per contact,
+    // so contact A's alias can never attach a run to contact B. Blank
+    // alias entries match nothing (stoppedRunPhones drops blanks).
+    const flows: string[] = [];
+    for (const key of [opt.phone, ...(opt.aliases ?? [])]) {
+      const names = byPhone.get(key);
+      if (!names) continue;
+      for (const name of names) {
+        if (!flows.includes(name)) flows.push(name);
+      }
+    }
+    if (flows.length === 0) return opt;
+    // Every name in flows came from byPhone, so it is in firstSeen: the
+    // non-null assertions hold by construction.
+    flows.sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
+    return {
+      ...opt,
+      stoppedFlows: flows,
+      ...(opts?.incomplete ? { stoppedFlowsIncomplete: true } : {})
+    };
+  });
 }
 
 export function buildDigestEmailModel(opts: {
@@ -606,7 +815,7 @@ export function buildDigestEmailModel(opts: {
       const base = `${who} texted "${opt.quote ?? "STOP"}"`;
       const stopped =
         opt.stoppedFlows && opt.stoppedFlows.length > 0
-          ? `. Stopped: ${opt.stoppedFlows.join(", ")}`
+          ? `. Stopped: ${opt.stoppedFlows.join(", ")}${opt.stoppedFlowsIncomplete ? " (incomplete list)" : ""}`
           : "";
       return base + stopped;
     });
