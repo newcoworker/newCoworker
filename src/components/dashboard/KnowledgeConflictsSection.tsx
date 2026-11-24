@@ -16,7 +16,21 @@ import {
   type KnowledgeConflictView
 } from "./KnowledgeConflictCard";
 
-export async function KnowledgeConflictsSection({ businessId }: { businessId: string }) {
+export async function KnowledgeConflictsSection({
+  businessId,
+  isOwner
+}: {
+  businessId: string;
+  /**
+   * Whether the viewer is the business owner (an admin viewing as the
+   * owner counts). The confirm API is owner-only, so a manager or
+   * staff viewer must not see the question and a Confirm button that
+   * can only fail with FORBIDDEN. Required, so no caller can forget
+   * it and fail open.
+   */
+  isOwner: boolean;
+}) {
+  if (!isOwner) return null;
   const t = await getTranslations("dashboard.home.knowledgeConflict");
   let rows: Awaited<ReturnType<typeof listOpenConflicts>> = [];
   try {

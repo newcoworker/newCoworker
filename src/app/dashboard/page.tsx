@@ -165,6 +165,15 @@ export default async function DashboardPage() {
         }
       : undefined;
 
+  // The knowledge-conflict confirm API is owner-only, so the section
+  // renders only for the owner. ownerEmail already accounts for admin
+  // view-as (the impersonated tenant's owner email), so an admin
+  // viewing as the owner sees it, like every other owner write.
+  const isOwner =
+    business !== null &&
+    business.owner_email !== null &&
+    business.owner_email.toLowerCase() === ownerEmail.toLowerCase();
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
@@ -195,7 +204,7 @@ export default async function DashboardPage() {
             </Card>
           )}
 
-          <KnowledgeConflictsSection businessId={business.id} />
+          <KnowledgeConflictsSection businessId={business.id} isOwner={isOwner} />
 
           {showProvisioningWidget && (
             <CoworkerProvisioningProgress
