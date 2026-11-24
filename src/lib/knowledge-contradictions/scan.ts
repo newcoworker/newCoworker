@@ -114,9 +114,10 @@ const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
 
 /**
  * Whether an open, never-alerted row still needs an alert attempt.
- * Pure, so tests can pin the boundary without a scan.
+ * Pure, so tests can pin the boundary without a scan. The only caller
+ * is the sweep's retry branch, which runs only for rows whose alert
+ * never landed, so alerted_at is always null here.
  *
- *   - alerted_at set: done, never again.
  *   - dispatched_at set, alerted_at null: the dispatch landed and
  *     only the stamp failed, so the scan retries ONLY the stamp. No
  *     message is sent on that path, so the re-dispatch cap does not
@@ -128,7 +129,6 @@ function shouldRetryAlert(
   row: Pick<KnowledgeConflictRow, "alerted_at" | "dispatched_at" | "detected_at">,
   now: Date
 ): boolean {
-  if (row.alerted_at !== null) return false;
   if (row.dispatched_at != null) return true;
   const detectedMs = Date.parse(row.detected_at);
   // An undated row cannot be shown stale, so it retries: real rows
