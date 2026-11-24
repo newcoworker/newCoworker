@@ -52,7 +52,7 @@ export function squareOAuthFailureMessage(input: {
   const error = input.error;
   if (error instanceof SquareOAuthError) {
     if (error.code === "invalid_client" || hasEntryCode(error, "invalid_client")) {
-      return "Square rejected the app credentials - check the Square app settings and try again";
+      return "There is a problem on our side with Square - please try again later or contact support";
     }
     if (error.code === "no_location") {
       return "Square has no active location to take payments";

@@ -64,6 +64,29 @@ describe("parseSquareErrorEntries", () => {
     ]);
   });
 
+  it("maps the live {message, type} body to a safe entry", () => {
+    expect(
+      parseSquareErrorEntries({ message: "Not Authorized", type: "service.not_authorized" })
+    ).toEqual([{ code: "service.not_authorized", detail: "Not Authorized" }]);
+    expect(parseSquareErrorEntries({ type: "service.not_authorized" })).toEqual([
+      { code: "service.not_authorized" }
+    ]);
+    expect(parseSquareErrorEntries({ message: "Not Authorized" })).toEqual([]);
+  });
+
+  it("drops secret-bearing keys from the live {message, type} body", () => {
+    const entries = parseSquareErrorEntries({
+      message: "Not Authorized",
+      type: "service.not_authorized",
+      access_token: "EAAA-secret-access-token",
+      client_secret: "sq0csp-secret",
+      code: "auth-code-secret"
+    });
+    expect(entries).toEqual([{ code: "service.not_authorized", detail: "Not Authorized" }]);
+    expect(JSON.stringify(entries)).not.toContain("secret");
+    expect(JSON.stringify(entries)).not.toContain("EAAA");
+  });
+
   it("returns [] when the body has no errors and no error field", () => {
     expect(parseSquareErrorEntries({ message: "down" })).toEqual([]);
     expect(parseSquareErrorEntries({})).toEqual([]);
@@ -144,6 +167,33 @@ describe("square token exchange carries the Square error body", () => {
     ]);
   });
 
+  it("maps a 401 from the live {message, type} body to invalid_client on exchange", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(401, { message: "Not Authorized", type: "service.not_authorized" })
+    );
+    const err = await exchangeSquareAuthCode("code", "production", fetchImpl).catch((e) => e);
+    expect(err).toBeInstanceOf(SquareOAuthError);
+    expect(err.code).toBe("invalid_client");
+    expect(err.status).toBe(401);
+    expect(err.message).toBe("Not Authorized");
+    expect(err.squareErrors).toEqual([
+      { code: "service.not_authorized", detail: "Not Authorized" }
+    ]);
+  });
+
+  it("maps a 401 from the live {message, type} body to invalid_client on refresh", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(401, { message: "Not Authorized", type: "service.not_authorized" })
+    );
+    const err = await refreshSquareToken("old", "production", fetchImpl).catch((e) => e);
+    expect(err).toBeInstanceOf(SquareOAuthError);
+    expect(err.code).toBe("invalid_client");
+    expect(err.status).toBe(401);
+    expect(err.squareErrors).toEqual([
+      { code: "service.not_authorized", detail: "Not Authorized" }
+    ]);
+  });
+
   it("attaches the full errors[] body on a 401", async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse(401, {
@@ -158,7 +208,7 @@ describe("square token exchange carries the Square error body", () => {
       })
     );
     const err = await exchangeSquareAuthCode("code", "production", fetchImpl).catch((e) => e);
-    expect(err.code).toBe("invalid_grant");
+    expect(err.code).toBe("invalid_client");
     expect(err.squareErrors).toEqual([
       {
         code: "UNAUTHORIZED",

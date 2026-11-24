@@ -37,20 +37,29 @@ describe("squareOAuthFailureMessage", () => {
     );
   });
 
-  it("says Square rejected the app credentials for invalid_client", () => {
+  it("says the problem is on our side for invalid_client", () => {
     const byCode = new SquareOAuthError(
       "invalid_client",
       "Square rejected the app credentials",
       401
     );
     expect(squareOAuthFailureMessage({ error: byCode })).toBe(
-      "Square rejected the app credentials - check the Square app settings and try again"
+      "There is a problem on our side with Square - please try again later or contact support"
     );
     const byEntry = new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
       { code: "invalid_client" }
     ]);
     expect(squareOAuthFailureMessage({ error: byEntry })).toBe(
-      "Square rejected the app credentials - check the Square app settings and try again"
+      "There is a problem on our side with Square - please try again later or contact support"
+    );
+  });
+
+  it("says the problem is on our side for the live service.not_authorized body", () => {
+    const error = new SquareOAuthError("invalid_client", "Not Authorized", 401, [
+      { code: "service.not_authorized", detail: "Not Authorized" }
+    ]);
+    expect(squareOAuthFailureMessage({ error })).toBe(
+      "There is a problem on our side with Square - please try again later or contact support"
     );
   });
 
@@ -174,6 +183,25 @@ describe("logSquareOAuthFailure builds the row", () => {
         authorizeError: undefined
       }
     });
+  });
+
+  it("builds an error row for the live service.not_authorized body", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "token_exchange",
+      error: new SquareOAuthError("invalid_client", "Not Authorized", 401, [
+        { code: "service.not_authorized", detail: "Not Authorized" }
+      ])
+    });
+    expect(mockedRecordSystemLog).toHaveBeenCalledTimes(1);
+    const call = mockedRecordSystemLog.mock.calls[0][0];
+    expect(call.level).toBe("error");
+    expect(call.message).toBe("Square OAuth failed at token_exchange: service.not_authorized");
+    expect(call.payload?.errorCode).toBe("invalid_client");
+    expect(call.payload?.squareErrors).toEqual([
+      { code: "service.not_authorized", detail: "Not Authorized" }
+    ]);
   });
 
   it("builds an error row for invalid_client", async () => {

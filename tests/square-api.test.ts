@@ -152,7 +152,7 @@ describe("authorized Square calls", () => {
   });
 
   it("marks the row when a refresh is rejected and surfaces other failures", async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(401, { errors: [{ code: "UNAUTHORIZED" }] }));
+    const fetchImpl = vi.fn(async () => jsonResponse(401, { error: "invalid_grant" }));
     await expect(listSquareCatalog(conn({ token_expires_at: null }), fetchImpl)).rejects.toMatchObject({
       code: "invalid_grant"
     });
@@ -168,6 +168,25 @@ describe("authorized Square calls", () => {
       jsonResponse(200, { access_token: "new", expires_at: "2030-01-01T00:00:00.000Z" })
     );
     await expect(listSquareCatalog(conn({ token_expires_at: null }), refresh)).rejects.toThrow("db down");
+    expect(markSquareNeedsReauth).not.toHaveBeenCalled();
+  });
+
+  it("does not mark the row when a refresh is rejected for a bad platform credential", async () => {
+    const liveBody = vi.fn(async () =>
+      jsonResponse(401, { message: "Not Authorized", type: "service.not_authorized" })
+    );
+    await expect(listSquareCatalog(conn({ token_expires_at: null }), liveBody)).rejects.toMatchObject({
+      code: "invalid_client"
+    });
+    expect(markSquareNeedsReauth).not.toHaveBeenCalled();
+
+    vi.mocked(markSquareNeedsReauth).mockClear();
+    const errorsBody = vi.fn(async () =>
+      jsonResponse(401, { errors: [{ code: "UNAUTHORIZED" }] })
+    );
+    await expect(listSquareCatalog(conn({ token_expires_at: null }), errorsBody)).rejects.toMatchObject({
+      code: "invalid_client"
+    });
     expect(markSquareNeedsReauth).not.toHaveBeenCalled();
   });
 

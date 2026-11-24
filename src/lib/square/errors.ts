@@ -70,9 +70,11 @@ function squareEntryFrom(raw: unknown): SquareErrorEntry | null {
 /**
  * Square's full error body, reduced to the safe fields. `errors[]` entries
  * keep code, category, detail and field only; the OAuth2-style `error` /
- * `error_description` pair maps to one entry. Secret-bearing keys
- * (tokens, codes, secrets) never make it into an entry by construction,
- * because only the four safe fields are ever picked. Capped at five entries.
+ * `error_description` pair maps to one entry; the live service body
+ * `{message, type}` maps to one entry with the type as the code and the
+ * message as the detail. Secret-bearing keys (tokens, codes, secrets)
+ * never make it into an entry by construction, because only the four safe
+ * fields are ever picked. Capped at five entries.
  */
 export function parseSquareErrorEntries(body: unknown): SquareErrorEntry[] {
   if (typeof body !== "object" || body === null) return [];
@@ -88,7 +90,16 @@ export function parseSquareErrorEntries(body: unknown): SquareErrorEntry[] {
     return entries;
   }
   const error = obj.error;
-  if (typeof error !== "string" || error.length === 0) return [];
+  if (typeof error !== "string" || error.length === 0) {
+    const type = obj.type;
+    if (typeof type !== "string" || type.length === 0) return [];
+    const entry: SquareErrorEntry = { code: type };
+    const message = obj.message;
+    if (typeof message === "string" && message.length > 0) {
+      entry.detail = message;
+    }
+    return [entry];
+  }
   const entry: SquareErrorEntry = { code: error };
   const description = obj.error_description;
   if (typeof description === "string" && description.length > 0) {

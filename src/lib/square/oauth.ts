@@ -62,11 +62,15 @@ function tokenUrl(environment: SquareEnvironment): string {
 function tokenError(body: unknown, status: number, fallback: string): SquareOAuthError {
   const squareErrors = parseSquareErrorEntries(body);
   if (status === 401) {
-    // A 401 whose body names invalid_client is the platform application
-    // credentials, not the code or refresh token.
-    const code = squareErrors.some((entry) => entry.code === "invalid_client")
-      ? "invalid_client"
-      : "invalid_grant";
+    // The token endpoint only names a dead grant one way: an entry with
+    // code invalid_grant. Any other 401 here is the platform application
+    // credentials (a bad client id or secret), including Square's live
+    // {message, type} body and the errors[] UNAUTHORIZED shape. Mapping
+    // those to invalid_grant would wrongly mark connected merchants as
+    // needing reauth when the platform credential goes bad.
+    const code = squareErrors.some((entry) => entry.code === "invalid_grant")
+      ? "invalid_grant"
+      : "invalid_client";
     return new SquareOAuthError(
       code,
       squareErrorDetail(body, fallback),

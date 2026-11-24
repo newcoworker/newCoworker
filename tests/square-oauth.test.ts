@@ -81,7 +81,7 @@ describe("square token calls", () => {
 
     const denied = vi.fn(async () => jsonResponse(401, { errors: [{ code: "UNAUTHORIZED" }] }));
     await expect(exchangeSquareAuthCode("code", "production", denied)).rejects.toMatchObject({
-      code: "invalid_grant"
+      code: "invalid_client"
     });
 
     const failed = vi.fn(async () => jsonResponse(500, { message: "down" }));
@@ -112,7 +112,7 @@ describe("square token calls", () => {
 
     const denied = vi.fn(async () => jsonResponse(401, {}));
     await expect(refreshSquareToken("old", "production", denied)).rejects.toMatchObject({
-      code: "invalid_grant",
+      code: "invalid_client",
       message: "Square rejected the refresh token"
     });
 
