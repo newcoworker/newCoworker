@@ -1227,7 +1227,8 @@ async function processJob(job) {
       let localContent;
       try {
         const localResult = await callRowboat(fallbackMessages ?? primaryMessages, null, null, {
-          startAgent: OWNER_CHAT_LOCAL_AGENT
+          startAgent: OWNER_CHAT_LOCAL_AGENT,
+          jobId: job.id
         });
         localContent = localResult.content;
       } catch (err) {
