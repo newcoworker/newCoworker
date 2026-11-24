@@ -328,12 +328,18 @@ describe("importContactsCsv", () => {
       email: "jo_hn@example.com"
     });
     expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
-    // …the imported number is recorded for review, and no merge runs.
-    const recordUpdate = log[3].calls.find((c) => c.name === "update");
-    expect(recordUpdate?.args[0]).toEqual({
-      imported_phone_mismatches: ["+16025551234"]
-    });
-    expect(rpcCalls).toEqual([]);
+    // …the imported number is recorded for review through the atomic
+    // append RPC (never a direct update), and no merge runs.
+    expect(rpcCalls).toEqual([
+      {
+        fn: "append_imported_phone_mismatch",
+        args: {
+          p_business_id: BIZ,
+          p_contact_id: "match-1",
+          p_phone: "+16025551234"
+        }
+      }
+    ]);
     // No contact_created event (nothing was created) and no event is ever
     // addressed to the imported number.
     expect(fireContactEvent).not.toHaveBeenCalled();
@@ -479,7 +485,7 @@ describe("importContactsCsv", () => {
         error: null
       }, // email match
       { error: null }, // patch survivor
-      { error: null }, // mismatch record
+      { data: ["+16025551234"], error: null }, // mismatch record via append RPC
       { error: null } // tag merge update
     ]);
     const summary = await importContactsCsv(

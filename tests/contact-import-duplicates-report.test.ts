@@ -1,0 +1,161 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  findDuplicateEmailGroups,
+  parseReportSince,
+  type DuplicateReportRow
+} from "@/lib/contacts/import-duplicates";
+
+/**
+ * Fail-first coverage for the --since option and placeholder-plus-phone
+ * pairs of debug/contact-import-duplicates-report.ts. The report script
+ * itself is a thin runner over these pure functions (it does the live
+ * Supabase read); the grouping, the since boundary, and the date
+ * validation all live here so they are testable without a database.
+ */
+
+const BIZ = "00000000-0000-0000-0000-000000000001";
+const SINCE = "2026-11-20T00:00:00.000Z";
+
+function row(over: Partial<DuplicateReportRow> & { customer_e164: string }): DuplicateReportRow {
+  return {
+    id: over.id ?? `id-${over.customer_e164}`,
+    business_id: over.business_id ?? BIZ,
+    customer_e164: over.customer_e164,
+    email: "email" in over ? (over.email ?? null) : "jane@example.com",
+    created_at: over.created_at ?? "2026-11-21T10:00:00.000Z",
+    updated_at: over.updated_at ?? over.created_at ?? "2026-11-21T10:00:00.000Z"
+  };
+}
+
+describe("parseReportSince", () => {
+  it("accepts a full ISO timestamp unchanged", () => {
+    expect(parseReportSince("2026-11-20T08:30:00.000Z", "2026-11-23T00:00:00.000Z")).toBe(
+      "2026-11-20T08:30:00.000Z"
+    );
+  });
+
+  it("accepts a date-only value as UTC midnight", () => {
+    expect(parseReportSince("2026-11-20", "2026-11-23T00:00:00.000Z")).toBe(
+      "2026-11-20T00:00:00.000Z"
+    );
+  });
+
+  it("falls back to the default when no --since is given", () => {
+    expect(parseReportSince(undefined, "2026-11-23T00:00:00.000Z")).toBe(
+      "2026-11-23T00:00:00.000Z"
+    );
+  });
+
+  it("refuses garbage input", () => {
+    for (const bad of ["banana", "2026-13-01", "2026-02-30", "", "next tuesday", "2026/11/40"]) {
+      expect(() => parseReportSince(bad, SINCE)).toThrow("--since");
+    }
+  });
+});
+
+describe("findDuplicateEmailGroups", () => {
+  it("includes a pair when both contacts changed after --since", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ customer_e164: "+15550001111", created_at: "2026-11-21T10:00:00.000Z" }),
+        row({ customer_e164: "+16025551234", created_at: "2026-11-22T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.rows).toHaveLength(2);
+    expect(groups[0]?.hasPlaceholder).toBe(false);
+  });
+
+  it("excludes a pair when every contact changed before --since", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ customer_e164: "+15550001111", created_at: "2026-11-01T10:00:00.000Z" }),
+        row({ customer_e164: "+16025551234", created_at: "2026-11-02T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(0);
+  });
+
+  it("includes a pair changed exactly at the --since boundary", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ customer_e164: "+15550001111", created_at: "2026-11-20T00:00:00.000Z" }),
+        row({ customer_e164: "+16025551234", created_at: "2026-11-20T00:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(1);
+  });
+
+  it("includes a pair when only one contact changed after --since", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ customer_e164: "+15550001111", created_at: "2026-10-01T10:00:00.000Z" }),
+        row({ customer_e164: "+16025551234", created_at: "2026-11-21T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(1);
+  });
+
+  it("counts an update (not just a create) as a change", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({
+          customer_e164: "+15550001111",
+          created_at: "2026-10-01T10:00:00.000Z",
+          updated_at: "2026-11-21T09:00:00.000Z"
+        }),
+        row({ customer_e164: "+16025551234", created_at: "2026-10-02T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(1);
+  });
+
+  it("includes a placeholder-plus-phone pair sharing one email", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({
+          customer_e164: "email:jane@example.com",
+          created_at: "2026-09-01T10:00:00.000Z",
+          updated_at: "2026-09-01T10:00:00.000Z"
+        }),
+        row({ customer_e164: "+16025551234", created_at: "2026-11-21T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.hasPlaceholder).toBe(true);
+    expect(groups[0]?.rows.map((r) => r.customer_e164).sort()).toEqual([
+      "+16025551234",
+      "email:jane@example.com"
+    ]);
+  });
+
+  it("does not treat two email-keyed rows as a duplicate pair", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ id: "a", customer_e164: "email:jane@example.com" }),
+        row({ id: "b", customer_e164: "email:jane@example.com" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(0);
+  });
+
+  it("does not group contacts with different emails or no email", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        row({ customer_e164: "+15550001111", email: "jane@example.com" }),
+        row({ customer_e164: "+16025551234", email: "other@example.com" }),
+        row({ customer_e164: "+17025550000", email: null })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(0);
+  });
+});

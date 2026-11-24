@@ -116,12 +116,15 @@ export type ContactIdentityUpsertResult = {  /** Did this row end up creating a 
  * One flagged phone mismatch for an import summary: the file row, the
  * shared email, the phone already established on the contact, and the
  * number the import carried. The imported number is review-only.
+ * `contactId` is the established contact's id, when the lookup that built
+ * this detail knew it (the lead-backlog hold records the mismatch on it).
  */
 export type PhoneMismatchDetail = {
   row: number;
   email: string;
   establishedPhone: string;
   importedPhone: string;
+  contactId?: string;
 };
 
 /**
@@ -174,6 +177,46 @@ async function promoteEmailKeyedContact(
   const id = typeof row?.id === "string" ? row.id : "";
   if (!row || !id) throw new Error("promote_email_contact_to_phone returned no contact");
   return { id, row };
+}
+
+/**
+ * Append one imported number to a contact's imported_phone_mismatches list
+ * through the atomic append_imported_phone_mismatch RPC (one statement,
+ * row lock, no-op when already present, capped server-side). Resolves to
+ * the updated list. Throws on RPC error: the caller catches and logs, since
+ * the record is best-effort and must never fail an import row.
+ */
+export async function recordImportedPhoneMismatch(
+  db: SupabaseClient,
+  businessId: string,
+  contactId: string,
+  phone: string
+): Promise<string[]> {
+  const { data, error } = await db.rpc("append_imported_phone_mismatch", {
+    p_business_id: businessId,
+    p_contact_id: contactId,
+    p_phone: phone
+  });
+  if (error) throw new Error(error.message);
+  return Array.isArray(data) ? (data as string[]) : [];
+}
+
+/**
+ * Fold an email-keyed contact into the contact that already owns a phone.
+ * Thin wrapper over promote_email_contact_to_phone (the same promote path
+ * the email fold uses): the phone row keeps tags, memories, counts, and
+ * STOP, then the email-keyed row is deleted after its links are re-pointed.
+ * Returns the surviving row, or null when the email-keyed contact is
+ * already gone (a concurrent cleanup or import folded it first). Any other
+ * database error is thrown with the server message.
+ */
+export async function foldEmailKeyedContactIntoPhone(
+  db: SupabaseClient,
+  businessId: string,
+  emailKey: string,
+  phone: string
+): Promise<{ id: string; row: Record<string, unknown> } | null> {
+  return promoteEmailKeyedContact(db, businessId, emailKey, phone);
 }
 
 /**
@@ -336,14 +379,16 @@ export async function upsertContactIdentity(
         .update(patch)
         .eq("id", targetId);
       if (patchErr) throw new Error(patchErr.message);
-      const existing = Array.isArray(target.imported_phone_mismatches)
-        ? (target.imported_phone_mismatches as string[])
-        : [];
-      if (!existing.includes(key)) {
-        await db
-          .from("contacts")
-          .update({ imported_phone_mismatches: [...existing, key] })
-          .eq("id", targetId);
+      // Best-effort atomic record: the RPC dedupes and caps server-side.
+      // A failure here is logged and the row still lands as phone_mismatch;
+      // the summary flags the mismatch either way.
+      try {
+        await recordImportedPhoneMismatch(db, businessId, targetId, key);
+      } catch (err) {
+        console.error(
+          "[contact-identity] append_imported_phone_mismatch failed for contact " +
+            `${targetId}: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
       return {
         state: "folded",

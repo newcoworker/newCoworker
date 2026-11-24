@@ -1,23 +1,62 @@
 /**
- * Dry-run report: contacts created today that duplicate an existing contact
- * by email (same business, same email, a different phone).
+ * Dry-run report: contacts changed since a date that duplicate an existing
+ * contact by email (same business, same email, a different phone).
  *
  * Read-only. Lists the groups the contact-import merge would have caught
  * (placeholder merge or phone mismatch) so the owner can see what the new
  * import behavior changes before trusting it. Prints nothing when there
  * are no duplicates.
  *
- * Usage: tsx debug/contact-import-duplicates-report.ts [businessId]
+ * A group counts when at least one member was created or updated at or
+ * after --since, so an old email-keyed placeholder still shows up next to
+ * the phone contact that arrived later (placeholder-plus-phone pair).
+ *
+ * Usage: tsx debug/contact-import-duplicates-report.ts [--since <date>] [businessId]
+ *   --since accepts YYYY-MM-DD (UTC midnight) or a full ISO timestamp;
+ *   without it, defaults to today at UTC midnight. Garbage dates refuse.
  */
 import { loadEnv } from "./_shared.ts";
 
 loadEnv();
 
 const { createSupabaseServiceClient } = await import("../src/lib/supabase/server.ts");
+const { findDuplicateEmailGroups, parseReportSince } = await import(
+  "../src/lib/contacts/import-duplicates.ts"
+);
+const { isEmailContactKey } = await import("../supabase/functions/_shared/contact_key.ts");
 
-const businessId = process.argv[2] ?? null;
+const argv = process.argv.slice(2);
+let sinceArg: string | undefined;
+let businessId: string | null = null;
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i] as string;
+  if (arg === "--since") {
+    sinceArg = argv[++i];
+    if (!sinceArg) {
+      console.error("--since needs a date value (YYYY-MM-DD or ISO timestamp).");
+      process.exit(1);
+    }
+  } else if (arg.startsWith("--since=")) {
+    sinceArg = arg.slice("--since=".length);
+  } else if (arg.startsWith("--")) {
+    console.error(`Unknown option: ${arg}`);
+    process.exit(1);
+  } else if (!businessId) {
+    businessId = arg;
+  } else {
+    console.error(`Unexpected argument: ${arg}`);
+    process.exit(1);
+  }
+}
+
 const todayUtc = new Date().toISOString().slice(0, 10);
-const since = `${todayUtc}T00:00:00.000Z`;
+let since: string;
+try {
+  since = parseReportSince(sinceArg, `${todayUtc}T00:00:00.000Z`);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
 
 const db = await createSupabaseServiceClient();
 
@@ -27,6 +66,7 @@ type ContactRow = {
   customer_e164: string;
   email: string | null;
   created_at: string;
+  updated_at: string | null;
 };
 
 const PAGE = 1000;
@@ -34,8 +74,8 @@ const rows: ContactRow[] = [];
 for (let page = 0; ; page++) {
   let query = db
     .from("contacts")
-    .select("id, business_id, customer_e164, email, created_at")
-    .gte("created_at", since)
+    .select("id, business_id, customer_e164, email, created_at, updated_at")
+    .or(`created_at.gte.${since},updated_at.gte.${since}`)
     .order("created_at", { ascending: true })
     .range(page * PAGE, page * PAGE + PAGE - 1);
   if (businessId) query = query.eq("business_id", businessId);
@@ -46,30 +86,19 @@ for (let page = 0; ; page++) {
   if (batch.length < PAGE) break;
 }
 
-const groups = new Map<string, ContactRow[]>();
-for (const row of rows) {
-  const email = (row.email ?? "").trim().toLowerCase();
-  if (!email) continue;
-  const key = `${row.business_id}|${email}`;
-  const group = groups.get(key) ?? [];
-  group.push(row);
-  groups.set(key, group);
-}
+const groups = findDuplicateEmailGroups(rows, since);
 
-let duplicateGroups = 0;
 let duplicateContacts = 0;
-for (const [key, group] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-  const phones = new Set(group.map((r) => r.customer_e164));
-  if (group.length < 2 || phones.size < 2) continue;
-  duplicateGroups += 1;
-  duplicateContacts += group.length;
-  const [biz, email] = key.split("|");
-  console.log(`\n${biz} ${email} (${group.length} contacts):`);
-  for (const row of group) {
-    console.log(`  ${row.customer_e164}  id=${row.id}  created=${row.created_at}`);
+for (const group of groups) {
+  duplicateContacts += group.rows.length;
+  const label = group.hasPlaceholder ? " (includes placeholder)" : "";
+  console.log(`\n${group.businessId} ${group.email} (${group.rows.length} contacts)${label}:`);
+  for (const row of group.rows) {
+    const marker = isEmailContactKey(row.customer_e164) ? " (placeholder)" : "";
+    console.log(`  ${row.customer_e164}  id=${row.id}  created=${row.created_at}${marker}`);
   }
 }
 
 console.log(
-  `\n${rows.length} contacts created since ${since}; ${duplicateGroups} duplicate email groups (${duplicateContacts} contacts).`
+  `\n${rows.length} contacts changed since ${since}; ${groups.length} duplicate email groups (${duplicateContacts} contacts).`
 );

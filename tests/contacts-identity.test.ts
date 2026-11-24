@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { upsertContactIdentity } from "@/lib/contacts/identity";
+import { recordImportedPhoneMismatch, upsertContactIdentity } from "@/lib/contacts/identity";
 
 /**
  * Result-shape coverage for the shared identity core. The CSV importer's
@@ -502,7 +502,7 @@ describe("upsertContactIdentity", () => {
       { data: null, error: null }, // keyed lookup misses
       { data: [survivor], error: null }, // email match: exactly one customer
       { error: null }, // patch survivor
-      { error: null } // record the imported number for review
+      { data: ["+16025551234"], error: null } // atomic append RPC returns the list
     ]);
     const result = await upsertContactIdentity(db, BIZ, {
       key: "+16025551234",
@@ -522,17 +522,34 @@ describe("upsertContactIdentity", () => {
     // No bare temp-row insert, no merge RPC: the number is NOT folded in
     // as an alias (an alias is a number the business may text).
     expect(log.some((t) => t.calls.some((c) => c.name === "insert"))).toBe(false);
-    expect(rpcCalls).toEqual([]);
+    // The number is recorded through the atomic append RPC, never a
+    // read-modify-write direct update (two racing imports would lose one).
+    expect(rpcCalls).toEqual([
+      {
+        fn: "append_imported_phone_mismatch",
+        args: {
+          p_business_id: BIZ,
+          p_contact_id: "match-1",
+          p_phone: "+16025551234"
+        }
+      }
+    ]);
+    expect(log).toHaveLength(3);
+    expect(
+      log.some((t) =>
+        t.calls.some(
+          (c) =>
+            c.name === "update" &&
+            c.args[0] &&
+            typeof c.args[0] === "object" &&
+            "imported_phone_mismatches" in (c.args[0] as Record<string, unknown>)
+        )
+      )
+    ).toBe(false);
     // The row's fields still land on the survivor (same person, same email).
     const patchUpdate = log[2].calls.find((c) => c.name === "update");
     expect(patchUpdate?.args[0]).toEqual(PATCH);
     expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
-    // The imported number is recorded for owner review on the survivor.
-    const recordUpdate = log[3].calls.find((c) => c.name === "update");
-    expect(recordUpdate?.args[0]).toEqual({
-      imported_phone_mismatches: ["+16025551234"]
-    });
-    expect(log[3].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
   });
 
   it("phone_mismatch path: a patch failure surfaces instead of recording", async () => {
@@ -557,17 +574,68 @@ describe("upsertContactIdentity", () => {
     ).rejects.toThrow("patch down");
   });
 
-  it("phone_mismatch path: an already-recorded number is not written again", async () => {
+  it("phone_mismatch path: an RPC error is logged and the row still lands as phone_mismatch", async () => {
+    const survivor = {
+      id: "match-1",
+      customer_e164: "+15550009999",
+      type: "customer",
+      imported_phone_mismatches: [] as string[]
+    };
+    const { db, rpcCalls } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { error: null }, // patch survivor
+      { error: { message: "rpc down" } } // append RPC fails: best-effort only
+    ]);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await upsertContactIdentity(db, BIZ, {
+        key: "+16025551234",
+        email: "jane@example.com",
+        patch: PATCH,
+        insert: {}
+      });
+      expect(result.via).toBe("phone_mismatch");
+      expect(result.kind).toBe("updated");
+      expect(result.contactId).toBe("match-1");
+      expect(result.mismatch).toEqual({
+        importedPhone: "+16025551234",
+        establishedPhone: "+15550009999"
+      });
+      expect(rpcCalls).toEqual([
+        {
+          fn: "append_imported_phone_mismatch",
+          args: {
+            p_business_id: BIZ,
+            p_contact_id: "match-1",
+            p_phone: "+16025551234"
+          }
+        }
+      ]);
+      // The failure is logged, but the row's outcome stands: the summary
+      // still flags the mismatch, a failed record never turns a landed row
+      // into an error.
+      expect(errorSpy).toHaveBeenCalled();
+      expect(String(errorSpy.mock.calls[0]?.[0] ?? "")).toContain(
+        "append_imported_phone_mismatch"
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("phone_mismatch path: an already-recorded number goes through the RPC no-op, never a direct update", async () => {
     const survivor = {
       id: "match-1",
       customer_e164: "+15550009999",
       type: "customer",
       imported_phone_mismatches: ["+16025551234"]
     };
-    const { db, log } = makeDb([
+    const { db, log, rpcCalls } = makeDb([
       { data: null, error: null },
       { data: [survivor], error: null },
-      { error: null } // patch survivor; no record write, already present
+      { error: null }, // patch survivor
+      { data: ["+16025551234"], error: null } // RPC returns the list unchanged
     ]);
     const result = await upsertContactIdentity(db, BIZ, {
       key: "+16025551234",
@@ -580,8 +648,18 @@ describe("upsertContactIdentity", () => {
       importedPhone: "+16025551234",
       establishedPhone: "+15550009999"
     });
-    // The number is already recorded for review: no second write.
-    expect(log).toHaveLength(3);
+    // The RPC dedupes server-side (a no-op when already present), so the
+    // caller still calls it and never writes the column directly.
+    expect(rpcCalls).toEqual([
+      {
+        fn: "append_imported_phone_mismatch",
+        args: {
+          p_business_id: BIZ,
+          p_contact_id: "match-1",
+          p_phone: "+16025551234"
+        }
+      }
+    ]);
     expect(
       log.some((t) =>
         t.calls.some(
@@ -610,5 +688,65 @@ describe("upsertContactIdentity", () => {
         insert: {}
       })
     ).rejects.toThrow("A concurrent change kept +16025551234 from being saved; re-import this row.");
+  });
+});
+
+describe("recordImportedPhoneMismatch", () => {
+  it("resolves to the updated list from the RPC", async () => {
+    const { db, rpcCalls } = makeDb([
+      { data: ["+15550001111", "+16025551234"], error: null }
+    ]);
+    const list = await recordImportedPhoneMismatch(db, BIZ, "match-1", "+16025551234");
+    expect(list).toEqual(["+15550001111", "+16025551234"]);
+    expect(rpcCalls).toEqual([
+      {
+        fn: "append_imported_phone_mismatch",
+        args: {
+          p_business_id: BIZ,
+          p_contact_id: "match-1",
+          p_phone: "+16025551234"
+        }
+      }
+    ]);
+  });
+
+  it("throws on RPC error (the caller catches and logs)", async () => {
+    const { db } = makeDb([
+      { error: { message: "append_imported_phone_mismatch: contact not found" } }
+    ]);
+    await expect(
+      recordImportedPhoneMismatch(db, BIZ, "gone", "+16025551234")
+    ).rejects.toThrow("append_imported_phone_mismatch: contact not found");
+  });
+
+  it("two concurrent writes of the same number result in a single entry", async () => {
+    // Fake RPC with the real RPC's semantics: appends serialize behind a
+    // row lock and a number already present is a no-op. Two calls fired
+    // concurrently must both resolve to a list holding the number once.
+    // A true concurrent-DB proof lives in
+    // tests/worker-integration/contact-import-phone-mismatch.itest.ts; the
+    // local stack is not available here, so CI is the final word.
+    let list: string[] = [];
+    let chain: Promise<void> = Promise.resolve();
+    const rpc = async (_fn: string, args: { p_phone: string }) => {
+      const run = chain.then(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!list.includes(args.p_phone)) list = [...list, args.p_phone];
+        return { data: [...list], error: null };
+      });
+      chain = run.then(
+        () => undefined,
+        () => undefined
+      );
+      return run;
+    };
+    const db = { rpc } as never;
+    const [first, second] = await Promise.all([
+      recordImportedPhoneMismatch(db, BIZ, "match-1", "+16025551234"),
+      recordImportedPhoneMismatch(db, BIZ, "match-1", "+16025551234")
+    ]);
+    expect(first).toEqual(["+16025551234"]);
+    expect(second).toEqual(["+16025551234"]);
+    expect(list).toEqual(["+16025551234"]);
   });
 });
