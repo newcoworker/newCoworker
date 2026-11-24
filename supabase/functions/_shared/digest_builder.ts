@@ -618,9 +618,15 @@ export const STOPPED_RUNS_CEILING = 1000;
 /**
  * The supabase-js chain loadStoppedRuns needs, structurally typed so this
  * module stays dependency-free (no supabase-js import) and unit testable.
+ * Two stages, matching the real client: .from() returns a table builder
+ * with only .select(), and .select() returns the filter builder carrying
+ * the eq/gte/order/range chain.
  */
-export type StoppedRunsQuery = {
+export type StoppedRunsTable = {
   select: (columns: string) => StoppedRunsQuery;
+};
+
+export type StoppedRunsQuery = {
   eq: (column: string, value: string) => StoppedRunsQuery;
   gte: (column: string, value: string) => StoppedRunsQuery;
   order: (column: string, options: { ascending: boolean }) => StoppedRunsQuery;
@@ -631,7 +637,7 @@ export type StoppedRunsQuery = {
 };
 
 export type StoppedRunsClient = {
-  from: (table: string) => StoppedRunsQuery;
+  from: (table: string) => StoppedRunsTable;
 };
 
 export async function loadStoppedRuns(

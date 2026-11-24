@@ -861,6 +861,21 @@ describe("loadStoppedRuns", () => {
     return typeof cur === "string" ? cur : "";
   }
 
+  class FakeCanceledRunsTable {
+    private readonly client: FakeCanceledRunsClient;
+    private readonly table: string;
+
+    constructor(client: FakeCanceledRunsClient, table: string) {
+      this.client = client;
+      this.table = table;
+    }
+
+    select(columns: string): FakeCanceledRunsQuery {
+      const query = new FakeCanceledRunsQuery(this.client, this.table);
+      return query.select(columns);
+    }
+  }
+
   class FakeCanceledRunsQuery {
     private readonly client: FakeCanceledRunsClient;
     private readonly table: string;
@@ -940,8 +955,8 @@ describe("loadStoppedRuns", () => {
       this.rows = rows;
     }
 
-    from(table: string): FakeCanceledRunsQuery {
-      return new FakeCanceledRunsQuery(this, table);
+    from(table: string): FakeCanceledRunsTable {
+      return new FakeCanceledRunsTable(this, table);
     }
   }
 
