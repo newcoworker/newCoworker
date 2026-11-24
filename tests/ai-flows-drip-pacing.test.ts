@@ -58,6 +58,17 @@ describe("dripFloorMs", () => {
       NOON + 60 * 60 * 1000
     );
   });
+  it("is now when the window zone is the recipient sentinel: it resolves at run time", () => {
+    // JeRg: dripFloorMs passed the raw flow window into timeWindowDecision,
+    // which fails closed on the unreadable "recipient" zone and pushed the
+    // first-send floor an hour out even when the contact clock is open. The
+    // worker resolves that sentinel before the same check, so the floor is
+    // now and the run-time check enforces the window.
+    expect(dripFloorMs(NOON, { timezone: "recipient", start: "09:00", end: "17:00" })).toBe(
+      NOON
+    );
+    expect(dripFloorMs(NOON, { timezone: "", start: "09:00", end: "17:00" })).toBe(NOON);
+  });
 });
 
 describe("nextDripSlotMs", () => {

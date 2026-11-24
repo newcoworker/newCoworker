@@ -80,11 +80,21 @@ export function dripIntervalMs(intervalMinutes: unknown): number | null {
 /**
  * The earliest instant a new first send may use: now when the flow window
  * is open (or there is no window), otherwise the next time it opens.
- * An unresolvable zone fails closed inside timeWindowDecision, same as
- * the worker, so the floor is an hour out and the run retries.
+ * A genuinely unresolvable zone fails closed inside timeWindowDecision,
+ * same as the worker, so the floor is an hour out and the run retries.
+ * A "recipient" (or blank) window is not unresolvable: it resolves at run
+ * time against the recipient clock, so the floor is now and the worker's
+ * own window check enforces the window when the run is claimed.
  */
 export function dripFloorMs(nowMs: number, window?: DripWindow | null): number {
   if (!window) return nowMs;
+  // A "recipient" (or blank) window resolves at run time against the
+  // recipient clock, so there is no zone to read at floor time. Do not
+  // push the floor an hour out for it: the worker's own window check
+  // enforces the window when the run is claimed. A genuinely unreadable
+  // zone still fails closed below.
+  const zone = (window.timezone ?? "").trim();
+  if (!zone || zone.toLowerCase() === "recipient") return nowMs;
   const decision = timeWindowDecision(nowMs, window);
   return decision.allowed ? nowMs : decision.resumeAtMs;
 }
