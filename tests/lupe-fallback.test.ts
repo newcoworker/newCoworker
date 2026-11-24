@@ -483,17 +483,26 @@ describe("Loupe workflow pins", () => {
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    // The pinned Action tag is the single source of truth. Parse it from
-    // the clone line and require every other version reference to name the
-    // same tag, so a bump cannot update the pin without the comment and
-    // the config.
-    const pin = workflow.match(/--branch (v\d+\.\d+\.\d+-nc\.\d+)/);
+    // The pinned Action commit is the single source of truth. Parse it
+    // from the LUPE_SHA env and require every other SHA reference to name
+    // the same commit, so a bump cannot update the pin without the
+    // comment and the config. The tag is only a comment label:
+    // v0.2.2-nc.9 is a lightweight tag that can be moved, so it must
+    // never be the pin.
+    const pin = workflow.match(/LUPE_SHA: ([0-9a-f]{40})/);
     expect(pin).not.toBeNull();
-    const pinnedTag = pin![1];
-    expect(workflow).toContain(`--branch ${pinnedTag}`);
-    expect(workflow).toContain(`# ${pinnedTag} also fails a single chunk`);
+    const pinnedSha = pin![1];
+    expect(workflow).toContain(
+      `git -C "$dest" fetch -q --depth 1 --filter=blob:none origin "$LUPE_SHA"`
+    );
+    expect(workflow).toContain(`git -C "$dest" checkout -q "$LUPE_SHA"`);
+    expect(workflow).toContain(
+      `if [ "$(git -C "$dest" rev-parse HEAD)" != "$LUPE_SHA" ]; then`
+    );
+    expect(workflow).not.toContain("--branch v");
+    expect(workflow).toContain("# v0.2.2-nc.9 also fails a single chunk");
     for (const found of workflow.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
-      expect(found).toBe(pinnedTag);
+      expect(found).toBe("v0.2.2-nc.9");
     }
     expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
     expect(workflow).toContain("apps/action/dist/index.js");
@@ -571,9 +580,10 @@ describe("Loupe workflow pins", () => {
     expect(gate).not.toContain("Cursor Bugbot concluded SUCCESS");
     expect(gate).not.toContain("fallback-only");
     expect(gate).toContain("Bugbot SUCCESS does not skip");
-    expect(config).toContain(pinnedTag);
+    expect(config).toContain(pinnedSha);
+    expect(config).toContain("v0.2.2-nc.9");
     for (const found of config.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
-      expect(found).toBe(pinnedTag);
+      expect(found).toBe("v0.2.2-nc.9");
     }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
