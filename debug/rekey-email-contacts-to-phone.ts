@@ -190,8 +190,16 @@ export async function loadExistingPhoneKeys(
     // result and undercount predictedMerge. A full page just fetches the
     // next range; the loop ends only on a short page (including empty),
     // so no truncation is possible and no fail-loudly guard is needed.
+    // The order is deterministic and total, (business_id, customer_e164)
+    // is unique per contact, so offset pages can neither skip nor repeat
+    // rows across requests.
     for (let offset = 0; ; offset += PAGE) {
-      let query = db.from("contacts").select("business_id, customer_e164").in("customer_e164", chunk);
+      let query = db
+        .from("contacts")
+        .select("business_id, customer_e164")
+        .in("customer_e164", chunk)
+        .order("business_id")
+        .order("customer_e164");
       if (businessId) query = query.eq("business_id", businessId);
       const { data, error } = await query.range(offset, offset + PAGE - 1);
       if (error) fail(`phone key scan: ${error.message}`);

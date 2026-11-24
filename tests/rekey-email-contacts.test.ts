@@ -293,8 +293,13 @@ describe("loadExistingPhoneKeys", () => {
    * response never carries more than 1000 rows, however wide the
    * requested range is.
    */
-  function makeContactsDb(rows: ContactRow[]): { db: SupabaseClient; rangeCalls: () => number } {
+  function makeContactsDb(rows: ContactRow[]): {
+    db: SupabaseClient;
+    rangeCalls: () => number;
+    orders: () => Array<{ column: string; ascending: boolean }>;
+  } {
     let rangeCalls = 0;
+    const orders: Array<{ column: string; ascending: boolean }> = [];
     const db = {
       from(table: string) {
         if (table !== "contacts") throw new Error(`unexpected table ${table}`);
@@ -313,6 +318,10 @@ describe("loadExistingPhoneKeys", () => {
             filtered = filtered.filter((r) => (r as Record<string, string>)[col] === value);
             return builder;
           },
+          order(col: string, opts?: { ascending?: boolean }) {
+            orders.push({ column: col, ascending: opts?.ascending ?? true });
+            return builder;
+          },
           range(from: number, to: number) {
             rangeCalls += 1;
             rangeStart = from;
@@ -320,14 +329,25 @@ describe("loadExistingPhoneKeys", () => {
             return builder;
           },
           then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
-            const page = filtered.slice(rangeStart, rangeEnd + 1).slice(0, 1000);
+            // Apply the requested order before slicing, as Postgres does:
+            // without an order the rows come back in insertion order, and
+            // a range page can then skip or repeat rows across requests.
+            const sorted = [...filtered].sort((a, b) => {
+              for (const { column, ascending } of orders) {
+                const av = (a as Record<string, string>)[column]!;
+                const bv = (b as Record<string, string>)[column]!;
+                if (av !== bv) return ascending ? (av < bv ? -1 : 1) : av < bv ? 1 : -1;
+              }
+              return 0;
+            });
+            const page = sorted.slice(rangeStart, rangeEnd + 1).slice(0, 1000);
             return Promise.resolve({ data: page, error: null }).then(resolve, reject);
           }
         };
         return builder;
       }
     } as unknown as SupabaseClient;
-    return { db, rangeCalls: () => rangeCalls };
+    return { db, rangeCalls: () => rangeCalls, orders: () => [...orders] };
   }
 
   function candidate(phone: string, businessId: string) {
@@ -400,5 +420,20 @@ describe("loadExistingPhoneKeys", () => {
     const keys = await loadExistingPhoneKeys(db, BIZ_A, ps.map((phone) => candidate(phone, BIZ_A)));
     expect(keys.size).toBe(500);
     expect([...keys].every((key) => key.startsWith(`${BIZ_A}:`))).toBe(true);
+  });
+
+  it("orders by business then phone so pages cannot skip or repeat rows", async () => {
+    // FAILS on the un-ordered scan: Postgres does not guarantee row order
+    // without ORDER BY, so offset pages can skip or repeat rows across
+    // requests. (business_id, customer_e164) is unique per contact, so
+    // ordering by both is a total order.
+    const ps = phones(3);
+    const rows: ContactRow[] = ps.map((phone) => ({ business_id: BIZ_A, customer_e164: phone }));
+    const { db, orders } = makeContactsDb(rows);
+    await loadExistingPhoneKeys(db, null, ps.map((phone) => candidate(phone, BIZ_A)));
+    expect(orders()).toEqual([
+      { column: "business_id", ascending: true },
+      { column: "customer_e164", ascending: true }
+    ]);
   });
 });
