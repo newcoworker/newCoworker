@@ -102,6 +102,13 @@ describe("squareOAuthFailureMessage", () => {
         ])
       })
     ).toBe("Square is having trouble - try again in a few minutes");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square request failed", 400, [
+          { code: "THROTTLED", category: "RATE_LIMIT_ERROR", detail: "Too many requests" }
+        ])
+      })
+    ).toBe("Square is having trouble - try again in a few minutes");
   });
 
   it("says Square is not configured", () => {
@@ -116,6 +123,11 @@ describe("squareOAuthFailureMessage", () => {
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square request failed", 400)
+      })
+    ).toBe("Square connection failed - please try again");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square request failed")
       })
     ).toBe("Square connection failed - please try again");
     expect(squareOAuthFailureMessage({ error: new Error("boom") })).toBe(

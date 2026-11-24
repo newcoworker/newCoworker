@@ -66,17 +66,17 @@ export function squareOAuthFailureMessage(input: {
     if (error.code === "not_configured") {
       return "Square is not configured on this server";
     }
-    if (error.code === "request_failed") {
-      const status = error.status ?? 0;
-      if (
-        status >= 500 ||
-        status === 429 ||
-        hasEntryCode(error, "temporarily_unavailable") ||
-        hasEntryCode(error, "RATE_LIMITED") ||
-        hasEntryCategory(error, "RATE_LIMIT_ERROR")
-      ) {
-        return TROUBLE_MESSAGE;
-      }
+    // Any SquareOAuthError reaching here has code "request_failed": the
+    // other five codes returned above, so no guard is needed here.
+    const status = error.status ?? 0;
+    if (
+      status >= 500 ||
+      status === 429 ||
+      hasEntryCode(error, "temporarily_unavailable") ||
+      hasEntryCode(error, "RATE_LIMITED") ||
+      hasEntryCategory(error, "RATE_LIMIT_ERROR")
+    ) {
+      return TROUBLE_MESSAGE;
     }
   }
   return GENERIC_MESSAGE;
