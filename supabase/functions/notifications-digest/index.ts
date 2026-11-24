@@ -379,20 +379,28 @@ async function fetchActivity(
   }
 
   // Optional by design, same shape as the prospect block above: contacts who
-  // texted STOP in the window, read from the do_not_contact dashboard
-  // notices. The section renders whatever opt_out_sms_alerts is set to: the
-  // toggle silences the text leg only, never the summary.
+  // opted out (STOP) in the window, read from the contacts do_not_contact
+  // flag itself (do_not_contact_at), not from a delivered dashboard notice.
+  // A notice is only a delivery receipt: with dashboard_alerts or the system
+  // category off it is recorded skipped, so reading notices hid the opt-out
+  // from the owner the toggle promises it to (Bugbot thread
+  // PRRT_kwDOOKLE_c67HwJx on #2319), and a notice from before #2319 carries
+  // no stored contact name. The flag is the source of truth: the name comes
+  // from the contact record, and one row per contact means a second STOP in
+  // the window counts once. The toggle silences the text leg only, never the
+  // summary. Source: supabase/functions/_shared/do_not_contact.ts writes
+  // do_not_contact, do_not_contact_at, do_not_contact_reason,
+  // do_not_contact_quote, do_not_contact_source and do_not_contact_source_id
+  // on contacts when a contact opts out (applyDoNotContact).
   let contactOptOuts: DigestActivity["contactOptOuts"] = [];
   try {
     const contactRes = await supa
-      .from("notifications")
-      .select("created_at, payload")
+      .from("contacts")
+      .select("customer_e164, display_name, do_not_contact_at, do_not_contact_quote")
       .eq("business_id", businessId)
-      .eq("kind", "do_not_contact")
-      .eq("delivery_channel", "dashboard")
-      .eq("status", "sent")
-      .gte("created_at", sinceIso)
-      .order("created_at", { ascending: false })
+      .eq("do_not_contact", true)
+      .gte("do_not_contact_at", sinceIso)
+      .order("do_not_contact_at", { ascending: false })
       .limit(25);
     if (contactRes.error) throw new Error(contactRes.error.message);
     contactOptOuts = contactOptOutsFromRows(contactRes.data);

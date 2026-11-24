@@ -397,31 +397,54 @@ describe("digest email model contact opt-outs", () => {
       href: "/dashboard/customers/%2B15559876543"
     });
   });
+
+  it("(a) renders the Opt-outs section from the contact record alone, with no notification row involved", () => {
+    // (a) plus addendum (1) and (2): the section is built from the contacts
+    // do_not_contact flag, never from a delivered dashboard notice, so
+    // dashboard_alerts off and category_system off cannot suppress it, and
+    // dashboard on cannot duplicate it (one row per contact, see (c)).
+    const contactOptOuts = contactOptOutsFromRows([
+      {
+        customer_e164: "+15551234567",
+        display_name: "Test Person",
+        do_not_contact_at: "2026-11-23T10:00:00Z",
+        do_not_contact_quote: "STOP"
+      }
+    ]);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts }
+    });
+    const section = model.sections.find((s) => s.heading === "Opt-outs (1)");
+    expect(section?.lines).toEqual(['Test Person (+15551234567) texted "STOP"']);
+  });
 });
 
 describe("contactOptOutsFromRows", () => {
-  it("(g) keeps do_not_contact dashboard rows and drops the rest", () => {
+  it("(g) keeps contacts flagged do_not_contact and drops the rest", () => {
     expect(
       contactOptOutsFromRows([
         {
-          created_at: "2026-11-23T10:00:00Z",
-          payload: {
-            contact_name: " Test Person ",
-            contact_e164: " +15551234567 ",
-            quote: " STOP ",
-            stopped_flows: ["Follow up", "  ", 12]
-          }
+          customer_e164: " +15551234567 ",
+          display_name: " Test Person ",
+          do_not_contact_at: "2026-11-23T10:00:00Z",
+          do_not_contact_quote: " STOP "
         },
         {
-          created_at: "2026-11-23T11:00:00Z",
-          payload: { about_e164: "+15559876543" }
+          customer_e164: "+15559876543",
+          display_name: "   ",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "Please stop now."
         },
         {
-          created_at: 12345,
-          payload: { contact_e164: "+15550001111", quote: "STOP" }
+          customer_e164: "+15550001111",
+          display_name: null,
+          do_not_contact_at: 12345,
+          do_not_contact_quote: ""
         },
-        { created_at: "2026-11-23T12:00:00Z", payload: { contact_name: "No phone" } },
-        { created_at: "2026-11-23T12:00:00Z", payload: null },
+        { customer_e164: "   ", display_name: "No phone" },
+        { display_name: "No phone either" },
         null,
         "junk"
       ])
@@ -430,14 +453,13 @@ describe("contactOptOutsFromRows", () => {
         name: "Test Person",
         phone: "+15551234567",
         at: "2026-11-23T10:00:00Z",
-        quote: "STOP",
-        stoppedFlows: ["Follow up"]
+        quote: "STOP"
       },
       {
         name: "+15559876543",
         phone: "+15559876543",
         at: "2026-11-23T11:00:00Z",
-        quote: "STOP"
+        quote: "Please stop now."
       },
       {
         name: "+15550001111",
@@ -448,6 +470,59 @@ describe("contactOptOutsFromRows", () => {
     ]);
     expect(contactOptOutsFromRows(null)).toEqual([]);
     expect(contactOptOutsFromRows({})).toEqual([]);
+  });
+
+  it("(b) shows the contact's name for an opt-out from before #2319", () => {
+    // No notification row exists for this contact at all: #2319's dashboard
+    // notice (the first to carry contact_name) was never written for it.
+    // The name comes from the contact record, so the digest lists the name
+    // instead of the number alone.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15552223333",
+          display_name: "Pre-2319 Person",
+          do_not_contact_at: "2026-11-20T09:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Pre-2319 Person",
+        phone: "+15552223333",
+        at: "2026-11-20T09:00:00Z",
+        quote: "STOP"
+      }
+    ]);
+  });
+
+  it("(c) counts a second STOP from the same contact once", () => {
+    // A second STOP re-flags the same contact row, so the query returns one
+    // row per contact; a repeated row here must still collapse to one entry,
+    // keeping the most recent flag time.
+    expect(
+      contactOptOutsFromRows([
+        {
+          customer_e164: "+15554445555",
+          display_name: "Twice Stopper",
+          do_not_contact_at: "2026-11-23T12:00:00Z",
+          do_not_contact_quote: "STOP"
+        },
+        {
+          customer_e164: "+15554445555",
+          display_name: "Twice Stopper",
+          do_not_contact_at: "2026-11-23T11:00:00Z",
+          do_not_contact_quote: "STOP"
+        }
+      ])
+    ).toEqual([
+      {
+        name: "Twice Stopper",
+        phone: "+15554445555",
+        at: "2026-11-23T12:00:00Z",
+        quote: "STOP"
+      }
+    ]);
   });
 });
 

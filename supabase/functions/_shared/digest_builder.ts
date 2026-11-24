@@ -51,10 +51,14 @@ export type DigestOutreachOptOut = {
 };
 
 /**
- * A contact who opted out (STOP) during the window, read from the
- * do_not_contact dashboard notice rows. Distinct from
- * {@link DigestOutreachOptOut}: that is a prospect unsubscribing from
- * outreach email, this is a customer texting STOP to the business number.
+ * A contact who opted out (STOP) during the window, read from the contacts
+ * do_not_contact flag itself. Distinct from {@link DigestOutreachOptOut}:
+ * that is a prospect unsubscribing from outreach email, this is a customer
+ * texting STOP to the business number. The flag is the source of truth: a
+ * dashboard notice is only a delivery receipt, so an opt-out whose owner
+ * has dashboard alerts or the system category off, or whose notice predates
+ * #2319 (no stored contact name), still lists here, with the name from the
+ * contact record.
  */
 export type DigestContactOptOut = {
   /** Display name, falling back to the phone when the row carries none. */
@@ -487,49 +491,42 @@ export function outreachOptOutsFromRows(rows: unknown): DigestOutreachOptOut[] {
   return out;
 }
 
-/** do_not_contact dashboard notice rows, dropping anything without a phone. */
+/**
+ * contacts rows flagged do_not_contact, dropping anything without a phone.
+ * One entry per phone: a second STOP re-flags the same contact row, so the
+ * query returns one row per contact; dedupe here anyway so a repeated row
+ * can never double-count. The name comes from the contact record, falling
+ * back to the phone; the quote is the stored opt-out excerpt, defaulting to
+ * "STOP". The flag carries no stopped-flows list, so none is populated.
+ */
 export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
   if (!Array.isArray(rows)) return [];
   const out: DigestContactOptOut[] = [];
+  const seen = new Set<string>();
   for (const row of rows) {
     if (!row || typeof row !== "object") continue;
-    const record = row as { created_at?: unknown; payload?: unknown };
-    const payload =
-      record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
-        ? (record.payload as {
-            contact_name?: unknown;
-            contact_e164?: unknown;
-            about_e164?: unknown;
-            quote?: unknown;
-            stopped_flows?: unknown;
-          })
-        : {};
+    const record = row as {
+      customer_e164?: unknown;
+      display_name?: unknown;
+      do_not_contact_at?: unknown;
+      do_not_contact_quote?: unknown;
+    };
     const phone =
-      typeof payload.contact_e164 === "string" && payload.contact_e164.trim()
-        ? payload.contact_e164.trim()
-        : typeof payload.about_e164 === "string"
-          ? payload.about_e164.trim()
-          : "";
+      typeof record.customer_e164 === "string" ? record.customer_e164.trim() : "";
     if (!phone) continue;
+    if (seen.has(phone)) continue;
+    seen.add(phone);
     const name =
-      typeof payload.contact_name === "string" && payload.contact_name.trim()
-        ? payload.contact_name.trim()
+      typeof record.display_name === "string" && record.display_name.trim()
+        ? record.display_name.trim()
         : phone;
-    const at = typeof record.created_at === "string" ? record.created_at : "";
+    const at = typeof record.do_not_contact_at === "string" ? record.do_not_contact_at : "";
     const quote =
-      typeof payload.quote === "string" && payload.quote.trim() ? payload.quote.trim() : "STOP";
-    const stoppedFlows = Array.isArray(payload.stopped_flows)
-      ? payload.stopped_flows
-          .filter((f): f is string => typeof f === "string" && f.trim() !== "")
-          .map((f) => f.trim())
-      : [];
-    out.push({
-      name,
-      phone,
-      at,
-      quote,
-      ...(stoppedFlows.length > 0 ? { stoppedFlows } : {})
-    });
+      typeof record.do_not_contact_quote === "string" &&
+      record.do_not_contact_quote.trim()
+        ? record.do_not_contact_quote.trim()
+        : "STOP";
+    out.push({ name, phone, at, quote });
   }
   return out;
 }

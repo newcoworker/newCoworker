@@ -379,14 +379,24 @@ describe("the digest lists contact opt-outs (STOP)", () => {
    * mechanism available. The mapper itself is unit tested in
    * tests/digest-builder.test.ts; this pins the query and the wiring.
    */
-  it("queries the do_not_contact dashboard notices in the window", () => {
-    expect(DENO_DIGEST).toContain('.from("notifications")');
-    expect(DENO_DIGEST).toContain('.eq("kind", "do_not_contact")');
-    expect(DENO_DIGEST).toContain('.eq("delivery_channel", "dashboard")');
-    expect(DENO_DIGEST).toContain('.eq("status", "sent")');
-    expect(DENO_DIGEST).toContain('.gte("created_at", sinceIso)');
-    expect(DENO_DIGEST).toContain(".limit(25)");
-    expect(DENO_DIGEST).toContain("contactOptOutsFromRows(");
+  it("queries the contacts do_not_contact flag in the window", () => {
+    // Scope to the opt-out block so the assertions pin THIS query, not a
+    // same-named string elsewhere in the file (the delivered-count query
+    // below also reads notifications). The mapper call is the anchor: the
+    // query sits just above it.
+    const start = DENO_DIGEST.indexOf("contactOptOutsFromRows(");
+    expect(start, "no contact opt-out query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const block = DENO_DIGEST.slice(Math.max(0, start - 1400), start + 40);
+    expect(block).toContain('.from("contacts")');
+    expect(block).toContain('.eq("do_not_contact", true)');
+    expect(block).toContain('.gte("do_not_contact_at", sinceIso)');
+    expect(block).toContain(".limit(25)");
+    expect(block).toContain("contactOptOutsFromRows(");
+    // No notification filter in the block: the section must not depend on
+    // dashboard delivery, the opt_out_sms_alerts toggle, or the category.
+    expect(block).not.toContain('.eq("kind", "do_not_contact")');
+    expect(block).not.toContain('.eq("delivery_channel", "dashboard")');
+    expect(block).not.toContain('.eq("status", "sent")');
     // The mapped opt-outs reach the activity the email model renders.
     expect(DENO_DIGEST).toMatch(/contactOptOuts[,\s]/);
   });
