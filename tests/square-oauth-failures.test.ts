@@ -175,7 +175,7 @@ describe("logSquareOAuthFailure builds the row", () => {
     });
     const call = mockedRecordSystemLog.mock.calls[0][0];
     expect(call.level).toBe("error");
-    expect(call.payload.errorCode).toBe("invalid_client");
+    expect(call.payload?.errorCode).toBe("invalid_client");
   });
 
   it("builds an error row for request_failed and upstream_timeout", async () => {
@@ -228,8 +228,8 @@ describe("logSquareOAuthFailure builds the row", () => {
     const call = mockedRecordSystemLog.mock.calls[0][0];
     expect(call.level).toBe("warn");
     expect(call.message).toBe("Square OAuth failed at load_account: unknown");
-    expect(call.payload.errorCode).toBe("unknown");
-    expect(call.payload.squareErrors).toEqual([]);
+    expect(call.payload?.errorCode).toBe("unknown");
+    expect(call.payload?.squareErrors).toEqual([]);
   });
 
   it("redacts tokens, codes and secrets from the logged payload", async () => {
@@ -257,7 +257,7 @@ describe("logSquareOAuthFailure builds the row", () => {
     expect(json).not.toContain("secret");
     expect(json).not.toContain("EAAA");
     expect(json).not.toContain("Bearer");
-    expect(call.payload.squareErrors).toEqual([
+    expect(call.payload?.squareErrors).toEqual([
       { code: "UNAUTHORIZED", detail: "Not authorized" }
     ]);
   });
