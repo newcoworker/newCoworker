@@ -1840,6 +1840,7 @@ describe("resolve_knowledge_conflict", () => {
       ok: true as const,
       resolved: true,
       undone: false,
+      conflictId: CONFLICT_ID,
       confirmedValue: "$150/week",
       edits: [],
       message: "Confirmed $150/week. 1 location updated."
@@ -1851,7 +1852,13 @@ describe("resolve_knowledge_conflict", () => {
         args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
       },
       { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
-    )) as { ok: boolean; confirmedValue?: string; message?: string; note?: string };
+    )) as {
+      ok: boolean;
+      conflictId?: string;
+      confirmedValue?: string;
+      message?: string;
+      note?: string;
+    };
     expect(core).toHaveBeenCalledTimes(1);
     expect(core).toHaveBeenCalledWith(
       {
@@ -1864,6 +1871,7 @@ describe("resolve_knowledge_conflict", () => {
       expect.anything()
     );
     expect(res.ok).toBe(true);
+    expect(res.conflictId).toBe(CONFLICT_ID);
     expect(res.confirmedValue).toBe("$150/week");
     expect(res.note).toMatch(/Tell the owner exactly what changed/);
   });
@@ -1992,6 +2000,7 @@ describe("resolve_knowledge_conflict", () => {
       ok: true as const,
       resolved: false,
       undone: true,
+      conflictId: CONFLICT_ID,
       edits: [],
       message: "Undone. 1 location updated. The conflict is open again."
     }));
@@ -1999,12 +2008,13 @@ describe("resolve_knowledge_conflict", () => {
       BIZ,
       { name: "resolve_knowledge_conflict", args: { conflict_id: CONFLICT_ID, revert: true } },
       { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
-    )) as { ok: boolean; undone?: boolean; message?: string };
+    )) as { ok: boolean; conflictId?: string; undone?: boolean; message?: string };
     expect(core).toHaveBeenCalledWith(
       expect.objectContaining({ conflictId: CONFLICT_ID, revert: true }),
       expect.anything()
     );
     expect(res.ok).toBe(true);
+    expect(res.conflictId).toBe(CONFLICT_ID);
     expect(res.undone).toBe(true);
     expect(res.message).toContain("Undone.");
   });

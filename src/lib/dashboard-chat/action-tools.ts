@@ -1932,6 +1932,7 @@ export async function executeActionTool(
           ok: true,
           resolved: result.resolved,
           undone: result.undone,
+          conflictId: result.conflictId,
           ...(result.confirmedValue !== undefined
             ? { confirmedValue: result.confirmedValue }
             : {}),

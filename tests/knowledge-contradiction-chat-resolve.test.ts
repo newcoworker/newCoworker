@@ -205,6 +205,7 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
       ok: true,
       resolved: true,
       undone: false,
+      conflictId: CONFLICT_ID,
       confirmedValue: "$150/week",
       edits: [],
       message: "Confirmed $150/week. 1 location updated."
@@ -422,6 +423,7 @@ describe("resolveKnowledgeConflictFromChat: the card's undo", () => {
       ok: true,
       resolved: false,
       undone: true,
+      conflictId: CONFLICT_ID,
       edits: [],
       message: "Undone. 1 location updated. The conflict is open again."
     });
@@ -581,6 +583,60 @@ describe("chat resolution through the real resolve path", () => {
     );
     expect(undone.ok).toBe(true);
     expect(undone).toMatchObject({ undone: true, resolved: false });
+    expect(state.identityDoc).toContain("$100/week");
+    expect(state.memoryDoc).toContain("$200/week");
+    expect(deps.reopen).toHaveBeenCalledWith(CONFLICT_ID);
+  });
+
+  it("confirms in chat by fact, then undoes in chat by fact, and the value reverts everywhere", async () => {
+    // NCPO (LEUA): undo by fact only searched the open list, and a
+    // resolved conflict is not open, so "put that back" could never
+    // find the conflict it just confirmed. The undo lookup also
+    // searches resolved conflicts, and both results return the
+    // conflict id so the model can name it on the next turn.
+    const { state, deps } = realHarness();
+    const row = await deps.getConflict();
+    const listConflicts = vi.fn(async () => (state.resolution ? [] : [{ ...row, status: "open" as const }]));
+    const listResolvedConflicts = vi.fn(async () =>
+      state.resolution ? [{ ...row, status: "resolved" as const, resolution: state.resolution }] : []
+    );
+    const resolved = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: REAL_BIZ,
+        fact: "price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolveDeps: deps as never,
+        listConflicts: listConflicts as never,
+        listResolvedConflicts: listResolvedConflicts as never
+      }
+    );
+    expect(resolved.ok).toBe(true);
+    expect(resolved).toMatchObject({ resolved: true, confirmedValue: "$150/week" });
+    if (resolved.ok) expect(resolved.conflictId).toBe(CONFLICT_ID);
+    expect(state.identityDoc).toContain("$150/week");
+    expect(state.memoryDoc).toContain("$150/week");
+
+    const undone = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: REAL_BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolveDeps: deps as never,
+        listConflicts: listConflicts as never,
+        listResolvedConflicts: listResolvedConflicts as never
+      }
+    );
+    expect(undone.ok).toBe(true);
+    expect(undone).toMatchObject({ undone: true, resolved: false });
+    if (undone.ok) expect(undone.conflictId).toBe(CONFLICT_ID);
     expect(state.identityDoc).toContain("$100/week");
     expect(state.memoryDoc).toContain("$200/week");
     expect(deps.reopen).toHaveBeenCalledWith(CONFLICT_ID);

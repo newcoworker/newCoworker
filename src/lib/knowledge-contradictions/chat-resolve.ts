@@ -41,7 +41,7 @@ import {
   revertConflictResolution,
   type ResolveDeps
 } from "./resolve";
-import { listOpenConflicts, type ConflictEditRecord } from "./store";
+import { listOpenConflicts, listResolvedConflicts, type ConflictEditRecord } from "./store";
 
 /** The card's write rate, shared so chat and card cannot drift apart. */
 export const KNOWLEDGE_CONFLICT_WRITE_RATE: RateLimitConfig = {
@@ -82,6 +82,8 @@ export type ChatResolveDeps = {
   revert?: typeof revertConflictResolution;
   /** Injectable open-conflict list (tests); production reads the store. */
   listConflicts?: typeof listOpenConflicts;
+  /** Injectable resolved-conflict list (tests); production reads the store. */
+  listResolvedConflicts?: typeof listResolvedConflicts;
   /** Deps forwarded to resolveConflict / revertConflictResolution. */
   resolveDeps?: ResolveDeps;
 };
@@ -91,6 +93,8 @@ export type ChatResolveResult =
       ok: true;
       resolved: boolean;
       undone: boolean;
+      /** The conflict this turn confirmed or undid, so the model can name it on the next turn. */
+      conflictId: string;
       confirmedValue?: string;
       edits: ConflictEditRecord[];
       message: string;
@@ -108,8 +112,11 @@ export type ChatResolveResult =
  * `conflictId` names the conflict from the dashboard card; `fact` names
  * it by the fact label or key from the UNCONFIRMED FACTS note instead
  * ("the weekly price"), for an owner who never saw the card. An id wins
- * when both are given. A fact that matches nothing, or more than one open
- * conflict, is refused with a message that asks the owner to pick.
+ * when both are given. A fact that matches nothing, or more than one
+ * conflict, is refused with a message that asks the owner to pick. An
+ * undo by fact also searches resolved conflicts, since the conflict it
+ * names is no longer open. Both the confirm and the undo return the
+ * conflict id, so the model can name it on the next turn.
  */
 export async function resolveKnowledgeConflictFromChat(
   args: {
@@ -153,8 +160,15 @@ export async function resolveKnowledgeConflictFromChat(
   if (!conflictId && args.fact) {
     const listConflicts = deps.listConflicts ?? listOpenConflicts;
     const open = await listConflicts(args.businessId);
+    // An undo names a conflict that is already resolved, so it is no
+    // longer in the open list: search the resolved list too. A confirm
+    // only ever names an open conflict.
+    const rows =
+      args.revert === true
+        ? [...open, ...(await (deps.listResolvedConflicts ?? listResolvedConflicts)(args.businessId))]
+        : open;
     const wanted = args.fact.trim().toLowerCase();
-    const matches = open.filter(
+    const matches = rows.filter(
       (row) =>
         row.fact_key.toLowerCase() === wanted || row.fact_label.toLowerCase() === wanted
     );
@@ -162,14 +176,17 @@ export async function resolveKnowledgeConflictFromChat(
       return {
         ok: false,
         code: "validation",
-        message: `I could not find an open conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the open conflicts.`
+        message:
+          args.revert === true
+            ? `I could not find a conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the conflicts.`
+            : `I could not find an open conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the open conflicts.`
       };
     }
     if (matches.length > 1) {
       return {
         ok: false,
         code: "validation",
-        message: `More than one open conflict matches "${args.fact.trim()}". Name the exact fact from the dashboard card so I confirm the right one.`
+        message: `More than one conflict matches "${args.fact.trim()}". Name the exact fact from the dashboard card so I ${args.revert === true ? "undo" : "confirm"} the right one.`
       };
     }
     conflictId = matches[0]?.id;
@@ -191,6 +208,7 @@ export async function resolveKnowledgeConflictFromChat(
       ok: true,
       resolved: false,
       undone: true,
+      conflictId,
       edits: result.edits,
       message: result.message
     };
@@ -216,6 +234,7 @@ export async function resolveKnowledgeConflictFromChat(
     ok: true,
     resolved: true,
     undone: false,
+    conflictId,
     confirmedValue: result.confirmedValue,
     edits: result.edits,
     message: result.message
