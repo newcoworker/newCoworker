@@ -4743,6 +4743,12 @@
     "calendarWarningSubject": "Aviso: las revisiones del calendario están fallando",
     "calendarWarningHeading": "Aviso: las revisiones del calendario están fallando",
     "calendarEscalationBody": "Las revisiones del calendario fallaron {count} veces en la última hora y siguen fallando. Este aviso no se resolvió, así que ahora es un error del sistema.",
+    "smsTriggerSubject": "Una automatización no atendió mensajes entrantes",
+    "smsTriggerHeading": "Una automatización no atendió mensajes entrantes",
+    "smsTriggerBody": "{count} mensajes entrantes coincidieron con una automatización en las últimas 24 horas, pero nunca se inició. Revisa la automatización. No reenvíes los mensajes antiguos a menos que sepas que todavía es seguro enviarlos; algunos caducan rápido.",
+    "smsTriggerWarningSubject": "Aviso: una automatización no atendió mensajes entrantes",
+    "smsTriggerWarningHeading": "Aviso: una automatización no atendió mensajes entrantes",
+    "smsTriggerEscalationBody": "{count} mensajes entrantes coincidieron con una automatización en las últimas 24 horas, pero todavía no se ha iniciado. Revisa la automatización. No reenvíes los mensajes antiguos a menos que sepas que todavía es seguro enviarlos; algunos caducan rápido. Este aviso no se resolvió, así que ahora es un error del sistema.",
     "openFlows": "Abrir automatizaciones",
     "openIntegrations": "Abrir integraciones"
   }

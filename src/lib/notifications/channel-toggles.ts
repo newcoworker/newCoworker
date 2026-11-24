@@ -54,7 +54,8 @@ const CHANNEL_TOGGLE_KEYS = [
   "image_limit_alerts",
   "aiflow_failure_alerts",
   "customer_reply_alerts",
-  "unassigned_booking_alerts"
+  "unassigned_booking_alerts",
+  "opt_out_sms_alerts"
 ] as const satisfies readonly (keyof NotificationPreferencesUpdate)[];
 
 export type ChannelToggleKey = (typeof CHANNEL_TOGGLE_KEYS)[number];

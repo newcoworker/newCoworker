@@ -50,6 +50,23 @@ export type DigestOutreachOptOut = {
   detail?: string;
 };
 
+/**
+ * A contact who opted out (STOP) during the window, read from the
+ * do_not_contact dashboard notice rows. Distinct from
+ * {@link DigestOutreachOptOut}: that is a prospect unsubscribing from
+ * outreach email, this is a customer texting STOP to the business number.
+ */
+export type DigestContactOptOut = {
+  /** Display name, falling back to the phone when the row carries none. */
+  name: string;
+  phone: string;
+  at: string;
+  /** The opt-out keyword as texted, defaulting to "STOP". */
+  quote?: string;
+  /** Follow-up flows the opt-out stopped, when any. */
+  stoppedFlows?: string[];
+};
+
 export type DigestActivity = {
   /** Dashboard chat turns (dashboard_chat_jobs rows in window). */
   chatTurns: number;
@@ -85,6 +102,13 @@ export type DigestActivity = {
    * a quiet day with an opt-out still sends the summary.
    */
   outreachOptOuts?: DigestOutreachOptOut[];
+  /**
+   * Contacts who opted out (STOP) during the window. Optional so a caller
+   * that does not query the notices still typechecks. Counted as
+   * customer-facing: a quiet day with an opt-out still sends the summary,
+   * whatever the opt_out_sms_alerts toggle is set to.
+   */
+  contactOptOuts?: DigestContactOptOut[];
 };
 
 /**
@@ -286,7 +310,8 @@ export function totalDigestEvents(a: DigestActivity): number {
     a.calls.length +
     a.aiFlowRuns.length +
     a.newCustomers.length +
-    (a.outreachOptOuts?.length ?? 0)
+    (a.outreachOptOuts?.length ?? 0) +
+    (a.contactOptOuts?.length ?? 0)
   );
 }
 
@@ -311,7 +336,8 @@ export function hasCustomerFacingDigestActivity(a: DigestActivity): boolean {
     a.calls.length > 0 ||
     a.newCustomers.length > 0 ||
     a.urgentAlerts > 0 ||
-    (a.outreachOptOuts?.length ?? 0) > 0
+    (a.outreachOptOuts?.length ?? 0) > 0 ||
+    (a.contactOptOuts?.length ?? 0) > 0
   );
 }
 
@@ -357,6 +383,14 @@ export function buildDigestEventLinks(activity: DigestActivity): DigestEventLink
     detail.push({
       label: `Prospect opted out: ${who}${why}`,
       href: "/dashboard/marketing",
+      ...(opt.at ? { at: opt.at } : {})
+    });
+  }
+  for (const opt of activity.contactOptOuts ?? []) {
+    const who = opt.name && opt.name !== opt.phone ? `${opt.name} (${opt.phone})` : opt.phone;
+    detail.push({
+      label: `Contact opted out: ${who}`,
+      href: `/dashboard/customers/${encodeURIComponent(opt.phone)}`,
       ...(opt.at ? { at: opt.at } : {})
     });
   }
@@ -453,6 +487,53 @@ export function outreachOptOutsFromRows(rows: unknown): DigestOutreachOptOut[] {
   return out;
 }
 
+/** do_not_contact dashboard notice rows, dropping anything without a phone. */
+export function contactOptOutsFromRows(rows: unknown): DigestContactOptOut[] {
+  if (!Array.isArray(rows)) return [];
+  const out: DigestContactOptOut[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const record = row as { created_at?: unknown; payload?: unknown };
+    const payload =
+      record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
+        ? (record.payload as {
+            contact_name?: unknown;
+            contact_e164?: unknown;
+            about_e164?: unknown;
+            quote?: unknown;
+            stopped_flows?: unknown;
+          })
+        : {};
+    const phone =
+      typeof payload.contact_e164 === "string" && payload.contact_e164.trim()
+        ? payload.contact_e164.trim()
+        : typeof payload.about_e164 === "string"
+          ? payload.about_e164.trim()
+          : "";
+    if (!phone) continue;
+    const name =
+      typeof payload.contact_name === "string" && payload.contact_name.trim()
+        ? payload.contact_name.trim()
+        : phone;
+    const at = typeof record.created_at === "string" ? record.created_at : "";
+    const quote =
+      typeof payload.quote === "string" && payload.quote.trim() ? payload.quote.trim() : "STOP";
+    const stoppedFlows = Array.isArray(payload.stopped_flows)
+      ? payload.stopped_flows
+          .filter((f): f is string => typeof f === "string" && f.trim() !== "")
+          .map((f) => f.trim())
+      : [];
+    out.push({
+      name,
+      phone,
+      at,
+      quote,
+      ...(stoppedFlows.length > 0 ? { stoppedFlows } : {})
+    });
+  }
+  return out;
+}
+
 export function windowLabel(window: DigestWindow): { title: string; span: string } {
   return window === "weekly"
     ? { title: "Weekly summary", span: "the last 7 days" }
@@ -516,6 +597,21 @@ export function buildDigestEmailModel(opts: {
     });
     if (optOuts.length > 10) lines.push(`…and ${optOuts.length - 10} more`);
     sections.push({ heading: "Prospecting", lines });
+  }
+
+  const contactOptOuts = activity.contactOptOuts ?? [];
+  if (contactOptOuts.length > 0) {
+    const lines = contactOptOuts.slice(0, 10).map((opt) => {
+      const who = opt.name && opt.name !== opt.phone ? `${opt.name} (${opt.phone})` : opt.phone;
+      const base = `${who} texted "${opt.quote ?? "STOP"}"`;
+      const stopped =
+        opt.stoppedFlows && opt.stoppedFlows.length > 0
+          ? `. Stopped: ${opt.stoppedFlows.join(", ")}`
+          : "";
+      return base + stopped;
+    });
+    if (contactOptOuts.length > 10) lines.push(`…and ${contactOptOuts.length - 10} more`);
+    sections.push({ heading: `Opt-outs (${contactOptOuts.length})`, lines });
   }
 
   if (activity.newCustomers.length > 0) {

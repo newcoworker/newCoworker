@@ -1514,5 +1514,24 @@ describe("sweepQueueHealth", () => {
     const calendarEs = queueHealthEmail("calendar", "es", 11, "error", false);
     expect(calendarEs.subject).toContain("fallando");
     expect(calendarEs.body).toContain("11");
+    const smsTrigger = queueHealthEmail("sms_trigger", "en", 3, "error", false);
+    expect(smsTrigger.subject).toBe("An automation missed incoming texts");
+    expect(smsTrigger.body).toBe(
+      "3 incoming texts matched an automation in the last 24 hours, but it never started. Check the automation. Do not replay old texts unless you know they are still safe to send; some are time-sensitive."
+    );
+    expect(smsTrigger.body).not.toContain("replay the missed texts");
+    const smsTriggerWarn = queueHealthEmail("sms_trigger", "es", 3, "warn", false);
+    expect(smsTriggerWarn.subject).toContain("Aviso:");
+    expect(smsTriggerWarn.body).toContain("3 mensajes entrantes");
+    expect(smsTriggerWarn.body).toContain("No reenvíes los mensajes antiguos");
+    expect(smsTriggerWarn.body).not.toContain("repite los mensajes perdidos");
+    const smsTriggerEscalated = queueHealthEmail("sms_trigger", "en", 3, "error", true);
+    expect(smsTriggerEscalated.body).toContain("still has not started");
+    expect(smsTriggerEscalated.body).toContain("Do not replay old texts");
+    expect(smsTriggerEscalated.body).toContain("system error");
+    const smsTriggerEscalatedEs = queueHealthEmail("sms_trigger", "es", 3, "error", true);
+    expect(smsTriggerEscalatedEs.body).toContain("todavía no se ha iniciado");
+    expect(smsTriggerEscalatedEs.body).toContain("No reenvíes los mensajes antiguos");
+    expect(smsTriggerEscalatedEs.body).toContain("error del sistema");
   });
 });

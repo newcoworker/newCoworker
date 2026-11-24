@@ -10,6 +10,12 @@
  * One open incident is one alert. The first two in a 24 hour streak are
  * warnings. The third, or one still open after 2 hours, is a system error.
  *
+ * Also runs the sibling SMS-trigger sweep: an enabled SMS flow whose
+ * triggers matched recent inbound texts but which started no runs in the
+ * last 24 hours (a failure the queue sweep cannot see, because no run was
+ * ever queued). That sweep never throws; its own errors ride in its
+ * summary.
+ *
  * 60s matches the Edge bridge.
  */
 
@@ -18,6 +24,7 @@ import { errorResponse, successResponse } from "@/lib/api-response";
 import { withSweepRun } from "@/lib/cron/sweep-run";
 import { logger } from "@/lib/logger";
 import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+import { sweepSmsTriggerHealth } from "@/lib/ai-flows/sms-trigger-health";
 
 export const maxDuration = 60;
 export const runtime = "nodejs";
@@ -29,6 +36,7 @@ async function runSweep(request: Request): Promise<Response> {
   const startedAt = Date.now();
   try {
     const result = await sweepQueueHealth();
+    const smsTriggerHealth = await sweepSmsTriggerHealth();
     const durationMs = Date.now() - startedAt;
     logger.info("aiflow-queue-health: summary", {
       stuck: result.stuck,
@@ -44,9 +52,23 @@ async function runSweep(request: Request): Promise<Response> {
       queueEscalated: result.queueEscalated,
       calendarEscalated: result.calendarEscalated,
       errors: result.errors.length,
+      smsFlowsChecked: smsTriggerHealth.flowsChecked,
+      smsMissed: smsTriggerHealth.missed,
+      smsPending: smsTriggerHealth.pending,
+      smsAlerted: smsTriggerHealth.alerted,
+      smsCleared: smsTriggerHealth.cleared,
+      smsEscalated: smsTriggerHealth.escalated,
+      smsLeaseSkipped: smsTriggerHealth.leaseSkipped,
+      smsTruncated: smsTriggerHealth.truncated,
+      smsErrors: smsTriggerHealth.errors.length,
       durationMs
     });
-    return successResponse({ ...result, durationMs, sweep: "aiflow-queue-health" });
+    return successResponse({
+      ...result,
+      smsTriggerHealth,
+      durationMs,
+      sweep: "aiflow-queue-health"
+    });
   } catch (err) {
     logger.error("aiflow-queue-health: failed", {
       error: err instanceof Error ? err.message : String(err)

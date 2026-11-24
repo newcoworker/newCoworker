@@ -41,6 +41,9 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     // are operational faults. Muting leads must not hide them.
     case "aiflow_queue_stuck":
     case "aiflow_calendar_precheck_burst":
+    // A missed SMS trigger is the same kind of operational fault: the
+    // sweep pages only when an automation silently never started.
+    case "aiflow_sms_trigger_missed":
       return "system";
     default:
       return "general";
