@@ -486,6 +486,80 @@ describe("sweepSmsTriggerHealth", () => {
     expect(recordSystemLog).not.toHaveBeenCalled();
   });
 
+  it("stays quiet when a flow is re-enabled after matching texts arrived while it was off", async () => {
+    // Bugbot (Nov 23 2026): the watermark keeps the first-sweep
+    // not_before_ms forever, so a flow disabled while matching texts
+    // arrive and re-enabled within 24 hours pages for misses from while
+    // it was off. The re-enable floor is ai_flows.enabled_changed_at,
+    // stamped by the trg_ai_flows_enabled_changed trigger on every
+    // enabled flip, so matches from before the re-enable never count.
+    // Watermark T0 is 2 hours ago, the matching text arrived 1 hour ago
+    // (while disabled), the flow was re-enabled 30 minutes ago.
+    const { db } = healthDb({
+      flows: {
+        data: [
+          {
+            ...cueFlow(),
+            enabled_changed_at: new Date(NOW_MS - 30 * 60_000).toISOString()
+          }
+        ],
+        error: null
+      },
+      jobsByBusiness: {
+        [BIZ]: { data: [cueJob("job-disabled", NOW_MS - 60 * 60_000)], error: null }
+      },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      watermarksByBusiness: {
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 2 * 60 * 60_000)], error: null }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary).toMatchObject({ flowsChecked: 1, missed: 0, pending: 0, alerted: 0 });
+    expect(summary.errors).toEqual([]);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("still alerts for a real miss after re-enable", async () => {
+    // Pin: the re-enable floor must not swallow a genuine miss. The flow
+    // was re-enabled 1 hour ago, the matching text arrived after that,
+    // and a recent pending log already confirms it, so the sweep pages.
+    const { db } = healthDb({
+      flows: {
+        data: [
+          {
+            ...cueFlow(),
+            enabled_changed_at: new Date(NOW_MS - 60 * 60_000).toISOString()
+          }
+        ],
+        error: null
+      },
+      jobsByBusiness: { [BIZ]: { data: [cueJob()], error: null } },
+      runsByBusiness: { [BIZ]: { data: [], error: null } },
+      watermarksByBusiness: {
+        [BIZ]: { data: [watermarkRow("flow-1", NOW_MS - 2 * 60 * 60_000)], error: null }
+      },
+      stateByBusiness: {
+        [BIZ]: {
+          data: [
+            stateRow(
+              "aiflow_sms_trigger_missed_pending",
+              "flow-1",
+              new Date(NOW_MS - 4 * 60_000).toISOString()
+            )
+          ],
+          error: null
+        }
+      }
+    });
+    const summary = await sweepSmsTriggerHealth({ now: NOW, client: db });
+    expect(summary.missed).toBe(1);
+    expect(summary.alerted).toBe(1);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(call.payload).toMatchObject({ flow_id: "flow-1", match_count: 1 });
+  });
+
   it("alerts for a miss that arrived after the watermark", async () => {
     const { db } = healthDb({
       flows: { data: [cueFlow()], error: null },

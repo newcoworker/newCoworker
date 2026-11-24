@@ -1262,6 +1262,31 @@ describe("notifications/dispatch", () => {
     ).toBe(true);
   });
 
+  it("gates a missed SMS trigger alert on category_system", async () => {
+    // Bugbot (Nov 23 2026): aiflow_sms_trigger_missed was not mapped in
+    // resolveNotificationCategory, so it fell through to the ungated
+    // "general" category and owners with category_system off still got
+    // paged. It must map to "system" like its siblings.
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...PREFS_ON,
+      category_system: false
+    } as never);
+    await dispatchUrgentNotification({
+      businessId: BIZ,
+      summary: "1 incoming text matched an automation in the last 24 hours, but it never started.",
+      kind: "aiflow_sms_trigger_missed"
+    });
+    expect(sendOwnerEmail).not.toHaveBeenCalled();
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    const rows = vi.mocked(insertNotification).mock.calls.map((c) => c[0] as Record<string, unknown>);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(
+      rows.every(
+        (r) => (r.payload as Record<string, unknown>).reason === "category_system_disabled"
+      )
+    ).toBe(true);
+  });
+
   // A business that never connected WhatsApp has no WhatsApp channel to
   // report on, so NO whatsapp row is written on ANY branch. The check used
   // to sit on the delivery path only, so the branches below still wrote

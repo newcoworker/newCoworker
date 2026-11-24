@@ -30,6 +30,17 @@
  * non-error rows after 30 days, which would silently hide a real miss
  * when the sweep re-stamped at now.
  *
+ * Re-enable floor: the watermark never advances, so a flow disabled
+ * while matching texts arrive and re-enabled within 24 hours would page
+ * for misses from while it was off. The effective floor is the later of
+ * the watermark and ai_flows.enabled_changed_at, stamped by the
+ * trg_ai_flows_enabled_changed trigger on every enabled flip, whatever
+ * path flipped it. This is done in the sweep itself, not by patching
+ * each toggle path, and it needs no schema change: the trigger already
+ * exists. A disable and re-enable inside one 5 minute sweep interval is
+ * still caught, because the trigger stamps the exact flip time, not the
+ * sweep time.
+ *
  * Fail open per flow: a load or evaluation failure for one flow or business
  * is recorded in summary.errors and never blocks the other flows, and a
  * flow whose state cannot be read is never paged on partial data. A run
@@ -147,7 +158,13 @@ export type MissedSmsTrigger = {
   sampleText: string;
 };
 
-type FlowRow = { id: string; business_id: string; definition: unknown };
+type FlowRow = {
+  id: string;
+  business_id: string;
+  definition: unknown;
+  /** When enabled last flipped, stamped by trg_ai_flows_enabled_changed. Null = never toggled. */
+  enabled_changed_at?: string | null;
+};
 
 type JobRow = { id: string; payload: Record<string, unknown>; created_at: string };
 
@@ -512,16 +529,31 @@ async function sweepBusiness(
   // The watermark is stamped once per flow on its first sweep, at now,
   // so matches from before monitoring started never alert. A flow with
   // no stamp yet is stamped here and evaluated from now on.
+  //
+  // Re-enable floor: the watermark alone would page for matches that
+  // arrived while the flow was disabled, because the first-sweep stamp
+  // never advances. ai_flows.enabled_changed_at is stamped by the
+  // trg_ai_flows_enabled_changed trigger on every enabled flip, whatever
+  // path flipped it (dashboard toggle, MCP or owner chat,
+  // restore_flow_version), so the effective floor is the later of the
+  // watermark and the last re-enable. Matches from before the re-enable
+  // never count, matches after it still do. A flow never toggled has a
+  // null enabled_changed_at, so the watermark alone decides.
   const watermarks = await loadSmsTriggerWatermarks(db, businessId, flowIds);
   const notBeforeMsByFlow = new Map<string, number>();
   for (const flow of flows) {
     const existing = watermarks.get(flow.id);
+    const reenabledMs =
+      typeof flow.enabled_changed_at === "string"
+        ? Date.parse(flow.enabled_changed_at)
+        : NaN;
+    const reenableFloor = Number.isFinite(reenabledMs) ? reenabledMs : Number.NEGATIVE_INFINITY;
     if (existing !== undefined) {
-      notBeforeMsByFlow.set(flow.id, existing);
+      notBeforeMsByFlow.set(flow.id, Math.max(existing, reenableFloor));
       continue;
     }
     await stampSmsTriggerWatermark(db, businessId, flow.id, nowMs, now.toISOString());
-    notBeforeMsByFlow.set(flow.id, nowMs);
+    notBeforeMsByFlow.set(flow.id, Math.max(nowMs, reenableFloor));
   }
 
   const missed = detectMissedSmsTriggers({
@@ -714,7 +746,7 @@ export async function sweepSmsTriggerHealth(opts?: {
     try {
       const { data: flowRows, error: flowErr } = await db
         .from("ai_flows")
-        .select("id, business_id, definition")
+        .select("id, business_id, definition, enabled_changed_at")
         .eq("enabled", true)
         .is("deleted_at", null);
       if (flowErr) {
