@@ -1006,7 +1006,10 @@ export async function fetchConnectionReply(args: {
         bodyContains: [],
         lookbackMinutes
       },
-      args.db
+      args.db,
+      // Oneshot-only opt-ins: the worker's email_extract step uses the
+      // defaults, so a live tenant flow is unaffected.
+      { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
     );
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
