@@ -22,10 +22,35 @@
  * buildContext persists, so the call briefing, the cadence texts, and the
  * voice-bridge owner summary (which reads the live run vars at hangup)
  * all see it. Live flow definitions are unchanged.
+ *
+ * Identity resolution (resolveLeadIdentityForInherit), in order, failing
+ * open on any read error: (a) vars.lead_phone (last 10 digits) and/or
+ * vars.lead_email (lowercased); (b) vars.__lead_contact_id, the contacts
+ * row for the same business, its customer_e164 and email; (c) contact
+ * event triggers only (tag_changed, contact_created, owner_assigned), the
+ * contacts row for trigger.from (alias-aware) or trigger.contact_email,
+ * else the raw trigger values; (d) never trigger.from on any other
+ * channel (SMS, partner). Each step only fills blanks.
+ *
+ * The prior-run query filters in the database by this lead's identity
+ * (context->vars->>lead_phone on the E.164 and 10-digit stored forms, or
+ * context->vars->>lead_email case-insensitively), so the 20-row limit
+ * applies per lead, not per tenant. Expected plan: index scan on
+ * ai_flow_runs_business_id_idx (business_id, created_at desc) with the
+ * JSONB filter applied per row, stopping after 20 matches; no new index,
+ * because the per-lead filter is a filter rather than an index condition
+ * and the in-memory match below is the exact gate.
  */
 
 import { isCoarsePostalAddress } from "./referral_identity.ts";
 import { readLeadAddress } from "./lead_alert_header.ts";
+import {
+  contactAliasOrFilter,
+  emailIlikePattern,
+  isEmailContactKey,
+  isFilterSafeEmail
+} from "../contact_key.ts";
+import { e164LookupValues, normalizeE164 } from "../normalize_e164.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyClient = any;
@@ -40,6 +65,137 @@ type PriorRunRow = {
     vars?: Record<string, unknown> | null;
   } | null;
 };
+
+/** The lead identity inherit matches on: last-10 phone, E.164 phone, lowercased email. Any arm may be "". */
+export type LeadIdentity = {
+  phone10: string;
+  phoneE164: string;
+  email: string;
+};
+
+const EMPTY_IDENTITY: LeadIdentity = { phone10: "", phoneE164: "", email: "" };
+
+/** Trigger channels whose trigger.from and trigger.contact_email name the lead. */
+const CONTACT_EVENT_CHANNELS = new Set(["tag_changed", "contact_created", "owner_assigned"]);
+
+function isContactEventTrigger(trigger: Record<string, unknown> | null | undefined): boolean {
+  const channel = typeof trigger?.channel === "string" ? trigger.channel : "";
+  return CONTACT_EVENT_CHANNELS.has(channel);
+}
+
+/** Fill the blanks of an identity from a contacts row (customer_e164 and email). */
+function fillIdentityFromContactRow(
+  identity: LeadIdentity,
+  row: { customer_e164?: unknown; email?: unknown } | null
+): void {
+  if (!row) return;
+  if (!identity.phone10 && typeof row.customer_e164 === "string") {
+    identity.phone10 = phoneKey(row.customer_e164);
+    const rowE164 = normalizeE164(row.customer_e164);
+    if (rowE164) identity.phoneE164 = rowE164;
+  }
+  if (!identity.email && typeof row.email === "string") {
+    identity.email = emailKey(row.email);
+  }
+}
+
+/**
+ * Resolve the lead identity inherit matches on, in NCPO's order, failing
+ * open on any read error: (a) vars.lead_phone and/or vars.lead_email;
+ * (b) vars.__lead_contact_id, the contacts row for the same business;
+ * (c) contact-event triggers only, the contacts row for trigger.from or
+ * trigger.contact_email, else the raw trigger values; (d) never
+ * trigger.from on any other channel. Each step only fills blanks.
+ */
+export async function resolveLeadIdentityForInherit(
+  supabase: AnyClient,
+  businessId: string,
+  vars: Record<string, unknown> | null | undefined,
+  trigger?: Record<string, unknown> | null
+): Promise<LeadIdentity> {
+  const identity: LeadIdentity = { ...EMPTY_IDENTITY };
+  // (a) Vars first.
+  const varsPhone = typeof vars?.lead_phone === "string" ? vars.lead_phone : "";
+  const varsEmail = typeof vars?.lead_email === "string" ? vars.lead_email : "";
+  identity.phone10 = phoneKey(varsPhone);
+  const varsE164 = normalizeE164(varsPhone);
+  if (varsE164) identity.phoneE164 = varsE164;
+  identity.email = emailKey(varsEmail);
+  // (b) The filed contact row, when the run already knows its id.
+  const contactId =
+    typeof vars?.__lead_contact_id === "string" ? vars.__lead_contact_id.trim() : "";
+  if (contactId && (!identity.phone10 || !identity.email)) {
+    try {
+      const { data } = await supabase
+        .from("contacts")
+        .select("customer_e164, email")
+        .eq("business_id", businessId)
+        .eq("id", contactId)
+        .maybeSingle();
+      fillIdentityFromContactRow(
+        identity,
+        (data ?? null) as { customer_e164?: unknown; email?: unknown } | null
+      );
+    } catch (e) {
+      console.error("lead address inherit: contact id lookup", e);
+    }
+  }
+  // (c) Contact-event triggers only: the trigger names the contact.
+  if (isContactEventTrigger(trigger) && (!identity.phone10 || !identity.email)) {
+    const from = typeof trigger?.from === "string" ? trigger.from.trim() : "";
+    const contactEmail =
+      typeof trigger?.contact_email === "string" ? trigger.contact_email.trim() : "";
+    // The contacts row for trigger.from (alias-aware). An email key cannot
+    // use the alias filter, so it falls back to a plain customer_e164 match,
+    // which still finds the row and fills the email from it.
+    if (!identity.phone10 && from) {
+      try {
+        const base = supabase
+          .from("contacts")
+          .select("customer_e164, email")
+          .eq("business_id", businessId);
+        const filter = contactAliasOrFilter(from);
+        const { data } = await (filter
+          ? base.or(filter)
+          : base.eq("customer_e164", from)
+        ).maybeSingle();
+        fillIdentityFromContactRow(
+          identity,
+          (data ?? null) as { customer_e164?: unknown; email?: unknown } | null
+        );
+      } catch (e) {
+        console.error("lead address inherit: trigger contact lookup", e);
+      }
+    }
+    // The contacts row for trigger.contact_email.
+    if (!identity.email && contactEmail) {
+      try {
+        const { data } = await supabase
+          .from("contacts")
+          .select("customer_e164, email")
+          .eq("business_id", businessId)
+          .ilike("email", emailIlikePattern(emailKey(contactEmail)))
+          .order("customer_e164", { ascending: true })
+          .limit(5);
+        const rows = (data ?? []) as Array<{ customer_e164?: unknown; email?: unknown }>;
+        const row = rows.find(
+          (candidate) => emailKey(candidate.email) === emailKey(contactEmail)
+        );
+        fillIdentityFromContactRow(identity, row ?? null);
+      } catch (e) {
+        console.error("lead address inherit: trigger email lookup", e);
+      }
+    }
+    // Fallbacks: the raw trigger values.
+    if (!identity.phone10 && from && !isEmailContactKey(from)) {
+      identity.phone10 = phoneKey(from);
+      const fromE164 = normalizeE164(from);
+      if (fromE164) identity.phoneE164 = fromE164;
+    }
+    if (!identity.email && contactEmail) identity.email = emailKey(contactEmail);
+  }
+  return identity;
+}
 
 /** Last 10 digits of a phone, or "" when it is not a usable number. */
 function phoneKey(value: unknown): string {
@@ -70,23 +226,29 @@ export function runNeedsLeadAddress(vars: Record<string, unknown> | null | undef
  * The street to inherit, or "". Rows are newest first. A row matches when
  * its lead phone or email is the same lead, it is not a test run, and it
  * holds a real street. A matching row with no street does not block an
- * older row that has one.
+ * older row that has one. When identity is given it is the match key
+ * (the trigger-resolved identity, which vars alone cannot hold); without
+ * it, the identity is derived from vars.
  */
 export function findInheritedStreetAddress(
   vars: Record<string, unknown> | null | undefined,
-  priorRows: readonly PriorRunRow[]
+  priorRows: readonly PriorRunRow[],
+  identity?: LeadIdentity
 ): string {
   if (!runNeedsLeadAddress(vars)) return "";
-  const phone = phoneKey(vars?.lead_phone);
-  const email = emailKey(vars?.lead_email);
-  if (!phone && !email) return "";
+  const id: LeadIdentity = identity ?? {
+    phone10: phoneKey(vars?.lead_phone),
+    phoneE164: normalizeE164(typeof vars?.lead_phone === "string" ? vars.lead_phone : "") ?? "",
+    email: emailKey(vars?.lead_email)
+  };
+  if (!id.phone10 && !id.email) return "";
   for (const row of priorRows) {
     const trigger = row.context?.trigger;
     if (trigger && (trigger as Record<string, unknown>).test_mode === true) continue;
     const priorVars = row.context?.vars;
     if (!priorVars) continue;
-    const samePhone = phone !== "" && phoneKey(priorVars.lead_phone) === phone;
-    const sameEmail = email !== "" && emailKey(priorVars.lead_email) === email;
+    const samePhone = id.phone10 !== "" && phoneKey(priorVars.lead_phone) === id.phone10;
+    const sameEmail = id.email !== "" && emailKey(priorVars.lead_email) === id.email;
     if (!samePhone && !sameEmail) continue;
     const street = readLeadAddress(priorVars);
     if (street !== "" && !isCoarsePostalAddress(street)) return street;
@@ -105,32 +267,51 @@ export function flowHasFollowUpCall(definition: unknown): boolean {
 }
 
 /**
- * Query the newest prior runs for the business and return the street to
- * inherit, or "". Never throws: a read failure logs and returns "".
- * The client is untyped on purpose: the real PostgREST chain returns a
- * filter builder, not a Promise, so a structural query type never matches
- * it (the same reason readLeadSourceDisplayNames takes AnyClient).
+ * Query the newest prior runs for this lead and return the street to
+ * inherit, or "". The database filter uses the canonical stored forms
+ * (E.164 and 10-digit for the phone, lowercased email), so the 20-row
+ * limit applies per lead: a matching intake older than 20 newer
+ * unrelated runs still comes back. Never throws: a read failure logs
+ * and returns "". The client is untyped on purpose: the real PostgREST
+ * chain returns a filter builder, not a Promise, so a structural query
+ * type never matches it (the same reason readLeadSourceDisplayNames
+ * takes AnyClient).
  */
 export async function inheritLeadAddressFromPriorRuns(
   supabase: AnyClient,
   businessId: string,
   runId: string,
-  vars: Record<string, unknown> | null | undefined
+  vars: Record<string, unknown> | null | undefined,
+  identity: LeadIdentity
 ): Promise<string> {
   if (!runNeedsLeadAddress(vars)) return "";
+  if (!identity.phone10 && !identity.email) return "";
   try {
+    const arms: string[] = [];
+    const phoneForms = new Set<string>([
+      ...e164LookupValues(identity.phoneE164),
+      ...(identity.phone10 ? [identity.phone10] : [])
+    ]);
+    for (const form of phoneForms) {
+      arms.push(`context->vars->>lead_phone.eq.${form}`);
+    }
+    if (identity.email && isFilterSafeEmail(identity.email)) {
+      arms.push(`context->vars->>lead_email.ilike.${emailIlikePattern(identity.email)}`);
+    }
+    if (arms.length === 0) return "";
     const { data, error } = await supabase
       .from("ai_flow_runs")
       .select("id, context")
       .eq("business_id", businessId)
       .neq("id", runId)
+      .or(arms.join(","))
       .order("created_at", { ascending: false })
       .limit(PRIOR_RUN_SCAN);
     if (error) {
       console.error("lead address inherit: prior run lookup", error);
       return "";
     }
-    return findInheritedStreetAddress(vars, (data ?? []) as PriorRunRow[]);
+    return findInheritedStreetAddress(vars, (data ?? []) as PriorRunRow[], identity);
   } catch (e) {
     console.error("lead address inherit: prior run lookup", e);
     return "";

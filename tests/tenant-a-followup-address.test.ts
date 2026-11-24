@@ -6,7 +6,9 @@ import {
   findInheritedStreetAddress,
   flowHasFollowUpCall,
   inheritLeadAddressFromPriorRuns,
-  runNeedsLeadAddress
+  resolveLeadIdentityForInherit,
+  runNeedsLeadAddress,
+  type LeadIdentity
 } from "../supabase/functions/_shared/ai_flows/lead_address_inherit";
 
 const ROOT = join(__dirname, "..");
@@ -134,7 +136,8 @@ describe("follow-up cadence inherits the intake street address", () => {
       exploding as never,
       "business-id",
       "run-id",
-      { lead_phone: LEAD_PHONE, lead_address: STREET }
+      { lead_phone: LEAD_PHONE, lead_address: STREET },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "" }
     );
     expect(found).toBe("");
   });
@@ -145,10 +148,12 @@ describe("follow-up cadence inherits the intake street address", () => {
         select: () => ({
           eq: () => ({
             neq: () => ({
-              order: () => ({
-                limit: async () => {
-                  throw new Error("boom");
-                }
+              or: () => ({
+                order: () => ({
+                  limit: async () => {
+                    throw new Error("boom");
+                  }
+                })
               })
             })
           })
@@ -159,7 +164,8 @@ describe("follow-up cadence inherits the intake street address", () => {
       throwing as never,
       "business-id",
       "run-id",
-      { lead_phone: LEAD_PHONE }
+      { lead_phone: LEAD_PHONE },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "" }
     );
     expect(found).toBe("");
   });
@@ -170,7 +176,9 @@ describe("follow-up cadence inherits the intake street address", () => {
         select: () => ({
           eq: () => ({
             neq: () => ({
-              order: () => ({ limit: async () => ({ data: null, error: null }) })
+              or: () => ({
+                order: () => ({ limit: async () => ({ data: null, error: null }) })
+              })
             })
           })
         })
@@ -180,7 +188,8 @@ describe("follow-up cadence inherits the intake street address", () => {
       empty as never,
       "business-id",
       "run-id",
-      { lead_phone: LEAD_PHONE }
+      { lead_phone: LEAD_PHONE },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "" }
     );
     expect(found).toBe("");
   });
@@ -203,7 +212,9 @@ describe("follow-up cadence inherits the intake street address", () => {
         select: () => ({
           eq: () => ({
             neq: () => ({
-              order: () => ({ limit: async () => ({ data: null, error: { message: "boom" } }) })
+              or: () => ({
+                order: () => ({ limit: async () => ({ data: null, error: { message: "boom" } }) })
+              })
             })
           })
         })
@@ -213,7 +224,8 @@ describe("follow-up cadence inherits the intake street address", () => {
       failing as never,
       "business-id",
       "run-id",
-      { lead_phone: LEAD_PHONE }
+      { lead_phone: LEAD_PHONE },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "" }
     );
     expect(found).toBe("");
   });
@@ -225,7 +237,9 @@ describe("follow-up cadence inherits the intake street address", () => {
         select: () => ({
           eq: () => ({
             neq: () => ({
-              order: () => ({ limit: async () => ({ data: rows, error: null }) })
+              or: () => ({
+                order: () => ({ limit: async () => ({ data: rows, error: null }) })
+              })
             })
           })
         })
@@ -235,7 +249,8 @@ describe("follow-up cadence inherits the intake street address", () => {
       client as never,
       "business-id",
       "run-id",
-      { lead_phone: LEAD_PHONE, lead_address: "not given" }
+      { lead_phone: LEAD_PHONE, lead_address: "not given" },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "" }
     );
     expect(found).toBe(STREET);
   });
@@ -279,5 +294,570 @@ describe("lead address inheritance wiring", () => {
     );
     expect(worker).toContain("inheritLeadAddressFromPriorRuns");
     expect(worker).toContain("lead_address");
+  });
+
+  it("the worker resolves the lead identity and re-runs inherit mid-claim, gated on test mode", () => {
+    const worker = readFileSync(
+      join(ROOT, "supabase/functions/ai-flow-worker/index.ts"),
+      "utf8"
+    );
+    expect(worker).toContain("resolveLeadIdentityForInherit");
+    expect(worker).toContain("lastInheritVarsKey");
+    const gated = worker.match(
+      /!testMode\s+&&\s+flowHasFollowUpCall\(def\)\s+&&\s+runNeedsLeadAddress\(scope\.vars\)/g
+    );
+    expect(gated).not.toBeNull();
+    expect(gated!.length).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Combined round: identity resolution, per-lead prior-run query, mid-claim hook
+// ---------------------------------------------------------------------------
+
+type FakeClientOptions = {
+  contactById?: Record<string, unknown> | null;
+  contactByPhone?: Record<string, unknown> | null;
+  contactsByEmail?: Array<Record<string, unknown>> | null;
+  priorRows?: Array<Record<string, unknown>>;
+  priorError?: { message: string } | null;
+  throwOnQuery?: boolean;
+  calls: string[];
+};
+
+/**
+ * Minimal PostgREST-shaped fake: every filter method returns the chain, and
+ * maybeSingle/limit resolve from the configured rows. Every call is recorded
+ * in opts.calls so tests can assert which filter the query actually used.
+ */
+function fakeSupabase(opts: FakeClientOptions) {
+  const calls = opts.calls;
+  function chain(table: string) {
+    const seen: string[] = [];
+    const api: Record<string, unknown> = new Proxy(
+      {},
+      {
+        get(_target, prop: string) {
+          if (prop === "then") return undefined;
+          if (prop === "maybeSingle") {
+            return async () => {
+              calls.push(`${table}.maybeSingle[${seen.join(" | ")}]`);
+              if (table !== "contacts") return { data: null, error: null };
+              if (seen.some((s) => s.startsWith("eq:id,"))) {
+                return { data: opts.contactById ?? null, error: null };
+              }
+              if (
+                seen.some((s) => s.startsWith("or:")) ||
+                seen.some((s) => s.startsWith("eq:customer_e164,"))
+              ) {
+                return { data: opts.contactByPhone ?? null, error: null };
+              }
+              return { data: null, error: null };
+            };
+          }
+          if (prop === "limit") {
+            return async () => {
+              calls.push(`${table}.limit[${seen.join(" | ")}]`);
+              if (table === "contacts") {
+                return {
+                  data: opts.contactsByEmail === undefined ? [] : opts.contactsByEmail,
+                  error: null
+                };
+              }
+              if (opts.priorError) return { data: null, error: opts.priorError };
+              return { data: opts.priorRows ?? [], error: null };
+            };
+          }
+          return (...args: unknown[]) => {
+            seen.push(`${prop}:${args.map((a) => String(a)).join(",")}`);
+            return api;
+          };
+        }
+      }
+    );
+    return api;
+  }
+  return {
+    from: (table: string) => {
+      calls.push(`from:${table}`);
+      if (opts.throwOnQuery) throw new Error("boom");
+      return chain(table);
+    }
+  };
+}
+
+const PHONE_IDENTITY: LeadIdentity = {
+  phone10: "4805551212",
+  phoneE164: "+14805551212",
+  email: ""
+};
+const EMAIL_IDENTITY: LeadIdentity = { phone10: "", phoneE164: "", email: "lead@example.com" };
+const OTHER_PHONE = "+14805559999";
+const TAG_TRIGGER = {
+  channel: "tag_changed",
+  from: LEAD_PHONE,
+  contact_email: "lead@example.com"
+};
+
+describe("combined round: identity resolution and per-lead prior-run query", () => {
+  it("(1) empty vars plus a real tag_changed trigger inherits the intake street and the summary shows an Address line", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactByPhone: { customer_e164: LEAD_PHONE, email: "lead@example.com" },
+      priorRows: [priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET })],
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(
+      client as never,
+      "business-id",
+      {},
+      TAG_TRIGGER
+    );
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      {},
+      identity
+    );
+    expect(street).toBe(STREET);
+    const summary = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: LEAD_PHONE,
+      known: { name: "Test Lead" },
+      runVars: { lead_type: "selling", lead_address: street }
+    });
+    expect(summary).toContain(`Address: ${STREET}`);
+  });
+
+  it("(2) a matching intake older than 20 newer unrelated runs still inherits", async () => {
+    const calls: string[] = [];
+    const unrelated = Array.from({ length: 20 }, (_v, i) =>
+      priorRow({ lead_phone: `+1480555${String(2000 + i)}`, lead_address: `${100 + i} Other St` })
+    );
+    const client = fakeSupabase({
+      priorRows: [...unrelated, priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET })],
+      calls
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE },
+      PHONE_IDENTITY
+    );
+    expect(street).toBe(STREET);
+    const orCall = calls.find((c) => c.includes("ai_flow_runs.limit"));
+    expect(orCall).toContain("context->vars->>lead_phone.eq.+14805551212");
+    expect(orCall).toContain("context->vars->>lead_phone.eq.4805551212");
+  });
+
+  it("(3) a different contact never inherits, and the query is scoped to this business", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      priorRows: [priorRow({ lead_phone: OTHER_PHONE, lead_address: "9 Other St" })],
+      calls
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE },
+      PHONE_IDENTITY
+    );
+    expect(street).toBe("");
+    const orCall = calls.find((c) => c.includes("ai_flow_runs.limit"));
+    expect(orCall).toContain("eq:business_id,business-id");
+    expect(orCall).toContain("neq:id,run-id");
+  });
+
+  it("(4) coarse and not-given rows are skipped in favor of an older real street, and a current not-given run still inherits", async () => {
+    const rows = [
+      priorRow({ lead_phone: LEAD_PHONE, lead_address: "Phoenix, AZ 85004" }),
+      priorRow({ lead_phone: LEAD_PHONE, lead_address: "not given" }),
+      priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET })
+    ];
+    expect(
+      findInheritedStreetAddress(
+        { lead_phone: LEAD_PHONE, lead_address: "not given" },
+        rows
+      )
+    ).toBe(STREET);
+    const calls: string[] = [];
+    const client = fakeSupabase({ priorRows: rows, calls });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE, lead_address: "not given" },
+      PHONE_IDENTITY
+    );
+    expect(street).toBe(STREET);
+  });
+
+  it("(5) an email: trigger.from with only contact_email inherits", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactsByEmail: [{ customer_e164: "email:lead@example.com", email: "lead@example.com" }],
+      priorRows: [priorRow({ lead_email: "lead@example.com", lead_address: STREET })],
+      calls
+    });
+    const trigger = {
+      channel: "tag_changed",
+      from: "email:lead@example.com",
+      contact_email: "lead@example.com"
+    };
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, trigger);
+    expect(identity.phone10).toBe("");
+    expect(identity.email).toBe("lead@example.com");
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      {},
+      identity
+    );
+    expect(street).toBe(STREET);
+    expect(calls.some((c) => c.includes("ilike:email"))).toBe(true);
+  });
+
+  it("(6) an SMS or partner trigger with empty vars does not use the sender number", async () => {
+    for (const channel of ["sms", "webhook"]) {
+      const calls: string[] = [];
+      const client = fakeSupabase({ priorRows: [priorRow({ lead_phone: OTHER_PHONE, lead_address: STREET })], calls });
+      const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+        channel,
+        from: OTHER_PHONE
+      });
+      expect(identity).toEqual({ phone10: "", phoneE164: "", email: "" });
+      const street = await inheritLeadAddressFromPriorRuns(
+        client as never,
+        "business-id",
+        "run-id",
+        {},
+        identity
+      );
+      expect(street).toBe("");
+      expect(calls).not.toContain("from:ai_flow_runs");
+    }
+  });
+
+  it("(7) a query error during identity resolution fails open to empty without throwing", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ throwOnQuery: true, calls });
+    const identity = await resolveLeadIdentityForInherit(
+      client as never,
+      "business-id",
+      {},
+      TAG_TRIGGER
+    );
+    // The contacts reads fail, so the raw trigger values are the fallback.
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      {},
+      identity
+    );
+    expect(street).toBe("");
+  });
+
+  it("(8) test_mode prior rows never inherit, and the worker gates both inherit calls on test mode", () => {
+    const rows = [priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET }, true)];
+    expect(findInheritedStreetAddress({ lead_phone: LEAD_PHONE }, rows)).toBe("");
+    const worker = readFileSync(join(ROOT, "supabase/functions/ai-flow-worker/index.ts"), "utf8");
+    expect(worker).toContain("resolveLeadIdentityForInherit");
+    expect(worker).toContain("lastInheritVarsKey");
+  });
+
+  it("vars identity wins and needs no database read", async () => {
+    const exploding = {
+      from: () => {
+        throw new Error("must not query");
+      }
+    };
+    const identity = await resolveLeadIdentityForInherit(exploding as never, "business-id", {
+      lead_phone: LEAD_PHONE,
+      lead_email: "Lead@Example.com"
+    });
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("a filed contact id fills the blanks from that row", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactById: { customer_e164: LEAD_PHONE, email: "lead@example.com" },
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+    expect(calls.some((c) => c.includes("eq:id,contact-row-id"))).toBe(true);
+  });
+
+  it("a missing contact id falls through to the trigger fallback", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ contactById: null, calls });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "gone-row-id"
+    }, TAG_TRIGGER);
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("a failing contact id lookup fails open to the vars identity", async () => {
+    const exploding = {
+      from: () => {
+        throw new Error("boom");
+      }
+    };
+    const identity = await resolveLeadIdentityForInherit(exploding as never, "business-id", {
+      lead_phone: LEAD_PHONE,
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual(PHONE_IDENTITY);
+  });
+
+  it("contact_created and owner_assigned triggers resolve the same way as tag_changed", async () => {
+    for (const channel of ["contact_created", "owner_assigned"]) {
+      const calls: string[] = [];
+      const client = fakeSupabase({ calls });
+      const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+        channel,
+        from: LEAD_PHONE,
+        contact_email: "lead@example.com"
+      });
+      expect(identity).toEqual({
+        phone10: "4805551212",
+        phoneE164: "+14805551212",
+        email: "lead@example.com"
+      });
+    }
+  });
+
+  it("an email lookup fills the email when the phone lookup misses", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactByPhone: null,
+      contactsByEmail: [{ customer_e164: LEAD_PHONE, email: "lead@example.com" }],
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, TAG_TRIGGER);
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("an email-only identity queries only the email arm", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      priorRows: [priorRow({ lead_email: "lead@example.com", lead_address: STREET })],
+      calls
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_email: "lead@example.com" },
+      EMAIL_IDENTITY
+    );
+    expect(street).toBe(STREET);
+    const orCall = calls.find((c) => c.includes("ai_flow_runs.limit"));
+    expect(orCall).toContain("context->vars->>lead_email.ilike.lead@example.com");
+    expect(orCall).not.toContain("lead_phone");
+  });
+
+  it("an unsafe email with no phone makes no query at all", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ calls });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_email: "a,b@example.com" },
+      { phone10: "", phoneE164: "", email: "a,b@example.com" }
+    );
+    expect(street).toBe("");
+    expect(calls).not.toContain("from:ai_flow_runs");
+  });
+
+  it("a 10-digit-only identity queries the 10-digit arm", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      priorRows: [priorRow({ lead_phone: "4805551212", lead_address: STREET })],
+      calls
+    });
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: "4805551212" },
+      { phone10: "4805551212", phoneE164: "", email: "" }
+    );
+    expect(street).toBe(STREET);
+    const orCall = calls.find((c) => c.includes("ai_flow_runs.limit"));
+    expect(orCall).toContain("context->vars->>lead_phone.eq.4805551212");
+  });
+
+  it("a tag_changed trigger with no contact_email resolves phone and email from the row", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactByPhone: { customer_e164: LEAD_PHONE, email: "lead@example.com" },
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+      channel: "tag_changed",
+      from: LEAD_PHONE
+    });
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("an email-key trigger.from falls back to a plain customer_e164 match and fills the email", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactByPhone: { customer_e164: "email:lead@example.com", email: "lead@example.com" },
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+      channel: "tag_changed",
+      from: "email:lead@example.com"
+    });
+    expect(identity).toEqual({ phone10: "", phoneE164: "", email: "lead@example.com" });
+    expect(calls.some((c) => c.includes("eq:customer_e164,email:lead@example.com"))).toBe(true);
+  });
+
+  it("an email lookup that returns no data falls back to the raw contact email", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ contactByPhone: null, contactsByEmail: null, calls });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, TAG_TRIGGER);
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("a long digit-only trigger key fills phone10 without an E.164 form", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ contactByPhone: null, calls });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+      channel: "tag_changed",
+      from: "4420712345678"
+    });
+    expect(identity).toEqual({ phone10: "0712345678", phoneE164: "", email: "" });
+  });
+
+  it("a contact row without a phone still fills the email", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ contactById: { email: "lead@example.com" }, calls });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual({ phone10: "", phoneE164: "", email: "lead@example.com" });
+  });
+
+  it("a contact row without an email still fills the phone", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({ contactById: { customer_e164: LEAD_PHONE }, calls });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual(PHONE_IDENTITY);
+  });
+
+  it("a contact-event trigger with a complete vars identity makes no contacts read", async () => {
+    const exploding = {
+      from: () => {
+        throw new Error("must not query");
+      }
+    };
+    const identity = await resolveLeadIdentityForInherit(exploding as never, "business-id", {
+      lead_phone: LEAD_PHONE,
+      lead_email: "lead@example.com"
+    }, TAG_TRIGGER);
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("a vars phone skips the trigger phone lookup but the trigger email lookup still fills the email", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactsByEmail: [{ customer_e164: LEAD_PHONE, email: "lead@example.com" }],
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      lead_phone: LEAD_PHONE
+    }, TAG_TRIGGER);
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+    expect(calls).not.toContain("from:ai_flow_runs");
+    expect(calls.some((c) => c.includes("ilike:email"))).toBe(true);
+  });
+
+  it("a contact-event trigger with no from still resolves from contact_email", async () => {
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactsByEmail: [{ customer_e164: LEAD_PHONE, email: "lead@example.com" }],
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {}, {
+      channel: "tag_changed",
+      contact_email: "lead@example.com"
+    });
+    expect(identity).toEqual({
+      phone10: "4805551212",
+      phoneE164: "+14805551212",
+      email: "lead@example.com"
+    });
+  });
+
+  it("find uses the identity override instead of the vars identity", () => {
+    const rows = [priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET })];
+    expect(
+      findInheritedStreetAddress({ lead_phone: OTHER_PHONE }, rows, PHONE_IDENTITY)
+    ).toBe(STREET);
+    expect(findInheritedStreetAddress({ lead_phone: LEAD_PHONE }, rows, {
+      phone10: "",
+      phoneE164: "",
+      email: ""
+    })).toBe("");
   });
 });

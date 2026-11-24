@@ -262,6 +262,7 @@ import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts"
 import {
   flowHasFollowUpCall,
   inheritLeadAddressFromPriorRuns,
+  resolveLeadIdentityForInherit,
   runNeedsLeadAddress
 } from "../_shared/ai_flows/lead_address_inherit.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
@@ -1312,13 +1313,36 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // street the run already stored, and a read failure fails open to no
   // inheritance. Persisted via buildContext like every other var, so the
   // call briefing, the cadence texts, and the voice-bridge owner summary
-  // (which reads the live run vars at hangup) all see it.
+  // (which reads the live run vars at hangup) all see it. The identity is
+  // resolved from vars, the filed contact id, or a contact-event trigger,
+  // and the inherit re-runs mid-claim (see the per-step boundary below)
+  // when extract_text or set_vars first names the lead, so a same-claim
+  // extract_text then r1_call is covered. Never overwrites a real street
+  // already set.
+  // The vars identity the inherit was last attempted with. The mid-claim
+  // re-run below only fires when new identity appears.
+  let lastInheritVarsKey = "";
+  const inheritVarsKey = (): string => {
+    const phone = typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "";
+    const email = typeof scope.vars.lead_email === "string" ? scope.vars.lead_email : "";
+    const contactId =
+      typeof scope.vars.__lead_contact_id === "string" ? scope.vars.__lead_contact_id : "";
+    return `${phone}\n${email}\n${contactId}`;
+  };
   if (!testMode && flowHasFollowUpCall(def) && runNeedsLeadAddress(scope.vars)) {
+    lastInheritVarsKey = inheritVarsKey();
+    const identity = await resolveLeadIdentityForInherit(
+      supabase,
+      run.business_id,
+      scope.vars,
+      scope.trigger
+    );
     const inherited = await inheritLeadAddressFromPriorRuns(
       supabase,
       run.business_id,
       run.id,
-      scope.vars
+      scope.vars,
+      identity
     );
     if (inherited) scope.vars.lead_address = inherited;
   }
@@ -1712,6 +1736,35 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           console.error("executeRun contact timezone refresh", e);
         }
       }
+    }
+    // Follow-up cadence street, mid-claim re-run: a run that started with
+    // empty vars (a contact-event trigger carries no vars) only learns the
+    // lead phone or email when extract_text or set_vars runs. When new
+    // identity appears and the run still holds no real street, inherit
+    // again from the newest prior run for that lead. The claim-start call
+    // above is the first attempt; this one covers a same-claim
+    // extract_text then r1_call. Never overwrites a real street.
+    if (
+      !testMode &&
+      flowHasFollowUpCall(def) &&
+      runNeedsLeadAddress(scope.vars) &&
+      inheritVarsKey() !== lastInheritVarsKey
+    ) {
+      lastInheritVarsKey = inheritVarsKey();
+      const identity = await resolveLeadIdentityForInherit(
+        supabase,
+        run.business_id,
+        scope.vars,
+        scope.trigger
+      );
+      const inherited = await inheritLeadAddressFromPriorRuns(
+        supabase,
+        run.business_id,
+        run.id,
+        scope.vars,
+        identity
+      );
+      if (inherited) scope.vars.lead_address = inherited;
     }
     // File the lead as soon as the run knows a name and a phone or email.
     // The flow's own upsert step is often hours later, and a follow-up
