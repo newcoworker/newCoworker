@@ -116,13 +116,45 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   "already", "still", "yet", "even", "always", "often", "sometimes"
 ]);
 
-/** Content words of a claim or sentence: lowercase, punctuation stripped, stopwords dropped. */
+/**
+ * One shared token for every negation word: "no", "not", "never",
+ * "don't", "cannot", and a "non-" prefix all negate the same way, so
+ * a claim phrased with one grounds in a sentence phrased with
+ * another. It cannot collide with a real word: content words are
+ * lowercase alphanumerics, and this token carries underscores.
+ */
+const NEGATION_TOKEN = "__negation__";
+
+/**
+ * Content words of a claim or sentence: lowercase, punctuation
+ * stripped, stopwords dropped, every negation word collapsed to the
+ * one negation token. A contraction expands first ("don't" to "do
+ * not", the "do" then dropping as a stopword), a hyphen splits
+ * ("non-refundable" to "non" plus "refundable"), and an unhyphenated
+ * "non" prefix splits the same way ("nonrefundable" to the negation
+ * token plus "refundable"). Words that merely start with "no"
+ * ("normal", "north") are not negations and pass through untouched.
+ */
 function contentWords(text: string): string[] {
-  return text
+  const words: string[] = [];
+  for (const token of text
     .toLowerCase()
+    .replace(/n't\b/g, " not")
+    .replace(/-/g, " ")
     .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((word) => word !== "" && !STOPWORDS.has(word));
+    .split(/\s+/)) {
+    if (token === "" || STOPWORDS.has(token)) continue;
+    if (NEGATION_WORDS.has(token)) {
+      words.push(NEGATION_TOKEN);
+      continue;
+    }
+    if (token.startsWith("non") && token.length > 3) {
+      words.push(NEGATION_TOKEN, token.slice(3));
+      continue;
+    }
+    words.push(token);
+  }
+  return words;
 }
 
 /**
@@ -135,18 +167,29 @@ function contentWords(text: string): string[] {
  * is ungrounded, not a span. Stopwords never count: "no refunds"
  * shares only "no" with "There is no parking.", and "free shipping"
  * shares only "free" with a cancellation sentence, and neither
- * sentence states the claim. The same function grounds a fact at
- * detection and re-scans the live source at resolve, so a span that
- * moved since detection is found the same way it was first stored.
+ * sentence states the claim. Negation words collapse to one token,
+ * so "no refunds" grounds in "We do not offer refunds." or "We
+ * don't offer refunds.", but polarity still has to match: a negated
+ * claim never grounds in a sentence that states the positive. The
+ * same function grounds a fact at detection and re-scans the live
+ * source at resolve, so a span that moved since detection is found
+ * the same way it was first stored.
  */
 export function groundingSentence(statement: string, text: string): string | undefined {
   const words = new Set(contentWords(statement));
   if (words.size === 0) return undefined;
+  const claimNegated = words.has(NEGATION_TOKEN);
   const minimum = Math.min(2, words.size);
   let best: string | undefined;
   let bestScore = 0;
   for (const sentence of splitSentences(text)) {
     const sentenceWords = new Set(contentWords(sentence));
+    // Polarity has to match: a negated claim never grounds in a
+    // sentence that states the positive, or the other way round, even
+    // when the rest of the words match ("free returns" beside "No free
+    // returns."). The negation token itself is one shared word when
+    // both sides carry it, whatever word each side used for it.
+    if (sentenceWords.has(NEGATION_TOKEN) !== claimNegated) continue;
     let shared = 0;
     for (const word of words) if (sentenceWords.has(word)) shared += 1;
     if (shared < minimum) continue;

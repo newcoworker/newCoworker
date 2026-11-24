@@ -120,6 +120,29 @@ describe("knowledge-contradiction detect", () => {
     ).toBe("No refunds on sale items.");
   });
 
+  it("grounds a negated claim in a sentence phrased with a different negation word", () => {
+    // Bugbot (new thread on the polarity fix): negation words now count
+    // as content, so "no refunds" no longer grounds in "We do not
+    // offer refunds." Different negation words are one shared negation,
+    // but polarity still has to match: the claim must not ground in a
+    // sentence that offers refunds, or a positive claim in a negated one.
+    expect(groundingSentence("no refunds", "We do not offer refunds.")).toBe(
+      "We do not offer refunds."
+    );
+    expect(groundingSentence("no refunds", "We don't offer refunds.")).toBe(
+      "We don't offer refunds."
+    );
+    // A "non-" claim grounds in the same spelling, negation included.
+    expect(groundingSentence("nonrefundable", "All sales are nonrefundable.")).toBe(
+      "All sales are nonrefundable."
+    );
+    expect(groundingSentence("no refunds", "We offer refunds.")).toBeUndefined();
+    expect(groundingSentence("free returns", "No free returns.")).toBeUndefined();
+    // The earlier stopword case still holds: a shared negation alone is
+    // not a shared claim.
+    expect(groundingSentence("no refunds", "There is no parking.")).toBeUndefined();
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);
