@@ -518,6 +518,37 @@ describe("zonesForAddress", () => {
     expect(zonesForAddress("Seattle, Washington")).toEqual(["America/Los_Angeles"]);
   });
 
+  it("a city before a bare Washington reads as the state, even when the street has a number", () => {
+    // Round 15 widened the bare-Washington branch to any digit before
+    // the last comma, so a street number in an earlier segment counted
+    // as a street-only address. Only the segment just before the bare
+    // name decides: a city there disambiguates to the state, a street
+    // (a digit) does not.
+    expect(zonesForAddress("123 Main St, Seattle, Washington")).toEqual([
+      "America/Los_Angeles"
+    ]);
+    expect(zonesForAddress("Apt 4, Spokane, Washington")).toEqual([
+      "America/Los_Angeles"
+    ]);
+    // Pins: a street just before the bare name stays ambiguous, and the
+    // bare name alone stays ambiguous.
+    expect(zonesForAddress("1600 Pennsylvania Ave NW, Washington")).toEqual([
+      "America/Los_Angeles",
+      "America/New_York"
+    ]);
+    expect(zonesForAddress("Washington")).toEqual([
+      "America/Los_Angeles",
+      "America/New_York"
+    ]);
+    // Pins: the DC forms stay Eastern, and a ZIP or WA abbreviation stays Pacific.
+    expect(zonesForAddress("123 Main St, Washington, DC")).toEqual(["America/New_York"]);
+    expect(zonesForAddress("Washington DC 20001")).toEqual(["America/New_York"]);
+    expect(zonesForAddress("Washington, DC")).toEqual(["America/New_York"]);
+    expect(zonesForAddress("Seattle, Washington")).toEqual(["America/Los_Angeles"]);
+    expect(zonesForAddress("Washington 98101")).toEqual(["America/Los_Angeles"]);
+    expect(zonesForAddress("Seattle, WA")).toEqual(["America/Los_Angeles"]);
+  });
+
   it("strips US, U.S.A. and United States of America as a trailing country", () => {
     expect(zonesForAddress("Chicago, IL, US")).toEqual(["America/Chicago"]);
     expect(zonesForAddress("Chicago, IL, U.S.A.")).toEqual(["America/Chicago"]);

@@ -637,6 +637,78 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     return recipientQuietHoursIn("America/Los_Angeles");
   }
 
+  /**
+   * A locked-Denver quiet window that is open right now, so the send
+   * reaches the stale-reminder check instead of deferring on quiet
+   * hours: a 1h window starting 2h from the current Denver hour.
+   */
+  function denverOpenQuietHours(): {
+    timezone: string;
+    lockTimezone: boolean;
+    noSendAfter: string;
+    resumeAt: string;
+  } {
+    const denverHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Denver",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
+    return {
+      timezone: "America/Denver",
+      lockTimezone: true,
+      noSendAfter: hh(denverHour + 2),
+      resumeAt: hh(denverHour + 3)
+    };
+  }
+
+  /**
+   * An event start Chicago and Denver disagree about, for the stale
+   * "today" check. Chicago and Denver midnights are 06:00 and 07:00
+   * UTC, an hour apart. When now is before 06:00 UTC the next Chicago
+   * midnight comes first: an event 30 min past it is tomorrow in
+   * Chicago (skip) but still today in Denver (send). When now is
+   * 06:00-07:00 UTC the next Denver midnight comes first: an event 30
+   * min past it is tomorrow in Denver (skip) but still today in Chicago
+   * (send). Returns the event start and whether the locked-Denver
+   * decision sends. Waits out the minute before either midnight first,
+   * so the worker's clock cannot straddle the boundary the expectation
+   * was computed from.
+   */
+  async function denverVsChicagoEventStart(): Promise<{
+    eventStart: string;
+    denverSends: boolean;
+  }> {
+    const dayMs = 24 * 60 * 60_000;
+    const hourMs = 60 * 60_000;
+    for (;;) {
+      const now = Date.now();
+      const utcDayStart = Math.floor(now / dayMs) * dayMs;
+      let nextChicago = utcDayStart + 6 * hourMs;
+      if (nextChicago <= now) nextChicago += dayMs;
+      let nextDenver = utcDayStart + 7 * hourMs;
+      if (nextDenver <= now) nextDenver += dayMs;
+      const nearestMidnight = Math.min(nextChicago, nextDenver);
+      if (nearestMidnight - now > 60_000) {
+        if (nextChicago < nextDenver) {
+          return {
+            eventStart: new Date(nextChicago + 30 * 60_000).toISOString(),
+            denverSends: true
+          };
+        }
+        return {
+          eventStart: new Date(nextDenver + 30 * 60_000).toISOString(),
+          denverSends: false
+        };
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, nearestMidnight - now + 5_000)
+      );
+    }
+  }
+
   async function outboundTo(biz: string): Promise<string[]> {
     const { data, error } = await db
       .from("sms_outbound_log")
@@ -1712,5 +1784,123 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     ]);
     expect((steps[1].result as { skipped?: string }).skipped).toBe("today_on_another_day");
     expect(await outboundTo(biz)).toEqual([]);
+  }, 240_000);
+
+  it("a locked Denver step dates the today check in Denver, not the contact Chicago clock", async () => {
+    // Round 16 item 2: the stale-reminder check re-resolved the zone
+    // without the author lock, so the contact's Chicago clock decided
+    // the "today" day for a step locked to Denver. The event start is
+    // picked so Chicago and Denver disagree about whether "today"
+    // names the event's day (see denverVsChicagoEventStart), and the
+    // quiet window is open now in Denver, so the send reaches the
+    // stale check. On 02ac6feb the check uses Chicago and the outcome
+    // is the opposite of the locked-Denver one, so this fails there.
+    const LEAD_312 = "+13125550100";
+    const biz = await seedBusiness(db, "IT locked stale Denver day");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    await seedContact(db, biz, LEAD_312, {
+      timezone: "America/Chicago",
+      timezone_source: "owner"
+    });
+    const { eventStart, denverSends } = await denverVsChicagoEventStart();
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Reminder: your appointment is today at 2pm, don't forget to hop on!",
+          quietHours: denverOpenQuietHours()
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_312,
+      windowText: `New integration lead. Phone: ${LEAD_312}. Please follow up.`,
+      starts_at: eventStart
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", denverSends ? "done" : "skipped"]
+    ]);
+    if (denverSends) {
+      expect(await outboundTo(biz)).toEqual([LEAD_312]);
+    } else {
+      expect((steps[1].result as { skipped?: string }).skipped).toBe("today_on_another_day");
+      expect(await outboundTo(biz)).toEqual([]);
+    }
+  });
+
+  it("a locked step ignores the contact candidate zones in the today check", async () => {
+    // Round 16 item 2: a 701 lead infers candidate zones Chicago and
+    // Denver, and the stale-reminder check ran the "today" day check
+    // per candidate, so Chicago's day decided the send even though the
+    // step is locked to Denver. Same event-start construction as the
+    // test above. In the 06:00-07:00 UTC window the candidate branch
+    // and the locked decision agree (both skip on Denver), so the test
+    // pins the skip there; in the other 23 hours the candidate branch
+    // skips on Chicago while Denver sends, so the test fails first
+    // there (on 02ac6feb the step is skipped with
+    // today_on_another_day instead of sending).
+    const LEAD_701 = "+17015550100";
+    const biz = await seedBusiness(db, "IT locked stale ignores candidates");
+    const { error: bizErr } = await db
+      .from("businesses")
+      .update({ timezone: "America/New_York" })
+      .eq("id", biz);
+    expect(bizErr).toBeNull();
+    await seedTelnyx(biz);
+    // No stored zone: the 701 area code infers candidates Chicago and Denver.
+    await seedContact(db, biz, LEAD_701);
+    const { eventStart, denverSends } = await denverVsChicagoEventStart();
+    const flowId = await createFlow(
+      db,
+      biz,
+      flow([
+        {
+          id: "text",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Reminder: your appointment is today at 2pm, don't forget to hop on!",
+          quietHours: denverOpenQuietHours()
+        }
+      ])
+    );
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_701,
+      windowText: `New integration lead. Phone: ${LEAD_701}. Please follow up.`,
+      starts_at: eventStart
+    });
+
+    await settleRun(runId);
+
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", denverSends ? "done" : "skipped"]
+    ]);
+    if (denverSends) {
+      expect(await outboundTo(biz)).toEqual([LEAD_701]);
+    } else {
+      expect((steps[1].result as { skipped?: string }).skipped).toBe("today_on_another_day");
+      expect(await outboundTo(biz)).toEqual([]);
+    }
   });
 });

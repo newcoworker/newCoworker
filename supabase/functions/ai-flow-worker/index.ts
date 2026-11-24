@@ -4756,14 +4756,36 @@ async function stepLocationTimezone(
 /**
  * Skip a customer-facing send that would call an event "today" on the wrong
  * day, or would still pitch it as upcoming after it has started.
+ *
+ * `locked` is the send step's author lock (a locked quiet-hours plan): a
+ * locked step keeps its typed zone for everything, so the candidate zones
+ * never decide the day and the contact zone never wins the re-resolution.
+ * The day is decided in the locked zone alone.
  */
 function skipStaleCalendarReminder(
   scope: Scope,
   body: string,
   zone: string | undefined,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  locked = false
 ): StepOutcome | null {
   const eventStartMs = calendarEventStartMs(scope.trigger);
+  if (locked) {
+    const decision = calendarReminderSendDecision({
+      nowMs,
+      eventStartMs,
+      timeZone: resolveRecipientZone(scope, zone, true) || undefined,
+      body
+    });
+    if (decision.send) return null;
+    appendActionTaken(
+      scope,
+      decision.reason === "today_on_another_day"
+        ? "skipped a reminder that says today on a different day than the event"
+        : "skipped a reminder that would arrive at or after the event start"
+    );
+    return { kind: "ok", skipped: true, result: { skipped: decision.reason } };
+  }
   // With ambiguous candidate zones the "today" day check runs per zone:
   // skip when any candidate zone would land the line on the wrong day or
   // after the event. A single zone keeps the old one-zone check.
@@ -9700,7 +9722,13 @@ async function sendSmsStep(
   }
   // Lead-facing only. A teammate text is not a calendar reminder for the lead.
   if (!internalAgentSend) {
-    const stale = skipStaleCalendarReminder(scope, bodyText, action.quiet?.timezone);
+    const stale = skipStaleCalendarReminder(
+      scope,
+      bodyText,
+      action.quiet?.timezone,
+      Date.now(),
+      action.quiet?.lockTimezone === true
+    );
     if (stale) return stale;
   }
   // Group reply: one group MMS to every other participant in the inbound thread

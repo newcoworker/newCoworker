@@ -758,12 +758,11 @@ export function zonesForAddress(address: string | null | undefined): string[] {
   // The ZIP-anchored state comes only from the last address segment: a
   // two-letter token plus five digits earlier in the string is a street
   // number ("12 OR 97201 Way"), not the state.
-  const trailingSegment =
-    text
-      .split(",")
-      .map((part) => part.trim())
-      .filter(Boolean)
-      .pop() ?? "";
+  const segments = text
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const trailingSegment = segments[segments.length - 1] ?? "";
   const zipAnchored = /\b([A-Z]{2})\s+\d{5}(?:-\d{4})?\b/.exec(
     trailingSegment.toUpperCase()
   );
@@ -786,11 +785,17 @@ export function zonesForAddress(address: string | null | undefined): string[] {
       // the District (Eastern), so both zones. A street address ending in
       // the bare name ("1600 Pennsylvania Ave NW, Washington") is the
       // same: no city disambiguates it. With a city before it ("Seattle,
-      // Washington") the state read stands.
+      // Washington") the state read stands. Only the segment just before
+      // the bare name decides: a city there disambiguates, a street (a
+      // digit, "1600 Pennsylvania Ave NW") does not. A digit in an
+      // earlier segment ("123 Main St, Seattle, Washington") is a street
+      // number before a city, not a street-only address, so the state
+      // read stands there too.
       if (
         trailingSegment.toLowerCase() === name &&
         BARE_STATE_NAME_AMBIGUOUS[name] &&
-        (!text.includes(",") || /\d/.test(text.slice(0, text.lastIndexOf(","))))
+        (segments.length === 1 ||
+          /\d/.test(segments[segments.length - 2] ?? ""))
       ) {
         return [...BARE_STATE_NAME_AMBIGUOUS[name]];
       }

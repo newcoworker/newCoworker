@@ -3716,6 +3716,32 @@ describe("planStep: send_sms quietHours resolve the recipient zone", () => {
     ).toBeUndefined();
   });
 
+  it("carries the author lock on the quiet plan so the worker can honor it downstream", () => {
+    // The stale-reminder check runs in the worker, after planning, so the
+    // plan must carry the lock: a locked Denver step dates the "today"
+    // check in Denver even when the contact is on the Chicago clock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.lockTimezone : undefined
+    ).toBe(true);
+    // Pin: an unlocked plan carries no lock flag.
+    const unlocked = planStep(base, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      unlocked.ok && unlocked.action.kind === "send_sms"
+        ? unlocked.action.quiet?.lockTimezone
+        : undefined
+    ).toBeUndefined();
+  });
+
   it("carries ambiguous candidate zones and leaves the single zone empty", () => {
     const r = planStep(base, {
       vars: {},

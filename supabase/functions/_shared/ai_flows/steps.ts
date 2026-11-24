@@ -169,6 +169,14 @@ export type StepScope = {
  */
 export type SendSmsQuietPlan = {
   timezone: string;
+  /**
+   * The author locked the step to its typed zone (Brian's rule: a locked
+   * step keeps its typed zone for everything). The worker's stale-reminder
+   * check reads this, not the quiet-hours decision, so a locked step
+   * dates the "today" check in the typed zone even when the contact is
+   * on another clock or has several candidate zones.
+   */
+  lockTimezone?: true;
   noSendAfter: string;
   resumeAt: string;
   /**
@@ -1336,6 +1344,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? ""
             : resolveRecipientZone(scope, q.timezone, q.lockTimezone === true),
           ...(ambiguous ? { candidateTimezones: candidates } : {}),
+          // Carry the author lock so the worker's stale-reminder check
+          // can honor it: without this the lock never reaches the send
+          // step and the check re-resolves without it.
+          ...(q.lockTimezone === true ? { lockTimezone: true as const } : {}),
           noSendAfter: q.noSendAfter,
           resumeAt: q.resumeAt,
           emailTo: emailTo.includes("@") ? emailTo : "",

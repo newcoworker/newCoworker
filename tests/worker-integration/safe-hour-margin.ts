@@ -25,3 +25,15 @@ export async function awaitSafeHourMargin(
   const msToNextHour = ((60 - minute) * 60 - get("second")) * 1000;
   await new Promise((resolve) => setTimeout(resolve, msToNextHour + 5000));
 }
+
+/**
+ * The longest awaitSafeHourMargin can wait for a margin: the clock at
+ * `marginMinutes` before the hour, on the second, waits the whole margin
+ * plus the 5 s pad, so margin * 60_000 + 5_000. The locked-gate itest
+ * gives itself a timeout above this plus a run budget (see
+ * tests/safe-hour-margin.test.ts); the default margin waits at most
+ * 125_000 ms.
+ */
+export function SAFE_HOUR_MAX_WAIT_MS(marginMinutes = 2): number {
+  return marginMinutes * 60_000 + 5_000;
+}

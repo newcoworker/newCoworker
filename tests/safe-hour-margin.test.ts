@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { awaitSafeHourMargin } from "./worker-integration/safe-hour-margin";
+import {
+  awaitSafeHourMargin,
+  SAFE_HOUR_MAX_WAIT_MS
+} from "./worker-integration/safe-hour-margin";
 
 describe("awaitSafeHourMargin", () => {
   beforeEach(() => {
@@ -60,5 +63,13 @@ describe("awaitSafeHourMargin", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(resolved).toBe(true);
     await wideMargin;
+  });
+
+  it("the longest default wait plus a 60s run budget fits inside the locked-gate itest timeout", () => {
+    // Round 16 item 3: the locked-gate itest gives itself a 240_000 ms
+    // timeout, so the longest default wait (margin 2: 125_000 ms) plus a
+    // 60s run budget must fit inside it.
+    expect(SAFE_HOUR_MAX_WAIT_MS()).toBe(125_000);
+    expect(SAFE_HOUR_MAX_WAIT_MS() + 60_000).toBeLessThanOrEqual(240_000);
   });
 });
