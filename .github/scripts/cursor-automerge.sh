@@ -402,9 +402,12 @@ wait_for_merge_state() {
 lupe_sticky_sha() {
   local pr="$1"
   # Paginate: a PR can carry more than one page of comments, and a sticky
-  # past comment 30 must still be found.
-  gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '
-    [ .[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot")
+  # past comment 30 must still be found. gh applies --jq page by page, so
+  # a `last` in the filter would only ever see one page; fetch the raw
+  # pages and concatenate them with jq -s first, then read the sticky.
+  gh api --paginate "repos/$REPO/issues/$pr/comments" | jq -s -r '
+    add
+    | [ .[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot")
       | .body | select(test("lupe-state:"))
       | (capture("lastReviewedSha\" *: *\"(?<sha>[0-9a-f]+)\"") | .sha // empty) ]
     | last // empty'
