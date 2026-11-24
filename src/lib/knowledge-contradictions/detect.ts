@@ -95,7 +95,7 @@ export function splitSentences(text: string): string[] {
     .filter((part) => part !== "");
 }
 
-/** Function words that carry no claim content: a shared stopword is not a shared claim. */
+/** Function words that carry no claim content: a shared stopword is not a shared claim. Negation words are NOT stopwords: "no", "not", and "never" carry claim content, and dropping them would make "no refunds" indistinguishable from "refunds", grounding the claim in the opposite-polarity sentence. */
 const STOPWORDS: ReadonlySet<string> = new Set([
   "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "while",
   "although", "though", "because", "since", "unless", "until", "whereas",
@@ -110,8 +110,7 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   "over", "under", "between", "through", "during", "per", "as", "of", "into",
   "onto", "upon", "about", "against", "among", "around", "behind", "below",
   "beneath", "beside", "beyond", "inside", "outside", "toward", "towards",
-  "via", "without",
-  "no", "not", "never", "none", "nobody", "nothing", "neither", "nor", "non",
+  "via",
   "all", "any", "some", "each", "every", "both", "either", "another", "other",
   "same", "such", "only", "just", "also", "very", "too", "so", "now",
   "already", "still", "yet", "even", "always", "often", "sometimes"

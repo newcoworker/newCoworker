@@ -106,6 +106,20 @@ describe("knowledge-contradiction detect", () => {
     ).toBe("We offer a full refund within 30 days of purchase.");
   });
 
+  it("grounds a negated claim in the sentence with the same polarity, not the opposite one", () => {
+    // lupe and Bugbot (new threads on the stopword fix): negation
+    // words carry claim content, so "no refunds" must not ground in a
+    // sentence that offers refunds. The opposite-polarity sentence
+    // shares only "refunds", below the two-word minimum, while the
+    // matching sentence shares both "no" and "refunds".
+    expect(
+      groundingSentence("no refunds", "Refunds are processed in 5 days. No refunds on sale items.")
+    ).toBe("No refunds on sale items.");
+    expect(
+      groundingSentence("no refunds", "We offer refunds. No refunds on sale items.")
+    ).toBe("No refunds on sale items.");
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);
