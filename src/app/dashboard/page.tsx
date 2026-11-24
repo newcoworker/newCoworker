@@ -20,7 +20,8 @@ import {
 import { staffModeEnabled } from "@/lib/owner-surfaces/staff-mode";
 import { CoworkerProvisioningProgress } from "@/components/dashboard/CoworkerProvisioningProgress";
 import { PhoneNumberCard } from "@/components/dashboard/PhoneNumberCard";
-import { isChatOverCap, OverCapBehaviorCard } from "@/components/dashboard/OverCapBehaviorCard";
+import { OverCapBehaviorCard } from "@/components/dashboard/OverCapBehaviorCard";
+import { isChatOverCap } from "@/lib/plans/over-cap";
 import { parseOverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import { UnverifiedEmailBanner } from "@/components/dashboard/UnverifiedEmailBanner";
 import { getCustomerProfileByEmail } from "@/lib/db/customer-profiles";
