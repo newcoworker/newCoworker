@@ -292,6 +292,42 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("reads the resolved conflicts from the store when no list is injected", async () => {
+    // LEUA follow-up: the undo lookup falls back to the store's
+    // resolved list when the caller injects no list, the same way the
+    // open lookup falls back to the store's open list.
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "Undone."
+    }));
+    const chain = {
+      select: () => chain,
+      eq: () => chain,
+      order: async () => ({ data: [], error: null })
+    };
+    const db = { from: vi.fn(() => chain) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => []) as never
+      }
+    );
+    expect(db.from).toHaveBeenCalledWith("knowledge_conflicts");
+    expect(revert).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: "validation" });
+  });
+
   it("refuses a fact that matches nothing, or more than one open conflict", async () => {
     const resolve = vi.fn();
     const none = await resolveKnowledgeConflictFromChat(
@@ -331,6 +367,36 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
+  it("refuses an ambiguous undo the same way, naming undo in the message", async () => {
+    // LEUA follow-up: the ambiguous refusal says "undo" when the turn
+    // is an undo, so the model asks for the right conflict to undo.
+    const revert = vi.fn();
+    const ambiguous = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [
+          openRow(),
+          openRow({ id: "33333333-3333-4333-8333-333333333333" })
+        ]) as never,
+        listResolvedConflicts: vi.fn(async () => []) as never
+      }
+    );
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous).toMatchObject({ code: "validation" });
+    if (!ambiguous.ok) {
+      expect(ambiguous.message).toContain("More than one conflict matches");
+      expect(ambiguous.message).toContain("so I undo the right one");
+    }
+    expect(revert).not.toHaveBeenCalled();
+  });
+
   it("names the open labels when a fact matches nothing, so the model can retry", async () => {
     // NCPO (LEUQ): a no-match refusal named no labels, so the model
     // could not tell which label to retry with. The refusal now lists
@@ -365,6 +431,91 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
       expect(result.message).toContain("business hours (Saturday)");
     }
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("names the open labels on an undo miss too, so the model can retry", async () => {
+    // LEUQ follow-up: the undo refusal lists the labels the same way
+    // the confirm refusal does, from the open plus resolved rows.
+    const revert = vi.fn();
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "opening hours",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
+        listResolvedConflicts: vi.fn(async () => [
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            fact_key: "hours:saturday",
+            fact_label: "business hours (Saturday)",
+            kind: "hours",
+            status: "resolved"
+          })
+        ]) as never
+      }
+    );
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: "validation" });
+    if (!result.ok) {
+      expect(result.message).toContain("could not find a conflict");
+      expect(result.message).toContain("price");
+      expect(result.message).toContain("business hours (Saturday)");
+    }
+    expect(revert).not.toHaveBeenCalled();
+  });
+
+  it("names no labels when there are no conflicts at all, for confirm and undo", async () => {
+    // LEUQ follow-up: the label list comes from the rows in front of
+    // the call, so with no open or resolved conflicts there is nothing
+    // to list, and the refusal says so instead of naming a label.
+    const resolve = vi.fn();
+    const revert = vi.fn();
+    const confirmed = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => []) as never
+      }
+    );
+    expect(confirmed.ok).toBe(false);
+    expect(confirmed).toMatchObject({ code: "validation" });
+    if (!confirmed.ok) {
+      expect(confirmed.message).toContain("could not find an open conflict");
+      expect(confirmed.message).not.toContain("The open conflicts are:");
+    }
+    const undone = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => []) as never,
+        listResolvedConflicts: vi.fn(async () => []) as never
+      }
+    );
+    expect(undone.ok).toBe(false);
+    expect(undone).toMatchObject({ code: "validation" });
+    if (!undone.ok) {
+      expect(undone.message).toContain("could not find a conflict");
+      expect(undone.message).not.toContain("The conflicts are:");
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    expect(revert).not.toHaveBeenCalled();
   });
 
   it("tells two open hours conflicts apart by their qualified labels", async () => {

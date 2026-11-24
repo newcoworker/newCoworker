@@ -615,23 +615,15 @@ async function stampConflictAlerted(
 }
 
 /**
- * Claim the right to send this alert before sending anything. A
- * missing claim recorder (callers that hand alertConflict a partial
- * deps object) counts as a lost claim: the alert is not sent, never
- * as a crash. A claim that throws is also lost, never sent.
+ * Claim the right to send this alert before sending anything. The
+ * recorder always comes from resolved scan deps, so it is never
+ * missing here: a claim that throws is lost, never sent.
  */
 async function claimAlertDispatch(
   businessId: string,
   rowId: string,
-  claimDispatched: ReturnType<typeof resolveScanDeps>["claimDispatched"] | undefined
+  claimDispatched: ReturnType<typeof resolveScanDeps>["claimDispatched"]
 ): Promise<boolean> {
-  if (!claimDispatched) {
-    logger.error("knowledge-contradiction-sweep: no dispatch claim recorder, alert not sent", {
-      businessId,
-      conflictId: rowId
-    });
-    return false;
-  }
   try {
     return await claimDispatched(rowId);
   } catch (err) {
@@ -654,15 +646,8 @@ async function claimAlertDispatch(
 async function releaseAlertDispatch(
   businessId: string,
   rowId: string,
-  releaseDispatched: ReturnType<typeof resolveScanDeps>["releaseDispatched"] | undefined
+  releaseDispatched: ReturnType<typeof resolveScanDeps>["releaseDispatched"]
 ): Promise<void> {
-  if (!releaseDispatched) {
-    logger.error("knowledge-contradiction-sweep: no dispatch claim release, claim stays set", {
-      businessId,
-      conflictId: rowId
-    });
-    return;
-  }
   try {
     await releaseDispatched(rowId);
   } catch (err) {
