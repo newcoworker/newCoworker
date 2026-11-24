@@ -27,6 +27,9 @@
 import { isCoarsePostalAddress } from "./referral_identity.ts";
 import { readLeadAddress } from "./lead_alert_header.ts";
 
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
 /** How many prior runs to scan for a street. Newest first. */
 const PRIOR_RUN_SCAN = 20;
 
@@ -101,26 +104,15 @@ export function flowHasFollowUpCall(definition: unknown): boolean {
   });
 }
 
-type PriorRunQuery = {
-  from: (table: string) => {
-    select: (columns: string) => {
-      eq: (column: string, value: string) => {
-        neq: (column: string, value: string) => {
-          order: (column: string, opts: { ascending: boolean }) => {
-            limit: (n: number) => Promise<{ data: PriorRunRow[] | null; error: { message?: string } | null }>;
-          };
-        };
-      };
-    };
-  };
-};
-
 /**
  * Query the newest prior runs for the business and return the street to
  * inherit, or "". Never throws: a read failure logs and returns "".
+ * The client is untyped on purpose: the real PostgREST chain returns a
+ * filter builder, not a Promise, so a structural query type never matches
+ * it (the same reason readLeadSourceDisplayNames takes AnyClient).
  */
 export async function inheritLeadAddressFromPriorRuns(
-  supabase: PriorRunQuery,
+  supabase: AnyClient,
   businessId: string,
   runId: string,
   vars: Record<string, unknown> | null | undefined
