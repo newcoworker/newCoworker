@@ -1541,6 +1541,13 @@ function hasRedirect(cleaned: string): boolean {
   if (/\bmejor por (whatsapp|correo|email|mensaje|texto|telefono)\b/.test(cleaned)) return true;
   if (/\bmejor en (la (manana|tarde|noche)|otro momento)\b/.test(cleaned)) return true;
   if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never)\b)/.test(cleaned)) return true;
+  // A positive request to keep the listings coming is a redirect:
+  // "we went with another agent but keep sending me listings" and
+  // "vamos con otro agente, pero sigue mandandome casas" pause the
+  // series instead of ending it. A negated request ("do not send me
+  // any more texts") is a refusal, not a redirect, so a negator just
+  // before the request blocks this branch.
+  if (/(?<!\b(?:do not|dont|never|no)\s)(?:keep sending|send me|sigue mandandome|mandame)\b/.test(cleaned)) return true;
   if (!hasWidener && padded.includes(" tan tarde ")) return true;
   if (!hasWidener && hasClockTimeRedirect(cleaned, /\bantes de la[s]? \d+\b/g)) return true;
   if (!hasWidener && hasClockTimeRedirect(cleaned, /\bdespues de la[s]? \d+\b/g)) return true;
@@ -1628,15 +1635,22 @@ function hasRemoveMeOptOut(cleaned: string): boolean {
 }
 
 /**
- * A negation or hedge just before a "going with another agent"
- * verb cancels the statement: "we're NOT going with another
- * agent", "I might go with another realtor", "Should I go with
- * another agent?", "no nos vamos con otro agente". Checked on the
- * last three words before the verb, so a sign-off earlier in the
- * message ("Thanks for everything, we're going...") never counts.
+ * The reply cleanup, shared by classifyCadenceReply and the
+ * another-agent clause split: fold accents, lowercase, strip
+ * apostrophes, and turn every other non-alphanumeric into a space.
+ * The question mark and the inverted question mark are erased here,
+ * so the another-agent rule checks them on the raw text.
  */
-const ANOTHER_AGENT_BEFORE_BLOCKER =
-  /\b(not|dont|do not|never|no|nunca|jamas|might|maybe|if|should|could|would|quizas|tal vez)\b/;
+function cleanCadenceText(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/['\u2019]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 /**
  * A time limit or redirect after a "going with another agent"
@@ -1650,60 +1664,89 @@ const ANOTHER_AGENT_AFTER_BLOCKER =
   /\b(for now|for the time being|for a while|temporarily|next year|next week|next month|last time|last week|last month|last year|yesterday|tomorrow|por ahora|el proximo ano|proximo ano|la proxima vez|maybe|might|quizas|tal vez|want you|want us|call me|text me|reach out)\b/;
 
 /**
- * True when one "going with another agent" match is a plain
- * first-person statement: the subject is we or I (or implied, when
- * the statement starts the message or follows only a sign-off), with
- * no negation, hedge, question mark, time limit or redirect. The
- * Spanish verbs (fuimos, vamos, firmamos) are first-person plural
- * by conjugation, so they carry their own subject and skip that
- * check: "Ya firmamos con otro agente" ends the series, "no nos
- * vamos con otro agente" does not.
+ * Clause boundaries for the another-agent rule: the words but, pero,
+ * though and aunque, plus commas and sentence ends. The split runs on
+ * the raw text, because cleanup erases the commas and periods: "my
+ * neighbor went with another agent, we went with another agent" is
+ * one clause after cleanup, two before it.
  */
-function isAnotherAgentStatement(
-  cleaned: string,
-  raw: string,
-  index: number,
-  length: number,
-  spanish: boolean
-): boolean {
-  // The question mark lives in the raw text: cleanup strips it, so
-  // the cleaned text never has one.
-  if (raw.includes("?")) return false;
-  const before = cleaned.slice(0, index).trim();
-  const after = cleaned.slice(index + length);
-  const beforeWords = before ? before.split(" ") : [];
-  if (ANOTHER_AGENT_BEFORE_BLOCKER.test(beforeWords.slice(-3).join(" "))) return false;
-  if (!spanish) {
-    const last = beforeWords[beforeWords.length - 1];
-    if (
-      last !== undefined &&
-      last !== "we" &&
-      last !== "were" &&
-      last !== "i" &&
-      last !== "im" &&
-      !isOnlyPoliteWords(before)
-    ) {
-      return false;
-    }
-  }
-  if (ANOTHER_AGENT_AFTER_BLOCKER.test(after)) return false;
-  return true;
-}
+const ANOTHER_AGENT_CLAUSE_SPLIT =
+  /\b(?:but|pero|though|aunque)\b|[,.!?;:]/i;
+
+/**
+ * A softener that can lead a clause before the subject: a greeting,
+ * sorry, honestly, or a sign-off unit. "it" is left out: it is a
+ * pronoun, not a lead-in, so "it went with another agent" stays
+ * third person and does not match.
+ */
+const ANOTHER_AGENT_LEAD_PATTERN = [
+  "hi",
+  "hello",
+  "hey",
+  "hola",
+  "good morning",
+  "good afternoon",
+  "good evening",
+  "buenos dias",
+  "buenas tardes",
+  "buenas noches",
+  "sorry",
+  "honestly",
+  ...POLITE_SIGN_OFF_UNITS.filter((unit) => unit !== "it")
+].join("|");
+
+/**
+ * One declarative first-person another-agent clause, anchored at the
+ * clause start: an optional softener lead, an optional first-person
+ * subject (I, I'm, we've, we, my wife and I, nosotros), up to three
+ * helper words or phrases, a go, sign, hire or choose verb, with or
+ * con, another, a different, other or otro, and agent, realtor,
+ * broker, agente or corredor. A question, conditional, hedge or
+ * negation cannot start a clause this rule matches, because none of
+ * those words is a softener, a subject or a helper: "did we go",
+ * "why are we going", "if we go", "maybe we went", "not we went",
+ * "si nos vamos" and "no nos vamos" all fail the anchored match.
+ * The Spanish verbs are first-person plural by conjugation, so they
+ * carry their own subject: "Ya firmamos con otro agente" ends the
+ * series with no explicit subject, and so does "went with another
+ * realtor, remove me".
+ */
+const ANOTHER_AGENT_CLAUSE_MATCH = new RegExp(
+  `^(?:(?:${ANOTHER_AGENT_LEAD_PATTERN}) )*` +
+    `(?:(?:my \\w+ and i|i|im|ive|we|were|weve|nosotros) )?` +
+    `(?:(?:are going to|going to|decided to|ended up|are|have|ve|already|just|finally|was|were|had|been|decidimos|ya) ){0,3}` +
+    `(?:go|going|went|gone|sign|signed|hire|chose|(?:nos )?(?:quedamos|fuimos|vamos|firmamos|irnos|ir)) ` +
+    `(?:with|con) (?:another|a different|other|otro|otra) (?:agent|realtor|broker|agente|corredor)\\b`
+);
 
 /**
  * True when choosing another agent ends the series: a plain
- * first-person statement, in any tense ("go", "going", "went",
- * "gone") and either language. "Thanks for everything, we're
- * going with another agent" and "nos fuimos con otro agente,
- * gracias" end it; a negated, hedged, questioned, third-person
- * or time-limited mention only pauses.
+ * first-person statement, in any tense and either language, in one
+ * clause. "Thanks for everything, we're going with another agent"
+ * and "nos fuimos con otro agente, gracias" end it; a negated,
+ * hedged, questioned, third-person or time-limited mention only
+ * pauses, and a later clause with an explicit positive redirect
+ * ("we went with another agent but keep sending me listings")
+ * pauses too. The redirect check runs on the text after the match:
+ * the rest of the clause, then every later clause.
  */
-function hasAnotherAgentOptOut(cleaned: string, raw: string): boolean {
-  for (const match of cleaned.matchAll(/\b(go|going|went|gone) with another (agent|realtor|broker)\b/g)) {
-    if (isAnotherAgentStatement(cleaned, raw, match.index, match[0].length, false)) return true;
-  }
-  for (const match of cleaned.matchAll(/\b(?:nos )?(fuimos|vamos|firmamos) con otr[oa] agente\b/g)) {
-    if (isAnotherAgentStatement(cleaned, raw, match.index, match[0].length, true)) return true;
+function hasAnotherAgentOptOut(raw: string): boolean {
+  // The question mark lives in the raw text: cleanup strips it, so
+  // the cleaned text never has one. A leading inverted question
+  // mark cancels the same way.
+  if (raw.includes("?") || raw.includes("¿")) return false;
+  const clauses = raw
+    .split(ANOTHER_AGENT_CLAUSE_SPLIT)
+    .map((clause) => cleanCadenceText(clause))
+    .filter((clause) => clause.length > 0);
+  for (let i = 0; i < clauses.length; i++) {
+    const clause = clauses[i];
+    const match = ANOTHER_AGENT_CLAUSE_MATCH.exec(clause);
+    if (!match) continue;
+    const after = `${clause.slice(match[0].length)} ${clauses.slice(i + 1).join(" ")}`;
+    if (ANOTHER_AGENT_AFTER_BLOCKER.test(after)) continue;
+    if (hasRedirect(after)) continue;
+    return true;
   }
   return false;
 }
@@ -1879,6 +1922,13 @@ function hasOptOutOptOut(cleaned: string): boolean {
  * cleanup would erase: a question mark in the another-agent rule.
  */
 function hasOptOut(cleaned: string, raw: string): boolean {
+  // An another-agent statement ends the series even when an earlier
+  // clause redirects ("send me listings, but we went with another
+  // agent"): the redirect belongs to the earlier clause, not to the
+  // statement. hasAnotherAgentOptOut checks the text after its own
+  // match for a later redirect, so a redirect before the statement
+  // never cancels it.
+  if (hasAnotherAgentOptOut(raw)) return true;
   if (!hasHardOptOut(cleaned, raw)) return false;
   if (hasRedirect(cleaned)) return false;
   return true;
@@ -1891,7 +1941,6 @@ function hasHardOptOut(cleaned: string, raw: string): boolean {
     if (pattern.exec(cleaned)) return true;
   }
   if (hasBareStopOptOut(cleaned)) return true;
-  if (hasAnotherAgentOptOut(cleaned, raw)) return true;
   if (hasBareStopVerbOptOut(cleaned)) return true;
   if (hasStopMessagesOptOut(cleaned)) return true;
   if (hasRemoveMeOptOut(cleaned)) return true;
@@ -2072,14 +2121,7 @@ function hasKeepGoingTime(body: string): boolean {
  */
 export function classifyCadenceReply(text: string): "not_interested" | "other" {
   if (!text || !text.trim()) return "other";
-  const cleaned = text
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/['\u2019]/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleaned = cleanCadenceText(text);
   if (!cleaned) return "other";
   // (1) A hard opt-out ends the series wherever it appears, even next to
   // a deferral word ("unsubscribe until further notice") or a question

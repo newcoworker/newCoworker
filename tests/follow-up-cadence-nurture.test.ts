@@ -1283,7 +1283,42 @@ describe("classifyCadenceReply", () => {
     ["no more texts after 5, bye", "other"],
     ["no thank you, stop", "not_interested"],
     ["Stop texting me, bye", "not_interested"],
-    ["Never text me again after 8pm, thanks", "not_interested"]
+    ["Never text me again after 8pm, thanks", "not_interested"],
+    // Round 16, item 2: the another-agent rule is rebuilt on clauses.
+    // A declarative first-person clause ends the series, with or
+    // without helpers ("decided to", "ended up", "are going to") and
+    // with or without an explicit subject.
+    ["We are going with another agent", "not_interested"],
+    ["We decided to go with another agent", "not_interested"],
+    ["We've gone with another agent", "not_interested"],
+    ["We already went with another agent", "not_interested"],
+    ["We ended up going with another agent", "not_interested"],
+    ["I'm going to go with another realtor", "not_interested"],
+    ["We have decided to go with another realtor, thanks", "not_interested"],
+    ["Decidimos irnos con otro agente", "not_interested"],
+    ["Nos quedamos con otro agente", "not_interested"],
+    ["my wife and I went with another agent", "not_interested"],
+    ["We signed with another agent", "not_interested"],
+    // Round 16, item 2: a question, a conditional, a hedge, or a
+    // later positive redirect pauses instead.
+    ["did we go with another agent", "other"],
+    ["Do we go with another agent", "other"],
+    ["Why are we going with another agent", "other"],
+    ["¿Nos vamos con otro agente", "other"],
+    ["si nos vamos con otro agente te aviso", "other"],
+    ["We went with another agent but keep sending me listings", "other"],
+    ["We went with another agent, but send me listings", "other"],
+    ["Vamos con otro agente para la compra, pero sigue mandandome casas", "other"],
+    // Round 16, item 2 pins: a sign-off before the statement still
+    // ends the series, and so does the Spanish past tense.
+    ["Sorry, we went with another agent", "not_interested"],
+    ["Honestly we went with another agent", "not_interested"],
+    ["my sister and I went with another agent", "not_interested"],
+    ["nos fuimos con otro agente, gracias", "not_interested"],
+    ["Ya firmamos con otro agente", "not_interested"]
+    // The two opt-out pins ("we're going with another agent, stop
+    // texting me" and "went with another realtor, remove me") are
+    // already pinned above in the round 15 rows.
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
@@ -1403,6 +1438,113 @@ describe("classifyCadenceReply time-redirect matrix", () => {
     expect(total).toBe(20160);
     expect(decided).toBe(10440);
     expect(noOptOutCue).toBe(9720);
+    expect(failures).toEqual([]);
+  });
+});
+
+describe("classifyCadenceReply another-agent matrix", () => {
+  // Round 16: the cross product of prefix, subject, helper, verb,
+  // object and suffix, in English and in Spanish. One invariant: a
+  // declarative first-person clause is not_interested, unless a
+  // question, conditional, hedge, negation, time limit or later
+  // positive redirect is present; an opt-out cue anywhere always
+  // gives not_interested. The cleanup strips commas and sentence
+  // ends, so the redirect check runs on the text after the match,
+  // which covers later clauses (and any same-clause tail).
+  type Kind = "plain" | "cancel" | "optout";
+  const EN_PREFIXES: Array<{ text: string; kind: Kind }> = [
+    { text: "", kind: "plain" },
+    { text: "sorry, ", kind: "plain" },
+    { text: "thanks for everything, ", kind: "plain" },
+    { text: "did ", kind: "cancel" },
+    { text: "why are ", kind: "cancel" },
+    { text: "if ", kind: "cancel" },
+    { text: "maybe ", kind: "cancel" },
+    { text: "not ", kind: "cancel" }
+  ];
+  const EN_SUBJECTS = ["we", "i", "im", "my wife and i", ""];
+  const EN_HELPERS = ["", "are ", "already ", "decided to ", "ended up ", "are going to "];
+  const EN_VERBS = ["go", "went", "gone", "going", "sign", "signed", "hire"];
+  const EN_OBJECTS = ["another agent", "another realtor", "another broker", "a different agent"];
+  const EN_SUFFIXES: Array<{ text: string; kind: Kind }> = [
+    { text: "", kind: "plain" },
+    { text: ", thanks", kind: "plain" },
+    { text: ", stop texting me", kind: "optout" },
+    { text: " for now", kind: "cancel" },
+    { text: " but keep sending me listings", kind: "cancel" },
+    { text: "?", kind: "cancel" }
+  ];
+  const ES_PREFIXES: Array<{ text: string; kind: Kind }> = [
+    { text: "", kind: "plain" },
+    { text: "si ", kind: "cancel" },
+    { text: "cuando ", kind: "cancel" },
+    { text: "no ", kind: "cancel" }
+  ];
+  const ES_SUBJECTS = ["nosotros", ""];
+  const ES_HELPERS = ["", "ya ", "decidimos "];
+  const ES_VERBS = ["vamos", "fuimos", "firmamos", "nos quedamos", "irnos"];
+  const ES_OBJECTS = ["otro agente", "otra agente", "otro corredor"];
+  const ES_SUFFIXES: Array<{ text: string; kind: Kind }> = [
+    { text: "", kind: "plain" },
+    { text: ", gracias", kind: "plain" },
+    { text: ", no mas mensajes", kind: "optout" },
+    { text: " por ahora", kind: "cancel" },
+    { text: " pero sigue mandandome casas", kind: "cancel" },
+    { text: "?", kind: "cancel" }
+  ];
+
+  function expectedFor(prefixKind: Kind, suffixKind: Kind): "not_interested" | "other" {
+    if (suffixKind === "optout") return "not_interested";
+    if (prefixKind === "plain" && suffixKind === "plain") return "not_interested";
+    return "other";
+  }
+
+  it("holds the another-agent invariant on every cell", () => {
+    const failures: string[] = [];
+    let total = 0;
+    for (const prefix of EN_PREFIXES) {
+      for (const subject of EN_SUBJECTS) {
+        for (const helper of EN_HELPERS) {
+          for (const verb of EN_VERBS) {
+            for (const object of EN_OBJECTS) {
+              for (const suffix of EN_SUFFIXES) {
+                total++;
+                const text = `${prefix.text}${subject ? `${subject} ` : ""}${helper}${verb} with ${object}${suffix.text}`;
+                const expected = expectedFor(prefix.kind, suffix.kind);
+                const got = classifyCadenceReply(text);
+                if (got !== expected) {
+                  failures.push(`${text} => ${got}, expected ${expected}`);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const prefix of ES_PREFIXES) {
+      for (const subject of ES_SUBJECTS) {
+        for (const helper of ES_HELPERS) {
+          for (const verb of ES_VERBS) {
+            for (const object of ES_OBJECTS) {
+              for (const suffix of ES_SUFFIXES) {
+                total++;
+                const text = `${prefix.text}${subject ? `${subject} ` : ""}${helper}${verb} con ${object}${suffix.text}`;
+                const expected = expectedFor(prefix.kind, suffix.kind);
+                const got = classifyCadenceReply(text);
+                if (got !== expected) {
+                  failures.push(`${text} => ${got}, expected ${expected}`);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Pin the shape so a silent change to a list or to the decision
+    // rule fails loudly instead of shrinking the matrix: EN 8 prefixes
+    // x 5 subjects x 6 helpers x 7 verbs x 4 objects x 6 suffixes,
+    // plus ES 4 x 2 x 3 x 5 x 3 x 6.
+    expect(total).toBe(40320 + 2160);
     expect(failures).toEqual([]);
   });
 });
