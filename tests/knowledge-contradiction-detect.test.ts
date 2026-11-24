@@ -148,6 +148,34 @@ describe("knowledge-contradiction detect", () => {
     expect(groundingSentence("no refunds", "There is no parking.")).toBeUndefined();
   });
 
+  it("does not let a negation about something else block a positive claim", () => {
+    // Bugbot (new thread on the polarity fix): the polarity check
+    // rejected any sentence carrying a negation anywhere, so a
+    // positive claim no longer grounded in "Full refund within 30
+    // days, no questions asked." The negation has to negate the claim
+    // itself: same clause, about a word of the claim. The mirror case
+    // holds too: a negated claim does not ground in a sentence whose
+    // "no" belongs to another clause.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "Full refund within 30 days, no questions asked."
+      )
+    ).toBe("Full refund within 30 days, no questions asked.");
+    expect(groundingSentence("free returns", "Free returns and no refunds.")).toBe(
+      "Free returns and no refunds."
+    );
+    expect(
+      groundingSentence("no refunds", "We offer refunds, no questions asked.")
+    ).toBeUndefined();
+    expect(groundingSentence("no refunds", "Refunds are not available.")).toBe(
+      "Refunds are not available."
+    );
+    // And the guard still fires when the negation does negate the claim.
+    expect(groundingSentence("free returns", "No free returns.")).toBeUndefined();
+    expect(groundingSentence("no refunds", "We offer refunds.")).toBeUndefined();
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);

@@ -172,12 +172,39 @@ function contentWords(text: string): string[] {
  * shares only "free" with a cancellation sentence, and neither
  * sentence states the claim. Negation words collapse to one token,
  * so "no refunds" grounds in "We do not offer refunds." or "We
- * don't offer refunds.", but polarity still has to match: a negated
- * claim never grounds in a sentence that states the positive. The
+ * don't offer refunds.", but polarity still has to match about the
+ * claim itself: a negated claim never grounds in a sentence that
+ * states the positive, while a "no" about something else ("no
+ * questions asked") does not block a positive claim. The
  * same function grounds a fact at detection and re-scans the live
  * source at resolve, so a span that moved since detection is found
  * the same way it was first stored.
  */
+/**
+ * Whether the sentence's negation negates the claim: some clause of
+ * the sentence (split on commas, semicolons, and the coordinating
+ * conjunctions and/but/or) holds both the negation token and a
+ * content word of the claim. A "no" about something else does not
+ * negate the claim ("Full refund within 30 days, no questions
+ * asked." still states the refund), and a negated claim does not
+ * ground in a sentence whose "no" belongs to another clause ("We
+ * offer refunds, no questions asked."). A "not" before the claim
+ * word counts too ("Refunds are not available." negates refunds),
+ * because the clause holds both.
+ */
+function sentenceNegatesClaim(sentence: string, claimWords: ReadonlySet<string>): boolean {
+  for (const clause of sentence.split(/[,;]|\s+and\s+|\s+but\s+|\s+or\s+/i)) {
+    const clauseWords = contentWords(clause);
+    if (
+      clauseWords.includes(NEGATION_TOKEN) &&
+      clauseWords.some((word) => word !== NEGATION_TOKEN && claimWords.has(word))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function groundingSentence(statement: string, text: string): string | undefined {
   const words = new Set(contentWords(statement));
   if (words.size === 0) return undefined;
@@ -187,12 +214,13 @@ export function groundingSentence(statement: string, text: string): string | und
   let bestScore = 0;
   for (const sentence of splitSentences(text)) {
     const sentenceWords = new Set(contentWords(sentence));
-    // Polarity has to match: a negated claim never grounds in a
-    // sentence that states the positive, or the other way round, even
-    // when the rest of the words match ("free returns" beside "No free
-    // returns."). The negation token itself is one shared word when
-    // both sides carry it, whatever word each side used for it.
-    if (sentenceWords.has(NEGATION_TOKEN) !== claimNegated) continue;
+    // Polarity has to match about the claim itself: a negated claim
+    // never grounds in a sentence that states the positive, or the
+    // other way round, even when the rest of the words match ("free
+    // returns" beside "No free returns."). The negation token itself
+    // is one shared word when both sides carry it, whatever word each
+    // side used for it.
+    if (sentenceNegatesClaim(sentence, words) !== claimNegated) continue;
     let shared = 0;
     for (const word of words) if (sentenceWords.has(word)) shared += 1;
     if (shared < minimum) continue;
