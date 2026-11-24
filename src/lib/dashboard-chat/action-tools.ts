@@ -794,7 +794,7 @@ const MANAGE_EMPLOYEE_DECLARATION: GeminiFunctionDeclaration = {
 const RESOLVE_KNOWLEDGE_CONFLICT_DECLARATION: GeminiFunctionDeclaration = {
   name: "resolve_knowledge_conflict",
   description:
-    "Confirm the true value of a fact the business's records disagree about (an open knowledge conflict, shown in the UNCONFIRMED FACTS note and on the dashboard card). Use ONLY when the owner, in this conversation, settles such a fact (\"it is $150/week\", \"the price is $200/week\"). It rewrites every place that states the old value to the confirmed value, through the same path as the dashboard card, and the result names what changed. Pass conflict_id when the owner names the id from the dashboard card, otherwise pass fact as the fact label from the UNCONFIRMED FACTS note (e.g. \"weekly price\"). Pass revert true when the owner says to undo a confirmation they just made (\"put that back\", \"undo the price fix\"), which puts every rewritten place back and re-opens the conflict. Owner only: the tool is never declared to a manager or staff speaker. After the tool returns, tell the owner exactly what it changed, reading the result's message.",
+    "Confirm the true value of a fact the business's records disagree about (an open knowledge conflict, shown in the UNCONFIRMED FACTS note and on the dashboard card). Use ONLY when the owner, in this conversation, settles such a fact (\"it is $150/week\", \"the price is $200/week\"). It rewrites every place that states the old value to the confirmed value, through the same path as the dashboard card, and the result names what changed. Pass conflict_id when the owner names the id from the dashboard card, otherwise pass fact as the fact label from the UNCONFIRMED FACTS note (e.g. \"price\", \"business hours (Saturday)\", or \"refund policy\"). Pass revert true when the owner says to undo a confirmation they just made (\"put that back\", \"undo the price fix\"), which puts every rewritten place back and re-opens the conflict. Owner only: the tool is never declared to a manager or staff speaker. After the tool returns, tell the owner exactly what it changed, reading the result's message.",
   parameters: {
     type: "object",
     properties: {
@@ -805,7 +805,7 @@ const RESOLVE_KNOWLEDGE_CONFLICT_DECLARATION: GeminiFunctionDeclaration = {
       fact: {
         type: "string",
         description:
-          "The fact label from the UNCONFIRMED FACTS note, e.g. \"weekly price\". Use this when no conflict id was named."
+          "The fact label from the UNCONFIRMED FACTS note, e.g. \"price\", \"business hours (Saturday)\", or \"refund policy\". Use this when no conflict id was named."
       },
       confirmed_value: {
         type: "string",

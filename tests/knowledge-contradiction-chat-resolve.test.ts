@@ -45,7 +45,7 @@ function openRow(overrides: Partial<KnowledgeConflictRow> = {}): KnowledgeConfli
     id: CONFLICT_ID,
     business_id: BIZ,
     fact_key: "price",
-    fact_label: "weekly price",
+    fact_label: "price",
     kind: "price",
     values: [],
     status: "open",
@@ -250,7 +250,7 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     const result = await resolveKnowledgeConflictFromChat(
       {
         businessId: BIZ,
-        fact: "weekly price",
+        fact: "price",
         confirmedValue: "$150/week",
         actor: ACTOR,
         role: "owner"
@@ -280,7 +280,7 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     const result = await resolveKnowledgeConflictFromChat(
       {
         businessId: BIZ,
-        fact: "weekly price",
+        fact: "price",
         confirmedValue: "$150/week",
         actor: ACTOR,
         role: "owner"
@@ -313,7 +313,7 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     const ambiguous = await resolveKnowledgeConflictFromChat(
       {
         businessId: BIZ,
-        fact: "weekly price",
+        fact: "price",
         confirmedValue: "$150/week",
         actor: ACTOR,
         role: "owner"
@@ -328,6 +328,42 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     );
     expect(ambiguous.ok).toBe(false);
     expect(ambiguous).toMatchObject({ code: "validation" });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("names the open labels when a fact matches nothing, so the model can retry", async () => {
+    // NCPO (LEUQ): a no-match refusal named no labels, so the model
+    // could not tell which label to retry with. The refusal now lists
+    // the open labels, built from the detector's real output ("price",
+    // "business hours (Saturday)"), never a hand-typed "weekly price".
+    const resolve = vi.fn();
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "opening hours",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [
+          openRow(),
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            fact_key: "hours:saturday",
+            fact_label: "business hours (Saturday)",
+            kind: "hours"
+          })
+        ]) as never
+      }
+    );
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: "validation" });
+    if (!result.ok) {
+      expect(result.message).toContain("price");
+      expect(result.message).toContain("business hours (Saturday)");
+    }
     expect(resolve).not.toHaveBeenCalled();
   });
 

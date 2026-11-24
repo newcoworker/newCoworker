@@ -1826,6 +1826,21 @@ describe("resolve_knowledge_conflict", () => {
     expect(decl?.description).toMatch(/Owner only/);
     expect(decl?.description).toMatch(/revert true/);
     expect(decl?.description).toMatch(/dashboard card/);
+    // NCPO (LEUQ): the description named a label the detector never
+    // produces ("weekly price"); weekly, monthly and yearly rates are
+    // one fact, labeled "price". The examples are the detector's real
+    // labels now.
+    expect(decl?.description).toMatch(/"price"/);
+    expect(decl?.description).toMatch(/business hours \(Saturday\)/);
+    expect(decl?.description).toMatch(/refund policy/);
+    expect(decl?.description).not.toMatch(/weekly price/);
+    const factParam = (
+      decl?.parameters as {
+        properties: Record<string, { description?: string }>;
+      }
+    ).properties.fact;
+    expect(factParam?.description).toMatch(/"price"/);
+    expect(factParam?.description).not.toMatch(/weekly price/);
     const props = Object.keys(
       (decl?.parameters as { properties: Record<string, unknown> }).properties
     );
@@ -2032,12 +2047,12 @@ describe("resolve_knowledge_conflict", () => {
       BIZ,
       {
         name: "resolve_knowledge_conflict",
-        args: { fact: "weekly price", confirmed_value: "$150/week" }
+        args: { fact: "price", confirmed_value: "$150/week" }
       },
       { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
     );
     expect(core).toHaveBeenCalledWith(
-      expect.objectContaining({ fact: "weekly price", confirmedValue: "$150/week" }),
+      expect.objectContaining({ fact: "price", confirmedValue: "$150/week" }),
       expect.anything()
     );
     expect(core).toHaveBeenCalledWith(

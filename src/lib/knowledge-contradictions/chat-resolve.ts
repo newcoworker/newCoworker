@@ -111,7 +111,7 @@ export type ChatResolveResult =
  *
  * `conflictId` names the conflict from the dashboard card; `fact` names
  * it by the fact label or key from the UNCONFIRMED FACTS note instead
- * ("the weekly price"), for an owner who never saw the card. An id wins
+ * ("the price"), for an owner who never saw the card. An id wins
  * when both are given. A fact that matches nothing, or more than one
  * conflict, is refused with a message that asks the owner to pick. An
  * undo by fact also searches resolved conflicts, since the conflict it
@@ -173,13 +173,28 @@ export async function resolveKnowledgeConflictFromChat(
         row.fact_key.toLowerCase() === wanted || row.fact_label.toLowerCase() === wanted
     );
     if (matches.length === 0) {
+      // Name the labels the model can retry with, so a miss is a
+      // redirect instead of a dead end: weekly, monthly and yearly
+      // rates are intentionally one fact, labeled "price", so the list
+      // always uses the detector's real labels, never a guess.
+      const labels = [...new Set(rows.map((row) => row.fact_label))];
+      if (labels.length === 0) {
+        return {
+          ok: false,
+          code: "validation",
+          message:
+            args.revert === true
+              ? `I could not find a conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the conflicts.`
+              : `I could not find an open conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the open conflicts.`
+        };
+      }
       return {
         ok: false,
         code: "validation",
         message:
           args.revert === true
-            ? `I could not find a conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the conflicts.`
-            : `I could not find an open conflict about "${args.fact.trim()}". Check the dashboard card for the exact fact, or name one of the open conflicts.`
+            ? `I could not find a conflict about "${args.fact.trim()}". The conflicts are: ${labels.join(", ")}. Name one of those facts, or the id from the dashboard card.`
+            : `I could not find an open conflict about "${args.fact.trim()}". The open conflicts are: ${labels.join(", ")}. Name one of those facts, or the id from the dashboard card.`
       };
     }
     if (matches.length > 1) {
