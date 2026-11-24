@@ -1801,18 +1801,35 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
 
   it("an empty quiet-hours zone dates the today check in the flow window", async () => {
     const biz = await seedBusiness(db, "IT reminder flow window tz");
-    // No business timezone and no contact timezone: quiet hours resolve
-    // to "", so only the flow window can date the reminder.
-    await seedContact(db, biz, LEAD);
+    // The 999 area code infers no candidate zones, and the business has
+    // no timezone, so no quiet zone resolves: the stale check falls back
+    // to the flow window (America/New_York) via calendarReminderZone.
+    // The step carries no quiet hours on purpose: with an empty quiet
+    // zone the quiet gate fails closed and the run would park for an
+    // hour instead of ever reaching the stale check. The 416 lead used
+    // before inferred America/Toronto, so the fixed 21:00-09:00 window
+    // was closed at CI time and the run deferred instead of skipping.
+    const LEAD_999 = "+19995550100";
+    await seedContact(db, biz, LEAD_999);
     await seedTelnyx(biz);
     // The event is 25h out, a different New York day than now, so a
     // "today" reminder dated in the flow window must be skipped as stale.
+    // A 3h window centred on the current New York hour: the flow-window
+    // gate always allows, so only the stale check can skip the send.
+    const nyHour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    const hh = (h: number) => `${(((h % 24) + 24) % 24).toString().padStart(2, "0")}:00`;
     const eventStart = new Date(Date.now() + 25 * 60 * 60_000).toISOString();
     const def = {
       version: 1,
       trigger: { channel: "sms", conditions: [] },
       options: { suppressDefaultReply: false },
-      timeWindow: { timezone: "America/New_York", start: "00:00", end: "23:59" },
+      timeWindow: { timezone: "America/New_York", start: hh(nyHour - 1), end: hh(nyHour + 2) },
       steps: [
         {
           id: "extract",
@@ -1823,14 +1840,18 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
           id: "text",
           type: "send_sms",
           to: "{{vars.lead_phone}}",
-          body: "Reminder: your appointment is today at 2pm, don't forget to hop on!",
-          quietHours: { timezone: "recipient", noSendAfter: "21:00", resumeAt: "09:00" }
+          body: "Reminder: your appointment is today at 2pm, don't forget to hop on!"
         }
       ]
     };
     parseAiFlowDefinition(def);
     const flowId = await createFlow(db, biz, def);
-    const runId = await enqueueRun(db, flowId, biz, { ...TRIGGER, starts_at: eventStart });
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD_999,
+      windowText: `New integration lead. Phone: ${LEAD_999}. Please follow up.`,
+      starts_at: eventStart
+    });
 
     // settleRun, not a single tickWorker: one tick claims at most 3 runs
     // across all businesses (CLAIM_LIMIT), so with the whole worker
