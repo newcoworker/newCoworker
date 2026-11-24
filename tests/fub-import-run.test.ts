@@ -286,7 +286,11 @@ describe("importFubCsv", () => {
       via: "phone_mismatch",
       contactId: "c1",
       before: { tags: ["vip"], lead_source: null, email: "jane@example.com" },
-      mismatch: { importedPhone: "+16025551234", establishedPhone: "+15550009999" }
+      mismatch: {
+        importedPhone: "+16025551234",
+        establishedPhone: "+15550009999",
+        contactId: "c1"
+      }
     } as never);
     const { db } = makeDb();
     const parse = parseOk(csv("Jane,Doe,+16025551234,jane@example.com,Lead,Zillow,buyer,x"));

@@ -290,7 +290,7 @@ async function findPhoneMismatch(
       .ilike("email", emailIlikePattern(email))
       .limit(2);
     if (error) return null;
-    const rows = (data ?? []) as Array<{ id?: string; customer_e164?: string; type?: string }>;
+    const rows = (data ?? []) as Array<{ id: string; customer_e164?: string; type?: string }>;
     if (rows.length !== 1 || rows[0].type !== "customer") return null;
     const established = rows[0].customer_e164;
     if (!established || !isDialableContactKey(established) || established === phone) return null;
@@ -478,17 +478,15 @@ export async function importLeadBacklog(
     if (mismatch) {
       // Record the imported number on the established contact for owner
       // review. Best-effort: a record failure never un-holds the row.
-      if (mismatch.contactId) {
-        try {
-          await recordImportedPhoneMismatch(
-            db,
-            businessId,
-            mismatch.contactId,
-            mismatch.importedPhone
-          );
-        } catch (e) {
-          console.warn("lead-backlog mismatch record failed, row stays held", e);
-        }
+      try {
+        await recordImportedPhoneMismatch(
+          db,
+          businessId,
+          mismatch.contactId,
+          mismatch.importedPhone
+        );
+      } catch (e) {
+        console.warn("lead-backlog mismatch record failed, row stays held", e);
       }
       summary.held += 1;
       summary.heldMismatches.push(mismatch);

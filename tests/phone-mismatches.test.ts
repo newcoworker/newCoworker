@@ -178,6 +178,43 @@ describe("applyMismatchNumber", () => {
     expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
   });
 
+  it("refuses when the number is not waiting for review on this contact", async () => {
+    const { db } = makeDb([
+      loadResult({ ...CONTACT_ROW, imported_phone_mismatches: [OTHER] })
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "not_pending"
+    });
+  });
+
+  it("refuses when the number already belongs to another contact (bare-row insert conflict)", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null }, // no other contact owns the number
+      { data: null, error: { code: "23505", message: "duplicate key value" } } // bare row insert races
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "already_exists"
+    });
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("throws when the bare-row insert fails for another reason", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null }, // no other contact owns the number
+      { data: null, error: { code: "XX000", message: "insert blew up" } }
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /insert blew up/
+    );
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
   it("removes the bare temp row when the merge fails", async () => {
     const { db, log } = makeDb([
       loadResult(),

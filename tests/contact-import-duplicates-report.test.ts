@@ -48,7 +48,15 @@ describe("parseReportSince", () => {
   });
 
   it("refuses garbage input", () => {
-    for (const bad of ["banana", "2026-13-01", "2026-02-30", "", "next tuesday", "2026/11/40"]) {
+    for (const bad of [
+      "banana",
+      "2026-13-01",
+      "2026-02-30",
+      "",
+      "next tuesday",
+      "2026/11/40",
+      "2026-01-01T25:00:00Z"
+    ]) {
       expect(() => parseReportSince(bad, SINCE)).toThrow("--since");
     }
   });

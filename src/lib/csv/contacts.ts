@@ -322,6 +322,7 @@ export async function importContactsCsv(
         summary.mismatched += 1;
         summary.mismatches.push({
           row: fileRow,
+          contactId: result.mismatch.contactId,
           email: rowEmail,
           establishedPhone: result.mismatch.establishedPhone,
           importedPhone: result.mismatch.importedPhone

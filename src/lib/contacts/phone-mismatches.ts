@@ -193,16 +193,17 @@ export async function applyMismatchNumber(
   }
 
   // Another contact already owns the number: rekeying onto it would
-  // collide, refuse rather than merging two people.
-  const ownerFilter = contactAliasOrFilter(phone);
+  // collide, refuse rather than merging two people. The filter is
+  // provably non-null here: phone passed requireE164 above, and the
+  // filter is null only for email keys.
+  const ownerFilter = contactAliasOrFilter(phone)!;
   const ownerBase = db
     .from("contacts")
     .select("id")
     .eq("business_id", businessId);
-  const { data: owner, error: ownerErr } = await (ownerFilter
-    ? ownerBase.or(ownerFilter)
-    : ownerBase.eq("customer_e164", phone)
-  ).maybeSingle();
+  const { data: owner, error: ownerErr } = await ownerBase
+    .or(ownerFilter)
+    .maybeSingle();
   if (ownerErr) throw new Error(`applyMismatchNumber: ${ownerErr.message}`);
   if (owner) {
     throw new MismatchRefusedError(

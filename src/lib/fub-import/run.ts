@@ -310,6 +310,7 @@ async function importOnePerson(
     result.via === "phone_mismatch" && result.mismatch && email
       ? {
           row: fileRow,
+          contactId: result.mismatch.contactId,
           email,
           establishedPhone: result.mismatch.establishedPhone,
           importedPhone: result.mismatch.importedPhone

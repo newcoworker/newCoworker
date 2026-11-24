@@ -517,7 +517,8 @@ describe("upsertContactIdentity", () => {
     expect(result.before).toEqual(survivor);
     expect(result.mismatch).toEqual({
       importedPhone: "+16025551234",
-      establishedPhone: "+15550009999"
+      establishedPhone: "+15550009999",
+      contactId: "match-1"
     });
     // No bare temp-row insert, no merge RPC: the number is NOT folded in
     // as an alias (an alias is a number the business may text).
@@ -600,7 +601,8 @@ describe("upsertContactIdentity", () => {
       expect(result.contactId).toBe("match-1");
       expect(result.mismatch).toEqual({
         importedPhone: "+16025551234",
-        establishedPhone: "+15550009999"
+        establishedPhone: "+15550009999",
+        contactId: "match-1"
       });
       expect(rpcCalls).toEqual([
         {
@@ -619,6 +621,42 @@ describe("upsertContactIdentity", () => {
       expect(String(errorSpy.mock.calls[0]?.[0] ?? "")).toContain(
         "append_imported_phone_mismatch"
       );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("phone_mismatch path: a non-Error RPC rejection is logged with String(err) and the row still lands", async () => {
+    const survivor = {
+      id: "match-1",
+      customer_e164: "+15550009999",
+      type: "customer",
+      imported_phone_mismatches: [] as string[]
+    };
+    const { db: scriptedDb } = makeDb([
+      { data: null, error: null },
+      { data: [survivor], error: null },
+      { error: null } // patch survivor
+    ]);
+    // The append RPC itself rejects with a raw string (not an Error): the
+    // catch must still log it and the row must still land.
+    const db = {
+      ...(scriptedDb as unknown as Record<string, unknown>),
+      rpc: async () => {
+        throw "rpc blew up";
+      }
+    } as never;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await upsertContactIdentity(db, BIZ, {
+        key: "+16025551234",
+        email: "jane@example.com",
+        patch: PATCH,
+        insert: {}
+      });
+      expect(result.via).toBe("phone_mismatch");
+      expect(errorSpy).toHaveBeenCalled();
+      expect(String(errorSpy.mock.calls[0]?.[0] ?? "")).toContain("rpc blew up");
     } finally {
       errorSpy.mockRestore();
     }
@@ -646,7 +684,8 @@ describe("upsertContactIdentity", () => {
     expect(result.via).toBe("phone_mismatch");
     expect(result.mismatch).toEqual({
       importedPhone: "+16025551234",
-      establishedPhone: "+15550009999"
+      establishedPhone: "+15550009999",
+      contactId: "match-1"
     });
     // The RPC dedupes server-side (a no-op when already present), so the
     // caller still calls it and never writes the column directly.

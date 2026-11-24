@@ -109,22 +109,23 @@ export type ContactIdentityUpsertResult = {  /** Did this row end up creating a 
    * The imported number is recorded on the contact for owner review and
    * is never an alias, so no flow ever texts it.
    */
-  mismatch?: { importedPhone: string; establishedPhone: string };
+  mismatch?: { importedPhone: string; establishedPhone: string; contactId: string };
 };
 
 /**
  * One flagged phone mismatch for an import summary: the file row, the
  * shared email, the phone already established on the contact, and the
  * number the import carried. The imported number is review-only.
- * `contactId` is the established contact's id, when the lookup that built
- * this detail knew it (the lead-backlog hold records the mismatch on it).
+ * `contactId` is the established contact's id: the lead-backlog hold
+ * records the mismatch on it, and the mismatch path records it the same
+ * way. Every builder of this detail knows the id.
  */
 export type PhoneMismatchDetail = {
   row: number;
   email: string;
   establishedPhone: string;
   importedPhone: string;
-  contactId?: string;
+  contactId: string;
 };
 
 /**
@@ -287,7 +288,7 @@ export async function upsertContactIdentity(
         via: "fold_patch" | "fold_merge" | "phone_promoted" | "phone_mismatch";
         id: string;
         row: Record<string, unknown>;
-        mismatch?: { importedPhone: string; establishedPhone: string };
+        mismatch?: { importedPhone: string; establishedPhone: string; contactId: string };
       }
     | { state: "created_unfolded"; id: string | null }
   > => {
@@ -377,7 +378,7 @@ export async function upsertContactIdentity(
         via: "phone_mismatch",
         id: targetId,
         row: target,
-        mismatch: { importedPhone: key, establishedPhone: targetKey as string }
+        mismatch: { importedPhone: key, establishedPhone: targetKey as string, contactId: targetId }
       };
     }
 
