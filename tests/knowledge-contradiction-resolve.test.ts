@@ -9,8 +9,7 @@ import {
 } from "@/lib/knowledge-tools/identity-sections";
 import {
   resolveConflict,
-  revertConflictResolution,
-  validateConfirmedValue
+  revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
 import type {
   ConflictResolution,
@@ -269,8 +268,14 @@ describe("knowledge-contradiction resolve", () => {
       expect(result.edits).toHaveLength(0);
     }
     expect(deps.markResolved).not.toHaveBeenCalled();
-    expect(validateConfirmedValue("$200/week")).toEqual({ ok: true, value: "$200/week" });
-    expect(validateConfirmedValue("  $200/week  ")).toEqual({ ok: true, value: "$200/week" });
+    // validateConfirmedValue is internal now: a valid value, even
+    // padded with spaces, still resolves through resolveConflict,
+    // and the stored value is trimmed.
+    const trimmed = makeHarness();
+    const ok = await resolveConflict(BIZ, "conflict-1", "  $200/week  ", ACTOR, trimmed.deps);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.confirmedValue).toBe("$200/week");
+    expect(trimmed.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
   it("reports a missing or already-resolved conflict without writing", async () => {
