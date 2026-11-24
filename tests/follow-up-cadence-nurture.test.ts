@@ -1230,7 +1230,58 @@ describe("classifyCadenceReply", () => {
     // HELP is not a classifyCadenceReply case: the worker handles
     // STOP/HELP/START keywords on its own path.
     ["STOP", "not_interested"],
-    ["never text me", "not_interested"]
+    ["never text me", "not_interested"],
+    // Round 15, item 1: the "going with another agent" rule is
+    // first-person only. Negated, hedged, questioned, third-person
+    // or time-limited mentions pause; only a plain first-person
+    // statement (English or Spanish) ends the series.
+    ["we're NOT going with another agent", "other"],
+    ["are you going with another broker?", "other"],
+    ["Should I go with another agent?", "other"],
+    ["my neighbor went with another agent", "other"],
+    ["I might go with another realtor", "other"],
+    ["going with another agent for now, maybe next year", "other"],
+    ["we went with another broker last time, now we want you", "other"],
+    ["no nos vamos con otro agente", "other"],
+    ["fuimos con otra agente por ahora, quizas el proximo ano", "other"],
+    ["we're going with another agent, stop texting me", "not_interested"],
+    ["went with another realtor, remove me", "not_interested"],
+    ["nos fuimos con otro agente, gracias", "not_interested"],
+    ["Ya firmamos con otro agente", "not_interested"],
+    // Round 15, item 2: a stop plus a goodbye is still a stop.
+    ["Stop. Thanks, bye", "not_interested"],
+    ["Stop, bye", "not_interested"],
+    ["STOP. BYE", "not_interested"],
+    ["Stop, goodbye", "not_interested"],
+    ["Stop, adios", "not_interested"],
+    ["Stop thank you bye", "not_interested"],
+    ["Stop, thanks for everything, bye", "not_interested"],
+    ["Stop, gracias, adios", "not_interested"],
+    // Round 15, item 3: one shared goodbye list, so any tail made
+    // only of goodbye words still pauses after a clock time.
+    ["Don't text me after 5, muchas gracias", "other"],
+    ["Don't text me after 5, ok thanks", "other"],
+    ["Don't text me after 5 thx", "other"],
+    ["Don't text me after 5 ty", "other"],
+    ["Don't text me after 5 thankyou", "other"],
+    ["Don't text me after 5, take care", "other"],
+    ["Don't text me after 5, have a good day", "other"],
+    ["Don't call me before 9 cheers", "other"],
+    ["No me llames antes de las 9, saludos", "other"],
+    ["No me escribas despues de las 8 bendiciones", "other"],
+    ["Stop texting me after 5 weeks, thanks", "not_interested"],
+    ["No me escribas despues de las 3 semanas, gracias", "not_interested"],
+    ["Stop texting me, thanksgiving is coming", "not_interested"],
+    // Round 15, item 4: "after this" and "after today" mean "from
+    // now on", so they are not a clock time.
+    ["No more texts after this, thanks", "not_interested"],
+    ["No more texts after this", "not_interested"],
+    ["No more texts after today", "not_interested"],
+    ["No mas mensajes despues de hoy", "not_interested"],
+    ["no more texts after 5, bye", "other"],
+    ["no thank you, stop", "not_interested"],
+    ["Stop texting me, bye", "not_interested"],
+    ["Never text me again after 8pm, thanks", "not_interested"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
@@ -1287,7 +1338,10 @@ describe("classifyCadenceReply time-redirect matrix", () => {
     { text: "or ever", placement: "end", kind: "widener" },
     { text: "ever again", placement: "end", kind: "widener" }
   ];
-  const SIGN_OFFS = ["", ", gracias por todo", ", thanks for everything"];
+  // Round 15, item 3: "bye" and "muchas gracias" join the matrix's
+  // goodbye list, so every decided cell with a plain clock time and
+  // one of these sign-offs is asserted as a pause too.
+  const SIGN_OFFS = ["", ", gracias por todo", ", thanks for everything", ", bye", ", muchas gracias"];
 
   function refusalText(negator: string, verb: string): string | null {
     if (SPANISH_NEGATORS.includes(negator) && SPANISH_VERBS.includes(verb)) {
@@ -1343,10 +1397,10 @@ describe("classifyCadenceReply time-redirect matrix", () => {
     }
     // Pin the shape so a silent change to a list or to the decision
     // rule fails loudly instead of shrinking the matrix: 7 negators
-    // x 8 verbs x 12 time clauses x 6 wideners x 3 sign-offs.
-    expect(total).toBe(12096);
-    expect(decided).toBe(6264);
-    expect(noOptOutCue).toBe(5832);
+    // x 8 verbs x 12 time clauses x 6 wideners x 5 sign-offs.
+    expect(total).toBe(20160);
+    expect(decided).toBe(10440);
+    expect(noOptOutCue).toBe(9720);
     expect(failures).toEqual([]);
   });
 });

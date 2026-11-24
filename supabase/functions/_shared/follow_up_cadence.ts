@@ -1086,10 +1086,12 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   // An imperative followed by never is a refusal, not a redirect:
   // "llamame nunca" means never call me.
   /\b(llamame|escribeme|mandame) (nunca|jamas|never)\b/g,
-  // Choosing another agent ends the series: "Thanks for
-  // everything, we're going with another agent" is a refusal, not a
-  // deferral, in any tense ("go", "going", "went", "gone").
-  /\b(go|going|went|gone) with another (agent|realtor|broker)\b/g,
+  // Choosing another agent ends the series only as a plain
+  // first-person statement: see hasAnotherAgentOptOut. A negated,
+  // hedged, questioned, third-person or time-limited mention
+  // ("we're NOT going with another agent", "my neighbor went with
+  // another agent") is a pause, not an end, so the bare pattern
+  // cannot live in this list.
   /\btake me off (your|this|the) list\b/g,
   /\bleave me alone\b/g,
   /\bno me contacte[ns]?\b/g,
@@ -1159,23 +1161,58 @@ function isNegatedOptOut(cleaned: string, matchIndex: number): boolean {
 }
 
 /**
+ * Polite sign-off words and phrases, one shared list. Every place
+ * that treats a tail as "only sign-offs" uses this list, so a new
+ * spelling lands everywhere at once: isOnlyPoliteWords (the tail
+ * after an opt-out), CLOCK_TIME_SIGN_OFF (the tail after a clock
+ * time) and hasBareStopOptOut (the tail after a bare "stop"). The
+ * longer phrases come first so the alternation prefers them over
+ * their prefixes ("thanks for everything" over "thanks", "muchas
+ * gracias" over "gracias"). Each unit is one word or a fixed
+ * phrase, so "thanksgiving" never reads as a sign-off.
+ */
+const POLITE_SIGN_OFF_UNITS = [
+  "thanks for everything",
+  "thank you for everything",
+  "thanks so much",
+  "thank you",
+  "thanks",
+  "gracias por todo",
+  "muchas gracias",
+  "gracias",
+  "por favor",
+  "have a good day",
+  "take care",
+  "please",
+  "pls",
+  "ok",
+  "now",
+  "already",
+  "it",
+  "bendiciones",
+  "bye",
+  "goodbye",
+  "adios",
+  "thx",
+  "ty",
+  "thankyou",
+  "cheers",
+  "saludos"
+] as const;
+const POLITE_SIGN_OFF_PATTERN = POLITE_SIGN_OFF_UNITS.join("|");
+const ONLY_POLITE_WORDS = new RegExp(`^(?:${POLITE_SIGN_OFF_PATTERN})(?: (?:${POLITE_SIGN_OFF_PATTERN}))*$`);
+
+/**
  * True when the rest after an opt-out match is empty or only polite
  * words. "remove my number please" is still an opt-out; "remove my
  * number from the listing" is about the listing, not us. A polite
- * unit is one word, or one of the multi-word sign-offs ("thanks for
- * everything", "thank you for everything", "gracias por todo").
+ * unit is one word, or one of the multi-word sign-offs in
+ * POLITE_SIGN_OFF_UNITS.
  */
 function isOnlyPoliteWords(rest: string): boolean {
   const trimmed = rest.trim();
   if (!trimmed) return true;
-  // "por favor" is a polite word too ("no mas mensajes por favor"),
-  // and so is "gracias" ("no mas textos gracias"), and "bendiciones"
-  // is a closing blessing ("no mas mensajes gracias por todo,
-  // bendiciones"). "bye", "goodbye" and "adios" are sign-offs too
-  // ("No more texts, thanks for everything, bye"). The longer
-  // phrases come first so the alternation prefers them over their
-  // prefixes ("thanks", "thank you", "gracias").
-  return /^(?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones|bye|goodbye|adios)(?: (?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones|bye|goodbye|adios))*$/.test(trimmed);
+  return ONLY_POLITE_WORDS.test(trimmed);
 }
 
 /**
@@ -1363,18 +1400,15 @@ const COUNT_NOUNS_AFTER_TIME = new Set([
 /**
  * Polite sign-off phrases that can follow a clock-time number: the
  * number still names a time ("after 5, thanks for everything",
- * "after 5, gracias por todo", "after 5, bye"). Detected as a phrase
- * before the word check in isClockTimeAfter, not through the
- * NON_NOUN_AFTER_TIME list, so a goodbye spelling never has to be a
- * follow word. The same phrases are polite words in
- * isOnlyPoliteWords; the longer phrases come first so the
- * alternation prefers them over their prefixes ("thanks" in
- * "thanks for everything", "thank you" in "thank you for
- * everything"). Each phrase must end the text or be followed by a
- * space, so "thanksgiving" never reads as a sign-off.
+ * "after 5, gracias por todo", "after 5, bye", "after 5, muchas
+ * gracias"). Built from the one shared POLITE_SIGN_OFF_UNITS list,
+ * so a goodbye spelling never has to be a follow word. Detected as
+ * a phrase before the word check in isClockTimeAfter, so any tail
+ * made only of goodbye words is a clock-time continuation. Each
+ * phrase must end the text or be followed by a space, so
+ * "thanksgiving" never reads as a sign-off.
  */
-const CLOCK_TIME_SIGN_OFF =
-  /^(?:thanks for everything|thank you for everything|gracias por todo|thanks so much|thank you|thanks|gracias|goodbye|bye|adios)(?: |$)/;
+const CLOCK_TIME_SIGN_OFF = new RegExp(`^(?:${POLITE_SIGN_OFF_PATTERN})(?: |$)`);
 
 /**
  * True when the text after a clock-time number is a clock-time
@@ -1413,6 +1447,9 @@ function isClockTimeAfter(after: string): boolean {
   if (skip > 0 && /^\d+$/.test(words[skip] ?? "")) {
     const rest = words.slice(skip + 1).join(" ");
     if (!rest) return true;
+    // A tail made only of goodbye words is a clock-time continuation
+    // here too ("after 5 or 6, muchas gracias").
+    if (isOnlyPoliteWords(rest)) return true;
     const first = rest.split(" ")[0];
     if (COUNT_NOUNS_AFTER_TIME.has(first)) return false;
     return NON_NOUN_AFTER_TIME.has(first);
@@ -1591,17 +1628,100 @@ function hasRemoveMeOptOut(cleaned: string): boolean {
 }
 
 /**
+ * A negation or hedge just before a "going with another agent"
+ * verb cancels the statement: "we're NOT going with another
+ * agent", "I might go with another realtor", "Should I go with
+ * another agent?", "no nos vamos con otro agente". Checked on the
+ * last three words before the verb, so a sign-off earlier in the
+ * message ("Thanks for everything, we're going...") never counts.
+ */
+const ANOTHER_AGENT_BEFORE_BLOCKER =
+  /\b(not|dont|do not|never|no|nunca|jamas|might|maybe|if|should|could|would|quizas|tal vez)\b/;
+
+/**
+ * A time limit or redirect after a "going with another agent"
+ * statement cancels it: "going with another agent for now, maybe
+ * next year", "we went with another broker last time, now we want
+ * you", "fuimos con otra agente por ahora, quizas el proximo ano".
+ * A refusal after it ("stop texting me", "remove me") is not a
+ * limit or a redirect, so the statement still ends the series.
+ */
+const ANOTHER_AGENT_AFTER_BLOCKER =
+  /\b(for now|for the time being|for a while|temporarily|next year|next week|next month|last time|last week|last month|last year|yesterday|tomorrow|por ahora|el proximo ano|proximo ano|la proxima vez|maybe|might|quizas|tal vez|want you|want us|call me|text me|reach out)\b/;
+
+/**
+ * True when one "going with another agent" match is a plain
+ * first-person statement: the subject is we or I (or implied, when
+ * the statement starts the message or follows only a sign-off), with
+ * no negation, hedge, question mark, time limit or redirect. The
+ * Spanish verbs (fuimos, vamos, firmamos) are first-person plural
+ * by conjugation, so they carry their own subject and skip that
+ * check: "Ya firmamos con otro agente" ends the series, "no nos
+ * vamos con otro agente" does not.
+ */
+function isAnotherAgentStatement(
+  cleaned: string,
+  index: number,
+  length: number,
+  spanish: boolean
+): boolean {
+  if (cleaned.includes("?")) return false;
+  const before = cleaned.slice(0, index).trim();
+  const after = cleaned.slice(index + length);
+  const beforeWords = before ? before.split(" ") : [];
+  if (ANOTHER_AGENT_BEFORE_BLOCKER.test(beforeWords.slice(-3).join(" "))) return false;
+  if (!spanish) {
+    const last = beforeWords[beforeWords.length - 1];
+    if (
+      last !== undefined &&
+      last !== "we" &&
+      last !== "were" &&
+      last !== "i" &&
+      last !== "im" &&
+      !isOnlyPoliteWords(before)
+    ) {
+      return false;
+    }
+  }
+  if (ANOTHER_AGENT_AFTER_BLOCKER.test(after)) return false;
+  return true;
+}
+
+/**
+ * True when choosing another agent ends the series: a plain
+ * first-person statement, in any tense ("go", "going", "went",
+ * "gone") and either language. "Thanks for everything, we're
+ * going with another agent" and "nos fuimos con otro agente,
+ * gracias" end it; a negated, hedged, questioned, third-person
+ * or time-limited mention only pauses.
+ */
+function hasAnotherAgentOptOut(cleaned: string): boolean {
+  for (const match of cleaned.matchAll(/\b(go|going|went|gone) with another (agent|realtor|broker)\b/g)) {
+    if (isAnotherAgentStatement(cleaned, match.index, match[0].length, false)) return true;
+  }
+  for (const match of cleaned.matchAll(/\b(?:nos )?(fuimos|vamos|firmamos) con otr[oa] agente\b/g)) {
+    if (isAnotherAgentStatement(cleaned, match.index, match[0].length, true)) return true;
+  }
+  return false;
+}
+
+/**
  * True when a bare "stop" is the whole message. This runs inside
  * hasOptOut so it beats the keep-going check in classifyCadenceReply:
  * "stop now" is an opt-out even though "now" is a keep-going word.
  * A leading ok / enough / "im done" / just is allowed, and so is
  * "stop all (messages|texts)". A polite sign-off after it ("stop,
- * thanks for everything") is still a stop. "stop by Saturday" is not
- * a stop at all, and "dont stop" never reaches here because it does
- * not start with "stop" or a listed leading word.
+ * thanks for everything", "stop, bye") is still a stop: the trailing
+ * words are the one shared POLITE_SIGN_OFF_UNITS list. "stop by
+ * Saturday" is not a stop at all, and "dont stop" never reaches here
+ * because it does not start with "stop" or a listed leading word.
  */
+const BARE_STOP_OPT_OUT = new RegExp(
+  `^(?:(ok|enough|just|please|im done) )?stop(?: (all( (messages|texts))?|${POLITE_SIGN_OFF_PATTERN}))*$`
+);
+
 function hasBareStopOptOut(cleaned: string): boolean {
-  return /^(?:(ok|enough|just|please|im done) )?stop(?: (all( (messages|texts))?|it|now|already|please|pls|thanks for everything|thank you for everything|gracias por todo|thanks|thank you|ok))*$/.test(cleaned);
+  return BARE_STOP_OPT_OUT.test(cleaned);
 }
 
 /**
@@ -1658,15 +1778,21 @@ function hasRemoveNumberOptOut(cleaned: string): boolean {
  * True when "no more (texts|messages|calls|emails)" is an opt-out: the
  * whole message, with polite words, or "from you". A time word ("No
  * more texts today") or "from <someone else>" ("No more messages from
- * the other agent please") makes it a pause, not an end. No negation
- * check: a negator would have to sit directly before "no more" ("dont
- * no more texts"), which no real reply does, and the realistic
- * double-negative form ("dont send no more texts") is not caught by
- * the directly-before rule anyway.
+ * the other agent please") makes it a pause, not an end. "after this"
+ * and "after today" mean "from now on", not a clock time, so "No more
+ * texts after today" ends the series while "No more texts after 5,
+ * bye" still pauses. No negation check: a negator would have to sit
+ * directly before "no more" ("dont no more texts"), which no real
+ * reply does, and the realistic double-negative form ("dont send no
+ * more texts") is not caught by the directly-before rule anyway.
  */
 function hasNoMoreOptOut(cleaned: string): boolean {
   for (const match of cleaned.matchAll(/\bno more (texts|messages|calls|emails)\b/g)) {
     const after = cleaned.slice(match.index + match[0].length);
+    // "after this" and "after today" mean "from now on": the rest
+    // after the phrase must be only polite words.
+    const fromNowOn = /^ after (this|today)\b/.exec(after);
+    if (fromNowOn && isOnlyPoliteWords(after.slice(fromNowOn[0].length))) return true;
     if (/\b(today|tonight|tomorrow|this week|this month|next week)\b/.test(after)) continue;
     if (isOnlyPoliteWords(after)) return true;
     if (/^ from you\b/.test(after)) return true;
@@ -1677,11 +1803,16 @@ function hasNoMoreOptOut(cleaned: string): boolean {
 /**
  * True when "no mas (mensajes|textos|llamadas)" is an opt-out: the
  * whole message, or with only polite words after it. "no mas mensajes
- * de Juan" is about Juan, not us.
+ * de Juan" is about Juan, not us. "despues de hoy" and "despues de
+ * esto" mean "from now on", so "No mas mensajes despues de hoy"
+ * ends the series.
  */
 function hasNoMasOptOut(cleaned: string): boolean {
   for (const match of cleaned.matchAll(/\bno mas (mensajes|textos|llamadas)\b/g)) {
-    if (isOnlyPoliteWords(cleaned.slice(match.index + match[0].length))) return true;
+    const after = cleaned.slice(match.index + match[0].length);
+    const fromNowOn = /^ despues de (hoy|esto)\b/.exec(after);
+    if (fromNowOn && isOnlyPoliteWords(after.slice(fromNowOn[0].length))) return true;
+    if (isOnlyPoliteWords(after)) return true;
   }
   return false;
 }
@@ -1756,6 +1887,7 @@ function hasHardOptOut(cleaned: string): boolean {
     if (pattern.exec(cleaned)) return true;
   }
   if (hasBareStopOptOut(cleaned)) return true;
+  if (hasAnotherAgentOptOut(cleaned)) return true;
   if (hasBareStopVerbOptOut(cleaned)) return true;
   if (hasStopMessagesOptOut(cleaned)) return true;
   if (hasRemoveMeOptOut(cleaned)) return true;
