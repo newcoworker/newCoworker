@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadSquareAccount } from "@/lib/square/api";
 import { parseSquareErrorEntries, SquareOAuthError } from "@/lib/square/errors";
 import { exchangeSquareAuthCode, refreshSquareToken } from "@/lib/square/oauth";
+import { squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
 
 function jsonResponse(status: number, body: unknown): Response {
   return { status, text: async () => JSON.stringify(body) } as Response;
@@ -194,29 +195,79 @@ describe("square token exchange carries the Square error body", () => {
     ]);
   });
 
-  it("attaches the full errors[] body on a 401", async () => {
+  it("attaches the full errors[] body on a 401 and maps a dead grant to invalid_grant", async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse(401, {
         errors: [
           {
             code: "UNAUTHORIZED",
             category: "AUTHENTICATION_ERROR",
-            detail: "Not authorized",
-            field: "client_id"
+            detail: "Invalid refresh token"
           }
         ]
       })
     );
     const err = await exchangeSquareAuthCode("code", "production", fetchImpl).catch((e) => e);
-    expect(err.code).toBe("invalid_client");
+    expect(err.code).toBe("invalid_grant");
+    expect(err.status).toBe(401);
     expect(err.squareErrors).toEqual([
       {
         code: "UNAUTHORIZED",
         category: "AUTHENTICATION_ERROR",
-        detail: "Not authorized",
-        field: "client_id"
+        detail: "Invalid refresh token"
       }
     ]);
+  });
+
+  it("maps a dead refresh grant to invalid_grant on refresh", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(401, {
+        errors: [
+          {
+            code: "UNAUTHORIZED",
+            category: "AUTHENTICATION_ERROR",
+            detail: "Invalid refresh token"
+          }
+        ]
+      })
+    );
+    const err = await refreshSquareToken("old", "production", fetchImpl).catch((e) => e);
+    expect(err.code).toBe("invalid_grant");
+    expect(err.status).toBe(401);
+    expect(err.squareErrors).toEqual([
+      {
+        code: "UNAUTHORIZED",
+        category: "AUTHENTICATION_ERROR",
+        detail: "Invalid refresh token"
+      }
+    ]);
+  });
+
+  it("maps a used or unknown auth code to invalid_grant on exchange", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(401, {
+        errors: [
+          {
+            code: "UNAUTHORIZED",
+            category: "AUTHENTICATION_ERROR",
+            detail: "Authorization code not found for app sq0idp-test"
+          }
+        ]
+      })
+    );
+    const err = await exchangeSquareAuthCode("code", "production", fetchImpl).catch((e) => e);
+    expect(err.code).toBe("invalid_grant");
+    expect(err.status).toBe(401);
+    expect(err.squareErrors).toEqual([
+      {
+        code: "UNAUTHORIZED",
+        category: "AUTHENTICATION_ERROR",
+        detail: "Authorization code not found for app sq0idp-test"
+      }
+    ]);
+    expect(squareOAuthFailureMessage({ error: err })).toBe(
+      "Square rejected the authorization - please try connecting again"
+    );
   });
 
   it("attaches the full errors[] body on a 500", async () => {
