@@ -375,7 +375,7 @@ describe("test-mode runs", () => {
       false // disabled, test runs must still execute
     );
     const runId = await enqueueRun(db, flowId, biz, { ...TRIGGER, test_mode: true });
-    await settleRun(runId);
+    await tickWorker();
     const run = await getRun(db, runId);
     expect(run.status).toBe("done");
     const { data: contacts } = await db
