@@ -95,34 +95,62 @@ export function splitSentences(text: string): string[] {
     .filter((part) => part !== "");
 }
 
-/** Words of a claim, normalized for matching: lowercase, punctuation stripped. */
-function claimWords(statement: string): string[] {
-  return statement
+/** Function words that carry no claim content: a shared stopword is not a shared claim. */
+const STOPWORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "while",
+  "although", "though", "because", "since", "unless", "until", "whereas",
+  "is", "are", "was", "were", "be", "been", "being", "am",
+  "has", "have", "had", "do", "does", "did",
+  "will", "would", "can", "could", "shall", "should", "may", "might", "must",
+  "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them",
+  "my", "your", "his", "its", "our", "their", "mine", "yours", "ours", "theirs",
+  "who", "whom", "whose", "which", "what",
+  "this", "that", "these", "those", "there", "here",
+  "in", "on", "at", "to", "for", "with", "within", "by", "from", "up", "out",
+  "over", "under", "between", "through", "during", "per", "as", "of", "into",
+  "onto", "upon", "about", "against", "among", "around", "behind", "below",
+  "beneath", "beside", "beyond", "inside", "outside", "toward", "towards",
+  "via", "without",
+  "no", "not", "never", "none", "nobody", "nothing", "neither", "nor", "non",
+  "all", "any", "some", "each", "every", "both", "either", "another", "other",
+  "same", "such", "only", "just", "also", "very", "too", "so", "now",
+  "already", "still", "yet", "even", "always", "often", "sometimes"
+]);
+
+/** Content words of a claim or sentence: lowercase, punctuation stripped, stopwords dropped. */
+function contentWords(text: string): string[] {
+  return text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
-    .filter((word) => word !== "");
+    .filter((word) => word !== "" && !STOPWORDS.has(word));
 }
 
 /**
  * The verbatim sentence in `text` that states `statement`, by
  * content-word overlap: the sentence sharing the most of the claim's
- * words, when it shares at least half of them. A model claim is a
+ * content words, when it shares at least half of them and at least two
+ * (one, when the claim has a single content word). A model claim is a
  * canonicalization, not source text, so the sentence is the span a
  * conflict stores and resolve replaces; a claim no sentence states
- * is ungrounded, not a span. The same function grounds a fact at
+ * is ungrounded, not a span. Stopwords never count: "no refunds"
+ * shares only "no" with "There is no parking.", and "free shipping"
+ * shares only "free" with a cancellation sentence, and neither
+ * sentence states the claim. The same function grounds a fact at
  * detection and re-scans the live source at resolve, so a span that
  * moved since detection is found the same way it was first stored.
  */
 export function groundingSentence(statement: string, text: string): string | undefined {
-  const words = new Set(claimWords(statement));
+  const words = new Set(contentWords(statement));
   if (words.size === 0) return undefined;
+  const minimum = Math.min(2, words.size);
   let best: string | undefined;
   let bestScore = 0;
   for (const sentence of splitSentences(text)) {
-    const sentenceWords = new Set(claimWords(sentence));
+    const sentenceWords = new Set(contentWords(sentence));
     let shared = 0;
     for (const word of words) if (sentenceWords.has(word)) shared += 1;
+    if (shared < minimum) continue;
     const score = shared / words.size;
     if (score > bestScore) {
       bestScore = score;

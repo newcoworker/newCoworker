@@ -79,6 +79,33 @@ describe("knowledge-contradiction detect", () => {
     expect(groundingSentence("full refund within 30 days", "")).toBeUndefined();
   });
 
+  it("does not ground a claim in an unrelated sentence that only shares a stopword", () => {
+    // Bugbot (new thread on the item 2 fix): "no refunds" shares only
+    // "no" with "There is no parking.", and "free shipping" shares
+    // only "free" with a cancellation sentence. A shared stopword is
+    // not a shared claim, so neither sentence grounds the claim.
+    expect(groundingSentence("no refunds", "There is no parking.")).toBeUndefined();
+    expect(
+      groundingSentence("free shipping", "Free cancellation up to 24 hours before.")
+    ).toBeUndefined();
+    // And the real sentences still ground: the claim's content words
+    // are what match, stopwords excluded.
+    expect(groundingSentence("no refunds", "No refunds, ever.")).toBe("No refunds, ever.");
+    expect(groundingSentence("free shipping", "Shipping is free.")).toBe("Shipping is free.");
+    // Two shared content words are not enough when the claim has five:
+    // the sentence states a refund, but not the 30-day refund claimed.
+    expect(
+      groundingSentence("full refund within 30 days of purchase", "We offer a full refund.")
+    ).toBeUndefined();
+    // A later sentence that shares less than the best does not replace it.
+    expect(
+      groundingSentence(
+        "full refund within 30 days of purchase",
+        "We offer a full refund within 30 days of purchase. We offer a full refund."
+      )
+    ).toBe("We offer a full refund within 30 days of purchase.");
+  });
+
   it("finds the KYP pricing conflict as one row with two value clusters", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflicts).toHaveLength(1);
