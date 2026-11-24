@@ -5,11 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { parseSquareErrorEntries, SquareOAuthError } from "@/lib/square/errors";
-import {
-  buildSquareOAuthFailureLog,
-  logSquareOAuthFailure,
-  squareOAuthFailureMessage
-} from "@/lib/square/oauth-failures";
+import { logSquareOAuthFailure, squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
 
 vi.mock("@/lib/db/system-logs", () => ({
   recordSystemLog: vi.fn().mockResolvedValue(undefined)
@@ -129,9 +125,10 @@ describe("squareOAuthFailureMessage", () => {
   });
 });
 
-describe("buildSquareOAuthFailureLog", () => {
-  it("builds a warn row for an invalid_grant at token_exchange", () => {
-    const log = buildSquareOAuthFailureLog({
+describe("logSquareOAuthFailure builds the row", () => {
+  it("builds a warn row for an invalid_grant at token_exchange", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: BUSINESS_ID,
       step: "token_exchange",
       error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
@@ -143,82 +140,99 @@ describe("buildSquareOAuthFailureLog", () => {
         }
       ])
     });
-    expect(log.level).toBe("warn");
-    expect(log.event).toBe("square_oauth_failed");
-    expect(log.message).toBe("Square OAuth failed at token_exchange: UNAUTHORIZED");
-    expect(log.payload).toEqual({
-      step: "token_exchange",
-      status: 401,
-      errorCode: "invalid_grant",
-      squareErrors: [
-        {
-          code: "UNAUTHORIZED",
-          category: "AUTHENTICATION_ERROR",
-          detail: "Not authorized",
-          field: "client_id"
-        }
-      ],
-      authorizeError: undefined
+    expect(mockedRecordSystemLog).toHaveBeenCalledTimes(1);
+    expect(mockedRecordSystemLog).toHaveBeenCalledWith({
+      businessId: BUSINESS_ID,
+      source: "square",
+      level: "warn",
+      event: "square_oauth_failed",
+      message: "Square OAuth failed at token_exchange: UNAUTHORIZED",
+      payload: {
+        step: "token_exchange",
+        status: 401,
+        errorCode: "invalid_grant",
+        squareErrors: [
+          {
+            code: "UNAUTHORIZED",
+            category: "AUTHENTICATION_ERROR",
+            detail: "Not authorized",
+            field: "client_id"
+          }
+        ],
+        authorizeError: undefined
+      }
     });
   });
 
-  it("builds an error row for invalid_client", () => {
-    const log = buildSquareOAuthFailureLog({
+  it("builds an error row for invalid_client", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: BUSINESS_ID,
       step: "token_exchange",
       error: new SquareOAuthError("invalid_client", "Square rejected the app credentials", 401, [
         { code: "invalid_client" }
       ])
     });
-    expect(log.level).toBe("error");
-    expect(log.payload.errorCode).toBe("invalid_client");
+    const call = mockedRecordSystemLog.mock.calls[0][0];
+    expect(call.level).toBe("error");
+    expect(call.payload.errorCode).toBe("invalid_client");
   });
 
-  it("builds an error row for request_failed and upstream_timeout", () => {
-    const failed = buildSquareOAuthFailureLog({
+  it("builds an error row for request_failed and upstream_timeout", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: null,
       step: "load_account",
       error: new SquareOAuthError("request_failed", "Square request failed", 500)
     });
-    expect(failed.level).toBe("error");
-    const timeout = buildSquareOAuthFailureLog({
+    await logSquareOAuthFailure({
       businessId: null,
       step: "token_exchange",
       error: new SquareOAuthError("upstream_timeout", "Square did not respond")
     });
-    expect(timeout.level).toBe("error");
+    expect(mockedRecordSystemLog).toHaveBeenCalledTimes(2);
+    expect(mockedRecordSystemLog.mock.calls[0][0].level).toBe("error");
+    expect(mockedRecordSystemLog.mock.calls[1][0].level).toBe("error");
   });
 
-  it("builds a warn row for a declined authorization with no exception", () => {
-    const log = buildSquareOAuthFailureLog({
+  it("builds a warn row for a declined authorization with no exception", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: BUSINESS_ID,
       step: "authorize",
       authorizeError: "access_denied"
     });
-    expect(log.level).toBe("warn");
-    expect(log.message).toBe("Square OAuth failed at authorize: access_denied");
-    expect(log.payload).toEqual({
-      step: "authorize",
-      status: undefined,
-      errorCode: "access_denied",
-      squareErrors: [],
-      authorizeError: "access_denied"
+    expect(mockedRecordSystemLog).toHaveBeenCalledWith({
+      businessId: BUSINESS_ID,
+      source: "square",
+      level: "warn",
+      event: "square_oauth_failed",
+      message: "Square OAuth failed at authorize: access_denied",
+      payload: {
+        step: "authorize",
+        status: undefined,
+        errorCode: "access_denied",
+        squareErrors: [],
+        authorizeError: "access_denied"
+      }
     });
   });
 
-  it("builds a warn row for a non-Square error", () => {
-    const log = buildSquareOAuthFailureLog({
+  it("builds a warn row for a non-Square error", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: null,
       step: "load_account",
       error: new Error("boom")
     });
-    expect(log.level).toBe("warn");
-    expect(log.message).toBe("Square OAuth failed at load_account: unknown");
-    expect(log.payload.errorCode).toBe("unknown");
-    expect(log.payload.squareErrors).toEqual([]);
+    const call = mockedRecordSystemLog.mock.calls[0][0];
+    expect(call.level).toBe("warn");
+    expect(call.message).toBe("Square OAuth failed at load_account: unknown");
+    expect(call.payload.errorCode).toBe("unknown");
+    expect(call.payload.squareErrors).toEqual([]);
   });
 
-  it("redacts tokens, codes and secrets from the logged payload", () => {
+  it("redacts tokens, codes and secrets from the logged payload", async () => {
     const entries = parseSquareErrorEntries({
       access_token: "EAAA-secret-access-token",
       client_secret: "sq0csp-secret",
@@ -232,16 +246,18 @@ describe("buildSquareOAuthFailureLog", () => {
         }
       ]
     });
-    const log = buildSquareOAuthFailureLog({
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
       businessId: BUSINESS_ID,
       step: "token_exchange",
       error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, entries)
     });
-    const json = JSON.stringify({ message: log.message, payload: log.payload });
+    const call = mockedRecordSystemLog.mock.calls[0][0];
+    const json = JSON.stringify({ message: call.message, payload: call.payload });
     expect(json).not.toContain("secret");
     expect(json).not.toContain("EAAA");
     expect(json).not.toContain("Bearer");
-    expect(log.payload.squareErrors).toEqual([
+    expect(call.payload.squareErrors).toEqual([
       { code: "UNAUTHORIZED", detail: "Not authorized" }
     ]);
   });

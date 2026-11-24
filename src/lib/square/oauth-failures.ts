@@ -82,7 +82,7 @@ export function squareOAuthFailureMessage(input: {
   return GENERIC_MESSAGE;
 }
 
-export type SquareOAuthFailureLog = {
+type SquareOAuthFailureLog = {
   level: SystemLogLevel;
   event: string;
   message: string;
@@ -102,7 +102,7 @@ function failureErrorCode(input: SquareOAuthFailureInput): string {
 }
 
 /** The system_logs row for a failed Square connect attempt. Never throws. */
-export function buildSquareOAuthFailureLog(
+function buildSquareOAuthFailureLog(
   input: SquareOAuthFailureInput
 ): SquareOAuthFailureLog {
   const errorCode = failureErrorCode(input);
