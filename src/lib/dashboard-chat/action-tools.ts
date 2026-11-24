@@ -90,7 +90,10 @@ import type { GeminiFunctionDeclaration } from "@/lib/gemini-chat";
 import { logger } from "@/lib/logger";
 import { OWNER_SURFACES } from "@/lib/owner-surfaces/registry";
 import { runClaimLead, type ClaimActor } from "@/lib/leads/claim-tool";
-import { resolveKnowledgeConflictFromChat } from "@/lib/knowledge-contradictions/chat-resolve";
+import {
+  knowledgeConflictActorKey,
+  resolveKnowledgeConflictFromChat
+} from "@/lib/knowledge-contradictions/chat-resolve";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 
 /** Tool names as declared to the inline Gemini call (base keys, no prefix). */
@@ -1903,8 +1906,10 @@ export async function executeActionTool(
         // Owner-only, through the shared chat core: the same
         // resolveConflict path, rate limit, and undo as the dashboard
         // card. The speaker is the surface's verified caller, never the
-        // model: claimCaller carries the role, and the actor is their
-        // email (or the flow-edit actor when the surface has no email).
+        // model: claimCaller carries the role, and the actor is the
+        // canonical key (their normalized email, or the flow-edit actor
+        // when the surface has no email), the same key the card
+        // computes, so both paths share one budget and one actor.
         // A missing or non-owner speaker refuses here, before any read.
         const result = await resolveFromChat(
           {
@@ -1915,7 +1920,7 @@ export async function executeActionTool(
               ? { confirmedValue: parsed.data.confirmed_value }
               : {}),
             ...(parsed.data.revert === true ? { revert: true } : {}),
-            actor: deps.claimCaller?.email ?? deps.flowEditActor ?? "",
+            actor: knowledgeConflictActorKey(deps.claimCaller?.email, deps.flowEditActor),
             role: deps.claimCaller?.role ?? null
           },
           { listConflicts }

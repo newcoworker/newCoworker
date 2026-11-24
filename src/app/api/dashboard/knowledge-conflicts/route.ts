@@ -26,6 +26,7 @@ import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import { conflictQuestion } from "@/lib/knowledge-contradictions/detect";
 import {
   KNOWLEDGE_CONFLICT_WRITE_RATE,
+  knowledgeConflictActorKey,
   knowledgeConflictWriteRateKey
 } from "@/lib/knowledge-contradictions/chat-resolve";
 import {
@@ -92,9 +93,12 @@ export async function POST(request: Request) {
     if ("error" in auth) return auth.error;
     // The write rate lives in chat-resolve.ts so the dashboard card and
     // the dashboard-chat tool share one budget and one key; changing one
-    // without the other is a compile error, not a silent drift.
+    // without the other is a compile error, not a silent drift. The
+    // actor is the canonical key (normalized email, else user id), so
+    // the card and chat record the same actor for the same owner.
+    const actor = knowledgeConflictActorKey(auth.user.email, auth.user.userId);
     const limiter = rateLimit(
-      knowledgeConflictWriteRateKey(auth.businessId, auth.user.userId),
+      knowledgeConflictWriteRateKey(auth.businessId, actor),
       KNOWLEDGE_CONFLICT_WRITE_RATE
     );
     if (!limiter.success) {
@@ -107,7 +111,7 @@ export async function POST(request: Request) {
       const result = await revertConflictResolution(
         auth.businessId,
         body.conflictId,
-        auth.user.userId
+        actor
       );
       if (!result.ok) return errorResponse("VALIDATION_ERROR", result.message);
       return successResponse({ undone: true, edits: result.edits, message: result.message });
@@ -119,7 +123,7 @@ export async function POST(request: Request) {
       auth.businessId,
       body.conflictId,
       body.confirmedValue,
-      auth.user.userId
+      actor
     );
     if (!result.ok) return errorResponse("VALIDATION_ERROR", result.message);
     return successResponse({

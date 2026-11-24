@@ -17,6 +17,7 @@ vi.mock("@/lib/knowledge-contradictions/resolve", () => ({
 import { GET, POST } from "@/app/api/dashboard/knowledge-conflicts/route";
 import { getAuthUser } from "@/lib/auth";
 import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
+import { executeActionTool } from "@/lib/dashboard-chat/action-tools";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import {
   resolveConflict,
@@ -148,7 +149,7 @@ describe("api/dashboard/knowledge-conflicts route", () => {
     expect(res.status).toBe(200);
     expect(body.data.resolved).toBe(true);
     expect(body.data.confirmedValue).toBe("$200/week");
-    expect(resolveConflict).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$200/week", "owner-1");
+    expect(resolveConflict).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "$200/week", "owner@example.com");
   });
 
   it("POST 400 when neither a value nor a revert is given", async () => {
@@ -175,12 +176,63 @@ describe("api/dashboard/knowledge-conflicts route", () => {
     const body = await res.json();
     expect(res.status).toBe(200);
     expect(body.data.undone).toBe(true);
-    expect(revertConflictResolution).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "owner-1");
+    expect(revertConflictResolution).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "owner@example.com");
     expect(resolveConflict).not.toHaveBeenCalled();
   });
 
   it("POST 400 on a bad conflict id", async () => {
     const res = await POST(jsonReq("POST", { conflictId: "not-a-uuid", confirmedValue: "$200/week" }));
     expect(res.status).toBe(400);
+  });
+
+  it("the card and chat share one rate budget and one actor key for the same owner", async () => {
+    const SHARED_BIZ = "33333333-3333-4333-8333-333333333333";
+    vi.mocked(getAuthUser).mockResolvedValue({
+      userId: "owner-9",
+      email: "Owner@Example.com",
+      isAdmin: false
+    } as never);
+    vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
+      businessId: SHARED_BIZ,
+      role: "owner",
+      accessible: []
+    } as never);
+    const body = { conflictId: CONFLICT_ID, confirmedValue: "$200/week" };
+    // 15 confirms through the card...
+    for (let i = 0; i < 15; i++) {
+      const res = await POST(jsonReq("POST", body));
+      expect(res.status).toBe(200);
+    }
+    // ...and 15 through chat, by the same owner (the same email, the
+    // same user id behind it), through the real executor and the real
+    // chat core. The card reads the signed-in user's email and id; chat
+    // reads the speaker's email and the flow-edit actor (that id).
+    for (let i = 0; i < 15; i++) {
+      const res = (await executeActionTool(
+        SHARED_BIZ,
+        {
+          name: "resolve_knowledge_conflict",
+          args: { conflict_id: CONFLICT_ID, confirmed_value: "$200/week" }
+        },
+        {
+          claimCaller: {
+            role: "owner",
+            email: "Owner@Example.com",
+            phoneE164: null,
+            name: null
+          } as never,
+          flowEditActor: "owner-9"
+        }
+      )) as { ok: boolean };
+      expect(res.ok).toBe(true);
+    }
+    // One budget of 30, not two: the 31st confirm, on either path, is refused.
+    const over = await POST(jsonReq("POST", body));
+    expect(over.status).toBe(429);
+    // And one actor recorded: the normalized email, from both paths.
+    expect(resolveConflict).toHaveBeenCalledTimes(30);
+    for (const call of vi.mocked(resolveConflict).mock.calls) {
+      expect(call[3]).toBe("owner@example.com");
+    }
   });
 });

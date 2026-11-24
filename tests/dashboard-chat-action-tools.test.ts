@@ -1868,6 +1868,72 @@ describe("resolve_knowledge_conflict", () => {
     expect(res.note).toMatch(/Tell the owner exactly what changed/);
   });
 
+  it("falls back to the flow-edit actor when the speaker has no email", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const noEmailCaller = {
+      role: "owner",
+      email: null,
+      phoneE164: null,
+      name: null
+    } as const;
+    await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      {
+        resolveKnowledgeConflict: core as never,
+        claimCaller: noEmailCaller as never,
+        flowEditActor: "owner-1"
+      }
+    );
+    expect(core).toHaveBeenCalledWith(
+      expect.objectContaining({ actor: "owner-1" }),
+      expect.anything()
+    );
+  });
+
+  it("normalizes a mixed-case speaker email to the canonical actor", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const mixedCaseCaller = {
+      role: "owner",
+      email: "Owner@Example.com",
+      phoneE164: null,
+      name: null
+    } as const;
+    await executeActionTool(
+      BIZ,
+      {
+        name: "resolve_knowledge_conflict",
+        args: { conflict_id: CONFLICT_ID, confirmed_value: "$150/week" }
+      },
+      {
+        resolveKnowledgeConflict: core as never,
+        claimCaller: mixedCaseCaller as never,
+        flowEditActor: "owner-1"
+      }
+    );
+    expect(core).toHaveBeenCalledWith(
+      expect.objectContaining({ actor: "owner@example.com" }),
+      expect.anything()
+    );
+  });
+
   it("hands a staff speaker's role to the core, which is what refuses them", async () => {
     // Wiring: the executor passes the verified speaker's role through,
     // it does not decide the bar itself.

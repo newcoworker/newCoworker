@@ -18,6 +18,7 @@ import {
 import { TOOL_GATES } from "@/lib/agent-tools/rowboat-gates";
 import {
   KNOWLEDGE_CONFLICT_WRITE_RATE,
+  knowledgeConflictActorKey,
   knowledgeConflictWriteRateKey,
   resolveKnowledgeConflictFromChat
 } from "@/lib/knowledge-contradictions/chat-resolve";
@@ -103,6 +104,17 @@ describe("resolveKnowledgeConflictFromChat: owner-only", () => {
 });
 
 describe("resolveKnowledgeConflictFromChat: the card's rate limit", () => {
+  it("canonicalizes the actor key: normalized email, else the user id", () => {
+    expect(knowledgeConflictActorKey("Owner@Example.com", "owner-1")).toBe("owner@example.com");
+    expect(knowledgeConflictActorKey("  owner@example.com  ", "owner-1")).toBe("owner@example.com");
+    expect(knowledgeConflictActorKey(null, "owner-1")).toBe("owner-1");
+    expect(knowledgeConflictActorKey(undefined, "owner-1")).toBe("owner-1");
+    expect(knowledgeConflictActorKey("", "owner-1")).toBe("owner-1");
+    expect(knowledgeConflictActorKey("   ", "owner-1")).toBe("owner-1");
+    expect(knowledgeConflictActorKey(null, null)).toBe("");
+    expect(knowledgeConflictActorKey(undefined, undefined)).toBe("");
+  });
+
   it("shares the card's key and budget", () => {
     expect(KNOWLEDGE_CONFLICT_WRITE_RATE).toEqual({ interval: 60 * 1000, maxRequests: 30 });
     expect(knowledgeConflictWriteRateKey(BIZ, ACTOR)).toBe(

@@ -11,8 +11,14 @@
  *     is counted or read: confirming a value rewrites the business's
  *     knowledge, the same bar the card enforces.
  *   - Same rate limit as the card: 60 seconds / 30 attempts, keyed
- *     `knowledge-conflicts-write:<businessId>:<userId>`. The card reads
- *     the same constant and key helper from here, so the two cannot drift.
+ *     `knowledge-conflicts-write:<businessId>:<actor>`, where the
+ *     actor is the canonical actor key (knowledgeConflictActorKey):
+ *     the owner's email, normalized, falling back to their user id.
+ *     The card reads the same constant and key helper from here, so
+ *     the two cannot drift, and both paths compute the actor through
+ *     the same canonicalizer, so a confirm through the card and a
+ *     confirm through chat by the same owner draw from the same budget
+ *     and record the same actor.
  *   - Same rewrite path: resolveConflict (and revertConflictResolution
  *     for undo) from ./resolve. There is no second rewrite here, and no
  *     second place that marks a conflict resolved.
@@ -43,9 +49,28 @@ export const KNOWLEDGE_CONFLICT_WRITE_RATE: RateLimitConfig = {
   maxRequests: 30
 };
 
-/** The card's rate-limit key, shared so chat and card share one budget. */
-export function knowledgeConflictWriteRateKey(businessId: string, userId: string): string {
-  return `knowledge-conflicts-write:${businessId}:${userId}`;
+/**
+ * The one canonical actor key for knowledge-conflict writes, shared by
+ * the card and the chat tool: the owner's email, normalized (trimmed,
+ * lowercased), falling back to their user id when the surface carries
+ * no email. Both the rate-limit key and confirmedBy use it. The card
+ * passes the signed-in user's email and id; chat passes the speaker's
+ * email and the flow-edit actor (that user's id). Without it the two
+ * paths keyed the same owner differently (card by id, chat by email)
+ * and recorded different actors for the same confirm.
+ */
+export function knowledgeConflictActorKey(
+  email?: string | null,
+  userId?: string | null
+): string {
+  const normalized = email?.trim().toLowerCase();
+  if (normalized) return normalized;
+  return userId ?? "";
+}
+
+/** The rate-limit key, shared so chat and card share one budget. The `actor` is the canonical actor key, not a raw id. */
+export function knowledgeConflictWriteRateKey(businessId: string, actor: string): string {
+  return `knowledge-conflicts-write:${businessId}:${actor}`;
 }
 
 export type ChatResolveDeps = {
