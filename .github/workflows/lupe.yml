@@ -16,7 +16,7 @@ name: lupe
 # projects over 2 dollars after the first chunk, and a second dispatched
 # run leaves a cancelled lupe check that blocks auto-merge. Remove the
 # 2206 clause after that pull request merges.
-# v0.2.2-nc.8 also fails a single chunk whose actual cost is over that
+# v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
 # cap. The pull_request cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run checks out the target PR head from the API. The ref that
@@ -24,7 +24,7 @@ name: lupe
 # the live PR head. pull_request still passes the event head SHA.
 # workflow_dispatch builds a temp event and exports GITHUB_EVENT_PATH in
 # the same shell that starts node apps/action/dist/index.js. A later uses:
-# step does not see that path. Clone the public Loupe repo with no auth
+# step does not see that path. Fetch the public Loupe repo with no auth
 # header. loupe-reviewed is posted only when that process records a cost.
 #
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
@@ -172,7 +172,7 @@ jobs:
           node-version: "24"
 
       # Same shell exports GITHUB_EVENT_PATH and starts node. A uses: step
-      # does not see a path set earlier. Loupe is public: clone with no
+      # does not see a path set earlier. Loupe is public: fetch with no
       # Authorization header. pull_request stays chill / thorough false / $2.
       # Dispatch passes the inputs. thorough must be the string true.
       - name: Loupe review
@@ -191,6 +191,7 @@ jobs:
           LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
           LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
           LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}
+          LUPE_SHA: c415d82aa3fa57dfdace26eeec9011425d09713f
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
@@ -213,9 +214,18 @@ jobs:
 
           dest="$RUNNER_TEMP/lupe"
           rm -rf "$dest"
-          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.8 \
-            https://github.com/newcoworker/lupe.git "$dest"
+          # v0.2.2-nc.9 is a lightweight tag that can be moved, so the pin
+          # is the commit SHA, not the tag. Fetch that exact SHA and fail
+          # the step if the checkout is not it.
+          git init -q "$dest"
+          git -C "$dest" remote add origin https://github.com/newcoworker/lupe.git
           git -C "$dest" sparse-checkout set apps/action
+          git -C "$dest" fetch -q --depth 1 --filter=blob:none origin "$LUPE_SHA"
+          git -C "$dest" checkout -q "$LUPE_SHA"
+          if [ "$(git -C "$dest" rev-parse HEAD)" != "$LUPE_SHA" ]; then
+            echo "Loupe checkout is not the pinned SHA $LUPE_SHA." >&2
+            exit 1
+          fi
           test -f "$dest/apps/action/dist/index.js"
 
           models='{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
