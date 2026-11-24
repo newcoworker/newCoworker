@@ -132,6 +132,11 @@ describe("knowledge-contradiction detect", () => {
     expect(groundingSentence("no refunds", "We don't offer refunds.")).toBe(
       "We don't offer refunds."
     );
+    // A curly apostrophe from iOS or macOS typing is the same contraction
+    // (lupe, new thread on the negation fix): the claim still grounds.
+    expect(groundingSentence("no refunds", "We don’t offer refunds.")).toBe(
+      "We don’t offer refunds."
+    );
     // A "non-" claim grounds in the same spelling, negation included.
     expect(groundingSentence("nonrefundable", "All sales are nonrefundable.")).toBe(
       "All sales are nonrefundable."

@@ -134,11 +134,14 @@ const NEGATION_TOKEN = "__negation__";
  * "non" prefix splits the same way ("nonrefundable" to the negation
  * token plus "refundable"). Words that merely start with "no"
  * ("normal", "north") are not negations and pass through untouched.
+ * Curly apostrophes from iOS and macOS typing fold to the ASCII one
+ * before the contraction expands, so "don’t" negates like "don't".
  */
 function contentWords(text: string): string[] {
   const words: string[] = [];
   for (const token of text
     .toLowerCase()
+    .replace(/[‘’]/g, "'")
     .replace(/n't\b/g, " not")
     .replace(/-/g, " ")
     .replace(/[^a-z0-9\s]/g, " ")
