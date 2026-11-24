@@ -733,6 +733,9 @@ export type OutOfBandDuplicateHeld = {
   siblingPhone?: string;
 };
 
+/** Lower bound for an all-history read: the wrong-number check looks at every send and reply, not just those after the skip. */
+const ALL_HISTORY_SINCE = "1970-01-01T00:00:00.000Z";
+
 /**
  * The out-of-band duplicate guard: before planning any step, including
  * the run's first send, check whether the contact was already messaged
@@ -753,7 +756,7 @@ export type OutOfBandDuplicateHeld = {
  * have no outbound message log, so they are never held by this guard.
  * Memoized per run, channel, contact and skip time, so one contact's
  * steps cost one lookup per channel; sibling numbers are memoized per
- * email, and sibling inbound checks per phone and skip time.
+ * email, and the wrong-number history checks per phone over all history.
  */
 export async function applyOutOfBandDuplicateGuard(
   db: SupabaseClient,
@@ -862,23 +865,34 @@ export async function applyOutOfBandDuplicateGuard(
           // Possible wrong number: the plan's number has no send or
           // receive history at all, but a sibling contact with the same
           // email does. The number may be a mistyped import; hold it
-          // rather than texting a number nobody has ever used.
-          const planInboundKey = `${plan.contact.phone}|${since}`;
+          // rather than texting a number nobody has ever used. Both
+          // sides read all history, not just since the skip: the real
+          // case is the right number's last reply weeks earlier, while
+          // the plan's number was never used at all.
+          const planOutboundKey = `${plan.originalRunId}|${plan.contact.phone}|${ALL_HISTORY_SINCE}`;
+          let planOutbound: { createdAt: string; source: string; body: string; toE164?: string } | null;
+          if (textCache.has(planOutboundKey)) {
+            planOutbound = textCache.get(planOutboundKey) ?? null;
+          } else {
+            planOutbound = await fetchOutboundTextAt(db, businessId, plan.contact.phone, ALL_HISTORY_SINCE, excludeList);
+            textCache.set(planOutboundKey, planOutbound);
+          }
+          const planInboundKey = `${plan.contact.phone}|${ALL_HISTORY_SINCE}`;
           let planInbound: string | null;
           if (inboundCache.has(planInboundKey)) {
             planInbound = inboundCache.get(planInboundKey) ?? null;
           } else {
-            planInbound = await fetchInboundReplyAt(db, businessId, plan.contact.phone, since);
+            planInbound = await fetchInboundReplyAt(db, businessId, plan.contact.phone, ALL_HISTORY_SINCE);
             inboundCache.set(planInboundKey, planInbound);
           }
-          if (!planInbound) {
+          if (!planOutbound && !planInbound) {
             for (const siblingPhone of siblings) {
-              const siblingInboundKey = `${siblingPhone}|${since}`;
+              const siblingInboundKey = `${siblingPhone}|${ALL_HISTORY_SINCE}`;
               let siblingInbound: string | null;
               if (inboundCache.has(siblingInboundKey)) {
                 siblingInbound = inboundCache.get(siblingInboundKey) ?? null;
               } else {
-                siblingInbound = await fetchInboundReplyAt(db, businessId, siblingPhone, since);
+                siblingInbound = await fetchInboundReplyAt(db, businessId, siblingPhone, ALL_HISTORY_SINCE);
                 inboundCache.set(siblingInboundKey, siblingInbound);
               }
               if (siblingInbound) {

@@ -2847,7 +2847,8 @@ describe("fetchConnectionReply", () => {
     });
     expect(mockFindMatchingInboundEmail).toHaveBeenCalledWith(
       expect.objectContaining({ fromContains: "jane@example.com" }),
-      client
+      client,
+      { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
     );
   });
 
@@ -3157,6 +3158,10 @@ describe("applyOutOfBandDuplicateGuard", () => {
         if (table === "sms_outbound_log") {
           if (opts.smsError) return { data: null, error: { message: opts.smsError } };
           let rows = opts.smsRows ?? [];
+          // Time-faithful: the guard reads with .gt("created_at", since),
+          // so rows at or before the bound are not served.
+          const gtCall = q.calls.find((c) => c[0] === "gt" && c[1] === "created_at");
+          if (gtCall) rows = rows.filter((r) => r.created_at > String(gtCall[2]));
           const orCall = q.calls.find((c) => c[0] === "or");
           const excluded = orCall
             ? [...String(orCall[1]).matchAll(/not\.in\.\(([^)]*)\)/g)]
@@ -3176,6 +3181,10 @@ describe("applyOutOfBandDuplicateGuard", () => {
         }
         if (table === "sms_inbound_jobs") {
           let rows = opts.inboundRows ?? [];
+          // Time-faithful: the guard reads with .gt("created_at", since),
+          // so rows at or before the bound are not served.
+          const gtCall = q.calls.find((c) => c[0] === "gt" && c[1] === "created_at");
+          if (gtCall) rows = rows.filter((r) => r.created_at > String(gtCall[2]));
           const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "customer_e164");
           if (inCall) {
             const numbers = new Set(inCall[2] as string[]);
@@ -3457,6 +3466,73 @@ describe("applyOutOfBandDuplicateGuard", () => {
     expect(held[0].siblingPhone).toBe(SIBLING);
     expect(held[0].sentAt).toBe(REPLY_AT);
     expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 3a: the sibling replied only before the skip and the plan's number was never used, so it is held as possible_wrong_number", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-19T12:00:00.000Z";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].reason).toBe("possible_wrong_number");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].sentAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 3b: the plan's number has its own old history, so it is not held as a wrong number", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [
+        { created_at: "2026-11-19T10:00:00.000Z", customer_e164: PHONE },
+        { created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("row 3c: the plan's number sent a text before the skip, so it is not held as a wrong number", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: "2026-11-19T09:00:00.000Z",
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: PHONE
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
   });
 
   it("keeps the plan when the plan's own number replied, even though a sibling also replied", async () => {
