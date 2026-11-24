@@ -75,7 +75,7 @@ export function factValuesAgree(
  * disagreement, because the model was told to canonicalize spellings
  * of the same claim to one form.
  */
-export function policyClaimsAgree(a: string, b: string): boolean {
+function policyClaimsAgree(a: string, b: string): boolean {
   if (a === b) return true;
   if (a.length === 0 || b.length === 0) return false;
   if (polarityFlipped(a, b)) return false;
@@ -88,7 +88,7 @@ export function policyClaimsAgree(a: string, b: string): boolean {
  * line-structured doc (one claim per line) splits the same way as
  * prose. Each unit keeps its exact text, punctuation included.
  */
-export function splitSentences(text: string): string[] {
+function splitSentences(text: string): string[] {
   return text
     .split(/(?<=[.!?])\s+|\n+/)
     .map((part) => part.trim())
