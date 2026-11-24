@@ -296,7 +296,7 @@ describe("knowledge-contradiction extract", () => {
     const facts = extractFacts(input("We are open 9am-5pm every weekday."));
     expect(facts).toHaveLength(1);
     expect(facts[0]?.factKey).toBe("hours:weekday");
-    expect(facts[0]?.factLabel).toBe("business hours");
+    expect(facts[0]?.factLabel).toBe("business hours (Weekday)");
     expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
   });
 
@@ -306,6 +306,24 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("Open 10am-2pm Sunday."))[0]?.factKey).toBe("hours:sunday");
     expect(extractFacts(input("Mon-Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
     expect(extractFacts(input("Weekend hours are 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
+  });
+
+  it("labels each hours fact by its qualifier, so two open hours conflicts can be told apart", () => {
+    // Bugbot (new thread): every hours fact was labeled "business
+    // hours", so the UNCONFIRMED FACTS note showed the same label
+    // twice and the chat tool's fact match refused as ambiguous.
+    // The label now names the qualifier, and the bare key keeps the
+    // bare label.
+    expect(extractFacts(input("Open 9am-5pm."))[0]?.factLabel).toBe("business hours");
+    expect(extractFacts(input("Saturday hours are 10am-2pm."))[0]?.factLabel).toBe(
+      "business hours (Saturday)"
+    );
+    expect(extractFacts(input("Open 10am-2pm Sunday."))[0]?.factLabel).toBe(
+      "business hours (Sunday)"
+    );
+    expect(extractFacts(input("Weekend hours are 10am-2pm."))[0]?.factLabel).toBe(
+      "business hours (Weekend)"
+    );
   });
 
   it("qualifies hours by abbreviated and full day names", () => {

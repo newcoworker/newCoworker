@@ -555,7 +555,14 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     push({
       kind: "hours",
       factKey: qualifier === null ? "hours" : `hours:${qualifier}`,
-      factLabel: "business hours",
+      // The label names the qualifier: every hours fact was labeled
+      // "business hours", so the UNCONFIRMED FACTS note showed the
+      // same label twice and the chat tool's fact match refused as
+      // ambiguous. Unqualified hours keep the bare label.
+      factLabel:
+        qualifier === null
+          ? "business hours"
+          : `business hours (${qualifier.charAt(0).toUpperCase()}${qualifier.slice(1)})`,
       displayValue: display,
       normalized: `${start}-${end}`,
       excerpt: display,

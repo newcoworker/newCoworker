@@ -330,6 +330,53 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
+  it("tells two open hours conflicts apart by their qualified labels", async () => {
+    // Bugbot (new thread): every hours fact was labeled "business
+    // hours", so naming that label matched two rows and the chat tool
+    // refused. Extraction now labels each hours fact by its qualifier,
+    // so the Saturday label names exactly one row.
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: "33333333-3333-4333-8333-333333333333",
+      confirmedValue: "10am-2pm",
+      edits: [],
+      message: "Confirmed 10am-2pm. 1 location updated."
+    }));
+    const saturday = openRow({
+      id: "33333333-3333-4333-8333-333333333333",
+      fact_key: "hours:saturday",
+      fact_label: "business hours (Saturday)",
+      kind: "hours"
+    });
+    const weekday = openRow({
+      id: "44444444-4444-4444-8444-444444444444",
+      fact_key: "hours:weekday",
+      fact_label: "business hours (Weekday)",
+      kind: "hours"
+    });
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "business hours (saturday)",
+        confirmedValue: "10am-2pm",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [saturday, weekday]) as never
+      }
+    );
+    expect(result.ok).toBe(true);
+    expect(resolve).toHaveBeenCalledWith(
+      BIZ,
+      "33333333-3333-4333-8333-333333333333",
+      "10am-2pm",
+      ACTOR,
+      undefined
+    );
+  });
+
   it("validates a missing value and a missing conflict before resolving", async () => {
     const resolve = vi.fn();
     const noValue = await resolveKnowledgeConflictFromChat(
