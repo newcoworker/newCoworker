@@ -552,39 +552,29 @@ describe("knowledge-contradiction resolve", () => {
     };
   }
 
-  it("confirms a policy conflict end to end when the stored excerpt is a paraphrase: it re-scans the live source", async () => {
+  it("fails a policy confirm when the stored excerpt is a paraphrase that the live source never states", async () => {
     const conflict = policyRefundConflict("full refund within 30 days", false);
     const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
     harness.state.identityDoc = "## Policies\nWe give you your money back in full within 30 days.";
     harness.state.soulDoc = "Our policy is no refunds.";
     const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
-    expect(result.ok).toBe(true);
     // The stored excerpt is the model's canonical claim, which the
-    // live text never states verbatim: the old code rolled back here
-    // and the conflict and its hold-off stayed open forever. The
-    // resolve re-scans the live source for the sentence that states
-    // the claim and replaces that sentence instead.
-    expect(harness.deps.updateKnowledge).toHaveBeenCalledWith(BIZ, {
-      mode: "replace",
-      sectionIndex: 0,
-      content: "no refunds",
-      confirmRemoval: true
-    });
+    // live text never states verbatim. The resolve used to re-scan
+    // the live source for a sentence that states the claim, but that
+    // loose word-overlap match rewrote unrelated sentences in other
+    // sections. Now the stored sentence is the only thing rewritten:
+    // when it is not there, the edit fails and the owner sees it as
+    // "couldn't apply automatically", and the conflict stays open.
+    expect(result.ok).toBe(false);
+    expect(harness.deps.updateKnowledge).not.toHaveBeenCalled();
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
-    expect(identityEdit?.status).toBe("rewritten");
-    expect(identityEdit?.before).toBe("We give you your money back in full within 30 days.");
-    expect(identityEdit?.after).toBe("no refunds");
-    expect(result.message).toBe(
-      "Confirmed no refunds. 1 location updated, 1 location had nothing left to rewrite."
-    );
-    // The hold-off clears: the conflict is marked resolved.
-    expect(harness.deps.markResolved).toHaveBeenCalledWith(
-      "conflict-1",
-      expect.objectContaining({ confirmedValue: "no refunds" })
-    );
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toContain("couldn't apply automatically");
+    expect(result.message).toContain("stays open");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
   });
 
-  it("re-scans the live source when the stored verbatim span moved since detection", async () => {
+  it("fails a policy confirm when the stored verbatim span moved since detection", async () => {
     const conflict = policyRefundConflict(
       "We offer a full refund within 30 days of purchase.",
       true
@@ -593,20 +583,51 @@ describe("knowledge-contradiction resolve", () => {
     harness.state.identityDoc = "## Policies\nWe give you your money back in full within 30 days.";
     harness.state.soulDoc = "Our policy is no refunds.";
     const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
-    expect(result.ok).toBe(true);
     // The stored span is verbatim, but the owner rewrote the sentence
-    // since detection: the old span is gone, so the resolve finds the
-    // sentence that now states the claim instead of failing.
+    // since detection: the old span is gone, so there is nothing to
+    // rewrite. No re-scan: the edit fails and the conflict stays open.
+    expect(result.ok).toBe(false);
+    expect(harness.deps.updateKnowledge).not.toHaveBeenCalled();
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toContain("couldn't apply automatically");
+    expect(result.message).toContain("stays open");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("rewrites only the section holding the stored policy sentence, never a similar sentence elsewhere", async () => {
+    const conflict = policyRefundConflict(
+      "We offer a full refund within 30 days.",
+      true
+    );
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc =
+      "## Policies\nWe offer a full refund within 30 days.\n## Billing\nFull payment is due within 30 days.";
+    harness.state.soulDoc = "Our policy is no refunds.";
+    const result = await resolveConflict(BIZ, "conflict-1", "no refunds", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    // Only the section holding the stored sentence is rewritten. The
+    // Billing section states a different sentence that shares words
+    // with the claim ("Full payment is due within 30 days."): the old
+    // re-scan matched it by word overlap and rewrote it to
+    // "no refunds" too. It must survive byte-for-byte.
+    expect(harness.deps.updateKnowledge).toHaveBeenCalledTimes(1);
     expect(harness.deps.updateKnowledge).toHaveBeenCalledWith(BIZ, {
       mode: "replace",
       sectionIndex: 0,
       content: "no refunds",
       confirmRemoval: true
     });
+    expect(harness.state.identityDoc).toBe(
+      "## Policies\nno refunds\n## Billing\nFull payment is due within 30 days."
+    );
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("rewritten");
-    expect(identityEdit?.before).toBe("We give you your money back in full within 30 days.");
+    expect(identityEdit?.before).toBe("We offer a full refund within 30 days.");
     expect(identityEdit?.after).toBe("no refunds");
+    expect(result.message).toBe(
+      "Confirmed no refunds. 1 location updated, 1 location had nothing left to rewrite."
+    );
     expect(harness.deps.markResolved).toHaveBeenCalledWith(
       "conflict-1",
       expect.objectContaining({ confirmedValue: "no refunds" })

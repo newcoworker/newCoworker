@@ -40,7 +40,6 @@ import {
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import type { ConflictValue, DetectedConflict } from "./detect";
-import { groundingSentence } from "./detect";
 import {
   extractFacts,
   moneySpellings,
@@ -144,11 +143,13 @@ function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
  * and must not be flagged as a leftover.
  *
  * A policy location carries a `claim` (the cluster's canonical claim).
- * When the stored span is gone from the live text, the source moved
- * since detection, or the row predates verbatim spans and holds the
- * model's paraphrase: re-scan the live text for the sentence that
- * still states the claim instead of failing. A sentence that already
- * says the confirmed value is not stale.
+ * Only the stored sentence itself is ever a stale spelling: when the
+ * stored span is gone from the live text, the source moved since
+ * detection, or the row predates verbatim spans and holds the model's
+ * paraphrase, there is nothing to rewrite here. Never re-scan the live
+ * text for a sentence that states the claim: the loose word-overlap
+ * match rewrote unrelated sentences in other sections. A sentence
+ * that already says the confirmed value is not stale.
  */
 function staleSpellingsIn(
   text: string,
@@ -162,21 +163,12 @@ function staleSpellingsIn(
   // $50, no refunds.") is not the stale value, and the money path
   // would replace only the amount with the confirmed policy text and
   // garble the sentence. Policy locations (claim present) take the
-  // sentence path below: the whole sentence is the stale spelling,
-  // or the re-scanned sentence when the span moved.
+  // sentence path below: the whole stored sentence is the stale
+  // spelling, and only when it is still present verbatim. No re-scan:
+  // a loose word-overlap match would rewrite unrelated sentences.
   if (!fact || claim !== undefined) {
     if (text.includes(location.excerpt) && location.excerpt !== confirmedValue) {
       return [location.excerpt];
-    }
-    if (claim) {
-      const rescanned = groundingSentence(claim, text);
-      if (
-        rescanned &&
-        rescanned !== confirmedValue &&
-        !rescanned.includes(confirmedValue)
-      ) {
-        return [rescanned];
-      }
     }
     return [];
   }
@@ -311,7 +303,7 @@ async function rewriteIdentityLocation(
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
     if (already) return [alreadyConfirmedEdit(location, already.content)];
-    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
+    return [failedEdit(location, "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged.")];
   }
   // Plan every section first: a stale copy that survives the rewrite
   // (a spelling the finder cannot match) fails the whole location
@@ -663,10 +655,11 @@ export async function resolveConflict(
   // Rewrite each (subject, predicate) once; the extras have nothing
   // separate left to rewrite.
   const rewrittenMemoryFacts = new Set<string>();
-  // A policy location's re-scan needs the cluster's canonical claim to
-  // find the sentence that states it; deterministic locations never
-  // re-scan (their excerpts are verbatim by construction), so only
-  // policy conflicts pass a claim.
+  // A policy location passes the cluster's canonical claim so the
+  // rewrite keeps policy locations off the money path (a dollar amount
+  // inside a policy sentence is not the stale value). Deterministic
+  // locations never pass a claim. There is no re-scan: only the stored
+  // sentence itself is ever rewritten.
   const isPolicy = conflict.fact_key.startsWith("policy:");
   for (const { value, location } of allLocations(conflict)) {
     if (location.ref.kind === "memory_fact") {
