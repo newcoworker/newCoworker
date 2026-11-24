@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   AI_FLOW_RECAP_MAX_RUNS,
   DIGEST_EVENT_LINKS_MAX,
+  STOPPED_RUNS_CEILING,
+  STOPPED_RUNS_PAGE_SIZE,
   attachStoppedFlows,
   buildAiFlowRecapLine,
   buildDigestEmailModel,
@@ -12,6 +14,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  loadStoppedRuns,
   OWNER_DIRECTED_SMS_SOURCES,
   ownerDirectedSmsSourceNotIn,
   routingSummary,
@@ -791,6 +794,423 @@ describe("attachStoppedFlows", () => {
     const lines = model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines;
     expect(lines).toEqual(['Test Person (+15551234567) texted "STOP". Stopped: Alias flow']);
     expect(lines?.join(" ")).not.toContain("+15550001111");
+  });
+});
+
+describe("loadStoppedRuns", () => {
+  const BUSINESS = "biz-1";
+  const SINCE = "2026-11-23T00:00:00Z";
+  const TARGET_PHONE = "+15551234567";
+
+  type CanceledRunRow = {
+    id: string;
+    business_id: string;
+    status: string;
+    context: {
+      canceled: { by: string; at: string };
+      trigger?: { from: string };
+      vars?: { lead_phone: string };
+    };
+    created_at: string;
+    ai_flows: { name: string } | null;
+  };
+
+  function canceledRun(opts: {
+    id?: string;
+    businessId?: string;
+    phone?: string;
+    flowName?: string;
+    createdAt?: string;
+    cancelAt?: string;
+  } = {}): CanceledRunRow {
+    return {
+      id: opts.id ?? "run-001",
+      business_id: opts.businessId ?? BUSINESS,
+      status: "canceled",
+      context: {
+        canceled: { by: "do_not_contact", at: opts.cancelAt ?? "2026-11-23T10:00:00Z" },
+        trigger: { from: opts.phone ?? TARGET_PHONE }
+      },
+      created_at: opts.createdAt ?? "2026-11-23T09:00:00Z",
+      ai_flows: { name: opts.flowName ?? "Follow up" }
+    };
+  }
+
+  /**
+   * Minimal in-memory PostgREST stand-in: applies the loader's filters in
+   * order, then its orders, then the requested range, so the tests measure
+   * the loader's query shape (tenant scope, window, cancel-time order
+   * with the id tie-break) instead of reimplementing it. Every call is
+   * recorded so the tests can pin the query itself.
+   */
+  type FakeCall = {
+    table: string;
+    select: string;
+    filters: Array<{ op: "eq" | "gte"; column: string; value: string }>;
+    orders: Array<{ column: string; ascending: boolean }>;
+    range: [number, number];
+  };
+
+  function fakeColumnValue(row: CanceledRunRow, column: string): string {
+    const parts = column.split(/->>?/);
+    let cur: unknown = row;
+    for (const part of parts) {
+      if (!cur || typeof cur !== "object") return "";
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return typeof cur === "string" ? cur : "";
+  }
+
+  class FakeCanceledRunsQuery {
+    private readonly client: FakeCanceledRunsClient;
+    private readonly table: string;
+    private selectCols = "";
+    private filters: FakeCall["filters"] = [];
+    private orders: FakeCall["orders"] = [];
+
+    constructor(client: FakeCanceledRunsClient, table: string) {
+      this.client = client;
+      this.table = table;
+    }
+
+    select(columns: string): this {
+      this.selectCols = columns;
+      return this;
+    }
+
+    eq(column: string, value: string): this {
+      this.filters.push({ op: "eq", column, value });
+      return this;
+    }
+
+    gte(column: string, value: string): this {
+      this.filters.push({ op: "gte", column, value });
+      return this;
+    }
+
+    order(column: string, opts: { ascending: boolean }): this {
+      this.orders.push({ column, ascending: opts.ascending });
+      return this;
+    }
+
+    async range(from: number, to: number): Promise<{
+      data: unknown;
+      error: { message: string } | null;
+    }> {
+      const pageIndex = this.client.calls.length;
+      this.client.calls.push({
+        table: this.table,
+        select: this.selectCols,
+        filters: this.filters,
+        orders: this.orders,
+        range: [from, to]
+      });
+      if (this.client.errorOnPage === pageIndex) {
+        return { data: null, error: { message: "boom" } };
+      }
+      if (this.client.nonArrayOnPage === pageIndex) {
+        return { data: null, error: null };
+      }
+      const kept = this.client.rows.filter((row) =>
+        this.filters.every(({ op, column, value }) => {
+          const actual = fakeColumnValue(row, column);
+          return op === "eq" ? actual === value : actual >= value;
+        })
+      );
+      const sorted = [...kept].sort((a, b) => {
+        for (const { column, ascending } of this.orders) {
+          const av = fakeColumnValue(a, column);
+          const bv = fakeColumnValue(b, column);
+          if (av === bv) continue;
+          return ascending ? (av < bv ? -1 : 1) : av < bv ? 1 : -1;
+        }
+        return 0;
+      });
+      return { data: sorted.slice(from, to + 1), error: null };
+    }
+  }
+
+  class FakeCanceledRunsClient {
+    readonly rows: CanceledRunRow[];
+    readonly calls: FakeCall[] = [];
+    errorOnPage?: number;
+    nonArrayOnPage?: number;
+
+    constructor(rows: CanceledRunRow[]) {
+      this.rows = rows;
+    }
+
+    from(table: string): FakeCanceledRunsQuery {
+      return new FakeCanceledRunsQuery(this, table);
+    }
+  }
+
+  function targetOptOut() {
+    return {
+      name: "Test Person",
+      phone: TARGET_PHONE,
+      at: "2026-11-23T10:00:00Z",
+      quote: "STOP"
+    };
+  }
+
+  it("pins the paging defaults: 100-row pages, 1000-row ceiling", () => {
+    expect(STOPPED_RUNS_PAGE_SIZE).toBe(100);
+    expect(STOPPED_RUNS_CEILING).toBe(1000);
+  });
+
+  it("keeps a created-before-the-window flow canceled inside it, past 100 newer-created runs", async () => {
+    // The regression: the old read ordered by created_at desc with
+    // .limit(100), so this target (created 10 days ago, canceled 1h ago)
+    // sorted last and dropped first. Cancel-time order keeps it.
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 100 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(101);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toContain("Target flow");
+    // The query itself: tenant scope, window on the cancel time, cancel
+    // time desc with the id tie-break, and id in the select.
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[0].table).toBe("ai_flow_runs");
+    expect(client.calls[0].select).toContain("id");
+    expect(client.calls[0].filters).toContainEqual({ op: "eq", column: "business_id", value: BUSINESS });
+    expect(client.calls[0].filters).toContainEqual({ op: "eq", column: "status", value: "canceled" });
+    expect(client.calls[0].filters).toContainEqual({
+      op: "eq",
+      column: "context->canceled->>by",
+      value: "do_not_contact"
+    });
+    expect(client.calls[0].filters).toContainEqual({
+      op: "gte",
+      column: "context->canceled->>at",
+      value: SINCE
+    });
+    expect(client.calls[0].orders).toEqual([
+      { column: "context->canceled->>at", ascending: false },
+      { column: "id", ascending: false }
+    ]);
+    expect(client.calls[0].range).toEqual([0, 99]);
+    expect(client.calls[1].range).toEqual([100, 199]);
+  });
+
+  it("keeps the same flow at exactly 100 in-window cancels", async () => {
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 99 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(100);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toContain("Target flow");
+  });
+
+  it("never skips or repeats rows tied on cancel time across a page boundary", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({
+        id: `run-${String(i + 1).padStart(3, "0")}`,
+        flowName: `Flow ${i + 1}`,
+        cancelAt: "2026-11-23T10:00:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 3 });
+    expect(incomplete).toBe(false);
+    expect((runs as CanceledRunRow[]).map((r) => r.id)).toEqual([
+      "run-007",
+      "run-006",
+      "run-005",
+      "run-004",
+      "run-003",
+      "run-002",
+      "run-001"
+    ]);
+  });
+
+  it("keeps the created-before, canceled-inside shape in the weekly 7d window", async () => {
+    const since = "2026-11-16T00:00:00Z";
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Weekly flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-21T10:00:00Z"
+    });
+    const tooOld = canceledRun({
+      id: "run-old",
+      flowName: "Old flow",
+      createdAt: "2026-11-10T09:00:00Z",
+      cancelAt: "2026-11-15T10:00:00Z"
+    });
+    const client = new FakeCanceledRunsClient([target, tooOld]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, since);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(1);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toEqual(["Weekly flow"]);
+  });
+
+  it("never lets another tenant's cancels attach or crowd out this tenant", async () => {
+    const target = canceledRun({
+      id: "run-target",
+      flowName: "Target flow",
+      createdAt: "2026-11-13T09:00:00Z",
+      cancelAt: "2026-11-23T10:00:00Z"
+    });
+    const others = Array.from({ length: 100 }, (_, i) =>
+      canceledRun({
+        id: `run-other-${String(i).padStart(3, "0")}`,
+        businessId: "biz-2",
+        phone: `+1555000${String(1000 + i)}`,
+        flowName: `Other flow ${i}`,
+        createdAt: "2026-11-23T09:00:00Z",
+        cancelAt: "2026-11-23T09:30:00Z"
+      })
+    );
+    const client = new FakeCanceledRunsClient([target, ...others]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    expect(runs).toHaveLength(1);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out[0].stoppedFlows).toEqual(["Target flow"]);
+  });
+
+  it("leaves a contact with no in-window cancels without a Stopped line", async () => {
+    const client = new FakeCanceledRunsClient([
+      canceledRun({ id: "run-other", phone: "+15559876543", flowName: "Other flow" })
+    ]);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(incomplete).toBe(false);
+    const out = attachStoppedFlows([targetOptOut()], runs);
+    expect(out).toEqual([targetOptOut()]);
+    expect("stoppedFlows" in out[0]).toBe(false);
+  });
+
+  it("marks the Stopped list incomplete when the ceiling is hit", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+    const out = attachStoppedFlows([targetOptOut()], runs, { incomplete });
+    expect(out[0].stoppedFlowsIncomplete).toBe(true);
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), contactOptOuts: out }
+    });
+    const lines = model.sections.find((s) => s.heading === "Opt-outs (1)")?.lines;
+    expect(lines?.[0]).toContain("(incomplete list)");
+  });
+
+  it("does not mark incomplete when the load ends exactly at the ceiling", async () => {
+    const rows = Array.from({ length: 5 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(false);
+    const out = attachStoppedFlows([targetOptOut()], runs, { incomplete });
+    expect("stoppedFlowsIncomplete" in out[0]).toBe(false);
+  });
+
+  it("truncates to the ceiling when a page overshoots it", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 3,
+      ceiling: 5
+    });
+    expect(runs).toHaveLength(5);
+    expect(incomplete).toBe(true);
+  });
+
+  it("throws when a page read fails, so the digest sends without Stopped lines", async () => {
+    const client = new FakeCanceledRunsClient([
+      canceledRun({ id: "run-001" }),
+      canceledRun({ id: "run-002" }),
+      canceledRun({ id: "run-003" })
+    ]);
+    client.errorOnPage = 1;
+    await expect(
+      loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 2 })
+    ).rejects.toThrow("boom");
+  });
+
+  it("throws when the first page read fails", async () => {
+    const client = new FakeCanceledRunsClient([canceledRun({ id: "run-001" })]);
+    client.errorOnPage = 0;
+    await expect(loadStoppedRuns(client, BUSINESS, SINCE)).rejects.toThrow("boom");
+  });
+
+  it("throws when the ceiling peek read fails", async () => {
+    const rows = Array.from({ length: 7 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    client.errorOnPage = 2;
+    await expect(
+      loadStoppedRuns(client, BUSINESS, SINCE, { pageSize: 3, ceiling: 5 })
+    ).rejects.toThrow("boom");
+  });
+
+  it("does not mark incomplete when the peek past the ceiling is empty", async () => {
+    const rows = Array.from({ length: 4 }, (_, i) =>
+      canceledRun({ id: `run-${String(i + 1).padStart(3, "0")}`, flowName: `Flow ${i + 1}` })
+    );
+    const client = new FakeCanceledRunsClient(rows);
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE, {
+      pageSize: 2,
+      ceiling: 4
+    });
+    expect(runs).toHaveLength(4);
+    expect(incomplete).toBe(false);
+  });
+
+  it("treats a non-array page as an empty page", async () => {
+    const client = new FakeCanceledRunsClient([canceledRun({ id: "run-001" })]);
+    client.nonArrayOnPage = 0;
+    const { runs, incomplete } = await loadStoppedRuns(client, BUSINESS, SINCE);
+    expect(runs).toEqual([]);
+    expect(incomplete).toBe(false);
   });
 });
 

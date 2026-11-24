@@ -75,6 +75,12 @@ export type DigestContactOptOut = {
   aliases?: string[];
   /** Follow-up flows the opt-out stopped, when any. */
   stoppedFlows?: string[];
+  /**
+   * Set when the stopped-flows load hit its safety ceiling, so the list
+   * may be partial; the renderer appends an "(incomplete list)" note to
+   * the Stopped line.
+   */
+  stoppedFlowsIncomplete?: boolean;
 };
 
 export type DigestActivity = {
@@ -593,6 +599,82 @@ function stoppedRunFlowName(run: { ai_flows?: unknown }): string {
 }
 
 /**
+ * Paging for the stopped-flows load. The Deno shell
+ * (../notifications-digest/index.ts) calls this; it lives here against a
+ * structural client type so the unit suite can drive it with an in-memory
+ * PostgREST stand-in, because the Deno file cannot be imported in vitest.
+ *
+ * The old read ordered by created_at desc with .limit(100), so a long
+ * nurture run created before the window and canceled inside it sorted last
+ * and dropped first. This orders by the cancel time desc with the id
+ * tie-break, so paging never skips or repeats a row at a page boundary,
+ * and pages until exhausted. The ceiling is a safety valve, never silent:
+ * hitting it returns incomplete: true, and the caller logs it and shows
+ * it on the Stopped lines.
+ */
+export const STOPPED_RUNS_PAGE_SIZE = 100;
+export const STOPPED_RUNS_CEILING = 1000;
+
+/**
+ * The supabase-js chain loadStoppedRuns needs, structurally typed so this
+ * module stays dependency-free (no supabase-js import) and unit testable.
+ */
+export type StoppedRunsQuery = {
+  select: (columns: string) => StoppedRunsQuery;
+  eq: (column: string, value: string) => StoppedRunsQuery;
+  gte: (column: string, value: string) => StoppedRunsQuery;
+  order: (column: string, options: { ascending: boolean }) => StoppedRunsQuery;
+  range: (from: number, to: number) => PromiseLike<{
+    data: unknown;
+    error: { message: string } | null;
+  }>;
+};
+
+export type StoppedRunsClient = {
+  from: (table: string) => StoppedRunsQuery;
+};
+
+export async function loadStoppedRuns(
+  client: StoppedRunsClient,
+  businessId: string,
+  sinceIso: string,
+  opts?: { pageSize?: number; ceiling?: number }
+): Promise<{ runs: unknown[]; incomplete: boolean }> {
+  const pageSize = opts?.pageSize ?? STOPPED_RUNS_PAGE_SIZE;
+  const ceiling = opts?.ceiling ?? STOPPED_RUNS_CEILING;
+  const fetchPage = (offset: number) =>
+    client
+      .from("ai_flow_runs")
+      .select("id, context, created_at, ai_flows(name)")
+      .eq("business_id", businessId)
+      .eq("status", "canceled")
+      .eq("context->canceled->>by", "do_not_contact")
+      .gte("context->canceled->>at", sinceIso)
+      .order("context->canceled->>at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+  const runs: unknown[] = [];
+  let incomplete = false;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await fetchPage(offset);
+    if (error) throw new Error(error.message);
+    const batch = Array.isArray(data) ? data : [];
+    runs.push(...batch);
+    if (batch.length < pageSize) break;
+    if (runs.length >= ceiling) {
+      // Full page at the ceiling: peek once to learn whether more rows
+      // exist, so ending exactly at the ceiling is not misreported.
+      const next = await fetchPage(offset + pageSize);
+      if (next.error) throw new Error(next.error.message);
+      if (Array.isArray(next.data) && next.data.length > 0) incomplete = true;
+      break;
+    }
+  }
+  if (runs.length > ceiling) runs.length = ceiling;
+  return { runs, incomplete };
+}
+
+/**
  * Attach the stopped-flow names to parsed contact opt-outs, from the
  * ai_flow_runs rows canceled by do_not_contact. Runs arrive newest first
  * and the names keep that order, deduped, so the same flow stopped twice
@@ -602,10 +684,14 @@ function stoppedRunFlowName(run: { ai_flows?: unknown }): string {
  * line for them. A run matches a contact through its primary number or
  * any of its aliases (see DigestContactOptOut.aliases); the alias set is
  * per contact, so one contact's alias can never attach a run to another.
+ * When opts.incomplete is set (the load hit its safety ceiling), every
+ * opt-out that gains a Stopped list also gains stoppedFlowsIncomplete, so
+ * the renderer can say the list may be partial.
  */
 export function attachStoppedFlows(
   optOuts: DigestContactOptOut[],
-  runs: unknown
+  runs: unknown,
+  opts?: { incomplete?: boolean }
 ): DigestContactOptOut[] {
   if (!Array.isArray(runs) || runs.length === 0) return optOuts;
   const byPhone = new Map<string, string[]>();
@@ -641,7 +727,11 @@ export function attachStoppedFlows(
     // Every name in flows came from byPhone, so it is in firstSeen: the
     // non-null assertions hold by construction.
     flows.sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
-    return { ...opt, stoppedFlows: flows };
+    return {
+      ...opt,
+      stoppedFlows: flows,
+      ...(opts?.incomplete ? { stoppedFlowsIncomplete: true } : {})
+    };
   });
 }
 
@@ -711,7 +801,7 @@ export function buildDigestEmailModel(opts: {
       const base = `${who} texted "${opt.quote ?? "STOP"}"`;
       const stopped =
         opt.stoppedFlows && opt.stoppedFlows.length > 0
-          ? `. Stopped: ${opt.stoppedFlows.join(", ")}`
+          ? `. Stopped: ${opt.stoppedFlows.join(", ")}${opt.stoppedFlowsIncomplete ? " (incomplete list)" : ""}`
           : "";
       return base + stopped;
     });

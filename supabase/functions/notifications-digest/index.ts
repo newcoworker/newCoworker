@@ -56,6 +56,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  loadStoppedRuns,
   outreachOptOutsFromRows,
   ownerDirectedSmsSourceNotIn,
   smsCounterpartFromPayload,
@@ -418,24 +419,25 @@ async function fetchActivity(
   // status 'canceled' and context.canceled.by 'do_not_contact', joined to
   // ai_flows for the name), matched per contact by normalized E.164 against
   // the run context. Same window, still filtered by business_id, newest
-  // first. The window filters on the cancel time (context.canceled.at),
+  // cancel first. The window filters on the cancel time (context.canceled.at),
   // not the run's creation: a long nurture run created before the window
-  // and canceled inside it still stopped for this opt-out. Own try/catch,
-  // same shape as the contacts block above, but its catch does NOT reset
-  // contactOptOuts: the contacts are already parsed, so a failed runs read
-  // sends the digest without Stopped lines instead of failing it.
+  // and canceled inside it still stopped for this opt-out. The load pages
+  // until exhausted (loadStoppedRuns, cancel time desc with the id
+  // tie-break), so no in-window cancel is dropped at a page boundary; if
+  // it hits its safety ceiling the Stopped lines carry an "(incomplete
+  // list)" note and the hit is logged. Own try/catch, same shape as the
+  // contacts block above, but its catch does NOT reset contactOptOuts:
+  // the contacts are already parsed, so a failed runs read sends the
+  // digest without Stopped lines instead of failing it.
   try {
-    const runsRes = await supa
-      .from("ai_flow_runs")
-      .select("context, created_at, ai_flows(name)")
-      .eq("business_id", businessId)
-      .eq("status", "canceled")
-      .eq("context->canceled->>by", "do_not_contact")
-      .gte("context->canceled->>at", sinceIso)
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (runsRes.error) throw new Error(runsRes.error.message);
-    contactOptOuts = attachStoppedFlows(contactOptOuts, runsRes.data);
+    const { runs, incomplete } = await loadStoppedRuns(supa, businessId, sinceIso);
+    if (incomplete) {
+      console.error(
+        "contact opt-out stopped-flows digest",
+        "stopped-flows load hit the ceiling; the Stopped lists may be incomplete"
+      );
+    }
+    contactOptOuts = attachStoppedFlows(contactOptOuts, runs, { incomplete });
   } catch (err) {
     console.error(
       "contact opt-out stopped-flows digest",
