@@ -60,6 +60,7 @@ const NODE_NOTIFICATIONS = read("src/lib/db/notifications.ts");
 const NODE_PREFERENCES = read("src/lib/db/notification-preferences.ts");
 const DENO_DISPATCH = read("supabase/functions/notifications/index.ts");
 const DENO_DIGEST = read("supabase/functions/notifications-digest/index.ts");
+const DIGEST_BUILDER = read("supabase/functions/_shared/digest_builder.ts");
 
 const NODE_CHANNELS = unionMembers(
   NODE_NOTIFICATIONS,
@@ -374,19 +375,63 @@ describe("the digest mails each address on its own", () => {
 
 describe("the digest lists contact opt-outs (STOP)", () => {
   /**
+   * The stopped-flows try/catch block: from its `try {` to just past the
+   * attach call, so the assertions pin THIS block (the contacts block above
+   * also has a try/catch, and its catch resets contactOptOuts to []). The
+   * query itself lives in loadStoppedRuns (digest_builder.ts); this block
+   * pins the wiring: the paged load, the attach, and the catch shape.
+   */
+  function stoppedFlowsBlock(): string {
+    // Anchor on the loader call (unique to the runs block), then walk back
+    // to its try: the file has an earlier .from("ai_flow_runs") for the
+    // recap section, so anchoring on the query would find the wrong one.
+    const l = DENO_DIGEST.indexOf("loadStoppedRuns(");
+    expect(l, "no loadStoppedRuns call found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const t = DENO_DIGEST.lastIndexOf("try {", l);
+    expect(t, "no try around the stopped-flows runs query").toBeGreaterThan(-1);
+    const a = DENO_DIGEST.indexOf("attachStoppedFlows(", l);
+    expect(a, "no attachStoppedFlows call found, so this assertion is vacuous").toBeGreaterThan(-1);
+    return DENO_DIGEST.slice(t, a + 400);
+  }
+  /**
+   * The paged loader itself, in digest_builder.ts: from its export to the
+   * end of the function, so the assertions pin the query (tenant scope,
+   * window, cancel-time order with the id tie-break, paging).
+   */
+  function stoppedRunsLoaderBlock(): string {
+    const start = DIGEST_BUILDER.indexOf("export async function loadStoppedRuns");
+    expect(start, "no loadStoppedRuns found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const end = DIGEST_BUILDER.indexOf("\n}\n", start);
+    expect(end, "no end to loadStoppedRuns found").toBeGreaterThan(-1);
+    return DIGEST_BUILDER.slice(start, end + 3);
+  }
+  /**
    * (g) Textual on purpose, like the rest of this file: the digest IO is
    * Deno and cannot be imported here, so comparing the source is the only
    * mechanism available. The mapper itself is unit tested in
    * tests/digest-builder.test.ts; this pins the query and the wiring.
    */
-  it("queries the do_not_contact dashboard notices in the window", () => {
-    expect(DENO_DIGEST).toContain('.from("notifications")');
-    expect(DENO_DIGEST).toContain('.eq("kind", "do_not_contact")');
-    expect(DENO_DIGEST).toContain('.eq("delivery_channel", "dashboard")');
-    expect(DENO_DIGEST).toContain('.eq("status", "sent")');
-    expect(DENO_DIGEST).toContain('.gte("created_at", sinceIso)');
-    expect(DENO_DIGEST).toContain(".limit(25)");
-    expect(DENO_DIGEST).toContain("contactOptOutsFromRows(");
+  it("queries the contacts do_not_contact flag in the window", () => {
+    // Scope to the opt-out block so the assertions pin THIS query, not a
+    // same-named string elsewhere in the file (the delivered-count query
+    // below also reads notifications). The mapper call is the anchor: the
+    // query sits just above it.
+    const start = DENO_DIGEST.indexOf("contactOptOutsFromRows(");
+    expect(start, "no contact opt-out query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const block = DENO_DIGEST.slice(Math.max(0, start - 1400), start + 40);
+    expect(block).toContain('.from("contacts")');
+    expect(block).toContain('.eq("do_not_contact", true)');
+    expect(block).toContain('.gte("do_not_contact_at", sinceIso)');
+    expect(block).toContain(".limit(25)");
+    expect(block).toContain("contactOptOutsFromRows(");
+    // The aliases travel with the opt-out so a merged contact whose run
+    // context holds the alias still gets its Stopped list.
+    expect(block).toContain("alias_e164s");
+    // No notification filter in the block: the section must not depend on
+    // dashboard delivery, the opt_out_sms_alerts toggle, or the category.
+    expect(block).not.toContain('.eq("kind", "do_not_contact")');
+    expect(block).not.toContain('.eq("delivery_channel", "dashboard")');
+    expect(block).not.toContain('.eq("status", "sent")');
     // The mapped opt-outs reach the activity the email model renders.
     expect(DENO_DIGEST).toMatch(/contactOptOuts[,\s]/);
   });
@@ -401,5 +446,71 @@ describe("the digest lists contact opt-outs (STOP)", () => {
     expect(block).toContain("try {");
     expect(block).toContain("catch (err)");
     expect(block).toContain("contactOptOuts = []");
+  });
+
+  it("filters both opt-out queries by business and orders newest first", () => {
+    // Contacts query: the business filter is the tenant scope, and the
+    // newest-first order is what the dedupe in contactOptOutsFromRows relies
+    // on to keep the most recent flag time.
+    const cStart = DENO_DIGEST.indexOf("contactOptOutsFromRows(");
+    expect(cStart, "no contact opt-out query found, so this assertion is vacuous").toBeGreaterThan(-1);
+    const cBlock = DENO_DIGEST.slice(Math.max(0, cStart - 1400), cStart + 40);
+    expect(cBlock).toContain('.eq("business_id", businessId)');
+    expect(cBlock).toContain('.order("do_not_contact_at", { ascending: false })');
+    // Runs query (in the loader, digest_builder.ts): same tenant scope,
+    // newest cancel first so the Stopped list reads most recent first,
+    // with the id tie-break so paging never skips or repeats a row.
+    const rBlock = stoppedRunsLoaderBlock();
+    expect(rBlock).toContain('.eq("business_id", businessId)');
+    expect(rBlock).toContain('.order("context->canceled->>at", { ascending: false })');
+    expect(rBlock).toContain('.order("id", { ascending: false })');
+  });
+
+  it("loads the stopped flows from canceled runs, not from a notice", () => {
+    const block = stoppedFlowsBlock();
+    expect(block).toContain("loadStoppedRuns(supa, businessId, sinceIso)");
+    expect(block).toContain("attachStoppedFlows(");
+    // No silent cap on the read: the old .limit(100) dropped long-running
+    // flows canceled inside the window, so it must not come back.
+    expect(block).not.toContain(".limit(100)");
+    const loader = stoppedRunsLoaderBlock();
+    expect(loader).toContain('.from("ai_flow_runs")');
+    expect(loader).toContain("ai_flows(name)");
+    expect(loader).toContain('.eq("status", "canceled")');
+    expect(loader).toContain('.eq("context->canceled->>by", "do_not_contact")');
+    expect(loader).toContain('.gte("context->canceled->>at", sinceIso)');
+    // No notification filter in the loader: the Stopped list must not depend
+    // on dashboard delivery, so dashboard alerts off cannot suppress it.
+    expect(loader).not.toContain('.eq("kind", "do_not_contact")');
+    expect(loader).not.toContain('.eq("delivery_channel", "dashboard")');
+    expect(loader).not.toContain('.eq("status", "sent")');
+  });
+
+  it("pages the stopped-flows load until exhausted", () => {
+    const loader = stoppedRunsLoaderBlock();
+    expect(loader).toContain(".range(");
+    expect(loader).toContain("STOPPED_RUNS_PAGE_SIZE");
+    // A short page ends the loop; a full page fetches the next one.
+    expect(loader).toMatch(/batch\.length < pageSize/);
+  });
+
+  it("marks the Stopped list incomplete when the ceiling is hit", () => {
+    const loader = stoppedRunsLoaderBlock();
+    expect(loader).toContain("STOPPED_RUNS_CEILING");
+    expect(loader).toContain("incomplete");
+    // The Deno shell logs the hit and hands the flag to the attach, so
+    // the owner sees it on the Stopped lines.
+    const block = stoppedFlowsBlock();
+    expect(block).toContain("incomplete");
+  });
+
+  it("treats a failed stopped-flows read like a missing list, not a failed digest", () => {
+    // The runs read has its own try/catch, but unlike the contacts block
+    // its catch must NOT reset contactOptOuts: the contacts are already
+    // parsed, and a failed runs read sends the digest without Stopped lines.
+    const block = stoppedFlowsBlock();
+    expect(block).toContain("try {");
+    expect(block).toContain("catch (err)");
+    expect(block).not.toContain("contactOptOuts = []");
   });
 });
