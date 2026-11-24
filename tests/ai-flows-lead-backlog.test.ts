@@ -26,6 +26,16 @@ vi.mock("@/lib/ai-flows/db", () => ({
   enqueueAiFlowRun: (...a: unknown[]) => enqueueAiFlowRun(...a)
 }));
 
+// Round 2: the lead-backlog promote/record steps go through the shared
+// identity core. Mocked so the unit tests assert the CALL (fail-first);
+// the real core is covered by tests/contacts-identity.test.ts and the itest.
+const upsertContactIdentity = vi.fn();
+const recordImportedPhoneMismatch = vi.fn();
+vi.mock("@/lib/contacts/identity", () => ({
+  upsertContactIdentity: (...a: unknown[]) => upsertContactIdentity(...a),
+  recordImportedPhoneMismatch: (...a: unknown[]) => recordImportedPhoneMismatch(...a)
+}));
+
 import {
   DEFAULT_BACKLOG_SOURCE,
   MAX_BACKLOG_ROWS,
@@ -50,6 +60,13 @@ beforeEach(() => {
   vi.setSystemTime(BASE_MS);
   processWebhookFlowEvent.mockResolvedValue(ENQUEUED);
   enqueueAiFlowRun.mockResolvedValue({ id: "run-1" });
+  upsertContactIdentity.mockResolvedValue({
+    kind: "updated",
+    via: "phone_promoted",
+    contactId: "c1",
+    before: null
+  });
+  recordImportedPhoneMismatch.mockResolvedValue(["+16025551234"]);
 });
 
 afterEach(() => {
@@ -574,6 +591,7 @@ describe("importLeadBacklog", () => {
       heldMismatches: [
         {
           row: 2,
+          contactId: "c1",
           email: "jane@example.com",
           establishedPhone: "+15550009999",
           importedPhone: "+16025551234"
@@ -584,6 +602,186 @@ describe("importLeadBacklog", () => {
       { row: 2, status: "held" },
       { row: 3, status: "enqueued" }
     ]);
+    // Item 2: the held row's mismatch is recorded on the established
+    // contact; the clean row records nothing.
+    expect(recordImportedPhoneMismatch).toHaveBeenCalledTimes(1);
+    expect(recordImportedPhoneMismatch).toHaveBeenCalledWith(
+      heldDb,
+      "biz-1",
+      "c1",
+      "+16025551234"
+    );
+  });
+
+  it("records the mismatch even when the record call throws, the row stays held", async () => {
+    recordImportedPhoneMismatch.mockRejectedValueOnce(new Error("record down"));
+    const heldDb = {
+      from: () => {
+        let pattern = "";
+        const builder: Record<string, unknown> = {
+          select: () => builder,
+          eq: () => builder,
+          ilike: (_col: string, pat: string) => {
+            pattern = pat;
+            return builder;
+          },
+          limit: () => builder,
+          then: (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({
+              data: pattern.includes("jane@example.com")
+                ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
+                : [],
+              error: null
+            }).then(resolve)
+        };
+        return builder;
+      }
+    };
+    const rows = [
+      { full_name: "Jane", phone: "+16025551234", email: "jane@example.com" },
+      { full_name: "Bob", phone: "+16025555678", email: "bob@example.com" }
+    ];
+    const summary = await importLeadBacklog("biz-1", rows, {}, heldDb as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 2, enqueued: 1, held: 1 });
+    expect(summary.rows.map((r) => r.status)).toEqual(["held", "enqueued"]);
+  });
+
+  it("records nothing on non-held rows", async () => {
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, DB as never);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+    expect(recordImportedPhoneMismatch).not.toHaveBeenCalled();
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+  });
+
+  /** Scripted contacts lookup keyed by the ilike pattern's email. */
+  function scriptedContactsDb(
+    match: (emailPattern: string) => Array<{ id?: string; customer_e164?: string; type?: string }>
+  ) {
+    return {
+      from: () => {
+        let pattern = "";
+        const builder: Record<string, unknown> = {
+          select: () => builder,
+          eq: () => builder,
+          ilike: (_col: string, pat: string) => {
+            pattern = pat;
+            return builder;
+          },
+          limit: () => builder,
+          then: (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({ data: match(pattern), error: null }).then(resolve)
+        };
+        return builder;
+      }
+    };
+  }
+
+  it("promotes an email-keyed placeholder onto the row phone before enqueue (item 1)", async () => {
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [{ id: "c1", customer_e164: "email:jane@example.com", type: "customer" }]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+
+    expect(upsertContactIdentity).toHaveBeenCalledTimes(1);
+    expect(upsertContactIdentity).toHaveBeenCalledWith(db, "biz-1", {
+      key: "+16025551234",
+      email: "jane@example.com",
+      patch: { updated_at: new Date(BASE_MS).toISOString() },
+      insert: { email: "jane@example.com" }
+    });
+    expect(recordImportedPhoneMismatch).not.toHaveBeenCalled();
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+    expect(summary.rows).toEqual([{ row: 2, status: "enqueued" }]);
+  });
+
+  it("does NOT promote when the email matches no contact", async () => {
+    const db = scriptedContactsDb(() => []);
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+  });
+
+  it("does NOT promote when the email matches two contacts", async () => {
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [
+            { id: "c1", customer_e164: "email:jane@example.com", type: "customer" },
+            { id: "c2", customer_e164: "email:jane@example.com", type: "customer" }
+          ]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+  });
+
+  it("does NOT promote a phone-keyed mismatch, the row stays held (item 1 + 2)", async () => {
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+    expect(recordImportedPhoneMismatch).toHaveBeenCalledTimes(1);
+    expect(recordImportedPhoneMismatch).toHaveBeenCalledWith(db, "biz-1", "c1", "+16025551234");
+    expect(processWebhookFlowEvent).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 0, held: 1 });
+    expect(summary.rows).toEqual([{ row: 2, status: "held" }]);
+  });
+
+  it("a failing promote is fail-open, the row still enqueues", async () => {
+    upsertContactIdentity.mockRejectedValueOnce(new Error("promote down"));
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [{ id: "c1", customer_e164: "email:jane@example.com", type: "customer" }]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(upsertContactIdentity).toHaveBeenCalledTimes(1);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+  });
+
+  it("refuses an over-long E.164 row phone (item 7, shared normalizer 15-digit max)", async () => {
+    // 16 digits: the old local normalizer accepted any +-prefixed run of
+    // 7+ digits and would have held this row on the email match; the
+    // shared normalizeE164 refuses it, so the row enqueues as before.
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "+1234567890123456", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+    expect(recordImportedPhoneMismatch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a bare 7-digit row phone (item 7, shared normalizer)", async () => {
+    const db = scriptedContactsDb((pattern) =>
+      pattern.includes("jane@example.com")
+        ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
+        : []
+    );
+    const rows = [{ full_name: "Jane", phone: "5551234", email: "jane@example.com" }];
+    const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
+    expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
+    expect(upsertContactIdentity).not.toHaveBeenCalled();
+    expect(recordImportedPhoneMismatch).not.toHaveBeenCalled();
   });
 
   it("enqueues normally when the mismatch lookup cannot run (fail-open)", async () => {
