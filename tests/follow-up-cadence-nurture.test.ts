@@ -1194,7 +1194,43 @@ describe("classifyCadenceReply", () => {
     // bare number after cleanup).
     ["No me escribas despues de las 8 de la manana", "other"],
     ["No me escribas despues de las 8 y media", "other"],
-    ["Stop texting me, call after 5:30", "other"]
+    ["Stop texting me, call after 5:30", "other"],
+    // Round 14, item 1: a refusal limited to a time is a time
+    // window, so it pauses. The sign-off is detected as a phrase
+    // before the clock-time guard (see isClockTimeAfter), so every
+    // goodbye spelling pauses: "thanks for everything", "thank you",
+    // "gracias", "thanks so much", and the matrix sign-offs
+    // "gracias por todo" and "bye" / "goodbye" / "adios".
+    ["Please don't text me after 5, thanks for everything", "other"],
+    ["Please don't text me after 5, thank you", "other"],
+    ["Please don't text me after 5, gracias", "other"],
+    ["Please don't text me after 5, thanks so much", "other"],
+    ["Please don't text me after 5, bye", "other"],
+    ["Please don't text me after 5, goodbye", "other"],
+    ["Please don't text me after 5, adios", "other"],
+    ["No me escribas despues de las 8, gracias por todo", "other"],
+    ["Thanks for everything, maybe in March", "other"],
+    // Round 14, item 2: a leading greeting and please / por favor
+    // are stripped before the leading never / nunca check in
+    // hasRedirectWidener, so the negator of the verb does not widen.
+    // Without a time clause the refusal still ends the series, and
+    // "again" still widens.
+    ["Please never text me after 8pm", "other"],
+    ["Por favor nunca me llamen antes de las 9", "other"],
+    ["Hi please never text me after 8pm", "other"],
+    ["Please never text me", "not_interested"],
+    ["Please never text me again", "not_interested"],
+    // Round 14, item 3: "bye", "goodbye" and "adios" are polite
+    // sign-offs. Choosing another agent ends the series.
+    ["No more texts, thanks for everything, bye", "not_interested"],
+    ["No more texts, bye", "not_interested"],
+    ["Thanks for everything, we're going with another agent", "not_interested"],
+    ["We went with another agent", "not_interested"],
+    // Round 14, item 4: STOP and bare "never text me" stay opt-outs.
+    // HELP is not a classifyCadenceReply case: the worker handles
+    // STOP/HELP/START keywords on its own path.
+    ["STOP", "not_interested"],
+    ["never text me", "not_interested"]
   ];
 
   it.each(CORPUS)("reads %p as %p", (text, expected) => {
@@ -1210,10 +1246,10 @@ describe("classifyCadenceReply time-redirect matrix", () => {
   // the refusal is one the classifier recognizes: a negator and a
   // verb from different languages ("nunca text me", "don't escribas")
   // carry no opt-out cue, so those cells are undecided and counted,
-  // not asserted. A sign-off combined with a plain clock time is
-  // also undecided: the redirect fires, but whether the sign-off
-  // should override it is a product decision, not a guess, so those
-  // cells are counted, not asserted.
+  // not asserted. Round 14 decides the sign-off cells too: a refusal
+  // limited to a time is a contact time window, so a plain clock time
+  // plus a goodbye still pauses (see isClockTimeAfter), and all 406
+  // sign-off cells are asserted as pauses.
   const SPANISH_NEGATORS = ["no", "nunca", "jamas", "ya no"];
   const SPANISH_VERBS = ["escribas", "escriban", "llames", "llamen", "contactes"];
   const ENGLISH_NEGATORS = ["don't", "never", "stop"];
@@ -1269,7 +1305,6 @@ describe("classifyCadenceReply time-redirect matrix", () => {
     let total = 0;
     let decided = 0;
     let noOptOutCue = 0;
-    let signOffWithPlainTime = 0;
     for (const negator of NEGATORS) {
       for (const verb of VERBS) {
         const base = refusalText(negator, verb);
@@ -1288,13 +1323,12 @@ describe("classifyCadenceReply time-redirect matrix", () => {
               if (time.text) text += `, ${time.text}`;
               if (widener.placement === "end" && widener.text) text += ` ${widener.text}`;
               if (signOff) text += signOff;
-              let expected: "not_interested" | "other" | null;
+              let expected: "not_interested" | "other";
               if (widener.kind === "widener" || time.kind === "count" || time.kind === "none") {
                 expected = "not_interested";
-              } else if (signOff) {
-                signOffWithPlainTime++;
-                continue;
               } else {
+                // Round 14: a plain clock time pauses, with or without
+                // a goodbye after it.
                 expected = "other";
               }
               decided++;
@@ -1311,9 +1345,8 @@ describe("classifyCadenceReply time-redirect matrix", () => {
     // rule fails loudly instead of shrinking the matrix: 7 negators
     // x 8 verbs x 12 time clauses x 6 wideners x 3 sign-offs.
     expect(total).toBe(12096);
-    expect(decided).toBe(5858);
+    expect(decided).toBe(6264);
     expect(noOptOutCue).toBe(5832);
-    expect(signOffWithPlainTime).toBe(406);
     expect(failures).toEqual([]);
   });
 });

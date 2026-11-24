@@ -1086,6 +1086,10 @@ const OPT_OUT_PATTERNS: readonly RegExp[] = [
   // An imperative followed by never is a refusal, not a redirect:
   // "llamame nunca" means never call me.
   /\b(llamame|escribeme|mandame) (nunca|jamas|never)\b/g,
+  // Choosing another agent ends the series: "Thanks for
+  // everything, we're going with another agent" is a refusal, not a
+  // deferral, in any tense ("go", "going", "went", "gone").
+  /\b(go|going|went|gone) with another (agent|realtor|broker)\b/g,
   /\btake me off (your|this|the) list\b/g,
   /\bleave me alone\b/g,
   /\bno me contacte[ns]?\b/g,
@@ -1167,10 +1171,11 @@ function isOnlyPoliteWords(rest: string): boolean {
   // "por favor" is a polite word too ("no mas mensajes por favor"),
   // and so is "gracias" ("no mas textos gracias"), and "bendiciones"
   // is a closing blessing ("no mas mensajes gracias por todo,
-  // bendiciones"). The longer phrases come first so the alternation
-  // prefers them over their prefixes ("thanks", "thank you",
-  // "gracias").
-  return /^(?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones)(?: (?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones))*$/.test(trimmed);
+  // bendiciones"). "bye", "goodbye" and "adios" are sign-offs too
+  // ("No more texts, thanks for everything, bye"). The longer
+  // phrases come first so the alternation prefers them over their
+  // prefixes ("thanks", "thank you", "gracias").
+  return /^(?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones|bye|goodbye|adios)(?: (?:please|pls|thanks for everything|thank you for everything|thanks|thank you|ok|now|already|it|por favor|gracias por todo|gracias|bendiciones|bye|goodbye|adios))*$/.test(trimmed);
 }
 
 /**
@@ -1356,13 +1361,29 @@ const COUNT_NOUNS_AFTER_TIME = new Set([
 ]);
 
 /**
+ * Polite sign-off phrases that can follow a clock-time number: the
+ * number still names a time ("after 5, thanks for everything",
+ * "after 5, gracias por todo", "after 5, bye"). Detected as a phrase
+ * before the word check in isClockTimeAfter, not through the
+ * NON_NOUN_AFTER_TIME list, so a goodbye spelling never has to be a
+ * follow word. The same phrases are polite words in
+ * isOnlyPoliteWords; the longer phrases come first so the
+ * alternation prefers them over their prefixes ("thanks" in
+ * "thanks for everything", "thank you" in "thank you for
+ * everything"). Each phrase must end the text or be followed by a
+ * space, so "thanksgiving" never reads as a sign-off.
+ */
+const CLOCK_TIME_SIGN_OFF =
+  /^(?:thanks for everything|thank you for everything|gracias por todo|thanks so much|thank you|thanks|gracias|goodbye|bye|adios)(?: |$)/;
+
+/**
  * True when the text after a clock-time number is a clock-time
  * continuation, so the number names a time. One guard, shared by
  * the English after/before gate and the Spanish antes/despues
  * gates. A number counts as a clock time only when it is at the
  * end, or followed by am/pm, "o clock", "de la manana/tarde/noche",
- * "y media", ":MM", or a non-noun word; never when a count noun
- * follows. ":MM" reads as a bare number here because the cleanup
+ * "y media", ":MM", a non-noun word, or a polite sign-off; never
+ * when a count noun follows. ":MM" reads as a bare number here because the cleanup
  * strips the colon ("after 5:30" cleans to "after 5 30"), so a
  * number after the number is the minutes.
  */
@@ -1372,6 +1393,11 @@ function isClockTimeAfter(after: string): boolean {
   if (/^ ?o'? ?clock\b/.test(after)) return true;
   const trimmed = after.trim();
   if (!trimmed) return true;
+  // A polite sign-off after the number is a clock-time continuation,
+  // not a count noun: a refusal limited to a time is a contact time
+  // window, so "after 5, thank you" and "despues de las 8, gracias
+  // por todo" still pause.
+  if (CLOCK_TIME_SIGN_OFF.test(trimmed)) return true;
   const words = trimmed.split(" ");
   // "de la manana/tarde/noche" and "y media" are clock
   // continuations: "despues de las 8 de la manana", "las 8 y media".
@@ -1429,7 +1455,17 @@ function hasClockTimeRedirect(cleaned: string, pattern: RegExp): boolean {
  * one function; there are no per-pattern exceptions.
  */
 function hasRedirectWidener(cleaned: string): boolean {
-  const withoutLeadingNegator = cleaned.replace(/^(nunca|jamas|never)(?! mas)\b ?/, "");
+  // A leading greeting and "please" / "por favor" are softeners, not
+  // part of the refusal: "Please never text me after 8pm" and "Por
+  // favor nunca me llamen antes de las 9" use "never" / "nunca" as
+  // the negator of the verb, so they are stripped with the leading
+  // negator below and do not widen. The greeting list matches the
+  // one classifyCadenceReply strips.
+  const withoutLeadingSoftener = cleaned.replace(
+    /^(?:(?:hi|hello|hey|hola|good morning|good afternoon|good evening|buenos dias|buenas tardes|buenas noches) )?(?:please |por favor )?/,
+    ""
+  );
+  const withoutLeadingNegator = withoutLeadingSoftener.replace(/^(nunca|jamas|never)(?! mas)\b ?/, "");
   return /\b(ever|any( other)? day|anytime|at all|forever|again|nunca mas|jamas mas|para siempre|ni hasta|ni nunca|ni jamas|nunca|jamas|never)\b/.test(withoutLeadingNegator);
 }
 
