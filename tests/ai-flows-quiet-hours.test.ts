@@ -516,16 +516,43 @@ describe("calendarReminderHoldDecision", () => {
     ).toEqual({ action: "skip", reason: "today_on_another_day" });
   });
 
-  it("fails closed on a today line when the zone cannot be dated", () => {
-    expect(
-      calendarReminderHoldDecision({
-        nowMs: nightBefore,
-        heldSendMs: nineAm,
-        eventStartMs: event10am,
-        timeZone: "Not/AZone",
-        body: TODAY_BODY
-      })
-    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  it("defers a today line when the zone cannot be dated: a missing zone cannot prove the day", () => {
+    // JeRS: the hold path treated a failed day comparison as a different
+    // day, so a today reminder was dropped instead of deferred when the
+    // zone was empty. The send path already refuses to skip when the zone
+    // is missing; the hold path now does the same.
+    for (const zone of ["", "Not/AZone"]) {
+      // Held send still lands before the event: hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event10am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+      // Held send is at or after the event: send now, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event8am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "send_now" });
+      // Event already started: keep the ordinary hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: et(17, 23),
+          heldSendMs: et(18, 9),
+          eventStartMs: et(17, 14),
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+    }
   });
 });
 

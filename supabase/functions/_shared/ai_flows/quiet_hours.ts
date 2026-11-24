@@ -485,7 +485,10 @@ export type CalendarReminderHold =
  * now if the event has not started. A body that says "today" is skipped
  * when the send would land on a different local day than the event.
  * A follow-up whose event has already started keeps its ordinary hold,
- * except that same "today" day rule.
+ * except that same "today" day rule. A missing or unreadable zone cannot
+ * prove the day (sameLocalDay is false for it), so the day rule never
+ * skips there: the reminder is deferred, not dropped, mirroring
+ * calendarReminderSendDecision.
  */
 export function calendarReminderHoldDecision(input: {
   nowMs: number;
@@ -497,19 +500,22 @@ export function calendarReminderHoldDecision(input: {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { action: "hold" };
   const saysToday = todayUpcoming(input.body);
+  const zone = (input.timeZone ?? "").trim();
+  const dayKnown = zone !== "" && zonedCalendarDate(input.nowMs, zone) !== null;
+  const wrongDay = (ms: number) => saysToday && dayKnown && !sameLocalDay(ms, start, zone);
   if (input.nowMs >= start) {
-    if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+    if (wrongDay(input.heldSendMs)) {
       return { action: "skip", reason: "today_on_another_day" };
     }
     return { action: "hold" };
   }
   if (input.heldSendMs >= start) {
-    if (saysToday && !sameLocalDay(input.nowMs, start, input.timeZone)) {
+    if (wrongDay(input.nowMs)) {
       return { action: "skip", reason: "today_on_another_day" };
     }
     return { action: "send_now" };
   }
-  if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+  if (wrongDay(input.heldSendMs)) {
     return { action: "skip", reason: "today_on_another_day" };
   }
   return { action: "hold" };
