@@ -1,5 +1,5 @@
 /**
- * Pure-function tests for `isChatOverCap` (OverCapBehaviorCard).
+ * Pure-function tests for `isChatOverCap` (src/lib/plans/over-cap.ts, used by OverCapBehaviorCard).
  *
  * The full card requires React + DOM and is exercised end-to-end by
  * Playwright; here we lock down the over-cap derivation from the allowance
@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { isChatOverCap } from "@/components/dashboard/OverCapBehaviorCard";
+import { isChatOverCap } from "@/lib/plans/over-cap";
 import type { AllowanceSnapshot } from "@/lib/plans/allowance-snapshot";
 
 function snapshot(overrides: Partial<AllowanceSnapshot> = {}): AllowanceSnapshot {
