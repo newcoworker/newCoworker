@@ -202,24 +202,6 @@ export async function recordImportedPhoneMismatch(
 }
 
 /**
- * Fold an email-keyed contact into the contact that already owns a phone.
- * Thin wrapper over promote_email_contact_to_phone (the same promote path
- * the email fold uses): the phone row keeps tags, memories, counts, and
- * STOP, then the email-keyed row is deleted after its links are re-pointed.
- * Returns the surviving row, or null when the email-keyed contact is
- * already gone (a concurrent cleanup or import folded it first). Any other
- * database error is thrown with the server message.
- */
-export async function foldEmailKeyedContactIntoPhone(
-  db: SupabaseClient,
-  businessId: string,
-  emailKey: string,
-  phone: string
-): Promise<{ id: string; row: Record<string, unknown> } | null> {
-  return promoteEmailKeyedContact(db, businessId, emailKey, phone);
-}
-
-/**
  * Resolve one imported row to a contact and apply it. Throws on database
  * errors (message preserved for the caller's per-row error report).
  */

@@ -33,8 +33,6 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const E164 = /^\+[1-9]\d{6,15}$/;
 
-export type PhoneMismatchAction = "use" | "alias" | "dismiss";
-
 export type MismatchRefusalReason =
   | "opted_out"
   | "do_not_contact"
@@ -56,7 +54,7 @@ export class MismatchRefusedError extends Error {
   }
 }
 
-export type MismatchContact = {
+type MismatchContact = {
   id: string;
   customer_e164: string;
   imported_phone_mismatches: string[];

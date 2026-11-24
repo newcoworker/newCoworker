@@ -38,7 +38,33 @@ import { loadEnv } from "../../debug/_shared.ts";
 loadEnv();
 
 const { createSupabaseServiceClient } = await import("../../src/lib/supabase/server.ts");
-const { foldEmailKeyedContactIntoPhone } = await import("../../src/lib/contacts/identity.ts");
+
+/**
+ * Fold an email-keyed placeholder into the phone-keyed contact that already
+ * owns the number (same promote_email_contact_to_phone RPC the identity
+ * email fold uses). Local to this oneshot: no production caller needs it.
+ * Returns the surviving row, or null when the email key is already gone.
+ */
+async function foldEmailKeyedContactIntoPhone(
+  db: Awaited<ReturnType<typeof createSupabaseServiceClient>>,
+  businessId: string,
+  emailKey: string,
+  phone: string
+): Promise<{ id: string; row: Record<string, unknown> } | null> {
+  const { data, error } = await db.rpc("promote_email_contact_to_phone", {
+    p_business_id: businessId,
+    p_email_key: emailKey,
+    p_phone: phone
+  });
+  if (error) {
+    if (error.message.includes("not found")) return null;
+    throw new Error(error.message);
+  }
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  const id = typeof row?.id === "string" ? row.id : "";
+  if (!row || !id) throw new Error("promote_email_contact_to_phone returned no contact");
+  return { id, row };
+}
 import type {
   CleanupContactRow,
   FoldResult
