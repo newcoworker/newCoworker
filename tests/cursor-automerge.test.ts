@@ -840,6 +840,47 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toBe("");
   });
 
+  // A check run can report status in_progress with a terminal conclusion
+  // and a completed_at after it finished (#2321: Dependency Audit stayed
+  // in_progress with conclusion success and completed_at 01:18:26Z, and
+  // that stale status blocked the auto-merge). That shape counts as
+  // complete and must not block the merge.
+  it("merges when a check reports in_progress with a terminal conclusion and a completed_at", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 87);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        { name: "lupe", status: "completed", conclusion: "success" },
+        { name: "Dependency Audit", status: "in_progress", conclusion: "success", completed_at: "2026-11-23T18:18:26Z" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).not.toMatch(/still has checks running/);
+    expect(res.merges).toMatch(/pr merge 87 /);
+  });
+
+  // Guard: a check with no completed_at and no conclusion is genuinely
+  // still running and still blocks.
+  it("still blocks when a check has no completed_at and no conclusion", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 88);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        { name: "lupe", status: "completed", conclusion: "success" },
+        { name: "Dependency Audit", status: "in_progress", conclusion: null }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/still has checks running/);
+    expect(res.merges).toBe("");
+  });
+
   it("does not treat label-dependabot / auto-merge / cursor-auto-merge skips as blockers", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 18);

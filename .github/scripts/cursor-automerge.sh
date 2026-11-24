@@ -554,7 +554,7 @@ gate_reasons() {
   # on BLOCKED too. The lupe and sticky gates still apply first, so a
   # rerun never fires for a PR whose review has not passed on this head.
   checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
-    --jq '.check_runs[] | {name, status, conclusion, id, started_at, details_url}')
+    --jq '.check_runs[] | {name, status, conclusion, id, started_at, details_url, completed_at}')
 
   # Collapse to the latest run per check name: the most recently started
   # (a run that has not started yet sorts last), including runs still
@@ -575,7 +575,14 @@ gate_reasons() {
     return 0
   fi
 
-  incomplete=$(printf '%s' "$filtered" | jq -s -r '.[] | select(.status != "completed") | .name')
+  # A check counts as complete when it finished, or when GitHub recorded
+  # a completion time and a terminal conclusion even though the status
+  # field still says in_progress: the Dependency Audit run for #2321
+  # stayed in_progress with conclusion success and a completed_at after
+  # it finished, and that stale status blocked an auto-merge with "still
+  # has checks running". A check with no completed_at and no conclusion
+  # is genuinely still running and still blocks.
+  incomplete=$(printf '%s' "$filtered" | jq -s -r '.[] | select(.status != "completed" and (.completed_at == null or .conclusion == null)) | .name')
   if [ -n "$incomplete" ]; then
     echo "PR #$pr still has checks running"
     return 0
@@ -586,7 +593,7 @@ gate_reasons() {
   lupe=$(printf '%s' "$filtered" | jq -s -c --arg n "$LUPE_CHECK" \
     '.[] | select(.name == $n)')
   lupe_ok=$(printf '%s' "$lupe" | jq -s -r \
-    '.[] | select(.status == "completed" and .conclusion == "success") | .name')
+    '.[] | select((.status == "completed" or (.completed_at != null and .conclusion != null)) and .conclusion == "success") | .name')
   # Loupe SUCCESS is required. Bugbot SUCCESS is not a substitute, so a
   # no-op skip that exits 0 without calling the model cannot ride through
   # on a Bugbot pass. A non-success Bugbot must not fail the generic
