@@ -151,6 +151,7 @@ function runScript(
       STUB_DIR: dir,
       GH_TOKEN: "test-token",
       REPO,
+      DEFAULT_BRANCH: "main",
       ...env
     }
   });
@@ -288,7 +289,7 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("dispatches lupe.yml on the PR branch", () => {
+  it("dispatches lupe.yml on the default branch", () => {
     const sb = makeSandbox();
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -297,12 +298,15 @@ describe("lupe-bugbot-wake.sh", () => {
     });
     expect(res.status).toBe(0);
     expect(res.workflows).toMatch(/workflow run lupe.yml/);
-    expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
+    // The review definition always comes from main: dispatching on the PR
+    // branch would let a PR that edits lupe.yml change its own review.
+    expect(res.workflows).toMatch(/--ref main/);
+    expect(res.workflows).not.toMatch(/--ref cursor\/example-a8f4/);
     expect(res.workflows).toMatch(/pr_number=44/);
     // -f would POST the contents lookup, and that endpoint 404s even when
     // the file is on the branch. The ref has to ride the query string.
     expect(res.log).toMatch(
-      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=cursor\/example-a8f4\t--jq\t\.path/
+      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=main\t--jq\t\.path/
     );
   });
 
@@ -312,7 +316,8 @@ describe("lupe-bugbot-wake.sh", () => {
     writeJson(sb.dir, "pr.json", { headRefName: "cursor/from-sha-a8f4" });
     const res = runScript(WAKE, sb.dir, sb.bin, { HEAD_SHA: SHA, PR_NUMBER: "null", HEAD_BRANCH: "null" });
     expect(res.status).toBe(0);
-    expect(res.workflows).toMatch(/--ref cursor\/from-sha-a8f4/);
+    expect(res.workflows).toMatch(/--ref main/);
+    expect(res.workflows).not.toMatch(/--ref cursor\/from-sha-a8f4/);
     expect(res.workflows).toMatch(/pr_number=45/);
   });
 
@@ -463,7 +468,7 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("fails when the PR branch does not contain lupe.yml", () => {
+  it("fails when lupe.yml is not on the default branch", () => {
     const sb = makeSandbox();
     writeFileSync(join(sb.dir, "contents-missing"), "1");
     const res = runScript(WAKE, sb.dir, sb.bin, {
@@ -472,13 +477,13 @@ describe("lupe-bugbot-wake.sh", () => {
       HEAD_BRANCH: "cursor/old-a8f4"
     });
     expect(res.status).toBe(1);
-    expect(res.stderr).toMatch(/not on cursor\/old-a8f4/);
+    expect(res.stderr).toMatch(/not on main/);
     expect(res.workflows).toBe("");
   });
 });
 
 describe("Loupe workflow pins", () => {
-  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, and the pull_request versus dispatch settings", () => {
+  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, and the pull_request_target versus dispatch settings", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
@@ -510,7 +515,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).not.toContain("uses: newcoworker/lupe");
     expect(workflow).not.toContain("AUTHORIZATION");
     expect(workflow).toContain("INPUT_PROVIDER=anthropic");
-    // pull_request falls through to chill, thorough false, and $2.
+    // pull_request_target falls through to chill, thorough false, and $2.
     // workflow_dispatch uses the inputs. max_cost defaults to 10.
     expect(workflow).toContain(
       "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
@@ -525,12 +530,23 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
-    // Dispatch resolves the target PR head. pull_request keeps the event SHA
-    // so the stale-head guard still skips a moved head.
+    // Dispatch resolves the target PR head. pull_request_target keeps the
+    // event SHA so the stale-head guard still skips a moved head.
     expect(workflow).toContain('sha="$PR_HEAD"');
     expect(workflow).toContain('gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha');
-    expect(workflow).toContain("ref: ${{ steps.target.outputs.sha }}");
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    // The review definition always comes from main: the trigger is
+    // pull_request_target, the checkout is the default branch, and the
+    // Action runs tool-less with the explicit opt-in. No step checks out
+    // the PR head, so PR code never runs with the token and model key.
+    expect(workflow).toMatch(
+      /^  pull_request_target:\n    types: \[opened, synchronize, reopened, ready_for_review\]/m
+    );
+    expect(workflow).not.toMatch(/^  pull_request:\n/m);
+    expect(workflow).toContain("ref: ${{ github.event.repository.default_branch }}");
+    expect(workflow).not.toContain("ref: ${{ steps.target.outputs.sha }}");
+    expect(workflow).toContain('"INPUT_ALLOW-UNTRUSTED-CHECKOUT=true"');
+    expect(workflow).toContain("github.event_name == 'pull_request_target'");
     expect(workflow).not.toContain("|| github.sha");
     // The node process must inherit the temp event. uses: does not.
     expect(workflow).toContain('export GITHUB_EVENT_PATH="$event_file"');
@@ -570,6 +586,9 @@ describe("Loupe workflow pins", () => {
     expect(wake).toContain("github.event.check_run.conclusion != 'success'");
     expect(wake).toContain("name: lupe-bugbot-wake");
     expect(wake).toContain("statuses: read");
+    // The wake dispatches the review from the default branch, never the PR
+    // branch, so a PR that edits lupe.yml cannot change its own review.
+    expect(wake).toContain("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}");
     expect(wakeScript).toContain('context == "loupe-reviewed"');
     expect(wakeScript).not.toContain("Loupe review");
     expect(workflow).toContain("head.repo.full_name != github.repository");
@@ -587,5 +606,21 @@ describe("Loupe workflow pins", () => {
     }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
+  });
+
+  it("never checks out the pull request head", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    // Every checkout in the review workflow must pin the default branch.
+    // A checkout of the PR head would hand PR code a writable token and
+    // the model key, which is the hole pull_request_target exists to close.
+    const checkouts = workflow.split("uses: actions/checkout@v7").slice(1);
+    expect(checkouts.length).toBeGreaterThan(0);
+    for (const block of checkouts) {
+      const stanza = block.split("\n").slice(0, 12).join("\n");
+      expect(stanza).toContain("github.event.repository.default_branch");
+      expect(stanza).not.toContain("steps.target.outputs.sha");
+      expect(stanza).not.toContain("pull_request.head.sha");
+    }
+    expect(workflow).not.toContain("ref: ${{ steps.target.outputs.sha }}");
   });
 });

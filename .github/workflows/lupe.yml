@@ -4,24 +4,34 @@ name: lupe
 # skip this job and does not short-circuit the model call. Bugbot passing
 # is not a substitute for this review.
 #
+# The trigger is pull_request_target, so the definition that runs is always
+# main's: a same-repo PR that edits this file or the gate script cannot
+# change how its own review runs, and the review still produces a
+# github-actions[bot] sticky. The checkout is the default branch, never the
+# PR head: pull_request_target runs with a writable token and the model key,
+# so PR code in the checkout would be an RCE/secret-exfil vector. The diff
+# itself comes from the GitHub API (the Action's listDiff), not the
+# checkout, and the Action runs tool-less with the explicit
+# allow-untrusted-checkout opt-in below.
+#
 # check_run is NOT a trigger here. A check_run workflow that also contained
 # this job would skip "lupe" on every unrelated check and the checks API
 # (filter=latest) would erase a real review. Late Bugbot non-success is
-# handled by lupe-bugbot-wake.yml, which dispatches this workflow on the PR
-# branch. workflow_dispatch is that dispatch entry. Both load this file from
-# the ref that is running, which for pull_request is the PR head.
-# workflow_dispatch may set profile (chill or assertive), thorough (true
-# or false), and max_cost (USD, default 10). pull_request stays chill,
-# thorough false, and the two dollar cap, except PR 2206. That diff
-# projects over 2 dollars after the first chunk, and a second dispatched
-# run leaves a cancelled lupe check that blocks auto-merge. Remove the
-# 2206 clause after that pull request merges.
+# handled by lupe-bugbot-wake.yml, which dispatches this workflow on the
+# default branch. workflow_dispatch is that dispatch entry. Both load this
+# file from the ref that is running, which for pull_request_target is the
+# default branch. workflow_dispatch may set profile (chill or assertive),
+# thorough (true or false), and max_cost (USD, default 10).
+# pull_request_target stays chill, thorough false, and the two dollar cap,
+# except PR 2206. That diff projects over 2 dollars after the first chunk,
+# and a second dispatched run leaves a cancelled lupe check that blocks
+# auto-merge. Remove the 2206 clause after that pull request merges.
 # v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
-# cap. The pull_request cap stays 2. Dispatch still uses max_cost
+# cap. The pull_request_target cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run checks out the target PR head from the API. The ref that
 # contains this file is not that head, and the gate skips when SHA is not
-# the live PR head. pull_request still passes the event head SHA.
+# the live PR head. pull_request_target still passes the event head SHA.
 # workflow_dispatch builds a temp event and exports GITHUB_EVENT_PATH in
 # the same shell that starts node apps/action/dist/index.js. A later uses:
 # step does not see that path. Fetch the public Loupe repo with no auth
@@ -37,7 +47,7 @@ name: lupe
 # repeats the check for workflow_dispatch, which has no pull_request actor.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -81,15 +91,16 @@ jobs:
     # pull request is reviewed, including when Bugbot has already succeeded.
     timeout-minutes: 30
     steps:
-      # Fork pull_request runs cannot read ANTHROPIC_API_KEY. Decide that from
-      # the event GitHub signed, not from a script in the checked-out tree:
-      # the checkout is the fork, and a script there could force a review.
-      # Exit success (do not skip the job) so the e2e gate does not treat a
-      # skipped lupe check as a hard failure.
+      # pull_request_target runs with secrets even for fork pull requests,
+      # so the fork check is a skip decision, not a secret-availability
+      # one: a fork must not spend the model budget or post review threads.
+      # Decide that from the event GitHub signed, not from a script in the
+      # checked-out tree. Exit success (do not skip the job) so the e2e
+      # gate does not treat a skipped lupe check as a hard failure.
       - name: Note a fork pull request
         id: fork
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name == 'pull_request_target' &&
           github.event.pull_request.head.repo.full_name != github.repository
         run: echo "skip=true" >> "$GITHUB_OUTPUT"
 
@@ -99,7 +110,7 @@ jobs:
       - name: Note a Dependabot pull request
         id: dependabot
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name == 'pull_request_target' &&
           (github.actor == 'dependabot[bot]' ||
            github.event.pull_request.user.login == 'dependabot[bot]' ||
            startsWith(github.event.pull_request.head.ref, 'dependabot/'))
@@ -107,8 +118,8 @@ jobs:
 
       # workflow_dispatch's github.sha is the ref that contains this file, not
       # the pull request we were asked to review. Fetch that PR's head and
-      # use it for checkout, the stale-head guard, and loupe-reviewed.
-      # pull_request keeps the event head SHA, so a moved head still skips.
+      # use it for the stale-head guard and loupe-reviewed.
+      # pull_request_target keeps the event head SHA, so a moved head still skips.
       - name: Resolve the pull request head
         id: target
         if: >-
@@ -123,7 +134,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
             sha="$PR_HEAD"
           else
             sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)
@@ -134,14 +145,19 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout PR head
+      # Never check out the PR head: pull_request_target runs with a writable
+      # token and the model key, so PR code in the checkout would be an
+      # RCE/secret-exfil vector. The definition (this file, the gate script,
+      # .lupe.yaml) comes from the default branch. The diff itself comes
+      # from the GitHub API, not the checkout, and the Action runs tool-less.
+      - name: Checkout the review definition from the default branch
         if: >-
           success() &&
           steps.fork.outputs.skip != 'true' &&
           steps.dependabot.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.target.outputs.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Decide whether Loupe reviews
@@ -173,8 +189,11 @@ jobs:
 
       # Same shell exports GITHUB_EVENT_PATH and starts node. A uses: step
       # does not see a path set earlier. Loupe is public: fetch with no
-      # Authorization header. pull_request stays chill / thorough false / $2.
-      # Dispatch passes the inputs. thorough must be the string true.
+      # Authorization header. pull_request_target stays chill / thorough
+      # false / $2. Dispatch passes the inputs. thorough must be the string
+      # true. The Action refuses pull_request_target without the opt-in
+      # below; it is safe here because no step checks out PR code, and the
+      # review runs tool-less (the diff comes from the GitHub API).
       - name: Loupe review
         id: loupe
         if: >-
@@ -238,6 +257,7 @@ jobs:
             "INPUT_THOROUGH=${LUPE_THOROUGH}" \
             "INPUT_MAX-COST-USD=${LUPE_MAX_COST}" \
             "INPUT_SKIP-DRAFT=true" \
+            "INPUT_ALLOW-UNTRUSTED-CHECKOUT=true" \
             "INPUT_FAIL-ON-SEVERITY=none" \
             "INPUT_MODELS=${models}" \
             node "$dest/apps/action/dist/index.js"
