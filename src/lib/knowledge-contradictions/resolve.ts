@@ -469,14 +469,19 @@ async function rewriteMemoryFactLocation(
   );
   if (already) {
     // A retry after a partial confirm: the fact already says the
-    // confirmed value.
+    // confirmed value. Record it as unchanged, with no undo entry:
+    // a "rewritten" record with before set to the excerpt would hand
+    // the undo an invented "before" value and rewrite the fact back
+    // to a value it never held. Revert only touches "rewritten"
+    // edits, so "unchanged" is never restored.
     return [
       {
         location: location.location,
         source: location.source,
-        before: location.excerpt,
+        before: confirmedValue,
         after: confirmedValue,
-        status: "rewritten",
+        status: "unchanged",
+        reason: "This fact already holds the confirmed value, so there was nothing to rewrite.",
         ref: location.ref
       }
     ];
@@ -561,12 +566,16 @@ function summarizeEdits(edits: ConflictEditRecord[]): string {
     (edit) => edit.status === "skipped" && edit.ref.kind !== "outbound"
   ).length;
   const failed = edits.filter((edit) => edit.status === "failed").length;
+  const unchanged = edits.filter((edit) => edit.status === "unchanged").length;
   const parts = [`${rewritten} location${rewritten === 1 ? "" : "s"} updated`];
   if (skippedOutbound > 0) {
     parts.push(`${skippedOutbound} already-sent message${skippedOutbound === 1 ? "" : "s"} left as history`);
   }
   if (skippedGone > 0) {
     parts.push(`${skippedGone} location${skippedGone === 1 ? "" : "s"} had nothing left to rewrite`);
+  }
+  if (unchanged > 0) {
+    parts.push(`${unchanged} location${unchanged === 1 ? "" : "s"} already held the confirmed value`);
   }
   if (failed > 0) parts.push(`${failed} location${failed === 1 ? "" : "s"} could not be updated`);
   return parts.join(", ");

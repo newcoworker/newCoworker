@@ -28,7 +28,7 @@ export type ConflictEditRecord = {
   source: string;
   before: string;
   after: string;
-  status: "rewritten" | "skipped" | "failed";
+  status: "rewritten" | "skipped" | "failed" | "unchanged";
   reason?: string;
   /** Write-back address, so the undo can find the same spot again. */
   ref: ConflictLocationRef;

@@ -395,6 +395,109 @@ describe("knowledge-contradiction resolve", () => {
     });
   });
 
+  it("records memory facts that already hold the confirmed value as unchanged, with no undo entry", async () => {
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            },
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-2",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-2"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $200/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "$200/week",
+        object_entity_id: null
+      },
+      {
+        id: "fact-2",
+        business_id: BIZ,
+        subject_entity_id: "entity-2",
+        predicate: "weekly_price",
+        object_value: "$200/week",
+        object_entity_id: null
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    // Neither fact was rewritten: no graph replace call.
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    // Both memory-fact edits are recorded as unchanged, not rewritten,
+    // and carry no invented undo "before": before and after are the
+    // confirmed value the facts already held.
+    const factEdits = result.edits.filter((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdits).toHaveLength(2);
+    for (const factEdit of factEdits) {
+      expect(factEdit.status).toBe("unchanged");
+      expect(factEdit.before).toBe("$200/week");
+      expect(factEdit.after).toBe("$200/week");
+    }
+    expect(result.message).toBe(
+      "Confirmed $200/week. 0 locations updated, 1 location had nothing left to rewrite, 2 locations already held the confirmed value."
+    );
+    // Undo has nothing to restore for them: the stored resolution holds
+    // no rewritten edits, so reverting leaves the facts untouched.
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    expect(resolution.edits.filter((edit) => edit.status === "rewritten")).toHaveLength(0);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
   it("refuses a memory fact that changed since detection", async () => {
     const factConflict: KnowledgeConflictRow = {
       ...kypConflict(),
