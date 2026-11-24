@@ -87,6 +87,24 @@ describe("findDuplicateEmailGroups", () => {
     expect(groups).toHaveLength(0);
   });
 
+  it("falls back to created_at when updated_at is missing, and still excludes a stale pair", () => {
+    const groups = findDuplicateEmailGroups(
+      [
+        {
+          id: "id-1",
+          business_id: BIZ,
+          customer_e164: "+15550001111",
+          email: "jane@example.com",
+          created_at: "2026-11-01T10:00:00.000Z",
+          updated_at: null
+        },
+        row({ customer_e164: "+16025551234", created_at: "2026-11-02T10:00:00.000Z" })
+      ],
+      SINCE
+    );
+    expect(groups).toHaveLength(0);
+  });
+
   it("includes a pair changed exactly at the --since boundary", () => {
     const groups = findDuplicateEmailGroups(
       [

@@ -230,6 +230,127 @@ describe("applyMismatchNumber", () => {
     );
     expect(log.flatMap((t) => t.calls).some((c) => c.name === "delete")).toBe(true);
   });
+
+  it("refuses a non-E.164 number before any read", async () => {
+    const { db, log } = makeDb([]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, "not-a-phone")).rejects.toThrow(
+      /Not an E\.164 phone number/
+    );
+    expect(log).toEqual([]);
+  });
+
+  it("throws when the contact load itself errors", async () => {
+    const { db } = makeDb([{ data: null, error: { message: "load down" } }]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /loadMismatchContact: load down/
+    );
+  });
+
+  it("throws not_found when the load returns no row", async () => {
+    const { db } = makeDb([{ data: null, error: null }]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "not_found"
+    });
+  });
+
+  it("throws not_found when the loaded row has no string id", async () => {
+    const { db } = makeDb([
+      { data: { customer_e164: ESTABLISHED, imported_phone_mismatches: [IMPORTED] }, error: null }
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "not_found"
+    });
+  });
+
+  it("falls back to the passed key for a non-string customer_e164, and to empty lists for non-array columns", async () => {
+    const { db } = makeDb([
+      loadResult({
+        id: "contact-1",
+        customer_e164: 123,
+        imported_phone_mismatches: null,
+        alias_e164s: null
+      })
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "not_pending"
+    });
+  });
+
+  it("throws when the owner check errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: { message: "owner check down" } }
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /applyMismatchNumber: owner check down/
+    );
+  });
+
+  it("throws when carrying the remaining mismatches to the survivor errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
+      { data: null, error: { message: "carry down" } }
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /applyMismatchNumber: carry down/
+    );
+  });
+
+  it("refuses a do-not-contact number with no quote, and performs no rekey", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      {
+        data: [
+          {
+            do_not_contact: true,
+            do_not_contact_at: "2026-11-20T00:00:00Z",
+            do_not_contact_reason: null,
+            do_not_contact_quote: null,
+            do_not_contact_source: "sms",
+            do_not_contact_source_id: null
+          }
+        ],
+        error: null
+      }
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "do_not_contact"
+    });
+    expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
+  });
+
+  it("loads by plain eq when the customer key is an email key", async () => {
+    const { db, log, rpcCalls } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
+      { error: null }
+    ]);
+    const result = await applyMismatchNumber(db, BIZ, "email:jane@example.com", IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    expect(result.remaining).toEqual([OTHER]);
+    // The merge still rekeys from the contact's own number; only the
+    // load used the plain-eq path for the email key.
+    expect(rpcCalls).toContainEqual({
+      fn: "merge_customer_memories",
+      args: { p_business_id: BIZ, p_from_e164: ESTABLISHED, p_into_e164: IMPORTED }
+    });
+    const eq = log
+      .flatMap((t) => t.calls)
+      .find((c) => c.name === "eq" && c.args[0] === "customer_e164");
+    expect(eq?.args).toEqual(["customer_e164", "email:jane@example.com"]);
+  });
 });
 
 describe("addMismatchAsAlias", () => {
@@ -259,6 +380,16 @@ describe("addMismatchAsAlias", () => {
     const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
     expect((update?.args[0] as { alias_e164s: string[] }).alias_e164s).toEqual([IMPORTED]);
   });
+
+  it("throws when the alias update errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      { data: null, error: { message: "alias update down" } }
+    ]);
+    await expect(addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /addMismatchAsAlias: alias update down/
+    );
+  });
 });
 
 describe("dismissMismatchPhone", () => {
@@ -280,6 +411,16 @@ describe("dismissMismatchPhone", () => {
     ).rejects.toMatchObject({ reason: "not_pending" });
     expect(log.flatMap((t) => t.calls).some((c) => c.name === "update")).toBe(false);
   });
+
+  it("throws when the dismiss update errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      { data: null, error: { message: "dismiss down" } }
+    ]);
+    await expect(dismissMismatchPhone(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /dismissMismatchPhone: dismiss down/
+    );
+  });
 });
 
 describe("listContactsWithPhoneMismatches", () => {
@@ -300,6 +441,34 @@ describe("listContactsWithPhoneMismatches", () => {
     ]);
     const neq = log.flatMap((t) => t.calls).find((c) => c.name === "neq");
     expect(neq?.args).toEqual(["imported_phone_mismatches", "{}"]);
+  });
+
+  it("throws when the list query errors", async () => {
+    const { db } = makeDb([{ data: null, error: { message: "list down" } }]);
+    await expect(listContactsWithPhoneMismatches(db, BIZ)).rejects.toThrow(
+      /listContactsWithPhoneMismatches: list down/
+    );
+  });
+
+  it("returns an empty list when no rows come back", async () => {
+    const { db } = makeDb([{ data: null, error: null }]);
+    await expect(listContactsWithPhoneMismatches(db, BIZ)).resolves.toEqual([]);
+  });
+
+  it("falls back to empty strings for non-string row fields, and drops those rows", async () => {
+    const { db } = makeDb([
+      {
+        data: [
+          { customer_e164: 123, display_name: 456, imported_phone_mismatches: [IMPORTED] },
+          { customer_e164: ESTABLISHED, display_name: "Jane Example", imported_phone_mismatches: [IMPORTED] }
+        ],
+        error: null
+      }
+    ]);
+    const rows = await listContactsWithPhoneMismatches(db, BIZ);
+    expect(rows).toEqual([
+      { customerE164: ESTABLISHED, displayName: "Jane Example", mismatches: [IMPORTED] }
+    ]);
   });
 });
 
