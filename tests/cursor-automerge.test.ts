@@ -157,6 +157,26 @@ if [[ "\$endpoint" == *"/status" ]]; then
   exit 0
 fi
 
+if [[ "\$endpoint" == *"/issues/"*"/comments" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/issue-comments.json")"
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/annotations" ]]; then
+  if [ -f "$STUB_DIR/annotations.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/annotations.json")"
+  else
+    apply_jq "[]"
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/rerequest" ]]; then
+  printf '%s\\n' "$*" >> "$STUB_DIR/reruns.txt"
+  printf '%s\\n' '{"id":1,"status":"completed","conclusion":"success"}'
+  exit 0
+fi
+
 if [[ "\$endpoint" == *"/merge-async/"* ]]; then
   n=\$(cat "$STUB_DIR/async-polls" 2>/dev/null || echo 0)
   n=\$((n + 1))
@@ -252,12 +272,29 @@ function seedGreenPr(sb: Sandbox, pr = 1768, view: PrView = {}) {
   writeJson(sb, "commit-pulls.json", [
     { state: "open", number: pr, head: { sha: SHA } }
   ]);
+  seedComments(sb, [lupeSticky(SHA)]);
+}
+
+// A lupe sticky comment as the workflow's bot account writes it: the
+// summary marker plus the lupe-state block carrying lastReviewedSha.
+function lupeSticky(
+  sha: string,
+  author: { login: string; type: string } = { login: "github-actions[bot]", type: "Bot" }
+) {
+  return {
+    user: author,
+    body: `<!-- lupe-summary -->\n\n## Lupe review\n\n<!-- lupe-state: {"version":1,"lastReviewedSha":"${sha}","findingCount":0} -->`
+  };
+}
+
+function seedComments(sb: Sandbox, comments: unknown[]) {
+  writeJson(sb, "issue-comments.json", comments);
 }
 
 function run(
   sb: Sandbox,
   env: Record<string, string> = {}
-): { status: number | null; out: string; merges: string; log: string; workflows: string } {
+): { status: number | null; out: string; merges: string; log: string; workflows: string; reruns: string } {
   const res = spawnSync("bash", [SCRIPT], {
     cwd: sb.dir,
     encoding: "utf8",
@@ -278,12 +315,14 @@ function run(
   const mergesPath = join(sb.dir, "merges.txt");
   const logPath = join(sb.dir, "gh.log");
   const workflowsPath = join(sb.dir, "workflow-runs.txt");
+  const rerunsPath = join(sb.dir, "reruns.txt");
   return {
     status: res.status,
     out: `${res.stdout}${res.stderr}`,
     merges: readFileSyncExists(mergesPath),
     log: readFileSyncExists(logPath),
-    workflows: readFileSyncExists(workflowsPath)
+    workflows: readFileSyncExists(workflowsPath),
+    reruns: readFileSyncExists(rerunsPath)
   };
 }
 
@@ -929,6 +968,229 @@ describe("cursor-automerge.sh", () => {
     expect(res.workflows).toBe("");
   });
 
+  it("merges when an earlier lupe FAILURE is superseded by a later lupe SUCCESS on the same head", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 60);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-11-23T23:10:00Z",
+          created_at: "2026-11-23T23:10:00Z"
+        },
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-11-23T23:13:00Z",
+          created_at: "2026-11-23T23:13:00Z"
+        }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/Squash-merging PR #60/);
+    expect(res.merges).toMatch(/pr merge 60 /);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("refuses when lupe failed and there is no later lupe success", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 61);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-11-23T23:10:00Z",
+          created_at: "2026-11-23T23:10:00Z"
+        }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/no lupe SUCCESS/);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses as pending when a draft skip lupe SUCCESS is followed by a lupe run still queued", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 62);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-11-23T22:48:00Z",
+          created_at: "2026-11-23T22:48:00Z"
+        },
+        {
+          name: "lupe",
+          status: "queued",
+          conclusion: null,
+          started_at: null,
+          created_at: "2026-11-23T23:05:00Z"
+        }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/still has checks running/);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses as pending when a draft skip lupe SUCCESS is followed by a lupe run still in progress", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 63);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-11-23T22:48:00Z",
+          created_at: "2026-11-23T22:48:00Z"
+        },
+        {
+          name: "lupe",
+          status: "in_progress",
+          conclusion: null,
+          started_at: "2026-11-23T23:05:00Z",
+          created_at: "2026-11-23T23:05:00Z"
+        }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/still has checks running/);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses when lupe succeeded but the sticky reviewed a different head", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 64);
+    seedComments(sb, [lupeSticky("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/not a review of this head/);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses when lupe succeeded but there is no bot sticky at all (draft skip)", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 65);
+    seedComments(sb, []);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/not a review of this head/);
+    expect(res.merges).toBe("");
+  });
+
+  it("refuses when only a non-bot comment carries a matching lupe-state marker", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 66);
+    seedComments(sb, [lupeSticky(SHA, { login: "brianlane", type: "User" })]);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/not a review of this head/);
+    expect(res.merges).toBe("");
+  });
+
+  // The e2e thread gate fails Vercel Deploy with the distinct
+  // e2e-gate-thread-block annotation; once the threads resolve, the
+  // auto-merge gate re-requests that job once per head SHA instead of
+  // leaving the PR blocked forever.
+  function gateHeldChecks(sb: Sandbox, vercel: Array<Record<string, unknown>>) {
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success", id: 1, started_at: "2026-11-23T23:00:00Z", created_at: "2026-11-23T23:00:00Z" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success", id: 2, started_at: "2026-11-23T23:00:00Z", created_at: "2026-11-23T23:00:00Z" },
+        { name: "lupe", status: "completed", conclusion: "success", id: 3, started_at: "2026-11-23T23:01:00Z", created_at: "2026-11-23T23:01:00Z" },
+        ...vercel
+      ]
+    });
+  }
+
+  function threadBlockAnnotations(sb: Sandbox) {
+    writeJson(sb, "annotations.json", [
+      { message: "e2e-gate-thread-block: 2 unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help)." }
+    ]);
+  }
+
+  it("re-runs a gate-held job that failed only on the thread gate, once, when threads are now resolved", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 70);
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" }
+    ]);
+    threadBlockAnnotations(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/re-ran the gate-held job/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toMatch(/check-runs\/101\/rerequest/);
+  });
+
+  it("does not re-run a gate-held job while review threads are still open", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 71);
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" }
+    ]);
+    threadBlockAnnotations(sb);
+    writeJson(sb, "graphql.json", {
+      data: { repository: { pullRequest: { reviewThreads: { nodes: [{ isResolved: false }] } } } }
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  it("does not re-run a gate-held job that failed for a real build failure", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 72);
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" }
+    ]);
+    writeJson(sb, "annotations.json", [
+      { message: "Error: Command \"npm run build\" exited with 1" }
+    ]);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
+  it("does not re-run a gate-held job a second time on the same head", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 73);
+    gateHeldChecks(sb, [
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 101, started_at: "2026-11-23T23:05:00Z", created_at: "2026-11-23T23:05:00Z" },
+      { name: "Vercel Deploy", status: "completed", conclusion: "failure", id: 102, started_at: "2026-11-23T23:10:00Z", created_at: "2026-11-23T23:10:00Z" }
+    ]);
+    threadBlockAnnotations(sb);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/has a non-success check/);
+    expect(res.merges).toBe("");
+    expect(res.reruns).toBe("");
+  });
+
   it("resolves the PR from the commit when HEAD_BRANCH is empty", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 26);
@@ -967,6 +1229,33 @@ describe("cursor auto-merge wiring", () => {
     expect(src).not.toMatch(/startsWith\(github\.event\.workflow_run\.head_branch/);
   });
 
+  it("evaluates a PR right away when it is marked Ready", () => {
+    const src = readFileSync(WORKFLOW, "utf8");
+    // The ready_for_review trigger fires on the pull_request_target event,
+    // which loads the workflow from the default branch, never the PR.
+    expect(src).toContain("pull_request_target:");
+    expect(src).toContain("types: [ready_for_review]");
+    expect(src).toContain("github.event_name == 'pull_request_target'");
+    expect(src).toContain("github.event.action == 'ready_for_review'");
+    // The head SHA and branch for a Ready event come from the PR payload.
+    expect(src).toContain("github.event.pull_request.head.sha");
+    expect(src).toContain("github.event.pull_request.head.ref");
+    // The only checkout pins the default branch, so the job never checks
+    // out or runs PR head code.
+    const checkouts = src.match(/uses: actions\/checkout@[^\n]*/g);
+    expect(checkouts).not.toBeNull();
+    expect(checkouts!.length).toBe(1);
+    expect(src).toContain("ref: ${{ github.event.repository.default_branch }}");
+  });
+
+  it("e2e-gate emits a distinct thread-block marker the auto-merge gate reads back", () => {
+    const gate = readFileSync(join(__dirname, "..", ".github/scripts/e2e-gate.sh"), "utf8");
+    expect(gate).toContain("e2e-gate-thread-block");
+    const merger = readFileSync(SCRIPT, "utf8");
+    expect(merger).toContain("e2e-gate-thread-block");
+    expect(merger).toContain("rerun_gate_held");
+  });
+
   it("re-evaluates on check suite completion and serializes runs per PR", () => {
     const src = readFileSync(WORKFLOW, "utf8");
     expect(src).toContain("check_suite:");
@@ -983,7 +1272,7 @@ describe("cursor auto-merge wiring", () => {
     // head, so a status run serializes with the same PR's other runs
     // instead of getting a run_id group of its own.
     expect(src).toContain(
-      "group: cursor-auto-merge-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.sha || github.run_id }}"
+      "group: cursor-auto-merge-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.pull_request.head.sha || github.event.sha || github.run_id }}"
     );
     expect(src).toContain("cancel-in-progress: false");
     // The old "none is cancelled" claim was wrong for a shared group.

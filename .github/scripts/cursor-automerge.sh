@@ -16,6 +16,19 @@
 #   - mergeStateStatus must be CLEAN on two consecutive reads. Required
 #     checks are created in waves; a one-shot "every existing check is
 #     success" reading is the false-green trap from PR #1181.
+#   - Check runs collapse to the latest run per check name (most recently
+#     created or started, including runs still queued or in progress). A
+#     superseded lupe FAILURE does not block a later lupe SUCCESS on the
+#     same head, and a queued real lupe review is not hidden behind an
+#     earlier draft skip SUCCESS.
+#   - A lupe SUCCESS counts only when the workflow bot's lupe sticky
+#     comment says it reviewed this head (lastReviewedSha equals the head
+#     SHA). A draft skip SUCCESS, or a sticky for an earlier head, does
+#     not satisfy the gate. Only a comment by github-actions[bot] counts.
+#   - When the only non-success checks are the gate-held jobs (Vercel
+#     Deploy, E2E) that failed on the e2e thread gate, and the threads are
+#     now resolved, the gate re-requests those jobs once per head SHA
+#     instead of leaving the PR blocked forever.
 #   - GitHub computes that state lazily. Right after a push or a base
 #     move, mergeStateStatus is UNKNOWN and mergeable is null (gh reports
 #     the null as UNKNOWN). That is not a refusal. Poll until it is
@@ -47,6 +60,8 @@ POLL_SECONDS="${POLL_SECONDS:-30}"
 UNKNOWN_POLL_BUDGET_SECONDS="${UNKNOWN_POLL_BUDGET_SECONDS:-75}"
 UNKNOWN_POLL_SLEEPS="${UNKNOWN_POLL_SLEEPS:-2 4 8 16 32}"
 EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
+GATE_HELD_CHECKS="${GATE_HELD_CHECKS:-[\"Vercel Deploy\",\"E2E (live AI + AiFlows)\"]}"
+THREAD_BLOCK_MARKER="e2e-gate-thread-block"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
@@ -358,6 +373,82 @@ wait_for_merge_state() {
   fi
 }
 
+# Echo the lastReviewedSha from the lupe sticky comment written by the
+# workflow's bot account, or nothing when no such sticky exists. Only a
+# comment by github-actions[bot] (user type Bot) counts: any other author
+# carrying the same marker is ignored, so a forged marker cannot stand in
+# for a real lupe review.
+lupe_sticky_sha() {
+  local pr="$1"
+  gh api "repos/$REPO/issues/$pr/comments" --jq '
+    [ .[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot")
+      | .body | select(test("lupe-state:"))
+      | (capture("lastReviewedSha\" *: *\"(?<sha>[0-9a-f]+)\"") | .sha // empty) ]
+    | last // empty'
+}
+
+# Echo the number of unresolved review threads on a pull request.
+unresolved_thread_count() {
+  local pr="$1"
+  gh api graphql -f query='
+    query($owner:String!, $repo:String!, $pr:Int!) {
+      repository(owner:$owner, name:$repo) {
+        pullRequest(number:$pr) {
+          reviewThreads(first:100) { nodes { isResolved } }
+        }
+      }
+    }' -F owner="${REPO%/*}" -F repo="${REPO#*/}" -F pr="$pr" \
+    --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
+}
+
+# Re-request gate-held jobs that failed only on the e2e thread gate, once
+# per head SHA. Prints the skip reason and returns 0 when a re-run was
+# actually triggered. Returns 1 when this is not a rerun case (a real
+# failure, a job already re-run on this head, or threads still open), so
+# the caller refuses normally. Arguments: pr number, the non-success check
+# runs (newline-separated JSON, as produced by gate_reasons), and all check
+# runs on the head (same shape, before the latest-per-name collapse).
+rerun_gate_held() {
+  local pr="$1" not_success="$2" checks="$3"
+  local id name count annotations unresolved ids
+
+  # Every non-success check must be a gate-held job.
+  if [ -n "$(printf '%s' "$not_success" | jq -s -r --argjson held "$GATE_HELD_CHECKS" \
+      '.[] | select((.name) as $n | ($held | index($n)) | not) | .name')" ]; then
+    return 1
+  fi
+
+  # Every failed gate-held job must carry the thread-gate marker (the
+  # distinct annotation e2e-gate.sh emits when it fails on unresolved
+  # threads) and must not have been re-run already on this head SHA.
+  ids=""
+  while IFS=$'\t' read -r id name; do
+    [ -n "$id" ] || continue
+    count=$(printf '%s' "$checks" | jq -s -r --arg n "$name" \
+      '[.[] | select(.name == $n)] | length')
+    if [ "$count" -gt 1 ]; then
+      return 1
+    fi
+    annotations=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[] | .message' 2>/dev/null || true)
+    if ! printf '%s' "$annotations" | grep -q "$THREAD_BLOCK_MARKER"; then
+      return 1
+    fi
+    ids="${ids}${ids:+ }$id"
+  done < <(printf '%s' "$not_success" | jq -s -r '.[] | "\(.id)\t\(.name)"')
+
+  # No re-run while any review thread is still open.
+  unresolved=$(unresolved_thread_count "$pr")
+  if [ "$unresolved" -gt 0 ]; then
+    return 1
+  fi
+
+  for id in $ids; do
+    gh api --method POST "repos/$REPO/check-runs/$id/rerequest" >/dev/null 2>&1 || return 1
+  done
+  echo "PR #$pr re-ran the gate-held job(s) that failed only on the thread gate; re-evaluating on the next sweep"
+  return 0
+}
+
 # Print why this PR is not mergeable, or nothing if the gate is clear.
 # Reads live API state; the caller re-invokes after POLL_SECONDS.
 # Sets AI_REVIEWER to "lupe" when the reviewer half of the gate passes.
@@ -366,8 +457,8 @@ gate_reasons() {
   local pr="$1"
   AI_REVIEWER=""
   local pr_json cur_sha state is_draft head_ref base_ref merge_state mergeable
-  local checks filtered incomplete not_success bugbot lupe lupe_ok
-  local status_json status_total status_state unresolved
+  local checks latest filtered incomplete not_success bugbot lupe lupe_ok
+  local sticky_sha status_json status_total status_state unresolved
 
   refresh_pr_view "$pr"
   # Identity first, so a draft, a fork, or a stacked PR does not spend the
@@ -387,9 +478,18 @@ gate_reasons() {
   fi
 
   checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
-    --jq '.check_runs[] | {name, status, conclusion}')
+    --jq '.check_runs[] | {name, status, conclusion, id, started_at, created_at}')
 
-  filtered=$(printf '%s' "${checks:-}" | jq -s -c --argjson ex "$EXCLUDE_CHECKS" \
+  # Collapse to the latest run per check name: the most recently created
+  # (or started when created_at is absent), including runs still queued or
+  # in progress. Collapsing to the latest completed run only would hide a
+  # queued real lupe review behind an earlier draft skip SUCCESS.
+  latest=$(printf '%s' "${checks:-}" | jq -s -c '
+    sort_by(.name, (.created_at // .started_at // ""))
+    | group_by(.name)
+    | map(.[-1]) | .[]')
+
+  filtered=$(printf '%s' "${latest:-}" | jq -s -c --argjson ex "$EXCLUDE_CHECKS" \
     '.[] | select((.name) as $n | ($ex | index($n)) | not)')
 
   if [ -z "$filtered" ]; then
@@ -430,9 +530,24 @@ gate_reasons() {
   fi
   AI_REVIEWER="lupe"
 
+  # A lupe SUCCESS counts only when lupe actually reviewed this head. The
+  # draft skip path concludes SUCCESS without a review, and a sticky for an
+  # earlier head means the review predates this push.
+  sticky_sha=$(lupe_sticky_sha "$pr")
+  if [ "$sticky_sha" != "$cur_sha" ]; then
+    echo "PR #$pr lupe SUCCESS is not a review of this head (sticky lastReviewedSha=${sticky_sha:-<none>} != $cur_sha); refusing"
+    return 0
+  fi
+
   not_success=$(printf '%s' "$filtered" | jq -s -c --arg n "$BUGBOT_CHECK" \
     '.[] | select(.name != $n) | select(.conclusion != "success")')
   if [ -n "$not_success" ]; then
+    # A Ready PR whose only non-success checks are gate-held jobs that
+    # failed on the e2e thread gate, with the threads now resolved, gets
+    # one re-run of those jobs instead of staying blocked forever.
+    if rerun_gate_held "$pr" "$not_success" "$checks"; then
+      return 0
+    fi
     echo "PR #$pr has a non-success check"
     printf '%s' "$not_success" | jq -s -r '.[] | "  - \(.name): \(.conclusion // "n/a")"'
     return 0
@@ -447,15 +562,7 @@ gate_reasons() {
     return 0
   fi
 
-  unresolved=$(gh api graphql -f query='
-    query($owner:String!, $repo:String!, $pr:Int!) {
-      repository(owner:$owner, name:$repo) {
-        pullRequest(number:$pr) {
-          reviewThreads(first:100) { nodes { isResolved } }
-        }
-      }
-    }' -F owner="${REPO%/*}" -F repo="${REPO#*/}" -F pr="$pr" \
-    --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length')
+  unresolved=$(unresolved_thread_count "$pr")
   if [ "$unresolved" -gt 0 ]; then
     echo "PR #$pr has $unresolved unresolved review thread(s)"
     return 0
