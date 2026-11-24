@@ -10,7 +10,7 @@ import {
   squareHost,
   type SquareEnvironment
 } from "@/lib/square/config";
-import { SquareOAuthError, squareErrorDetail } from "@/lib/square/errors";
+import { SquareOAuthError, parseSquareErrorEntries, squareErrorDetail } from "@/lib/square/errors";
 import { squareHttp } from "@/lib/square/http";
 import { parseSquareRefreshResponse, parseSquareTokenResponse, type SquareTokenSet } from "@/lib/square/payloads";
 
@@ -59,6 +59,29 @@ function tokenUrl(environment: SquareEnvironment): string {
   return `${squareHost(environment)}/oauth2/token`;
 }
 
+function tokenError(body: unknown, status: number, fallback: string): SquareOAuthError {
+  const squareErrors = parseSquareErrorEntries(body);
+  if (status === 401) {
+    // A 401 whose body names invalid_client is the platform application
+    // credentials, not the code or refresh token.
+    const code = squareErrors.some((entry) => entry.code === "invalid_client")
+      ? "invalid_client"
+      : "invalid_grant";
+    return new SquareOAuthError(
+      code,
+      squareErrorDetail(body, fallback),
+      status,
+      squareErrors
+    );
+  }
+  return new SquareOAuthError(
+    "request_failed",
+    squareErrorDetail(body, fallback),
+    status,
+    squareErrors
+  );
+}
+
 export async function exchangeSquareAuthCode(
   code: string,
   environment: SquareEnvironment,
@@ -78,18 +101,10 @@ export async function exchangeSquareAuthCode(
     fetchImpl
   });
   if (result.status === 401) {
-    throw new SquareOAuthError(
-      "invalid_grant",
-      squareErrorDetail(result.body, "Square rejected the authorization"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square rejected the authorization");
   }
   if (result.status < 200 || result.status >= 300) {
-    throw new SquareOAuthError(
-      "request_failed",
-      squareErrorDetail(result.body, "Square token exchange failed"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square token exchange failed");
   }
   const tokens = parseSquareTokenResponse(result.body);
   if (!tokens) {
@@ -116,18 +131,10 @@ export async function refreshSquareToken(
     fetchImpl
   });
   if (result.status === 401) {
-    throw new SquareOAuthError(
-      "invalid_grant",
-      squareErrorDetail(result.body, "Square rejected the refresh token"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square rejected the refresh token");
   }
   if (result.status < 200 || result.status >= 300) {
-    throw new SquareOAuthError(
-      "request_failed",
-      squareErrorDetail(result.body, "Square token refresh failed"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square token refresh failed");
   }
   const parsed = parseSquareRefreshResponse(result.body);
   if (!parsed) {

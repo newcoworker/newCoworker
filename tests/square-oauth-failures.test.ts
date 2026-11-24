@@ -1,0 +1,276 @@
+/**
+ * Square OAuth failure reporting: the owner-facing message per error class,
+ * and the system_logs row (redacted, with step and status).
+ */
+import { describe, expect, it, vi } from "vitest";
+import { recordSystemLog } from "@/lib/db/system-logs";
+import { parseSquareErrorEntries, SquareOAuthError } from "@/lib/square/errors";
+import {
+  buildSquareOAuthFailureLog,
+  logSquareOAuthFailure,
+  squareOAuthFailureMessage
+} from "@/lib/square/oauth-failures";
+
+vi.mock("@/lib/db/system-logs", () => ({
+  recordSystemLog: vi.fn().mockResolvedValue(undefined)
+}));
+
+const mockedRecordSystemLog = vi.mocked(recordSystemLog);
+
+const BUSINESS_ID = "11111111-1111-4111-8111-111111111111";
+
+describe("squareOAuthFailureMessage", () => {
+  it("says the owner declined access", () => {
+    expect(squareOAuthFailureMessage({ authorizeError: "access_denied" })).toBe(
+      "You declined access - connect Square again when you are ready"
+    );
+  });
+
+  it("says Square is having trouble for a server-side authorize error", () => {
+    expect(squareOAuthFailureMessage({ authorizeError: "server_error" })).toBe(
+      "Square is having trouble - try again in a few minutes"
+    );
+    expect(squareOAuthFailureMessage({ authorizeError: "temporarily_unavailable" })).toBe(
+      "Square is having trouble - try again in a few minutes"
+    );
+  });
+
+  it("falls back to generic for an unmapped authorize error", () => {
+    expect(squareOAuthFailureMessage({ authorizeError: "invalid_scope" })).toBe(
+      "Square connection failed - please try again"
+    );
+  });
+
+  it("says Square rejected the app credentials for invalid_client", () => {
+    const byCode = new SquareOAuthError(
+      "invalid_client",
+      "Square rejected the app credentials",
+      401
+    );
+    expect(squareOAuthFailureMessage({ error: byCode })).toBe(
+      "Square rejected the app credentials - check the Square app settings and try again"
+    );
+    const byEntry = new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
+      { code: "invalid_client" }
+    ]);
+    expect(squareOAuthFailureMessage({ error: byEntry })).toBe(
+      "Square rejected the app credentials - check the Square app settings and try again"
+    );
+  });
+
+  it("says the merchant has no active location", () => {
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("no_location", "Square has no active location")
+      })
+    ).toBe("Square has no active location to take payments");
+  });
+
+  it("says the authorization was rejected for invalid_grant", () => {
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401)
+      })
+    ).toBe("Square rejected the authorization - please try connecting again");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square token exchange failed", 400, [
+          { code: "invalid_grant" }
+        ])
+      })
+    ).toBe("Square rejected the authorization - please try connecting again");
+  });
+
+  it("says Square is having trouble for timeouts and 5xx", () => {
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("upstream_timeout", "Square did not respond")
+      })
+    ).toBe("Square is having trouble - try again in a few minutes");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square token exchange failed", 500)
+      })
+    ).toBe("Square is having trouble - try again in a few minutes");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square token exchange failed", 400, [
+          { code: "temporarily_unavailable" }
+        ])
+      })
+    ).toBe("Square is having trouble - try again in a few minutes");
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square request failed", 429, [
+          { code: "RATE_LIMITED", category: "RATE_LIMIT_ERROR", detail: "Too many requests" }
+        ])
+      })
+    ).toBe("Square is having trouble - try again in a few minutes");
+  });
+
+  it("says Square is not configured", () => {
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("not_configured", "Square OAuth is not configured")
+      })
+    ).toBe("Square is not configured on this server");
+  });
+
+  it("falls back to generic for anything else", () => {
+    expect(
+      squareOAuthFailureMessage({
+        error: new SquareOAuthError("request_failed", "Square request failed", 400)
+      })
+    ).toBe("Square connection failed - please try again");
+    expect(squareOAuthFailureMessage({ error: new Error("boom") })).toBe(
+      "Square connection failed - please try again"
+    );
+    expect(squareOAuthFailureMessage({})).toBe("Square connection failed - please try again");
+  });
+});
+
+describe("buildSquareOAuthFailureLog", () => {
+  it("builds a warn row for an invalid_grant at token_exchange", () => {
+    const log = buildSquareOAuthFailureLog({
+      businessId: BUSINESS_ID,
+      step: "token_exchange",
+      error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
+        {
+          code: "UNAUTHORIZED",
+          category: "AUTHENTICATION_ERROR",
+          detail: "Not authorized",
+          field: "client_id"
+        }
+      ])
+    });
+    expect(log.level).toBe("warn");
+    expect(log.event).toBe("square_oauth_failed");
+    expect(log.message).toBe("Square OAuth failed at token_exchange: UNAUTHORIZED");
+    expect(log.payload).toEqual({
+      step: "token_exchange",
+      status: 401,
+      errorCode: "invalid_grant",
+      squareErrors: [
+        {
+          code: "UNAUTHORIZED",
+          category: "AUTHENTICATION_ERROR",
+          detail: "Not authorized",
+          field: "client_id"
+        }
+      ],
+      authorizeError: undefined
+    });
+  });
+
+  it("builds an error row for invalid_client", () => {
+    const log = buildSquareOAuthFailureLog({
+      businessId: BUSINESS_ID,
+      step: "token_exchange",
+      error: new SquareOAuthError("invalid_client", "Square rejected the app credentials", 401, [
+        { code: "invalid_client" }
+      ])
+    });
+    expect(log.level).toBe("error");
+    expect(log.payload.errorCode).toBe("invalid_client");
+  });
+
+  it("builds an error row for request_failed and upstream_timeout", () => {
+    const failed = buildSquareOAuthFailureLog({
+      businessId: null,
+      step: "load_account",
+      error: new SquareOAuthError("request_failed", "Square request failed", 500)
+    });
+    expect(failed.level).toBe("error");
+    const timeout = buildSquareOAuthFailureLog({
+      businessId: null,
+      step: "token_exchange",
+      error: new SquareOAuthError("upstream_timeout", "Square did not respond")
+    });
+    expect(timeout.level).toBe("error");
+  });
+
+  it("builds a warn row for a declined authorization with no exception", () => {
+    const log = buildSquareOAuthFailureLog({
+      businessId: BUSINESS_ID,
+      step: "authorize",
+      authorizeError: "access_denied"
+    });
+    expect(log.level).toBe("warn");
+    expect(log.message).toBe("Square OAuth failed at authorize: access_denied");
+    expect(log.payload).toEqual({
+      step: "authorize",
+      status: undefined,
+      errorCode: "access_denied",
+      squareErrors: [],
+      authorizeError: "access_denied"
+    });
+  });
+
+  it("builds a warn row for a non-Square error", () => {
+    const log = buildSquareOAuthFailureLog({
+      businessId: null,
+      step: "load_account",
+      error: new Error("boom")
+    });
+    expect(log.level).toBe("warn");
+    expect(log.message).toBe("Square OAuth failed at load_account: unknown");
+    expect(log.payload.errorCode).toBe("unknown");
+    expect(log.payload.squareErrors).toEqual([]);
+  });
+
+  it("redacts tokens, codes and secrets from the logged payload", () => {
+    const entries = parseSquareErrorEntries({
+      access_token: "EAAA-secret-access-token",
+      client_secret: "sq0csp-secret",
+      code: "auth-code-secret",
+      authorization: "Bearer secret-token",
+      errors: [
+        {
+          code: "UNAUTHORIZED",
+          detail: "Not authorized",
+          token: "nested-secret"
+        }
+      ]
+    });
+    const log = buildSquareOAuthFailureLog({
+      businessId: BUSINESS_ID,
+      step: "token_exchange",
+      error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, entries)
+    });
+    const json = JSON.stringify({ message: log.message, payload: log.payload });
+    expect(json).not.toContain("secret");
+    expect(json).not.toContain("EAAA");
+    expect(json).not.toContain("Bearer");
+    expect(log.payload.squareErrors).toEqual([
+      { code: "UNAUTHORIZED", detail: "Not authorized" }
+    ]);
+  });
+});
+
+describe("logSquareOAuthFailure", () => {
+  it("records the built row", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "token_exchange",
+      error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
+        { code: "UNAUTHORIZED" }
+      ])
+    });
+    expect(mockedRecordSystemLog).toHaveBeenCalledTimes(1);
+    expect(mockedRecordSystemLog).toHaveBeenCalledWith({
+      businessId: BUSINESS_ID,
+      source: "square",
+      level: "warn",
+      event: "square_oauth_failed",
+      message: "Square OAuth failed at token_exchange: UNAUTHORIZED",
+      payload: {
+        step: "token_exchange",
+        status: 401,
+        errorCode: "invalid_grant",
+        squareErrors: [{ code: "UNAUTHORIZED" }],
+        authorizeError: undefined
+      }
+    });
+  });
+});
