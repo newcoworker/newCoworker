@@ -7,16 +7,13 @@ vi.mock("@/lib/supabase/server", () => ({
 import {
   claimConflictDispatch,
   conflictNeedsValueUpdate,
-  conflictSignature,
   findMatchingConflict,
   getConflictById,
   insertConflict,
-  listConflicts,
   listOpenConflicts,
   listResolvedConflicts,
   markConflictAlerted,
   markConflictResolved,
-  matchConflictRow,
   releaseConflictDispatch,
   reopenConflict,
   updateConflictValues,
@@ -227,7 +224,6 @@ describe("knowledge-contradiction store", () => {
     await releaseConflictDispatch(inserted.id);
     expect(await claimConflictDispatch(inserted.id)).toBe(true);
     expect(await listOpenConflicts(BIZ)).toHaveLength(1);
-    expect(await listConflicts(BIZ, {})).toHaveLength(1);
     expect(await getConflictById(BIZ, inserted.id)).not.toBeNull();
     expect(await findMatchingConflict(BIZ, detected())).not.toBeNull();
     await markConflictAlerted(inserted.id);
@@ -249,8 +245,6 @@ describe("knowledge-contradiction store", () => {
     await insertConflict(BIZ, detected(), db as never);
     db.nullDataNext = true;
     expect(await listOpenConflicts(BIZ, db as never)).toEqual([]);
-    db.nullDataNext = true;
-    expect(await listConflicts(BIZ, {}, db as never)).toEqual([]);
     db.nullDataNext = true;
     expect(await findMatchingConflict(BIZ, detected(), db as never)).toBeNull();
     db.nullDataNext = true;
@@ -290,10 +284,9 @@ describe("knowledge-contradiction store", () => {
     );
     const open = await listOpenConflicts(BIZ, db as never);
     expect(open.map((r) => r.fact_key)).toEqual(["price"]);
-    const all = await listConflicts(BIZ, {}, db as never);
-    expect(all).toHaveLength(2);
-    const onlyResolved = await listConflicts(BIZ, { status: "resolved" }, db as never);
+    const onlyResolved = await listResolvedConflicts(BIZ, db as never);
     expect(onlyResolved.map((r) => r.fact_key)).toEqual(["hours"]);
+    expect(open.length + onlyResolved.length).toBe(2);
   });
 
   it("finds a conflict by id within the tenant, and null otherwise", async () => {
@@ -414,7 +407,6 @@ describe("knowledge-contradiction store", () => {
     };
     const match = await findMatchingConflict(BIZ, drifted, db as never);
     expect(match?.id).toBe(row.id);
-    expect(matchConflictRow(match as KnowledgeConflictRow, drifted)).toBe("exact");
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, drifted)).toBe(false);
   });
 
@@ -464,7 +456,6 @@ describe("knowledge-contradiction store", () => {
     const match = await findMatchingConflict(BIZ, drifted, db as never);
     expect(match?.id).toBe(row.id);
     expect(match?.status).toBe("resolved");
-    expect(matchConflictRow(match as KnowledgeConflictRow, drifted)).toBe("exact");
   });
 
   it("matches an open row with a new disagreeing value as an update, and clears both alert stamps on update", async () => {
@@ -525,9 +516,10 @@ describe("knowledge-contradiction store", () => {
     const row = await insertConflict(BIZ, detected(), db as never);
     // A detection of another fact key never matches the price row, even
     // though findMatchingConflict filters by fact key before the matcher
-    // runs: call the matcher directly so the fact-key guard is covered.
+    // runs: call conflictNeedsValueUpdate so the matcher's fact-key
+    // guard is covered.
     const hours = { ...detected(), factKey: "hours" } as DetectedConflict;
-    expect(matchConflictRow(row, hours)).toBe("none");
+    expect(conflictNeedsValueUpdate(row, hours)).toBe(false);
     expect(await findMatchingConflict(BIZ, hours, db as never)).toBeNull();
   });
 
@@ -675,21 +667,11 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
   });
 
-  it("builds the same signature for the same values in any order", () => {
-    const values = detected().values;
-    expect(conflictSignature("price", values)).toBe(
-      conflictSignature("price", [...values].reverse())
-    );
-    expect(conflictSignature("price", values)).not.toBe(conflictSignature("hours", values));
-  });
-
   it("throws a readable error when every query fails", async () => {
     const db = new FakeDb();
     const failing = new Error("boom");
     db.failNext = failing;
     await expect(listOpenConflicts(BIZ, db as never)).rejects.toThrow("listOpenConflicts: boom");
-    db.failNext = failing;
-    await expect(listConflicts(BIZ, {}, db as never)).rejects.toThrow("listConflicts: boom");
     db.failNext = failing;
     await expect(getConflictById(BIZ, "x", db as never)).rejects.toThrow("getConflictById: boom");
     db.failNext = failing;
