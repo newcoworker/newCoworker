@@ -78,7 +78,8 @@
  * <runId>:<stepIndex>, which releases only that plan. A failed outbound
  * read holds the step fail-closed. Calls and comments have no outbound
  * message log and are never held by this guard. A VPS business is
- * refused outright (exit 2) before any read: once a tenant reaches VPS
+ * refused outright (exit 2) right after the flow read that identifies
+ * its business, before any planning read: once a tenant reaches VPS
  * mode, sms_outbound_log rows are purged from central, so a hand-sent
  * text to a VPS tenant would not be seen by this guard.
  *
@@ -155,8 +156,8 @@
  * belongs to another flow, and when the business stores its data on its
  * VPS (data_residency_mode = 'vps'): the central reads this script makes
  * (ai_flows, contacts, email_log, sms_outbound_log) do not see VPS data,
- * so the script refuses with exit 2 before any read rather than
- * planning blind. Only finished or parked runs are recovered, never
+ * so the script refuses with exit 2 right after the flow read that
+ * identifies the business, rather than planning blind. Only finished or parked runs are recovered, never
  * a running run, and never one the owner canceled. Dry-run is the default;
  * --apply writes. NEVER run against production; this is an admin-only
  * recovery path for a named flow and named contacts.
@@ -1653,9 +1654,11 @@ async function run(argv: string[]): Promise<number> {
   }
   const businessId = flow.business_id;
 
-  // A VPS business is refused before any read: once a tenant reaches VPS
-  // mode, ai_flows, contacts, email_log and sms_outbound_log all move to
-  // the box, so the central reads below would plan blind.
+  // A VPS business is refused right after the flow read that identifies
+  // it, before any planning read: once a tenant reaches VPS mode,
+  // contacts, email_log and sms_outbound_log move to the box, so the
+  // central reads below would plan blind. The refusal cannot run before
+  // the flow read: businessId comes from the flow row.
   let vpsRefusal: string | null;
   try {
     vpsRefusal = await refuseVpsBusiness(db, businessId);
