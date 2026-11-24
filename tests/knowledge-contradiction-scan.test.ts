@@ -4,21 +4,17 @@ vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn()
 }));
 
-import {
-  alertConflict,
-  collectFlowStepTexts,
-  CONFLICT_ALERT_RETRY_WINDOW_DAYS,
-  listRecentOutboundMessages,
-  POLICY_EXTRACT_TIMEOUT_MS,
-  scanAllBusinesses,
-  scanBusiness,
-  shouldRetryAlert,
-  SWEEP_BATCH_RESERVE_MS,
-  SWEEP_ROUTE_CAP_MS,
-  type RecentOutbound
-} from "@/lib/knowledge-contradictions/scan";
+// The sweep resolves the tenant's residency mode through this module;
+// the outbound tests drive it per test instead of hitting the real read.
+vi.mock("@/lib/residency/read", () => ({
+  isVpsReadMode: vi.fn(),
+  readMovedRows: vi.fn()
+}));
+
+import { scanAllBusinesses } from "@/lib/knowledge-contradictions/scan";
 import type { PolicySource } from "@/lib/knowledge-contradictions/policy";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
 
 const BIZ = "biz-1";
@@ -64,7 +60,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
         updated_at: "2026-11-01T00:00:00Z"
       } as unknown as AiFlowRow
     ]),
-    fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+    fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
     findMatching: vi.fn().mockResolvedValue(null),
     listResolved: vi.fn().mockResolvedValue([]),
     insert,
@@ -79,6 +75,15 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     ...overrides
   };
   return { deps, dispatch, insert, updateValues, claimDispatched, releaseDispatched };
+}
+
+// scanBusiness is internal now: every per-tenant scan runs through the
+// public fleet entry, which scans this one live tenant.
+async function sweep(deps: ReturnType<typeof kypDeps>["deps"]) {
+  return scanAllBusinesses({
+    ...deps,
+    listBusinesses: vi.fn(async () => [{ id: BIZ, status: "online" }])
+  });
 }
 
 /** The KYP open row as the store holds it: the $200 cluster is anchored on $800/month. */
@@ -115,40 +120,102 @@ describe("knowledge-contradiction scan", () => {
     vi.clearAllMocks();
   });
 
-  it("collects only the customer-visible text of flow steps", () => {
-    const texts = collectFlowStepTexts({
-      version: 1,
-      trigger: { type: "manual" },
-      steps: [
-        { id: "s1", type: "send_sms", body: "Hi, $100/week." },
-        { id: "s2", type: "send_email", subject: "Welcome", body: "Billed $800/month." },
-        { id: "s3", type: "wait", seconds: 60 },
-        { type: "send_sms", body: "No id, skipped." },
-        { id: "s4", type: "send_sms", body: "   " },
-        "not-an-object",
-        null
-      ]
+  it("collects only the customer-visible text of flow steps", async () => {
+    // The flow mixes visible step text with steps that carry no
+    // customer-visible price: a wait step, a step with no id, a blank
+    // body, a non-object entry, and a null entry. Only the visible
+    // texts may join the disagreement with the identity rate.
+    const { deps, insert } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "KYP Leads",
+          enabled: true,
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [
+              { id: "s1", type: "send_sms", body: "Rate $200/week." },
+              { id: "s2", type: "send_email", subject: "Rate $300/week", body: "Rate $400/week." },
+              { id: "s3", type: "wait", seconds: 60 },
+              { type: "send_sms", body: "Rate $500/week." },
+              { id: "s4", type: "send_sms", body: "   " },
+              "not-an-object",
+              null
+            ]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        } as unknown as AiFlowRow
+      ])
     });
-    expect(texts).toEqual([
-      { stepId: "s1", stepType: "send_sms", field: "body", text: "Hi, $100/week." },
-      { stepId: "s2", stepType: "send_email", field: "subject", text: "Welcome" },
-      { stepId: "s2", stepType: "send_email", field: "body", text: "Billed $800/month." }
-    ]);
-    expect(collectFlowStepTexts(null)).toEqual([]);
-    expect(collectFlowStepTexts({})).toEqual([]);
-    expect(collectFlowStepTexts({ steps: "nope" })).toEqual([]);
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    const shown = detected.values.flatMap((v) => v.displayValues);
+    expect(shown).toEqual(expect.arrayContaining(["$200/week", "$300/week", "$400/week"]));
+    expect(shown).not.toContain("$500/week");
   });
 
-  it("skips a step with an id but no type", () => {
-    const texts = collectFlowStepTexts({
-      version: 1,
-      trigger: { type: "manual" },
-      steps: [
-        { id: "s1", body: "Rate $100/week." },
-        { id: "s2", type: "send_sms", body: "Rate $200/week." }
-      ]
+  it("a flow with no steps contributes no sources", async () => {
+    // A null definition, an empty one, and a non-array steps field all
+    // read as zero flow sources: the identity and memory rates agree,
+    // so no conflict opens.
+    for (const definition of [null, {}, { steps: "nope" }]) {
+      const { deps, insert } = kypDeps({
+        fetchFlows: vi.fn().mockResolvedValue([
+          {
+            id: FLOW_ID,
+            business_id: BIZ,
+            name: "KYP Leads",
+            enabled: true,
+            definition,
+            created_by: null,
+            created_at: "2026-11-01T00:00:00Z",
+            updated_at: "2026-11-01T00:00:00Z"
+          } as unknown as AiFlowRow
+        ])
+      });
+      const result = await sweep(deps);
+      expect(result.newConflicts).toBe(0);
+      expect(insert).not.toHaveBeenCalled();
+    }
+  });
+
+  it("skips a step with an id but no type", async () => {
+    const { deps, insert } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "KYP Leads",
+          enabled: true,
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [
+              { id: "s1", body: "Rate $600/week." },
+              { id: "s2", type: "send_sms", body: "Rate $200/week." }
+            ]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        } as unknown as AiFlowRow
+      ])
     });
-    expect(texts).toEqual([{ stepId: "s2", stepType: "send_sms", field: "body", text: "Rate $200/week." }]);
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    const shown = detected.values.flatMap((v) => v.displayValues);
+    expect(shown).toContain("$200/week");
+    expect(shown).not.toContain("$600/week");
   });
 
   it("scans soul, memory facts, and outbound messages as sources", async () => {
@@ -197,11 +264,9 @@ describe("knowledge-contradiction scan", () => {
           { id: "em-1", subject: "Hi", body_preview: "Rate $800/month.", created_at: "2026-11-19T00:00:00Z" },
           { id: "em-2", subject: null, body_preview: null, created_at: "2026-11-19T00:00:00Z" }
         ]
-      } as RecentOutbound)
+      })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.sourcesScanned).toBe(7);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
     const detected = insert.mock.calls[0]?.[1] as { values: Array<{ locations: Array<Record<string, unknown>> }> };
@@ -217,15 +282,12 @@ describe("knowledge-contradiction scan", () => {
 
   it("detects the KYP conflict, stores it, alerts once, and re-syncs the vault", async () => {
     const { deps, dispatch, insert } = kypDeps();
-    const result = await scanBusiness(BIZ, deps);
-    expect(result).toEqual({
-      businessId: BIZ,
-      sourcesScanned: 5,
-      conflictsFound: 1,
-      newConflicts: 1,
-      deduped: 0,
-      alertsSent: 1
-    });
+    const result = await sweep(deps);
+    expect(result.scanned).toBe(1);
+    expect(result.newConflicts).toBe(1);
+    expect(result.deduped).toBe(0);
+    expect(result.alertsSent).toBe(1);
+    expect(result.errors).toEqual([]);
     expect(insert).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     const call = dispatch.mock.calls[0]?.[0] as Record<string, unknown>;
@@ -287,11 +349,10 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-19T00:00:00Z"
           }
         ]
-      } as RecentOutbound),
+      }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow])
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -346,11 +407,10 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-19T00:00:00Z"
           }
         ]
-      } as RecentOutbound),
+      }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow])
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -448,11 +508,10 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-18T00:00:00Z"
           }
         ]
-      } as RecentOutbound),
+      }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow])
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -502,7 +561,7 @@ describe("knowledge-contradiction scan", () => {
         profile_md: ""
       }),
       fetchFlows: vi.fn().mockResolvedValue([]),
-      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow]),
       extractPolicies: vi.fn().mockResolvedValue({
         ok: true,
@@ -534,8 +593,7 @@ describe("knowledge-contradiction scan", () => {
         ]
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -580,7 +638,7 @@ describe("knowledge-contradiction scan", () => {
         profile_md: ""
       }),
       fetchFlows: vi.fn().mockResolvedValue([]),
-      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] } as RecentOutbound),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow]),
       extractPolicies: vi.fn().mockResolvedValue({
         ok: true,
@@ -612,8 +670,7 @@ describe("knowledge-contradiction scan", () => {
         ]
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -670,10 +727,10 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-19T00:00:00Z"
           }
         ]
-      } as RecentOutbound),
+      }),
       listResolved: vi.fn().mockResolvedValue([resolvedRow])
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -700,10 +757,9 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-19T00:00:00Z"
           }
         ]
-      } as RecentOutbound)
+      })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -730,7 +786,7 @@ describe("knowledge-contradiction scan", () => {
             created_at: "2026-11-19T00:00:00Z"
           }
         ]
-      } as RecentOutbound),
+      }),
       listResolved: vi.fn().mockResolvedValue([
         { id: "c-hours", fact_key: "hours", status: "resolved", resolution: null },
         {
@@ -747,8 +803,7 @@ describe("knowledge-contradiction scan", () => {
         }
       ])
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -760,7 +815,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, dispatch, insert, updateValues } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -774,7 +829,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, insert } = kypDeps({
       dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(0);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -789,7 +844,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, dispatch } = kypDeps({
       markAlerted: vi.fn().mockRejectedValue(new Error("mark down"))
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
@@ -817,7 +872,11 @@ describe("knowledge-contradiction scan", () => {
         }))
         .mockRejectedValueOnce(new Error("second insert down"))
     });
-    await expect(scanBusiness(BIZ, deps)).rejects.toThrow("second insert down");
+    // A failing tenant is recorded, never fatal: the sweep keeps the
+    // hours conflict's vault sync and reports the price insert failure.
+    const result = await sweep(deps);
+    expect(result.errors).toEqual([{ businessId: BIZ, message: "second insert down" }]);
+    expect(result.scanned).toBe(0);
     // The hours conflict was stored and its vault sync ran before the
     // price insert threw, so the hold-off reaches the vault anyway.
     expect(deps.scheduleVault).toHaveBeenCalledTimes(1);
@@ -829,7 +888,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, dispatch, insert, updateValues, claimDispatched, releaseDispatched } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(1);
@@ -847,7 +906,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, dispatch } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
     expect(dispatch).not.toHaveBeenCalled();
@@ -866,8 +925,7 @@ describe("knowledge-contradiction scan", () => {
         profile_md: ""
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(1);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(1);
@@ -899,7 +957,7 @@ describe("knowledge-contradiction scan", () => {
         profile_md: ""
       })
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.alertsSent).toBe(1);
     expect(updateValues).toHaveBeenCalledTimes(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
@@ -913,7 +971,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, insert } = kypDeps({
       dispatch: vi.fn().mockRejectedValue("dispatch blew up")
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(0);
     expect(insert).toHaveBeenCalledTimes(1);
@@ -933,7 +991,7 @@ describe("knowledge-contradiction scan", () => {
       }),
       dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -951,7 +1009,7 @@ describe("knowledge-contradiction scan", () => {
       findMatching: vi.fn().mockResolvedValue(existing),
       dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
@@ -965,7 +1023,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, claimDispatched, releaseDispatched } = kypDeps({
       dispatch: vi.fn().mockRejectedValue(new Error("dispatch down"))
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     expect(result.alertsSent).toBe(0);
     // kypDeps returns its own default dispatch, so assert on the
@@ -992,7 +1050,7 @@ describe("knowledge-contradiction scan", () => {
       releaseDispatched,
       markAlerted: failingStamp
     });
-    const first = await scanBusiness(BIZ, deps);
+    const first = await sweep(deps);
     expect(first.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
@@ -1016,7 +1074,7 @@ describe("knowledge-contradiction scan", () => {
       markAlerted: landedStamp,
       findMatching: vi.fn().mockResolvedValue(existing)
     });
-    const second = await scanBusiness(BIZ, secondDeps.deps);
+    const second = await sweep(secondDeps.deps);
     expect(second.deduped).toBe(1);
     expect(second.alertsSent).toBe(0);
     expect(dispatch).toHaveBeenCalledTimes(1);
@@ -1029,13 +1087,11 @@ describe("knowledge-contradiction scan", () => {
     const claimDispatched = vi.fn().mockResolvedValue(true);
     const releaseDispatched = vi.fn().mockResolvedValue(undefined);
     const markAlerted = vi.fn().mockRejectedValue(new Error("mark down"));
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: true, stamped: false, sent: true });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const outcome = await sweep(deps);
+    // The dispatch landed, so the send counts even though the stamp failed.
+    expect(outcome.alertsSent).toBe(1);
+    expect(outcome.newConflicts).toBe(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(releaseDispatched).not.toHaveBeenCalled();
@@ -1044,18 +1100,15 @@ describe("knowledge-contradiction scan", () => {
     const failingDispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
     const neverStamped = vi.fn();
     const releaseAfterFailure = vi.fn().mockResolvedValue(undefined);
-    const failed = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      {
-        dispatch: failingDispatch,
-        markAlerted: neverStamped,
-        claimDispatched,
-        releaseDispatched: releaseAfterFailure
-      } as never
-    );
-    expect(failed).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps: failedDeps } = kypDeps({
+      dispatch: failingDispatch,
+      markAlerted: neverStamped,
+      claimDispatched,
+      releaseDispatched: releaseAfterFailure
+    });
+    const failed = await sweep(failedDeps);
+    expect(failed.alertsSent).toBe(0);
+    expect(failed.newConflicts).toBe(1);
     expect(neverStamped).not.toHaveBeenCalled();
     expect(releaseAfterFailure).toHaveBeenCalledWith("conflict-1");
 
@@ -1063,14 +1116,21 @@ describe("knowledge-contradiction scan", () => {
     // only re-stamps, even with a working dispatch function, and it
     // counts no send.
     const landedStamp = vi.fn().mockResolvedValue(undefined);
-    const retry = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted: landedStamp, claimDispatched, releaseDispatched } as never,
-      { alreadyDispatched: true }
-    );
-    expect(retry).toEqual({ dispatched: true, stamped: true, sent: false });
+    const existing = kypOpenRow({
+      alerted_at: null,
+      dispatched_at: "2026-11-20T15:05:00Z",
+      detected_at: "2026-11-20T15:00:00Z"
+    });
+    const { deps: retryDeps } = kypDeps({
+      dispatch,
+      markAlerted: landedStamp,
+      claimDispatched,
+      releaseDispatched,
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
+    const retry = await sweep(retryDeps);
+    expect(retry.alertsSent).toBe(0);
+    expect(retry.deduped).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(landedStamp).toHaveBeenCalledWith("conflict-1");
   });
@@ -1080,13 +1140,10 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockRejectedValue("mark down");
     const claimDispatched = vi.fn().mockResolvedValue(true);
     const releaseDispatched = vi.fn().mockResolvedValue(undefined);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: true, stamped: false, sent: true });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    // The dispatch landed, so the send counts even though the stamp failed.
+    expect(result.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(markAlerted).toHaveBeenCalledTimes(1);
@@ -1099,13 +1156,10 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const claimDispatched = vi.fn().mockResolvedValue(false);
     const releaseDispatched = vi.fn().mockResolvedValue(undefined);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(result.newConflicts).toBe(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).not.toHaveBeenCalled();
     expect(markAlerted).not.toHaveBeenCalled();
@@ -1118,13 +1172,10 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const claimDispatched = vi.fn().mockRejectedValue(new Error("claim down"));
     const releaseDispatched = vi.fn().mockResolvedValue(undefined);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(result.newConflicts).toBe(1);
     expect(dispatch).not.toHaveBeenCalled();
     expect(markAlerted).not.toHaveBeenCalled();
     expect(releaseDispatched).not.toHaveBeenCalled();
@@ -1137,52 +1188,11 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const claimDispatched = vi.fn().mockRejectedValue("claim down");
     const releaseDispatched = vi.fn().mockResolvedValue(undefined);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(result.newConflicts).toBe(1);
     expect(dispatch).not.toHaveBeenCalled();
-    expect(markAlerted).not.toHaveBeenCalled();
-  });
-
-  it("round 6: a missing claim recorder sends nothing, never a crash", async () => {
-    // A caller that hands alertConflict a partial deps object with no
-    // claim recorder must not crash and must not send: without a
-    // claim there is no send gate.
-    const dispatch = vi.fn().mockResolvedValue({ ok: true });
-    const markAlerted = vi.fn().mockResolvedValue(undefined);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched: undefined, releaseDispatched: undefined } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(markAlerted).not.toHaveBeenCalled();
-  });
-
-  it("round 6: a missing claim release after a failed send still counts as not sent, never a crash", async () => {
-    // The claim won and the send failed, but there is no release
-    // recorder to clear the claim. The alert still counts as not
-    // sent; the claim stays set, so the next scan treats the row as
-    // stamp-only retry rather than re-sending, which is the safe
-    // direction.
-    const dispatch = vi.fn().mockRejectedValue(new Error("dispatch down"));
-    const markAlerted = vi.fn().mockResolvedValue(undefined);
-    const claimDispatched = vi.fn().mockResolvedValue(true);
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched: undefined } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
-    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
-    expect(dispatch).toHaveBeenCalledTimes(1);
     expect(markAlerted).not.toHaveBeenCalled();
   });
 
@@ -1193,13 +1203,10 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const claimDispatched = vi.fn().mockResolvedValue(true);
     const releaseDispatched = vi.fn().mockRejectedValue(new Error("release down"));
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(result.newConflicts).toBe(1);
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(releaseDispatched).toHaveBeenCalledWith("conflict-1");
@@ -1213,13 +1220,10 @@ describe("knowledge-contradiction scan", () => {
     const markAlerted = vi.fn().mockResolvedValue(undefined);
     const claimDispatched = vi.fn().mockResolvedValue(true);
     const releaseDispatched = vi.fn().mockRejectedValue("release blew up");
-    const outcome = await alertConflict(
-      BIZ,
-      { factKey: "price", factLabel: "price", kind: "price", values: [] },
-      "conflict-1",
-      { dispatch, markAlerted, claimDispatched, releaseDispatched } as never
-    );
-    expect(outcome).toEqual({ dispatched: false, stamped: false, sent: false });
+    const { deps } = kypDeps({ dispatch, markAlerted, claimDispatched, releaseDispatched });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(result.newConflicts).toBe(1);
     expect(releaseDispatched).toHaveBeenCalledWith("conflict-1");
     expect(markAlerted).not.toHaveBeenCalled();
   });
@@ -1235,7 +1239,7 @@ describe("knowledge-contradiction scan", () => {
       findMatching: vi.fn().mockResolvedValue(stale),
       now: () => new Date("2026-11-20T15:00:00Z")
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(0);
     expect(dispatch).not.toHaveBeenCalled();
@@ -1251,64 +1255,76 @@ describe("knowledge-contradiction scan", () => {
       findMatching: vi.fn().mockResolvedValue(recent),
       now: () => new Date("2026-11-20T15:00:00Z")
     });
-    const result = await scanBusiness(BIZ, deps);
+    const result = await sweep(deps);
     expect(result.deduped).toBe(1);
     expect(result.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
-  it("round 5: shouldRetryAlert pins the cap boundary", () => {
-    const window = CONFLICT_ALERT_RETRY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+  it("round 5: the re-dispatch cap boundary pins when an open row re-alerts", async () => {
+    // The re-dispatch window is 7 days after detection: a row detected
+    // exactly at the boundary still retries, one second past it stays silent.
     const now = new Date("2026-11-20T15:00:00Z");
-    expect(
-      shouldRetryAlert(
-        { alerted_at: null, dispatched_at: null, detected_at: "2026-11-20T15:00:00Z" },
-        now
-      )
-    ).toBe(true);
-    expect(
-      shouldRetryAlert(
-        {
-          alerted_at: null,
-          dispatched_at: null,
-          detected_at: new Date(now.getTime() - window).toISOString()
-        },
-        now
-      )
-    ).toBe(true);
-    expect(
-      shouldRetryAlert(
-        {
-          alerted_at: null,
-          dispatched_at: null,
-          detected_at: new Date(now.getTime() - window - 1000).toISOString()
-        },
-        now
-      )
-    ).toBe(false);
-    expect(
-      shouldRetryAlert(
-        {
-          alerted_at: "2026-11-20T15:05:00Z",
-          dispatched_at: "2026-11-20T15:05:00Z",
-          detected_at: "2026-11-20T15:00:00Z"
-        },
-        now
-      )
-    ).toBe(false);
+    const windowMs = 7 * 24 * 60 * 60 * 1000;
+    const run = async (overrides: Record<string, unknown>) => {
+      const dispatch = vi.fn().mockResolvedValue({ ok: true });
+      const markAlerted = vi.fn().mockResolvedValue(undefined);
+      const { deps } = kypDeps({
+        dispatch,
+        markAlerted,
+        findMatching: vi.fn().mockResolvedValue(kypOpenRow(overrides))
+      });
+      const result = await sweep(deps);
+      return { result, dispatch, markAlerted };
+    };
+
+    // Never alerted, detected just now: retries with a fresh send.
+    const fresh = await run({
+      alerted_at: null,
+      dispatched_at: null,
+      detected_at: now.toISOString()
+    });
+    expect(fresh.result.alertsSent).toBe(1);
+    expect(fresh.dispatch).toHaveBeenCalledTimes(1);
+
+    // Never alerted, detected exactly one window ago: still inside, retries.
+    const boundary = await run({
+      alerted_at: null,
+      dispatched_at: null,
+      detected_at: new Date(now.getTime() - windowMs).toISOString()
+    });
+    expect(boundary.result.alertsSent).toBe(1);
+    expect(boundary.dispatch).toHaveBeenCalledTimes(1);
+
+    // Never alerted, detected one second past the window: stays silent.
+    const stale = await run({
+      alerted_at: null,
+      dispatched_at: null,
+      detected_at: new Date(now.getTime() - windowMs - 1000).toISOString()
+    });
+    expect(stale.result.alertsSent).toBe(0);
+    expect(stale.dispatch).not.toHaveBeenCalled();
+
+    // Already alerted: never again, even inside the window.
+    const alerted = await run({
+      alerted_at: "2026-11-20T15:05:00Z",
+      dispatched_at: "2026-11-20T15:05:00Z",
+      detected_at: now.toISOString()
+    });
+    expect(alerted.result.alertsSent).toBe(0);
+    expect(alerted.dispatch).not.toHaveBeenCalled();
+
     // A dispatch that landed retries only the stamp, so the cap does
     // not apply even past the window: no message is sent on that path.
-    expect(
-      shouldRetryAlert(
-        {
-          alerted_at: null,
-          dispatched_at: "2026-11-12T15:05:00Z",
-          detected_at: "2026-11-12T15:00:00Z"
-        },
-        now
-      )
-    ).toBe(true);
+    const stampOnly = await run({
+      alerted_at: null,
+      dispatched_at: "2026-11-12T15:05:00Z",
+      detected_at: "2026-11-12T15:00:00Z"
+    });
+    expect(stampOnly.result.alertsSent).toBe(0);
+    expect(stampOnly.dispatch).not.toHaveBeenCalled();
+    expect(stampOnly.markAlerted).toHaveBeenCalledWith("conflict-1");
   });
 
   it("finds nothing when every source agrees", async () => {
@@ -1322,8 +1338,7 @@ describe("knowledge-contradiction scan", () => {
         profile_md: ""
       })
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.conflictsFound).toBe(0);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(dispatch).not.toHaveBeenCalled();
   });
@@ -1332,9 +1347,7 @@ describe("knowledge-contradiction scan", () => {
     const { deps, dispatch } = kypDeps({
       fetchConfig: vi.fn().mockResolvedValue(null)
     });
-    const result = await scanBusiness(BIZ, deps);
-    expect(result.sourcesScanned).toBe(3);
-    expect(result.conflictsFound).toBe(0);
+    const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(dispatch).not.toHaveBeenCalled();
   });
@@ -1449,7 +1462,7 @@ describe("knowledge-contradiction scan", () => {
       }
     );
     const { deps } = kypDeps({ extractPolicies });
-    await scanBusiness(BIZ, deps);
+    await sweep(deps);
     expect(extractPolicies).toHaveBeenCalledTimes(1);
     expect(seenSignal).toBeInstanceOf(AbortSignal);
     expect(seenSignal?.aborted).toBe(false);
@@ -1470,10 +1483,9 @@ describe("knowledge-contradiction scan", () => {
         }
       );
       const { deps } = kypDeps({ extractPolicies });
-      const promise = scanBusiness(BIZ, deps);
-      await vi.advanceTimersByTimeAsync(POLICY_EXTRACT_TIMEOUT_MS + 1000);
+      const promise = sweep(deps);
+      await vi.advanceTimersByTimeAsync(30_000 + 1000);
       const result = await promise;
-      expect(result.conflictsFound).toBe(1);
       expect(result.newConflicts).toBe(1);
       expect(extractPolicies).toHaveBeenCalledTimes(1);
     } finally {
@@ -1486,7 +1498,7 @@ describe("knowledge-contradiction scan", () => {
     let clock = 0;
     // Each tenant takes just under a third of the time a worst-case
     // batch may still fit in, so the second batch starts too.
-    const perTenantMs = Math.floor((SWEEP_ROUTE_CAP_MS - SWEEP_BATCH_RESERVE_MS) / 3) - 1000;
+    const perTenantMs = Math.floor((150_000 - 45_000) / 3) - 1000;
     const scanOne = vi.fn(async (businessId: string) => {
       order.push(businessId);
       clock += perTenantMs;
@@ -1526,7 +1538,7 @@ describe("knowledge-contradiction scan", () => {
     // longer fits under the route cap, even though the sweep budget
     // is far from exhausted. The run stops early and still writes
     // its resume row for the unscanned tenants.
-    const perTenantMs = Math.floor((SWEEP_ROUTE_CAP_MS - SWEEP_BATCH_RESERVE_MS) / 3) + 1000;
+    const perTenantMs = Math.floor((150_000 - 45_000) / 3) + 1000;
     const scanOne = vi.fn(async (businessId: string) => {
       order.push(businessId);
       clock += perTenantMs;
@@ -1641,7 +1653,10 @@ describe("knowledge-contradiction scan", () => {
   });
 
   it("reads recent outbound messages from central for a central tenant", async () => {
-    const smsRows = [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }];
+    // The sent SMS carries a price nothing else states, so the sweep's
+    // detected conflict proves the outbound read ran through the
+    // default fetchOutbound with the injected client.
+    const smsRows = [{ id: "sms-1", body: "Rate $300/week.", created_at: "2026-11-19T00:00:00Z" }];
     const emailRows = [
       { id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }
     ];
@@ -1657,27 +1672,33 @@ describe("knowledge-contradiction scan", () => {
         })
       }))
     };
-    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-      client: db as never,
-      isVpsMode: async () => false
-    });
-    expect(out.sms).toEqual(smsRows);
-    expect(out.email).toEqual(emailRows);
+    vi.mocked(isVpsReadMode).mockResolvedValue(false);
+    const { deps, insert } = kypDeps({ client: db as never, fetchOutbound: undefined });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
+    expect(db.from).toHaveBeenCalledWith("sms_outbound_log");
+    expect(db.from).toHaveBeenCalledWith("email_log");
   });
 
   it("reads recent outbound messages from the box for a vps tenant", async () => {
-    const readMoved = vi.fn(async (_biz: string, req: { table: string }) =>
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    vi.mocked(readMovedRows).mockImplementation(async (_biz: string, req: { table: string }) =>
       req.table === "sms_outbound_log"
-        ? [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }]
+        ? [{ id: "sms-1", body: "Rate $300/week.", created_at: "2026-11-19T00:00:00Z" }]
         : [{ id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }]
     );
-    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-      isVpsMode: async () => true,
-      readMoved: readMoved as never
-    });
-    expect(out.sms).toHaveLength(1);
-    expect(out.email).toHaveLength(1);
-    expect(readMoved).toHaveBeenCalledTimes(2);
+    const { deps, insert } = kypDeps({ fetchOutbound: undefined });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
+    expect(readMovedRows).toHaveBeenCalledTimes(2);
   });
 
   it("throws a readable error when the central outbound read fails", async () => {
@@ -1690,16 +1711,17 @@ describe("knowledge-contradiction scan", () => {
         limit: vi.fn().mockResolvedValue({ data: null, error: new Error("db down") })
       }))
     };
-    await expect(
-      listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-        client: db as never,
-        isVpsMode: async () => false
-      })
-    ).rejects.toThrow("listRecentOutboundMessages(sms): db down");
+    vi.mocked(isVpsReadMode).mockResolvedValue(false);
+    const { deps } = kypDeps({ client: db as never, fetchOutbound: undefined });
+    const result = await sweep(deps);
+    expect(result.errors).toEqual([
+      { businessId: BIZ, message: "listRecentOutboundMessages(sms): db down" }
+    ]);
+    expect(result.scanned).toBe(0);
   });
 
   it("reads the service client when no client is injected", async () => {
-    const smsRows = [{ id: "sms-1", body: "Rate $100/week.", created_at: "2026-11-19T00:00:00Z" }];
+    const smsRows = [{ id: "sms-1", body: "Rate $300/week.", created_at: "2026-11-19T00:00:00Z" }];
     const emailRows = [
       { id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }
     ];
@@ -1715,12 +1737,15 @@ describe("knowledge-contradiction scan", () => {
         })
       }))
     };
+    vi.mocked(isVpsReadMode).mockResolvedValue(false);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
-    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-      isVpsMode: async () => false
-    });
-    expect(out.sms).toEqual(smsRows);
-    expect(out.email).toEqual(emailRows);
+    const { deps, insert } = kypDeps({ fetchOutbound: undefined });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
     expect(createSupabaseServiceClient).toHaveBeenCalled();
   });
 
@@ -1738,12 +1763,13 @@ describe("knowledge-contradiction scan", () => {
         )
       }))
     };
-    await expect(
-      listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-        client: db as never,
-        isVpsMode: async () => false
-      })
-    ).rejects.toThrow("listRecentOutboundMessages(email): email db down");
+    vi.mocked(isVpsReadMode).mockResolvedValue(false);
+    const { deps } = kypDeps({ client: db as never, fetchOutbound: undefined });
+    const result = await sweep(deps);
+    expect(result.errors).toEqual([
+      { businessId: BIZ, message: "listRecentOutboundMessages(email): email db down" }
+    ]);
+    expect(result.scanned).toBe(0);
   });
 
   it("treats null data pages as empty lists", async () => {
@@ -1756,10 +1782,18 @@ describe("knowledge-contradiction scan", () => {
         limit: vi.fn().mockResolvedValue({ data: null, error: null })
       }))
     };
-    const out = await listRecentOutboundMessages(BIZ, "2026-11-06T00:00:00Z", {
-      client: db as never,
-      isVpsMode: async () => false
-    });
-    expect(out).toEqual({ sms: [], email: [] });
+    vi.mocked(isVpsReadMode).mockResolvedValue(false);
+    const { deps, insert } = kypDeps({ client: db as never, fetchOutbound: undefined });
+    const result = await sweep(deps);
+    // Null pages read as empty lists: the outbound contributes nothing,
+    // so the scan finds only the standard identity-vs-flow conflict.
+    expect(result.newConflicts).toBe(1);
+    expect(result.errors).toEqual([]);
+    const detected = insert.mock.calls[0]?.[1] as {
+      values: Array<{ displayValues: string[] }>;
+    };
+    const shown = detected.values.flatMap((v) => v.displayValues);
+    expect(shown).toHaveLength(3);
+    expect(shown).toEqual(expect.arrayContaining(["$100/week", "$200/week", "$800/month"]));
   });
 });
