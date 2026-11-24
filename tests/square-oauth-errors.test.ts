@@ -266,7 +266,7 @@ describe("square token exchange carries the Square error body", () => {
       }
     ]);
     expect(squareOAuthFailureMessage({ error: err })).toBe(
-      "Square rejected the authorization - please try connecting again"
+      "Square rejected the authorization. Please try connecting again"
     );
   });
 

@@ -19,8 +19,8 @@ export type SquareOAuthFailureInput = {
   authorizeError?: string;
 };
 
-const GENERIC_MESSAGE = "Square connection failed - please try again";
-const TROUBLE_MESSAGE = "Square is having trouble - try again in a few minutes";
+const GENERIC_MESSAGE = "Square connection failed. Please try again.";
+const TROUBLE_MESSAGE = "Square is having trouble. Try again in a few minutes.";
 
 function squareEntriesOf(error: unknown): SquareErrorEntry[] {
   return error instanceof SquareOAuthError ? (error.squareErrors ?? []) : [];
@@ -42,7 +42,7 @@ export function squareOAuthFailureMessage(input: {
   const authorizeError = input.authorizeError;
   if (authorizeError) {
     if (authorizeError === "access_denied") {
-      return "You declined access - connect Square again when you are ready";
+      return "You declined access. Connect Square again when you are ready";
     }
     if (authorizeError === "server_error" || authorizeError === "temporarily_unavailable") {
       return TROUBLE_MESSAGE;
@@ -52,13 +52,13 @@ export function squareOAuthFailureMessage(input: {
   const error = input.error;
   if (error instanceof SquareOAuthError) {
     if (error.code === "invalid_client" || hasEntryCode(error, "invalid_client")) {
-      return "There is a problem on our side with Square - please try again later or contact support";
+      return "There is a problem on our side with Square. Please try again later, or email support@newcoworker.com";
     }
     if (error.code === "no_location") {
       return "Square has no active location to take payments";
     }
     if (error.code === "invalid_grant" || hasEntryCode(error, "invalid_grant")) {
-      return "Square rejected the authorization - please try connecting again";
+      return "Square rejected the authorization. Please try connecting again";
     }
     if (error.code === "upstream_timeout") {
       return TROUBLE_MESSAGE;

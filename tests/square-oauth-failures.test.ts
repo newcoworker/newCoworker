@@ -18,22 +18,22 @@ const BUSINESS_ID = "11111111-1111-4111-8111-111111111111";
 describe("squareOAuthFailureMessage", () => {
   it("says the owner declined access", () => {
     expect(squareOAuthFailureMessage({ authorizeError: "access_denied" })).toBe(
-      "You declined access - connect Square again when you are ready"
+      "You declined access. Connect Square again when you are ready"
     );
   });
 
   it("says Square is having trouble for a server-side authorize error", () => {
     expect(squareOAuthFailureMessage({ authorizeError: "server_error" })).toBe(
-      "Square is having trouble - try again in a few minutes"
+      "Square is having trouble. Try again in a few minutes."
     );
     expect(squareOAuthFailureMessage({ authorizeError: "temporarily_unavailable" })).toBe(
-      "Square is having trouble - try again in a few minutes"
+      "Square is having trouble. Try again in a few minutes."
     );
   });
 
   it("falls back to generic for an unmapped authorize error", () => {
     expect(squareOAuthFailureMessage({ authorizeError: "invalid_scope" })).toBe(
-      "Square connection failed - please try again"
+      "Square connection failed. Please try again."
     );
   });
 
@@ -44,13 +44,13 @@ describe("squareOAuthFailureMessage", () => {
       401
     );
     expect(squareOAuthFailureMessage({ error: byCode })).toBe(
-      "There is a problem on our side with Square - please try again later or contact support"
+      "There is a problem on our side with Square. Please try again later, or email support@newcoworker.com"
     );
     const byEntry = new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401, [
       { code: "invalid_client" }
     ]);
     expect(squareOAuthFailureMessage({ error: byEntry })).toBe(
-      "There is a problem on our side with Square - please try again later or contact support"
+      "There is a problem on our side with Square. Please try again later, or email support@newcoworker.com"
     );
   });
 
@@ -59,7 +59,7 @@ describe("squareOAuthFailureMessage", () => {
       { code: "service.not_authorized", detail: "Not Authorized" }
     ]);
     expect(squareOAuthFailureMessage({ error })).toBe(
-      "There is a problem on our side with Square - please try again later or contact support"
+      "There is a problem on our side with Square. Please try again later, or email support@newcoworker.com"
     );
   });
 
@@ -76,14 +76,14 @@ describe("squareOAuthFailureMessage", () => {
       squareOAuthFailureMessage({
         error: new SquareOAuthError("invalid_grant", "Square rejected the authorization", 401)
       })
-    ).toBe("Square rejected the authorization - please try connecting again");
+    ).toBe("Square rejected the authorization. Please try connecting again");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square token exchange failed", 400, [
           { code: "invalid_grant" }
         ])
       })
-    ).toBe("Square rejected the authorization - please try connecting again");
+    ).toBe("Square rejected the authorization. Please try connecting again");
   });
 
   it("says Square is having trouble for timeouts and 5xx", () => {
@@ -91,33 +91,33 @@ describe("squareOAuthFailureMessage", () => {
       squareOAuthFailureMessage({
         error: new SquareOAuthError("upstream_timeout", "Square did not respond")
       })
-    ).toBe("Square is having trouble - try again in a few minutes");
+    ).toBe("Square is having trouble. Try again in a few minutes.");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square token exchange failed", 500)
       })
-    ).toBe("Square is having trouble - try again in a few minutes");
+    ).toBe("Square is having trouble. Try again in a few minutes.");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square token exchange failed", 400, [
           { code: "temporarily_unavailable" }
         ])
       })
-    ).toBe("Square is having trouble - try again in a few minutes");
+    ).toBe("Square is having trouble. Try again in a few minutes.");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square request failed", 429, [
           { code: "RATE_LIMITED", category: "RATE_LIMIT_ERROR", detail: "Too many requests" }
         ])
       })
-    ).toBe("Square is having trouble - try again in a few minutes");
+    ).toBe("Square is having trouble. Try again in a few minutes.");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square request failed", 400, [
           { code: "THROTTLED", category: "RATE_LIMIT_ERROR", detail: "Too many requests" }
         ])
       })
-    ).toBe("Square is having trouble - try again in a few minutes");
+    ).toBe("Square is having trouble. Try again in a few minutes.");
   });
 
   it("says Square is not configured", () => {
@@ -133,16 +133,16 @@ describe("squareOAuthFailureMessage", () => {
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square request failed", 400)
       })
-    ).toBe("Square connection failed - please try again");
+    ).toBe("Square connection failed. Please try again.");
     expect(
       squareOAuthFailureMessage({
         error: new SquareOAuthError("request_failed", "Square request failed")
       })
-    ).toBe("Square connection failed - please try again");
+    ).toBe("Square connection failed. Please try again.");
     expect(squareOAuthFailureMessage({ error: new Error("boom") })).toBe(
-      "Square connection failed - please try again"
+      "Square connection failed. Please try again."
     );
-    expect(squareOAuthFailureMessage({})).toBe("Square connection failed - please try again");
+    expect(squareOAuthFailureMessage({})).toBe("Square connection failed. Please try again.");
   });
 });
 
