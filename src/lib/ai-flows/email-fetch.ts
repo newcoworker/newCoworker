@@ -112,7 +112,7 @@ export function pickBestMatch(
  * Read the most recent messages after a moment from one Gmail mailbox.
  * By default the search is `after:<t> in:inbox` (main's behavior) and a
  * failed per-message fetch is skipped. With the oneshot opt-ins the
- * search is `from:<addr> after:<t>` when the caller filters by a full
+ * search is `from:"<addr>" after:<t>` when the caller filters by a full
  * address, with no `in:inbox`, so a reply the owner archived (or that
  * landed outside the inbox) is still found, and a failed per-message
  * fetch throws instead of being skipped, so a half-read mailbox never
@@ -128,7 +128,10 @@ async function readGmailInbox(
   options: EmailFetchOptions = {}
 ): Promise<{ messages: InboundEmailMessage[]; capped: boolean }> {
   const from = options.providerSenderFilter ? providerFromAddress(fromContains) : "";
-  const parts = [from ? `from:${from}` : "", `after:${Math.floor(sinceMs / 1000)}`];
+  // Gmail splits an unquoted from: value at a plus, so quote the address;
+  // strip any double quote from the value so it cannot break out of the quotes.
+  const safeFrom = from.replace(/"/g, "");
+  const parts = [from ? `from:"${safeFrom}"` : "", `after:${Math.floor(sinceMs / 1000)}`];
   if (!options.allFolders) parts.push("in:inbox");
   const query = parts.filter((p) => p.length > 0).join(" ");
   const q = encodeURIComponent(query);

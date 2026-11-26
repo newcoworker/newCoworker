@@ -248,7 +248,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     ).rejects.toThrow("email_not_connected");
   });
 
-  /** The Gmail list query, decoded: `from:<addr> after:<t>` with no in:inbox. */
+  /** The Gmail list query, decoded: `from:"<addr>" after:<t>` with no in:inbox. */
   function gmailQuery(endpoint: string): string {
     return decodeURIComponent(endpoint.split("q=")[1] ?? "");
   }
@@ -279,7 +279,37 @@ describe("findMatchingInboundEmail: Gmail", () => {
       { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
     );
     expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
-    expect(gmailQuery(listEndpoint)).toContain("from:platform-support@homelight.com");
+    expect(gmailQuery(listEndpoint)).toContain('from:"platform-support@homelight.com"');
+    expect(gmailQuery(listEndpoint)).not.toContain("in:inbox");
+  });
+
+  it("quotes a plus-address sender, so Gmail does not split it at the plus (round 6 item 1)", async () => {
+    let listEndpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      const endpoint = req.endpoint;
+      if (endpoint.includes("/messages?")) {
+        listEndpoint = endpoint;
+        return { data: { messages: [{ id: "m1" }] } } as never;
+      }
+      return {
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "a+b@x.com" }],
+            mimeType: "text/plain",
+            body: { data: b64url("Javier details") }
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "a+b@x.com", lookbackMinutes: 30 },
+      DB,
+      { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
+    );
+    expect(r).toMatchObject({ found: true, from: "a+b@x.com" });
+    expect(gmailQuery(listEndpoint)).toContain('from:"a+b@x.com"');
     expect(gmailQuery(listEndpoint)).not.toContain("in:inbox");
   });
 
