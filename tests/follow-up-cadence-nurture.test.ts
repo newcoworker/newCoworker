@@ -1249,6 +1249,31 @@ describe("classifyCadenceReply", () => {
     ["went with another realtor, remove me", "not_interested"],
     ["nos fuimos con otro agente, gracias", "not_interested"],
     ["Ya firmamos con otro agente", "not_interested"],
+    // Wave rebase, item 1: "send me nothing" (and no more, anything
+    // else, nada) after another-agent is a refusal, not a redirect:
+    // the send-me request asks for nothing, so the series ends.
+    ["We have already gone with another agent, send me nothing", "not_interested"],
+    ["We have already gone with another agent, send me no more", "not_interested"],
+    ["We have already gone with another agent, send me anything else", "not_interested"],
+    ["We went with another agent, send me nada", "not_interested"],
+    ["We went with another agent, send me nothing", "not_interested"],
+    ["We went with another agent, send me listings", "other"],
+    // Wave rebase, item 2: a past-tense statement with a backward
+    // time reference ends the series; last week and yesterday are
+    // when it happened, not a time limit on the decision.
+    ["We signed with another realtor last week", "not_interested"],
+    ["We signed with another realtor yesterday", "not_interested"],
+    ["We went with another agent last week", "not_interested"],
+    ["We went with another agent yesterday", "not_interested"],
+    // Wave rebase, item 3: "with" is optional for hired, chose,
+    // chosen and picked: choosing an agent needs no preposition.
+    ["We hired a different realtor", "not_interested"],
+    ["We hired another agent", "not_interested"],
+    ["We chose another agent", "not_interested"],
+    ["We have chosen another agent", "not_interested"],
+    ["We picked a different realtor", "not_interested"],
+    ["We picked another agent", "not_interested"],
+    ["We chose another agent for now", "other"],
     // Round 15, item 2: a stop plus a goodbye is still a stop.
     ["Stop. Thanks, bye", "not_interested"],
     ["Stop, bye", "not_interested"],

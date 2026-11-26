@@ -1658,10 +1658,25 @@ function cleanCadenceText(text: string): string {
  * next year", "we went with another broker last time, now we want
  * you", "fuimos con otra agente por ahora, quizas el proximo ano".
  * A refusal after it ("stop texting me", "remove me") is not a
- * limit or a redirect, so the statement still ends the series.
+ * limit or a redirect, so the statement still ends the series. A
+ * backward-looking time reference is not a limit either: "signed
+ * with another realtor last week" and "went with another agent
+ * yesterday" say when it happened, so they end the series. In the
+ * "last time" example the cancellation comes from "now we want
+ * you", not from "last time" itself.
  */
 const ANOTHER_AGENT_AFTER_BLOCKER =
-  /\b(for now|for the time being|for a while|temporarily|next year|next week|next month|last time|last week|last month|last year|yesterday|tomorrow|por ahora|el proximo ano|proximo ano|la proxima vez|maybe|might|quizas|tal vez|want you|want us|call me|text me|reach out)\b/;
+  /\b(for now|for the time being|for a while|temporarily|next year|next week|next month|tomorrow|por ahora|el proximo ano|proximo ano|la proxima vez|maybe|might|quizas|tal vez|want you|want us|call me|text me|reach out)\b/;
+
+/**
+ * A "send me" request that asks for nothing is a refusal, not a
+ * redirect: "send me nothing", "send me no more", "send me anything
+ * else", "send me nada". The redirect check reads "send me" alone
+ * and would otherwise treat the refusal as a request for more
+ * listings, pausing a series the lead just ended.
+ */
+const ANOTHER_AGENT_SEND_NOTHING =
+  /\bsend me (nothing|no more|anything else|nada)\b/;
 
 /**
  * Clause boundaries for the another-agent rule: the words but, pero,
@@ -1701,7 +1716,9 @@ const ANOTHER_AGENT_LEAD_PATTERN = [
  * subject (I, I'm, we've, we, my wife and I, nosotros), up to three
  * helper words or phrases, a go, sign, hire or choose verb, with or
  * con, another, a different, other or otro, and agent, realtor,
- * broker, agente or corredor. A question, conditional, hedge or
+ * broker, agente or corredor. Hired, chose, chosen and picked take
+ * an optional with: "we hired a different realtor" and "we chose
+ * another agent" choose an agent with no preposition. A question, conditional, hedge or
  * negation cannot start a clause this rule matches, because none of
  * those words is a softener, a subject or a helper: "did we go",
  * "why are we going", "if we go", "maybe we went", "not we went",
@@ -1715,8 +1732,8 @@ const ANOTHER_AGENT_CLAUSE_MATCH = new RegExp(
   `^(?:(?:${ANOTHER_AGENT_LEAD_PATTERN}) )*` +
     `(?:(?:my \\w+ and i|i|im|ive|we|were|weve|nosotros) )?` +
     `(?:(?:are going to|going to|decided to|ended up|are|have|ve|already|just|finally|was|were|had|been|decidimos|ya) ){0,3}` +
-    `(?:go|going|went|gone|sign|signed|hire|chose|(?:nos )?(?:quedamos|fuimos|vamos|firmamos|irnos|ir)) ` +
-    `(?:with|con) (?:another|a different|other|otro|otra) (?:agent|realtor|broker|agente|corredor)\\b`
+    `(?:(?:go|going|went|gone|sign|signed|hire|(?:nos )?(?:quedamos|fuimos|vamos|firmamos|irnos|ir)) (?:with|con) |(?:hired|chose|chosen|picked) (?:(?:with|con) )?)` +
+    `(?:another|a different|other|otro|otra) (?:agent|realtor|broker|agente|corredor)\\b`
 );
 
 /**
@@ -1745,7 +1762,10 @@ function hasAnotherAgentOptOut(raw: string): boolean {
     if (!match) continue;
     const after = `${clause.slice(match[0].length)} ${clauses.slice(i + 1).join(" ")}`;
     if (ANOTHER_AGENT_AFTER_BLOCKER.test(after)) continue;
-    if (hasRedirect(after)) continue;
+    // A "send me nothing" tail is a refusal, not a redirect: the
+    // redirect check reads "send me" alone, so exempt the tail that
+    // asks for nothing (nothing, no more, anything else, nada).
+    if (hasRedirect(after) && !ANOTHER_AGENT_SEND_NOTHING.test(after)) continue;
     return true;
   }
   return false;
