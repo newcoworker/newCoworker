@@ -705,18 +705,28 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // never passed here, so a fail-but-charge left no durable trace of the
         // exact item_id and hostname we sent, which is what you need to tell a
         // renamed SKU apart from a rejected hostname after the fact.
+        // `purchase_pending` is recorded the same way: a pending order can
+        // settle for minutes with no other progress, and each of these rows
+        // is also the job heartbeat, so without them the stuck-job checker
+        // would claim the job at 10 minutes and start a second run.
         onProgress: (phase, meta) => {
-          if (phase !== "purchase_initiated") return;
-          logger.info("Hostinger purchase initiated", { businessId, ...meta });
+          if (phase !== "purchase_initiated" && phase !== "purchase_pending") return;
+          const pending = phase === "purchase_pending";
+          logger.info(pending ? "Hostinger purchase pending" : "Hostinger purchase initiated", {
+            businessId,
+            ...meta
+          });
           void recordProvisioningProgress({
             businessId,
-            phase: "purchase_initiated",
-            percent: 10,
-            message: `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
+            phase,
+            percent: pending ? 12 : 10,
+            message: pending
+              ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
+              : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
             source: "orchestrator",
             status: "thinking"
           }).catch((err: unknown) => {
-            logger.warn("failed to record purchase_initiated", {
+            logger.warn(`failed to record ${phase}`, {
               businessId,
               error: err instanceof Error ? err.message : String(err)
             });

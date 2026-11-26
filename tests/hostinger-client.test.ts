@@ -272,6 +272,49 @@ describe("HostingerClient (real API)", () => {
     expect(order.virtualMachines[0].id).toBe(123);
   });
 
+  // Hostinger's purchase call can now return 200 with a pending order and no
+  // VM yet: { id, subscription_id: null, status: "payment_initiated" }. That
+  // is a success, not an unreadable body: the caller polls until the VM and
+  // subscription appear instead of throwing.
+  it("purchaseVirtualMachine returns a pending order for payment_initiated with no VM", async () => {
+    const fetchMock = vi.fn(async () =>
+      ok({ id: 49658725, subscription_id: null, status: "payment_initiated" })
+    );
+    const order = await makeClient(fetchMock).purchaseVirtualMachine({
+      item_id: "hostingercom-vps-kvm2-usd-1m",
+      setup: { data_center_id: 24, template_id: 1121 }
+    });
+    expect(order.orderId).toBe("49658725");
+    expect(order.virtualMachines).toEqual([]);
+    expect(order.status).toBe("payment_initiated");
+    expect(order.subscriptionId).toBeNull();
+  });
+
+  it("purchaseVirtualMachine carries the subscription id on a pending order when present", async () => {
+    const fetchMock = vi.fn(async () =>
+      ok({ id: 49658725, subscription_id: "sub-pending", status: "payment_initiated" })
+    );
+    const order = await makeClient(fetchMock).purchaseVirtualMachine({
+      item_id: "hostingercom-vps-kvm2-usd-1m",
+      setup: { data_center_id: 24, template_id: 1121 }
+    });
+    expect(order.orderId).toBe("49658725");
+    expect(order.status).toBe("payment_initiated");
+    expect(order.subscriptionId).toBe("sub-pending");
+  });
+
+  it("purchaseVirtualMachine returns a pending order with a null id when Hostinger sends none", async () => {
+    const fetchMock = vi.fn(async () => ok({ status: "payment_initiated" }));
+    const order = await makeClient(fetchMock).purchaseVirtualMachine({
+      item_id: "hostingercom-vps-kvm2-usd-1m",
+      setup: { data_center_id: 24, template_id: 1121 }
+    });
+    expect(order.orderId).toBeNull();
+    expect(order.virtualMachines).toEqual([]);
+    expect(order.status).toBe("payment_initiated");
+    expect(order.subscriptionId).toBeNull();
+  });
+
   it("purchaseVirtualMachine returns the VM even when the reply carries no order id", async () => {
     const fetchMock = vi.fn(async () => ok({ virtual_machine: { id: 555, state: "initial" } }));
     const order = await makeClient(fetchMock).purchaseVirtualMachine({

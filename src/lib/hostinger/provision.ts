@@ -33,6 +33,7 @@
 
 import { logger } from "@/lib/logger";
 import {
+  HostingerApiError,
   type Action,
   type CatalogItem,
   type HostingerClient,
@@ -371,6 +372,7 @@ export type ProvisioningPhase =
   | "public_key_uploaded"
   | "post_install_script_registered"
   | "purchase_initiated"
+  | "purchase_pending"
   | "purchase_completed"
   | "vps_running"
   | "monarx_installed"
@@ -591,7 +593,25 @@ export async function provisionVpsForBusiness(
   // carrying the raw body when it cannot find a VM, so there is exactly one
   // place that knows what a purchase reply looks like.
   const order = await client.purchaseVirtualMachine(purchaseReq);
-  const vm = order.virtualMachines[0];
+  let vm = order.virtualMachines[0];
+  if (order.status === "payment_initiated") {
+    // The charge landed but payment has not settled yet, so Hostinger
+    // returned an order with no VM. Poll until the VM appears under the
+    // hostname we bought it with; the billing subscription id is resolved
+    // in step 7 from the VM or a billing-list lookup, as on the completed
+    // path. The poll throws a HostingerApiError at the purchase endpoint on
+    // timeout, so the orchestrator's fail-but-charge reconciler goes and
+    // finds the box by hostname instead of abandoning a paid order.
+    vm = await waitForPendingOrderVm({
+      client,
+      hostname,
+      orderId: order.orderId,
+      pollInterval,
+      timeoutMs: readyTimeout,
+      sleep,
+      onProgress
+    });
+  }
   onProgress?.("purchase_completed", {
     virtualMachineId: vm.id,
     orderId: order.orderId
@@ -982,6 +1002,59 @@ function assertSafeTier(tier: string): asserts tier is "starter" | "standard" {
     throw new Error(
       `buildDefaultPostInstallScript: tier must be 'starter' or 'standard', got '${tier}'`
     );
+  }
+}
+
+/**
+ * Poll `listVirtualMachines` for the VM a pending (`payment_initiated`)
+ * order creates, matching on the hostname the purchase request carried.
+ * Hostinger materializes the VM after payment settles; until then the
+ * purchase response carries no VM id, so there is nothing else to key on.
+ * The hostname match is the same signature the fail-but-charge reconciler
+ * uses, so a VM found here is the box this order paid for.
+ *
+ * Emits `purchase_pending` progress at most once a minute so the job
+ * heartbeat stays fresh through a long settle instead of going stale and
+ * letting the stuck-job checker start a second run. On timeout throws a
+ * `HostingerApiError` at the purchase endpoint: the charge has landed and
+ * the orchestrator's reconciler keys on exactly that shape to go find the
+ * box by hostname.
+ */
+async function waitForPendingOrderVm(args: {
+  client: HostingerClient;
+  hostname: string;
+  orderId: string | null;
+  pollInterval: number;
+  timeoutMs: number;
+  sleep: (ms: number) => Promise<void>;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+}): Promise<VirtualMachine> {
+  const deadline = Date.now() + args.timeoutMs;
+  let lastProgressAt = 0;
+  for (;;) {
+    const vms = await args.client.listVirtualMachines();
+    const match = vms.find((vm) => vm.hostname === args.hostname);
+    if (match) return match;
+    const nowMs = Date.now();
+    if (nowMs - lastProgressAt >= 60_000) {
+      lastProgressAt = nowMs;
+      args.onProgress?.("purchase_pending", {
+        orderId: args.orderId,
+        hostname: args.hostname,
+        elapsedMs: args.timeoutMs - (deadline - nowMs)
+      });
+    }
+    if (nowMs >= deadline) {
+      throw new HostingerApiError(
+        "/api/vps/v1/virtual-machines",
+        200,
+        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+        `Hostinger order for hostname ${args.hostname} is still payment_initiated after ` +
+          `${args.timeoutMs}ms: no VM appeared. ` +
+          "The charge may still have gone through; reconcile before retrying."
+      );
+    }
+    await args.sleep(args.pollInterval);
   }
 }
 

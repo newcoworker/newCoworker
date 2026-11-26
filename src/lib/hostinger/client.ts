@@ -203,19 +203,37 @@ export type VirtualMachine = {
  */
 type VirtualMachineOrderWire = {
   /** Live shape. */
-  order?: { id?: number | string | null } | null;
+  order?: { id?: number | string | null; subscription_id?: string | null } | null;
   virtual_machine?: VirtualMachine | null;
   /** Legacy shape this client was first written against. */
   order_id?: string | null;
   virtual_machines?: VirtualMachine[] | null;
+  /**
+   * Pending-order shape: the purchase call can return 200 with an order id
+   * and no VM yet, e.g. `{ id, subscription_id: null,
+   * status: "payment_initiated" }`. The VM and subscription appear after
+   * payment settles; the caller polls for them instead of throwing.
+   */
+  id?: number | string | null;
+  subscription_id?: string | null;
+  status?: string | null;
 };
 
-/** Normalized purchase result. `virtualMachines` is never empty: {@link purchaseVirtualMachine} throws instead. */
+/**
+ * Normalized purchase result. `virtualMachines` is empty while the order is
+ * pending (`status === "payment_initiated"`); once the order completes it
+ * holds the VM the order created. {@link purchaseVirtualMachine} throws on
+ * any other unreadable body instead of returning an empty order.
+ */
 export type VirtualMachineOrder = {
   /** Order id as a string, or null when Hostinger sent the VM without one. */
   orderId: string | null;
   /** One entry per VM the order created. We always buy one at a time. */
   virtualMachines: VirtualMachine[];
+  /** `"completed"` once a VM is attached, `"payment_initiated"` while the order is still pending. */
+  status: "completed" | "payment_initiated";
+  /** Billing subscription id once Hostinger assigns one, null while pending or when omitted. */
+  subscriptionId: string | null;
 };
 
 /** A wire VM is usable only if it carries the numeric id every later call keys on. */
@@ -224,9 +242,12 @@ function isUsableVirtualMachine(vm: unknown): vm is VirtualMachine {
 }
 
 /**
- * Read a purchase response in either wire shape. Returns null when neither
- * spelling yields a VM, which is the only case the caller must treat as a
- * failure (the money may still have moved, see {@link purchaseVirtualMachine}).
+ * Read a purchase response in either wire shape. Returns a pending order when
+ * the reply carries `status: "payment_initiated"` and no VM yet; the money
+ * is moving and the VM appears after payment settles. Returns null when
+ * neither spelling yields a VM nor a pending order, which is the only case
+ * the caller must treat as a failure (the money may still have moved, see
+ * {@link purchaseVirtualMachine}).
  */
 function normalizeVirtualMachineOrder(body: unknown): VirtualMachineOrder | null {
   if (typeof body !== "object" || body === null) return null;
@@ -236,11 +257,24 @@ function normalizeVirtualMachineOrder(body: unknown): VirtualMachineOrder | null
     : isUsableVirtualMachine(wire.virtual_machine)
       ? [wire.virtual_machine]
       : [];
-  if (virtualMachines.length === 0) return null;
-  const rawOrderId = wire.order_id ?? wire.order?.id ?? null;
+  const rawOrderId = wire.order_id ?? wire.order?.id ?? wire.id ?? null;
+  const rawSubscriptionId = wire.subscription_id ?? wire.order?.subscription_id ?? null;
+  if (virtualMachines.length === 0) {
+    // Exactly this status is a pending order. Any other status without a VM
+    // (e.g. "queued") is still unreadable and must throw at the caller.
+    if (wire.status !== "payment_initiated") return null;
+    return {
+      orderId: rawOrderId === null ? null : String(rawOrderId),
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: rawSubscriptionId === null ? null : String(rawSubscriptionId)
+    };
+  }
   return {
     orderId: rawOrderId === null ? null : String(rawOrderId),
-    virtualMachines
+    virtualMachines,
+    status: "completed",
+    subscriptionId: rawSubscriptionId === null ? null : String(rawSubscriptionId)
   };
 }
 
@@ -453,6 +487,11 @@ export class HostingerClient {
    * a bare Error and kept nothing), and the orchestrator's fail-but-charge
    * reconciler keys on `HostingerApiError` at this endpoint, so a bare Error
    * would skip the very recovery that finds the box we just paid for.
+   *
+   * A 200 with `status: "payment_initiated"` and no VM yet is NOT unreadable:
+   * it returns a pending order (`status: "payment_initiated"`,
+   * `virtualMachines: []`) and the caller polls until the VM and
+   * subscription appear.
    */
   async purchaseVirtualMachine(req: VpsPurchaseRequest): Promise<VirtualMachineOrder> {
     const endpoint = "/api/vps/v1/virtual-machines";

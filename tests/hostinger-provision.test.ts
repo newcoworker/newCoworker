@@ -199,6 +199,161 @@ describe("provisionVpsForBusiness", () => {
     expect(purchaseArg.setup.hostname).toMatch(/^nc-[A-Za-z0-9-]+\.newcoworker\.com$/);
   });
 
+  it("polls for the VM when the purchase returns a pending payment_initiated order", async () => {
+    // The purchase replies with an order and no VM; the VM appears under the
+    // hostname we bought it with once payment settles. The list mock returns
+    // nothing on the first poll, then the VM wearing the purchase hostname.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [{ id: 42, state: "initial", hostname: purchaseArg.setup.hostname }];
+      });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    const phases: string[] = [];
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: dbInsert },
+        onProgress: (p) => phases.push(p)
+      }
+    );
+
+    expect(result.virtualMachineId).toBe(42);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(listVirtualMachines).toHaveBeenCalledTimes(2);
+    expect(phases).toEqual([
+      "keypair_generated",
+      "public_key_uploaded",
+      "purchase_initiated",
+      "purchase_pending",
+      "purchase_completed",
+      "vps_running",
+      "monarx_installed",
+      "ssh_key_persisted"
+    ]);
+  });
+
+  it("polls a pending order without a progress hook", async () => {
+    // The pending poll's progress emission is optional: a caller with no
+    // onProgress must still resolve the order instead of crashing on the
+    // missing hook.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [{ id: 42, state: "initial", hostname: purchaseArg.setup.hostname }];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+  });
+
+  it("throws a reconcilable HostingerApiError when a pending order never produces a VM", async () => {
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: (p) => phases.push(p)
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      // The orchestrator's fail-but-charge reconciler keys on exactly this
+      // shape: HostingerApiError at the purchase endpoint, so it goes and
+      // finds the box by hostname instead of abandoning a paid order.
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { endpoint?: unknown }).endpoint).toBe(
+        "/api/vps/v1/virtual-machines"
+      );
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect((e as Error).message).toMatch(/reconcile before retrying/);
+      expect(phases).toContain("purchase_pending");
+    }
+  });
+
   it("uses Hostinger billing subscription lookup when purchase response omits subscription_id", async () => {
     const client = makeClientStub({
       getVirtualMachine: vi.fn().mockResolvedValueOnce({
