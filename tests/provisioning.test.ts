@@ -4673,7 +4673,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "VPS 1936826 not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "VPS 1936826 not running 25 min into setup"));
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
           vmId: 1936826,
@@ -4745,7 +4745,7 @@ describe("provisioning/orchestrate", () => {
     });
 
     // Bugbot, High: the created-at ceiling is stamped when the failure
-    // SURFACED, so after a 15-minute ready-poll it is 15 minutes wide, and a
+    // SURFACED, so after a 25-minute ready-poll it is 25 minutes wide, and a
     // concurrent business's same-size fail-but-charge sits inside it. Before
     // the named-only selection, that decoy was adopted: a box someone else had
     // just paid for, handed to this tenant.
@@ -4753,7 +4753,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 25 min into setup"));
       // Only the decoy ever appears; our named box never does.
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
@@ -4781,7 +4781,7 @@ describe("provisioning/orchestrate", () => {
             now: () => t
           }
         )
-      ).rejects.toThrow(/not running 15 min into setup/);
+      ).rejects.toThrow(/not running 25 min into setup/);
       expect(pool.claimSpecific).not.toHaveBeenCalled();
       expect(pool.claim).not.toHaveBeenCalled();
       // And it kept WAITING for our box rather than stopping on the decoy.
@@ -4794,7 +4794,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 25 min into setup"));
       const decoy = {
         vmId: 1800985,
         plan: "kvm1",

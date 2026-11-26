@@ -67,7 +67,7 @@ export type AdoptVpsForBusinessInput = {
   virtualMachineId: number;
   /** Poll interval while waiting for state transitions. Default 10s. */
   pollIntervalMs?: number;
-  /** Time budget for each setup/recreate wait. Default 15 min. */
+  /** Time budget for each setup/recreate wait. Default 25 min. */
   readyTimeoutMs?: number;
 };
 
@@ -165,7 +165,7 @@ export async function adoptVpsForBusiness(
   const vmId = input.virtualMachineId;
   const vpsSize = resolveVpsSize(input.tier, input.vpsSize);
   const pollInterval = input.pollIntervalMs ?? 10_000;
-  const readyTimeout = input.readyTimeoutMs ?? 15 * 60 * 1000;
+  const readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
 
   // 1. Key material: reuse the VM's active row (one active row per VPS is
   //    enforced by a partial unique index, a second insert would violate

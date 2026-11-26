@@ -282,7 +282,7 @@ export type ProvisionVpsForBusinessInput = {
   coupons?: string[];
   /** Poll interval while waiting for VPS to become ready. Default 10s. */
   pollIntervalMs?: number;
-  /** Total time budget to wait for VPS readiness. Default 15 min. */
+  /** Total time budget to wait for VPS readiness. Default 25 min. */
   readyTimeoutMs?: number;
   /**
    * Builds the Hostinger post-install script, given the public half of the
@@ -407,7 +407,7 @@ export async function provisionVpsForBusiness(
   // shape the adopt path uses.
   const hostname = input.hostname ?? defaultPurchaseHostname(input.businessId);
   const pollInterval = input.pollIntervalMs ?? 10_000;
-  const readyTimeout = input.readyTimeoutMs ?? 15 * 60 * 1000;
+  const readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
 
   // 1. Keypair, comment includes the businessId for later audit + rotation.
   const keypair = await generateKeypair(`newcoworker-${input.businessId}`);
@@ -1073,7 +1073,7 @@ async function waitForVpsReady(
   //                hPanel). It won't transition to `running` without an
   //                out-of-band action.
   //   - suspended: Hostinger put the account into review. Same deal.
-  // Fail fast instead of burning the full `readyTimeout` window (default 15
+  // Fail fast instead of burning the full `readyTimeout` window (default 25
   // min) polling a VPS that will never become SSH-ready.
   const terminalStates = new Set(["error", "stopped", "suspended"]);
   while (Date.now() < deadline) {

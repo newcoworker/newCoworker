@@ -503,6 +503,41 @@ describe("adoptVpsForBusiness", () => {
     ).rejects.toThrow(/not running after 25000ms in setup/);
   });
 
+  it("waits for a VM that is still building at 20 minutes instead of retiring it", async () => {
+    // A paid box can take ~20 minutes to finish building. The old 15-minute
+    // default timed out here, the adopt failed, and the orchestrator retired
+    // the box it had just paid for. The default wait is now ~25 minutes, so
+    // a box that comes up at 20 minutes is adopted, not retired.
+    const getVirtualMachine = vi.fn();
+    getVirtualMachine.mockResolvedValueOnce({ state: "initial", ipv4: [] });
+    // 20 minutes of building at the default 10s poll interval.
+    for (let i = 0; i < 120; i++) {
+      getVirtualMachine.mockResolvedValueOnce({ state: "installing", ipv4: [] });
+    }
+    getVirtualMachine.mockResolvedValue(runningVm);
+    const client = makeClient({
+      getVirtualMachine,
+      listBillingSubscriptions: vi
+        .fn()
+        .mockResolvedValue([{ id: "hsub-1", resource_id: "1800985" }])
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow)
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      // No readyTimeoutMs: this pins the DEFAULT, which is what retired the box.
+      { businessId: "biz-1", tier: "standard", vpsSize: "kvm2", virtualMachineId: 1800985 },
+      deps
+    );
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(res.hostingerBillingSubscriptionId).toBe("hsub-1");
+    expect(client.setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(client.recreateVirtualMachine).not.toHaveBeenCalled();
+  });
+
   it("gives up waiting for the VM to leave its pre-recreate state after the leave deadline", async () => {
     // The VM reports `running` before recreate and keeps reporting `running`
     // (the transition was missed), after 3 minutes the loop warns + assumes

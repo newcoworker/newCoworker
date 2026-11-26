@@ -1272,7 +1272,7 @@ describe("provisionVpsForBusiness", () => {
   // Regression: the poll loop previously only checked state=error, so a VPS
   // that landed in `stopped` (billing decline / manual hPanel stop) or
   // `suspended` (account review) during provisioning would be polled for
-  // the full readyTimeout (default 15 min) before failing. Both are
+  // the full readyTimeout (default 25 min) before failing. Both are
   // terminal from the orchestrator's perspective and must fail fast.
   it.each(["stopped", "suspended"] as const)(
     "bails when getVirtualMachine reports terminal state=%s",

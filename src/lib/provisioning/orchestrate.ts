@@ -1913,7 +1913,7 @@ async function acquireVps(args: {
         // Hostinger told us which VM the charge bought, so the age heuristics
         // have nothing to infer, and falling back to them would be dangerous
         // rather than merely redundant: the created-at ceiling is stamped when
-        // the failure surfaced, which after a 15-minute ready-poll is 15
+        // the failure surfaced, which after a 25-minute ready-poll is 25
         // minutes wide, so a concurrent business's same-size fail-but-charge
         // sits comfortably inside it. Adopting that would take a box someone
         // else just paid for. Size is still checked, so a box that somehow
