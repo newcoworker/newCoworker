@@ -179,6 +179,11 @@ export async function adoptVpsForBusiness(
   // destructive recreate below). A key row inherited from a previous tenant
   // must never unlock that fast path: the disk still holds their data.
   let sameBusinessRetry = false;
+  // True only when THIS attempt minted the key below. On failure the minted
+  // key is rotated out (see the catch at the end of this function): a row
+  // minted by a prior attempt, or inherited from a previous tenant, belongs
+  // to someone else and must never be invalidated by this attempt's failure.
+  let mintedThisAttempt = false;
   if (existingKey?.hostinger_public_key_id && existingKey.private_key_pem) {
     // The keypair follows the BOX, but the row must follow the TENANT:
     // business-scoped lookups (backup/restore, admin console) resolve keys
@@ -219,274 +224,297 @@ export async function adoptVpsForBusiness(
       fingerprint_sha256: keypair.fingerprintSha256,
       ssh_username: "root"
     });
+    mintedThisAttempt = true;
   }
   const privateKeyPem = sshKeyRow.private_key_pem;
 
-  // 2. Bootstrap as a post-install script (no 403 fallback, see header).
-  //    The public key is EMBEDDED in the script because Hostinger's
-  //    setup/recreate/attach endpoints drop `public_key_ids` on some VMs;
-  //    the PIS write is the deterministic attach path (see header #2).
-  const script = await client.createPostInstallScript(
-    `newcoworker-${input.businessId}-${Date.now().toString(36)}`,
-    buildDefaultPostInstallScript({
-      tier: input.tier,
-      vpsSize,
-      authorizedSshPublicKey: sshKeyRow.public_key
-    })
-  );
+  // Any failure from here on leaves the key minted in step 1 as the
+  // box's active key row. Rotate it out so a later attempt mints fresh
+  // instead of finding the row, assuming the key is attached, and
+  // skipping the recreate that wipes the disk. Only a key minted by
+  // THIS attempt is rotated: a reused row belongs to a prior attempt.
+  try {
+    // 2. Bootstrap as a post-install script (no 403 fallback, see header).
+    //    The public key is EMBEDDED in the script because Hostinger's
+    //    setup/recreate/attach endpoints drop `public_key_ids` on some VMs;
+    //    the PIS write is the deterministic attach path (see header #2).
+    const script = await client.createPostInstallScript(
+      `newcoworker-${input.businessId}-${Date.now().toString(36)}`,
+      buildDefaultPostInstallScript({
+        tier: input.tier,
+        vpsSize,
+        authorizedSshPublicKey: sshKeyRow.public_key
+      })
+    );
 
-  const setupPayload: VpsSetupRequest = {
-    data_center_id: DEFAULT_US_DATA_CENTER_ID,
-    template_id: DEFAULT_TEMPLATE_ID,
-    // Standalone setup validates hostname as an FQDN (bare labels 422).
-    hostname: `nc-${input.businessId.replace(/[^A-Za-z0-9-]/g, "").slice(0, 12)}.newcoworker.com`,
-    public_key_ids: [publicKeyId],
-    post_install_script_id: script.id,
-    install_monarx: false
-  };
+    const setupPayload: VpsSetupRequest = {
+      data_center_id: DEFAULT_US_DATA_CENTER_ID,
+      template_id: DEFAULT_TEMPLATE_ID,
+      // Standalone setup validates hostname as an FQDN (bare labels 422).
+      hostname: `nc-${input.businessId.replace(/[^A-Za-z0-9-]/g, "").slice(0, 12)}.newcoworker.com`,
+      public_key_ids: [publicKeyId],
+      post_install_script_id: script.id,
+      install_monarx: false
+    };
 
-  const waitRunning = async (phase: string): Promise<string> => {
-    const deadline = now() + readyTimeout;
-    for (;;) {
-      const vm = await client.getVirtualMachine(vmId);
-      const ip = vm.ipv4?.[0]?.address;
-      if (vm.state === "running" && ip) return ip;
-      if (vm.state === "error" || vm.state === "suspended") {
-        throw new Error(`adoptVps: VM ${vmId} entered terminal state=${vm.state} during ${phase}`);
+    const waitRunning = async (phase: string): Promise<string> => {
+      const deadline = now() + readyTimeout;
+      for (;;) {
+        const vm = await client.getVirtualMachine(vmId);
+        const ip = vm.ipv4?.[0]?.address;
+        if (vm.state === "running" && ip) return ip;
+        if (vm.state === "error" || vm.state === "suspended") {
+          throw new Error(`adoptVps: VM ${vmId} entered terminal state=${vm.state} during ${phase}`);
+        }
+        if (now() > deadline) {
+          throw new Error(`adoptVps: VM ${vmId} not running after ${readyTimeout}ms in ${phase}`);
+        }
+        await sleep(pollInterval);
       }
-      if (now() > deadline) {
-        throw new Error(`adoptVps: VM ${vmId} not running after ${readyTimeout}ms in ${phase}`);
+    };
+
+    // 3. A box stuck in `initial` was never set up, run setup first.
+    const initialState = (await client.getVirtualMachine(vmId)).state;
+    if (initialState === "initial") {
+      await client.setupVirtualMachine(vmId, setupPayload);
+      await waitRunning("setup");
+    }
+
+    const sshAuthOk = async (host: string): Promise<boolean> => {
+      // sshd can lag `running` by ~a minute; give auth three probes.
+      for (let i = 0; i < 3; i += 1) {
+        if (await sshAuthProbe(host, privateKeyPem)) return true;
+        await sleep(30_000);
       }
-      await sleep(pollInterval);
+      return false;
+    };
+
+    const recreateOnce = async (): Promise<string> => {
+      // The VM can report its PRE-recreate state for a few polls after the
+      // recreate call; wait for it to LEAVE that state before waiting for it
+      // to come back, or a stale running+IP gets treated as ready mid-rebuild.
+      const preRecreateState = (await client.getVirtualMachine(vmId)).state;
+      await client.recreateVirtualMachine(vmId, setupPayload);
+      const leaveDeadline = now() + 3 * 60 * 1000;
+      for (;;) {
+        const vm = await client.getVirtualMachine(vmId);
+        if (vm.state !== preRecreateState) break;
+        if (now() > leaveDeadline) {
+          logger.warn("adoptVps: VM never left pre-recreate state, assuming transition missed", {
+            virtualMachineId: vmId,
+            preRecreateState
+          });
+          break;
+        }
+        await sleep(5_000);
+      }
+      return waitRunning("recreate");
+    };
+
+    // 4. Skip the destructive recreate ONLY when a previous adopt attempt FOR
+    //    THIS SAME BUSINESS already attached our key (the box is a freshly
+    //    recreated image; the orchestrator's idempotent SSH bootstrap
+    //    follows). A key inherited from a previous tenant authenticating is
+    //    NOT sufficient, skipping recreate there would hand the new tenant
+    //    the previous tenant's live filesystem. Otherwise recreate (which
+    //    wipes the disk), probe, retry once.
+    const preState = await client.getVirtualMachine(vmId);
+    const preIp = preState.ipv4?.[0]?.address ?? null;
+    let publicIp: string;
+    if (sameBusinessRetry && preState.state === "running" && preIp && (await sshAuthOk(preIp))) {
+      logger.info("adoptVps: key from this business's prior attempt already attached, skipping recreate", {
+        virtualMachineId: vmId
+      });
+      publicIp = preIp;
+    } else {
+      publicIp = await recreateOnce();
+      // Recreate re-images the disk, which regenerates SSH host keys, a pin
+      // captured from the previous image on a REUSED key row would hard-fail
+      // every strict connection afterwards (G7). Clear it so the
+      // orchestrator's bootstrap re-captures on first connect.
+      if (sshKeyRow.host_key_fingerprint) {
+        await dbClearHostKeyPin(sshKeyRow.id, null);
+        sshKeyRow = { ...sshKeyRow, host_key_fingerprint: null };
+      }
+      if (!(await sshAuthOk(publicIp))) {
+        logger.warn("adoptVps: key did not attach on first recreate, retrying once", {
+          virtualMachineId: vmId
+        });
+        publicIp = await recreateOnce();
+        if (!(await sshAuthOk(publicIp))) {
+          throw new Error(`adoptVps: VM ${vmId} SSH key still not attached after recreate retry`);
+        }
+      }
     }
-  };
 
-  // 3. A box stuck in `initial` was never set up, run setup first.
-  const initialState = (await client.getVirtualMachine(vmId)).state;
-  if (initialState === "initial") {
-    await client.setupVirtualMachine(vmId, setupPayload);
-    await waitRunning("setup");
-  }
-
-  const sshAuthOk = async (host: string): Promise<boolean> => {
-    // sshd can lag `running` by ~a minute; give auth three probes.
-    for (let i = 0; i < 3; i += 1) {
-      if (await sshAuthProbe(host, privateKeyPem)) return true;
-      await sleep(30_000);
-    }
-    return false;
-  };
-
-  const recreateOnce = async (): Promise<string> => {
-    // The VM can report its PRE-recreate state for a few polls after the
-    // recreate call; wait for it to LEAVE that state before waiting for it
-    // to come back, or a stale running+IP gets treated as ready mid-rebuild.
-    const preRecreateState = (await client.getVirtualMachine(vmId)).state;
-    await client.recreateVirtualMachine(vmId, setupPayload);
-    const leaveDeadline = now() + 3 * 60 * 1000;
+    // 5. Wait for the box's own PIS run to finish before handing the host to
+    //    the orchestrator's SSH bootstrap (apt lock contention otherwise).
+    const quiescenceDeadline = now() + 25 * 60 * 1000;
     for (;;) {
-      const vm = await client.getVirtualMachine(vmId);
-      if (vm.state !== preRecreateState) break;
-      if (now() > leaveDeadline) {
-        logger.warn("adoptVps: VM never left pre-recreate state, assuming transition missed", {
-          virtualMachineId: vmId,
-          preRecreateState
+      if (await pisQuiescentProbe(publicIp, privateKeyPem)) break;
+      if (now() > quiescenceDeadline) {
+        logger.warn("adoptVps: post-install quiescence wait timed out, proceeding", {
+          virtualMachineId: vmId
         });
         break;
       }
-      await sleep(5_000);
+      await sleep(15_000);
     }
-    return waitRunning("recreate");
-  };
 
-  // 4. Skip the destructive recreate ONLY when a previous adopt attempt FOR
-  //    THIS SAME BUSINESS already attached our key (the box is a freshly
-  //    recreated image; the orchestrator's idempotent SSH bootstrap
-  //    follows). A key inherited from a previous tenant authenticating is
-  //    NOT sufficient, skipping recreate there would hand the new tenant
-  //    the previous tenant's live filesystem. Otherwise recreate (which
-  //    wipes the disk), probe, retry once.
-  const preState = await client.getVirtualMachine(vmId);
-  const preIp = preState.ipv4?.[0]?.address ?? null;
-  let publicIp: string;
-  if (sameBusinessRetry && preState.state === "running" && preIp && (await sshAuthOk(preIp))) {
-    logger.info("adoptVps: key from this business's prior attempt already attached, skipping recreate", {
-      virtualMachineId: vmId
-    });
-    publicIp = preIp;
-  } else {
-    publicIp = await recreateOnce();
-    // Recreate re-images the disk, which regenerates SSH host keys, a pin
-    // captured from the previous image on a REUSED key row would hard-fail
-    // every strict connection afterwards (G7). Clear it so the
-    // orchestrator's bootstrap re-captures on first connect.
-    if (sshKeyRow.host_key_fingerprint) {
-      await dbClearHostKeyPin(sshKeyRow.id, null);
-      sshKeyRow = { ...sshKeyRow, host_key_fingerprint: null };
-    }
-    if (!(await sshAuthOk(publicIp))) {
-      logger.warn("adoptVps: key did not attach on first recreate, retrying once", {
-        virtualMachineId: vmId
-      });
-      publicIp = await recreateOnce();
-      if (!(await sshAuthOk(publicIp))) {
-        throw new Error(`adoptVps: VM ${vmId} SSH key still not attached after recreate retry`);
-      }
-    }
-  }
-
-  // 5. Wait for the box's own PIS run to finish before handing the host to
-  //    the orchestrator's SSH bootstrap (apt lock contention otherwise).
-  const quiescenceDeadline = now() + 25 * 60 * 1000;
-  for (;;) {
-    if (await pisQuiescentProbe(publicIp, privateKeyPem)) break;
-    if (now() > quiescenceDeadline) {
-      logger.warn("adoptVps: post-install quiescence wait timed out, proceeding", {
-        virtualMachineId: vmId
-      });
-      break;
-    }
-    await sleep(15_000);
-  }
-
-  // 6. Monarx is defense-in-depth, not a gate, mirror provisionVpsForBusiness.
-  try {
-    await client.installMonarx(vmId);
-  } catch (err) {
-    logger.warn("adoptVps: Monarx install failed; continuing", {
-      virtualMachineId: vmId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-  }
-
-  // The VM detail endpoint's `subscription_id` is the reliable mapping,
-  // Hostinger's subscriptions LIST stopped returning `resource_id` (verified
-  // against the live API Jul 2026), so the historical find-by-resource_id is
-  // kept only as a fallback for older API surfaces that still populate it.
-  let hostingerBillingSubscriptionId: string | null = null;
-  // The VM detail's plan label is the PHYSICAL hardware truth (inventory
-  // rows can carry a mislabel, which is what never_renew exists for), so
-  // capture it here for the never_renew decision below.
-  let physicalPlan: VpsSize | null = null;
-  try {
-    const vm = await client.getVirtualMachine(vmId);
-    if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
-      hostingerBillingSubscriptionId = vm.subscription_id;
-    }
-    physicalPlan = vpsSizeFromHostingerPlan(vm.plan);
-  } catch (err) {
-    logger.warn("adoptVps: VM detail lookup for billing subscription failed", {
-      virtualMachineId: vmId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-  }
-  if (!hostingerBillingSubscriptionId) {
+    // 6. Monarx is defense-in-depth, not a gate, mirror provisionVpsForBusiness.
     try {
-      const subs = await client.listBillingSubscriptions();
-      hostingerBillingSubscriptionId = subs.find((s) => s.resource_id === String(vmId))?.id ?? null;
+      await client.installMonarx(vmId);
     } catch (err) {
-      logger.warn("adoptVps: billing subscription lookup failed", {
+      logger.warn("adoptVps: Monarx install failed; continuing", {
         virtualMachineId: vmId,
         error: err instanceof Error ? err.message : String(err)
       });
     }
-  }
 
-  // Pooled boxes are parked with auto-renew OFF (they lapse at period end
-  // unless adopted). Now that a live tenant depends on this box, re-enable
-  // auto-renew, otherwise Hostinger deletes the VM out from under them at
-  // the paid period's end. Best-effort with a loud log: a failure here is
-  // an ops follow-up (flip it in hPanel), not an adopt abort.
-  //
-  // EXCEPTION: a box flagged `never_renew` in vps_inventory (sunk-cost
-  // hardware that must lapse no matter what, e.g. KVM8 srv1632631 pooled
-  // under the kvm2 label) keeps auto-renew OFF: re-enabling would start
-  // billing the platform for hardware the tenant's price doesn't cover. The
-  // daily billing-posture cron nags ops to migrate the tenant to its correct
-  // size (debug/migrate-vps-size.ts) before the paid period ends.
-  //
-  // CARVE-OUT (V9, reopens #1044's decision): the flag also lands on
-  // ORDINARY boxes, e.g. a same-size box stranded in the pool by a
-  // migration. When the VM detail's physical plan matches the size being
-  // adopted, the sunk-cost rationale is void: renewal bills exactly what
-  // this adoption's price covers, and leaving it OFF lapses the box under
-  // the tenant. Live precedent: vm 1864812 claimed for a NEW paying tenant
-  // on 2026-08-24 with renewal OFF, repaired by hand the next day. Clear the
-  // flag FIRST, then fall through to the normal re-enable; on a mismatched
-  // or unreadable physical plan the flag stands and the cron keeps nagging.
-  let neverRenew = false;
-  try {
-    neverRenew = (await dbGetInventory(vmId))?.never_renew === true;
-  } catch (err) {
-    // Fail toward tenant safety: with the flag unknowable, re-enable renewal
-    // so the box can't lapse under the tenant. The posture cron reads the
-    // flag on its next run and surfaces the conflict for a manual flip.
-    logger.warn("adoptVps: never_renew lookup failed, proceeding with auto-renew re-enable", {
-      virtualMachineId: vmId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-  }
-  if (neverRenew && physicalPlan === vpsSize) {
+    // The VM detail endpoint's `subscription_id` is the reliable mapping,
+    // Hostinger's subscriptions LIST stopped returning `resource_id` (verified
+    // against the live API Jul 2026), so the historical find-by-resource_id is
+    // kept only as a fallback for older API surfaces that still populate it.
+    let hostingerBillingSubscriptionId: string | null = null;
+    // The VM detail's plan label is the PHYSICAL hardware truth (inventory
+    // rows can carry a mislabel, which is what never_renew exists for), so
+    // capture it here for the never_renew decision below.
+    let physicalPlan: VpsSize | null = null;
     try {
-      // Order matters: clear the flag BEFORE enabling renewal, otherwise a
-      // posture-cron pass could see never_renew + auto-renew ON and nag ops
-      // to disable renewal again. If the clear fails, keep the consistent
-      // (flag on, renew off) state and its existing daily nag.
-      await dbClearNeverRenew(vmId);
-      neverRenew = false;
-      logger.info(
-        "adoptVps: cleared never_renew on plan-matched box, proceeding with auto-renew re-enable",
+      const vm = await client.getVirtualMachine(vmId);
+      if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
+        hostingerBillingSubscriptionId = vm.subscription_id;
+      }
+      physicalPlan = vpsSizeFromHostingerPlan(vm.plan);
+    } catch (err) {
+      logger.warn("adoptVps: VM detail lookup for billing subscription failed", {
+        virtualMachineId: vmId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    if (!hostingerBillingSubscriptionId) {
+      try {
+        const subs = await client.listBillingSubscriptions();
+        hostingerBillingSubscriptionId = subs.find((s) => s.resource_id === String(vmId))?.id ?? null;
+      } catch (err) {
+        logger.warn("adoptVps: billing subscription lookup failed", {
+          virtualMachineId: vmId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+
+    // Pooled boxes are parked with auto-renew OFF (they lapse at period end
+    // unless adopted). Now that a live tenant depends on this box, re-enable
+    // auto-renew, otherwise Hostinger deletes the VM out from under them at
+    // the paid period's end. Best-effort with a loud log: a failure here is
+    // an ops follow-up (flip it in hPanel), not an adopt abort.
+    //
+    // EXCEPTION: a box flagged `never_renew` in vps_inventory (sunk-cost
+    // hardware that must lapse no matter what, e.g. KVM8 srv1632631 pooled
+    // under the kvm2 label) keeps auto-renew OFF: re-enabling would start
+    // billing the platform for hardware the tenant's price doesn't cover. The
+    // daily billing-posture cron nags ops to migrate the tenant to its correct
+    // size (debug/migrate-vps-size.ts) before the paid period ends.
+    //
+    // CARVE-OUT (V9, reopens #1044's decision): the flag also lands on
+    // ORDINARY boxes, e.g. a same-size box stranded in the pool by a
+    // migration. When the VM detail's physical plan matches the size being
+    // adopted, the sunk-cost rationale is void: renewal bills exactly what
+    // this adoption's price covers, and leaving it OFF lapses the box under
+    // the tenant. Live precedent: vm 1864812 claimed for a NEW paying tenant
+    // on 2026-08-24 with renewal OFF, repaired by hand the next day. Clear the
+    // flag FIRST, then fall through to the normal re-enable; on a mismatched
+    // or unreadable physical plan the flag stands and the cron keeps nagging.
+    let neverRenew = false;
+    try {
+      neverRenew = (await dbGetInventory(vmId))?.never_renew === true;
+    } catch (err) {
+      // Fail toward tenant safety: with the flag unknowable, re-enable renewal
+      // so the box can't lapse under the tenant. The posture cron reads the
+      // flag on its next run and surfaces the conflict for a manual flip.
+      logger.warn("adoptVps: never_renew lookup failed, proceeding with auto-renew re-enable", {
+        virtualMachineId: vmId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    if (neverRenew && physicalPlan === vpsSize) {
+      try {
+        // Order matters: clear the flag BEFORE enabling renewal, otherwise a
+        // posture-cron pass could see never_renew + auto-renew ON and nag ops
+        // to disable renewal again. If the clear fails, keep the consistent
+        // (flag on, renew off) state and its existing daily nag.
+        await dbClearNeverRenew(vmId);
+        neverRenew = false;
+        logger.info(
+          "adoptVps: cleared never_renew on plan-matched box, proceeding with auto-renew re-enable",
+          { virtualMachineId: vmId, physicalPlan, vpsSize, hostingerBillingSubscriptionId }
+        );
+      } catch (err) {
+        logger.error(
+          "adoptVps: FAILED to clear never_renew on plan-matched box, auto-renew stays OFF; clear the flag and enable renewal manually (the billing-posture cron will nag daily)",
+          {
+            virtualMachineId: vmId,
+            physicalPlan,
+            vpsSize,
+            hostingerBillingSubscriptionId,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        );
+      }
+    }
+    if (neverRenew) {
+      logger.warn(
+        "adoptVps: box is flagged never_renew, auto-renew stays OFF; migrate this tenant to its correct size before the paid period ends (the billing-posture cron will nag daily)",
         { virtualMachineId: vmId, physicalPlan, vpsSize, hostingerBillingSubscriptionId }
       );
-    } catch (err) {
-      logger.error(
-        "adoptVps: FAILED to clear never_renew on plan-matched box, auto-renew stays OFF; clear the flag and enable renewal manually (the billing-posture cron will nag daily)",
-        {
+    } else if (hostingerBillingSubscriptionId) {
+      try {
+        await client.enableBillingAutoRenewal(hostingerBillingSubscriptionId);
+        logger.info("adoptVps: billing auto-renew re-enabled for adopted box", {
           virtualMachineId: vmId,
-          physicalPlan,
-          vpsSize,
-          hostingerBillingSubscriptionId,
-          error: err instanceof Error ? err.message : String(err)
-        }
+          hostingerBillingSubscriptionId
+        });
+      } catch (err) {
+        logger.error(
+          "adoptVps: FAILED to re-enable auto-renew on adopted box, enable it in hPanel or the VM lapses at period end",
+          {
+            virtualMachineId: vmId,
+            hostingerBillingSubscriptionId,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        );
+      }
+    } else {
+      logger.error(
+        "adoptVps: no billing subscription id resolved, verify auto-renew is ON in hPanel or the adopted VM lapses at period end",
+        { virtualMachineId: vmId }
       );
     }
-  }
-  if (neverRenew) {
-    logger.warn(
-      "adoptVps: box is flagged never_renew, auto-renew stays OFF; migrate this tenant to its correct size before the paid period ends (the billing-posture cron will nag daily)",
-      { virtualMachineId: vmId, physicalPlan, vpsSize, hostingerBillingSubscriptionId }
-    );
-  } else if (hostingerBillingSubscriptionId) {
-    try {
-      await client.enableBillingAutoRenewal(hostingerBillingSubscriptionId);
-      logger.info("adoptVps: billing auto-renew re-enabled for adopted box", {
-        virtualMachineId: vmId,
-        hostingerBillingSubscriptionId
-      });
-    } catch (err) {
-      logger.error(
-        "adoptVps: FAILED to re-enable auto-renew on adopted box, enable it in hPanel or the VM lapses at period end",
-        {
-          virtualMachineId: vmId,
-          hostingerBillingSubscriptionId,
-          error: err instanceof Error ? err.message : String(err)
-        }
-      );
-    }
-  } else {
-    logger.error(
-      "adoptVps: no billing subscription id resolved, verify auto-renew is ON in hPanel or the adopted VM lapses at period end",
-      { virtualMachineId: vmId }
-    );
-  }
 
-  return {
-    virtualMachineId: vmId,
-    publicIp,
-    sshUsername: "root",
-    sshKey: sshKeyRow,
-    publicKeyId,
-    postInstallScriptId: script.id,
-    hostingerBillingSubscriptionId
-  };
+    return {
+      virtualMachineId: vmId,
+      publicIp,
+      sshUsername: "root",
+      sshKey: sshKeyRow,
+      publicKeyId,
+      postInstallScriptId: script.id,
+      hostingerBillingSubscriptionId
+    };
+  } catch (err) {
+    if (mintedThisAttempt) {
+      try {
+        await dbRotate(sshKeyRow.id);
+      } catch (rotateErr) {
+        // Best-effort: a failed rotate must never mask the failure that
+        // is the reason the caller is here.
+        logger.warn("adoptVps: failed to rotate the minted key after failure", {
+          businessId: input.businessId,
+          virtualMachineId: vmId,
+          error: rotateErr instanceof Error ? rotateErr.message : String(rotateErr)
+        });
+      }
+    }
+    throw err;
+  }
 }

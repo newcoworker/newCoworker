@@ -360,6 +360,108 @@ describe("adoptVpsForBusiness", () => {
     expect(deps.db!.insertVpsSshKey).toHaveBeenCalled();
   });
 
+  it("rotates the freshly minted key when the adopt fails after minting", async () => {
+    // The mint happened for THIS attempt and the box never came up, so the
+    // key must not stay the box's active key: a later attempt would find the
+    // row, assume the key is attached, and skip the recreate that wipes the
+    // disk. Rotating it forces the next attempt to mint fresh.
+    const rotate = vi.fn();
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValue({ state: "starting", ipv4: [] })
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn().mockResolvedValue({ ...keyRow, private_key_pem: "FRESH-PEM" }),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(null),
+        rotateVpsSshKey: rotate
+      }
+    });
+    await expect(
+      adoptVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "standard",
+          virtualMachineId: 1800985,
+          pollIntervalMs: 10_000,
+          readyTimeoutMs: 25_000
+        },
+        deps
+      )
+    ).rejects.toThrow(/not running after 25000ms in setup/);
+    expect(rotate).toHaveBeenCalledTimes(1);
+    expect(rotate).toHaveBeenCalledWith("row-1");
+  });
+
+  it("does not rotate a reused key when the adopt fails", async () => {
+    // The row belongs to a prior attempt for this same business, not to this
+    // one: rotating it would invalidate a key another attempt may still
+    // need, so only a key minted by THIS attempt is rotated on failure.
+    const rotate = vi.fn();
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValue({ state: "starting", ipv4: [] })
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow),
+        rotateVpsSshKey: rotate
+      }
+    });
+    await expect(
+      adoptVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "standard",
+          virtualMachineId: 1800985,
+          pollIntervalMs: 10_000,
+          readyTimeoutMs: 25_000
+        },
+        deps
+      )
+    ).rejects.toThrow(/not running after 25000ms in setup/);
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
+  it("still throws the original error when the rotate itself fails", async () => {
+    // Both rejection shapes: a real Error, and a bare thrown value, which
+    // the handler has to stringify rather than read `.message` off.
+    for (const thrown of [new Error("db down"), "db down, no Error wrapper"]) {
+      const rotate = vi.fn().mockRejectedValue(thrown);
+      const client = makeClient({
+        getVirtualMachine: vi
+          .fn()
+          .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+          .mockResolvedValue({ state: "starting", ipv4: [] })
+      });
+      const deps = makeDeps(client, {
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({ ...keyRow, private_key_pem: "FRESH-PEM" }),
+          getActiveVpsSshKey: vi.fn().mockResolvedValue(null),
+          rotateVpsSshKey: rotate
+        }
+      });
+      await expect(
+        adoptVpsForBusiness(
+          {
+            businessId: "biz-1",
+            tier: "standard",
+            virtualMachineId: 1800985,
+            pollIntervalMs: 10_000,
+            readyTimeoutMs: 25_000
+          },
+          deps
+        )
+      ).rejects.toThrow(/not running after 25000ms in setup/);
+      expect(rotate).toHaveBeenCalledWith("row-1");
+    }
+  });
+
   it("runs setup first when the box is stuck in `initial`, then recreates when auth fails pre-recreate", async () => {
     const client = makeClient({
       getVirtualMachine: vi

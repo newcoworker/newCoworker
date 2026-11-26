@@ -40,6 +40,7 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
       orderId: "o1",
       virtualMachines: [{ id: 42, state: "initial" }]
     }),
+    deletePublicKey: vi.fn().mockResolvedValue(undefined),
     getVirtualMachine: vi.fn(),
     installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
     // Pre-charge preconditions. Defaults are the healthy account: every size
@@ -1243,6 +1244,104 @@ describe("provisionVpsForBusiness", () => {
       });
       expect(chargedVirtualMachineId(err)).toBe(42);
       expect((err as Error).message).toMatch(/hostinger said no/);
+    });
+  });
+
+  describe("uploaded SSH key revocation on failure", () => {
+    it("revokes the uploaded public key when the purchase fails", async () => {
+      const client = makeClientStub({
+        purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("card declined"))
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/card declined/);
+      // The key was uploaded (id 9) but no DB row references it: the row is
+      // only written on success in step 7. Revoke it so the failed attempt
+      // leaves no live credential behind.
+      expect(client.deletePublicKey).toHaveBeenCalledTimes(1);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
+    });
+
+    it("revokes the uploaded public key when a post-purchase step fails", async () => {
+      const client = makeClientStub({
+        getVirtualMachine: vi
+          .fn()
+          .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+          .mockResolvedValueOnce({ id: 42, state: "error", ipv4: [] })
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/state=error/);
+      expect(client.deletePublicKey).toHaveBeenCalledTimes(1);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
+    });
+
+    it("does not revoke the key when provisioning succeeds", async () => {
+      const client = makeClientStub({
+        getVirtualMachine: vi.fn().mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+      });
+      await provisionVpsForBusiness(
+        { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn().mockResolvedValue({
+              id: "row-uuid",
+              business_id: "biz-1",
+              hostinger_vps_id: "42",
+              hostinger_public_key_id: 9,
+              public_key: fakeKeypair.publicKey,
+              private_key_pem: fakeKeypair.privateKeyPem,
+              fingerprint_sha256: fakeKeypair.fingerprintSha256,
+              ssh_username: "root",
+              created_at: "2026-01-01T00:00:00Z",
+              rotated_at: null
+            })
+          }
+        }
+      );
+      expect(client.deletePublicKey).not.toHaveBeenCalled();
+    });
+
+    it("still throws the original error when the revoke itself fails", async () => {
+      const client = makeClientStub({
+        deletePublicKey: vi.fn().mockRejectedValue(new Error("Hostinger 500")),
+        purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("card declined"))
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/card declined/);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
     });
   });
 

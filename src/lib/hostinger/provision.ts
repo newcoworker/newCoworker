@@ -422,281 +422,300 @@ export async function provisionVpsForBusiness(
     keyName
   });
 
-  // 3. Try to register a Hostinger post-install script (PIS) so cloud-init
-  //    runs the bootstrap at first boot, saves the orchestrator from
-  //    waiting on sshd to come up before kicking off install. The endpoint
-  //    is famously gated for fresh accounts: `POST /post-install-scripts`
-  //    returns `403 [VPS:2000] Unauthorized` until the account already
-  //    owns at least one VPS (chicken-and-egg). That 403 is expected and
-  //    NOT an error, we degrade to "no script attached" and the
-  //    orchestrator's SSH-bootstrap path runs the same content over SSH
-  //    after the VPS reaches `running`. Both paths converge to the same
-  //    final state because the script is idempotent.
-  //
-  //    Timeouts / network failures (`status: 0` on HostingerApiError) get
-  //    ONE retry and then the same degrade: the Jul 8 2026 Truly Insurance
-  //    signup died at 5% because Hostinger's API spent minutes answering
-  //    normally sub-second calls and this attach, an optimization with a
-  //    guaranteed SSH fallback, timed out and was treated as fatal. A
-  //    retry covers blips; the degrade covers sustained slowness. The
-  //    attach POST only creates a script resource (no money moves), so a
-  //    retry after an ambiguous timeout is safe, worst case is a
-  //    duplicate timestamped resource in the panel. Every OTHER status
-  //    (402/422/5xx…) still throws: those fire before the purchase and
-  //    usually indicate an account/token problem the operator must see.
-  //
-  //    The script we register EMBEDS the public key minted in step 1 as an
-  //    authorized_keys write, which is the only deterministic way to get a
-  //    key onto the box (see step 4). So a degrade here is no longer a pure
-  //    optimisation loss: it drops us back onto `public_key_ids`, which
-  //    Hostinger honours only sometimes. It is still not fatal (the account
-  //    that 403s owns no VPS, so there is nothing to migrate and nothing to
-  //    lose), but it is now logged as the key-attach risk it actually is.
-  let postInstallScriptId: number | null = null;
-  if (input.buildPostInstallScript) {
-    const postInstallScript = input.buildPostInstallScript(keypair.publicKey);
-    const scriptName =
-      input.postInstallScriptName ??
-      `newcoworker-${input.businessId}-${Date.now().toString(36)}`;
-    let attempt = 0;
-    for (;;) {
-      attempt += 1;
-      try {
-        const created: PostInstallScript = await client.createPostInstallScript(
-          scriptName,
-          postInstallScript
-        );
-        postInstallScriptId = created.id;
-        onProgress?.("post_install_script_registered", {
-          postInstallScriptId,
-          scriptName
-        });
-        break;
-      } catch (err) {
-        const status = errStatus(err);
-        if (status === 403) {
-          // Expected on brand-new accounts. Log + continue; SSH-bootstrap
-          // will pick up the slack downstream. The account that gets this
-          // 403 owns no VPS, so it is by definition a first-ever provision:
-          // there is no tenant to strand and nothing to migrate off.
-          logger.warn(
-            "Hostinger post-install-scripts attach skipped (account not yet eligible, falling back to SSH-bootstrap); " +
-              "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
-            {
-              businessId: input.businessId,
-              scriptName,
-              status,
-              keyAttachPath: "public_key_ids_only"
-            }
+  // From here on the uploaded public key has no DB row yet: the row is
+  // only written on success in step 7. Any failure below must revoke the
+  // key Hostinger is holding, or the failed attempt leaves a live
+  // credential behind with nothing pointing at it.
+  try {
+    // 3. Try to register a Hostinger post-install script (PIS) so cloud-init
+    //    runs the bootstrap at first boot, saves the orchestrator from
+    //    waiting on sshd to come up before kicking off install. The endpoint
+    //    is famously gated for fresh accounts: `POST /post-install-scripts`
+    //    returns `403 [VPS:2000] Unauthorized` until the account already
+    //    owns at least one VPS (chicken-and-egg). That 403 is expected and
+    //    NOT an error, we degrade to "no script attached" and the
+    //    orchestrator's SSH-bootstrap path runs the same content over SSH
+    //    after the VPS reaches `running`. Both paths converge to the same
+    //    final state because the script is idempotent.
+    //
+    //    Timeouts / network failures (`status: 0` on HostingerApiError) get
+    //    ONE retry and then the same degrade: the Jul 8 2026 Truly Insurance
+    //    signup died at 5% because Hostinger's API spent minutes answering
+    //    normally sub-second calls and this attach, an optimization with a
+    //    guaranteed SSH fallback, timed out and was treated as fatal. A
+    //    retry covers blips; the degrade covers sustained slowness. The
+    //    attach POST only creates a script resource (no money moves), so a
+    //    retry after an ambiguous timeout is safe, worst case is a
+    //    duplicate timestamped resource in the panel. Every OTHER status
+    //    (402/422/5xx…) still throws: those fire before the purchase and
+    //    usually indicate an account/token problem the operator must see.
+    //
+    //    The script we register EMBEDS the public key minted in step 1 as an
+    //    authorized_keys write, which is the only deterministic way to get a
+    //    key onto the box (see step 4). So a degrade here is no longer a pure
+    //    optimisation loss: it drops us back onto `public_key_ids`, which
+    //    Hostinger honours only sometimes. It is still not fatal (the account
+    //    that 403s owns no VPS, so there is nothing to migrate and nothing to
+    //    lose), but it is now logged as the key-attach risk it actually is.
+    let postInstallScriptId: number | null = null;
+    if (input.buildPostInstallScript) {
+      const postInstallScript = input.buildPostInstallScript(keypair.publicKey);
+      const scriptName =
+        input.postInstallScriptName ??
+        `newcoworker-${input.businessId}-${Date.now().toString(36)}`;
+      let attempt = 0;
+      for (;;) {
+        attempt += 1;
+        try {
+          const created: PostInstallScript = await client.createPostInstallScript(
+            scriptName,
+            postInstallScript
           );
+          postInstallScriptId = created.id;
+          onProgress?.("post_install_script_registered", {
+            postInstallScriptId,
+            scriptName
+          });
           break;
-        }
-        if (status === 0) {
-          // Timeout or network failure. Retry once, then degrade to
-          // "no script attached", the SSH-bootstrap phase produces the
-          // same end state, so a slow Hostinger API must never kill the
-          // provision here.
-          if (attempt < 2) {
-            logger.warn("Hostinger post-install-scripts attach timed out, retrying once", {
-              businessId: input.businessId,
-              scriptName,
-              attempt
-            });
-            continue;
+        } catch (err) {
+          const status = errStatus(err);
+          if (status === 403) {
+            // Expected on brand-new accounts. Log + continue; SSH-bootstrap
+            // will pick up the slack downstream. The account that gets this
+            // 403 owns no VPS, so it is by definition a first-ever provision:
+            // there is no tenant to strand and nothing to migrate off.
+            logger.warn(
+              "Hostinger post-install-scripts attach skipped (account not yet eligible, falling back to SSH-bootstrap); " +
+                "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
+              {
+                businessId: input.businessId,
+                scriptName,
+                status,
+                keyAttachPath: "public_key_ids_only"
+              }
+            );
+            break;
           }
-          logger.warn(
-            "Hostinger post-install-scripts attach timed out twice, skipping (falling back to SSH-bootstrap); " +
-              "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
-            {
-              businessId: input.businessId,
-              scriptName,
-              error: errToMessage(err),
-              keyAttachPath: "public_key_ids_only"
+          if (status === 0) {
+            // Timeout or network failure. Retry once, then degrade to
+            // "no script attached", the SSH-bootstrap phase produces the
+            // same end state, so a slow Hostinger API must never kill the
+            // provision here.
+            if (attempt < 2) {
+              logger.warn("Hostinger post-install-scripts attach timed out, retrying once", {
+                businessId: input.businessId,
+                scriptName,
+                attempt
+              });
+              continue;
             }
-          );
-          break;
+            logger.warn(
+              "Hostinger post-install-scripts attach timed out twice, skipping (falling back to SSH-bootstrap); " +
+                "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
+              {
+                businessId: input.businessId,
+                scriptName,
+                error: errToMessage(err),
+                keyAttachPath: "public_key_ids_only"
+              }
+            );
+            break;
+          }
+          throw err;
         }
-        throw err;
       }
     }
-  }
 
-  // 4. Purchase the VPS. `post_install_script_id` is included only when step
-  //    3 succeeded; on fallback we let the orchestrator do the bootstrap
-  //    over SSH.
-  //
-  //    `public_key_ids` is sent but MUST NOT be trusted as the key-attach
-  //    path. Hostinger drops it silently, and it does so on the
-  //    purchase-embedded setup too, not just the standalone
-  //    setup/recreate/attach endpoints #359 already worked around. Proof:
-  //    Scar Fairy's term-renewal migration on 2026-08-29 bought VM 1939337
-  //    with `public_key_ids: [568047]`, Hostinger returned success, the box
-  //    came up running on the right template, and the key was never in
-  //    root's authorized_keys, verified by hand hours later, long past any
-  //    cloud-init race. The provision died at 17% on
-  //    "All configured authentication methods failed" holding a paid box it
-  //    could not log into.
-  //
-  //    That went unnoticed for months because the purchase reply parser was
-  //    broken (#1696): every purchase threw, every box the fleet owned came
-  //    in through the adopt/reconcile path instead, and THAT path has
-  //    embedded the key in the post-install script since #359. VM 1939337
-  //    was the first box in the fleet's history to complete a clean
-  //    purchase, and therefore the first to actually rely on
-  //    `public_key_ids`. It failed on first contact.
-  //
-  //    So the deterministic attach is the authorized_keys write inside the
-  //    post-install script (step 3). `public_key_ids` stays in the payload
-  //    as the free second chance when Hostinger does honour it.
-  const setup: VpsSetupRequest = {
-    data_center_id: dataCenterId,
-    template_id: templateId,
-    hostname,
-    public_key_ids: [publicKeyResource.id],
-    ...(postInstallScriptId !== null
-      ? { post_install_script_id: postInstallScriptId }
-      : {}),
-    // Malware scanner is set up via its own endpoint below rather than the
-    // setup payload's `install_monarx` flag, the dedicated endpoint returns
-    // an Action we can track, whereas setup-embedded install is fire-and-forget.
-    install_monarx: false
-  };
-  const purchaseReq: VpsPurchaseRequest = {
-    item_id: itemId,
-    setup,
-    ...(input.paymentMethodId !== undefined ? { payment_method_id: input.paymentMethodId } : {}),
-    /* c8 ignore next -- empty-coupons branch is trivial guard */
-    ...(input.coupons && input.coupons.length > 0 ? { coupons: input.coupons } : {})
-  };
-  // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
-  // both charges and provisions in one call, offers no idempotency key, and
-  // has repeatedly errored while still creating the VM, so the only cheap
-  // failures are the ones we detect on this side of it. Same contract the
-  // post-install-script step already holds: no money moves on a throw here.
-  await assertPurchasePreconditions(client, {
-    itemId,
-    hostname,
-    // Same value the purchase payload carries: undefined in production, which
-    // means Hostinger bills the account default and that is what gets checked.
-    paymentMethodId: input.paymentMethodId
-  });
-
-  onProgress?.("purchase_initiated", {
-    itemId,
-    hostname,
-    dataCenterId,
-    templateId,
-    postInstallScriptId
-  });
-
-  // The client validates the response shape and throws a HostingerApiError
-  // carrying the raw body when it cannot find a VM, so there is exactly one
-  // place that knows what a purchase reply looks like.
-  const order = await client.purchaseVirtualMachine(purchaseReq);
-  let vm = order.virtualMachines[0];
-  if (order.status === "payment_initiated") {
-    // The charge landed but payment has not settled yet, so Hostinger
-    // returned an order with no VM. Poll until the VM appears under the
-    // hostname we bought it with; the billing subscription id is resolved
-    // in step 7 from the VM or a billing-list lookup, as on the completed
-    // path. The poll throws a HostingerApiError at the purchase endpoint on
-    // timeout, so the orchestrator's fail-but-charge reconciler goes and
-    // finds the box by hostname instead of abandoning a paid order.
-    vm = await waitForPendingOrderVm({
-      client,
+    // 4. Purchase the VPS. `post_install_script_id` is included only when step
+    //    3 succeeded; on fallback we let the orchestrator do the bootstrap
+    //    over SSH.
+    //
+    //    `public_key_ids` is sent but MUST NOT be trusted as the key-attach
+    //    path. Hostinger drops it silently, and it does so on the
+    //    purchase-embedded setup too, not just the standalone
+    //    setup/recreate/attach endpoints #359 already worked around. Proof:
+    //    Scar Fairy's term-renewal migration on 2026-08-29 bought VM 1939337
+    //    with `public_key_ids: [568047]`, Hostinger returned success, the box
+    //    came up running on the right template, and the key was never in
+    //    root's authorized_keys, verified by hand hours later, long past any
+    //    cloud-init race. The provision died at 17% on
+    //    "All configured authentication methods failed" holding a paid box it
+    //    could not log into.
+    //
+    //    That went unnoticed for months because the purchase reply parser was
+    //    broken (#1696): every purchase threw, every box the fleet owned came
+    //    in through the adopt/reconcile path instead, and THAT path has
+    //    embedded the key in the post-install script since #359. VM 1939337
+    //    was the first box in the fleet's history to complete a clean
+    //    purchase, and therefore the first to actually rely on
+    //    `public_key_ids`. It failed on first contact.
+    //
+    //    So the deterministic attach is the authorized_keys write inside the
+    //    post-install script (step 3). `public_key_ids` stays in the payload
+    //    as the free second chance when Hostinger does honour it.
+    const setup: VpsSetupRequest = {
+      data_center_id: dataCenterId,
+      template_id: templateId,
       hostname,
-      orderId: order.orderId,
-      pollInterval,
-      timeoutMs: readyTimeout,
-      sleep,
-      onProgress
+      public_key_ids: [publicKeyResource.id],
+      ...(postInstallScriptId !== null
+        ? { post_install_script_id: postInstallScriptId }
+        : {}),
+      // Malware scanner is set up via its own endpoint below rather than the
+      // setup payload's `install_monarx` flag, the dedicated endpoint returns
+      // an Action we can track, whereas setup-embedded install is fire-and-forget.
+      install_monarx: false
+    };
+    const purchaseReq: VpsPurchaseRequest = {
+      item_id: itemId,
+      setup,
+      ...(input.paymentMethodId !== undefined ? { payment_method_id: input.paymentMethodId } : {}),
+      /* c8 ignore next -- empty-coupons branch is trivial guard */
+      ...(input.coupons && input.coupons.length > 0 ? { coupons: input.coupons } : {})
+    };
+    // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
+    // both charges and provisions in one call, offers no idempotency key, and
+    // has repeatedly errored while still creating the VM, so the only cheap
+    // failures are the ones we detect on this side of it. Same contract the
+    // post-install-script step already holds: no money moves on a throw here.
+    await assertPurchasePreconditions(client, {
+      itemId,
+      hostname,
+      // Same value the purchase payload carries: undefined in production, which
+      // means Hostinger bills the account default and that is what gets checked.
+      paymentMethodId: input.paymentMethodId
     });
-  }
-  onProgress?.("purchase_completed", {
-    virtualMachineId: vm.id,
-    orderId: order.orderId
-  });
 
-  // From here the account is already paying for VM `vm.id`, so no failure may
-  // leave quietly: everything below runs inside `postPurchase`, which retags
-  // any throw as a PostPurchaseProvisionError carrying the id. That is what
-  // lets the orchestrator's fail-but-charge reconciler adopt the box instead
-  // of abandoning it, a window it could not see when it keyed only on a
-  // failure of the purchase CALL.
-  return await postPurchase(vm.id, async () => {
-  // 5. Poll for `running` + public IPv4. Hostinger's API returns the VPS
-  //    immediately in `initial`/`installing`; we don't get an SSH-ready IP
-  //    until it flips to `running`.
-  const ready = await waitForVpsReady(client, vm.id, {
-    pollInterval,
-    readyTimeout,
-    sleep
-  });
-  const publicIp = firstIpv4(ready);
-  /* c8 ignore next 3 -- waitForVpsReady already enforces firstIpv4; guard is defensive */
-  if (!publicIp) {
-    throw new Error(`VPS ${vm.id} is running but has no public IPv4`);
-  }
-  onProgress?.("vps_running", { virtualMachineId: vm.id, publicIp });
+    onProgress?.("purchase_initiated", {
+      itemId,
+      hostname,
+      dataCenterId,
+      templateId,
+      postInstallScriptId
+    });
 
-  // 6. Install Monarx. We don't await the action to SUCCESS because Monarx
-  //    install can take up to 60 minutes per Hostinger's docs; the API call
-  //    itself is synchronous (returns an Action id), which is all we need.
-  try {
-    await client.installMonarx(vm.id);
-    onProgress?.("monarx_installed", { virtualMachineId: vm.id });
-  } catch (err) {
-    // Non-fatal: Monarx is defense-in-depth, not a gate. Log and continue,
-    // ops can retry via POST /api/vps/v1/virtual-machines/{id}/monarx.
-    logger.warn("Monarx install failed; continuing without malware scanner", {
-      businessId: input.businessId,
+    // The client validates the response shape and throws a HostingerApiError
+    // carrying the raw body when it cannot find a VM, so there is exactly one
+    // place that knows what a purchase reply looks like.
+    const order = await client.purchaseVirtualMachine(purchaseReq);
+    let vm = order.virtualMachines[0];
+    if (order.status === "payment_initiated") {
+      // The charge landed but payment has not settled yet, so Hostinger
+      // returned an order with no VM. Poll until the VM appears under the
+      // hostname we bought it with; the billing subscription id is resolved
+      // in step 7 from the VM or a billing-list lookup, as on the completed
+      // path. The poll throws a HostingerApiError at the purchase endpoint on
+      // timeout, so the orchestrator's fail-but-charge reconciler goes and
+      // finds the box by hostname instead of abandoning a paid order.
+      vm = await waitForPendingOrderVm({
+        client,
+        hostname,
+        orderId: order.orderId,
+        pollInterval,
+        timeoutMs: readyTimeout,
+        sleep,
+        onProgress
+      });
+    }
+    onProgress?.("purchase_completed", {
       virtualMachineId: vm.id,
-      error: errToMessage(err)
+      orderId: order.orderId
     });
-  }
 
-  // 7. Persist the keypair so the orchestrator (and later redeploys) can
-  //    SSH in. This is the last step, if anything above fails we never
-  //    write a key to a VPS that doesn't exist.
-  const sshKey = await dbInsert({
-    business_id: input.businessId,
-    hostinger_vps_id: String(vm.id),
-    hostinger_public_key_id: publicKeyResource.id,
-    public_key: keypair.publicKey,
-    private_key_pem: keypair.privateKeyPem,
-    fingerprint_sha256: keypair.fingerprintSha256,
-    ssh_username: "root"
-  });
-  onProgress?.("ssh_key_persisted", { sshKeyId: sshKey.id });
+    // From here the account is already paying for VM `vm.id`, so no failure may
+    // leave quietly: everything below runs inside `postPurchase`, which retags
+    // any throw as a PostPurchaseProvisionError carrying the id. That is what
+    // lets the orchestrator's fail-but-charge reconciler adopt the box instead
+    // of abandoning it, a window it could not see when it keyed only on a
+    // failure of the purchase CALL.
+    return await postPurchase(vm.id, async () => {
+    // 5. Poll for `running` + public IPv4. Hostinger's API returns the VPS
+    //    immediately in `initial`/`installing`; we don't get an SSH-ready IP
+    //    until it flips to `running`.
+    const ready = await waitForVpsReady(client, vm.id, {
+      pollInterval,
+      readyTimeout,
+      sleep
+    });
+    const publicIp = firstIpv4(ready);
+    /* c8 ignore next 3 -- waitForVpsReady already enforces firstIpv4; guard is defensive */
+    if (!publicIp) {
+      throw new Error(`VPS ${vm.id} is running but has no public IPv4`);
+    }
+    onProgress?.("vps_running", { virtualMachineId: vm.id, publicIp });
 
-  // `vm.subscription_id` is populated by Hostinger's purchase response. If
-  // absent we fall back to a subscriptions-list lookup below so the lifecycle
-  // engine always has a billing id to cancel.
-  let hostingerBillingSubscriptionId = typeof vm.subscription_id === "string" ? vm.subscription_id : null;
-  if (!hostingerBillingSubscriptionId) {
+    // 6. Install Monarx. We don't await the action to SUCCESS because Monarx
+    //    install can take up to 60 minutes per Hostinger's docs; the API call
+    //    itself is synchronous (returns an Action id), which is all we need.
     try {
-      const subs = await client.listBillingSubscriptions();
-      const match = subs.find((s) => s.resource_id === String(vm.id));
-      if (match?.id) hostingerBillingSubscriptionId = match.id;
+      await client.installMonarx(vm.id);
+      onProgress?.("monarx_installed", { virtualMachineId: vm.id });
     } catch (err) {
-      logger.warn("Hostinger listBillingSubscriptions lookup failed", {
+      // Non-fatal: Monarx is defense-in-depth, not a gate. Log and continue,
+      // ops can retry via POST /api/vps/v1/virtual-machines/{id}/monarx.
+      logger.warn("Monarx install failed; continuing without malware scanner", {
         businessId: input.businessId,
         virtualMachineId: vm.id,
         error: errToMessage(err)
       });
     }
-  }
 
-  return {
-    virtualMachineId: vm.id,
-    publicIp,
-    sshUsername: "root",
-    sshKey,
-    publicKeyId: publicKeyResource.id,
-    postInstallScriptId,
-    hostingerBillingSubscriptionId
-  };
-  });
+    // 7. Persist the keypair so the orchestrator (and later redeploys) can
+    //    SSH in. This is the last step, if anything above fails we never
+    //    write a key to a VPS that doesn't exist.
+    const sshKey = await dbInsert({
+      business_id: input.businessId,
+      hostinger_vps_id: String(vm.id),
+      hostinger_public_key_id: publicKeyResource.id,
+      public_key: keypair.publicKey,
+      private_key_pem: keypair.privateKeyPem,
+      fingerprint_sha256: keypair.fingerprintSha256,
+      ssh_username: "root"
+    });
+    onProgress?.("ssh_key_persisted", { sshKeyId: sshKey.id });
+
+    // `vm.subscription_id` is populated by Hostinger's purchase response. If
+    // absent we fall back to a subscriptions-list lookup below so the lifecycle
+    // engine always has a billing id to cancel.
+    let hostingerBillingSubscriptionId = typeof vm.subscription_id === "string" ? vm.subscription_id : null;
+    if (!hostingerBillingSubscriptionId) {
+      try {
+        const subs = await client.listBillingSubscriptions();
+        const match = subs.find((s) => s.resource_id === String(vm.id));
+        if (match?.id) hostingerBillingSubscriptionId = match.id;
+      } catch (err) {
+        logger.warn("Hostinger listBillingSubscriptions lookup failed", {
+          businessId: input.businessId,
+          virtualMachineId: vm.id,
+          error: errToMessage(err)
+        });
+      }
+    }
+
+    return {
+      virtualMachineId: vm.id,
+      publicIp,
+      sshUsername: "root",
+      sshKey,
+      publicKeyId: publicKeyResource.id,
+      postInstallScriptId,
+      hostingerBillingSubscriptionId
+    };
+    });
+  } catch (err) {
+    try {
+      await client.deletePublicKey(publicKeyResource.id);
+    } catch (deleteErr) {
+      // Best-effort: a failed revoke must never mask the failure that
+      // is the reason the caller is here.
+      logger.warn("provisionVps: failed to revoke the uploaded public key after failure", {
+        businessId: input.businessId,
+        publicKeyId: publicKeyResource.id,
+        error: errToMessage(deleteErr)
+      });
+    }
+    throw err;
+  }
 }
 
 /**
