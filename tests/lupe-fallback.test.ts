@@ -524,17 +524,25 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}"
+      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}"
     );
+    // PR 2206 merged, so its $50 cap exception is gone: no 2206
+    // reference survives anywhere in the workflow.
+    expect(workflow).not.toContain("2206");
     expect(workflow).toContain('max_cost:');
     expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
     // Dispatch resolves the target PR head. pull_request_target keeps the
-    // event SHA so the stale-head guard still skips a moved head.
+    // event SHA so the stale-head guard still skips a moved head. The
+    // dispatch fetches the head SHA from the API for the guard only: it
+    // never checks that head out, and the lupe check lands on the
+    // default branch SHA, not the PR head.
     expect(workflow).toContain('sha="$PR_HEAD"');
     expect(workflow).toContain('gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha');
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    expect(workflow).not.toContain("checks out the target PR head");
+    expect(workflow).toContain("never checks that head out");
     // The review definition always comes from main: the trigger is
     // pull_request_target, the checkout is the default branch, and the
     // Action runs tool-less with the explicit opt-in. No step checks out
