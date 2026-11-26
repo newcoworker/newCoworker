@@ -184,9 +184,12 @@ export function HardwareSizePanel({
                 <p className="text-xs text-spark-orange">
                   Runs the migration again for this tenant only. If a paid box
                   from the failed attempt is already in inventory, that box is
-                  adopted and nothing new is bought. Otherwise a fresh box is
-                  bought. Allowed only when the latest job is a failed term
-                  renewal. The old box keeps renewing until cutover succeeds.
+                  adopted and nothing new is bought. Otherwise a new purchase
+                  is attempted, and if the failed attempt&apos;s order is still
+                  settling, the retry can buy a second box before the first
+                  one appears. Allowed only when the latest job is a failed
+                  term renewal. The old box keeps renewing until cutover
+                  succeeds.
                 </p>
                 <div className="flex gap-2">
                   <Button
