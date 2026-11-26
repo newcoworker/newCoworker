@@ -2205,7 +2205,9 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     // Push the step-1 recovery run outside a --limit 1 window: backdate
     // it, and enqueue a newer decoy run for another lead, so the scan sees
     // only the decoy while the named original still resolves by direct
-    // lookup.
+    // lookup. The decoy is inserted done, never queued: a queued decoy
+    // would be claimed by the next test's tickWorker and eat its
+    // scriptPrecheck answer.
     const oldAt = new Date(Date.now() - 2 * 3600_000).toISOString();
     const { error: backdateErr } = await db
       .from("ai_flow_runs")
@@ -2213,13 +2215,13 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
       .eq("id", recoveryRunId);
     expect(backdateErr).toBeNull();
     const decoyPhone = "+17805550141";
-    await seedContact(db, businessId, decoyPhone);
     await enqueueRun(
       db,
       flowId,
       businessId,
       { channel: "webhook", from: "facebook_lead_ads" },
-      { lead_phone: decoyPhone, lead_email: "decoy@example.com", lead_name: "Decoy" }
+      { lead_phone: decoyPhone, lead_email: "decoy@example.com", lead_name: "Decoy" },
+      { status: "done" }
     );
 
     // Second apply asks for step 4 alone, with a window that excludes the
@@ -2254,8 +2256,12 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
       .eq("flow_id", flowId)
       .neq("id", runId);
     expect(recErr).toBeNull();
+    // The decoy run has no dedupe key; only the recovery keys count.
     expect(
-      (recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key).sort()
+      (recoveryRows as Array<{ dedupe_key: string | null }>)
+        .map((r) => r.dedupe_key)
+        .filter((k): k is string => typeof k === "string")
+        .sort()
     ).toEqual(
       [`skipifbooked-recovery:${runId}:1`, `skipifbooked-recovery:${runId}:4`].sort()
     );
