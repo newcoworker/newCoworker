@@ -55,7 +55,8 @@ begin
 end;
 $$;
 
-revoke all on function public.append_imported_phone_mismatch(uuid, uuid, text, integer) from public;
+revoke execute on function public.append_imported_phone_mismatch(uuid, uuid, text, integer) from public;
+revoke execute on function public.append_imported_phone_mismatch(uuid, uuid, text, integer) from anon, authenticated;
 grant execute on function public.append_imported_phone_mismatch(uuid, uuid, text, integer)
   to service_role;
 
