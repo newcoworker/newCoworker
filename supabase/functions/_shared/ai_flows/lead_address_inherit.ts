@@ -256,14 +256,34 @@ export function findInheritedStreetAddress(
   return "";
 }
 
-/** True when the flow places calls or runs a follow-up cadence. */
+/**
+ * True when the flow places calls or runs a follow-up cadence. The walk
+ * is recursive, the way flowIsLeadFollowUp walks it: the call or cadence
+ * step can sit inside a branch arm or an else, and a top-level-only scan
+ * would miss the flow entirely.
+ */
 export function flowHasFollowUpCall(definition: unknown): boolean {
-  const steps = (definition as { steps?: unknown } | null)?.steps;
-  if (!Array.isArray(steps)) return false;
-  return steps.some((step) => {
-    const type = (step as { type?: unknown } | null)?.type;
+  const isFollowUpStep = (step: Record<string, unknown>): boolean => {
+    const type = step.type;
     return type === "follow_up_cadence" || type === "place_ai_call";
-  });
+  };
+  const walk = (steps: unknown): boolean => {
+    if (!Array.isArray(steps)) return false;
+    for (const step of steps as Array<Record<string, unknown>>) {
+      if (!step || typeof step !== "object") continue;
+      if (isFollowUpStep(step)) return true;
+      if (step.type === "branch") {
+        const arms = Array.isArray(step.branches) ? step.branches : [];
+        for (const arm of arms as Array<Record<string, unknown>>) {
+          if (!arm || typeof arm !== "object") continue;
+          if (walk(arm.steps)) return true;
+        }
+        if (walk(step.else)) return true;
+      }
+    }
+    return false;
+  };
+  return walk((definition as { steps?: unknown } | null)?.steps);
 }
 
 /**
@@ -271,7 +291,15 @@ export function flowHasFollowUpCall(definition: unknown): boolean {
  * inherit, or "". The database filter uses the canonical stored forms
  * (E.164 and 10-digit for the phone, lowercased email), so the 20-row
  * limit applies per lead: a matching intake older than 20 newer
- * unrelated runs still comes back. Never throws: a read failure logs
+ * unrelated runs still comes back. When the filter finds no street, the
+ * lookup falls back to the old unfiltered newest-20 query and the
+ * in-memory match: an extraction can store lead_phone formatted
+ * ("(480) 555-1212"), which no canonical-form .eq. arm ever matches,
+ * so the filter alone would miss that intake. The in-memory match
+ * normalizes both sides with phoneKey, so the formatted row still
+ * matches. The fallback only runs when the phone identity exists and
+ * the filtered lookup found no street; an email-only identity needs
+ * none, because the email arm is already case-insensitive. Never throws: a read failure logs
  * and returns "". The client is untyped on purpose: the real PostgREST
  * chain returns a filter builder, not a Promise, so a structural query
  * type never matches it (the same reason readLeadSourceDisplayNames
@@ -311,7 +339,25 @@ export async function inheritLeadAddressFromPriorRuns(
       console.error("lead address inherit: prior run lookup", error);
       return "";
     }
-    return findInheritedStreetAddress(vars, (data ?? []) as PriorRunRow[], identity);
+    const filtered = findInheritedStreetAddress(vars, (data ?? []) as PriorRunRow[], identity);
+    if (filtered !== "") return filtered;
+    // A formatted stored lead_phone evades every canonical-form arm
+    // above, so a miss here does not mean no intake exists. Fall back
+    // to the old unfiltered newest-20 query; the in-memory match is
+    // the exact gate, and phoneKey normalizes both sides.
+    if (!identity.phone10) return "";
+    const { data: unfiltered, error: unfilteredError } = await supabase
+      .from("ai_flow_runs")
+      .select("id, context")
+      .eq("business_id", businessId)
+      .neq("id", runId)
+      .order("created_at", { ascending: false })
+      .limit(PRIOR_RUN_SCAN);
+    if (unfilteredError) {
+      console.error("lead address inherit: prior run fallback lookup", unfilteredError);
+      return "";
+    }
+    return findInheritedStreetAddress(vars, (unfiltered ?? []) as PriorRunRow[], identity);
   } catch (e) {
     console.error("lead address inherit: prior run lookup", e);
     return "";

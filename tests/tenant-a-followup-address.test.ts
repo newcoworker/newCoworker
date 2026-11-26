@@ -206,6 +206,65 @@ describe("follow-up cadence inherits the intake street address", () => {
     expect(flowHasFollowUpCall(null)).toBe(false);
   });
 
+  it("finds a call or cadence step nested in a branch arm or an else", () => {
+    // L_Nf: the walk is recursive the way flowIsLeadFollowUp walks it,
+    // because the pursuit step can sit inside a branch arm or an else.
+    const inArm = {
+      steps: [
+        {
+          id: "b1",
+          type: "branch",
+          branches: [{ condition: {}, steps: [{ id: "s1", type: "place_ai_call" }] }],
+          else: []
+        }
+      ]
+    };
+    const inElse = {
+      steps: [
+        {
+          id: "b1",
+          type: "branch",
+          branches: [],
+          else: [{ id: "s1", type: "follow_up_cadence" }]
+        }
+      ]
+    };
+    const nested = {
+      steps: [
+        {
+          id: "b1",
+          type: "branch",
+          branches: [
+            {
+              condition: {},
+              steps: [
+                {
+                  id: "b2",
+                  type: "branch",
+                  branches: [{ condition: {}, steps: [{ id: "s1", type: "place_ai_call" }] }]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    };
+    const none = {
+      steps: [
+        {
+          id: "b1",
+          type: "branch",
+          branches: [{ condition: {}, steps: [{ id: "s1", type: "send_sms" }] }],
+          else: [{ id: "s2", type: "send_sms" }]
+        }
+      ]
+    };
+    expect(flowHasFollowUpCall(inArm as never)).toBe(true);
+    expect(flowHasFollowUpCall(inElse as never)).toBe(true);
+    expect(flowHasFollowUpCall(nested as never)).toBe(true);
+    expect(flowHasFollowUpCall(none as never)).toBe(false);
+  });
+
   it("the async lookup fails open to empty on a read error", async () => {
     const failing = {
       from: () => ({
@@ -391,6 +450,60 @@ const PHONE_IDENTITY: LeadIdentity = {
   phoneE164: "+14805551212",
   email: ""
 };
+
+/**
+ * PostgREST-shaped fake that actually applies the .or() arms, the way the
+ * database does: a stored lead_phone in a formatted shape never matches a
+ * canonical-form .eq. arm. A query with no .or() returns every row, the
+ * way the old unfiltered newest-20 query does.
+ */
+function filteringFakeSupabase(priorRows: Array<Record<string, unknown>>, calls: string[]) {
+  function rowVars(row: Record<string, unknown>): Record<string, unknown> {
+    const context = row.context as { vars?: Record<string, unknown> } | undefined;
+    return context?.vars ?? {};
+  }
+  function applyArm(row: Record<string, unknown>, arm: string): boolean {
+    const phoneEq = arm.match(/^context->vars->>lead_phone\.eq\.(.+)$/);
+    if (phoneEq) return rowVars(row).lead_phone === phoneEq[1];
+    const emailIlike = arm.match(/^context->vars->>lead_email\.ilike\.(.+)$/);
+    if (emailIlike) {
+      const stored = rowVars(row).lead_email;
+      return typeof stored === "string" && stored.toLowerCase() === emailIlike[1].toLowerCase();
+    }
+    return false;
+  }
+  return {
+    from: (table: string) => {
+      calls.push(`from:${table}`);
+      const seen: string[] = [];
+      const api: Record<string, unknown> = new Proxy(
+        {},
+        {
+          get(_target, prop: string) {
+            if (prop === "then") return undefined;
+            if (prop === "limit") {
+              return async () => {
+                calls.push(`${table}.limit[${seen.join(" | ")}]`);
+                const orStep = seen.find((s) => s.startsWith("or:"));
+                if (!orStep) return { data: priorRows, error: null };
+                const arms = orStep.slice(3).split(",");
+                return {
+                  data: priorRows.filter((row) => arms.some((arm) => applyArm(row, arm))),
+                  error: null
+                };
+              };
+            }
+            return (...args: unknown[]) => {
+              seen.push(`${prop}:${args.map((a) => String(a)).join(",")}`);
+              return api;
+            };
+          }
+        }
+      );
+      return api;
+    }
+  };
+}
 const EMAIL_IDENTITY: LeadIdentity = { phone10: "", phoneE164: "", email: "lead@example.com" };
 const OTHER_PHONE = "+14805559999";
 const TAG_TRIGGER = {
@@ -693,6 +806,69 @@ describe("combined round: identity resolution and per-lead prior-run query", () 
     const orCall = calls.find((c) => c.includes("ai_flow_runs.limit"));
     expect(orCall).toContain("context->vars->>lead_email.ilike.lead@example.com");
     expect(orCall).not.toContain("lead_phone");
+  });
+
+  it("falls back to the in-memory match when the filter misses a formatted stored phone", async () => {
+    // L_Nf, lead_phone: the filter only matches the canonical stored
+    // forms, but an extraction can store lead_phone formatted, so the
+    // intake row never matches a .eq. arm. The fallback re-runs the old
+    // unfiltered newest-20 query and matches in memory, where phoneKey
+    // normalizes both sides.
+    const calls: string[] = [];
+    const client = filteringFakeSupabase(
+      [priorRow({ lead_phone: "(480) 555-1212", lead_address: STREET })],
+      calls
+    );
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE, lead_address: "not given" },
+      PHONE_IDENTITY
+    );
+    expect(street).toBe(STREET);
+    const limits = calls.filter((c) => c.includes("ai_flow_runs.limit"));
+    expect(limits).toHaveLength(2);
+    expect(limits[0]).toContain("or:");
+    expect(limits[1]).not.toContain("or:");
+  });
+
+  it("falls back even when the filter returns rows, if none of them holds a street", async () => {
+    const calls: string[] = [];
+    const client = filteringFakeSupabase(
+      [
+        priorRow({ lead_phone: "(480) 555-1212", lead_address: STREET }),
+        priorRow({ lead_email: "lead@example.com", lead_address: "not given" })
+      ],
+      calls
+    );
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE, lead_email: "lead@example.com", lead_address: "not given" },
+      { phone10: "4805551212", phoneE164: "+14805551212", email: "lead@example.com" }
+    );
+    expect(street).toBe(STREET);
+    const limits = calls.filter((c) => c.includes("ai_flow_runs.limit"));
+    expect(limits).toHaveLength(2);
+  });
+
+  it("does not run the fallback when the filtered query finds the street", async () => {
+    const calls: string[] = [];
+    const client = filteringFakeSupabase(
+      [priorRow({ lead_phone: LEAD_PHONE, lead_address: STREET })],
+      calls
+    );
+    const street = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE, lead_address: "not given" },
+      PHONE_IDENTITY
+    );
+    expect(street).toBe(STREET);
+    expect(calls.filter((c) => c === "from:ai_flow_runs")).toHaveLength(1);
   });
 
   it("an unsafe email with no phone makes no query at all", async () => {
