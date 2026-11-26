@@ -22,6 +22,33 @@ export type SquareOAuthFailureInput = {
 const GENERIC_MESSAGE = "Square connection failed. Please try again.";
 const TROUBLE_MESSAGE = "Square is having trouble. Try again in a few minutes.";
 
+/**
+ * The authorize errors OAuth2 defines (RFC 6749 section 4.1.2.1). Square
+ * sends ?error= straight from the query string, so only these pass through
+ * verbatim; anything else is clamped below and never stored raw.
+ */
+const AUTHORIZE_ERROR_ALLOWLIST = new Set([
+  "access_denied",
+  "invalid_request",
+  "invalid_scope",
+  "server_error",
+  "temporarily_unavailable",
+  "unauthorized_client",
+  "unsupported_response_type"
+]);
+
+/**
+ * Normalize a ?error= value for storage and display. Known authorize errors
+ * pass through; anything else is clamped to 64 chars of lowercase [a-z_],
+ * or dropped when nothing survives the clamp.
+ */
+export function normalizeAuthorizeError(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  if (AUTHORIZE_ERROR_ALLOWLIST.has(value)) return value;
+  const clamped = value.toLowerCase().replace(/[^a-z_]/g, "").slice(0, 64);
+  return clamped || undefined;
+}
+
 function squareEntriesOf(error: unknown): SquareErrorEntry[] {
   return error instanceof SquareOAuthError ? (error.squareErrors ?? []) : [];
 }
@@ -39,7 +66,7 @@ export function squareOAuthFailureMessage(input: {
   authorizeError?: string;
   error?: unknown;
 }): string {
-  const authorizeError = input.authorizeError;
+  const authorizeError = normalizeAuthorizeError(input.authorizeError);
   if (authorizeError) {
     if (authorizeError === "access_denied") {
       return "You declined access. Connect Square again when you are ready";
@@ -95,9 +122,9 @@ type SquareOAuthFailureLog = {
   };
 };
 
-function failureErrorCode(input: SquareOAuthFailureInput): string {
-  if (input.error instanceof SquareOAuthError) return input.error.code;
-  if (input.authorizeError) return input.authorizeError;
+function failureErrorCode(error: unknown, authorizeError: string | undefined): string {
+  if (error instanceof SquareOAuthError) return error.code;
+  if (authorizeError) return authorizeError;
   return "unknown";
 }
 
@@ -105,7 +132,8 @@ function failureErrorCode(input: SquareOAuthFailureInput): string {
 function buildSquareOAuthFailureLog(
   input: SquareOAuthFailureInput
 ): SquareOAuthFailureLog {
-  const errorCode = failureErrorCode(input);
+  const authorizeError = normalizeAuthorizeError(input.authorizeError);
+  const errorCode = failureErrorCode(input.error, authorizeError);
   const squareErrors = squareEntriesOf(input.error);
   const status = input.error instanceof SquareOAuthError ? input.error.status : undefined;
   const level: SystemLogLevel =
@@ -114,7 +142,7 @@ function buildSquareOAuthFailureLog(
     errorCode === "upstream_timeout"
       ? "error"
       : "warn";
-  const suffix = squareErrors[0]?.code ?? input.authorizeError ?? errorCode;
+  const suffix = squareErrors[0]?.code ?? authorizeError ?? errorCode;
   return {
     level,
     event: "square_oauth_failed",
@@ -124,7 +152,7 @@ function buildSquareOAuthFailureLog(
       status,
       errorCode,
       squareErrors,
-      authorizeError: input.authorizeError
+      authorizeError
     }
   };
 }

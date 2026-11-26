@@ -32,13 +32,16 @@ export async function GET(request: Request) {
   if (denied) {
     // Square sends the owner back with ?error=access_denied (or another
     // authorize error) when they decline or Square cannot authorize. The
-    // state may still verify, which names the business for the log row.
+    // log row is written only when the state verifies, which names the
+    // business for the row; without a verified business there is no row.
     const verifiedForLog = state ? verifySquareOAuthState(state) : null;
-    await logSquareOAuthFailure({
-      businessId: verifiedForLog?.businessId ?? null,
-      step: "authorize",
-      authorizeError: denied
-    });
+    if (verifiedForLog?.businessId) {
+      await logSquareOAuthFailure({
+        businessId: verifiedForLog.businessId,
+        step: "authorize",
+        authorizeError: denied
+      });
+    }
     return dashboardRedirect(request, {
       error: squareOAuthFailureMessage({ authorizeError: denied })
     });

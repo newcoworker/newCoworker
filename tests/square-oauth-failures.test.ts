@@ -5,7 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { parseSquareErrorEntries, SquareOAuthError } from "@/lib/square/errors";
-import { logSquareOAuthFailure, squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
+import { logSquareOAuthFailure, normalizeAuthorizeError, squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
 
 vi.mock("@/lib/db/system-logs", () => ({
   recordSystemLog: vi.fn().mockResolvedValue(undefined)
@@ -146,6 +146,36 @@ describe("squareOAuthFailureMessage", () => {
   });
 });
 
+describe("normalizeAuthorizeError", () => {
+  it("passes the known OAuth2 authorize errors through unchanged", () => {
+    for (const code of [
+      "access_denied",
+      "server_error",
+      "temporarily_unavailable",
+      "invalid_request",
+      "invalid_scope",
+      "unsupported_response_type",
+      "unauthorized_client"
+    ]) {
+      expect(normalizeAuthorizeError(code)).toBe(code);
+    }
+  });
+
+  it("clamps anything else to 64 chars of lowercase snake_case", () => {
+    expect(normalizeAuthorizeError("custom_error")).toBe("custom_error");
+    expect(normalizeAuthorizeError("Weird-Error 42!")).toBe("weirderror");
+    expect(normalizeAuthorizeError(`"><script>alert(1)</script>`)).toBe("scriptalertscript");
+    expect(normalizeAuthorizeError("a".repeat(100))).toBe("a".repeat(64));
+  });
+
+  it("drops the value when nothing survives the clamp", () => {
+    expect(normalizeAuthorizeError("!!!")).toBeUndefined();
+    expect(normalizeAuthorizeError("123")).toBeUndefined();
+    expect(normalizeAuthorizeError("")).toBeUndefined();
+    expect(normalizeAuthorizeError(undefined)).toBeUndefined();
+  });
+});
+
 describe("logSquareOAuthFailure builds the row", () => {
   it("builds a warn row for an invalid_grant at token_exchange", async () => {
     mockedRecordSystemLog.mockClear();
@@ -256,6 +286,22 @@ describe("logSquareOAuthFailure builds the row", () => {
         authorizeError: "access_denied"
       }
     });
+  });
+
+  it("stores a clamped authorizeError, never the raw query value", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "authorize",
+      authorizeError: `"><script>alert(1)</script>${"a".repeat(100)}`
+    });
+    const call = mockedRecordSystemLog.mock.calls[0][0];
+    expect(call.payload?.authorizeError).toBe(`scriptalertscript${"a".repeat(47)}`);
+    expect(call.payload?.errorCode).toBe(`scriptalertscript${"a".repeat(47)}`);
+    expect(call.message).toBe(
+      `Square OAuth failed at authorize: scriptalertscript${"a".repeat(47)}`
+    );
+    expect(JSON.stringify(call)).not.toContain("script>");
   });
 
   it("builds a warn row for a non-Square error", async () => {
