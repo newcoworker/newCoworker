@@ -52,6 +52,7 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
     createPublicKey: ReturnType<typeof vi.fn>;
     createPostInstallScript: ReturnType<typeof vi.fn>;
     purchaseVirtualMachine: ReturnType<typeof vi.fn>;
+    deletePublicKey: ReturnType<typeof vi.fn>;
     getVirtualMachine: ReturnType<typeof vi.fn>;
     installMonarx: ReturnType<typeof vi.fn>;
     listCatalog: ReturnType<typeof vi.fn>;
