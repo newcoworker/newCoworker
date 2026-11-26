@@ -72,6 +72,7 @@ import {
   applyInboundReplyGuard,
   applyOutOfBandDuplicateGuard,
   blindSourcesForPlans,
+  buildExcludeRunIdsByOriginal,
   buildStepsAtSkipTime,
   dripPacingRefusal,
   fetchAlreadyBookedStepRows,
@@ -3115,6 +3116,47 @@ describe("fetchSentStepRows", () => {
       query: () => ({ data: null, error: { message: "step boom" } })
     });
     await expect(fetchSentStepRows(client, [RUN_A], [1])).rejects.toThrow("step boom");
+  });
+});
+
+describe("buildExcludeRunIdsByOriginal", () => {
+  const ORIGINAL = "11111111-1111-4111-8111-111111111111";
+  const IN_WINDOW = "22222222-2222-4222-8222-222222222222";
+  const OUT_OF_WINDOW = "33333333-3333-4333-8333-333333333333";
+
+  function sourceRun(id: string, vars?: Record<string, unknown>): RecoverySourceRun {
+    return {
+      id,
+      flow_id: FLOW_ID,
+      business_id: BIZ_ID,
+      status: "done",
+      current_step: 0,
+      context: vars ? { vars } : {}
+    };
+  }
+
+  it("includes a step-1 recovery run outside the scan window, so its own send does not hold step 4 (round 6 item 2)", () => {
+    const runs = [
+      sourceRun(ORIGINAL),
+      sourceRun(IN_WINDOW, { [SKIP_IF_BOOKED_RECOVERY_FOR_VAR]: ORIGINAL })
+    ];
+    const fromKeyRead = new Map([[ORIGINAL, new Set([OUT_OF_WINDOW])]]);
+    const map = buildExcludeRunIdsByOriginal(runs, fromKeyRead);
+    expect([...(map.get(ORIGINAL) ?? [])].sort()).toEqual([IN_WINDOW, OUT_OF_WINDOW].sort());
+  });
+
+  it("is just the in-window recovery runs when the key read finds none outside the window", () => {
+    const runs = [
+      sourceRun(ORIGINAL),
+      sourceRun(IN_WINDOW, { [SKIP_IF_BOOKED_RECOVERY_FOR_VAR]: ORIGINAL })
+    ];
+    const map = buildExcludeRunIdsByOriginal(runs, new Map());
+    expect([...(map.get(ORIGINAL) ?? [])]).toEqual([IN_WINDOW]);
+  });
+
+  it("skips runs with no recovery marker, so a normal run never lands in the map", () => {
+    const map = buildExcludeRunIdsByOriginal([sourceRun(ORIGINAL)], new Map());
+    expect(map.size).toBe(0);
   });
 });
 

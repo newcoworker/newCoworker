@@ -2138,6 +2138,129 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     ]);
   });
 
+  it("F5: a step-1 recovery run outside the window does not hold step 4 (round 6 item 2)", async () => {
+    const leadPhone = "+17805550140";
+    const businessId = await seedBusiness(db, "SkipIfBooked Out Of Window Recovery");
+    await seedTelnyx(businessId);
+    const flowId = await createFlow(db, businessId, fiveTextFlow());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: leadPhone, lead_email: "window@example.com", lead_name: "Window" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runId)).status).toBe("done");
+
+    // First apply recovers step 1.
+    expect(
+      await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--run-id",
+        runId,
+        "--step-index",
+        "1",
+        "--apply"
+      ])
+    ).toBe(0);
+    const { data: firstRows, error: firstErr } = await db
+      .from("ai_flow_runs")
+      .select("id,dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(firstErr).toBeNull();
+    expect((firstRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key)).toEqual([
+      `skipifbooked-recovery:${runId}:1`
+    ]);
+    const recoveryRunId = (firstRows as Array<{ id: string }>)[0].id;
+
+    // The step-1 recovery run's own send, logged after the step-4 skip
+    // time, the same shape the worker writes for its sends.
+    const { data: skipRow, error: skipErr } = await db
+      .from("ai_flow_run_steps")
+      .select("created_at")
+      .eq("run_id", runId)
+      .eq("step_index", 4)
+      .single();
+    expect(skipErr).toBeNull();
+    const skipAt = (skipRow as { created_at: string }).created_at;
+    const sentAt = new Date(new Date(skipAt).getTime() + 60_000).toISOString();
+    const { error: logErr } = await db.from("sms_outbound_log").insert({
+      business_id: businessId,
+      to_e164: leadPhone,
+      from_e164: BUSINESS_DID,
+      body: "Black Friday deal 1",
+      source: "ai_flow",
+      run_id: recoveryRunId,
+      flow_id: flowId,
+      telnyx_message_id: null,
+      channel: "sms",
+      created_at: sentAt
+    });
+    expect(logErr).toBeNull();
+
+    // Push the step-1 recovery run outside a --limit 1 window: backdate
+    // it, and enqueue a newer decoy run for another lead, so the scan sees
+    // only the decoy while the named original still resolves by direct
+    // lookup.
+    const oldAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+    const { error: backdateErr } = await db
+      .from("ai_flow_runs")
+      .update({ created_at: oldAt })
+      .eq("id", recoveryRunId);
+    expect(backdateErr).toBeNull();
+    const decoyPhone = "+17805550141";
+    await seedContact(db, businessId, decoyPhone);
+    await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: decoyPhone, lead_email: "decoy@example.com", lead_name: "Decoy" }
+    );
+
+    // Second apply asks for step 4 alone, with a window that excludes the
+    // step-1 recovery run: it plans, it is not held as already_sent_out_of_band.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    let code: number;
+    try {
+      code = await runRecoveryScript([
+        "--flow-id",
+        flowId,
+        "--limit",
+        "1",
+        "--run-id",
+        runId,
+        "--step-index",
+        "4",
+        "--apply"
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(
+      logs.some((l) => l.includes(`Skipped run ${runId} step 4: already_sent_out_of_band.`))
+    ).toBe(false);
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runId);
+    expect(recErr).toBeNull();
+    expect(
+      (recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key).sort()
+    ).toEqual(
+      [`skipifbooked-recovery:${runId}:1`, `skipifbooked-recovery:${runId}:4`].sort()
+    );
+  });
+
   it("row 1d: a manual text after the skip holds the step, and the dry run inserts nothing", async () => {
     const leadPhone = "+17805550138";
     const { businessId, flowId, runId } = await seedBookedRun(

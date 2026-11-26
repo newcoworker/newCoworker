@@ -738,6 +738,37 @@ export type OutOfBandDuplicateHeld = {
 const ALL_HISTORY_SINCE = "1970-01-01T00:00:00.000Z";
 
 /**
+ * Recovery run ids excluded from the out-of-band duplicate guard, per
+ * original run id. In-window recovery runs come from the scanned runs'
+ * marker vars; a recovery run outside the scan window is not in `runs`,
+ * so its id only reaches the map through `recoveryRunIdsByOriginal`, the
+ * ids the named-run recovery-key read found. Without those ids the
+ * recovery run's own send reads as an out-of-band duplicate and holds the
+ * original's next step.
+ */
+export function buildExcludeRunIdsByOriginal(
+  runs: RecoverySourceRun[],
+  recoveryRunIdsByOriginal: Map<string, Set<string>> = new Map()
+): Map<string, Set<string>> {
+  const excludeRunIdsByOriginal = new Map<string, Set<string>>();
+  for (const r of runs) {
+    const vars = (r.context as { vars?: Record<string, unknown> } | undefined)?.vars;
+    const originalId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
+    if (typeof originalId === "string" && originalId.length > 0) {
+      const set = excludeRunIdsByOriginal.get(originalId) ?? new Set<string>();
+      set.add(r.id);
+      excludeRunIdsByOriginal.set(originalId, set);
+    }
+  }
+  for (const [originalId, ids] of recoveryRunIdsByOriginal) {
+    const set = excludeRunIdsByOriginal.get(originalId) ?? new Set<string>();
+    for (const id of ids) set.add(id);
+    excludeRunIdsByOriginal.set(originalId, set);
+  }
+  return excludeRunIdsByOriginal;
+}
+
+/**
  * The out-of-band duplicate guard: before planning any step, including
  * the run's first send, check whether the contact was already messaged
  * on the same channel since the original skip, from any source (a
@@ -768,7 +799,7 @@ export async function applyOutOfBandDuplicateGuard(
     skipCreatedAt: Map<string, string>;
     /** Original run created_at per run id, the fallback window start when a skip row has no time. */
     runCreatedAt: Map<string, string>;
-    /** Recovery run ids per original run id, from the scanned runs' marker vars. */
+    /** Recovery run ids per original run id: the scanned runs' marker vars, plus the named-run recovery-key read's ids for recovery runs outside the scan window. */
     excludeRunIdsByOriginal: Map<string, Set<string>>;
     /** Plan out-of-band duplicates anyway. */
     allowDuplicate?: boolean;
@@ -1785,19 +1816,29 @@ async function run(argv: string[]): Promise<number> {
   // run that is also outside the window, so its key is not in the scan.
   // Read the named runs' existing recovery keys directly by dedupe_key
   // prefix, so a re-apply does not duplicate them. Only well-formed uuids
-  // are read; a malformed --run-id has no recovery key to find.
+  // are read; a malformed --run-id has no recovery key to find. The same
+  // read collects those recovery runs' ids: they are outside the window,
+  // so their marker vars never reach the exclusion map below, and without
+  // their ids their own send would hold the next step as an out-of-band
+  // duplicate.
+  const recoveryRunIdsByOriginal = new Map<string, Set<string>>();
   for (const runId of validRunIds) {
     const { data: keyRows, error: keyErr } = await db
       .from("ai_flow_runs")
-      .select("dedupe_key")
+      .select("id,dedupe_key")
       .eq("flow_id", flowId)
       .like("dedupe_key", `${RECOVERY_DEDUPE_KEY_PREFIX}${runId}:%`);
     if (keyErr) {
       console.error(`Recovery key read failed for ${runId}: ${keyErr.message}`);
       return 1;
     }
-    for (const row of (keyRows ?? []) as Array<{ dedupe_key: string | null }>) {
+    for (const row of (keyRows ?? []) as Array<{ id: string; dedupe_key: string | null }>) {
       if (typeof row.dedupe_key === "string") alreadyRecoveredKeys.add(row.dedupe_key);
+      if (typeof row.id === "string") {
+        const set = recoveryRunIdsByOriginal.get(runId) ?? new Set<string>();
+        set.add(row.id);
+        recoveryRunIdsByOriginal.set(runId, set);
+      }
     }
   }
 
@@ -1897,16 +1938,7 @@ async function run(argv: string[]): Promise<number> {
       skipCreatedAt.set(inboundReplyGuardPlanKey(row.run_id, row.step_index), row.created_at);
     }
   }
-  const excludeRunIdsByOriginal = new Map<string, Set<string>>();
-  for (const r of runs) {
-    const vars = (r.context as { vars?: Record<string, unknown> } | undefined)?.vars;
-    const originalId = vars?.[SKIP_IF_BOOKED_RECOVERY_FOR_VAR];
-    if (typeof originalId === "string" && originalId.length > 0) {
-      const set = excludeRunIdsByOriginal.get(originalId) ?? new Set<string>();
-      set.add(r.id);
-      excludeRunIdsByOriginal.set(originalId, set);
-    }
-  }
+  const excludeRunIdsByOriginal = buildExcludeRunIdsByOriginal(runs, recoveryRunIdsByOriginal);
   // Blind by run: a plan is blind when an earlier-index owner-mailbox
   // email step already sent for its run, in the original run or an
   // earlier recovery, whatever type this step is.
