@@ -367,11 +367,18 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it("refuses an ambiguous undo the same way, naming undo in the message", async () => {
-    // LEUA follow-up: the ambiguous refusal says "undo" when the turn
-    // is an undo, so the model asks for the right conflict to undo.
-    const revert = vi.fn();
-    const ambiguous = await resolveKnowledgeConflictFromChat(
+  it("undoes the most recently resolved conflict when the same fact was settled more than once", async () => {
+    // McKG: an undo by fact searches ONLY the resolved rows, and when
+    // the same fact was settled twice it undoes the most recent
+    // settlement. The open row for the same fact is a new disagreement,
+    // never the one being undone.
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: "44444444-4444-4444-8444-444444444444",
+      edits: [],
+      message: "Undone."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
       {
         businessId: BIZ,
         fact: "price",
@@ -381,18 +388,53 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
       },
       {
         revert: revert as never,
-        listConflicts: vi.fn(async () => [
-          openRow(),
-          openRow({ id: "33333333-3333-4333-8333-333333333333" })
-        ]) as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
+        listResolvedConflicts: vi.fn(async () => [
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "resolved",
+            resolved_at: "2026-11-20T16:00:00Z"
+          }),
+          openRow({
+            id: "44444444-4444-4444-8444-444444444444",
+            status: "resolved",
+            resolved_at: "2026-11-21T16:00:00Z"
+          })
+        ]) as never
+      }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledWith(
+      BIZ,
+      "44444444-4444-4444-8444-444444444444",
+      ACTOR,
+      undefined
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("finds nothing to undo when only an open row matches the fact", async () => {
+    // McKG: an open row for the fact is a disagreement still waiting
+    // for an answer, not a settlement to undo.
+    const revert = vi.fn();
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
         listResolvedConflicts: vi.fn(async () => []) as never
       }
     );
-    expect(ambiguous.ok).toBe(false);
-    expect(ambiguous).toMatchObject({ code: "validation" });
-    if (!ambiguous.ok) {
-      expect(ambiguous.message).toContain("More than one conflict matches");
-      expect(ambiguous.message).toContain("so I undo the right one");
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ code: "validation" });
+    if (!result.ok) {
+      expect(result.message).toContain("could not find a conflict");
     }
     expect(revert).not.toHaveBeenCalled();
   });
@@ -433,9 +475,10 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it("names the open labels on an undo miss too, so the model can retry", async () => {
-    // LEUQ follow-up: the undo refusal lists the labels the same way
-    // the confirm refusal does, from the open plus resolved rows.
+  it("names the resolved labels on an undo miss, so the model can retry", async () => {
+    // LEUQ follow-up, McKG: the undo refusal lists the labels the same
+    // way the confirm refusal does, but only from the resolved rows an
+    // undo can name: an open "price" row is not undoable and is not listed.
     const revert = vi.fn();
     const result = await resolveKnowledgeConflictFromChat(
       {
@@ -463,8 +506,8 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(result).toMatchObject({ code: "validation" });
     if (!result.ok) {
       expect(result.message).toContain("could not find a conflict");
-      expect(result.message).toContain("price");
       expect(result.message).toContain("business hours (Saturday)");
+      expect(result.message).not.toContain("price");
     }
     expect(revert).not.toHaveBeenCalled();
   });

@@ -66,6 +66,7 @@ import {
   insertConflict,
   listResolvedConflicts,
   markConflictAlerted,
+  mergeConflictLocations,
   releaseConflictDispatch,
   updateConflictValues,
   type KnowledgeConflictRow
@@ -296,6 +297,8 @@ type ScanBusinessDeps = {
   listResolved?: typeof listResolvedConflicts;
   insert?: typeof insertConflict;
   updateValues?: typeof updateConflictValues;
+  /** Folds newly found locations into an open row (tests); production merges into the store. */
+  mergeLocations?: typeof mergeConflictLocations;
   markAlerted?: typeof markConflictAlerted;
   /**
    * The atomic dispatch claim (tests); production claims dispatched_at
@@ -347,6 +350,7 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     listResolved: deps.listResolved ?? listResolvedConflicts,
     insert: deps.insert ?? insertConflict,
     updateValues: deps.updateValues ?? updateConflictValues,
+    mergeLocations: deps.mergeLocations ?? mergeConflictLocations,
     markAlerted: deps.markAlerted ?? markConflictAlerted,
     claimDispatched: deps.claimDispatched ?? claimConflictDispatch,
     releaseDispatched: deps.releaseDispatched ?? releaseConflictDispatch,
@@ -747,6 +751,13 @@ async function scanBusiness(
     const existing = await resolved.findMatching(businessId, conflict);
     if (existing) {
       deduped += 1;
+      if (existing.status === "open" && !conflictNeedsValueUpdate(existing, conflict)) {
+        // The same disagreement (or a subset of it): fold any locations
+        // this sweep found into the stored row, so the card names every
+        // place stating each value. The alert stamps are untouched and
+        // no re-alert is sent: the owner was already asked about this.
+        await resolved.mergeLocations(existing, conflict);
+      }
       if (existing.status === "open" && conflictNeedsValueUpdate(existing, conflict)) {
         // A genuinely new value joined the disagreement: refresh the
         // stored values and re-ask the owner, best-effort.

@@ -789,6 +789,7 @@ describe("knowledge-contradiction policy scan gate", () => {
       listResolved: vi.fn().mockResolvedValue([]),
       insert,
       updateValues: vi.fn().mockResolvedValue(undefined),
+      mergeLocations: vi.fn().mockResolvedValue(undefined),
       markAlerted: vi.fn().mockResolvedValue(undefined),
       claimDispatched: vi.fn().mockResolvedValue(true),
       releaseDispatched: vi.fn().mockResolvedValue(undefined),

@@ -114,9 +114,13 @@ export type ChatResolveResult =
  * ("the price"), for an owner who never saw the card. An id wins
  * when both are given. A fact that matches nothing, or more than one
  * conflict, is refused with a message that asks the owner to pick. An
- * undo by fact also searches resolved conflicts, since the conflict it
- * names is no longer open. Both the confirm and the undo return the
- * conflict id, so the model can name it on the next turn.
+ * undo by fact searches ONLY the resolved conflicts, since the
+ * conflict it names is no longer open, and undoes the most recently
+ * resolved one when the same fact was settled more than once (the
+ * matches are sorted newest-resolved first): an open row for the same
+ * fact is a new disagreement, never the one being undone. Both the
+ * confirm and the undo return the conflict id, so the model can name
+ * it on the next turn.
  */
 export async function resolveKnowledgeConflictFromChat(
   args: {
@@ -158,20 +162,27 @@ export async function resolveKnowledgeConflictFromChat(
   const resolveDeps = deps.resolveDeps;
   let conflictId = args.conflictId;
   if (!conflictId && args.fact) {
-    const listConflicts = deps.listConflicts ?? listOpenConflicts;
-    const open = await listConflicts(args.businessId);
-    // An undo names a conflict that is already resolved, so it is no
-    // longer in the open list: search the resolved list too. A confirm
-    // only ever names an open conflict.
+    // A confirm names an open conflict. An undo names one that is
+    // already resolved, so it searches only the resolved list: an open
+    // row for the same fact is a new disagreement, never the one being
+    // undone.
     const rows =
       args.revert === true
-        ? [...open, ...(await (deps.listResolvedConflicts ?? listResolvedConflicts)(args.businessId))]
-        : open;
+        ? await (deps.listResolvedConflicts ?? listResolvedConflicts)(args.businessId)
+        : await (deps.listConflicts ?? listOpenConflicts)(args.businessId);
     const wanted = args.fact.trim().toLowerCase();
     const matches = rows.filter(
       (row) =>
         row.fact_key.toLowerCase() === wanted || row.fact_label.toLowerCase() === wanted
     );
+    if (args.revert === true) {
+      // Several resolved rows can share one fact (settled, re-detected,
+      // settled again): the undo takes the most recently resolved one.
+      // ISO timestamps sort lexicographically; a row with no resolved_at
+      // ("null") sorts after every real timestamp, so it is never picked
+      // as the most recent.
+      matches.sort((a, b) => String(b.resolved_at).localeCompare(String(a.resolved_at)));
+    }
     if (matches.length === 0) {
       // Name the labels the model can retry with, so a miss is a
       // redirect instead of a dead end: weekly, monthly and yearly
@@ -197,11 +208,14 @@ export async function resolveKnowledgeConflictFromChat(
             : `I could not find an open conflict about "${args.fact.trim()}". The open conflicts are: ${labels.join(", ")}. Name one of those facts, or the id from the dashboard card.`
       };
     }
-    if (matches.length > 1) {
+    // Several resolved rows can share one fact (settled, re-detected,
+    // settled again): an undo takes the first match, the most recently
+    // resolved one. Only a confirm is ever ambiguous.
+    if (matches.length > 1 && args.revert !== true) {
       return {
         ok: false,
         code: "validation",
-        message: `More than one conflict matches "${args.fact.trim()}". Name the exact fact from the dashboard card so I ${args.revert === true ? "undo" : "confirm"} the right one.`
+        message: `More than one conflict matches "${args.fact.trim()}". Name the exact fact from the dashboard card so I confirm the right one.`
       };
     }
     conflictId = matches[0]?.id;

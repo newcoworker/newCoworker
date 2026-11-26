@@ -121,6 +121,20 @@ describe("KYP pricing contradiction, end to end", () => {
         const row = conflicts.find((c) => c.id === id);
         if (row) row.alerted_at = "2026-11-20T15:00:00Z";
       }),
+      // McKN: the in-memory stand-in for the store's location merge:
+      // fold locations this sweep found for the same values into the
+      // open row, without touching its alert stamps.
+      mergeLocations: vi.fn(async (row: KnowledgeConflictRow, detected: DetectedConflict) => {
+        for (const found of detected.values) {
+          const stored = row.values.find((v) => String(v.normalized) === String(found.normalized));
+          if (!stored) continue;
+          const seen = new Set(stored.locations.map((loc) => JSON.stringify(loc)));
+          for (const loc of found.locations) {
+            if (!seen.has(JSON.stringify(loc))) stored.locations.push(loc);
+          }
+        }
+        return row;
+      }),
       // Round 6: the dispatch claim, modeled on the store: it wins
       // only when both stamps are still null, and a failed send
       // releases it, so the next scan retries the dispatch itself.

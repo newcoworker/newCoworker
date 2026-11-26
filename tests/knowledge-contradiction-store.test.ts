@@ -14,6 +14,7 @@ import {
   listResolvedConflicts,
   markConflictAlerted,
   markConflictResolved,
+  mergeConflictLocations,
   releaseConflictDispatch,
   reopenConflict,
   updateConflictValues,
@@ -237,6 +238,26 @@ describe("knowledge-contradiction store", () => {
     expect(await listResolvedConflicts(BIZ)).toHaveLength(1);
     const reopened = await reopenConflict(inserted.id);
     expect(reopened.status).toBe("open");
+    // McKN: the location merge reads the same service client when no
+    // client is injected.
+    const withNewLocation = detected();
+    withNewLocation.values = [
+      {
+        ...withNewLocation.values[0],
+        locations: [
+          ...withNewLocation.values[0].locations,
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$100/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+          }
+        ]
+      },
+      withNewLocation.values[1]
+    ];
+    const merged = await mergeConflictLocations(reopened, withNewLocation);
+    expect(merged.values[0].locations).toHaveLength(2);
     expect(vi.mocked(createSupabaseServiceClient).mock.calls.length).toBeGreaterThan(0);
   });
 
@@ -488,6 +509,159 @@ describe("knowledge-contradiction store", () => {
     expect(stored.values).toHaveLength(3);
     expect(stored.alerted_at).toBeNull();
     expect(stored.dispatched_at).toBeNull();
+  });
+
+  it("does not treat a subset detection as a value update, and still matches the open row", async () => {
+    // McKK: a later sweep that sees only some of the stored clusters
+    // (one spelling aged out of the window) adds no new information:
+    // the row keeps its values and its alert stamps, and no re-alert
+    // is sent. A superset with a genuinely new value still updates.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    await markConflictAlerted(row.id, db as never);
+    const subset = detected();
+    subset.values = subset.values.slice(0, 1);
+    const match = await findMatchingConflict(BIZ, subset, db as never);
+    expect(match?.id).toBe(row.id);
+    expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, subset)).toBe(false);
+    const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(stored.values).toHaveLength(2);
+    expect(stored.alerted_at).not.toBeNull();
+    expect(stored.dispatched_at).not.toBeNull();
+    const superset = detected();
+    superset.values = [
+      ...superset.values,
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: []
+      }
+    ];
+    expect(conflictNeedsValueUpdate(row, superset)).toBe(true);
+  });
+
+  it("merges newly found locations into the stored values without touching the alert stamps", async () => {
+    // McKN: the same disagreement, with a location the first sweep
+    // never saw (the $100/week line now also appears in a flow step).
+    // The stored row gains the location; the stamps stay as they were,
+    // so the owner is not re-asked about a disagreement already open.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    await markConflictAlerted(row.id, db as never);
+    const alertedAt = (db.rows[0] as Row).alerted_at;
+    const found = detected();
+    found.values = [
+      {
+        ...found.values[0],
+        locations: [
+          ...found.values[0].locations,
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$100/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s2", field: "body" }
+          }
+        ]
+      },
+      found.values[1]
+    ];
+    const merged = await mergeConflictLocations(row, found, db as never);
+    expect(merged.values[0].locations).toHaveLength(2);
+    expect(merged.values[0].locations[1].location).toBe("flow KYP Leads");
+    expect(merged.values[1].locations).toHaveLength(1);
+    expect(merged.alerted_at).toBe(alertedAt);
+    expect(merged.dispatched_at).not.toBeNull();
+    const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(stored.values[0].locations).toHaveLength(2);
+    expect(stored.alerted_at).toBe(alertedAt);
+  });
+
+  it("does not write when the detection adds no new location, and ignores values the row does not carry", async () => {
+    // McKN: a re-scan of the same spots is a no-op (updated_at proves
+    // no write ran), and a value with no agreeing stored cluster
+    // contributes no location.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    const untouched = await mergeConflictLocations(row, detected(), db as never);
+    expect(untouched.updated_at).toBe("2026-11-20T15:00:00Z");
+    expect(untouched.values).toEqual(row.values);
+    const stranger = detected();
+    stranger.values = [
+      ...stranger.values,
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: [
+          { source: "identity", location: "identity.md", excerpt: "$300/week", ref: { kind: "identity" } }
+        ]
+      }
+    ];
+    const merged = await mergeConflictLocations(row, stranger, db as never);
+    expect(merged.values).toHaveLength(2);
+    expect(merged.updated_at).toBe("2026-11-20T15:00:00Z");
+  });
+
+  it("keeps stored values the detection no longer carries, and tolerates a row with no stored values", async () => {
+    // McKN: a subset detection (the $200 cluster aged out of the
+    // window) still merges the $100 cluster's new location, and leaves
+    // the $200 cluster exactly as stored instead of dropping it.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    const subset = detected();
+    subset.values = [
+      {
+        ...subset.values[0],
+        locations: [
+          ...subset.values[0].locations,
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$100/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+          }
+        ]
+      }
+    ];
+    const merged = await mergeConflictLocations(row, subset, db as never);
+    expect(merged.values).toHaveLength(2);
+    expect(merged.values[0].locations).toHaveLength(2);
+    expect(merged.values[1].displayValue).toBe("$200/week");
+    expect(merged.values[1].locations).toHaveLength(1);
+    // A row whose values came back null merges to nothing, not a crash.
+    db.rows[0].values = null;
+    const empty = await mergeConflictLocations(row, detected(), db as never);
+    expect(empty.values).toBeNull();
+  });
+
+  it("throws a readable error when the location merge fails", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    // The detection must add a location, or the merge writes nothing
+    // and no query runs to fail.
+    const found = detected();
+    found.values = [
+      {
+        ...found.values[0],
+        locations: [
+          ...found.values[0].locations,
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$100/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s2", field: "body" }
+          }
+        ]
+      },
+      found.values[1]
+    ];
+    db.failNext = new Error("db down");
+    await expect(mergeConflictLocations(row, found, db as never)).rejects.toThrow(
+      "mergeConflictLocations: db down"
+    );
   });
 
   it("does not match an open row that shares no agreeing value", async () => {

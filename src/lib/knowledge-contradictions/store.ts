@@ -16,7 +16,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { factValuesAgree, type DetectedConflict } from "./detect";
-import type { ConflictLocationRef, FactKind } from "./extract";
+import type { ConflictLocation, ConflictLocationRef, FactKind } from "./extract";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -75,10 +75,13 @@ type ConflictMatchKind = "exact" | "update" | "none";
  * clusters inside a conflict mutually disagree, so each detected
  * cluster agrees with at most one stored cluster and greedy matching
  * is exact.
- *   exact  - every cluster on both sides agrees with one on the other:
- *            the same disagreement, dedupe it.
- *   update - an open row that shares at least one agreeing pair but
- *            carries an extra disagreeing value on either side: the
+ *   exact  - every detected cluster agrees with a stored cluster:
+ *            the same disagreement, or a subset of it (a spelling aged
+ *            out of the scan window), so dedupe it and keep the stored
+ *            values: a subset adds no new information and must not
+ *            refresh the row or re-ask the owner.
+ *   update - an open row that shares at least one agreeing pair while
+ *            the detection carries an extra disagreeing value: the
  *            disagreement moved, refresh the row instead of opening a
  *            second one.
  *   none   - no agreeing pair, or a resolved row that is not an exact
@@ -117,10 +120,7 @@ function matchConflictRow(
       agreeingPairs += 1;
     }
   }
-  if (
-    agreeingPairs === detectedValues.length &&
-    detectedValues.length === rowValues.length
-  ) {
+  if (agreeingPairs === detectedValues.length && detectedValues.length > 0) {
     return "exact";
   }
   if (row.status === "open" && agreeingPairs > 0) return "update";
@@ -232,6 +232,79 @@ export async function updateConflictValues(
     .select()
     .single();
   if (error) throw new Error(`updateConflictValues: ${error.message}`);
+  return data as KnowledgeConflictRow;
+}
+
+function locationKey(location: ConflictLocation): string {
+  return JSON.stringify(location);
+}
+
+/**
+ * Fold locations a detected value agrees with into the stored value's
+ * locations, returning the merged values, or null when the detection
+ * adds no location the row does not already carry. Matching is the
+ * same pairwise value agreement as matchConflictRow, so a location
+ * lands on the one stored cluster its value agrees with; a detected
+ * value with no agreeing stored cluster contributes nothing.
+ */
+function mergeLocationsIntoValues(
+  row: KnowledgeConflictRow,
+  detected: DetectedConflict
+): DetectedConflict["values"] | null {
+  let changed = false;
+  const merged = (row.values ?? []).map((storedValue) => {
+    const match = detected.values.find((candidate) =>
+      factValuesAgree(
+        {
+          kind: detected.kind,
+          normalized: candidate.normalized,
+          rangeHigh: candidate.rangeHigh,
+          unit: candidate.unit
+        },
+        {
+          kind: row.kind,
+          normalized: storedValue.normalized,
+          rangeHigh: storedValue.rangeHigh,
+          unit: storedValue.unit
+        }
+      )
+    );
+    if (!match) return storedValue;
+    const seen = new Set(storedValue.locations.map(locationKey));
+    const extra = match.locations.filter((location) => !seen.has(locationKey(location)));
+    if (extra.length === 0) return storedValue;
+    changed = true;
+    return { ...storedValue, locations: [...storedValue.locations, ...extra] };
+  });
+  return changed ? merged : null;
+}
+
+/**
+ * Fold locations a later sweep found for the same disagreement into an
+ * open row, without touching the alert stamps and without re-alerting:
+ * the disagreement is unchanged, only the list of places stating each
+ * value grew, so the owner card names every spot. A detection that adds
+ * no new location writes nothing and returns the row as it stands.
+ * Open rows only: the update filters on status open, so a settled
+ * conflict's locations stay history.
+ */
+export async function mergeConflictLocations(
+  row: KnowledgeConflictRow,
+  detected: DetectedConflict,
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow> {
+  const merged = mergeLocationsIntoValues(row, detected);
+  if (merged === null) return row;
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({ values: merged, updated_at: now })
+    .eq("id", row.id)
+    .eq("status", "open")
+    .select()
+    .single();
+  if (error) throw new Error(`mergeConflictLocations: ${error.message}`);
   return data as KnowledgeConflictRow;
 }
 

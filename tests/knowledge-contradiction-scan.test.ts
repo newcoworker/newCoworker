@@ -30,6 +30,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     values: (detected as { values: unknown }).values
   }));
   const updateValues = vi.fn().mockResolvedValue(undefined);
+  const mergeLocations = vi.fn().mockResolvedValue(undefined);
   const claimDispatched = vi.fn().mockResolvedValue(true);
   const releaseDispatched = vi.fn().mockResolvedValue(undefined);
   const deps = {
@@ -65,6 +66,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     listResolved: vi.fn().mockResolvedValue([]),
     insert,
     updateValues,
+    mergeLocations,
     markAlerted: vi.fn().mockResolvedValue(undefined),
     claimDispatched,
     releaseDispatched,
@@ -74,7 +76,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     now: () => new Date("2026-11-20T15:00:00Z"),
     ...overrides
   };
-  return { deps, dispatch, insert, updateValues, claimDispatched, releaseDispatched };
+  return { deps, dispatch, insert, updateValues, mergeLocations, claimDispatched, releaseDispatched };
 }
 
 // scanBusiness is internal now: every per-tenant scan runs through the
@@ -812,7 +814,7 @@ describe("knowledge-contradiction scan", () => {
 
   it("does not re-ask an open conflict and does not re-sync the vault", async () => {
     const existing = kypOpenRow();
-    const { deps, dispatch, insert, updateValues } = kypDeps({
+    const { deps, dispatch, insert, updateValues, mergeLocations } = kypDeps({
       findMatching: vi.fn().mockResolvedValue(existing)
     });
     const result = await sweep(deps);
@@ -821,6 +823,28 @@ describe("knowledge-contradiction scan", () => {
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(updateValues).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+    // McKN: the same disagreement still folds in any location this
+    // sweep found, without re-asking and without a vault re-sync.
+    expect(mergeLocations).toHaveBeenCalledTimes(1);
+    expect(mergeLocations).toHaveBeenCalledWith(existing, expect.any(Object));
+  });
+
+  it("does not merge locations into a resolved row on an exact match", async () => {
+    // McKN: a settled conflict's locations are history. The sweep
+    // dedupes against it and moves on.
+    const existing = { ...kypOpenRow(), status: "resolved" };
+    const { deps, dispatch, insert, updateValues, mergeLocations } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).not.toHaveBeenCalled();
+    expect(mergeLocations).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
     expect(deps.scheduleVault).not.toHaveBeenCalled();
   });
