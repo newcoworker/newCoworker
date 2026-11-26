@@ -666,6 +666,34 @@ describe("runTermRenewalSweep", () => {
     expect(deps.releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
   });
 
+  it("heartbeats the migration job through cutover so the stuck-job checker cannot start a second run", async () => {
+    const heartbeatProvisioningJob = vi.fn(async () => undefined);
+    const deps = makeDeps({ heartbeatProvisioningJob });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+
+    expect(result.migrated).toBe(1);
+    // Cutover runs after orchestrate returns with no progress rows at all:
+    // provision return, restore, billing repoint, old-box stop/pool. Without
+    // a beat at each phase boundary the job goes stale at 10 minutes and the
+    // watchdog claims it, starting a second migration on the same tenant.
+    expect(heartbeatProvisioningJob).toHaveBeenCalledTimes(4);
+    expect(heartbeatProvisioningJob).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("still counts a migration when the heartbeat throws", async () => {
+    // Both rejection shapes: a real Error, and a bare thrown value, which
+    // the handler has to stringify rather than read `.message` off.
+    for (const thrown of [new Error("ledger down"), "ledger down, no Error wrapper"]) {
+      const deps = makeDeps({
+        heartbeatProvisioningJob: vi.fn(async () => {
+          throw thrown;
+        })
+      });
+      const result = await runTermRenewalSweep(deps, { now: NOW });
+      expect(result.migrated).toBe(1);
+    }
+  });
+
   // The pooled row's expires_at means paid-through, so it must follow
   // paidThroughFromBillingSub (expires_at first). nextBillingTimestamp has the
   // opposite precedence, and using it would record a LATER date than the box

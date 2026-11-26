@@ -35,6 +35,7 @@ import type { OpsHardwareMigrationInput } from "@/lib/email/templates/ops-hardwa
 import {
   enqueueProvisioningJob,
   getLastTermRenewalEnqueuedAt,
+  heartbeatProvisioningJob,
   markProvisioningJobOutcome,
   runProvisioningJob,
   type EnqueueProvisioningJobInput,
@@ -256,6 +257,12 @@ export type TermRenewalSweepDeps = {
   runProvisioningJob?: typeof runProvisioningJob;
   /** Marks the ledger succeeded only after cutover finishes. */
   markProvisioningJobOutcome?: typeof markProvisioningJobOutcome;
+  /**
+   * Bumps the migration job's heartbeat so the stuck-job checker cannot
+   * claim it while cutover runs. Tests inject a stub; production uses the
+   * shared helper, which never throws.
+   */
+  heartbeatProvisioningJob?: typeof heartbeatProvisioningJob;
   /**
    * When provision throws, probe whether the new box is already deploy-complete
    * so cutover can continue. Tests inject a stub; production uses the shared
@@ -964,6 +971,23 @@ export async function migrateTenantToFreshBox(
     });
   };
 
+  // Best-effort liveness bump for the migration job. Cutover runs after
+  // orchestrate returns with no progress rows at all, so without a beat at
+  // each phase boundary the job goes stale at 10 minutes and the stuck-job
+  // checker claims it, starting a second migration on the same tenant. A
+  // failed beat must never fail the migration: the ledger write is
+  // bookkeeping, the cutover is the work.
+  /* c8 ignore next -- production default; tests inject */
+  const beat = deps.heartbeatProvisioningJob ?? heartbeatProvisioningJob;
+  const heartbeat = async (): Promise<void> => {
+    await beat(businessId).catch((err: unknown) => {
+      logger.warn("term-renewal sweep: heartbeat failed (continuing)", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    });
+  };
+
   const flowLine =
     adoptVmId != null
       ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
@@ -1114,6 +1138,11 @@ export async function migrateTenantToFreshBox(
     }
   }
 
+  // Cutover starts here: orchestrate has returned and no progress row will
+  // be written again until the job is marked succeeded, so beat now and at
+  // each phase boundary below.
+  await heartbeat();
+
   const newVmId = Number.parseInt(newProv.vpsId, 10);
   let newVmIp: string | null = null;
   try {
@@ -1142,6 +1171,8 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
+
+  await heartbeat();
 
   let newBillingId: string | null = newProv.hostingerBillingSubscriptionId;
   if (!newBillingId) {
@@ -1182,6 +1213,8 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
+
+  await heartbeat();
 
   let oldVmStopped = false;
   try {
@@ -1289,6 +1322,8 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
+
+  await heartbeat();
 
   const followUpParts: string[] = [];
   if (!oldVmStopped) {
