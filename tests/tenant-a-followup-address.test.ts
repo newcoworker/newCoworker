@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { composeIntakeLeadSms } from "../vps/voice-bridge/src/intake";
 import {
   findInheritedStreetAddress,
@@ -505,6 +505,33 @@ function filteringFakeSupabase(priorRows: Array<Record<string, unknown>>, calls:
   };
 }
 const EMAIL_IDENTITY: LeadIdentity = { phone10: "", phoneE164: "", email: "lead@example.com" };
+
+/**
+ * Fake whose ai_flow_runs limit resolves from a per-call script, so the
+ * filtered query and the fallback query can return different results. The
+ * filtered query goes through .or(), the fallback does not, so both chain
+ * shapes resolve through the same per-call counter.
+ */
+function sequencedRunsFake(
+  results: Array<{ data: unknown; error: { message: string } | null }>,
+  calls: string[]
+) {
+  let n = 0;
+  const next = async () => {
+    const result = results[Math.min(n, results.length - 1)];
+    n += 1;
+    calls.push(`ai_flow_runs.limit#${n}`);
+    return result;
+  };
+  const order = () => ({ limit: next });
+  const neq = () => ({ or: () => ({ order }), order });
+  return {
+    from: (table: string) => {
+      calls.push(`from:${table}`);
+      return { select: () => ({ eq: () => ({ neq }) }) };
+    }
+  };
+}
 const OTHER_PHONE = "+14805559999";
 const TAG_TRIGGER = {
   channel: "tag_changed",
@@ -852,6 +879,101 @@ describe("combined round: identity resolution and per-lead prior-run query", () 
     expect(street).toBe(STREET);
     const limits = calls.filter((c) => c.includes("ai_flow_runs.limit"));
     expect(limits).toHaveLength(2);
+  });
+
+  it("a failing fallback query returns empty and logs", async () => {
+    // Round 2 item 1: the fallback error branch (lead_address_inherit.ts
+    // 357-358) had no test, so Test Suite failed the file on coverage.
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const calls: string[] = [];
+      const client = sequencedRunsFake(
+        [
+          { data: [], error: null },
+          { data: null, error: { message: "fallback boom" } }
+        ],
+        calls
+      );
+      const found = await inheritLeadAddressFromPriorRuns(
+        client as never,
+        "business-id",
+        "run-id",
+        { lead_phone: LEAD_PHONE, lead_address: "not given" },
+        PHONE_IDENTITY
+      );
+      expect(found).toBe("");
+      expect(calls.filter((c) => c.startsWith("ai_flow_runs.limit"))).toHaveLength(2);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "lead address inherit: prior run fallback lookup",
+        { message: "fallback boom" }
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("a fallback query returning null data returns empty", async () => {
+    const calls: string[] = [];
+    const client = sequencedRunsFake(
+      [
+        { data: [], error: null },
+        { data: null, error: null }
+      ],
+      calls
+    );
+    const found = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_phone: LEAD_PHONE, lead_address: "not given" },
+      PHONE_IDENTITY
+    );
+    expect(found).toBe("");
+    expect(calls.filter((c) => c.startsWith("ai_flow_runs.limit"))).toHaveLength(2);
+  });
+
+  it("the fallback is skipped for an email-only identity with no street", async () => {
+    // Covers the !identity.phone10 early return at the fallback point:
+    // an email-only identity never needs the unfiltered query.
+    const calls: string[] = [];
+    const client = sequencedRunsFake([{ data: [], error: null }], calls);
+    const found = await inheritLeadAddressFromPriorRuns(
+      client as never,
+      "business-id",
+      "run-id",
+      { lead_email: "lead@example.com", lead_address: "not given" },
+      EMAIL_IDENTITY
+    );
+    expect(found).toBe("");
+    expect(calls.filter((c) => c.startsWith("ai_flow_runs.limit"))).toHaveLength(1);
+  });
+
+  it("the follow-up walk skips null steps and null branch arms", () => {
+    // Covers the null guards in the walk, so a malformed flow shape
+    // never throws and the scan keeps going.
+    expect(flowHasFollowUpCall({ steps: [null, { type: "send_sms" }] } as never)).toBe(false);
+    expect(
+      flowHasFollowUpCall({
+        steps: [
+          {
+            type: "branch",
+            branches: [null],
+            else: [{ type: "place_ai_call" }]
+          }
+        ]
+      } as never)
+    ).toBe(true);
+    expect(
+      flowHasFollowUpCall({
+        steps: [
+          {
+            type: "branch",
+            branches: null,
+            else: [{ type: "follow_up_cadence" }]
+          }
+        ]
+      } as never)
+    ).toBe(true);
   });
 
   it("does not run the fallback when the filtered query finds the street", async () => {
