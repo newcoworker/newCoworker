@@ -2293,8 +2293,28 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
       { channel: "webhook", from: "facebook_lead_ads" },
       { lead_phone: REAL, lead_email: DUP_EMAIL, lead_name: "Dup Lead" }
     );
-    fakeApp.scriptPrecheck(true);
-    await tickWorker();
+    // One tick claims at most three queued runs, and earlier tests leave
+    // queued recovery runs behind (F5 leaves its step-1 and step-4 recovery
+    // runs), so a single tick may never reach the newer run: on the r7 head
+    // runReal was still queued after one tick (Worker Integration run
+    // 45916076280) and the leftover then ate row 1d's tick and precheck
+    // answer. Tick until both seeded runs finish so nothing is left queued.
+    // Each original run needs its own booked:true precheck answer; top the
+    // script up every attempt so a leftover original run can never starve
+    // one (beforeEach clears the script, so nothing leaks to the next test).
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      fakeApp.scriptPrecheck(true);
+      fakeApp.scriptPrecheck(true);
+      await tickWorker();
+      const real = await getRun(db, runReal);
+      const typo = await getRun(db, runTypo);
+      if (real.status === "done" && typo.status === "done") break;
+      if (attempt === 9) {
+        throw new Error(
+          `lUXL setup: seeded runs did not finish (real=${real.status}, typo=${typo.status})`
+        );
+      }
+    }
     expect((await getRun(db, runReal)).status).toBe("done");
     expect((await getRun(db, runTypo)).status).toBe("done");
 
@@ -2331,12 +2351,16 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     expect(
       logs.some((l) => l.includes(`Skipped run ${runTypo} step 0: possible_wrong_number.`))
     ).toBe(true);
+    // Step 0 is the real run's first send, which applyInboundReplyGuard
+    // leaves unguarded (mhqh, real): the sibling's reply does not hold it,
+    // so the apply recovers it and the worker texts the real number.
     expect(
       logs.some((l) =>
         l.includes(`Skipped run ${runReal} step 0: inbound_reply_after_run_start.`)
       )
-    ).toBe(true);
-    // Nothing is recovered, so the mistyped number is never texted.
+    ).toBe(false);
+    // Exactly one recovery row, for the real run's step 0; the mistyped
+    // number is never texted.
     const { data: recoveryRows, error: recErr } = await db
       .from("ai_flow_runs")
       .select("dedupe_key")
@@ -2344,10 +2368,13 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
       .neq("id", runReal)
       .neq("id", runTypo);
     expect(recErr).toBeNull();
-    expect(recoveryRows).toHaveLength(0);
+    expect(recoveryRows).toHaveLength(1);
+    expect(
+      (recoveryRows as Array<{ dedupe_key: string }>).map((r) => r.dedupe_key)
+    ).toEqual([`skipifbooked-recovery:${runReal}:0`]);
     await tickWorker();
     expect(fakeApp.telnyxSends.filter((s) => s.body.to === TYPO)).toHaveLength(0);
-    expect(fakeApp.telnyxSends.filter((s) => s.body.to === REAL)).toHaveLength(0);
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === REAL)).toHaveLength(1);
   });
 
   it("row 1d: a manual text after the skip holds the step, and the dry run inserts nothing", async () => {
