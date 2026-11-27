@@ -776,5 +776,99 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours", ambiguous: false },
       { excerpt: "10am-2pm", key: "hours", ambiguous: false, skipped: true }
     ]
+  },
+  // Round 23 (item 1): a bare day list after a range that already
+  // names its own day belongs to the next range, not the earlier
+  // one. Monday binds the first range, so Tue and Wed state the
+  // second range's hours; a confirm on them must leave Monday's
+  // hours byte-identical.
+  {
+    sentence: "Mon 9am-5pm, Tue, Wed 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:tuesday+wednesday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, Sat, Sun 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:weekend", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Tue, Wed, Thu 9am-5pm, Fri, Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:tuesday+wednesday+thursday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:friday+saturday", ambiguous: false }
+    ]
+  },
+  // Round 23 (item 1): the list after the range is one list
+  // headed by the day beside the range ("Monday, Wednesday,
+  // Friday"), so it all belongs to the first range and Saturday
+  // keeps its own hours.
+  {
+    sentence: "Open 9am-5pm Monday, Wednesday, Friday, Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+wednesday+friday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 23 (item 2): gym, spa, pool, and delivery switch off
+  // hours only when they label a secondary range next to the main
+  // business hours. A sentence whose only hours are the amenity's
+  // still states them.
+  {
+    sentence: "Gym open 5am-11pm daily",
+    ranges: [{ excerpt: "5am-11pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "The gym is open Mon-Fri 5am-11pm",
+    ranges: [{ excerpt: "5am-11pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Our spa is open Mon-Fri 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Spa hours: Tue-Sat 10am-6pm",
+    ranges: [
+      {
+        excerpt: "10am-6pm",
+        key: "hours:tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: false
+      }
+    ]
+  },
+  {
+    sentence: "Our gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm",
+    ranges: [
+      { excerpt: "5am-10pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "7am-7pm", key: "hours:weekend", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Delivery available Mon-Fri 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Pool open Mon-Sun 8am-8pm",
+    ranges: [
+      {
+        excerpt: "8am-8pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday+sunday",
+        ambiguous: false
+      }
+    ]
+  },
+  // Round 23 (item 3): a leading label applies only to the next
+  // range. "lunch" labels 12pm-1pm, so that range is skipped and
+  // the Mon-Fri range still states the weekday hours.
+  {
+    sentence: "lunch 12pm-1pm Mon-Fri 9am-5pm",
+    ranges: [
+      { excerpt: "12pm-1pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
   }
 ];

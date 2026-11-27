@@ -398,6 +398,78 @@ function expandDayRange(first: string, last: string): Set<string> {
 const NON_DAY_LABEL_RE =
   /\b(?:holidays?|lunch|dinner|brunch|happy\s+hour|phones?|kitchen|by\s+appointment|pool|gym|spa|front\s+desk|delivery)\b/i;
 
+/** The amenity labels among the non-day labels: gym, spa, pool, delivery. */
+const AMENITY_LABEL_RE = /\b(?:pool|gym|spa|delivery)\b/i;
+
+/** Words that do not name a thing whose hours a segment states. */
+const MAIN_HOURS_FILLER = new Set([
+  "hours",
+  "open",
+  "are",
+  "is",
+  "the",
+  "our",
+  "a",
+  "an",
+  "and",
+  "from",
+  "to"
+]);
+
+/**
+ * Whether a segment states hours for a named thing other than an
+ * amenity: strip the ranges, the day words, the amenity words, and
+ * filler, and see if a word is left ("office" in "office
+ * 9am-5pm"; nothing is left in "Sat-Sun 7am-7pm" or "spa
+ * 9am-5pm").
+ */
+function segmentNamesMainHours(segText: string): boolean {
+  const remainder = segText
+    .replace(new RegExp(HOURS_RE.source, "gi"), " ")
+    .replace(new RegExp(DAY_WORD_RE.source, "gi"), " ")
+    .replace(new RegExp(AMENITY_LABEL_RE.source, "gi"), " ")
+    .replace(/[^a-z]+/gi, " ")
+    .split(" ")
+    .filter((word) => word.length > 0 && !MAIN_HOURS_FILLER.has(word.toLowerCase()));
+  return remainder.length > 0;
+}
+
+/**
+ * Whether the sentence states hours for something other than this
+ * range's amenity: another hours range whose segment names a
+ * non-amenity thing ("office 9am-5pm"), or another segment stating
+ * all-day hours ("Front desk 24 hours"). A bare continuation of
+ * the same amenity's hours ("Sat-Sun 7am-7pm" after "Our gym hours
+ * are Mon-Fri 5am-10pm") names nothing else, and another amenity's
+ * hours ("spa 9am-5pm" next to gym hours) is not the main business
+ * hours either, so neither makes the amenity range secondary.
+ */
+function hasOtherMainHours(
+  sentence: string,
+  segments: Array<{ start: number; end: number }>,
+  ownIndex: number,
+  rangeStart: number,
+  rangeEnd: number
+): boolean {
+  for (const match of sentence.matchAll(HOURS_RE)) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const matchStart = match.index ?? 0;
+    const matchEnd = matchStart + match[0].length;
+    if (matchStart === rangeStart && matchEnd === rangeEnd) continue;
+    const segment = segments.find(
+      (candidate) => matchStart >= candidate.start && matchStart < candidate.end
+    );
+    if (segment === undefined) return true;
+    if (segmentNamesMainHours(sentence.slice(segment.start, segment.end))) return true;
+  }
+  for (let i = 0; i < segments.length; i++) {
+    if (i === ownIndex) continue;
+    const segment = segments[i] as { start: number; end: number };
+    if (/\b24\s*hours?\b/i.test(sentence.slice(segment.start, segment.end))) return true;
+  }
+  return false;
+}
+
 /**
  * Whether a non-day label in `segText` qualifies the range at
  * [segRangeStart, segRangeEnd): a label before the range names
@@ -414,7 +486,8 @@ function nonDayLabelQualifiesRange(
   segText: string,
   segRangeStart: number,
   segRangeEnd: number,
-  nextRangeStart: number
+  nextRangeStart: number,
+  otherMainHours: boolean
 ): boolean {
   const labelRe = new RegExp(NON_DAY_LABEL_RE.source, "gi");
   const exclusionRe = /\b(?:except|excluding|closed|not\s+on)\b/gi;
@@ -422,7 +495,25 @@ function nonDayLabelQualifiesRange(
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
-    if (matchEnd <= segRangeStart) return true;
+    // Round 23 (item 2): an amenity label (gym, spa, pool,
+    // delivery) qualifies only when the sentence also states the
+    // main business hours: a sentence whose only hours are the
+    // amenity's still states them.
+    if (AMENITY_LABEL_RE.test(match[0]) && !otherMainHours) continue;
+    // Round 23 (item 3): a leading label applies only to the next
+    // range. A label before this range with another range between
+    // them labels that earlier range, not this one: "lunch
+    // 12pm-1pm Mon-Fri 9am-5pm" skips the lunch range and keeps
+    // the weekday range.
+    if (matchEnd <= segRangeStart) {
+      const between = [...segText.matchAll(new RegExp(HOURS_RE.source, "gi"))].some(
+        (range) =>
+          (range.index ?? 0) >= matchEnd &&
+          (range.index ?? 0) + range[0].length <= segRangeStart
+      );
+      if (!between) return true;
+      continue;
+    }
     if (matchStart >= segRangeEnd && matchStart < nextRangeStart) {
       const markerBetween = [...segText.slice(segRangeEnd, matchStart).matchAll(exclusionRe)];
       if (markerBetween.length === 0) return true;
@@ -568,7 +659,18 @@ function bindRangeDays(
   // label qualifies this range: "except holidays" after the range
   // is an exclusion, so the range keeps its own day binding, while
   // "holidays 9am-5pm" is still skipped as holidays' own hours.
-  if (nonDayLabelQualifiesRange(segText, segRangeStart, segRangeEnd, nextRangeStart)) {
+  // Round 23 (item 2): an amenity label qualifies only when the
+  // sentence also states the main business hours. Round 23
+  // (item 3): a leading label applies only to the next range.
+  if (
+    nonDayLabelQualifiesRange(
+      segText,
+      segRangeStart,
+      segRangeEnd,
+      nextRangeStart,
+      hasOtherMainHours(sentence, segments, ownIndex, rangeStart, rangeEnd)
+    )
+  ) {
     return {
       days: new Set<string>(),
       ambiguous: false,
@@ -876,11 +978,57 @@ function segmentEarlierDays(
 }
 
 /**
+ * Whether the comma run past `fromIndex` in `direction` belongs to
+ * the hours range in the next segment that states something else:
+ * scan past the run's bare day lists and fillers to that segment,
+ * and the run is owned when the range nearest the run has no day
+ * before it in its segment. A range with no day before its hours
+ * takes its days from the list after it ("Open 9am-5pm Monday,
+ * Wednesday, Friday" is one list headed by Monday), while a range
+ * that already names a day before its hours ("Mon 9am-5pm") is
+ * settled and the list after it is free. A separator between the
+ * run and that segment does not bound the run: a day-less range in
+ * the next part can still own the list ("9am-5pm | Mon-Fri, Sat
+ * 10am-2pm" leaves Saturday alone), so the scan reads past it and
+ * the range's own day decides.
+ * The scan reads the whole run, so a walk takes a list whole or
+ * not at all and never stops halfway through one.
+ */
+function runOwnedByNextRange(
+  segments: Array<{ start: number; end: number }>,
+  sentence: string,
+  fromIndex: number,
+  direction: -1 | 1
+): boolean {
+  let k = fromIndex;
+  while (true) {
+    const next = k + direction;
+    if (next < 0 || next >= segments.length) return false;
+    const nextSegment = segments[next] as { start: number; end: number };
+    const text = sentence.slice(nextSegment.start, nextSegment.end);
+    if (isListFiller(text) || isBareDayList(text)) {
+      k = next;
+      continue;
+    }
+    const ranges = [...text.matchAll(HOURS_RE)];
+    if (ranges.length === 0) return false;
+    const nearest = direction === -1 ? ranges[ranges.length - 1] : ranges[0];
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const rangeIndex = (nearest as RegExpMatchArray).index ?? 0;
+    return daySetIn(text.slice(0, rangeIndex)).size === 0;
+  }
+}
+
+/**
  * The days of the bare-day-list segments next to `segmentIndex` in
  * the same comma run, in `direction`: a day list continues across
  * comma, "&", and "and" boundaries, so "Mon, Wed & Fri" is one list
  * naming all three days. A semicolon or pipe ends the run, and a
- * segment stating its own hours ends the list.
+ * segment stating its own hours ends the list. Round 23 (item 1):
+ * a list past a range belongs to that range only when the range
+ * still needs a day (no day before its hours in its segment); a
+ * range that already names its own day leaves the list free for
+ * the range on the other side.
  */
 function adjacentListDays(
   segments: Array<{ start: number; end: number }>,
@@ -905,18 +1053,14 @@ function adjacentListDays(
     // states nothing, so the list continues past it.
     if (isListFiller(text)) continue;
     if (!isBareDayList(text)) break;
-    // Round 21 (blocker 3): a bare day list with an hours range in
-    // the next segment past it is trailing that range, not leading
-    // this one: "Open 9am-5pm, Mon-Fri, Sat 10am-2pm" must not key
-    // the Saturday range Mon-Sat. The list ends here, without
-    // taking the trailing list's days.
-    const beyond = segments[j + direction];
-    if (
-      beyond !== undefined &&
-      sentence.slice(beyond.start, beyond.end).match(HOURS_RE) !== null
-    ) {
-      break;
-    }
+    // Round 23 (item 1): a bare day list belongs to the range past
+    // it only when that range still needs a day. The scan looks
+    // past the whole run, so the walk takes the run whole or not
+    // at all: "Mon 9am-5pm, Tue, Wed 10am-2pm" gives Tue and Wed
+    // to the second range, while "Open 9am-5pm, Mon-Fri, Sat
+    // 10am-2pm" keeps Mon-Fri with the first range and Saturday
+    // alone.
+    if (runOwnedByNextRange(segments, sentence, j, direction)) break;
     for (const day of daySetIn(text)) {
       days.add(day);
     }

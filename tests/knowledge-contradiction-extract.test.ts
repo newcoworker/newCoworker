@@ -577,11 +577,16 @@ describe("knowledge-contradiction extract", () => {
           expect(daySentenceSpans(sentence, range.excerpt, qualifier)).toHaveLength(1);
         }
         const keyDays = daysForKey(range.key);
-        const disjoint = keyDays.has("sunday") ? "monday" : "sunday";
-        const other = daySegmentOccurrenceKinds(sentence, range.excerpt, disjoint);
-        expect(other.counts).not.toContain(offset);
-        expect(other.bothDays).not.toContain(offset);
-        expect(other.ambiguous).not.toContain(offset);
+        // Round 23: a key naming every day (Mon-Sun) has no
+        // disjoint day: the occurrence states that day's hours
+        // too, so there is nothing to check for it.
+        const disjoint = keyDays.has("sunday") && !keyDays.has("monday") ? "monday" : "sunday";
+        if (!keyDays.has(disjoint)) {
+          const other = daySegmentOccurrenceKinds(sentence, range.excerpt, disjoint);
+          expect(other.counts).not.toContain(offset);
+          expect(other.bothDays).not.toContain(offset);
+          expect(other.ambiguous).not.toContain(offset);
+        }
       }
     }
   });

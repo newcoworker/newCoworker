@@ -2241,6 +2241,177 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
   });
 
+  it("rewrites only the Tue-Wed segment when a list follows a range with its own day", async () => {
+    // Round 23 (item 1, lupe 681Ua0, Bugbot 681Vcc): Monday binds
+    // the first range, so Tue and Wed state the second range's
+    // hours. Confirming 6am-7am for Tuesday plus Wednesday must
+    // rewrite only the segment stating those hours; Monday's
+    // 9am-5pm must survive byte-for-byte. On the round 22 head the
+    // binder gave hours:wednesday, so the confirm failed the spot
+    // instead of rewriting it.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:tuesday+wednesday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "10am-2pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon 9am-5pm, Tue, Wed 10am-2pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon 9am-5pm, Tue, Wed 6am-7am.");
+    expect(harness.state.memoryDoc).toBe("Open 6am-7am.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Mon 9am-5pm, Tue, Wed 10am-2pm.");
+    expect(identityEdit?.after).toBe("Mon 9am-5pm, Tue, Wed 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the weekend segment when Sat and Sun follow the weekday range", async () => {
+    // Round 23 (item 1): Mon-Fri binds the first range, so Sat and
+    // Sun state the second range's hours. Confirming 6am-7am for
+    // the weekend must leave the weekday 9am-5pm byte-identical.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekend",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "10am-2pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, Sat, Sun 10am-2pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 9am-5pm, Sat, Sun 6am-7am.");
+    expect(harness.state.memoryDoc).toBe("Open 6am-7am.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Mon-Fri 9am-5pm, Sat, Sun 10am-2pm.");
+    expect(identityEdit?.after).toBe("Mon-Fri 9am-5pm, Sat, Sun 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the Fri-Sat segment when the list follows a range with its own days", async () => {
+    // Round 23 (item 1): Tue, Wed, and Thu bind the first range,
+    // so Fri and Sat state the second range's hours. Confirming
+    // 6am-7am for Friday plus Saturday must leave the Tue-Thu
+    // 9am-5pm byte-identical.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:friday+saturday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "10am-2pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Tue, Wed, Thu 9am-5pm, Fri, Sat 10am-2pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Tue, Wed, Thu 9am-5pm, Fri, Sat 6am-7am.");
+    expect(harness.state.memoryDoc).toBe("Open 6am-7am.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Tue, Wed, Thu 9am-5pm, Fri, Sat 10am-2pm.");
+    expect(identityEdit?.after).toBe("Tue, Wed, Thu 9am-5pm, Fri, Sat 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the Saturday segment when the list heads the first range", async () => {
+    // Round 23 (item 1): Monday, Wednesday, and Friday are one
+    // list headed by the day beside the first range, so they all
+    // bind 9am-5pm and Saturday keeps its own 10am-2pm.
+    // Confirming 6am-7am for Saturday must leave the
+    // Monday-Wednesday-Friday 9am-5pm byte-identical.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:saturday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "10am-2pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 9am-5pm Monday, Wednesday, Friday, Sat 10am-2pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 9am-5pm Monday, Wednesday, Friday, Sat 6am-7am.");
+    expect(harness.state.memoryDoc).toBe("Open 6am-7am.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Open 9am-5pm Monday, Wednesday, Friday, Sat 10am-2pm.");
+    expect(identityEdit?.after).toBe("Open 9am-5pm Monday, Wednesday, Friday, Sat 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites only the weekday segment when a later day-less segment inherits Saturday", async () => {
     // Round 10 (item 1): a segment naming no day takes the day of the
     // nearest earlier segment in the same sentence that names one. The
@@ -3998,15 +4169,13 @@ describe("knowledge-contradiction resolve", () => {
     // the key, and neither source may conflict with itself. The
     // memory changes exactly the occurrences that state the fact:
     // the ones whose bound day set equals the key (for a day key),
-    // or that bind to no day (for bare hours), read off
-    // plainHoursOccurrences, not off the rewrite classifier, so the
-    // test catches a classifier that rewrites more than the fact
-    // states. The confirm must change only those occurrences: every
+    // or that bind to no day (for bare hours), read off the
+    // hand-written corpus row, not off the binder under test, so
+    // the test catches a binder that binds the wrong days. The
+    // confirm must change only those occurrences: every
     // other occurrence of the excerpt stays exactly as written.
     // A suppressed row emits no hours fact, so it takes no case.
     const CONFIRMED = "6am-7am";
-    const sameDays = (a: Set<string>, b: Set<string>): boolean =>
-      a.size === b.size && [...a].every((day) => b.has(day));
     const replaceAt = (text: string, offsets: number[], excerpt: string): string => {
       let next = text;
       for (const offset of [...offsets].sort((a, b) => b - a)) {
@@ -4024,21 +4193,30 @@ describe("knowledge-contradiction resolve", () => {
       for (const { key, excerpt } of groups.values()) {
         const qualifier = key === "hours" ? null : key.slice("hours:".length);
         const targetDays = qualifier === null ? new Set<string>() : daysForKey(key);
-        // The occurrences stating this fact, read off the binding
-        // itself: a day key is stated by the occurrences whose bound
-        // set equals it, bare hours by the occurrences binding to no
-        // day. A day-less occurrence never states a day's hours.
-        // Round 22 (part 1): a skipped occurrence states no fact at
-        // all, so it is never targeted: the memory keeps it as
-        // written, and the tail check below asserts the confirm
-        // leaves every skipped range byte-identical.
-        const targeted = plainHoursOccurrences(sentence, excerpt)
-          .filter(
-            (found) =>
-              !found.skipped &&
-              (qualifier === null ? found.days.size === 0 : sameDays(found.days, targetDays))
-          )
-          .map((found) => found.index);
+        // Round 23: the occurrences stating this fact come from
+        // the hand-written corpus row, not from the binder under
+        // test: a day key is stated by the ranges the row keys to
+        // it, bare hours by the ranges the row keys to "hours".
+        // The binder used to choose the target too, so a
+        // mis-binding passed by agreeing with itself (round 21
+        // bound "Wed 10am-2pm" to Wednesday alone, and the test
+        // built a memory that agreed). A skipped occurrence states
+        // no fact at all, so it is never targeted: the memory
+        // keeps it as written, and the tail check below asserts
+        // the confirm leaves every skipped range byte-identical.
+        // A day-less occurrence never states a day's hours.
+        const targeted: number[] = [];
+        {
+          let cursor = 0;
+          for (const range of ranges) {
+            const offset = sentence.indexOf(range.excerpt, cursor);
+            expect(offset, `${sentence} / ${range.excerpt}`).toBeGreaterThanOrEqual(0);
+            cursor = offset + range.excerpt.length;
+            if (!range.skipped && range.key === key && range.excerpt === excerpt) {
+              targeted.push(offset);
+            }
+          }
+        }
         expect(targeted.length, `${sentence} / ${key} targeted`).toBeGreaterThan(0);
         const memorySentence = replaceAt(sentence, targeted, excerpt);
         const identityDoc = `## Hours\n${sentence}.`;
