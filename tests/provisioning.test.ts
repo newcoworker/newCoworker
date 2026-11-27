@@ -3967,6 +3967,9 @@ describe("provisioning/orchestrate", () => {
       });
       const vpsAdopter = vi.fn().mockRejectedValueOnce("adopt string boom");
       const vpsProvisioner = vi.fn();
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await expect(
         orchestrateProvisioning(
@@ -3982,7 +3985,7 @@ describe("provisioning/orchestrate", () => {
             vpsPool: pool,
             remoteExec: vi.fn(),
             countAssignedFor: vi.fn().mockResolvedValue(2),
-            hostinger: { getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" }) }
+            hostinger: hostinger as never
           }
         )
       ).rejects.toThrow(/left in inventory/);
