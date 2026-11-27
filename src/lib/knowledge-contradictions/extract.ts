@@ -268,21 +268,30 @@ function canonicalDayQualifier(raw: string): string {
     case "montofriday":
     case "montofri":
       return "weekday";
+    case "monday":
     case "mon":
       return "monday";
+    case "tuesday":
     case "tue":
     case "tues":
       return "tuesday";
+    case "wednesday":
     case "wed":
       return "wednesday";
+    case "thursday":
     case "thu":
     case "thur":
     case "thurs":
       return "thursday";
+    case "friday":
     case "fri":
       return "friday";
     default:
-      return compact;
+      // A plural day word already lost its trailing s in `singular`,
+      // so return that: "Fridays" canonicalizes to friday, not to a
+      // literal "fridays" that would leak into a key as a sixth day
+      // and stop a full Mon-Fri set canonicalizing to weekday.
+      return singular;
   }
 }
 
@@ -520,8 +529,20 @@ function bindRangeDays(
     }
     return { days: afterDays, ambiguous: false };
   }
+  // A range after an exclusion marker in its own segment belongs to
+  // the exception, not to the days before the marker: "Weekdays
+  // 8am-6pm except Fridays 8am-2pm" binds the second range to
+  // Friday only, not to the weekday the first range states. The
+  // fallback reads only the text after the last marker before the
+  // range (and before any marker after the range). A range before
+  // any marker reads from the segment start, as before.
+  const markerBefore = [
+    ...segText.slice(0, segRangeStart).matchAll(/\b(?:except|excluding|closed|not\s+on)\b/gi)
+  ].pop();
+  const ownStart =
+    markerBefore === undefined ? 0 : (markerBefore.index ?? 0) + markerBefore[0].length;
   const ownDays = daySetIn(
-    exclusionIndex === undefined ? segText : segText.slice(0, exclusionIndex)
+    segText.slice(ownStart, exclusionIndex === undefined ? segText.length : exclusionIndex)
   );
   if (ownDays.size > 0) return { days: ownDays, ambiguous: false };
   const earlierDays = segmentEarlierDays(segments, sentence, ownIndex);
