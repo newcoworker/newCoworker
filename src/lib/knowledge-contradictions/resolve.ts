@@ -44,6 +44,7 @@ import {
   extractFacts,
   moneySpellings,
   replaceExactMoneySpellings,
+  sentenceCarriesDayQualifier,
   type ConflictLocation,
   type ConflictLocationRef,
   type ExtractedFact,
@@ -192,6 +193,91 @@ function agreedLocationMayBeSkipped(
 }
 
 /**
+ * The day qualifier for an hours conflict, from its fact key
+ * ("hours:weekday"), else null. Only an hours conflict names a day, so
+ * only its rewrites are pinned to one sentence.
+ */
+function dayQualifierForConflict(factKey: string): string | null {
+  if (!factKey.startsWith("hours:")) return null;
+  return factKey.slice("hours:".length);
+}
+
+/**
+ * The span of the sentence carrying the occurrence that starts at
+ * `start` and ends at `end`: the same boundaries hoursDayQualifier
+ * uses, a period, newline, exclamation, or question mark. The span
+ * excludes the terminator itself.
+ */
+function sentenceSpan(text: string, start: number, end: number): { start: number; end: number } {
+  const sentenceStart =
+    Math.max(
+      text.lastIndexOf(".", start),
+      text.lastIndexOf("\n", start),
+      text.lastIndexOf("!", start),
+      text.lastIndexOf("?", start)
+    ) + 1;
+  const afterCandidates = [
+    text.indexOf(".", end),
+    text.indexOf("\n", end),
+    text.indexOf("!", end),
+    text.indexOf("?", end)
+  ].filter((i) => i !== -1);
+  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
+  return { start: sentenceStart, end: sentenceEnd };
+}
+
+/**
+ * The distinct sentences in `text` that state `excerpt` for
+ * `dayQualifier`: each span is one sentence carrying both the excerpt
+ * and a day word for the qualifier. An excerpt stated twice in one
+ * sentence is one sentence, not two.
+ */
+function daySentenceSpans(
+  text: string,
+  excerpt: string,
+  dayQualifier: string
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(excerpt, from);
+    if (index === -1) break;
+    const span = sentenceSpan(text, index, index + excerpt.length);
+    if (sentenceCarriesDayQualifier(text.slice(span.start, span.end), dayQualifier)) {
+      if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
+        spans.push(span);
+      }
+    }
+    from = index + excerpt.length;
+  }
+  return spans;
+}
+
+/**
+ * Replace `excerpt` with `confirmedValue` only in the one sentence
+ * that states it for `dayQualifier`. When the sentence cannot be
+ * pinned down (no sentence, or several sentences, carry the excerpt
+ * for that day), the text is returned unchanged so the stale-copy
+ * check fails the location instead of guessing which day to rewrite.
+ */
+function replaceExcerptInDaySentence(
+  text: string,
+  excerpt: string,
+  dayQualifier: string,
+  confirmedValue: string
+): string {
+  const spans = daySentenceSpans(text, excerpt, dayQualifier);
+  if (spans.length !== 1) return text;
+  const span = spans[0] as { start: number; end: number };
+  const sentence = text.slice(span.start, span.end);
+  return (
+    text.slice(0, span.start) +
+    replaceAll(sentence, excerpt, confirmedValue) +
+    text.slice(span.end)
+  );
+}
+
+/**
  * Every spelling of the stale value present in `text`. For money, the
  * exact alternate writings of the excerpt's value ("$100/week" and
  * "$100 per week" are the same value written twice); a nearby price
@@ -208,12 +294,18 @@ function agreedLocationMayBeSkipped(
  * text for a sentence that states the claim: the loose word-overlap
  * match rewrote unrelated sentences in other sections. A sentence
  * that already says the confirmed value is not stale.
+ *
+ * With a day qualifier (round 8, lk7a), a non-money excerpt only counts
+ * when a sentence states it for that day, so an identical hours string
+ * for another day is not a stale spelling. Money never takes the day
+ * path: a price has no day qualifier.
  */
 function staleSpellingsIn(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  claim?: string
+  claim?: string,
+  dayQualifier?: string | null
 ): string[] {
   const fact = excerptFact(location);
   // A policy location's excerpt is a whole grounded sentence, not a
@@ -225,22 +317,40 @@ function staleSpellingsIn(
   // spelling, and only when it is still present verbatim. No re-scan:
   // a loose word-overlap match would rewrite unrelated sentences.
   if (!fact || claim !== undefined) {
-    if (text.includes(location.excerpt) && location.excerpt !== confirmedValue) {
-      return [location.excerpt];
-    }
-    return [];
+    return literalStaleSpellings(text, location, confirmedValue, dayQualifier);
   }
-  const found =
-    fact.kind === "price" && typeof fact.normalized === "number"
-      ? moneySpellings(text, fact.factKey, {
-          normalized: fact.normalized,
-          rangeHigh: fact.rangeHigh,
-          unit: fact.unit
-        } satisfies MoneyValue)
-      : text.includes(location.excerpt)
-        ? [location.excerpt]
-        : [];
-  return found.filter((spelling) => spelling !== confirmedValue);
+  if (fact.kind === "price" && typeof fact.normalized === "number") {
+    return moneySpellings(
+      text,
+      fact.factKey,
+      {
+        normalized: fact.normalized,
+        rangeHigh: fact.rangeHigh,
+        unit: fact.unit
+      } satisfies MoneyValue
+    ).filter((spelling) => spelling !== confirmedValue);
+  }
+  return literalStaleSpellings(text, location, confirmedValue, dayQualifier);
+}
+
+/**
+ * The stale spelling for a non-money location: the excerpt itself, when
+ * present. With a day qualifier, only when a sentence states it for
+ * that day. The confirmed value itself is never stale.
+ */
+function literalStaleSpellings(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string,
+  dayQualifier?: string | null
+): string[] {
+  if (location.excerpt === confirmedValue) return [];
+  if (dayQualifier) {
+    return daySentenceSpans(text, location.excerpt, dayQualifier).length > 0
+      ? [location.excerpt]
+      : [];
+  }
+  return text.includes(location.excerpt) ? [location.excerpt] : [];
 }
 
 /**
@@ -255,7 +365,8 @@ function replaceStaleSpellings(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  claim?: string
+  claim?: string,
+  dayQualifier?: string | null
 ): string {
   const fact = excerptFact(location);
   // Same guard as staleSpellingsIn: a policy location never takes the
@@ -277,6 +388,14 @@ function replaceStaleSpellings(
       confirmedValue
     );
   }
+  // Round 8 (lk7a): with a day qualifier, replace only in the one
+  // sentence stating the excerpt for that day, never every identical
+  // hours string in the section. When the sentence cannot be pinned
+  // down the text is returned unchanged, so the stale-copy check fails
+  // the location instead of guessing which day to rewrite.
+  if (dayQualifier) {
+    return replaceExcerptInDaySentence(text, location.excerpt, dayQualifier, confirmedValue);
+  }
   let next = text;
   for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim)) {
     next = replaceAll(next, spelling, confirmedValue);
@@ -289,9 +408,10 @@ function hasStaleSpelling(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  claim?: string
+  claim?: string,
+  dayQualifier?: string | null
 ): boolean {
-  return staleSpellingsIn(text, location, confirmedValue, claim).length > 0;
+  return staleSpellingsIn(text, location, confirmedValue, claim, dayQualifier).length > 0;
 }
 
 /**
@@ -372,12 +492,14 @@ async function rewriteIdentityLocation(
   confirmedValue: string,
   deps: ResolvedDeps,
   claim?: string,
-  clusterAgrees?: boolean
+  clusterAgrees?: boolean,
+  dayQualifier?: string | null
 ): Promise<ConflictEditRecord[]> {
   const read = await deps.readKnowledge(businessId);
   const sections = read.sections;
   const targets = sections.filter(
-    (section) => staleSpellingsIn(section.content, location, confirmedValue, claim).length > 0
+    (section) =>
+      staleSpellingsIn(section.content, location, confirmedValue, claim, dayQualifier).length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
@@ -403,8 +525,8 @@ async function rewriteIdentityLocation(
   const planned: Array<{ index: number; before: string; after: string }> = [];
   for (const target of targets) {
     const before = target.content;
-    const after = replaceStaleSpellings(before, location, confirmedValue, claim);
-    if (hasStaleSpelling(after, location, confirmedValue, claim)) {
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
+    if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
       return [
         failedEdit(
           location,
@@ -452,13 +574,16 @@ async function rewriteDocLocation(
   field: "soul_md" | "memory_md",
   deps: ResolvedDeps,
   claim?: string,
-  clusterAgrees?: boolean
+  clusterAgrees?: boolean,
+  dayQualifier?: string | null
 ): Promise<ConflictEditRecord[]> {
   const config = await deps.readConfig(businessId);
   const doc = config?.[field] ?? "";
   const sections = splitIdentitySections(doc);
   const targets = sections.filter(
-    (section) => staleSpellingsIn(sectionBody(section), location, confirmedValue, claim).length > 0
+    (section) =>
+      staleSpellingsIn(sectionBody(section), location, confirmedValue, claim, dayQualifier)
+        .length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => sectionBody(section).includes(confirmedValue));
@@ -487,8 +612,8 @@ async function rewriteDocLocation(
   const planned: Array<{ before: string; after: string }> = [];
   for (const target of targets) {
     const before = sectionBody(target);
-    const after = replaceStaleSpellings(before, location, confirmedValue, claim);
-    if (hasStaleSpelling(after, location, confirmedValue, claim)) {
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
+    if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
       return [
         failedEdit(
           location,
@@ -521,7 +646,8 @@ async function rewriteFlowLocation(
   actor: string,
   deps: ResolvedDeps,
   claim?: string,
-  clusterAgrees?: boolean
+  clusterAgrees?: boolean,
+  dayQualifier?: string | null
 ): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
@@ -545,7 +671,7 @@ async function rewriteFlowLocation(
     return [failedEdit(location, "The step moved since detection, so this spot was left unchanged.")];
   }
   const before = step[ref.field] as string;
-  if (staleSpellingsIn(before, location, confirmedValue, claim).length === 0) {
+  if (staleSpellingsIn(before, location, confirmedValue, claim, dayQualifier).length === 0) {
     if (before.includes(confirmedValue)) {
       return [alreadyConfirmedEdit(location, before)];
     }
@@ -564,8 +690,8 @@ async function rewriteFlowLocation(
       )
     ];
   }
-  const after = replaceStaleSpellings(before, location, confirmedValue, claim);
-  if (hasStaleSpelling(after, location, confirmedValue, claim)) {
+  const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
+  if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
     return [
       failedEdit(
         location,
@@ -687,17 +813,53 @@ async function rewriteLocation(
   actor: string,
   deps: ResolvedDeps,
   claim?: string,
-  clusterAgrees?: boolean
+  clusterAgrees?: boolean,
+  dayQualifier?: string | null
 ): Promise<ConflictEditRecord[]> {
   switch (location.ref.kind) {
     case "identity":
-      return rewriteIdentityLocation(businessId, location, confirmedValue, deps, claim, clusterAgrees);
+      return rewriteIdentityLocation(
+        businessId,
+        location,
+        confirmedValue,
+        deps,
+        claim,
+        clusterAgrees,
+        dayQualifier
+      );
     case "soul":
-      return rewriteDocLocation(businessId, location, confirmedValue, "soul_md", deps, claim, clusterAgrees);
+      return rewriteDocLocation(
+        businessId,
+        location,
+        confirmedValue,
+        "soul_md",
+        deps,
+        claim,
+        clusterAgrees,
+        dayQualifier
+      );
     case "memory":
-      return rewriteDocLocation(businessId, location, confirmedValue, "memory_md", deps, claim, clusterAgrees);
+      return rewriteDocLocation(
+        businessId,
+        location,
+        confirmedValue,
+        "memory_md",
+        deps,
+        claim,
+        clusterAgrees,
+        dayQualifier
+      );
     case "flow":
-      return rewriteFlowLocation(businessId, location, confirmedValue, actor, deps, claim, clusterAgrees);
+      return rewriteFlowLocation(
+        businessId,
+        location,
+        confirmedValue,
+        actor,
+        deps,
+        claim,
+        clusterAgrees,
+        dayQualifier
+      );
     case "memory_fact":
       // No cluster skip here: the memory-fact path reads the live fact
       // from the graph, so a stale stored cluster must not mask a fact
@@ -790,6 +952,10 @@ export async function resolveConflict(
   // locations never pass a claim. There is no re-scan: only the stored
   // sentence itself is ever rewritten.
   const isPolicy = conflict.fact_key.startsWith("policy:");
+  // Round 8 (lk7a): an hours conflict names its day in the fact key
+  // ("hours:weekday"), and non-money rewrites are pinned to the one
+  // sentence stating the excerpt for that day.
+  const dayQualifier = dayQualifierForConflict(conflict.fact_key);
   for (const { value, location } of allLocations(conflict)) {
     if (location.ref.kind === "memory_fact") {
       const key = `${location.ref.subjectEntityId}|${location.ref.predicate}`;
@@ -822,7 +988,8 @@ export async function resolveConflict(
         // path normalizes the spelling, and a restatement must fail on
         // the stale copy it leaves behind.
         clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
-          agreedLocationMayBeSkipped(location, confirmedValue, isPolicy)
+          agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
+        dayQualifier
       ))
     );
   }

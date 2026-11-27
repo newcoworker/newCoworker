@@ -304,6 +304,20 @@ function hoursDayQualifier(text: string, start: number, end: number): string | n
 }
 
 /**
+ * Whether `sentence` names `qualifier` as its day: any day word in the
+ * sentence canonicalizes to the qualifier. "Weekdays 9am-5pm." carries
+ * weekday; "Saturday 9am-5pm." does not. The resolve uses it to pin a
+ * non-money rewrite to the one sentence for the day in question, so an
+ * identical hours string for another day is left alone.
+ */
+export function sentenceCarriesDayQualifier(sentence: string, qualifier: string): boolean {
+  for (const match of sentence.matchAll(DAY_WORD_RE)) {
+    if (canonicalDayQualifier(match[1] as string) === qualifier) return true;
+  }
+  return false;
+}
+
+/**
  * Every distinct spelling in `text` of the money value with this
  * exact form: "$100/week" and "$100 per week" are the same value
  * written twice, and a rewrite must catch both. Only exact alternate
