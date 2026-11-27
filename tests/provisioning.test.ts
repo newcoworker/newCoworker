@@ -4358,6 +4358,81 @@ describe("provisioning/orchestrate", () => {
       expect(result.vpsId).toBe("123");
     });
 
+    it("keeps a still-building box in inventory and fails instead of retiring and buying again", async () => {
+      // The pooled box was mid-build when the adopt's ready wait timed
+      // out. It is not broken, it is unfinished: retiring it would throw
+      // away a paid box that is still coming up, and buying a replacement
+      // would leave two boxes. Fail the job with a clear message instead.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("adoptVps: VM 1800985 not running after 1500000ms in setup")
+        );
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // The timeout message alone proves the box was still building, so no
+      // state lookup runs; stub the client anyway so the test never touches
+      // the live Hostinger API.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue(new Error("lookup down"))
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-6", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the box when the adopt fails while the VM state is still installing", async () => {
+      // Same rule via the state check: the adopt failed on a setup error,
+      // not a timeout, but the box is still installing, so it is unfinished
+      // rather than broken.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "installing" })
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-7", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("still retires the box when the adopt fails after the VM reached running", async () => {
+      // The state check must not over-fire: a box that reached running and
+      // then failed adopt is genuinely broken, so retire + purchase as
+      // before.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-8", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(pool.retire).toHaveBeenCalledWith(
+        1800985,
+        expect.stringContaining("setup 422")
+      );
+    });
+
     it("continues when post-adopt inventory bookkeeping fails", async () => {
       const pool = makePool({
         claim: vi.fn().mockResolvedValue(claimedRow),
