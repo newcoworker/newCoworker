@@ -2521,6 +2521,11 @@ describe("knowledge-contradiction resolve", () => {
     // so the part would take the earlier weekday instead. On the
     // parent head the part takes the earlier weekday and is left
     // alone, so the Saturday segment rewrites and the resolve succeeds.
+    // Round 18: the classifier skips exactly the occurrences
+    // detection skips, so the ambiguous part lands in no bucket for
+    // Saturday and no span states Saturday hours at all. The location
+    // fails because no target section states the excerpt for that day,
+    // not with the pinned-down reason, which needs a span to check.
     const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
     harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, Sat";
     harness.state.memoryDoc = "Open 8am-6pm.";
@@ -2530,7 +2535,7 @@ describe("knowledge-contradiction resolve", () => {
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("failed");
     expect(identityEdit?.reason).toBe(
-      "The hours sit in a part whose day cannot be pinned down, so the spot cannot be rewritten for one day alone and was left unchanged."
+      "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged."
     );
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
   });

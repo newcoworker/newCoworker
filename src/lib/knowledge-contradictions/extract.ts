@@ -765,12 +765,16 @@ function adjacentListDays(
  * day-less segment with no segment naming a day); `bothDays` sits in
  * a segment stating the hours for that day and another, so it is
  * stale but cannot be rewritten for one day alone; `ambiguous` sits
- * in a day-less part whose day cannot be pinned down. A sentence
- * states a day set's hours only when its bound set equals the target
- * set: a group word covering the day does not name it, so a weekend
- * sentence is not a Saturday sentence and does not land in
- * bothDays, and a bound set that is only part of the target states
- * that part's hours, not the target's, so it lands nowhere.
+ * in a day-less part bound to no day in a run naming a day, whose
+ * day cannot be pinned down. An ambiguous part bound to a day set
+ * is skipped by detection, so it lands in no bucket here either:
+ * the rewrite classifier skips exactly the occurrences detection
+ * skips. A sentence states a day set's hours only when its bound
+ * set equals the target set: a group word covering the day does
+ * not name it, so a weekend sentence is not a Saturday sentence
+ * and does not land in bothDays, and a bound set that is only part
+ * of the target states that part's hours, not the target's, so it
+ * lands nowhere.
  */
 function classifyDayOccurrence(
   sentence: string,
@@ -781,16 +785,14 @@ function classifyDayOccurrence(
   const target = daySetForQualifier(dayQualifier);
   const { days, ambiguous } = bindRangeDays(sentence, index, index + excerpt.length);
   if (ambiguous) {
-    // The part's day is one of the disagreeing days, or it is bound
-    // to no day in a run naming a day. Only when the target is
-    // among the disagreeing days is the occurrence ambiguous for
-    // it; a part bound to no day has no days of its own, so it is
-    // ambiguous for every day instead. Otherwise the part is
-    // provably another day's hours.
-    if (days.size === 0 || [...target].some((day) => days.has(day))) {
-      return { bucket: "ambiguous", days };
-    }
-    return { bucket: "none", days };
+    // Detection skips an ambiguous range bound to a day set, so
+    // the rewrite skips it too: both use the same bindRangeDays
+    // ambiguous flag, never parallel logic. Only a part bound to
+    // no day in a run naming a day stays ambiguous for the
+    // rewrite: detection still emits bare hours for it, so the
+    // rewrite fails at that spot instead of guessing.
+    if (days.size > 0) return { bucket: "none", days };
+    return { bucket: "ambiguous", days };
   }
   if (days.size === 0 || setsEqual(days, target)) return { bucket: "counts", days };
   // A bound set that is only part of the target states that part's
@@ -817,11 +819,10 @@ function classifyDayOccurrence(
  * segment inheriting it, or a day-less segment with no segment naming
  * a day); `bothDays` sits in a segment stating the hours for that
  * day and another, so it is stale but cannot be rewritten for one
- * day alone; `ambiguous` sits in a day-less part whose day cannot be
- * pinned down because the days before and after it disagree and the
- * target day is among them, or because the part is bound to no day
- * in a run naming a day, so it cannot be rewritten for one day alone
- * either.
+ * day alone; `ambiguous` sits in a part bound to no day in a run
+ * naming a day, so it cannot be rewritten for one day alone
+ * either. An ambiguous part bound to a day set lands in no bucket:
+ * detection skips it, so the rewrite does too.
  */
 export function daySegmentOccurrenceKinds(
   sentence: string,
