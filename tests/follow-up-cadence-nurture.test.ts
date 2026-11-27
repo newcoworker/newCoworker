@@ -16,6 +16,7 @@ import {
   emptyCadenceState,
   nurtureEnteredOnSend,
   nurturePauseDays,
+  orderNurtureContactRows,
   parseLeadFollowUpCadence,
   readCadenceState,
   topReplyText,
@@ -517,6 +518,55 @@ describe("nurture stop conditions", () => {
     ).not.toBe("done");
   });
 
+  it("counts an owner change only when the entry owner left the current owners", () => {
+    // Round 17, mS0x: the entry owner is still among the current owners
+    // (a duplicate row still carries them), so the series keeps going
+    // even though the preferred row's owner changed.
+    expect(
+      decideFollowUp({
+        cadence,
+        state: { ...sent, nurtureOwner: "member-1" },
+        facts: facts({
+          contactTags: ["Nurture"],
+          contactOwner: "member-2",
+          contactOwners: ["member-2", "member-1"]
+        })
+      }).action
+    ).not.toBe("done");
+    // The entry owner is gone from every current row: converted.
+    expect(
+      decideFollowUp({
+        cadence,
+        state: { ...sent, nurtureOwner: "member-1" },
+        facts: facts({
+          contactTags: ["Nurture"],
+          contactOwner: "member-2",
+          contactOwners: ["member-2"]
+        })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    // An owner appearing after entry still counts as a change.
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sent,
+        facts: facts({
+          contactTags: ["Nurture"],
+          contactOwner: "member-2",
+          contactOwners: ["member-2"]
+        })
+      })
+    ).toMatchObject({ action: "done", reason: "converted" });
+    // No owner on any current row is not a change.
+    expect(
+      decideFollowUp({
+        cadence,
+        state: { ...sent, nurtureOwner: "member-1" },
+        facts: facts({ contactTags: ["Nurture"], contactOwner: "", contactOwners: [] })
+      }).action
+    ).not.toBe("done");
+  });
+
   it("ends when the owner removes the nurture tag, and only then", () => {
     expect(
       decideFollowUp({ cadence, state: sent, facts: facts({ contactTags: [] }) })
@@ -557,6 +607,36 @@ describe("nurture stop conditions", () => {
       action: "done",
       reason: "not_interested"
     });
+  });
+});
+
+describe("nurture contact row preference", () => {
+  // Round 17, mS0x: the row whose customer_e164 equals the dial number
+  // comes first, then the rest by id ascending.
+  it("prefers the exact-e164 row even when its id is larger", () => {
+    const rows = [
+      { id: 3, customer_e164: "+15550001111" },
+      { id: 9, customer_e164: "+15551234567" },
+      { id: 5, customer_e164: "+15550002222" }
+    ];
+    expect(orderNurtureContactRows(rows, "+15551234567").map((r) => r.id)).toEqual([9, 3, 5]);
+  });
+
+  it("orders by id when nothing matches the dial number", () => {
+    const rows = [
+      { id: 7, customer_e164: "+15550001111" },
+      { id: 2, customer_e164: "+15550002222" },
+      { id: 4, customer_e164: null }
+    ];
+    expect(orderNurtureContactRows(rows, "+15551234567").map((r) => r.id)).toEqual([2, 4, 7]);
+  });
+
+  it("orders by id on an email-only lookup with no dial number", () => {
+    const rows = [
+      { id: "b", customer_e164: "+15550001111" },
+      { id: "a", customer_e164: "+15551234567" }
+    ];
+    expect(orderNurtureContactRows(rows, null).map((r) => r.id)).toEqual(["a", "b"]);
   });
 });
 
@@ -814,6 +894,11 @@ describe("classifyCadenceReply", () => {
     ["not interested?", "other"],
     ["Not interested, when can we talk?", "other"],
     ["not interested, call me in 6 months", "other"],
+    // Round 17, mS0t: REFUSAL_CONTINUATIONS match whole words only.
+    // "how" inside "showings" is not a continuation, so the refusal
+    // stands; a real whole-word "how" still continues.
+    ["Not interested in showings", "not_interested"],
+    ["Not interested in how it works", "other"],
     ["stop by the office tomorrow", "other"],
     ["stop in the office tomorrow", "other"],
     ["Sounds good, when can we talk?", "other"],
@@ -1258,6 +1343,19 @@ describe("classifyCadenceReply", () => {
     ["We went with another agent, send me nada", "not_interested"],
     ["We went with another agent, send me nothing", "not_interested"],
     ["We went with another agent, send me listings", "other"],
+    // Round 17, mS0l: a hard opt-out beats the send-me redirect. The
+    // redirect must not fire when "send me" is followed by nothing /
+    // anything / no more / nada, or when not / don't / never / no
+    // appears earlier in the clause.
+    ["Stop texting me, send me nothing", "not_interested"],
+    ["Stop texting me, send me no more", "not_interested"],
+    ["Stop texting me, send me anything", "not_interested"],
+    ["Stop texting me, send me nada", "not_interested"],
+    ["Stop texting me, please don't ever send me anything again", "not_interested"],
+    // Round 17, mS0l pins: a positive "send me listings" in its own
+    // clause is still a redirect, even after a hard opt-out.
+    ["Stop texting me, send me listings", "other"],
+    ["Don't text me, send me listings", "other"],
     // Wave rebase, item 2: a past-tense statement with a backward
     // time reference ends the series; last week and yesterday are
     // when it happened, not a time limit on the decision.

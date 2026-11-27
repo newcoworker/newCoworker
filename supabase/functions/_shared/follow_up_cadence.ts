@@ -200,6 +200,13 @@ export type CadenceFacts = {
    * null when the row could not be read.
    */
   contactOwner?: string | null;
+  /**
+   * Nurture only: every non-empty owner_employee_id across the matched
+   * contact rows, in row-preference order (the exact-e164 row first,
+   * then by id). Null when the rows could not be read. An owner change
+   * counts only when the entry owner is no longer among these.
+   */
+  contactOwners?: string[] | null;
   /** Nurture only: contacts.never_auto_follow_up. */
   neverAutoFollowUp?: boolean;
   /** Nurture only: the latest reply since the anchor reads as not interested. */
@@ -2228,6 +2235,29 @@ export function topReplyText(body: string): string {
 function tagsContain(tags: readonly string[], tag: string): boolean {
   const want = tag.trim().toLowerCase();
   return tags.some((t) => typeof t === "string" && t.trim().toLowerCase() === want);
+}
+
+/**
+ * Order nurture contact rows so the row whose customer_e164 equals the
+ * dial number comes first, then the rest by id ascending. A phone can be
+ * the primary number on one row and an alias on another; the primary row
+ * is the one the owner and stop checks read first, and id order keeps
+ * the rest deterministic instead of whatever the query returned. With
+ * no dial number (an email-only lookup) the rows just come back by id.
+ */
+export function orderNurtureContactRows<T extends { id: number | string; customer_e164?: string | null }>(
+  rows: readonly T[],
+  dial: string | null
+): T[] {
+  return [...rows].sort((a, b) => {
+    const aExact = dial !== null && a.customer_e164 === dial ? 0 : 1;
+    const bExact = dial !== null && b.customer_e164 === dial ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    if (typeof a.id === "number" && typeof b.id === "number") return a.id - b.id;
+    const aId = String(a.id);
+    const bId = String(b.id);
+    return aId < bId ? -1 : aId > bId ? 1 : 0;
+  });
 }
 
 /**
