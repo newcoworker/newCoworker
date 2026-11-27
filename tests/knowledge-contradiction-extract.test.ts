@@ -769,6 +769,12 @@ describe("knowledge-contradiction extract", () => {
     expect(
       extractFacts(input("Mon-Fri 9am-5pm, Sat 9am-5pm.")).map((f) => f.factKey)
     ).toEqual(["hours:weekday", "hours:saturday"]);
+    // The same guard applies across sentences: one excerpt stating
+    // the same day's hours in two sentences has no single span to
+    // rewrite, so no fact is emitted for that day.
+    expect(
+      extractFacts(input("Monday 9am-5pm. Monday 9am-5pm.")).map((f) => f.factKey)
+    ).toEqual([]);
   });
 
   it("never counts a day-less occurrence for a day", () => {
