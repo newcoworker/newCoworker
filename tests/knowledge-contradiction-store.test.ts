@@ -235,6 +235,12 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictDispatch(inserted.id)).toBe(true);
     await releaseConflictDispatch(inserted.id);
     expect(await claimConflictDispatch(inserted.id)).toBe(true);
+    // Round 11: the resolution claim and release read the same
+    // service client, and their first await has to suspend the same
+    // way for the claim body to count.
+    expect(await claimConflictResolution(inserted.id, "owner-1")).toBe(true);
+    await releaseConflictResolution(inserted.id, "owner-1");
+    expect(await claimConflictResolution(inserted.id, "owner-2")).toBe(true);
     expect(await listOpenConflicts(BIZ)).toHaveLength(1);
     expect(await getConflictById(BIZ, inserted.id)).not.toBeNull();
     expect(await findMatchingConflict(BIZ, detected())).not.toBeNull();
@@ -947,6 +953,14 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictResolution("no-such-id", "owner-1", db as never)).toBe(false);
   });
 
+  it("round 11: a claim with a null data page counts as lost, never claimed", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    // A null data page is an empty update result: no row was claimed.
+    db.nullDataNext = true;
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(false);
+  });
+
   it("returns null instead of throwing when the row was resolved before the value update", async () => {
     // The row was settled concurrently: the update's open-status filter
     // matches nothing, so the write is a miss. The sweep logs it and
@@ -984,6 +998,14 @@ describe("knowledge-contradiction store", () => {
     db.failNext = failing;
     await expect(releaseConflictDispatch("x", db as never)).rejects.toThrow(
       "releaseConflictDispatch: boom"
+    );
+    db.failNext = failing;
+    await expect(claimConflictResolution("x", "o", db as never)).rejects.toThrow(
+      "claimConflictResolution: boom"
+    );
+    db.failNext = failing;
+    await expect(releaseConflictResolution("x", "o", db as never)).rejects.toThrow(
+      "releaseConflictResolution: boom"
     );
     db.failNext = failing;
     await expect(

@@ -294,6 +294,53 @@ describe("knowledge-contradiction holdoff", () => {
     );
   });
 
+  it("redacts a day-qualified hours spelling once when the same conflict is listed twice", async () => {
+    // Round 11 (o0P7): the same (day, excerpt) pair from a repeated
+    // conflict is deduped, so the redaction runs once and the text
+    // is unchanged by the second pass.
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Mon-Fri 9am-5pm, Sat 9am-5pm.", [saturday, saturday])).toBe(
+      "Mon-Fri 9am-5pm, Sat [unconfirmed]."
+    );
+  });
+
+  it("leaves text alone when a day-qualified hours spelling is nowhere in it", async () => {
+    // Round 11 (o0P7): no occurrence states the hours for the day,
+    // so there is nothing to redact and the text passes through.
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Nothing disputed here.", [saturday])).toBe(
+      "Nothing disputed here."
+    );
+  });
+
   it("redacts both copies when the same spelling is contested for two days", async () => {
     // Round 11 (o0P7): the same "9am-5pm" is contested for Saturday
     // in one conflict and for the weekday in another. Each conflict

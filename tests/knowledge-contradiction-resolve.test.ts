@@ -2429,6 +2429,54 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites only the Saturday segment when an ambiguous part is provably another day's hours", async () => {
+    // Round 11 (item 1): the day-less "open 9am-5pm" has the weekday
+    // before it and Sunday after it, so its day cannot be pinned
+    // down, but neither candidate is Saturday. The part is provably
+    // not Saturday's hours, so it is left alone and only the Saturday
+    // segment is rewritten. This pins the target check on the
+    // ambiguous bucket: an ambiguous part fails the location only
+    // when the target day is among its candidates.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
+    harness.state.identityDoc = "Sat 9am-5pm, Mon-Fri 9am-5pm, open 9am-5pm, Sun 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Sat 8am-6pm, Mon-Fri 9am-5pm, open 9am-5pm, Sun 9am-5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls back the first location when the second location's save throws a non-Error, and leaves the conflict open", async () => {
+    // Round 11 (o1U2): a save can throw a bare string, not an Error,
+    // and the catch still turns it into a failed edit with the thrown
+    // text as the reason.
+    const harness = makeHarness();
+    harness.deps.patchConfig.mockRejectedValueOnce("config write failed");
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
+    const memoryEdit = result.edits.find((edit) => edit.ref.kind === "memory");
+    expect(memoryEdit?.status).toBe("failed");
+    expect(memoryEdit?.reason).toContain("config write failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+  });
+
+  it("rolls back every rewrite when recording the resolution throws a non-Error, and leaves the conflict open", async () => {
+    // Round 11 (o1U2): a bare string thrown while recording the
+    // resolution is still a failed record step, and the rollback
+    // puts every location back.
+    const harness = makeHarness();
+    harness.deps.markResolved.mockRejectedValueOnce("resolution write failed");
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
+    const failed = result.edits.filter((edit) => edit.status === "failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.reason).toContain("resolution write failed");
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+  });
+
   it("only the first of two overlapping confirms rewrites; the second is told it is already being resolved", async () => {
     // Round 11 (o0QC): the claim is the atomic guard. Two confirms
     // racing each other share one claim mock that only the first
