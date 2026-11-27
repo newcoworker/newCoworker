@@ -1138,6 +1138,21 @@ export async function migrateTenantToFreshBox(
     }
   }
 
+  // Hard refusal: the new box must never be the old box. The pending-order
+  // poll guards against mistaking the tenant's live box for a fresh VM, but
+  // the cutover is the last line of defense: cutting over onto the same id
+  // would stop the only live box and then never-renew it. Fail the job
+  // with the old box untouched instead. Covers both the fresh-provision
+  // path above and the recovered-box path.
+  if (oldVmId !== null && Number.parseInt(newProv.vpsId, 10) === oldVmId) {
+    const detail =
+      `refusing cutover: the new box ${newProv.vpsId} is the tenant's current box ${oldVmId}; ` +
+      "old box left running + renewing";
+    await notify("failed", detail);
+    await markMigrationJobFailed(deps, businessId, detail);
+    return { ok: false, detail };
+  }
+
   // Cutover starts here: orchestrate has returned and no progress row will
   // be written again until the job is marked succeeded, so beat now and at
   // each phase boundary below.

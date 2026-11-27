@@ -971,6 +971,43 @@ describe("runTermRenewalSweep", () => {
     expect(result).toEqual({ ok: false, detail: "business not found" });
   });
 
+  it("refuses cutover when the new box id equals the old box id", async () => {
+    // The pending-order poll guards against mistaking the tenant's live
+    // box for a fresh VM, but the cutover is the last line of defense: if
+    // the provision somehow returns the live box's own id as the "new"
+    // box, cutting over would stop the only live box and then never-renew
+    // it. Refuse, fail the job, and leave the old box running.
+    const deps = makeDeps({
+      orchestrateProvisioning: vi.fn(async () => ({
+        vpsId: "1800985",
+        hostingerBillingSubscriptionId: "hbs-old"
+      }))
+    });
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "test",
+        purpose: "term_renewal",
+        requestedBy: "test",
+        hostingerTerm: "1m",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      deps
+    );
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/refusing cutover/);
+    expect(result.detail).toMatch(/1800985/);
+    expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.stringContaining("refusing cutover")
+    );
+    expect(deps.hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+  });
+
   it("stops after three 503 retries and aborts before backup", async () => {
     let calls = 0;
     const getVirtualMachine = vi.fn(async (id: number) => {
