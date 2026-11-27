@@ -869,32 +869,28 @@ export function plainHoursOccurrences(
 
 /**
  * The offsets, in `text`, of the occurrences of `excerpt` that are
- * disputed for `dayQualifier`: they state the hours for that day, sit
- * in a segment naming that day and another, sit in a part whose day
- * cannot be pinned down, or sit in a sentence naming no day at all
- * (fail safe: the hours could be that day's). An occurrence in a
- * segment stating the hours for a different day only is not disputed
- * for this day, so it stays quotable.
+ * disputed for `dayQualifier`: the bound days overlap the target
+ * set, or the occurrence binds to no day at all (fail safe: the
+ * hours could be that day's). Redaction hides on overlap, so a
+ * disputed weekday value in a Mon-Sat sentence is redacted even
+ * though the rewrite keeps the equal-set rule and cannot rewrite
+ * it for one day alone. An occurrence in a segment stating the
+ * hours for a different day only is not disputed for this day, so
+ * it stays quotable.
  */
 export function dayQualifiedExcerptOffsets(
   text: string,
   excerpt: string,
   dayQualifier: string
 ): number[] {
+  const target = daySetForQualifier(dayQualifier);
   const offsets: number[] = [];
   let from = 0;
   while (true) {
     const index = text.indexOf(excerpt, from);
     if (index === -1) break;
-    const span = sentenceSpan(text, index, index + excerpt.length);
-    const sentence = text.slice(span.start, span.end);
-    const kinds = daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier);
-    const offset = index - span.start;
-    if (
-      kinds.counts.includes(offset) ||
-      kinds.bothDays.includes(offset) ||
-      kinds.ambiguous.includes(offset)
-    ) {
+    const { days } = bindRangeDays(text, index, index + excerpt.length);
+    if (days.size === 0 || [...days].some((day) => target.has(day))) {
       offsets.push(index);
     }
     from = index + excerpt.length;
