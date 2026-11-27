@@ -1189,11 +1189,18 @@ const REFUSAL_PHRASES = [
   "stop contacting me",
   "leave me alone",
   "send me nothing",
+  "dont send me anything",
+  "please dont send me anything",
+  "send me no more",
+  "send me nada",
   "not for me",
   "unsubscribe",
   "stop",
   "no me interesa",
   "no me interesan",
+  "mandame nada",
+  "no me mandes nada",
+  "no me mandes nada mas",
   "not now"
 ] as const;
 

@@ -1474,6 +1474,19 @@ describe("classifyCadenceReply", () => {
     ["Send me nothing", "not_interested"],
     ["STOP send me nothing", "not_interested"],
     ["STOP. send me nothing", "not_interested"],
+    // Round 19, item 2: the bare anything / no more / nada forms are
+    // refusals too. A bare "send me anything" stays other: the anything
+    // only refuses when a negator ("dont", "please dont") or a STOP
+    // carries it.
+    ["Don't send me anything", "not_interested"],
+    ["Please don't send me anything", "not_interested"],
+    ["Send me no more", "not_interested"],
+    ["STOP send me no more", "not_interested"],
+    ["Send me nada", "not_interested"],
+    ["Mandame nada", "not_interested"],
+    ["No me mandes nada", "not_interested"],
+    ["No me mandes nada mas", "not_interested"],
+    ["Send me anything", "other"],
     // Round 18, item 4: the Spanish "mandame nada" blocks the mandame
     // redirect, so "Deja de escribirme" still ends the series.
     ["Deja de escribirme, mandame nada", "not_interested"],
