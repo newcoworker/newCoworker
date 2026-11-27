@@ -4221,12 +4221,17 @@ async function followUpCadenceStep(
   // arrived, so the parked-run lookup could not see it) still pauses
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
-  // pushes the claim out); this is the backstop, measured from this wake.
+  // pushes the claim out); this is the backstop, measured from the reply
+  // itself, not from this wake, so a late wake does not stretch the
+  // pause. A row with no usable created_at falls back to this wake.
   // The reply that stamps the pause becomes the new trigger, so the next
   // wake does not count it again.
   let pausedUntilMs = recordedPauseUntilMs;
   if (replyTrigger && pauseDays !== null) {
-    pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
+    pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)
+    );
     writeResponsePauseMs(scope.vars, pausedUntilMs);
     writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);
   }

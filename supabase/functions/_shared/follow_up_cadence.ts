@@ -324,7 +324,16 @@ export type ResponsePauseTrigger = {
 export type FoundHumanReply = {
   channel: "sms" | "email";
   id: string;
+  /** The row's created_at as UTC millis, 0 when it carries none or junk. */
+  createdAtMs: number;
 };
+
+/** created_at as UTC millis, 0 when the row carries none or junk. */
+function replyCreatedAtMs(raw: unknown): number {
+  if (typeof raw !== "string" || !raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
 
 /** The recorded pause trigger, {} when none is recorded or it is junk. */
 export function readResponsePauseTrigger(vars: Record<string, unknown>): ResponsePauseTrigger {
@@ -372,8 +381,9 @@ type AnyClient = any;
  * the pause was stamped, so a created_at cutoff alone cannot tell it from
  * a genuinely new reply. Without a recorded trigger the time cutoff is the
  * only guard, and a late insert still counts (the pre-trigger behavior).
- * Returns the found row's channel and id so the caller can record it as
- * the trigger when it stamps a new pause from this reply.
+ * Returns the found row's channel, id, and created_at so the caller can
+ * record it as the trigger and stamp a new pause from the reply itself
+ * when it stamps a new pause from this reply.
  */
 export async function followUpHumanReplied(
   supabase: AnyClient,
@@ -391,24 +401,26 @@ export async function followUpHumanReplied(
     // above is the only guard.
     let smsQuery = supabase
       .from("sms_inbound_jobs")
-      .select("id")
+      .select("id,created_at")
       .eq("business_id", businessId)
       .eq("customer_e164", dial)
       .gt("created_at", sinceIso);
     if (trigger.sms) smsQuery = smsQuery.neq("id", trigger.sms);
     const { data, error } = await smsQuery.limit(1);
     if (error) throw new Error(`follow-up reply lookup: ${error.message}`);
-    const row = ((data ?? []) as Array<{ id?: unknown }>)[0];
-    if (row && typeof row.id === "string" && row.id) return { channel: "sms", id: row.id };
+    const row = ((data ?? []) as Array<{ id?: unknown; created_at?: unknown }>)[0];
+    if (row && typeof row.id === "string" && row.id) {
+      return { channel: "sms", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+    }
   }
   if (email) {
     // email_log is purged from central for a vps tenant. A reply weeks into
     // this series only exists on their box. A box failure throws so the run
     // retries instead of texting someone who already answered.
     if (await edgeIsVpsReadMode(supabase, businessId)) {
-      const rows = await edgeReadMovedRows<{ id: string }>(supabase, businessId, {
+      const rows = await edgeReadMovedRows<{ id: string; created_at?: string }>(supabase, businessId, {
         table: "email_log",
-        columns: ["id"],
+        columns: ["id", "created_at"],
         filters: [
           { column: "business_id", op: "eq", value: businessId },
           { column: "direction", op: "eq", value: "inbound" },
@@ -421,11 +433,13 @@ export async function followUpHumanReplied(
         limit: 1
       });
       const row = rows[0];
-      if (row && typeof row.id === "string" && row.id) return { channel: "email", id: row.id };
+      if (row && typeof row.id === "string" && row.id) {
+        return { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+      }
     } else {
       let emailQuery = supabase
         .from("email_log")
-        .select("id")
+        .select("id,created_at")
         .eq("business_id", businessId)
         .eq("direction", "inbound")
         .ilike("from_email", emailIlikePattern(email))
@@ -433,8 +447,10 @@ export async function followUpHumanReplied(
       if (trigger.email) emailQuery = emailQuery.neq("id", trigger.email);
       const { data, error } = await emailQuery.limit(1);
       if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
-      const row = ((data ?? []) as Array<{ id?: unknown }>)[0];
-      if (row && typeof row.id === "string" && row.id) return { channel: "email", id: row.id };
+      const row = ((data ?? []) as Array<{ id?: unknown; created_at?: unknown }>)[0];
+      if (row && typeof row.id === "string" && row.id) {
+        return { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+      }
     }
   }
   return null;

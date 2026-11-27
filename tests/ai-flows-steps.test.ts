@@ -3665,6 +3665,23 @@ describe("followUpCadenceStep: the reply cutoff is the pause start, not the paus
   });
 });
 
+describe("followUpCadenceStep: the backstop pause starts at the reply, not the wake", () => {
+  it("stamps the pause from the reply's created_at", async () => {
+    // Round 18, item 7: the backstop used to measure the pause from the
+    // wake, so a run that woke days late stretched the pause by those
+    // days. The pause now starts at the reply's created_at, falling back
+    // to the wake only when the row carries no usable created_at.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain(
+      "responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)"
+    );
+    expect(body).not.toContain("responsePauseUntilMs(nowMs, pauseDays)");
+  });
+});
+
 describe("planStep: send_sms quietHours resolve the recipient zone", () => {
   const base: FlowStep = {
     id: "x",
