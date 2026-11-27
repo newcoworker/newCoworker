@@ -265,9 +265,8 @@ function daySegmentAmbiguousOffsets(
 
 /**
  * Replace `excerpt` with `confirmedValue` only in the one sentence
- * that states it for `dayQualifier`, and only in the comma or
- * semicolon segments of that sentence that do not state the same
- * hours for a different day. When the sentence cannot be pinned down
+ * that states it for `dayQualifier`, and only in the segments of that
+ * sentence that do not state the same hours for a different day. When the sentence cannot be pinned down
  * (no sentence, or several sentences, carry the excerpt for that
  * day), or when an occurrence sits in a segment naming both the day
  * and another day, the text is returned unchanged so the stale-copy

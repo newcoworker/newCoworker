@@ -388,6 +388,17 @@ describe("knowledge-contradiction extract", () => {
     expect(facts.map((fact) => fact.factKey)).toEqual(["hours", "hours:saturday"]);
     expect(facts.map((fact) => fact.normalized)).toEqual(["540-1020", "600-840"]);
     expect(extractFacts(input("Hours: 9am-5pm, Mon-Fri."))[0]?.factKey).toBe("hours:weekday");
+    // The same shape joined by "and" instead of a comma: the later
+    // segment still states its own hours, so it binds nothing.
+    const andFacts = extractFacts(input("Open 9am-5pm and Saturdays 10am-2pm."));
+    expect(andFacts.map((fact) => fact.factKey)).toEqual(["hours", "hours:saturday"]);
+    // A day after a semicolon belongs to a different part of the
+    // sentence, so even a bare list there binds nothing.
+    expect(extractFacts(input("Open 9am-5pm; Mon-Fri."))[0]?.factKey).toBe("hours");
+    // An "and" after a day word but before a plain word still splits:
+    // the later range takes the weekday from the earlier segment.
+    const splitFacts = extractFacts(input("Weekdays 9am-5pm and open 10am-2pm."));
+    expect(splitFacts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:weekday"]);
   });
 
   it("keys a day range to weekday and never keys two days to one alone", () => {
@@ -406,6 +417,12 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("Monday and Tuesday 9am-5pm."))[0]?.factKey).toBe("hours");
     expect(extractFacts(input("9am-5pm Monday and Tuesday."))[0]?.factKey).toBe("hours");
     expect(extractFacts(input("Mon-Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
+    // Only the day words beside a range count: in a segment holding
+    // two ranges with no separator, the first range still takes the
+    // day right after it, not the day after the second range.
+    expect(extractFacts(input("9am-5pm weekdays 10am-2pm Saturdays"))[0]?.factKey).toBe(
+      "hours:weekday"
+    );
   });
 
   it("extracts hours with minutes and a to separator", () => {
