@@ -435,14 +435,56 @@ function segmentNamesMainHours(segText: string): boolean {
 }
 
 /**
+ * Whether two segments sit in one comma run: no semicolon or pipe
+ * separates them. The separator after a segment is the character
+ * at its end; a comma, "and", or "&" does not end the run.
+ */
+function sameCommaRun(
+  segments: Array<{ start: number; end: number }>,
+  sentence: string,
+  a: number,
+  b: number
+): boolean {
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  for (let k = lo; k < hi; k++) {
+    const segment = segments[k] as { start: number; end: number };
+    if (endsCommaRun(sentence[segment.end])) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether the range in segment `otherIndex` is a bare continuation
+ * of the amenity range in segment `ownIndex`: it names nothing
+ * itself, and the amenity's segment leads it in the same comma
+ * run, so it states the same amenity's hours for more days ("Our
+ * gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm"). A range
+ * before the amenity's segment, or past a semicolon or pipe, is
+ * not a continuation: it states hours of its own.
+ */
+function isBareContinuation(
+  segments: Array<{ start: number; end: number }>,
+  sentence: string,
+  ownIndex: number,
+  otherIndex: number,
+  otherSegText: string
+): boolean {
+  if (ownIndex >= otherIndex) return false;
+  if (segmentNamesMainHours(otherSegText)) return false;
+  return sameCommaRun(segments, sentence, ownIndex, otherIndex);
+}
+
+/**
  * Whether the sentence states hours for something other than this
- * range's amenity: another hours range whose segment names a
- * non-amenity thing ("office 9am-5pm"), or another segment stating
- * all-day hours ("Front desk 24 hours"). A bare continuation of
- * the same amenity's hours ("Sat-Sun 7am-7pm" after "Our gym hours
- * are Mon-Fri 5am-10pm") names nothing else, and another amenity's
- * hours ("spa 9am-5pm" next to gym hours) is not the main business
- * hours either, so neither makes the amenity range secondary.
+ * range's amenity: another hours range in a different segment that
+ * neither names an amenity itself nor is a bare continuation of
+ * this amenity's hours, or another segment stating all-day hours
+ * ("Front desk 24 hours"). The most common way to state main hours
+ * is unlabeled ("Open 9am-5pm", "Mon-Fri 9am-5pm"), so a bare
+ * range in another segment counts as main hours unless it is that
+ * continuation: a bare range before the amenity's segment, or past
+ * a semicolon or pipe, states hours of its own.
  */
 function hasOtherMainHours(
   sentence: string,
@@ -456,11 +498,18 @@ function hasOtherMainHours(
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
     if (matchStart === rangeStart && matchEnd === rangeEnd) continue;
-    const segment = segments.find(
+    const segIndex = segments.findIndex(
       (candidate) => matchStart >= candidate.start && matchStart < candidate.end
     );
-    if (segment === undefined) return true;
-    if (segmentNamesMainHours(sentence.slice(segment.start, segment.end))) return true;
+    if (segIndex === -1) return true;
+    const segment = segments[segIndex] as { start: number; end: number };
+    const segText = sentence.slice(segment.start, segment.end);
+    // Another amenity's hours are not the main business hours.
+    if (AMENITY_LABEL_RE.test(segText)) continue;
+    // A bare continuation of this amenity's hours is not main
+    // hours either.
+    if (isBareContinuation(segments, sentence, ownIndex, segIndex, segText)) continue;
+    return true;
   }
   for (let i = 0; i < segments.length; i++) {
     if (i === ownIndex) continue;

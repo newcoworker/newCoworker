@@ -870,5 +870,23 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "12pm-1pm", key: "hours", ambiguous: false, skipped: true },
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
     ]
+  },
+  // Round 23 (item 2, lupe follow-up): unlabeled main hours count
+  // too. "Open 9am-5pm" and "Mon-Fri 9am-5pm" state the main
+  // business hours with no naming word, so the gym range next to
+  // them is secondary and skipped; the main range still emits.
+  {
+    sentence: "Open 9am-5pm; gym 5am-10pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-10pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, gym 5am-10pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "5am-10pm", key: "hours", ambiguous: false, skipped: true }
+    ]
   }
 ];
