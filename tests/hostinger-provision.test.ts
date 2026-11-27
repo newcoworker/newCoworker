@@ -667,6 +667,76 @@ describe("provisionVpsForBusiness", () => {
     expect(listVirtualMachines).not.toHaveBeenCalled();
   });
 
+  it("re-emits purchase_pending from the poll after a minute so the job heartbeat stays fresh", async () => {
+    // The pending poll beats at most once a minute. A settle that takes
+    // over a minute must re-emit (carrying the same purchaseStartedAt) so
+    // the stuck-job checker never claims the job mid-settle.
+    const T0 = Date.now();
+    let nowCalls = 0;
+    const now = vi.fn(() => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? T0 : T0 + 61_000;
+    });
+    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [
+            {
+              id: 42,
+              state: "initial",
+              hostname: purchaseArg.setup.hostname,
+              created_at: new Date(T0 + 30_000).toISOString()
+            }
+          ];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        // The fake clock jumps 61s for the beat, so the poll window must
+        // outlast the jump.
+        readyTimeoutMs: 300_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) },
+        now,
+        onProgress: (phase, detail) => {
+          progress.push({ phase, detail });
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+    const pending = progress.filter((p) => p.phase === "purchase_pending");
+    expect(pending).toHaveLength(2);
+    expect(pending[0]?.detail).toMatchObject({ orderId: "o-pending", elapsedMs: 0 });
+    expect(pending[1]?.detail).toMatchObject({
+      orderId: "o-pending",
+      purchaseStartedAt: new Date(T0).toISOString()
+    });
+    expect(pending[1]?.detail.elapsedMs).toBeGreaterThan(0);
+  });
+
   it("rides out transient list-VMs errors in the pending poll until a VM appears", async () => {
     // A 500 then a network failure (HostingerApiError status 0) must not
     // fail the poll: the order is still settling, so the poll keeps going
