@@ -239,6 +239,23 @@ const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[] }> = [
       { excerpt: "8am-6pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "9am-1pm", key: "hours:saturday", ambiguous: false }
     ]
+  },
+  // The own-segment fallback: a range whose segment names a day but
+  // puts it beside another range still takes the segment's day, so
+  // detection agrees with the rewrite classifier.
+  {
+    sentence: "Saturdays 9am-5pm 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "9am-5pm 10am-2pm Saturdays",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
   }
 ];
 
@@ -691,7 +708,18 @@ describe("knowledge-contradiction extract", () => {
     // ambiguous) for that key and for no other day.
     for (const { sentence, ranges } of DAY_BINDING_CORPUS) {
       const facts = extractFacts(input(`${sentence}.`));
-      expect(facts.map((fact) => fact.factKey)).toEqual(ranges.map((range) => range.key));
+      // extractFacts dedupes the same key and value in one source, so
+      // two identical ranges yield one fact; the classifier walk
+      // below still checks every range occurrence.
+      const expectedKeys: string[] = [];
+      const seenKeys = new Set<string>();
+      for (const range of ranges) {
+        const dedupKey = `${range.key}|${range.excerpt}`;
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        expectedKeys.push(range.key);
+      }
+      expect(facts.map((fact) => fact.factKey)).toEqual(expectedKeys);
       let cursor = 0;
       for (const range of ranges) {
         const offset = sentence.indexOf(range.excerpt, cursor);
