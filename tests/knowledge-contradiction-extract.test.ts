@@ -358,6 +358,21 @@ const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[] }> = [
         skipped: true
       }
     ]
+  },
+  // Round 17 (non-blocking): a day list continues across comma,
+  // "&", and "and" boundaries, so every day in the list binds the
+  // range, not just the one beside it.
+  {
+    sentence: "Mon, Wed & Fri 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+wednesday+friday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm Monday, Wednesday, and Friday.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+wednesday+friday", ambiguous: false }
+    ]
   }
 ];
 

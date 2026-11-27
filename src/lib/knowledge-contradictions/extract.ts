@@ -488,9 +488,25 @@ function bindRangeDays(
   const beforeDays = hasEarlierRange
     ? new Set<string>()
     : daySetIn(segText.slice(0, segRangeStart));
-  if (beforeDays.size > 0) return { days: beforeDays, ambiguous: false };
+  if (beforeDays.size > 0) {
+    // A day list continues across the segment boundaries before the
+    // range: "Mon, Wed & Fri 9am-5pm" names all three days, not just
+    // the Friday beside the range.
+    for (const day of adjacentListDays(segments, sentence, ownIndex, -1)) {
+      beforeDays.add(day);
+    }
+    return { days: beforeDays, ambiguous: false };
+  }
   const afterDays = daySetIn(segText.slice(segRangeEnd, nextRangeStart));
-  if (afterDays.size > 0) return { days: afterDays, ambiguous: false };
+  if (afterDays.size > 0) {
+    // The same list continues after the range: "Open 9am-5pm
+    // Monday, Wednesday, and Friday" names all three days, not just
+    // the Monday beside the range.
+    for (const day of adjacentListDays(segments, sentence, ownIndex, 1)) {
+      afterDays.add(day);
+    }
+    return { days: afterDays, ambiguous: false };
+  }
   const ownDays = daySetIn(segText);
   if (ownDays.size > 0) return { days: ownDays, ambiguous: false };
   const earlierDays = segmentEarlierDays(segments, sentence, ownIndex);
@@ -603,6 +619,23 @@ export function daySentenceSpans(
 }
 
 /**
+ * Whether a segment is only filler between list items: whitespace,
+ * joins, and punctuation, with no day and no other word. The "and"
+ * split leaves a one-space segment between the comma and the day
+ * ("Wednesday, and Friday" splits into " Wednesday", " ", "Friday"),
+ * which names nothing and states nothing, so a day list continues
+ * past it.
+ */
+function isListFiller(segment: string): boolean {
+  if (dayQualifiersIn(segment).size > 0) return false;
+  const stripped = segment
+    .replace(/\b(and|or)\b/gi, "")
+    .replace(/&/g, "")
+    .replace(/[,;\s]+/g, "");
+  return stripped.length === 0;
+}
+
+/**
  * Whether a segment is a bare list of days: it names days and nothing
  * else. The day words and the joins between them ("and", "or", "&")
  * are the whole segment, so "Mon-Fri" or "Mon-Fri and Sat" can bind a
@@ -662,6 +695,43 @@ function segmentEarlierDays(
     if (days.size > 0) return days;
   }
   return new Set<string>();
+}
+
+/**
+ * The days of the bare-day-list segments next to `segmentIndex` in
+ * the same comma run, in `direction`: a day list continues across
+ * comma, "&", and "and" boundaries, so "Mon, Wed & Fri" is one list
+ * naming all three days. A semicolon ends the run, and a segment
+ * stating its own hours ends the list.
+ */
+function adjacentListDays(
+  segments: Array<{ start: number; end: number }>,
+  sentence: string,
+  segmentIndex: number,
+  direction: -1 | 1
+): Set<string> {
+  const days = new Set<string>();
+  for (let j = segmentIndex + direction; j >= 0 && j < segments.length; j += direction) {
+    const segment = segments[j] as { start: number; end: number };
+    // The separator between this segment and the one toward the
+    // range: a semicolon ends the run, so a day after one belongs to
+    // a different part of the sentence. The segment toward the range
+    // always exists: forward it is the one before this segment, and
+    // backward it is the one after it, both inside the loop bounds.
+    const towardOwn = segments[j - direction] as { start: number; end: number };
+    const separatorIndex = direction === 1 ? segment.start - 1 : towardOwn.start - 1;
+    if (sentence[separatorIndex] === ";") break;
+    const text = sentence.slice(segment.start, segment.end);
+    // The "and" split leaves a filler segment (a space, or "and"
+    // alone) between the comma and the day: it names nothing and
+    // states nothing, so the list continues past it.
+    if (isListFiller(text)) continue;
+    if (!isBareDayList(text)) break;
+    for (const day of daySetIn(text)) {
+      days.add(day);
+    }
+  }
+  return days;
 }
 
 /**
