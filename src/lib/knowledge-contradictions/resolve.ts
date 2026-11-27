@@ -1067,6 +1067,7 @@ export async function resolveConflict(
   // ("hours:weekday"), and non-money rewrites are pinned to the one
   // sentence stating the excerpt for that day.
   const dayQualifier = dayQualifierForConflict(conflict.fact_key);
+  let markError: string | null = null;
   for (const { value, location } of allLocations(conflict)) {
     if (location.ref.kind === "memory_fact") {
       const key = `${location.ref.subjectEntityId}|${location.ref.predicate}`;
@@ -1081,31 +1082,64 @@ export async function resolveConflict(
       }
       rewrittenMemoryFacts.add(key);
     }
-    edits.push(
-      ...(await rewriteLocation(
-        businessId,
-        location,
+    try {
+      edits.push(
+        ...(await rewriteLocation(
+          businessId,
+          location,
+          confirmedValue,
+          actor,
+          resolved,
+          isPolicy ? value.displayValue : undefined,
+          // Round 8 (lmSG): a location whose cluster already agrees with
+          // the confirmed value is left alone and recorded unchanged,
+          // never rewritten to the bare canonical fragment. Memory facts
+          // ignore this flag in rewriteLocation: their live value is read
+          // from the graph. The flag is only consulted once the live text
+          // proves the excerpt is still there, so a moved spot still fails.
+          // A money spelling and a restatement are never skipped: the money
+          // path normalizes the spelling, and a restatement must fail on
+          // the stale copy it leaves behind.
+          clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
+            agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
+          dayQualifier
+        ))
+      );
+    } catch (error) {
+      // Round 11 (o1U2): a save that throws is a failed edit, not a
+      // lost confirm: the failed path below rolls the earlier
+      // rewrites back and the conflict stays open.
+      const message = error instanceof Error ? error.message : String(error);
+      edits.push(failedEdit(location, `The spot could not be updated: ${message}.`));
+      break;
+    }
+  }
+  const failedBeforeRecord = edits.filter((edit) => edit.status === "failed");
+  if (failedBeforeRecord.length === 0) {
+    try {
+      await resolved.markResolved(conflictId, {
         confirmedValue,
-        actor,
-        resolved,
-        isPolicy ? value.displayValue : undefined,
-        // Round 8 (lmSG): a location whose cluster already agrees with
-        // the confirmed value is left alone and recorded unchanged,
-        // never rewritten to the bare canonical fragment. Memory facts
-        // ignore this flag in rewriteLocation: their live value is read
-        // from the graph. The flag is only consulted once the live text
-        // proves the excerpt is still there, so a moved spot still fails.
-        // A money spelling and a restatement are never skipped: the money
-        // path normalizes the spelling, and a restatement must fail on
-        // the stale copy it leaves behind.
-        clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
-          agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
-        dayQualifier
-      ))
-    );
+        confirmedBy: actor,
+        edits,
+        resolvedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      // Round 11 (o1U2): a throw while recording the resolution must
+      // not leave rewrites recorded nowhere. Blame the first location
+      // so the failed path below rolls the rewrites back and the
+      // conflict stays open.
+      const message = error instanceof Error ? error.message : String(error);
+      markError = message;
+      const first = allLocations(conflict)[0];
+      if (first) {
+        edits.push(
+          failedEdit(first.location, `The resolution could not be recorded: ${message}.`)
+        );
+      }
+    }
   }
   const failed = edits.filter((edit) => edit.status === "failed");
-  if (failed.length > 0) {
+  if (failed.length > 0 || markError !== null) {
     const rewrites = edits.filter((edit) => edit.status === "rewritten");
     const rollback: ConflictEditRecord[] = [];
     for (const edit of [...rewrites].reverse()) {
@@ -1140,12 +1174,6 @@ export async function resolveConflict(
       message: `Some locations could not be updated, so the conflict stays open.${rollbackNote} ${summarizeEdits(edits)}.`
     };
   }
-  await resolved.markResolved(conflictId, {
-    confirmedValue,
-    confirmedBy: actor,
-    edits,
-    resolvedAt: new Date().toISOString()
-  });
   resolved.scheduleVault(businessId);
   logger.info("knowledge-contradiction: conflict resolved", {
     businessId,
