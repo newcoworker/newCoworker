@@ -946,3 +946,179 @@ describe("reconcileUntilSizeMatch", () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 });
+
+describe("reconcileOrphanedPurchases concurrent-purchase guard (round 1)", () => {
+  function makeGuardArgs(overrides: Partial<Parameters<typeof reconcileOrphanedPurchases>[0]> = {}) {
+    return {
+      businessId: "biz-orphan-1",
+      listVirtualMachines: vi.fn().mockResolvedValue([]),
+      listInventory: vi.fn().mockResolvedValue([]),
+      release: vi.fn().mockResolvedValue("pooled" as const),
+      disableAutoRenew: vi.fn().mockResolvedValue(undefined),
+      now: () => NOW,
+      ...overrides
+    };
+  }
+
+  it("throws before any side effect when another business has an unresolved purchase at the same size", async () => {
+    // Same race as the poll repro, in the reconcile path: our box is already
+    // inventoried, a foreign unbuilt same-plan box was created after our
+    // order started, and another business has an open purchase row at kvm2.
+    // Pooling the foreign box would hand our flow a box another business
+    // paid for (and leave our own box unbuilt). Expected: throw, nothing
+    // pooled, auto-renew untouched.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const disableAutoRenew = vi.fn().mockResolvedValue(undefined);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-ours" }),
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      listInventory: vi.fn().mockResolvedValue([{ vm_id: 2206540 }]),
+      release,
+      disableAutoRenew,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([
+        { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+      ])
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(/unresolved purchase/);
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the unresolved-purchase guard read fails", async () => {
+    // The guard read is load-bearing in the stale path: an empty result
+    // there would let the caller buy a second box. When the read itself
+    // errors, throw instead of pooling on an unverified attribution.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const disableAutoRenew = vi.fn().mockResolvedValue(undefined);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      release,
+      disableAutoRenew,
+      listUnresolvedPurchases: vi.fn().mockRejectedValue(new Error("guard read down"))
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(/guard read failed/);
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+  });
+
+  it("ignores an unbuilt box created after the 10-minute attribution ceiling", async () => {
+    // The pending order started at NOW - 10 min, so the ceiling is NOW.
+    // A same-plan unbuilt box created at NOW + 1 min belongs to a later
+    // purchase, not this order, and must not be pooled as its orphan.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      maxCreatedAtMs: NOW,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 3000001,
+          subscription_id: "hsub-foreign",
+          created_at: new Date(NOW + 60 * 1000).toISOString()
+        })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("ceiling keeps the ambiguity check from firing on a later foreign box", async () => {
+    // Two unbuilt same-plan boxes: one created inside the ceiling
+    // (NOW - 5 min, this order's), one after it (NOW + 1 min, a later
+    // purchase's). Only the in-ceiling box is attributable, so there is no
+    // ambiguity and the in-ceiling box pools.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      maxCreatedAtMs: NOW,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 3000001, subscription_id: "hsub-ours" }),
+        vm({
+          id: 3000002,
+          subscription_id: "hsub-foreign",
+          created_at: new Date(NOW + 60 * 1000).toISOString()
+        })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([3000001]);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("still pools a hostname box when the guard trips but no unbuilt candidate exists", async () => {
+    // The guard only blocks unbuilt (default-hostname) attribution: a box
+    // wearing this business's own purchase hostname is ours by
+    // construction, so a concurrent purchase elsewhere does not block it.
+    // This test passes on the parent too; it pins the hostname path.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 2206540,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-ours"
+        })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([
+        { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([2206540]);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("ceiling keeps a later hostname box out of the ambiguity count", async () => {
+    // A box wearing our purchase hostname, created after the ceiling
+    // (NOW + 1 min), next to an in-ceiling unbuilt box. The hostname box
+    // is ours by construction and pools on its own signature; the ceiling
+    // bounds only the pending order's unbuilt attribution, so the
+    // ambiguity check counts one attributable candidate, not two.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      maxCreatedAtMs: NOW,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 2206540,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-ours",
+          created_at: new Date(NOW + 60 * 1000).toISOString()
+        }),
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId).sort()).toEqual([2206540, 3000001]);
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+});
