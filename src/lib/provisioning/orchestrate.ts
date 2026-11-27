@@ -2144,6 +2144,54 @@ async function acquireVps(args: {
         Number.isFinite(updatedAtMs) &&
         now() - updatedAtMs < PENDING_ORDER_REFUSAL_STALE_AFTER_MS
       ) {
+        // Still settling, but the box may already exist: run the same
+        // hostname-scoped reconcile the stale branch uses (from the
+        // order's first pending time, which is what updatedAtMs holds)
+        // and adopt the order's box when it is there. A scan failure
+        // inside the window falls through to the still-settling refusal
+        // below: refusing buys nothing and the order is settling either
+        // way, so a flaky scan does not change the outcome.
+        if (args.reconcileOrphans && vpsPool) {
+          let freshOrphans: ReconciledOrphan[] = [];
+          try {
+            freshOrphans = await args.reconcileOrphans({
+              maxAgeMs: now() - updatedAtMs + 60_000,
+              hostnameOnly: true
+            });
+          } catch (err) {
+            console.warn(
+              `[provisioning] fresh pending-order orphan scan failed for ${businessId}: ` +
+                `${err instanceof Error ? err.message : String(err)}; refusing as still settling`
+            );
+          }
+          const freshMatch = freshOrphans
+            .filter((orphan) =>
+              orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+            )
+            .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
+          if (freshMatch) {
+            const adopted = await tryAdoptSpecificVm({
+              businessId,
+              tier,
+              vpsSize,
+              virtualMachineId: freshMatch.vmId,
+              hostingerBillingSubscriptionId: freshMatch.hostingerBillingSubscriptionId ?? null,
+              vpsPool,
+              vpsAdopter,
+              notes: `adopted fresh pending-order orphan for ${businessId}`,
+              retireOnFailure: false,
+              getVmState: args.getVmState
+            });
+            if (!adopted) {
+              throw new Error(
+                `refusing another VPS purchase for ${businessId}: the pending order's box ` +
+                  `(VM ${freshMatch.vmId}) could not be adopted, so a still-settling Hostinger ` +
+                  "order cannot be ruled out. Buying nothing."
+              );
+            }
+            return adopted;
+          }
+        }
         throw new Error(
           `refusing another VPS purchase for ${businessId}: a Hostinger order for this business ` +
             `is still payment_initiated (latest purchase progress phase purchase_pending at ${latestPurchase.updatedAt}). ` +
