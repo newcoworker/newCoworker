@@ -655,6 +655,138 @@ describe("checkVpsBillingPosture, pool direction", () => {
   });
 });
 
+
+/**
+ * KYP, Nov 27 2026: a term-renewal cutover pooled the old box without
+ * disabling its billing auto-renew, so one tenant ended up with TWO
+ * auto-renewing Hostinger subscriptions: the new box (correct) and the old
+ * pooled box (paying for hardware nobody uses). The pooled row names the
+ * business only in its notes (releaseVpsToPool clears assigned_business_id),
+ * so this pass parses the pool note and compares against the tenant's live
+ * box subscription.
+ */
+describe("tenant_two_auto_renewing_subscriptions", () => {
+  const BIZ = "11111111-2222-3333-4444-555555555555";
+  const NEW_VM = 2206540;
+  const OLD_VM = 1800985;
+
+  function kypDeps(overrides: Record<string, unknown> = {}) {
+    return makeDeps({
+      listBusinesses: vi.fn().mockResolvedValue([biz({ id: BIZ, hostinger_vps_id: String(NEW_VM) })]),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: NEW_VM,
+        state: "running",
+        subscription_id: "hsub-new"
+      }),
+      listBillingSubscriptions: vi.fn().mockResolvedValue([
+        { id: "hsub-new", status: "active", is_auto_renewed: true },
+        { id: "hsub-old", status: "active", is_auto_renewed: true }
+      ]),
+      listInventory: vi.fn().mockResolvedValue([
+        poolRow({
+          vm_id: OLD_VM,
+          hostinger_billing_subscription_id: "hsub-old",
+          never_renew: true,
+          notes: `term_renewal of business ${BIZ}; auto-renew off, never_renew`
+        })
+      ]),
+      ...overrides
+    });
+  }
+
+  it("flags a live tenant whose old pooled box is still auto-renewing, naming both subs", async () => {
+    const result = await checkVpsBillingPosture(kypDeps());
+
+    const twoSubs = result.findings.filter(
+      (f) => f.kind === "tenant_two_auto_renewing_subscriptions"
+    );
+    expect(twoSubs).toHaveLength(1);
+    expect(twoSubs[0]).toMatchObject({
+      vmId: OLD_VM,
+      businessId: BIZ,
+      hostingerBillingSubscriptionId: "hsub-old",
+      autoHealed: false
+    });
+    expect(twoSubs[0].detail).toContain("hsub-old");
+    expect(twoSubs[0].detail).toContain("hsub-new");
+    // The pool box itself is still reported on its own too.
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ kind: "pool_box_auto_renew_on", vmId: OLD_VM })
+    );
+  });
+
+  it("also fires for the orphan-reconciler note format", async () => {
+    const result = await checkVpsBillingPosture(
+      kypDeps({
+        listInventory: vi.fn().mockResolvedValue([
+          poolRow({
+            vm_id: OLD_VM,
+            hostinger_billing_subscription_id: "hsub-old",
+            notes: `orphaned purchase reconciled for ${BIZ}`
+          })
+        ])
+      })
+    );
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({
+        kind: "tenant_two_auto_renewing_subscriptions",
+        vmId: OLD_VM,
+        businessId: BIZ
+      })
+    );
+  });
+
+  it("stays silent when the pooled box's renewal is already off", async () => {
+    const result = await checkVpsBillingPosture(
+      kypDeps({
+        listBillingSubscriptions: vi.fn().mockResolvedValue([
+          { id: "hsub-new", status: "active", is_auto_renewed: true },
+          { id: "hsub-old", status: "non_renewing", is_auto_renewed: false }
+        ])
+      })
+    );
+    expect(result.findings.filter((f) => f.kind === "tenant_two_auto_renewing_subscriptions")).toEqual(
+      []
+    );
+  });
+
+  it("stays silent when the tenant's live box is not renewing (only the pool box is)", async () => {
+    const result = await checkVpsBillingPosture(
+      kypDeps({
+        listBillingSubscriptions: vi.fn().mockResolvedValue([
+          { id: "hsub-new", status: "non_renewing", is_auto_renewed: false },
+          { id: "hsub-old", status: "active", is_auto_renewed: true }
+        ])
+      })
+    );
+    expect(result.findings.filter((f) => f.kind === "tenant_two_auto_renewing_subscriptions")).toEqual(
+      []
+    );
+    // The pool box on its own is still reported.
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({ kind: "pool_box_auto_renew_on", vmId: OLD_VM })
+    );
+  });
+
+  it("stays silent when the pool note names a different business, or no business", async () => {
+    for (const notes of [
+      `term_renewal of business 22222222-3333-4444-5555-666666666666; auto-renew off, never_renew`,
+      null
+    ]) {
+      const result = await checkVpsBillingPosture(
+        kypDeps({
+          listInventory: vi.fn().mockResolvedValue([
+            poolRow({ vm_id: OLD_VM, hostinger_billing_subscription_id: "hsub-old", notes })
+          ])
+        })
+      );
+      expect(
+        result.findings.filter((f) => f.kind === "tenant_two_auto_renewing_subscriptions")
+      ).toEqual([]);
+    }
+  });
+});
+
 /**
  * The lapsed-pool reaper.
  *
@@ -1884,3 +2016,4 @@ describe("postureFindingLabel", () => {
     ).toBe("advisory");
   });
 });
+

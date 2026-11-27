@@ -26,13 +26,50 @@ import { errorResponse, successResponse } from "@/lib/api-response";
 
 const START = Date.parse("2026-08-08T02:50:00.000Z");
 
-/** Captures what was inserted so assertions read the real row, not a fixture. */
-function mockInsert(result: { error: { message: string } | null } = { error: null }) {
-  const insert = vi.fn().mockResolvedValue(result);
+/**
+ * Captures what was inserted/updated/deleted so assertions read the real
+ * row, not a fixture. The insert returns a thenable chainable: `await
+ * insert(row)` resolves to `{ error }` (the shape recordSweepRun reads),
+ * while `.select("id").single()` returns the start-row id the wrapper
+ * updates at the end. Pass startId null to simulate a start insert that
+ * returns no id, so the wrapper falls back to a plain insert. Update and
+ * delete errors are controlled separately: they are different operations
+ * from the insert in production.
+ */
+function mockSweepRunDb(
+  opts: {
+    error?: { message: string } | null;
+    updateError?: { message: string } | null;
+    deleteError?: { message: string } | null;
+    startId?: number | null;
+  } = {}
+) {
+  const { error = null, updateError = null, deleteError = null, startId = 42 } = opts;
+  const insert = vi.fn((_row: Record<string, unknown>) => ({
+    error,
+    select: vi.fn(() => ({
+      single: vi.fn(async () => ({
+        data: startId != null ? { id: startId } : null,
+        error
+      }))
+    }))
+  }));
+  const update = vi.fn((_row: Record<string, unknown>) => ({
+    eq: vi.fn(async () => ({ error: updateError }))
+  }));
+  const deleteFn = vi.fn(() => ({
+    eq: vi.fn(async () => ({ error: deleteError }))
+  }));
+  const table = { insert, update, delete: deleteFn };
   vi.mocked(createSupabaseServiceClient).mockResolvedValue({
-    from: vi.fn().mockReturnValue({ insert })
+    from: vi.fn().mockReturnValue(table)
   } as unknown as Awaited<ReturnType<typeof createSupabaseServiceClient>>);
-  return insert;
+  return { insert, update, deleteFn, table };
+}
+
+/** Back-compat alias: the recordSweepRun tests only need the insert. */
+function mockInsert(result: { error: { message: string } | null } = { error: null }) {
+  return mockSweepRunDb(result).insert;
 }
 
 beforeEach(() => {
@@ -288,7 +325,7 @@ describe("withSweepRun", () => {
   const request = new Request("https://app.test/api/internal/x", { method: "POST" });
 
   it("returns the handler's response untouched and still readable", async () => {
-    mockInsert();
+    mockSweepRunDb();
     const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
       successResponse({ businesses: 8, errors: [], durationMs: 2853 })
     );
@@ -301,13 +338,34 @@ describe("withSweepRun", () => {
     });
   });
 
-  it("records a successful run with the sweep's own counts", async () => {
-    const insert = mockInsert();
+  it("inserts a start row at entry, so a killed function still leaves a row", async () => {
+    const { insert, update } = mockSweepRunDb();
     const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
       successResponse({ businesses: 8, snapshots: 24, errors: [] })
     );
     await wrapped(request);
-    expect(insert).toHaveBeenCalledWith(
+    expect(insert).toHaveBeenCalledTimes(1);
+    const startRow = insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(startRow).toMatchObject({
+      sweep: "analytics-snapshot-sweep",
+      ok: false,
+      error_count: 1,
+      errors: [expect.stringContaining("no finish recorded")],
+      duration_ms: 0
+    });
+    // The start row's finished_at is its own start: no finish recorded yet.
+    expect(startRow.started_at).toBe(startRow.finished_at);
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a successful run by updating the start row with the sweep's own counts", async () => {
+    const { insert, update } = mockSweepRunDb();
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    await wrapped(request);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         sweep: "analytics-snapshot-sweep",
         ok: true,
@@ -315,21 +373,25 @@ describe("withSweepRun", () => {
         summary: { businesses: 8, snapshots: 24 }
       })
     );
+    // The update targets the start row's id, not a second insert.
+    const eq = vi.mocked(update).mock.results[0].value.eq as ReturnType<typeof vi.fn>;
+    expect(eq).toHaveBeenCalledWith("id", 42);
   });
 
-  it("records a 500 answer as a failed run", async () => {
-    const insert = mockInsert();
+  it("records a 500 answer as a failed run on the same row", async () => {
+    const { insert, update } = mockSweepRunDb();
     const wrapped = withSweepRun("data-retention-sweep", async () =>
       errorResponse("INTERNAL_SERVER_ERROR", "Sweep failed", 500)
     );
     await wrapped(request);
-    expect(insert).toHaveBeenCalledWith(
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
       expect.objectContaining({ sweep: "data-retention-sweep", ok: false, error_count: 1 })
     );
   });
 
-  it("does NOT record a rejected cron bearer, so probes cannot fabricate runs", async () => {
-    const insert = mockInsert();
+  it("deletes the start row on a rejected cron bearer, so probes fabricate nothing", async () => {
+    const { insert, update, deleteFn } = mockSweepRunDb();
     for (const status of [401, 403]) {
       const wrapped = withSweepRun("subscription-grace-sweep", async () =>
         errorResponse(status === 401 ? "UNAUTHORIZED" : "FORBIDDEN", "Invalid cron bearer", status)
@@ -337,23 +399,28 @@ describe("withSweepRun", () => {
       const res = await wrapped(request);
       expect(res.status).toBe(status);
     }
-    expect(insert).not.toHaveBeenCalled();
+    expect(insert).toHaveBeenCalledTimes(2);
+    expect(update).not.toHaveBeenCalled();
+    expect(deleteFn).toHaveBeenCalledTimes(2);
+    const eq = vi.mocked(deleteFn).mock.results[0].value.eq as ReturnType<typeof vi.fn>;
+    expect(eq).toHaveBeenCalledWith("id", 42);
   });
 
-  it("records a thrown handler and rethrows it unchanged", async () => {
-    const insert = mockInsert();
+  it("records a thrown handler on the start row and rethrows it unchanged", async () => {
+    const { insert, update } = mockSweepRunDb();
     const boom = new Error("unhandled");
     const wrapped = withSweepRun("outreach-sweep", async () => {
       throw boom;
     });
     await expect(wrapped(request)).rejects.toBe(boom);
-    expect(insert).toHaveBeenCalledWith(
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
       expect.objectContaining({ sweep: "outreach-sweep", ok: false, errors: ["unhandled"] })
     );
   });
 
   it("still records the run when the response body cannot be read", async () => {
-    const insert = mockInsert();
+    const { insert, update } = mockSweepRunDb();
     const unreadable = new Response("x", { status: 200 });
     vi.spyOn(unreadable, "clone").mockImplementation(() => {
       throw new Error("stream already locked");
@@ -364,11 +431,12 @@ describe("withSweepRun", () => {
       "withSweepRun could not read the sweep response body",
       expect.objectContaining({ sweep: "meta-capi-drain" })
     );
-    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ sweep: "meta-capi-drain" }));
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ sweep: "meta-capi-drain" }));
   });
 
   it("stringifies a non-Error thrown while reading the body", async () => {
-    mockInsert();
+    mockSweepRunDb();
     const unreadable = new Response("x", { status: 200 });
     vi.spyOn(unreadable, "clone").mockImplementation(() => {
       throw "locked";
@@ -382,19 +450,65 @@ describe("withSweepRun", () => {
   });
 
   it("measures a duration that reflects how long the handler actually took", async () => {
-    const insert = mockInsert();
+    const { update } = mockSweepRunDb();
     const wrapped = withSweepRun("blog-publish-sweep", async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
       return successResponse({ published: 1 });
     });
     await wrapped(request);
-    const row = insert.mock.calls[0][0] as { duration_ms: number };
+    const row = update.mock.calls[0][0] as { duration_ms: number };
     expect(row.duration_ms).toBeGreaterThanOrEqual(20);
+  });
+
+  it("falls back to a plain insert when the start insert returns no id", async () => {
+    const { insert, update } = mockSweepRunDb({ startId: null });
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    await wrapped(request);
+    expect(update).not.toHaveBeenCalled();
+    expect(insert).toHaveBeenCalledTimes(2);
+    const finishRow = insert.mock.calls[1][0] as Record<string, unknown>;
+    expect(finishRow).toMatchObject({
+      sweep: "analytics-snapshot-sweep",
+      ok: true,
+      error_count: 0
+    });
+  });
+
+  it("logs and swallows an update failure instead of double-inserting a finish row", async () => {
+    const { insert, update } = mockSweepRunDb({ updateError: { message: "update denied" } });
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    await wrapped(request);
+    // One start insert, one attempted update, no second insert: the start
+    // row stays as the honest "no finish recorded" record.
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "updateSweepRun update failed",
+      expect.objectContaining({ error: "update denied" })
+    );
+  });
+
+  it("logs and swallows a delete failure on a rejected bearer, keeping the 401", async () => {
+    const { deleteFn } = mockSweepRunDb({ deleteError: { message: "delete denied" } });
+    const wrapped = withSweepRun("subscription-grace-sweep", async () =>
+      errorResponse("FORBIDDEN", "Invalid cron bearer", 403)
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(403);
+    expect(deleteFn).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "deleteSweepRun delete failed",
+      expect.objectContaining({ error: "delete denied" })
+    );
   });
 });
 
 /**
- * The cron bearer is not exclusive to pg_cron: the Meta webhook kicks
+ * The cron bearer <redacted> not exclusive to pg_cron: the Meta webhook kicks
  * /api/internal/messenger-worker with it on every inbound message. Without a
  * recorded source, that traffic would keep the ledger looking alive while
  * the per-minute cron job was dead.
@@ -407,7 +521,7 @@ describe("run attribution", () => {
     });
 
   it("records the bridge name when the Edge cron bridge stamped the request", async () => {
-    const insert = mockInsert();
+    const { insert } = mockSweepRunDb();
     const wrapped = withSweepRun("messenger-worker", async () => successResponse({ claimed: 0 }));
     await wrapped(cronRequest("messenger-jobs-sweep"));
     expect(insert).toHaveBeenCalledWith(
@@ -416,26 +530,26 @@ describe("run attribution", () => {
   });
 
   it("records the Meta webhook's unstamped kick as direct, not as a cron run", async () => {
-    const insert = mockInsert();
+    const { insert } = mockSweepRunDb();
     const wrapped = withSweepRun("messenger-worker", async () => successResponse({ claimed: 1 }));
     await wrapped(new Request("https://app.test/api/internal/messenger-worker", { method: "POST" }));
     expect(insert).toHaveBeenCalledWith(expect.objectContaining({ source: DIRECT_SOURCE }));
   });
 
   it("treats a blank header as direct rather than as an empty-named cron job", async () => {
-    const insert = mockInsert();
+    const { insert } = mockSweepRunDb();
     const wrapped = withSweepRun("messenger-worker", async () => successResponse({ claimed: 0 }));
     await wrapped(cronRequest("   "));
     expect(insert).toHaveBeenCalledWith(expect.objectContaining({ source: DIRECT_SOURCE }));
   });
 
   it("keeps the source on a thrown run too", async () => {
-    const insert = mockInsert();
+    const { update } = mockSweepRunDb();
     const wrapped = withSweepRun("messenger-worker", async () => {
       throw new Error("boom");
     });
     await expect(wrapped(cronRequest("messenger-jobs-sweep"))).rejects.toThrow("boom");
-    expect(insert).toHaveBeenCalledWith(
+    expect(update).toHaveBeenCalledWith(
       expect.objectContaining({ ok: false, source: "messenger-jobs-sweep" })
     );
   });
@@ -444,5 +558,92 @@ describe("run attribution", () => {
     expect(
       buildSweepRunRow({ sweep: "s", startedAt: START, durationMs: 1, ok: true, result: {} }).source
     ).toBe(DIRECT_SOURCE);
+  });
+});
+
+/**
+ * The start-row helpers are module-private; these tests drive them through
+ * withSweepRun, which is the only production caller. A start insert that
+ * fails must fall back to a plain insert at the end, and a client that
+ * throws mid-run must never take the sweep's own response down with it.
+ */
+describe("start-row failures, driven through withSweepRun", () => {
+  const request = new Request("https://app.test/api/internal/x", { method: "POST" });
+
+  it("falls back to a plain insert and logs when the start insert errors", async () => {
+    const { insert, update } = mockSweepRunDb({ error: { message: "insert denied" } });
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(200);
+    expect(logger.error).toHaveBeenCalledWith(
+      "recordSweepRunStart insert failed",
+      expect.objectContaining({ error: "insert denied" })
+    );
+    // No start id, so the finish is a plain second insert, never an update.
+    expect(update).not.toHaveBeenCalled();
+    expect(insert).toHaveBeenCalledTimes(2);
+    const finishRow = insert.mock.calls[1][0] as Record<string, unknown>;
+    expect(finishRow).toMatchObject({ ok: true, error_count: 0 });
+  });
+
+  it("still runs the sweep when the client throws on the start insert", async () => {
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue(new Error("no env"));
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(200);
+    expect(logger.error).toHaveBeenCalledWith(
+      "recordSweepRunStart threw",
+      expect.objectContaining({ error: "no env" })
+    );
+  });
+
+  it("logs and swallows a client throw on the finish update, keeping the 200", async () => {
+    const { table } = mockSweepRunDb();
+    let calls = 0;
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { from: vi.fn().mockReturnValue(table) } as unknown as Awaited<
+          ReturnType<typeof createSupabaseServiceClient>
+        >;
+      }
+      throw new Error("no env");
+    });
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(200);
+    expect(logger.error).toHaveBeenCalledWith(
+      "updateSweepRun threw",
+      expect.objectContaining({ error: "no env" })
+    );
+  });
+
+  it("logs and swallows a client throw on the bearer-rejection delete, keeping the 403", async () => {
+    const { table } = mockSweepRunDb();
+    let calls = 0;
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { from: vi.fn().mockReturnValue(table) } as unknown as Awaited<
+          ReturnType<typeof createSupabaseServiceClient>
+        >;
+      }
+      throw new Error("no env");
+    });
+    const wrapped = withSweepRun("subscription-grace-sweep", async () =>
+      errorResponse("FORBIDDEN", "Invalid cron bearer", 403)
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(403);
+    expect(logger.error).toHaveBeenCalledWith(
+      "deleteSweepRun threw",
+      expect.objectContaining({ error: "no env" })
+    );
   });
 });

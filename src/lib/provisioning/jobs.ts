@@ -336,6 +336,13 @@ export type OrchestrateFn = (input: {
    * not tear anything down can ignore it; migration cutovers must not.
    */
   deploySucceeded?: boolean;
+  /**
+   * The paid box is still building: the caller should adopt this VM id on
+   * a later tick instead of failing the job (or buying a second box). Set
+   * only by the migration's orchestrate closure, which converts a ready
+   * timeout / still-building adopt error into this sentinel.
+   */
+  readyWaitingVmId?: number;
 }>;
 
 export type RunProvisioningJobDeps = {
@@ -367,6 +374,10 @@ function narrowHostingerTerm(raw: string | null | undefined): "1m" | "1y" | "2y"
   return raw === "1m" || raw === "1y" || raw === "2y" ? raw : null;
 }
 
+function narrowVpsSize(raw: string | null): "kvm1" | "kvm2" | "kvm4" | "kvm8" | null {
+  return raw === "kvm1" || raw === "kvm2" || raw === "kvm4" || raw === "kvm8" ? raw : null;
+}
+
 /**
  * Run one provisioning job under the ledger: running → orchestrate →
  * succeeded/failed. Ledger writes are best-effort (a marker failure must
@@ -388,6 +399,7 @@ export async function runProvisioningJob(
   hostingerBillingSubscriptionId: string | null;
   vpsId?: string;
   deploySucceeded?: boolean;
+  readyWaitingVmId?: number;
 }> {
   /* c8 ignore next 2 -- trivial production-default fallbacks; tests inject */
   const markRunning = deps.markRunning ?? markProvisioningJobRunning;
@@ -456,18 +468,20 @@ export type RetryStalledProvisioningDeps = {
   orchestrate: OrchestrateFn;
   markOutcome?: typeof markProvisioningJobOutcome;
   /**
-   * Latest provisioning progress. Used so migration retries do not buy a
-   * second VPS when deploy already finished (or can be resumed in place).
+   * Resume a stalled background migration at its first incomplete phase
+   * (deploy / restore / verify / cutover). Required for migration
+   * purposes: without it the watchdog falls through to full orchestrate,
+   * which the acquireVps refusal guards can only partially protect.
+   * Returns the migration outcome: `terminal` decides whether the job is
+   * marked failed (terminal failure) or left running for the next tick.
    */
-  getLatestProgress?: (businessId: string) => Promise<LatestProvisioningStatus>;
-  /**
-   * Resume an in-flight detached deploy on the CURRENT box (no acquireVps).
-   * Required for safe mid-deploy migration retries while the tenant is online.
-   */
-  resumeMigrationDeploy?: (input: {
+  resumeMigration?: (input: {
     businessId: string;
     purpose: ProvisioningJobPurpose;
-  }) => Promise<{ hostingerBillingSubscriptionId: string | null; vpsId?: string }>;
+    vpsSize?: "kvm1" | "kvm2" | "kvm4" | "kvm8" | null;
+    hostingerTerm?: "1m" | "1y" | "2y" | null;
+    billingPeriod?: "monthly" | "annual" | "biennial" | null;
+  }) => Promise<{ ok: boolean; terminal: boolean; detail: string }>;
 };
 
 export type RetryStalledProvisioningResult = (
@@ -497,13 +511,13 @@ export type RetryStalledProvisioningResult = (
  * completed by hand, must resolve to 'succeeded' without re-provisioning
  * live hardware.
  *
- * Background migrations (purpose migrate_size / term_renewal) take the
- * progress-based path instead, because re-running full orchestrate would buy
- * another VPS (the sweep enqueues them with skip_pool_adopt: true, so
- * acquireVps cannot even fall back to the pool):
- *   * settle when progress already shows deploy complete, or
- *   * resume the detached deploy on the current box when mid-deploy, or
- *   * fall through to full orchestrate only for early/pre-deploy failures.
+ * Background migrations (purpose migrate_size / term_renewal /
+ * contract_upgrade) resume their persisted migration phases instead
+ * (deploy, restore, verify, cutover via `resumeMigration`): re-running
+ * full orchestrate would buy another VPS (the sweep enqueues them with
+ * skip_pool_adopt: true, so acquireVps cannot even fall back to the
+ * pool). A terminal resume outcome marks the job; a non-terminal one
+ * leaves it running for the next tick.
  *
  * That branch is deliberately NOT gated on business status. An earlier version
  * required status 'online', on the assumption that migrations are "already
@@ -550,57 +564,38 @@ export async function retryStalledProvisioningJob(
   }
 
   if (purpose !== "signup") {
-    let latest: LatestProvisioningStatus = null;
-    if (deps.getLatestProgress) {
+    // Background migrations are resumable state machines (KYP, Nov 27
+    // 2026): the watchdog resumes the persisted migration phases (deploy,
+    // restore, verify, cutover) instead of failing closed when deploy
+    // reports complete. Deploy-complete used to mean "cutover still
+    // pending, mark failed"; now it means "run restore and cutover".
+    // A terminal resume outcome marks the job; a non-terminal one leaves
+    // it running for the next tick. The branch is deliberately NOT gated
+    // on business status: orchestrateProvisioning writes 'offline' at 22%
+    // and only restores 'online' after deploy, so for the entire
+    // mid-deploy window the status reads 'offline'.
+    if (deps.resumeMigration) {
       try {
-        latest = await deps.getLatestProgress(job.business_id);
-      } catch (err) {
-        logger.warn("provisioning watchdog: migration progress lookup failed", {
+        const outcome = await deps.resumeMigration({
           businessId: job.business_id,
-          error: err instanceof Error ? err.message : String(err)
+          purpose,
+          vpsSize: narrowVpsSize(job.vps_size),
+          hostingerTerm: narrowHostingerTerm(job.hostinger_term),
+          billingPeriod: narrowBillingPeriod(job.billing_period)
         });
-      }
-    }
-    // Orchestrator phase "complete" means deploy finished, NOT that
-    // migrate/term-renewal cutover (restore/teardown) finished. Treat it the
-    // same as deploy_client_complete so the stuck alert keeps firing.
-    if (
-      latest?.phase === "complete" ||
-      latest?.phase === "deploy_client_complete" ||
-      (latest?.percent === 100 && latest.logStatus !== "error")
-    ) {
-      const message =
-        "deploy finished but migration cutover still pending (restore/teardown)";
-      await markOutcome(job.business_id, "failed", message).catch(() => undefined);
-      return withExhausted({
-        kind: "retry_failed",
-        businessId: job.business_id,
-        attempts: job.attempts,
-        error: message
-      });
-    }
-
-    const midDeploy =
-      latest != null &&
-      latest.logStatus !== "error" &&
-      latest.percent >= 40 &&
-      latest.percent < 100;
-    if (midDeploy && deps.resumeMigrationDeploy) {
-      try {
-        await deps.resumeMigrationDeploy({
-          businessId: job.business_id,
-          purpose
-        });
-        // Deploy only: the dead sweep must still finish cutover. Fail the job
-        // with a clear reason so the stuck alert keeps firing for ops.
-        const message =
-          "deploy resumed by watchdog; migration cutover still pending (restore/teardown)";
-        await markOutcome(job.business_id, "failed", message).catch(() => undefined);
+        if (!outcome.ok && outcome.terminal) {
+          await markOutcome(job.business_id, "failed", outcome.detail).catch(() => undefined);
+          return withExhausted({
+            kind: "retry_failed",
+            businessId: job.business_id,
+            attempts: job.attempts,
+            error: outcome.detail
+          });
+        }
         return withExhausted({
-          kind: "retry_failed",
+          kind: "retried",
           businessId: job.business_id,
-          attempts: job.attempts,
-          error: message
+          attempts: job.attempts
         });
       } catch (err) {
         // A yield from the resume is not a failure: no purchase was
@@ -615,7 +610,6 @@ export async function retryStalledProvisioningJob(
           });
         }
         const message = err instanceof Error ? err.message : String(err);
-        await markOutcome(job.business_id, "failed", message).catch(() => undefined);
         return withExhausted({
           kind: "retry_failed",
           businessId: job.business_id,
@@ -624,6 +618,11 @@ export async function retryStalledProvisioningJob(
         });
       }
     }
+    // No resumeMigration dep (only tests that pin the legacy fall-through
+    // run without one): fall through to full orchestrate below. acquireVps
+    // still refuses the purchase when an available row carries the
+    // reconciler's fail-but-charge note for this business, and when two
+    // assigned rows already exist.
   }
 
   // Early term_renewal and migrate_size failures fall through to a full
