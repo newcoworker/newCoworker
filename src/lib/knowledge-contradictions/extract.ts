@@ -461,7 +461,10 @@ function sameCommaRun(
  * run, so it states the same amenity's hours for more days ("Our
  * gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm"). A range
  * before the amenity's segment, or past a semicolon or pipe, is
- * not a continuation: it states hours of its own.
+ * not a continuation: it states hours of its own. Round 25 (item
+ * 2): a segment led by "open", "hours", or "we're open" states main
+ * hours, and a day-less amenity range followed by a range that
+ * names days is not a continuation either.
  */
 function isBareContinuation(
   segments: Array<{ start: number; end: number }>,
@@ -471,7 +474,22 @@ function isBareContinuation(
   otherSegText: string
 ): boolean {
   if (ownIndex >= otherIndex) return false;
+  // Round 25 (item 2): a segment led by "open", "hours", or "we're
+  // open" states main hours and is never a bare continuation of an
+  // amenity's hours.
+  if (/^(?:we['\u2019]re\s+open|open|hours)\b/i.test(otherSegText.trimStart())) return false;
   if (segmentNamesMainHours(otherSegText)) return false;
+  // Round 25 (item 2): a day-less amenity range followed by a range
+  // that names days is not a continuation either: the later range
+  // states its own hours for those days, so the amenity range fails
+  // closed. A range whose own segment names a day keeps the
+  // continuation ("Our gym hours are Mon-Fri 5am-10pm, Sat-Sun
+  // 7am-7pm"). The rule only fires when the later range names a
+  // day: a bare range after a day-less amenity range is still its
+  // continuation.
+  const own = segments[ownIndex] as { start: number; end: number };
+  const ownSegText = sentence.slice(own.start, own.end);
+  if (daySetIn(ownSegText).size === 0 && daySetIn(otherSegText).size > 0) return false;
   return sameCommaRun(segments, sentence, ownIndex, otherIndex);
 }
 

@@ -750,6 +750,14 @@ describe("knowledge-contradiction extract", () => {
     );
   });
 
+  it("keeps a bare range after a day-less amenity range as its continuation", () => {
+    // Round 25 (item 2): the day-less rule only fires when the
+    // later range names days. A bare range after a day-less amenity
+    // range is still its continuation, so both ranges state the same
+    // amenity's hours and the sentence emits no hours fact.
+    expect(extractFacts(input("Gym 5am-11pm, 9am-5pm.")).map((f) => f.factKey)).toEqual([]);
+  });
+
   it("treats a pipe as a segment separator", () => {
     // Round 20 (item 4): "Mon: 9am-5pm | Tue: 9am-5pm |
     // Sat: 10am-2pm" must never emit monday+tuesday+saturday: each
