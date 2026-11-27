@@ -100,6 +100,12 @@ export type AdoptVpsDeps = {
    * long-lived `tee -a /post_install.log` plus apt-get/dpkg.
    */
   pisQuiescentProbe?: (host: string, privateKeyPem: string) => Promise<boolean>;
+  /**
+   * Progress hook for the long waits (setup/recreate readiness). The
+   * orchestrator wires it to the job heartbeat so a slow build never looks
+   * stuck. Optional: a caller with no hook still adopts the box.
+   */
+  onProgress?: (phase: "vps_waiting_ready", detail: Record<string, unknown>) => void;
 };
 
 /* c8 ignore start -- production-only SSH probes; tests inject fakes */
@@ -150,7 +156,8 @@ export async function adoptVpsForBusiness(
     now = Date.now,
     sshAuthProbe = defaultSshAuthProbe,
     /* c8 ignore next -- production default; tests inject a fake probe */
-    pisQuiescentProbe = defaultPisQuiescentProbe
+    pisQuiescentProbe = defaultPisQuiescentProbe,
+    onProgress
   } = deps;
   /* c8 ignore next 7 -- production defaults; tests inject db overrides */
   const dbInsert = deps.db?.insertVpsSshKey ?? insertVpsSshKey;
@@ -259,6 +266,12 @@ export async function adoptVpsForBusiness(
 
     const waitRunning = async (phase: string): Promise<string> => {
       const deadline = now() + readyTimeout;
+      // The heartbeat starts only after a minute of waiting, so a fast
+      // transition never emits, and then beats at most once a minute: a 20
+      // minute build produces a heartbeat at least every 10 minutes, so the
+      // stuck-job checker (10 min) can never claim a live adopt and start
+      // a second run.
+      let lastProgressAt = now();
       for (;;) {
         const vm = await client.getVirtualMachine(vmId);
         const ip = vm.ipv4?.[0]?.address;
@@ -268,6 +281,15 @@ export async function adoptVpsForBusiness(
         }
         if (now() > deadline) {
           throw new Error(`adoptVps: VM ${vmId} not running after ${readyTimeout}ms in ${phase}`);
+        }
+        const nowMs = now();
+        if (nowMs - lastProgressAt >= 60_000) {
+          lastProgressAt = nowMs;
+          onProgress?.("vps_waiting_ready", {
+            virtualMachineId: vmId,
+            phase,
+            state: vm.state
+          });
         }
         await sleep(pollInterval);
       }

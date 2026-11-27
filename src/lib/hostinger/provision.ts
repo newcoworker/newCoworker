@@ -45,6 +45,7 @@ import {
 } from "./client";
 import { generateSshKeypair, type SshKeypair } from "./keypair";
 import { insertVpsSshKey, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
+import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import { resolveVpsSize, type VpsSize } from "@/lib/vps/size";
 import type { BillingPeriod } from "@/lib/plans/tier";
 
@@ -362,7 +363,18 @@ export type ProvisionVpsDeps = {
    */
   db?: {
     insertVpsSshKey?: typeof insertVpsSshKey;
+    /**
+     * Inventory list for the pending-order poll: any VM id already recorded
+     * there belongs to a previous order, never this one. Wired by
+     * defaultVpsProvisioner; tests inject a stub. When absent the poll has
+     * no exclusion set and relies on the created_at window alone.
+     */
+    listVpsInventory?: () => Promise<
+      Array<Pick<VpsInventoryRow, "vm_id" | "assigned_business_id" | "state">>
+    >;
   };
+  /** Override the clock (testing). Defaults to Date.now. */
+  now?: () => number;
   /** Progress hook called after each significant step. */
   onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
 };
@@ -374,6 +386,7 @@ export type ProvisioningPhase =
   | "purchase_initiated"
   | "purchase_pending"
   | "purchase_completed"
+  | "vps_waiting_ready"
   | "vps_running"
   | "monarx_installed"
   | "ssh_key_persisted";
@@ -388,6 +401,8 @@ export async function provisionVpsForBusiness(
     generateKeypair = generateSshKeypair,
     /* c8 ignore next -- production default; tests inject a fake sleep */
     sleep = defaultSleep,
+    /* c8 ignore next -- production default; tests inject a fake clock */
+    now = Date.now,
     onProgress
   } = deps;
   /* c8 ignore next -- production default; tests inject db.insertVpsSshKey */
@@ -594,6 +609,12 @@ export async function provisionVpsForBusiness(
       postInstallScriptId
     });
 
+    // Stamp the purchase start BEFORE the charge: the pending poll only
+    // accepts a VM created at/after this moment (5s clock-skew slack), so
+    // the tenant's live box and any box from an earlier failed attempt,
+    // both of which wear the same fixed hostname, can never be mistaken
+    // for this order's VM.
+    const purchaseStartedAtMs = now();
     // The client validates the response shape and throws a HostingerApiError
     // carrying the raw body when it cannot find a VM, so there is exactly one
     // place that knows what a purchase reply looks like.
@@ -607,6 +628,22 @@ export async function provisionVpsForBusiness(
       // path. The poll throws a HostingerApiError at the purchase endpoint on
       // timeout, so the orchestrator's fail-but-charge reconciler goes and
       // finds the box by hostname instead of abandoning a paid order.
+      //
+      // Any VM id already in vps_inventory belongs to a previous order.
+      // Read the exclusion set now (fail closed: a poll that cannot tell
+      // this order's VM apart from the tenant's live box must not guess).
+      const listInventory = deps.db?.listVpsInventory;
+      let inventoryVmIds = new Set<number>();
+      if (listInventory) {
+        try {
+          inventoryVmIds = new Set((await listInventory()).map((row) => row.vm_id));
+        } catch (err) {
+          throw new Error(
+            `cannot verify the pending Hostinger order for ${input.businessId}: ` +
+              `vps_inventory read failed (${errToMessage(err)}); refusing to guess which VM this order created`
+          );
+        }
+      }
       vm = await waitForPendingOrderVm({
         client,
         hostname,
@@ -614,7 +651,10 @@ export async function provisionVpsForBusiness(
         pollInterval,
         timeoutMs: readyTimeout,
         sleep,
-        onProgress
+        onProgress,
+        purchaseStartedAtMs,
+        inventoryVmIds,
+        now
       });
     }
     onProgress?.("purchase_completed", {
@@ -635,7 +675,9 @@ export async function provisionVpsForBusiness(
     const ready = await waitForVpsReady(client, vm.id, {
       pollInterval,
       readyTimeout,
-      sleep
+      sleep,
+      onProgress,
+      now
     });
     const publicIp = firstIpv4(ready);
     /* c8 ignore next 3 -- waitForVpsReady already enforces firstIpv4; guard is defensive */
@@ -1039,6 +1081,17 @@ function assertSafeTier(tier: string): asserts tier is "starter" | "standard" {
  * the orchestrator's reconciler keys on exactly that shape to go find the
  * box by hostname.
  */
+/**
+ * True when a list-VMs failure is transient: Hostinger 5xx, or a network
+ * failure (the client surfaces those as HostingerApiError status 0). A 4xx
+ * is a caller/token problem and fails immediately instead of burning the
+ * whole poll window on a call that will never succeed.
+ */
+function isTransientListError(err: unknown): boolean {
+  const status = errStatus(err);
+  return status !== undefined && (status === 0 || status >= 500);
+}
+
 async function waitForPendingOrderVm(args: {
   client: HostingerClient;
   hostname: string;
@@ -1047,14 +1100,56 @@ async function waitForPendingOrderVm(args: {
   timeoutMs: number;
   sleep: (ms: number) => Promise<void>;
   onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+  /**
+   * Wall-clock ms of the purchase call. A VM counts only if its created_at
+   * is no earlier than this minus 5s of clock-skew slack.
+   */
+  purchaseStartedAtMs: number;
+  /** VM ids already recorded in vps_inventory; none of them is this order's VM. */
+  inventoryVmIds?: Set<number>;
+  now?: () => number;
 }): Promise<VirtualMachine> {
-  const deadline = Date.now() + args.timeoutMs;
+  const now = args.now ?? Date.now;
+  const deadline = now() + args.timeoutMs;
+  const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
   let lastProgressAt = 0;
   for (;;) {
-    const vms = await args.client.listVirtualMachines();
-    const match = vms.find((vm) => vm.hostname === args.hostname);
-    if (match) return match;
-    const nowMs = Date.now();
+    let vms: VirtualMachine[];
+    try {
+      vms = await args.client.listVirtualMachines();
+    } catch (err) {
+      // A transient list failure must not kill a settling order: ride it
+      // out until the deadline, the same way the poll rides out a missing
+      // VM. Anything else (4xx, auth) fails immediately.
+      if (!isTransientListError(err)) throw err;
+      logger.warn("pending-order poll: transient list-VMs error, riding it out until the deadline", {
+        hostname: args.hostname,
+        orderId: args.orderId,
+        error: errToMessage(err)
+      });
+      vms = [];
+    }
+    // The hostname is fixed per business, so a hostname match alone proves
+    // nothing: the tenant's live box and any box from an earlier failed
+    // attempt wear it too. A VM is this order's only when it is fresh
+    // (created at/after the purchase started, 5s skew slack), is absent
+    // from vps_inventory, and is the ONLY such match. A VM with no usable
+    // created_at cannot be proven fresh, so it never matches.
+    const candidates = vms.filter((vm) => {
+      if (vm.hostname !== args.hostname) return false;
+      if (args.inventoryVmIds?.has(vm.id)) return false;
+      const createdAtMs = Date.parse(vm.created_at ?? "");
+      if (!Number.isFinite(createdAtMs) || createdAtMs < earliestCreatedAtMs) return false;
+      return true;
+    });
+    if (candidates.length > 1) {
+      throw new Error(
+        `refusing to guess which VM the pending Hostinger order ${args.orderId ?? "unknown"} created for hostname ${args.hostname}: ` +
+          `${candidates.length} fresh VMs match (ids ${candidates.map((vm) => vm.id).join(", ")}). Reconcile before retrying.`
+      );
+    }
+    if (candidates.length === 1) return candidates[0] as VirtualMachine;
+    const nowMs = now();
     if (nowMs - lastProgressAt >= 60_000) {
       lastProgressAt = nowMs;
       args.onProgress?.("purchase_pending", {
@@ -1080,9 +1175,17 @@ async function waitForPendingOrderVm(args: {
 async function waitForVpsReady(
   client: HostingerClient,
   virtualMachineId: number,
-  opts: { pollInterval: number; readyTimeout: number; sleep: (ms: number) => Promise<void> }
+  opts: {
+    pollInterval: number;
+    readyTimeout: number;
+    sleep: (ms: number) => Promise<void>;
+    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+    now?: () => number;
+  }
 ): Promise<VirtualMachine> {
-  const deadline = Date.now() + opts.readyTimeout;
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  const deadline = startedAt + opts.readyTimeout;
   // The happy path is initial → installing → running. Anything that lands
   // in `error`, `stopped`, or `suspended` during first-boot is a terminal
   // failure from the orchestrator's perspective:
@@ -1095,11 +1198,25 @@ async function waitForVpsReady(
   // Fail fast instead of burning the full `readyTimeout` window (default 25
   // min) polling a VPS that will never become SSH-ready.
   const terminalStates = new Set(["error", "stopped", "suspended"]);
-  while (Date.now() < deadline) {
+  // The heartbeat starts only after a minute of waiting, so a fast build
+  // never emits, and then beats at most once a minute: a 20 minute build
+  // produces a heartbeat at least every 10 minutes, so the stuck-job
+  // checker (10 min) can never claim a live wait and start a second run.
+  let lastProgressAt = startedAt;
+  while (now() < deadline) {
     const vm = await client.getVirtualMachine(virtualMachineId);
     if (vm.state === "running" && firstIpv4(vm)) return vm;
     if (terminalStates.has(vm.state)) {
       throw new Error(`VPS ${virtualMachineId} is in state=${vm.state}`);
+    }
+    const nowMs = now();
+    if (nowMs - lastProgressAt >= 60_000) {
+      lastProgressAt = nowMs;
+      opts.onProgress?.("vps_waiting_ready", {
+        virtualMachineId,
+        state: vm.state,
+        elapsedMs: nowMs - startedAt
+      });
     }
     await opts.sleep(opts.pollInterval);
   }

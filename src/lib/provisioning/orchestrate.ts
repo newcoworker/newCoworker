@@ -658,7 +658,33 @@ export type TenantVoiceInfraProvisioner = (input: {
 /* c8 ignore start -- production-only default factory; tests inject vpsAdopter */
 function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
   return ({ businessId, tier, vpsSize, virtualMachineId }) =>
-    adoptVpsForBusiness({ businessId, tier, vpsSize, virtualMachineId }, { client });
+    adoptVpsForBusiness(
+      { businessId, tier, vpsSize, virtualMachineId },
+      {
+        client,
+        // Same heartbeat as the purchase path: a slow adopt (20+ min
+        // build) must beat the job at least once a minute, or the
+        // stuck-job checker claims it at 10 minutes and starts a second
+        // run. Recorded at 14%, between purchase_pending (12%) and the
+        // post-purchase phases.
+        onProgress: (phase, meta) => {
+          logger.info("Hostinger VPS waiting ready", { businessId, ...meta });
+          void recordProvisioningProgress({
+            businessId,
+            phase,
+            percent: 14,
+            message: `Waiting for Hostinger VM ${String(meta?.virtualMachineId)} to become ready`,
+            source: "orchestrator",
+            status: "thinking"
+          }).catch((err: unknown) => {
+            logger.warn("failed to record vps_waiting_ready", {
+              businessId,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          });
+        }
+      }
+    );
 }
 /* c8 ignore stop */
 
@@ -700,6 +726,10 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
       },
       {
         client,
+        // The pending-order poll needs the inventory exclusion set so it
+        // never mistakes the tenant's live box (or a prior attempt's box)
+        // for this order's VM; see provisionVpsForBusiness.
+        db: { listVpsInventory },
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was
         // never passed here, so a fail-but-charge left no durable trace of the
@@ -709,20 +739,31 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // settle for minutes with no other progress, and each of these rows
         // is also the job heartbeat, so without them the stuck-job checker
         // would claim the job at 10 minutes and start a second run.
+        // `vps_waiting_ready` is the same heartbeat for the ready wait.
         onProgress: (phase, meta) => {
-          if (phase !== "purchase_initiated" && phase !== "purchase_pending") return;
+          if (phase !== "purchase_initiated" && phase !== "purchase_pending" && phase !== "vps_waiting_ready") return;
           const pending = phase === "purchase_pending";
-          logger.info(pending ? "Hostinger purchase pending" : "Hostinger purchase initiated", {
-            businessId,
-            ...meta
-          });
+          const waiting = phase === "vps_waiting_ready";
+          logger.info(
+            waiting
+              ? "Hostinger VPS waiting ready"
+              : pending
+                ? "Hostinger purchase pending"
+                : "Hostinger purchase initiated",
+            {
+              businessId,
+              ...meta
+            }
+          );
           void recordProvisioningProgress({
             businessId,
             phase,
-            percent: pending ? 12 : 10,
-            message: pending
-              ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
-              : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
+            percent: waiting ? 14 : pending ? 12 : 10,
+            message: waiting
+              ? `Waiting for Hostinger VM ${String(meta?.virtualMachineId)} to become ready`
+              : pending
+                ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
+                : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
             source: "orchestrator",
             status: "thinking"
           }).catch((err: unknown) => {

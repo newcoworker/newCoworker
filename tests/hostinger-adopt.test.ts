@@ -462,6 +462,47 @@ describe("adoptVpsForBusiness", () => {
     }
   });
 
+  it("heartbeats at least every 10 minutes during a 20 minute setup wait", async () => {
+    // Adopt's waitRunning polls a box that takes 20 minutes to reach
+    // running after setup. The stuck-job checker kills jobs after 10
+    // minutes of silence, so the wait must emit vps_waiting_ready at most
+    // once a minute for the whole build. The fake clock advances on each
+    // sleep so the 20 minutes pass without waiting.
+    const clock = makeClock();
+    let polls = 0;
+    const client = makeClient({
+      getVirtualMachine: vi.fn().mockImplementation(async () => {
+        polls += 1;
+        if (polls === 1) return { state: "initial", ipv4: [] };
+        if (polls < 21) return { state: "installing", ipv4: [] };
+        return runningVm;
+      })
+    });
+    const beats: number[] = [];
+    const deps = makeDeps(client, {
+      now: clock.now,
+      sleep: clock.sleep,
+      onProgress: (phase) => {
+        if (phase === "vps_waiting_ready") beats.push(clock.now());
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        pollIntervalMs: 60_000,
+        readyTimeoutMs: 25 * 60 * 1000
+      },
+      deps
+    );
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(beats.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < beats.length; i += 1) {
+      expect(beats[i] - beats[i - 1]).toBeLessThanOrEqual(10 * 60 * 1000);
+    }
+  });
+
   it("runs setup first when the box is stuck in `initial`, then recreates when auth fails pre-recreate", async () => {
     const client = makeClient({
       getVirtualMachine: vi
