@@ -2070,6 +2070,90 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites only the Saturday sentence when a weekend sentence states the same hours", async () => {
+    // Round 17 (item 2): "Weekends 9am-5pm" states weekend hours,
+    // not Saturday hours, so it is not a Saturday sentence and a
+    // Saturday confirm rewrites only "Saturday 9am-5pm". On the
+    // parent head the weekend sentence counts as a Saturday
+    // sentence, so the confirm finds two spans and fails.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:saturday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "10am-2pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Weekends 9am-5pm. Saturday 9am-5pm.";
+    harness.state.memoryDoc = "Saturday 10am-2pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "10am-2pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Weekends 9am-5pm. Saturday 10am-2pm.");
+    expect(harness.state.memoryDoc).toBe("Saturday 10am-2pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Weekends 9am-5pm. Saturday 9am-5pm.");
+    expect(identityEdit?.after).toBe("Weekends 9am-5pm. Saturday 10am-2pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the Monday sentence when a weekday sentence states the same hours", async () => {
+    // Round 17 (item 2): "Weekdays 9am-5pm" states weekday hours,
+    // not Monday hours, so a Monday confirm rewrites only
+    // "Monday 9am-5pm".
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:monday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "10am-2pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Weekdays 9am-5pm. Monday 9am-5pm.";
+    harness.state.memoryDoc = "Monday 10am-2pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "10am-2pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Weekdays 9am-5pm. Monday 10am-2pm.");
+    expect(harness.state.memoryDoc).toBe("Monday 10am-2pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Weekdays 9am-5pm. Monday 9am-5pm.");
+    expect(identityEdit?.after).toBe("Weekdays 9am-5pm. Monday 10am-2pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites only the day segment across a semicolon", async () => {
     // Follow-up (lk7a, nJEx, nJ9z): same two-days-one-sentence shape,
     // joined by a semicolon instead of a comma. Only the weekday

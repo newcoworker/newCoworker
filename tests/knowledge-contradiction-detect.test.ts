@@ -322,7 +322,49 @@ describe("knowledge-contradiction detect", () => {
       source("Monday through Saturday 10am-2pm.", "soul.md")
     ]);
     expect(span).toHaveLength(1);
-    expect(span[0]?.factKey).toBe("hours:monday+saturday");
+    expect(span[0]?.factKey).toBe("hours:monday+tuesday+wednesday+thursday+friday+saturday");
+  });
+
+  it("does not false-conflict a two-day set with an expanded day range", () => {
+    // Round 17 (item 1): "Monday through Saturday" used to key
+    // monday+saturday, so it false-conflicted with a Monday-and-
+    // Saturday sentence. The range now expands to every day in it,
+    // so the two keys differ and there is no conflict.
+    expect(
+      detectConflicts([
+        source("Monday and Saturday 9am-5pm."),
+        source("Monday through Saturday 10am-2pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    // Detection groups by exact key, so a single day inside a range
+    // is not flagged either: Wednesday vs Tue-Thu is a missed
+    // conflict under the existing overlap semantics, but at minimum
+    // the range must not collide with an unrelated two-day set.
+    expect(
+      detectConflicts([
+        source("Wednesday 9am-5pm."),
+        source("Tuesday through Thursday 10am-2pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("emits no conflict for an ambiguous range", () => {
+    // Round 17 (item 3): an ambiguous range gets a key no confirm
+    // can resolve, so detection skips it and no conflict is raised,
+    // even when both sides state the same ambiguous shape with
+    // different hours.
+    expect(
+      detectConflicts([
+        source("Weekdays, 9am-5pm, Saturday."),
+        source("Weekdays, 10am-2pm, Saturday.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Open Monday, 9am-5pm, Sat."),
+        source("Open Monday, 10am-2pm, Sat.", "soul.md")
+      ])
+    ).toHaveLength(0);
   });
 
   it("does not flag a range against an amount inside it (KYP $25-$30/day vs $30/day)", () => {
