@@ -371,7 +371,11 @@ export async function adoptVpsForBusiness(
 
     // 5. Wait for the box's own PIS run to finish before handing the host to
     //    the orchestrator's SSH bootstrap (apt lock contention otherwise).
+    //    Heartbeat at most once a minute, like waitRunning: a 25 minute
+    //    quiescence wait with no progress would let the stuck-job checker
+    //    claim the job and start a second run.
     const quiescenceDeadline = now() + 25 * 60 * 1000;
+    let lastQuiescenceProgressAt = now();
     for (;;) {
       if (await pisQuiescentProbe(publicIp, privateKeyPem)) break;
       if (now() > quiescenceDeadline) {
@@ -379,6 +383,14 @@ export async function adoptVpsForBusiness(
           virtualMachineId: vmId
         });
         break;
+      }
+      const nowMs = now();
+      if (nowMs - lastQuiescenceProgressAt >= 60_000) {
+        lastQuiescenceProgressAt = nowMs;
+        onProgress?.("vps_waiting_ready", {
+          virtualMachineId: vmId,
+          phase: "quiescence"
+        });
       }
       await sleep(15_000);
     }
