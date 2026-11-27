@@ -42,7 +42,7 @@ const AUTHORIZE_ERROR_ALLOWLIST = new Set([
  * pass through; anything else is clamped to 64 chars of lowercase [a-z_],
  * or dropped when nothing survives the clamp.
  */
-export function normalizeAuthorizeError(value: string | undefined): string | undefined {
+function normalizeAuthorizeError(value: string | undefined): string | undefined {
   if (!value) return undefined;
   if (AUTHORIZE_ERROR_ALLOWLIST.has(value)) return value;
   const clamped = value.toLowerCase().replace(/[^a-z_]/g, "").slice(0, 64);

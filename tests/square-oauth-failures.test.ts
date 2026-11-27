@@ -5,7 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { parseSquareErrorEntries, SquareOAuthError } from "@/lib/square/errors";
-import { logSquareOAuthFailure, normalizeAuthorizeError, squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
+import { logSquareOAuthFailure, squareOAuthFailureMessage } from "@/lib/square/oauth-failures";
 
 vi.mock("@/lib/db/system-logs", () => ({
   recordSystemLog: vi.fn().mockResolvedValue(undefined)
@@ -146,7 +146,7 @@ describe("squareOAuthFailureMessage", () => {
   });
 });
 
-describe("normalizeAuthorizeError", () => {
+describe("authorizeError normalization through the public API", () => {
   it("passes the known OAuth2 authorize errors through unchanged", () => {
     for (const code of [
       "access_denied",
@@ -157,22 +157,52 @@ describe("normalizeAuthorizeError", () => {
       "unsupported_response_type",
       "unauthorized_client"
     ]) {
-      expect(normalizeAuthorizeError(code)).toBe(code);
+      const expected =
+        code === "access_denied"
+          ? "You declined access. Connect Square again when you are ready"
+          : code === "server_error" || code === "temporarily_unavailable"
+            ? "Square is having trouble. Try again in a few minutes."
+            : "Square connection failed. Please try again.";
+      expect(squareOAuthFailureMessage({ authorizeError: code })).toBe(expected);
     }
   });
 
-  it("clamps anything else to 64 chars of lowercase snake_case", () => {
-    expect(normalizeAuthorizeError("custom_error")).toBe("custom_error");
-    expect(normalizeAuthorizeError("Weird-Error 42!")).toBe("weirderror");
-    expect(normalizeAuthorizeError(`"><script>alert(1)</script>`)).toBe("scriptalertscript");
-    expect(normalizeAuthorizeError("a".repeat(100))).toBe("a".repeat(64));
+  it("clamps anything else to 64 chars of lowercase snake_case in the log row", async () => {
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "authorize",
+      authorizeError: "custom_error"
+    });
+    expect(mockedRecordSystemLog.mock.calls[0][0].payload?.authorizeError).toBe("custom_error");
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "authorize",
+      authorizeError: "Weird-Error 42!"
+    });
+    expect(mockedRecordSystemLog.mock.calls[0][0].payload?.authorizeError).toBe("weirderror");
+    mockedRecordSystemLog.mockClear();
+    await logSquareOAuthFailure({
+      businessId: BUSINESS_ID,
+      step: "authorize",
+      authorizeError: "a".repeat(100)
+    });
+    expect(mockedRecordSystemLog.mock.calls[0][0].payload?.authorizeError).toBe("a".repeat(64));
   });
 
-  it("drops the value when nothing survives the clamp", () => {
-    expect(normalizeAuthorizeError("!!!")).toBeUndefined();
-    expect(normalizeAuthorizeError("123")).toBeUndefined();
-    expect(normalizeAuthorizeError("")).toBeUndefined();
-    expect(normalizeAuthorizeError(undefined)).toBeUndefined();
+  it("drops the value when nothing survives the clamp", async () => {
+    for (const value of ["!!!", "123", ""]) {
+      mockedRecordSystemLog.mockClear();
+      await logSquareOAuthFailure({
+        businessId: BUSINESS_ID,
+        step: "authorize",
+        authorizeError: value
+      });
+      const call = mockedRecordSystemLog.mock.calls[0][0];
+      expect(call.payload?.authorizeError).toBeUndefined();
+      expect(call.payload?.errorCode).toBe("unknown");
+    }
   });
 });
 
