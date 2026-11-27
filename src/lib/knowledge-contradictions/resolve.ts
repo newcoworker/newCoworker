@@ -643,12 +643,23 @@ async function rewriteIdentityLocation(
   }
   const records: ConflictEditRecord[] = [];
   for (const plan of planned) {
-    const result = await deps.updateKnowledge(businessId, {
-      mode: "replace",
-      sectionIndex: plan.index,
-      content: plan.after,
-      confirmRemoval: true
-    });
+    let result: Awaited<ReturnType<typeof updateBusinessKnowledgeCore>>;
+    try {
+      result = await deps.updateKnowledge(businessId, {
+        mode: "replace",
+        sectionIndex: plan.index,
+        content: plan.after,
+        confirmRemoval: true
+      });
+    } catch (error) {
+      // Round 12 (rvLF): a throw while writing a later section must
+      // not discard the sections already written: return the records
+      // so far with a failed record appended, so the rollback can put
+      // the written sections back.
+      const message = error instanceof Error ? error.message : String(error);
+      records.push(failedEdit(location, `The knowledge save could not be written: ${message}.`));
+      return records;
+    }
     if (!result.ok) {
       records.push(
         failedEdit(location, `The knowledge save refused the edit: ${result.message}`)

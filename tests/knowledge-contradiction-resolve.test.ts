@@ -2739,6 +2739,58 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("rolls back the first section when a later section's save throws, and leaves the conflict open", async () => {
+    // Round 12 (rvLF, not in the brief: a new lupe finding on the
+    // round-12 head): rewriteIdentityLocation writes each target
+    // section in turn. A throw from a later section's save discarded
+    // the records of the sections already written, so the rollback
+    // never reverted them and identity.md was left partly rewritten.
+    // On the parent head the first section stays rewritten.
+    const harness = makeHarness();
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $100/week.\n## Notes\nOur weekly rate is $100/week.";
+    const updateKnowledge = harness.deps.updateKnowledge;
+    const original = updateKnowledge.getMockImplementation();
+    updateKnowledge
+      .mockImplementationOnce(async (biz, args) => original!(biz, args))
+      .mockRejectedValueOnce(new Error("knowledge write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe(
+      "## Pricing\nOur weekly rate is $100/week.\n## Notes\nOur weekly rate is $100/week."
+    );
+    const identityEdits = result.edits.filter((edit) => edit.ref.kind === "identity");
+    expect(identityEdits.some((edit) => edit.status === "rewritten")).toBe(true);
+    const failed = identityEdits.find((edit) => edit.status === "failed");
+    expect(failed?.reason).toContain("knowledge write failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+  });
+
+  it("rolls back the first section when a later section's save throws a non-Error, and leaves the conflict open", async () => {
+    // Round 12 (rvLF): the same section-throw path with a bare
+    // string instead of an Error: the thrown text still becomes the
+    // failed record's reason. On the parent head the first section
+    // stays rewritten.
+    const harness = makeHarness();
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $100/week.\n## Notes\nOur weekly rate is $100/week.";
+    const updateKnowledge = harness.deps.updateKnowledge;
+    const original = updateKnowledge.getMockImplementation();
+    updateKnowledge
+      .mockImplementationOnce(async (biz, args) => original!(biz, args))
+      .mockRejectedValueOnce("knowledge write failed");
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe(
+      "## Pricing\nOur weekly rate is $100/week.\n## Notes\nOur weekly rate is $100/week."
+    );
+    const failed = result.edits.find(
+      (edit) => edit.ref.kind === "identity" && edit.status === "failed"
+    );
+    expect(failed?.reason).toContain("knowledge write failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+  });
+
   it("records a failed rollback edit when the first spot's revert throws, and still releases the claim", async () => {
     // Round 12 (item 2): the second location's save throws, so the
     // first location's rewrite rolls back; the revert itself throws,
