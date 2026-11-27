@@ -1513,7 +1513,47 @@ function hasRedirectWidener(cleaned: string): boolean {
   return /\b(ever|any( other)? day|anytime|at all|forever|again|nunca mas|jamas mas|para siempre|ni hasta|ni nunca|ni jamas|nunca|jamas|never)\b/.test(withoutLeadingNegator);
 }
 
-function hasRedirect(cleaned: string): boolean {
+/**
+ * True when "send me" (or "keep sending", "sigue mandandome",
+ * "mandame") fires a redirect in this clause. A "send me" that asks
+ * for nothing is a refusal, not a redirect: "send me nothing",
+ * "send me anything", "send me no more", "send me nada". So is one
+ * that sits after a negator in the same clause: "please dont ever
+ * send me anything again". The negator check runs per clause (split
+ * on the raw text, like the another-agent rule) so a negator in an
+ * earlier clause ("Dont text me, send me listings") still lets the
+ * later clause redirect. Without raw text the whole input is one
+ * clause. The immediately-before negator ("do not send me") stays in
+ * the cue pattern itself.
+ */
+const SEND_ME_NOTHING_AFTER = /^(nothing|anything|no more|nada)\b/;
+const SEND_ME_CLAUSE_NEGATOR = /\b(not|dont|never|no)\b/;
+
+function hasSendMeRedirect(cleaned: string, raw?: string): boolean {
+  const clauses =
+    raw === undefined
+      ? [cleaned]
+      : raw
+          .split(ANOTHER_AGENT_CLAUSE_SPLIT)
+          .map((clause) => cleanCadenceText(clause))
+          .filter((clause) => clause.length > 0);
+  for (const clause of clauses) {
+    for (const match of clause.matchAll(
+      /(?<!\b(?:do not|dont|never|no)\s)(?:keep sending|send me|sigue mandandome|mandame)\b/g
+    )) {
+      const cue = match[0];
+      const at = match.index ?? 0;
+      if (cue === "send me") {
+        if (SEND_ME_NOTHING_AFTER.test(clause.slice(at + cue.length).trimStart())) continue;
+        if (SEND_ME_CLAUSE_NEGATOR.test(clause.slice(0, at))) continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasRedirect(cleaned: string, raw?: string): boolean {
   const padded = ` ${cleaned} `;
   // The refused set is shared by the weekday / today checks and the
   // final requested-channel check below. A permanent word makes the
@@ -1553,8 +1593,10 @@ function hasRedirect(cleaned: string): boolean {
   // "vamos con otro agente, pero sigue mandandome casas" pause the
   // series instead of ending it. A negated request ("do not send me
   // any more texts") is a refusal, not a redirect, so a negator just
-  // before the request blocks this branch.
-  if (/(?<!\b(?:do not|dont|never|no)\s)(?:keep sending|send me|sigue mandandome|mandame)\b/.test(cleaned)) return true;
+  // before the request blocks this branch. A "send me" that asks for
+  // nothing, or that sits after a negator in its clause, is a refusal
+  // too (see hasSendMeRedirect).
+  if (hasSendMeRedirect(cleaned, raw)) return true;
   if (!hasWidener && padded.includes(" tan tarde ")) return true;
   if (!hasWidener && hasClockTimeRedirect(cleaned, /\bantes de la[s]? \d+\b/g)) return true;
   if (!hasWidener && hasClockTimeRedirect(cleaned, /\bdespues de la[s]? \d+\b/g)) return true;
@@ -1576,7 +1618,8 @@ function hasRedirect(cleaned: string): boolean {
     const stopAsk = /\b(i want you to stop|left alone|want out|nothing)\b/.test(afterAbout);
     if (!stopAsk) {
       const positive = afterAbout.replace(/\b(not|no) interested in\b/g, "");
-      if (/\b(i want|send me|show me|interested in)\b/.test(positive)) return true;
+      if (/\b(i want|show me|interested in)\b/.test(positive)) return true;
+      if (hasSendMeRedirect(positive)) return true;
     }
   }
   // "until" is the English "hasta": the same widener gates it, so a
@@ -1957,7 +2000,7 @@ function hasOptOut(cleaned: string, raw: string): boolean {
   // never cancels it.
   if (hasAnotherAgentOptOut(raw)) return true;
   if (!hasHardOptOut(cleaned, raw)) return false;
-  if (hasRedirect(cleaned)) return false;
+  if (hasRedirect(cleaned, raw)) return false;
   return true;
 }
 
@@ -2109,7 +2152,16 @@ function findRefusal(body: string): { phrase: string; rest: string } | null {
     }
     // "unsubscribe" counts only bare or as "unsubscribe me".
     if (phrase === "unsubscribe" && rest.startsWith("from ")) continue;
-    if (REFUSAL_CONTINUATIONS.some((word) => rest.includes(word))) continue;
+    // Continuations match whole words only: "how" inside "showings"
+    // and "what" inside "somewhat" are not continuations, so the
+    // refusal stands. A real whole-word "how" still continues.
+    if (
+      REFUSAL_CONTINUATIONS.some((word) =>
+        new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(rest)
+      )
+    ) {
+      continue;
+    }
     return { phrase, rest };
   }
   return null;
