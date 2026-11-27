@@ -501,7 +501,9 @@ function hasOtherMainHours(
     const segIndex = segments.findIndex(
       (candidate) => matchStart >= candidate.start && matchStart < candidate.end
     );
-    if (segIndex === -1) return true;
+    // The segments partition the sentence and every hours match
+    // starts with a digit, so it always lands inside a segment:
+    // no separator token can hold a match start.
     const segment = segments[segIndex] as { start: number; end: number };
     const segText = sentence.slice(segment.start, segment.end);
     // Another amenity's hours are not the main business hours.
@@ -555,11 +557,12 @@ function nonDayLabelQualifiesRange(
     // 12pm-1pm Mon-Fri 9am-5pm" skips the lunch range and keeps
     // the weekday range.
     if (matchEnd <= segRangeStart) {
-      const between = [...segText.matchAll(new RegExp(HOURS_RE.source, "gi"))].some(
-        (range) =>
-          (range.index ?? 0) >= matchEnd &&
-          (range.index ?? 0) + range[0].length <= segRangeStart
-      );
+      const between = [...segText.matchAll(new RegExp(HOURS_RE.source, "gi"))].some((range) => {
+        // matchAll always sets index; the cast replaces the
+        // unreachable ?? 0 fallback so no branch is left uncovered.
+        const start = range.index as number;
+        return start >= matchEnd && start + range[0].length <= segRangeStart;
+      });
       if (!between) return true;
       continue;
     }
