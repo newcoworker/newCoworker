@@ -638,6 +638,17 @@ describe("nurture contact row preference", () => {
     ];
     expect(orderNurtureContactRows(rows, null).map((r) => r.id)).toEqual(["a", "b"]);
   });
+
+  it("orders string ids both ways, not just larger first", () => {
+    // Round 18, item 2: the string-id comparison needs the smaller-first
+    // path too, or its -1 branch stays uncovered.
+    const rows = [
+      { id: "c", customer_e164: "+15550003333" },
+      { id: "a", customer_e164: "+15550001111" },
+      { id: "b", customer_e164: "+15550002222" }
+    ];
+    expect(orderNurtureContactRows(rows, null).map((r) => r.id)).toEqual(["a", "b", "c"]);
+  });
 });
 
 describe("nurture pause on reply", () => {

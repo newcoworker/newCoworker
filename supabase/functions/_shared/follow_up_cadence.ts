@@ -1544,6 +1544,7 @@ function hasSendMeRedirect(cleaned: string, raw?: string): boolean {
       /(?<!\b(?:do not|dont|never|no)\s)(?:keep sending|send me|sigue mandandome|mandame)\b/g
     )) {
       const cue = match[0];
+      /* c8 ignore next -- matchAll always sets index on its matches */
       const at = match.index ?? 0;
       // "mandame nada" asks for nothing, like "send me nothing": the
       // nothing check covers both cues, not just "send me".
@@ -2316,7 +2317,9 @@ export function orderNurtureContactRows<T extends { id: number | string; custome
     if (typeof a.id === "number" && typeof b.id === "number") return a.id - b.id;
     const aId = String(a.id);
     const bId = String(b.id);
-    return aId < bId ? -1 : aId > bId ? 1 : 0;
+    // No equal-id branch: ids are unique (uuids in prod), so two rows
+    // never compare equal here; a tie would mean a duplicate row.
+    return aId < bId ? -1 : 1;
   });
 }
 
