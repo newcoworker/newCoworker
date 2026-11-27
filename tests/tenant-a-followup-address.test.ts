@@ -1056,6 +1056,42 @@ describe("combined round: identity resolution and per-lead prior-run query", () 
     expect(calls.some((c) => c.includes("eq:customer_e164,email:lead@example.com"))).toBe(true);
   });
 
+  it("an email-keyed contact row never fills the phone (lrPY)", async () => {
+    // Bugbot lrPY: fillIdentityFromContactRow ran phoneKey on
+    // customer_e164 without checking isEmailContactKey, so an email key
+    // whose address holds 10+ digits was treated as that phone and
+    // inherit could attach another lead's street.
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactById: {
+        customer_e164: "email:lead5551234567@example.com",
+        email: "lead5551234567@example.com"
+      },
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual({
+      phone10: "",
+      phoneE164: "",
+      email: "lead5551234567@example.com"
+    });
+  });
+
+  it("a contact row with a non-E.164 phone fills phone10 without an E.164 form", async () => {
+    // Covers the normalizeE164-miss arm inside fillIdentityFromContactRow.
+    const calls: string[] = [];
+    const client = fakeSupabase({
+      contactById: { customer_e164: "4420712345678" },
+      calls
+    });
+    const identity = await resolveLeadIdentityForInherit(client as never, "business-id", {
+      __lead_contact_id: "contact-row-id"
+    });
+    expect(identity).toEqual({ phone10: "0712345678", phoneE164: "", email: "" });
+  });
+
   it("an email lookup that returns no data falls back to the raw contact email", async () => {
     const calls: string[] = [];
     const client = fakeSupabase({ contactByPhone: null, contactsByEmail: null, calls });

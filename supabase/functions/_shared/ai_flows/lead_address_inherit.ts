@@ -83,13 +83,17 @@ function isContactEventTrigger(trigger: Record<string, unknown> | null | undefin
   return CONTACT_EVENT_CHANNELS.has(channel);
 }
 
-/** Fill the blanks of an identity from a contacts row (customer_e164 and email). */
+/** Fill the blanks of an identity from a contacts row (customer_e164 and email). An email-keyed customer_e164 is never a phone: its digits would otherwise read as one. */
 function fillIdentityFromContactRow(
   identity: LeadIdentity,
   row: { customer_e164?: unknown; email?: unknown } | null
 ): void {
   if (!row) return;
-  if (!identity.phone10 && typeof row.customer_e164 === "string") {
+  if (
+    !identity.phone10 &&
+    typeof row.customer_e164 === "string" &&
+    !isEmailContactKey(row.customer_e164)
+  ) {
     identity.phone10 = phoneKey(row.customer_e164);
     const rowE164 = normalizeE164(row.customer_e164);
     if (rowE164) identity.phoneE164 = rowE164;
