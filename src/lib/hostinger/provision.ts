@@ -376,7 +376,7 @@ export type ProvisionVpsDeps = {
   /** Override the clock (testing). Defaults to Date.now. */
   now?: () => number;
   /** Progress hook called after each significant step. */
-  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
 };
 
 export type ProvisioningPhase =
@@ -627,15 +627,26 @@ export async function provisionVpsForBusiness(
       // read or a multiple-match must still leave a pending row behind,
       // or the next retry would buy again instead of refusing.
       const pendingEmittedAtMs = now();
-      onProgress?.("purchase_pending", {
-        orderId: order.orderId,
-        hostname,
-        elapsedMs: 0,
-        // The order's start, stamped on every pending emit so the
-        // no-second-purchase refusal and the stale-match cutoff can read
-        // the FIRST pending time back (the poll re-emits every minute).
-        purchaseStartedAt: new Date(purchaseStartedAtMs).toISOString()
-      });
+      // Await the write before polling: the 24 hour no-second-purchase
+      // block lives on this row, and a poll that runs without it leaves a
+      // later failure with no row behind, so the next retry buys again.
+      // Fail closed when the write errors.
+      try {
+        await onProgress?.("purchase_pending", {
+          orderId: order.orderId,
+          hostname,
+          elapsedMs: 0,
+          // The order's start, stamped on every pending emit so the
+          // no-second-purchase refusal and the stale-match cutoff can read
+          // the FIRST pending time back (the poll re-emits every minute).
+          purchaseStartedAt: new Date(purchaseStartedAtMs).toISOString()
+        });
+      } catch (err) {
+        throw new Error(
+          `cannot record the pending Hostinger order for ${input.businessId}: ` +
+            `purchase_pending write failed (${errToMessage(err)}); refusing to poll without the 24 hour block`
+        );
+      }
       // Poll until the VM appears under the hostname we bought it with;
       // the billing subscription id is resolved in step 7 from the VM or
       // a billing-list lookup, as on the completed path. The poll throws
@@ -1114,7 +1125,7 @@ async function waitForPendingOrderVm(args: {
   pollInterval: number;
   timeoutMs: number;
   sleep: (ms: number) => Promise<void>;
-  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
   /**
    * Wall-clock ms of the purchase call. A VM counts only if its created_at
    * is no earlier than this minus 5s of clock-skew slack.
@@ -1210,7 +1221,7 @@ async function waitForVpsReady(
     pollInterval: number;
     readyTimeout: number;
     sleep: (ms: number) => Promise<void>;
-    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
     now?: () => number;
   }
 ): Promise<VirtualMachine> {

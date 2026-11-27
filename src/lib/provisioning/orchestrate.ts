@@ -766,7 +766,13 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
               ...meta
             }
           );
-          void recordProvisioningProgress({
+          // Return the write promise so the caller can await it: the
+          // up-front purchase_pending emit is awaited before polling, and
+          // a failed write must fail closed instead of polling without
+          // the 24 hour block. The warn-catch marks the rejection handled
+          // for the fire-and-forget phases while the awaiter still
+          // observes the failure on the returned promise.
+          const write = recordProvisioningProgress({
             businessId,
             phase,
             percent: waiting ? 14 : completed ? 13 : pending ? 12 : 10,
@@ -784,12 +790,14 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
             // stale-match cutoff can read the order's first pending time
             // back instead of the latest re-emit.
             detail: meta
-          }).catch((err: unknown) => {
+          });
+          write.catch((err: unknown) => {
             logger.warn(`failed to record ${phase}`, {
               businessId,
               error: err instanceof Error ? err.message : String(err)
             });
           });
+          return write;
         }
       }
     );

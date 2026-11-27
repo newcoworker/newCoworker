@@ -629,6 +629,44 @@ describe("provisionVpsForBusiness", () => {
     }
   });
 
+  it("fails closed when the up-front purchase_pending write errors", async () => {
+    // The 24 hour no-second-purchase block lives on the pending row. If
+    // its write fails and the poll runs anyway, a later failure leaves no
+    // row behind and the next retry buys again. Await the write and fail
+    // before polling.
+    const listVirtualMachines = vi.fn().mockResolvedValue([]);
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines
+    });
+    const onProgress = vi.fn(async (phase: string) => {
+      if (phase === "purchase_pending") throw new Error("progress db down");
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress
+        }
+      )
+    ).rejects.toThrow(/purchase_pending write failed/);
+    expect(listVirtualMachines).not.toHaveBeenCalled();
+  });
+
   it("rides out transient list-VMs errors in the pending poll until a VM appears", async () => {
     // A 500 then a network failure (HostingerApiError status 0) must not
     // fail the poll: the order is still settling, so the poll keeps going
