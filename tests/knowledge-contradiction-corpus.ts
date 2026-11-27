@@ -21,18 +21,22 @@ export type CorpusRange = { excerpt: string; key: string; ambiguous: boolean; sk
 
 /**
  * A corpus row is suppressed when the sentence emits no hours fact
- * at all: the conservative rule (round 19) drops a sentence that
- * would bind one key to two values, or the same excerpt to two
- * different day sets. The ranges still record what each range
- * would bind to, so the table test can pin the bindings, but
- * detection emits nothing for the sentence and the property test
- * takes no case for it. A missed conflict is acceptable; a stuck
- * conflict, a self-conflict, or a wrong edit is not.
+ * at all: the conservative rule (round 19, narrowed in round 20)
+ * drops a sentence that would bind one key to two values, or the
+ * same excerpt with no day (or an unclear day) and tied to a day.
+ * Occurrences that each sit inside their own day segment keep their
+ * facts, even when they share an excerpt: the same hours for two
+ * days is an ordinary sentence, not a stuck shape. The ranges still
+ * record what each range would bind to, so the table test can pin
+ * the bindings, but detection emits nothing for the sentence and
+ * the property test takes no case for it. A missed conflict is
+ * acceptable; a stuck conflict, a self-conflict, or a wrong edit
+ * is not.
  */
 export type CorpusRow = { sentence: string; ranges: CorpusRange[]; suppressed?: boolean };
 
 /**
- * Every hours phrasing from rounds 12 to 19, plus the round 16
+ * Every hours phrasing from rounds 12 to 20, plus the round 16
  * extras: each range's detection key, and whether its binding is
  * ambiguous (so the rewrite classifier must fail it instead of
  * counting it). A multi-day set keys to the sorted days joined by
@@ -466,5 +470,110 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "8am-6pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "8am-2pm", key: "hours:friday", ambiguous: false }
     ]
+  },
+  // Round 20 (item 1): the narrowed suppression. Two days sharing
+  // the same hours is an ordinary sentence: each occurrence sits
+  // inside its own day segment and keeps its fact. Round 19
+  // dropped all of these, because the same excerpt bound to two
+  // day sets; the sentence is suppressed only when the excerpt
+  // also appears with no day, or an unclear day.
+  {
+    sentence: "Mon-Fri 9am-5pm, Sat 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Monday-Friday 8am-5pm, Saturday 8am-5pm",
+    ranges: [
+      { excerpt: "8am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-5pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Weekdays 8am-6pm, weekends 8am-6pm",
+    ranges: [
+      { excerpt: "8am-6pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-6pm", key: "hours:weekend", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Weekdays 9am-5pm and Saturdays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open Mon-Sat 9am-5pm, Sun 9am-5pm",
+    ranges: [
+      {
+        excerpt: "9am-5pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: false
+      },
+      { excerpt: "9am-5pm", key: "hours:sunday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Sundays 11am-3pm, Saturdays 11am-3pm",
+    ranges: [
+      { excerpt: "11am-3pm", key: "hours:sunday", ambiguous: false },
+      { excerpt: "11am-3pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon 9am-5pm, Tue 9am-5pm, Wed 9am-5pm, Thu 9am-5pm, Fri 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:tuesday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:wednesday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:thursday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:friday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon-Thu 9am-5pm, Fri 9am-5pm, Sat 10am-2pm",
+    ranges: [
+      {
+        excerpt: "9am-5pm",
+        key: "hours:monday+tuesday+wednesday+thursday",
+        ambiguous: false
+      },
+      { excerpt: "9am-5pm", key: "hours:friday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 20 (item 2): a segment naming something other than a
+  // day ("holidays", "lunch", "dinner", "by appointment") states
+  // no day's hours: only that range is skipped, and it never
+  // inherits a neighbouring day. The weekday and Saturday facts
+  // are kept. The r10 resolve test still passes with the same
+  // expected output: the weekday confirm leaves the holidays
+  // range alone.
+  {
+    sentence: "Mon-Fri 9am-5pm, Sat 10am-2pm, holidays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 20 (item 4): "|" is a segment separator like ";", so a
+  // pipe-separated list never binds one range to every day in the
+  // sentence. A day after a pipe does not bind a day-less range
+  // before it, just as after a semicolon.
+  {
+    sentence: "Mon: 9am-5pm | Tue: 9am-5pm | Sat: 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:tuesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm | Mon-Fri",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
   }
 ];
