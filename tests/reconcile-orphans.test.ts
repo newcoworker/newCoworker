@@ -146,6 +146,137 @@ describe("reconcileOrphanedPurchases", () => {
     expect(await reconcileOrphanedPurchases(args)).toEqual([]);
   });
 
+  it("hostnameOnly with expectedPlan pools an unbuilt box wearing Hostinger's default hostname (KYP)", async () => {
+    // KYP, Nov 27 2026: the payment_initiated order created VM 2206540
+    // with Hostinger's default hostname and no setup, so the hostnameOnly
+    // lookup (signatures 1 and 2) could never see it and the sweep burned
+    // 25 minutes. With the expected plan and the order-start floor, an
+    // unbuilt default-hostname box IS this order's box: created after the
+    // order, right size, never set up, absent from inventory.
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-kyp" })
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result).toEqual([
+      {
+        vmId: 2206540,
+        plan: "kvm2",
+        hostingerBillingSubscriptionId: "hsub-kyp",
+        createdAtMs: NOW - 5 * 60 * 1000
+      }
+    ]);
+    expect(args.release).toHaveBeenCalledWith(
+      expect.objectContaining({ vmId: 2206540, plan: "kvm2" })
+    );
+  });
+
+  it("hostnameOnly with expectedPlan skips an unbuilt box of the wrong size", async () => {
+    // Same unbuilt default-hostname shape, but KVM 4 against an expected
+    // kvm2: another business's order, not this one.
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, plan: "KVM 4", subscription_id: "hsub-other" })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+    expect(args.release).not.toHaveBeenCalled();
+  });
+
+  it("hostnameOnly with expectedPlan skips an unbuilt box created before the order", async () => {
+    // Created before the order-start floor: a leftover, not this order's VM.
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 1 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-old" })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+    expect(args.release).not.toHaveBeenCalled();
+  });
+
+  it("hostnameOnly throws instead of guessing when two unbuilt boxes match", async () => {
+    // Two concurrent same-plan purchases leave two unbuilt
+    // default-hostname boxes in the window. Pooling either would risk
+    // adopting the other business's box, so fail closed before any
+    // pooling side effect (no auto-renew disable, no pool row).
+    const disableAutoRenew = vi.fn();
+    const release = vi.fn();
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-a" }),
+        vm({ id: 2206541, subscription_id: "hsub-b" })
+      ]),
+      disableAutoRenew,
+      release
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(
+      /refusing to guess which VM/
+    );
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+  });
+
+  it("hostnameOnly throws when a set-up box and an unbuilt box both match the order window", async () => {
+    // One box wearing our hostname (setup ran) plus one unbuilt
+    // default-hostname box, both the right plan and created after the
+    // order started: two plausible boxes for one order, so fail closed.
+    const release = vi.fn();
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 2206540,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-setup"
+        }),
+        vm({ id: 2206541, subscription_id: "hsub-unbuilt" })
+      ]),
+      release
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(
+      /refusing to guess which VM/
+    );
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("hostnameOnly with expectedPlan still pools a lone set-up box wearing our hostname", async () => {
+    // The ambiguity guard must not false-positive when there is exactly
+    // one candidate: a single set-up box is adopted as today.
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 2206540,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-setup"
+        })
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([2206540]);
+  });
+
   it("hostnameOnly skips a box wearing our hostname in a non-live state", async () => {
     // Signature 2 needs a live state as well as our hostname: a box
     // wearing the purchase hostname but already in error is not this

@@ -1232,7 +1232,7 @@ export async function orchestrateProvisioning(
      * calls it with no args.
      */
     orphanReconciler?:
-      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
       | null;
     /**
      * Hostinger paid-through lookup used to stamp `vps_inventory.expires_at`
@@ -1957,7 +1957,7 @@ async function acquireVps(args: {
   vpsProvisioner: VpsProvisioner;
   /** Orphan reconciler for fail-but-charge purchases. Null disables. */
   reconcileOrphans:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null;
   /**
    * Hostinger paid-through lookup for the box we just bought, stamped onto
@@ -2156,7 +2156,11 @@ async function acquireVps(args: {
           try {
             freshOrphans = await args.reconcileOrphans({
               maxAgeMs: now() - updatedAtMs + 60_000,
-              hostnameOnly: true
+              hostnameOnly: true,
+              // KYP: attribute an unbuilt default-hostname box to this
+              // order by plan + order-start floor, or it stays invisible.
+              expectedPlan: vpsSize,
+              minCreatedAtMs: updatedAtMs - 5_000
             });
           } catch (err) {
             console.warn(
@@ -2209,7 +2213,11 @@ async function acquireVps(args: {
         try {
           staleOrphans = await args.reconcileOrphans({
             maxAgeMs: now() - updatedAtMs + 60_000,
-            hostnameOnly: true
+            hostnameOnly: true,
+            // KYP: attribute an unbuilt default-hostname box to this
+            // order by plan + order-start floor, or it stays invisible.
+            expectedPlan: vpsSize,
+            minCreatedAtMs: updatedAtMs - 5_000
           });
         } catch (err) {
           throw new Error(
@@ -2573,7 +2581,7 @@ async function runOrchestrator(
   // same Hostinger client; only ever invoked when the purchase endpoint
   // throws, so the default costs nothing on the happy path.
   let orphanReconciler:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null = null;
   if (deps?.orphanReconciler !== undefined) {
     orphanReconciler = deps.orphanReconciler;
@@ -2588,7 +2596,9 @@ async function runOrchestrator(
         disableAutoRenew: (id) => hostinger.disableBillingAutoRenewal(id),
         release: releaseVpsToPool,
         maxAgeMs: opts?.maxAgeMs,
-        hostnameOnly: opts?.hostnameOnly
+        hostnameOnly: opts?.hostnameOnly,
+        expectedPlan: opts?.expectedPlan,
+        minCreatedAtMs: opts?.minCreatedAtMs
       });
     /* c8 ignore stop */
   }
