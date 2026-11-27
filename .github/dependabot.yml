@@ -68,6 +68,14 @@ updates:
           - "vitest"
           - "@vitest/*"
           - "postal-mime"
+          # stripe is held out of the group on purpose (Brian, Nov 26 2026):
+          # stripe-node pins a new API version per minor, and the repo pins
+          # STRIPE_API_VERSION in lockstep, so a grouped stripe bump fails
+          # Typecheck and Quality Checks until the upgrade PR lands (#2341).
+          # Excluded bumps arrive as their own PR, which stays red until the
+          # upgrade lands, while the group goes green without it. Do NOT fold
+          # stripe back in without the upgrade PR.
+          - "stripe"
     ignore:
       # @napi-rs/wasm-runtime 1.2.0 peers @emnapi/core@^2.0.0-alpha.3 while
       # root optionalDependencies still pin @emnapi/core to the 1.x line, so
