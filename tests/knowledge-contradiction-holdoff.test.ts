@@ -371,6 +371,51 @@ describe("knowledge-contradiction holdoff", () => {
     ).toBe("Mon-Fri [unconfirmed], Sat [unconfirmed].");
   });
 
+  it("redacts a disputed value in a multi-day sentence that states the day's hours", async () => {
+    // Round 18 (item 3, Bugbot wgMe): a disputed weekday value in
+    // a "Monday through Saturday" sentence is not redacted today,
+    // so the chat tool can quote weekday hours that are under
+    // dispute. Redaction hides on overlap: the bound days touch
+    // the target set, so the occurrence states that day's hours
+    // and is disputed for it. A sentence bound to days that never
+    // touch the target stays quotable.
+    const weekday = row({
+      fact_key: "hours:weekday",
+      fact_label: "weekday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Monday through Saturday 9am-5pm.", [weekday])).toBe(
+      "Monday through Saturday [unconfirmed]."
+    );
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Weekends 9am-5pm.", [saturday])).toBe("Weekends [unconfirmed].");
+    expect(redactContestedValues("Saturday 9am-5pm.", [weekday])).toBe("Saturday 9am-5pm.");
+  });
+
   it("formats the block for every open conflict, or null when none", () => {
     const note = formatHoldOffNote([row(), row({ id: "conflict-2", fact_key: "hours", fact_label: "business hours", kind: "hours" })]);
     expect(note).toContain("UNCONFIRMED FACTS");

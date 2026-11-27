@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
 import { detectConflicts, spanHash } from "@/lib/knowledge-contradictions/detect";
+import {
+  dayQualifiedExcerptOffsets,
+  daySegmentOccurrenceKinds,
+  extractFacts,
+  plainHoursOccurrences
+} from "@/lib/knowledge-contradictions/extract";
+import { DAY_BINDING_CORPUS, daysForKey } from "./knowledge-contradiction-corpus";
 import type { MemoryFactRow } from "@/lib/memory/graph-db";
 import {
   replaceIdentitySection,
@@ -3825,5 +3832,119 @@ describe("knowledge-contradiction resolve", () => {
     expect(undone.edits).toHaveLength(1);
     expect(undone.edits[0]?.status).toBe("skipped");
     expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("resolves every hours fact in the corpus end to end", async () => {
+    // Round 18: the property that stops the round-by-round churn.
+    // For every hours fact detection emits from a corpus sentence,
+    // build a memory source that states the fact's hours as 6am-7am
+    // and drive the pair through the real resolveConflict harness:
+    // exactly one conflict is detected for the key, the confirm
+    // returns ok, and identity ends up exactly equal to memory.
+    // Redaction must cover every occurrence whose bound days overlap
+    // the key, and neither source may conflict with itself. The
+    // memory changes every occurrence the confirm rewrites for that
+    // key: the occurrences that classify as counts for it (a
+    // day-less occurrence counts for every day, so confirming a day
+    // rewrites it too), or every occurrence of the excerpt for bare
+    // hours. A skipped range emits no fact, so it takes no case.
+    //
+    // Six cases are known-blocked by pinned limitations this round
+    // does not change, so they assert detection and redaction only:
+    // the three bare-hours facts whose excerpt is also stated for a
+    // day in the same sentence (the plain-hours path refuses to
+    // rewrite one day's hours as plain hours, round 10 n80x), and
+    // the weekday and Saturday facts of the two sentences where an
+    // ambiguous day-less occurrence sits beside the day's own hours
+    // (the rewrite fails at that spot instead of guessing, round 12).
+    const KNOWN_BLOCKED = new Set([
+      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours",
+      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours:weekday",
+      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours:saturday",
+      "Open 9am-5pm, Mon-Fri 9am-5pm||hours",
+      "Open 9am-5pm, Mon-Fri 9am-5pm||hours:weekday",
+      "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm||hours"
+    ]);
+    const CONFIRMED = "6am-7am";
+    const replaceAt = (text: string, offsets: number[], excerpt: string): string => {
+      let next = text;
+      for (const offset of [...offsets].sort((a, b) => b - a)) {
+        next = next.slice(0, offset) + CONFIRMED + next.slice(offset + excerpt.length);
+      }
+      return next;
+    };
+    for (const { sentence, ranges } of DAY_BINDING_CORPUS) {
+      const groups = new Map<string, { key: string; excerpt: string }>();
+      for (const range of ranges) {
+        if (range.skipped) continue;
+        groups.set(`${range.key}|${range.excerpt}`, { key: range.key, excerpt: range.excerpt });
+      }
+      for (const { key, excerpt } of groups.values()) {
+        const qualifier = key === "hours" ? null : key.slice("hours:".length);
+        const counts =
+          qualifier === null
+            ? plainHoursOccurrences(sentence, excerpt).map((found) => found.index)
+            : daySegmentOccurrenceKinds(sentence, excerpt, qualifier).counts;
+        const memorySentence = replaceAt(sentence, counts, excerpt);
+        const identityDoc = `## Hours\n${sentence}.`;
+        const memoryDoc = `## Hours\n${memorySentence}.`;
+        const identitySource = {
+          source: "identity" as const,
+          location: "identity.md",
+          text: identityDoc,
+          ref: { kind: "identity" } as const
+        };
+        const memorySource = {
+          source: "memory" as const,
+          location: "memory.md",
+          text: memoryDoc,
+          ref: { kind: "memory" } as const
+        };
+        const conflicts = detectConflicts([identitySource, memorySource]);
+        const matching = conflicts.filter((c) => c.factKey === key);
+        expect(matching, `${sentence} / ${key}`).toHaveLength(1);
+        // Neither source conflicts with itself: the memory is uniform
+        // for every key by construction, and the identity is too
+        // unless the row intentionally states two values for one key.
+        expect(detectConflicts([memorySource]), `${sentence} / ${key} memory`).toHaveLength(0);
+        const identityFacts = extractFacts(identitySource);
+        const byKey = new Map<string, Set<string | number>>();
+        for (const fact of identityFacts) {
+          const seen = byKey.get(fact.factKey) ?? new Set<string | number>();
+          seen.add(fact.normalized);
+          byKey.set(fact.factKey, seen);
+        }
+        if (![...byKey.values()].some((values) => values.size > 1)) {
+          expect(detectConflicts([identitySource]), `${sentence} / ${key} identity`).toHaveLength(0);
+        }
+        // Redaction covers every occurrence whose bound days overlap
+        // the key. Bare hours names no day, so there is no qualifier
+        // to redact for.
+        if (qualifier !== null) {
+          const targetDays = daysForKey(key);
+          const offsets = dayQualifiedExcerptOffsets(sentence, excerpt, qualifier);
+          for (const found of plainHoursOccurrences(sentence, excerpt)) {
+            if ([...found.days].some((day) => targetDays.has(day))) {
+              expect(offsets, `${sentence} / ${key} offset ${found.index}`).toContain(found.index);
+            }
+          }
+        }
+        if (KNOWN_BLOCKED.has(`${sentence}||${key}`)) continue;
+        const detected = matching[0] as NonNullable<(typeof matching)[number]>;
+        const conflictRow = {
+          ...kypConflict(),
+          fact_key: detected.factKey,
+          fact_label: detected.factLabel,
+          kind: detected.kind,
+          values: detected.values
+        };
+        const harness = makeHarness({ getConflict: vi.fn(async () => conflictRow) });
+        harness.state.identityDoc = identityDoc;
+        harness.state.memoryDoc = memoryDoc;
+        const result = await resolveConflict(BIZ, "conflict-1", CONFIRMED, ACTOR, harness.deps);
+        expect(result.ok, `${sentence} / ${key}: ${result.message}`).toBe(true);
+        expect(harness.state.identityDoc, `${sentence} / ${key}`).toBe(harness.state.memoryDoc);
+      }
+    }
   });
 });

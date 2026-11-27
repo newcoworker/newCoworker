@@ -524,4 +524,28 @@ describe("knowledge-contradiction detect", () => {
       ["$118/week"]
     ]);
   });
+
+  it("does not flag an excepted or closed day as a conflict with that day's own hours", () => {
+    // Round 18 (item 1): "Open 9am-5pm except Sundays" is plain
+    // hours, not Sunday hours, so it never conflicts with a second
+    // source stating Sunday hours. The same holds for the closed
+    // and "except on" forms, with or without a comma.
+    for (const [first, second] of [
+      ["Open 9am-5pm except Sundays.", "Sundays 10am-2pm."],
+      ["Open 9am-5pm (closed Sundays).", "Sundays 10am-2pm."],
+      ["Open 9am-5pm but closed Sundays.", "Sundays 10am-2pm."],
+      ["We are open 9am-5pm except on Saturdays.", "Saturday 10am-2pm."],
+      ["Open 9am-5pm, closed Sundays.", "Sundays 10am-2pm."],
+      ["Open 9am-5pm, except Sundays.", "Sundays 10am-2pm."]
+    ] as Array<[string, string]>) {
+      expect(detectConflicts([source(first), source(second, "memory.md")])).toHaveLength(0);
+    }
+    // The exception's own hours still conflict when they disagree:
+    // "except Sundays 10am-2pm" states Sunday hours.
+    const own = detectConflicts([
+      source("Open 7am-7pm, except Sundays 10am-2pm."),
+      source("Sundays 11am-3pm.", "memory.md")
+    ]);
+    expect(own.map((c) => c.factKey)).toEqual(["hours:sunday"]);
+  });
 });
