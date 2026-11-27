@@ -107,7 +107,8 @@ const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[] }> = [
       {
         excerpt: "9am-5pm",
         key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
-        ambiguous: true
+        ambiguous: true,
+        skipped: true
       }
     ]
   },
@@ -1320,7 +1321,7 @@ describe("knowledge-contradiction extract", () => {
     });
     expect(daySegmentOccurrenceKinds("Mon-Fri and Sat 9am-5pm", "9am-5pm", "weekday")).toEqual({
       counts: [],
-      bothDays: [13],
+      bothDays: [16],
       ambiguous: []
     });
     expect(daySentenceSpans("Weekends 9am-5pm. Saturday 9am-5pm.", "9am-5pm", "saturday")).toHaveLength(
