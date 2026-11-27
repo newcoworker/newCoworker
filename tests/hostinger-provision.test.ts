@@ -780,6 +780,63 @@ describe("provisionVpsForBusiness", () => {
     ).rejects.toThrow(/still payment_initiated/);
   });
 
+  it("ignores VMs wearing another hostname in the pending poll", async () => {
+    // Coverage for the hostname-mismatch arm of the pending poll filter:
+    // a VM from another tenant's order must never count, even when it is
+    // fresh. The poll waits past it until this order's own VM appears.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            id: 99,
+            state: "running",
+            hostname: "someone-else.newcoworker.com",
+            created_at: new Date().toISOString()
+          }
+        ])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [
+            {
+              id: 42,
+              state: "initial",
+              hostname: purchaseArg.setup.hostname,
+              created_at: new Date().toISOString()
+            }
+          ];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 50
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) },
+        onProgress: vi.fn()
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+  });
+
   it("names an unknown order in the multiple-match refusal when the purchase returned no order id", async () => {
     // Coverage for the orderId fallback in waitForPendingOrderVm: two
     // fresh VMs wearing our hostname with no order id on the purchase

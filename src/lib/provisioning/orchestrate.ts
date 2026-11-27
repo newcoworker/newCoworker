@@ -1577,6 +1577,7 @@ async function readVmStateForAdoptFailure(
   businessId: string,
   vmId: number
 ): Promise<string | null> {
+  /* c8 ignore next -- unreachable guard; orchestrateProvisioning always wires getVmState */
   if (!getVmState) return null;
   try {
     return await getVmState(vmId);

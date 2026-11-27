@@ -4940,6 +4940,36 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
+    it("buys again when the pending row's time is unparsable (the refusal cannot be evaluated)", async () => {
+      // Coverage for the else path of the stale-scan gate: a pending row
+      // whose updatedAt is not a date can neither prove the order is
+      // still settling nor bound the scan, so the scan is skipped and the
+      // purchase proceeds as if the refusal had expired.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: "not-a-date"
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-17b", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+      expect(orphanReconciler).not.toHaveBeenCalled();
+    });
+
     it("refuses to buy when the stale pending order's box cannot be claimed", async () => {
       // NCPO r3 add-on item 1: a stale match whose claim returns null must
       // fail the job, never fall through to a purchase (0 purchases). The
@@ -5387,6 +5417,52 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).not.toHaveBeenCalled();
     });
 
+    it("adopts the first-listed kept box when two have no assigned_at", async () => {
+      // Coverage for both sides of the kept-box sort fallback: with two
+      // undated rows the comparator takes the empty fallback for both
+      // operands, the keys tie, and the stable sort keeps the first-listed
+      // row.
+      const firstRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19y",
+        plan: "kvm1",
+        assigned_at: null
+      };
+      const secondRow = {
+        ...claimedRow,
+        vm_id: 1863857,
+        assigned_business_id: "biz-pool-19y",
+        plan: "kvm1",
+        assigned_at: null
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockImplementation((vmId: number) =>
+          Promise.resolve(vmId === 1863856 ? firstRow : secondRow)
+        ),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19y", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([firstRow, secondRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19y");
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
     it("refuses to buy when the kept box adopt returns null", async () => {
       // Coverage for the kept-box adopt-null throw: the kept box was found
       // and claimed, but the adopt failed on a box that already reached
@@ -5751,6 +5827,35 @@ describe("provisioning/orchestrate", () => {
       );
       // Only ONE purchase attempt, the whole point is not buying twice.
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows the still-building error when the recovery adopt times out", async () => {
+      // Coverage for the still-building rethrow in the fail-but-charge
+      // recovery: the purchase charged, the reconciler found the box, but
+      // the adopt's ready wait timed out, so the box is unfinished. That
+      // clear message must surface, not the original purchase error.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(orphanRow)
+      });
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(new FakePurchaseError());
+      const vpsAdopter = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("adoptVps: VM 1815606 not running after 1500000ms in setup")
+        );
+      const orphanReconciler = vi
+        .fn()
+        .mockResolvedValue([{ vmId: 1815606, plan: "kvm1", createdAtMs: Date.now() }]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-orphan-adopt", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+      expect(pool.retire).not.toHaveBeenCalled();
     });
 
     it("rethrows the original purchase error when the reconciler finds nothing", async () => {
