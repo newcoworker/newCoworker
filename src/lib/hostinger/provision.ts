@@ -40,10 +40,19 @@ import {
   type PaymentMethod,
   type PostInstallScript,
   type VirtualMachine,
+  type VirtualMachineOrder,
   type VpsPurchaseRequest,
   type VpsSetupRequest
 } from "./client";
 import { generateSshKeypair, type SshKeypair } from "./keypair";
+import {
+  acquirePurchaseLockWithWait,
+  HostingerPurchaseLockYieldError,
+  PURCHASE_LOCK_TTL_MS,
+  PURCHASE_LOCK_WAIT_MS,
+  type HostingerPurchaseLock,
+  type HostingerPurchaseLockHandle
+} from "./purchase-lock";
 import { insertVpsSshKey, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import { resolveVpsSize, type VpsSize } from "@/lib/vps/size";
@@ -75,6 +84,45 @@ export type HostingerBillingTerm = "1m" | "1y" | "2y";
  * an explicit `hostingerTerm` and bypass this default.
  */
 export const DEFAULT_PURCHASE_TERM: HostingerBillingTerm = "1m";
+
+/**
+ * Upper bound on attributing an unbuilt VM to this purchase: a candidate
+ * counts only when created at/before `purchaseStartedAt + 10 min`.
+ *
+ * Hostinger history: the VM appeared 17 to 46s after the POST on all 11
+ * buys we have timed. A same-plan unbuilt box created later belongs to a
+ * later purchase (possibly another business's concurrent one), not this
+ * one, so the poll and the reconciler must not match it. The hostname
+ * match is exempt: the hostname is derived from our business id, so it
+ * is ours by construction whenever it appears. A VM carrying this
+ * order's subscription id is likewise exempt: the identifier is proof,
+ * the clock is not needed.
+ */
+export const PURCHASE_ATTRIBUTION_CEILING_MS = 10 * 60 * 1000;
+
+/**
+ * Another business's purchase that has started but not yet resolved to a
+ * VM: its box could appear as an unbuilt candidate during our poll or
+ * reconcile, so unbuilt attribution is skipped while one is open.
+ */
+export type UnresolvedPurchase = {
+  businessId: string;
+  /** Wall-clock ms the other purchase started (its first purchase_pending). */
+  purchaseStartedAtMs: number;
+};
+
+/**
+ * Read of other businesses' unresolved purchases at a hardware size.
+ * The window bounds the read to purchases whose box could collide with
+ * this attribution; the caller excludes its own business. A failed read
+ * must throw: callers fail closed on it, never guess attribution is safe.
+ */
+export type ListUnresolvedPurchases = (opts: {
+  vpsSize: VpsSize;
+  windowStartMs: number;
+  windowEndMs: number;
+  excludeBusinessId: string;
+}) => Promise<UnresolvedPurchase[]>;
 
 /**
  * Customer contract → the Hostinger term that MATCHES it.
@@ -375,6 +423,26 @@ export type ProvisionVpsDeps = {
   };
   /** Override the clock (testing). Defaults to Date.now. */
   now?: () => number;
+  /**
+   * Account-wide purchase lock. Acquired before the purchase POST and
+   * held until this purchase's VM is identified, so two concurrent
+   * purchases can never attribute the same fresh box. When absent the
+   * provisioner logs a warning and proceeds under the guard + ceiling
+   * alone: the production store needs a migration (a lock table with an
+   * atomic claim RPC), which needs Brian's own OK, so it is not wired
+   * yet. Tests inject a fake.
+   */
+  purchaseLock?: HostingerPurchaseLock;
+  /** Bounded wait for the purchase lock; defaults to PURCHASE_LOCK_WAIT_MS. */
+  purchaseLockWaitMs?: number;
+  /**
+   * Read of other businesses' unresolved purchases at the same size.
+   * While one is open, unbuilt attribution is skipped (polling
+   * continues; reconcile throws before any side effect). A failed read
+   * fails closed. When absent no guard check runs. Tests inject a stub;
+   * production wires listUnresolvedPurchasesAtSize.
+   */
+  listUnresolvedPurchases?: ListUnresolvedPurchases;
   /** Progress hook called after each significant step. */
   onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
 };
@@ -588,45 +656,80 @@ export async function provisionVpsForBusiness(
       /* c8 ignore next -- empty-coupons branch is trivial guard */
       ...(input.coupons && input.coupons.length > 0 ? { coupons: input.coupons } : {})
     };
+    // Serialize purchases at the account level before anything that can
+    // charge. Two concurrent purchases can each attribute the same fresh
+    // box to themselves: the pending-order poll matches an unbuilt box by
+    // plan + creation window, and nothing in that window says whose
+    // purchase created it. The lock is held until this purchase's VM is
+    // identified (the response VM, or the polled one), then released in
+    // the finally below; the guard + ceiling are the second line of
+    // defence, not a replacement. A second purchaser waits a bounded time
+    // and then yields (no charge, no reconcile) so the resumable flow
+    // retries.
+    let purchaseLockHandle: HostingerPurchaseLockHandle | null = null;
+    if (deps.purchaseLock) {
+      purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
+        businessId: input.businessId,
+        waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
+        retryMs: pollInterval,
+        ttlMs: PURCHASE_LOCK_TTL_MS,
+        sleep,
+        now
+      });
+      if (!purchaseLockHandle) {
+        throw new HostingerPurchaseLockYieldError(
+          input.businessId,
+          deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS
+        );
+      }
+    } else {
+      logger.warn(
+        "provisionVps: no purchase lock configured; proceeding under the unresolved-purchase guard and attribution ceiling alone",
+        { businessId: input.businessId }
+      );
+    }
     // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
     // both charges and provisions in one call, offers no idempotency key, and
     // has repeatedly errored while still creating the VM, so the only cheap
     // failures are the ones we detect on this side of it. Same contract the
     // post-install-script step already holds: no money moves on a throw here.
-    await assertPurchasePreconditions(client, {
-      itemId,
-      hostname,
-      // Same value the purchase payload carries: undefined in production, which
-      // means Hostinger bills the account default and that is what gets checked.
-      paymentMethodId: input.paymentMethodId
-    });
-
-    onProgress?.("purchase_initiated", {
-      itemId,
-      hostname,
-      dataCenterId,
-      templateId,
-      postInstallScriptId
-    });
-
-    // Stamp the purchase start BEFORE the charge: the pending poll only
-    // accepts a VM created at/after this moment (5s clock-skew slack), so
-    // the tenant's live box and any box from an earlier failed attempt,
-    // both of which wear the same fixed hostname, can never be mistaken
-    // for this order's VM.
-    const purchaseStartedAtMs = now();
-    // The client validates the response shape and throws a HostingerApiError
-    // carrying the raw body when it cannot find a VM, so there is exactly one
-    // place that knows what a purchase reply looks like.
-    const order = await client.purchaseVirtualMachine(purchaseReq);
-    let vm = order.virtualMachines[0];
+    let order: VirtualMachineOrder;
+    let vm: VirtualMachine;
     // True only when the VM below came from the pending-order poll: a
     // completed purchase's response VM had its embedded setup applied by
     // Hostinger, so it must never get a second /setup even when the
     // response omits the hostname. Only a polled payment_initiated VM
     // can be unbuilt (KYP: created with the default hostname, no setup).
     let polledForPendingVm = false;
-    if (order.status === "payment_initiated") {
+    try {
+      await assertPurchasePreconditions(client, {
+        itemId,
+        hostname,
+        // Same value the purchase payload carries: undefined in production, which
+        // means Hostinger bills the account default and that is what gets checked.
+        paymentMethodId: input.paymentMethodId
+      });
+
+      onProgress?.("purchase_initiated", {
+        itemId,
+        hostname,
+        dataCenterId,
+        templateId,
+        postInstallScriptId
+      });
+
+      // Stamp the purchase start BEFORE the charge: the pending poll only
+      // accepts a VM created at/after this moment (5s clock-skew slack), so
+      // the tenant's live box and any box from an earlier failed attempt,
+      // both of which wear the same fixed hostname, can never be mistaken
+      // for this order's VM.
+      const purchaseStartedAtMs = now();
+      // The client validates the response shape and throws a HostingerApiError
+      // carrying the raw body when it cannot find a VM, so there is exactly one
+      // place that knows what a purchase reply looks like.
+      order = await client.purchaseVirtualMachine(purchaseReq);
+      vm = order.virtualMachines[0];
+      if (order.status === "payment_initiated") {
       // The charge landed but payment has not settled yet, so Hostinger
       // returned an order with no VM. Emit purchase_pending the moment
       // this reply lands, BEFORE the inventory read below: a failing
@@ -677,8 +780,11 @@ export async function provisionVpsForBusiness(
       }
       vm = await waitForPendingOrderVm({
         client,
+        businessId: input.businessId,
         hostname,
         orderId: order.orderId,
+        orderSubscriptionId:
+          typeof order.subscriptionId === "string" ? order.subscriptionId : null,
         pollInterval,
         timeoutMs: readyTimeout,
         sleep,
@@ -687,9 +793,27 @@ export async function provisionVpsForBusiness(
         inventoryVmIds,
         expectedPlan: vpsSize,
         now,
-        lastProgressAtMs: pendingEmittedAtMs
+        lastProgressAtMs: pendingEmittedAtMs,
+        purchaseLockHandle,
+        listUnresolvedPurchases: deps.listUnresolvedPurchases
       });
       polledForPendingVm = true;
+    }
+    } finally {
+      // The VM is identified (or the attempt failed closed): release the
+      // lock so the next purchaser can buy. A failed release must never
+      // mask the outcome; the TTL reclaims a leaked lease.
+      if (purchaseLockHandle) {
+        try {
+          await purchaseLockHandle.release();
+        } catch (releaseErr) {
+          logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
+            businessId: input.businessId,
+            error: errToMessage(releaseErr)
+          });
+        }
+        purchaseLockHandle = null;
+      }
     }
     onProgress?.("purchase_completed", {
       virtualMachineId: vm.id,
@@ -1167,8 +1291,25 @@ function isTransientListError(err: unknown): boolean {
 
 async function waitForPendingOrderVm(args: {
   client: HostingerClient;
+  /** Business this purchase is for (guard read + lock logging). */
+  businessId: string;
   hostname: string;
   orderId: string | null;
+  /**
+   * Billing subscription id from the purchase response, when Hostinger
+   * returned one. Identifier first: when present, only a VM carrying
+   * that same id can be this order's box. Null while payment is still
+   * settling (the KYP shape), which is when the ceiling + guard carry
+   * the safety instead.
+   */
+  orderSubscriptionId?: string | null;
+  /**
+   * Held purchase lock. Heartbeated every poll iteration; a false return
+   * fails closed. Null when the provisioner runs without a lock.
+   */
+  purchaseLockHandle?: HostingerPurchaseLockHandle | null;
+  /** Unresolved-purchase guard read; when absent no guard check runs. */
+  listUnresolvedPurchases?: ListUnresolvedPurchases;
   pollInterval: number;
   timeoutMs: number;
   sleep: (ms: number) => Promise<void>;
@@ -1219,6 +1360,64 @@ async function waitForPendingOrderVm(args: {
       });
       vms = [];
     }
+    // Heartbeat: the lock is what serializes identification. A false
+    // return means the lease is gone (expired, or another purchaser
+    // claimed it), so fail closed instead of attributing a box we can no
+    // longer claim. A throwing heartbeat is transient: the TTL still
+    // holds the lease, so log and keep polling.
+    if (args.purchaseLockHandle) {
+      let held = true;
+      try {
+        held = await args.purchaseLockHandle.heartbeat();
+      } catch (heartbeatErr) {
+        logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
+          hostname: args.hostname,
+          orderId: args.orderId,
+          error: errToMessage(heartbeatErr)
+        });
+      }
+      if (!held) {
+        throw new HostingerApiError(
+          "/api/vps/v1/virtual-machines",
+          200,
+          { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+          `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
+            "another purchaser may have claimed the lease. Reconcile before retrying."
+        );
+      }
+    }
+    // Guard: while another business has an unresolved purchase at the
+    // same size, an unbuilt box cannot be proven ours, so unbuilt
+    // attribution is skipped this tick (hostname candidates still count:
+    // the hostname is ours by construction). The read fails closed: a
+    // guard that cannot be read must not be assumed clear.
+    let guardTripped = false;
+    if (args.listUnresolvedPurchases) {
+      let unresolved: UnresolvedPurchase[];
+      try {
+        unresolved = await args.listUnresolvedPurchases({
+          vpsSize: args.expectedPlan,
+          windowStartMs: args.purchaseStartedAtMs - PURCHASE_ATTRIBUTION_CEILING_MS,
+          windowEndMs: args.purchaseStartedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS,
+          excludeBusinessId: args.businessId
+        });
+      } catch (guardErr) {
+        throw new HostingerApiError(
+          "/api/vps/v1/virtual-machines",
+          200,
+          { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+          `unresolved-purchase guard read failed for ${args.businessId}: ${errToMessage(guardErr)}; refusing to guess which VM this order created`
+        );
+      }
+      guardTripped = unresolved.length > 0;
+      if (guardTripped) {
+        logger.warn("pending-order poll: another business has an unresolved purchase at the same size; skipping unbuilt attribution", {
+          businessId: args.businessId,
+          orderId: args.orderId,
+          unresolvedBusinessIds: unresolved.map((u) => u.businessId)
+        });
+      }
+    }
     // The hostname is fixed per business, so a hostname match alone proves
     // nothing: the tenant's live box and any box from an earlier failed
     // attempt wear it too. A VM is this order's only when it is fresh
@@ -1231,20 +1430,44 @@ async function waitForPendingOrderVm(args: {
       if (!Number.isFinite(createdAtMs) || createdAtMs < earliestCreatedAtMs) return false;
       return true;
     };
+    // Identifier first: when the order carries a subscription id, only a
+    // VM carrying that same id can be this order's box. A VM that omits
+    // the id (or carries another order's) is never attributed: the poll
+    // times out and the reconciler finds the box by hostname instead.
+    const hasOrderSubscriptionId =
+      typeof args.orderSubscriptionId === "string" && args.orderSubscriptionId.length > 0;
+    const matchesOrderSubscription = (vm: VirtualMachine): boolean =>
+      hasOrderSubscriptionId && vm.subscription_id === args.orderSubscriptionId;
     const hostnameCandidates = vms.filter((vm) => {
       if (vm.hostname !== args.hostname) return false;
-      return fresh(vm);
+      if (!fresh(vm)) return false;
+      if (hasOrderSubscriptionId && !matchesOrderSubscription(vm)) return false;
+      return true;
     });
     // KYP: a payment_initiated order's VM wears Hostinger's default
     // hostname until /setup runs, so it never matches by hostname. Match
     // it as unbuilt instead — fresh, right plan, still initial with no
     // template and a default (or unset) hostname — so the caller can run
     // /setup on it immediately instead of burning the poll window.
-    const unbuiltCandidates = vms.filter((vm) => {
-      if (!fresh(vm)) return false;
-      if (!isUnbuiltHostingerVm(vm)) return false;
-      return normalizeHostingerPlanSlug(vm.plan) === args.expectedPlan;
-    });
+    const unbuiltCandidates = guardTripped
+      ? []
+      : vms.filter((vm) => {
+          if (!fresh(vm)) return false;
+          if (!isUnbuiltHostingerVm(vm)) return false;
+          if (normalizeHostingerPlanSlug(vm.plan) !== args.expectedPlan) return false;
+          // Identifier first: when the order carries a subscription id,
+          // only a VM carrying that same id can be this order's box, so
+          // the ceiling never applies. Without the identifier, the
+          // ceiling bounds attribution to the window a Hostinger VM
+          // actually appears in (17-46s after the POST on all 11 buys;
+          // 10 min ceiling).
+          if (hasOrderSubscriptionId) return matchesOrderSubscription(vm);
+          const createdAtMs = Date.parse(vm.created_at ?? "");
+          return (
+            Number.isFinite(createdAtMs) &&
+            createdAtMs <= args.purchaseStartedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+          );
+        });
     const candidates = [...hostnameCandidates, ...unbuiltCandidates];
     if (candidates.length > 1) {
       // Tag it as a HostingerApiError at the purchase endpoint, like the
