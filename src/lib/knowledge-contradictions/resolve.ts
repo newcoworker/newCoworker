@@ -41,11 +41,11 @@ import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
 import {
+  dayQualifiersIn,
   extractFacts,
   moneySpellings,
   replaceExactMoneySpellings,
   sentenceCarriesDayQualifier,
-  sentenceCarriesOtherDayQualifier,
   type ConflictLocation,
   type ConflictLocationRef,
   type ExtractedFact,
@@ -273,37 +273,95 @@ function daySegments(sentence: string): Array<{ start: number; end: number }> {
 }
 
 /**
+ * The days one comma or semicolon segment of a sentence states its
+ * hours for (round 10, rule 1): the days it names, or the days of the
+ * nearest earlier segment in the same sentence that names any, or
+ * none when no segment names a day. A segment naming two days keeps
+ * both, so it cannot be pinned to one day alone.
+ */
+function segmentEffectiveDays(
+  sentence: string,
+  segments: Array<{ start: number; end: number }>,
+  segmentIndex: number
+): Set<string> {
+  const segment = segments[segmentIndex] as { start: number; end: number };
+  const own = dayQualifiersIn(sentence.slice(segment.start, segment.end));
+  if (own.size > 0) return own;
+  for (let i = segmentIndex - 1; i >= 0; i--) {
+    const earlier = segments[i] as { start: number; end: number };
+    const days = dayQualifiersIn(sentence.slice(earlier.start, earlier.end));
+    if (days.size > 0) return days;
+  }
+  return new Set<string>();
+}
+
+/**
+ * The occurrences of `excerpt` in `sentence` split by how the day
+ * rule treats them for `dayQualifier`: `counts` states the hours for
+ * that day (a segment naming the day, or a day-less segment inheriting
+ * it, or a day-less segment with no earlier segment naming a day);
+ * `bothDays` sits in a segment naming both that day and another, so
+ * it is stale but cannot be rewritten for one day alone.
+ */
+function daySegmentOccurrenceKinds(
+  sentence: string,
+  excerpt: string,
+  dayQualifier: string
+): { counts: number[]; bothDays: number[] } {
+  const segments = daySegments(sentence);
+  const counts: number[] = [];
+  const bothDays: number[] = [];
+  let from = 0;
+  while (true) {
+    const index = sentence.indexOf(excerpt, from);
+    if (index === -1) break;
+    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
+    if (segment) {
+      const segmentIndex = segments.indexOf(segment);
+      const days = segmentEffectiveDays(sentence, segments, segmentIndex);
+      if (days.has(dayQualifier) && days.size > 1) {
+        bothDays.push(index);
+      } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
+        counts.push(index);
+      }
+    }
+    from = index + excerpt.length;
+  }
+  return { counts, bothDays };
+}
+
+/**
  * The offsets, within `sentence`, of the occurrences of `excerpt`
- * that state the hours for `dayQualifier`: the ones in a segment that
- * does not name a different day. A segment naming the day, or naming
- * no day at all (a continuation like "open 9am-5pm" in a weekday
- * sentence), counts; a segment naming another day ("Sat 9am-5pm")
- * does not, so an identical hours string for another day is never a
- * stale spelling for this day. A segment naming both the day and
- * another day names a different day, so its occurrence does not
- * count either: there is no segment to pin it to.
+ * that state the hours for `dayQualifier` (round 10, rule 1): a
+ * segment naming the day counts; a segment naming another day does
+ * not; a segment naming both the day and another day does not, so an
+ * identical hours string for another day is never a stale spelling
+ * for this day; a segment naming no day takes the day of the nearest
+ * earlier segment in the same sentence that names one, and counts
+ * only when that day is the target, or when no earlier segment names
+ * a day.
  */
 function daySegmentExcerptOffsets(
   sentence: string,
   excerpt: string,
   dayQualifier: string
 ): number[] {
-  const segments = daySegments(sentence);
-  const offsets: number[] = [];
-  let from = 0;
-  while (true) {
-    const index = sentence.indexOf(excerpt, from);
-    if (index === -1) break;
-    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
-    if (
-      segment &&
-      !sentenceCarriesOtherDayQualifier(sentence.slice(segment.start, segment.end), dayQualifier)
-    ) {
-      offsets.push(index);
-    }
-    from = index + excerpt.length;
-  }
-  return offsets;
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).counts;
+}
+
+/**
+ * The offsets, within `sentence`, of the occurrences of `excerpt`
+ * that sit in a segment naming both `dayQualifier` and another day:
+ * the stale hours are there, so the sentence is a rewrite target, but
+ * no replacement can touch one day without rewriting the other, so
+ * the location fails instead.
+ */
+function daySegmentBothDaysOffsets(
+  sentence: string,
+  excerpt: string,
+  dayQualifier: string
+): number[] {
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).bothDays;
 }
 
 /**
@@ -326,25 +384,11 @@ function replaceExcerptInDaySentence(
   if (spans.length !== 1) return text;
   const span = spans[0] as { start: number; end: number };
   const sentence = text.slice(span.start, span.end);
-  const segments = daySegments(sentence);
   // An occurrence in a segment naming both the day in question and
   // another day cannot be pinned to either: replacing there would
   // rewrite the other day too, so the whole location fails instead.
-  let from = 0;
-  while (true) {
-    const index = sentence.indexOf(excerpt, from);
-    if (index === -1) break;
-    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
-    if (segment) {
-      const segmentText = sentence.slice(segment.start, segment.end);
-      if (
-        sentenceCarriesDayQualifier(segmentText, dayQualifier) &&
-        sentenceCarriesOtherDayQualifier(segmentText, dayQualifier)
-      ) {
-        return text;
-      }
-    }
-    from = index + excerpt.length;
+  if (daySegmentBothDaysOffsets(sentence, excerpt, dayQualifier).length > 0) {
+    return text;
   }
   const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier);
   if (offsets.length === 0) return text;
@@ -430,11 +474,17 @@ function literalStaleSpellings(
     // Segment-aware: an identical hours string in a segment naming
     // another day ("Sat 9am-5pm" in a weekday sentence) is not a
     // stale spelling for this day, so it neither targets the section
-    // nor survives as a leftover after the rewrite.
-    return daySentenceSpans(text, location.excerpt, dayQualifier).some((span) =>
-      daySegmentExcerptOffsets(text.slice(span.start, span.end), location.excerpt, dayQualifier)
-        .length > 0
-    )
+    // nor survives as a leftover after the rewrite. An occurrence in
+    // a segment naming both this day and another day IS a stale
+    // spelling, so the section is a target: the both-days guard in
+    // the rewrite then fails the location instead of guessing.
+    return daySentenceSpans(text, location.excerpt, dayQualifier).some((span) => {
+      const sentence = text.slice(span.start, span.end);
+      return (
+        daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier).length > 0 ||
+        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier).length > 0
+      );
+    })
       ? [location.excerpt]
       : [];
   }

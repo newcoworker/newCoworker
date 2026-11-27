@@ -236,11 +236,16 @@ const ADDRESS_RE = new RegExp(
 );
 
 const DAY_WORD_RE =
-  /\b(weekdays?|monday\s*[-\u2013\u2014]\s*friday|mon\s*[-\u2013\u2014]\s*fri|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekends?|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b/gi;
+  /\b(weekdays?|monday\s*[-\u2013\u2014]\s*friday|mon\s*[-\u2013\u2014]\s*fri|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b/gi;
 
 function canonicalDayQualifier(raw: string): string {
   const compact = raw.toLowerCase().replace(/[\u2013\u2014]/g, "-").replace(/\s+/g, "");
-  switch (compact) {
+  // A plural day word ("Saturdays") names the same day as the
+  // singular, so drop the trailing s before canonicalizing.
+  const singular = /^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s$/.test(compact)
+    ? compact.slice(0, -1)
+    : compact;
+  switch (singular) {
     case "saturday":
     case "sat":
       return "saturday";
@@ -329,6 +334,21 @@ export function sentenceCarriesOtherDayQualifier(sentence: string, qualifier: st
     if (canonicalDayQualifier(match[1] as string) !== qualifier) return true;
   }
   return false;
+}
+
+/**
+ * Every canonical day qualifier named by a day word in `text`, each
+ * once: "Mon-Fri and Sat" names weekday and saturday; "open 9am-5pm"
+ * names none. The resolve uses it to pin a segment to the day its
+ * hours belong to, and to tell a day-less segment from one naming a
+ * day.
+ */
+export function dayQualifiersIn(text: string): Set<string> {
+  const days = new Set<string>();
+  for (const match of text.matchAll(DAY_WORD_RE)) {
+    days.add(canonicalDayQualifier(match[1] as string));
+  }
+  return days;
 }
 
 /**
