@@ -124,7 +124,7 @@ describe("reconcileOrphanedPurchases", () => {
           id: 1815606,
           state: "running",
           hostname: defaultPurchaseHostname("biz-orphan-1"),
-          template: "Ubuntu 24.04",
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
           subscription_id: "hsub-hostname-only"
         }),
         vm({ id: 1815607, state: "initial", subscription_id: "hsub-other" })
@@ -157,7 +157,7 @@ describe("reconcileOrphanedPurchases", () => {
           id: 1815606,
           state: "error",
           hostname: defaultPurchaseHostname("biz-orphan-1"),
-          template: "Ubuntu 24.04",
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
           subscription_id: "hsub-dead"
         })
       ])

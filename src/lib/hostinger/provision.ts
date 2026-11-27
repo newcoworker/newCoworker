@@ -376,7 +376,7 @@ export type ProvisionVpsDeps = {
   /** Override the clock (testing). Defaults to Date.now. */
   now?: () => number;
   /** Progress hook called after each significant step. */
-  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
 };
 
 export type ProvisioningPhase =
@@ -1125,7 +1125,7 @@ async function waitForPendingOrderVm(args: {
   pollInterval: number;
   timeoutMs: number;
   sleep: (ms: number) => Promise<void>;
-  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
   /**
    * Wall-clock ms of the purchase call. A VM counts only if its created_at
    * is no earlier than this minus 5s of clock-skew slack.
@@ -1141,9 +1141,11 @@ async function waitForPendingOrderVm(args: {
    */
   lastProgressAtMs?: number;
 }): Promise<VirtualMachine> {
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes now */
   const now = args.now ?? Date.now;
   const deadline = now() + args.timeoutMs;
   const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes lastProgressAtMs */
   let lastProgressAt = args.lastProgressAtMs ?? 0;
   for (;;) {
     let vms: VirtualMachine[];
@@ -1221,10 +1223,11 @@ async function waitForVpsReady(
     pollInterval: number;
     readyTimeout: number;
     sleep: (ms: number) => Promise<void>;
-    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<void>;
+    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
     now?: () => number;
   }
 ): Promise<VirtualMachine> {
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes now */
   const now = opts.now ?? Date.now;
   const startedAt = now();
   const deadline = startedAt + opts.readyTimeout;

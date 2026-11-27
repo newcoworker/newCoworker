@@ -158,7 +158,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -260,7 +260,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -352,7 +352,7 @@ describe("provisionVpsForBusiness", () => {
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
           db: { insertVpsSshKey: vi.fn() },
-          onProgress: (p) => phases.push(p)
+          onProgress: (p) => { phases.push(p); }
         }
       );
       throw new Error("should have thrown");
@@ -614,7 +614,7 @@ describe("provisionVpsForBusiness", () => {
             insertVpsSshKey: vi.fn(),
             listVpsInventory: vi.fn().mockRejectedValue(new Error("inventory db down"))
           },
-          onProgress: (p) => phases.push(p)
+          onProgress: (p) => { phases.push(p); }
         }
       );
       throw new Error("should have thrown");
@@ -735,6 +735,89 @@ describe("provisionVpsForBusiness", () => {
       purchaseStartedAt: new Date(T0).toISOString()
     });
     expect(pending[1]?.detail.elapsedMs).toBeGreaterThan(0);
+  });
+
+  it("skips a VM with no created_at in the pending poll (it cannot be proven fresh)", async () => {
+    // Coverage for the created_at fallback in waitForPendingOrderVm: a VM
+    // wearing our hostname but carrying no created_at can never be proven
+    // to be this order's box, so the poll rides it out until the deadline
+    // instead of adopting it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 99,
+            state: "running",
+            hostname: purchaseArg.setup.hostname
+          }
+        ];
+      })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: vi.fn()
+        }
+      )
+    ).rejects.toThrow(/still payment_initiated/);
+  });
+
+  it("names an unknown order in the multiple-match refusal when the purchase returned no order id", async () => {
+    // Coverage for the orderId fallback in waitForPendingOrderVm: two
+    // fresh VMs wearing our hostname with no order id on the purchase
+    // must refuse to guess, naming the order unknown.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: null,
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        const fresh = new Date().toISOString();
+        return [
+          { id: 42, state: "running", hostname: purchaseArg.setup.hostname, created_at: fresh },
+          { id: 43, state: "running", hostname: purchaseArg.setup.hostname, created_at: fresh }
+        ];
+      })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: vi.fn()
+        }
+      )
+    ).rejects.toThrow(/refusing to guess which VM the pending Hostinger order unknown created/);
   });
 
   it("rides out transient list-VMs errors in the pending poll until a VM appears", async () => {
@@ -1227,7 +1310,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -1346,7 +1429,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -1406,7 +1489,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -1457,7 +1540,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -2025,7 +2108,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
