@@ -1163,6 +1163,100 @@ describe("provisionVpsForBusiness", () => {
     expect(client.listBillingSubscriptions).not.toHaveBeenCalled();
   });
 
+  it("uses the VM detail subscription_id when the list VM lacks it", async () => {
+    // Bugbot (Medium) on merged #2340: the pending path could leave the
+    // billing subscription id empty when the purchase-response VM lacked
+    // it, even though the VM detail carried it. The detail is now the
+    // first source in the chain.
+    const client = makeClientStub({
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        subscription_id: "billing-detail",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      }),
+      listBillingSubscriptions: vi.fn()
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: dbInsert }
+      }
+    );
+
+    expect(result.hostingerBillingSubscriptionId).toBe("billing-detail");
+    expect(client.listBillingSubscriptions).not.toHaveBeenCalled();
+  });
+
+  it("uses the order subscriptionId when the VM and detail lack it", async () => {
+    // Third source in the chain: the order itself carries the billing
+    // subscription id when neither VM record has it.
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o1",
+        subscriptionId: "billing-order",
+        virtualMachines: [{ id: 42, state: "initial" }]
+      }),
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      }),
+      listBillingSubscriptions: vi.fn()
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: dbInsert }
+      }
+    );
+
+    expect(result.hostingerBillingSubscriptionId).toBe("billing-order");
+    expect(client.listBillingSubscriptions).not.toHaveBeenCalled();
+  });
+
   it("uses the standard-tier price-item id when tier=standard", async () => {
     const client = makeClientStub({
       getVirtualMachine: vi.fn().mockResolvedValueOnce({
