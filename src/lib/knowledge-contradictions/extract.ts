@@ -497,7 +497,20 @@ function bindRangeDays(
     }
     return { days: beforeDays, ambiguous: false };
   }
-  const afterDays = daySetIn(segText.slice(segRangeEnd, nextRangeStart));
+  // A day word after an exclusion marker never binds the range
+  // before it: "Open 9am-5pm except Sundays" states plain hours
+  // with Sunday closed, like the comma form "Open 9am-5pm,
+  // except Sundays". The marker search starts at the range end,
+  // so a day after the marker still binds a range that follows it
+  // ("except Sundays 10am-2pm" is Sunday hours).
+  const exclusionMatch = /\b(?:except|excluding|closed|not\s+on)\b/i.exec(
+    segText.slice(segRangeEnd)
+  );
+  const exclusionIndex =
+    exclusionMatch === null ? undefined : segRangeEnd + exclusionMatch.index;
+  const afterEnd =
+    exclusionIndex === undefined ? nextRangeStart : Math.min(nextRangeStart, exclusionIndex);
+  const afterDays = daySetIn(segText.slice(segRangeEnd, afterEnd));
   if (afterDays.size > 0) {
     // The same list continues after the range: "Open 9am-5pm
     // Monday, Wednesday, and Friday" names all three days, not just
@@ -507,7 +520,9 @@ function bindRangeDays(
     }
     return { days: afterDays, ambiguous: false };
   }
-  const ownDays = daySetIn(segText);
+  const ownDays = daySetIn(
+    exclusionIndex === undefined ? segText : segText.slice(0, exclusionIndex)
+  );
   if (ownDays.size > 0) return { days: ownDays, ambiguous: false };
   const earlierDays = segmentEarlierDays(segments, sentence, ownIndex);
   const laterDays = segmentLaterDays(segments, sentence, ownIndex);
@@ -520,8 +535,16 @@ function bindRangeDays(
   if (laterDays.size > 0) return { days: laterDays, ambiguous: false };
   // No side binds, but a day named later in the same comma run
   // still leaves the range ambiguous: it sits in a run naming a
-  // day without belonging to it.
+  // day without belonging to it. The same holds for a day after an
+  // exclusion marker in this segment: "Open 9am-5pm except
+  // Sundays" is ambiguous like the comma form, not plain hours
+  // with no day in sight.
   const runDays = new Set<string>();
+  if (exclusionIndex !== undefined) {
+    for (const day of daySetIn(segText.slice(exclusionIndex))) {
+      runDays.add(day);
+    }
+  }
   for (let i = ownIndex + 1; i < segments.length; i++) {
     const segment = segments[i] as { start: number; end: number };
     if (sentence[segment.start - 1] === ";") break;
