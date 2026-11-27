@@ -47,8 +47,11 @@ export const SWEEP_ERROR_TEXT_MAX = 500;
  * The error a start row carries until the finish write replaces it. A row
  * still carrying this message when the watchdog reads it is a run that
  * started and was killed (timeout, crash, deploy) before it could finish.
+ * Exported so the watchdog reader can tell a placeholder row from a real
+ * crash: a latest row carrying only this message means "started, outcome
+ * unknown", never "threw".
  */
-const SWEEP_RUN_STARTED_MESSAGE =
+export const SWEEP_RUN_STARTED_MESSAGE =
   "run started; no finish recorded (killed before the finish write)";
 
 /** Result keys that are not part of the "what did it count" summary. */

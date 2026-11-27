@@ -406,6 +406,21 @@ describe("withSweepRun", () => {
     expect(eq).toHaveBeenCalledWith("id", 42);
   });
 
+  it("skips the delete when the start insert returned no id to delete", async () => {
+    // The start insert failed, so there is no row to remove: the 403
+    // still stands on its own, with nothing fabricated and nothing to
+    // clean up.
+    const { insert, update, deleteFn } = mockSweepRunDb({ startId: null });
+    const wrapped = withSweepRun("subscription-grace-sweep", async () =>
+      errorResponse("FORBIDDEN", "Invalid cron bearer", 403)
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(403);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+    expect(deleteFn).not.toHaveBeenCalled();
+  });
+
   it("records a thrown handler on the start row and rethrows it unchanged", async () => {
     const { insert, update } = mockSweepRunDb();
     const boom = new Error("unhandled");
@@ -601,6 +616,19 @@ describe("start-row failures, driven through withSweepRun", () => {
     );
   });
 
+  it("stringifies a non-Error thrown on the start insert", async () => {
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue("nope");
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(200);
+    expect(logger.error).toHaveBeenCalledWith(
+      "recordSweepRunStart threw",
+      expect.objectContaining({ error: "nope" })
+    );
+  });
+
   it("logs and swallows a client throw on the finish update, keeping the 200", async () => {
     const { table } = mockSweepRunDb();
     let calls = 0;
@@ -624,6 +652,29 @@ describe("start-row failures, driven through withSweepRun", () => {
     );
   });
 
+  it("stringifies a non-Error thrown on the finish update", async () => {
+    const { table } = mockSweepRunDb();
+    let calls = 0;
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { from: vi.fn().mockReturnValue(table) } as unknown as Awaited<
+          ReturnType<typeof createSupabaseServiceClient>
+        >;
+      }
+      throw "nope";
+    });
+    const wrapped = withSweepRun("analytics-snapshot-sweep", async () =>
+      successResponse({ businesses: 8, snapshots: 24, errors: [] })
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(200);
+    expect(logger.error).toHaveBeenCalledWith(
+      "updateSweepRun threw",
+      expect.objectContaining({ error: "nope" })
+    );
+  });
+
   it("logs and swallows a client throw on the bearer-rejection delete, keeping the 403", async () => {
     const { table } = mockSweepRunDb();
     let calls = 0;
@@ -644,6 +695,29 @@ describe("start-row failures, driven through withSweepRun", () => {
     expect(logger.error).toHaveBeenCalledWith(
       "deleteSweepRun threw",
       expect.objectContaining({ error: "no env" })
+    );
+  });
+
+  it("stringifies a non-Error thrown on the bearer-rejection delete", async () => {
+    const { table } = mockSweepRunDb();
+    let calls = 0;
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { from: vi.fn().mockReturnValue(table) } as unknown as Awaited<
+          ReturnType<typeof createSupabaseServiceClient>
+        >;
+      }
+      throw "nope";
+    });
+    const wrapped = withSweepRun("subscription-grace-sweep", async () =>
+      errorResponse("FORBIDDEN", "Invalid cron bearer", 403)
+    );
+    const res = await wrapped(request);
+    expect(res.status).toBe(403);
+    expect(logger.error).toHaveBeenCalledWith(
+      "deleteSweepRun threw",
+      expect.objectContaining({ error: "nope" })
     );
   });
 });

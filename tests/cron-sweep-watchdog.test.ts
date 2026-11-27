@@ -11,6 +11,7 @@ import {
   type HttpFailureRow,
   type SweepRunRow
 } from "@/lib/cron/sweep-watchdog";
+import { SWEEP_RUN_STARTED_MESSAGE } from "@/lib/cron/sweep-run";
 import {
   OWNER_FALLBACK_PAGE_AT,
   OWNER_FALLBACK_ROW_CAP,
@@ -165,6 +166,49 @@ describe("evaluateSweepHealth", () => {
     expect(evaluate(runs).findings.filter((f) => f.kind === "missing")).toEqual([]);
   });
 
+  it("does not report a run-start placeholder as a crash, not even its own", () => {
+    // withSweepRun inserts the start row at entry, so the watchdog's own
+    // latest row is the placeholder while it reads. A row carrying only
+    // the "no finish recorded" error means "started, outcome unknown",
+    // not "threw": without the guard the watchdog would email about
+    // itself every night.
+    const runs = healthyFleet().map((r) =>
+      r.sweep === WATCHDOG_SWEEP
+        ? run({
+            sweep: WATCHDOG_SWEEP,
+            finished_at: minutesBefore(1),
+            duration_ms: 0,
+            ok: false,
+            error_count: 1,
+            errors: [SWEEP_RUN_STARTED_MESSAGE]
+          })
+        : r
+    );
+    const result = evaluate(runs);
+    expect(result.findings).toEqual([]);
+    expect(result.healthy).toContain(WATCHDOG_SWEEP);
+  });
+
+  it("still reports a stale start row as missing once it ages past the gap", () => {
+    // A killed run leaves only its start row behind. Fresh, that row is
+    // "outcome unknown"; stale past the sweep's gap, the sweep has
+    // stopped, the same verdict a run that left no row at all gets.
+    const runs = healthyFleet().map((r) =>
+      r.sweep === "admin-ops-stall-sweep"
+        ? run({
+            sweep: "admin-ops-stall-sweep",
+            finished_at: minutesBefore(60),
+            duration_ms: 0,
+            ok: false,
+            error_count: 1,
+            errors: [SWEEP_RUN_STARTED_MESSAGE]
+          })
+        : r
+    );
+    const finding = evaluate(runs).findings.find((f) => f.sweep === "admin-ops-stall-sweep");
+    expect(finding?.kind).toBe("missing");
+  });
+
   it("reports a crashed sweep with the thrown message", () => {
     const runs = healthyFleet().map((r) =>
       r.sweep === "outreach-sweep"
@@ -255,6 +299,31 @@ describe("evaluateSweepHealth", () => {
     expect(
       evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep")
     ).toBeUndefined();
+  });
+
+  it("does not read a run-start placeholder as an auto-reload crash", () => {
+    // A killed attempt leaves its start row inside the gap; the next tick
+    // finishes ok. The placeholder is an unfinished run, not a crash, so
+    // the shared-sweep rule must not resurrect it as one.
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep"
+          ? { ...r, finished_at: minutesBefore(1) }
+          : r
+      ),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(8),
+        duration_ms: 0,
+        ok: false,
+        error_count: 1,
+        errors: [SWEEP_RUN_STARTED_MESSAGE]
+      })
+    ];
+    expect(
+      evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep")
+    ).toBeUndefined();
+    expect(evaluate(runs).healthy).toContain("usage-pack-auto-reload-sweep");
   });
 
   it("does not let one sweep's later success hide a different sweep's crash rule", () => {
