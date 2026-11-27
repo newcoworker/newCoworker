@@ -5422,8 +5422,9 @@ describe("provisioning/orchestrate", () => {
     });
 
     it("refuses when the fresh pending-order orphan scan rejects a non-Error", async () => {
-      // Coverage for the fresh-branch scan-failure warning: a non-Error
-      // rejection still falls through to the still-settling refusal.
+      // The fresh-branch scan-failure warning stringifies a non-Error
+      // rejection: the warn names the rejection text, and the job still
+      // falls through to the still-settling refusal.
       const pool = makePool();
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
@@ -5432,20 +5433,30 @@ describe("provisioning/orchestrate", () => {
         updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
       });
       const orphanReconciler = vi.fn().mockRejectedValue("scan boom");
-
-      await expect(
-        orchestrateProvisioning(
-          { businessId: "biz-pool-28", tier: "starter" },
-          {
-            vpsProvisioner,
-            vpsAdopter: vi.fn(),
-            vpsPool: pool,
-            remoteExec,
-            latestPurchaseStatus,
-            orphanReconciler
-          }
-        )
-      ).rejects.toThrow(/still payment_initiated/);
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(
+          orchestrateProvisioning(
+            { businessId: "biz-pool-28", tier: "starter" },
+            {
+              vpsProvisioner,
+              vpsAdopter: vi.fn(),
+              vpsPool: pool,
+              remoteExec,
+              latestPurchaseStatus,
+              orphanReconciler
+            }
+          )
+        ).rejects.toThrow(/still payment_initiated/);
+        const warned = consoleWarn.mock.calls
+          .map((c) => String(c[0]))
+          .filter((line) => line.includes("fresh pending-order orphan scan failed"));
+        expect(warned).toHaveLength(1);
+        expect(warned[0]).toContain("scan boom");
+        expect(warned[0]).toContain("refusing as still settling");
+      } finally {
+        consoleWarn.mockRestore();
+      }
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(orphanReconciler).toHaveBeenCalled();
     });
