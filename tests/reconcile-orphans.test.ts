@@ -146,6 +146,25 @@ describe("reconcileOrphanedPurchases", () => {
     expect(await reconcileOrphanedPurchases(args)).toEqual([]);
   });
 
+  it("hostnameOnly skips a box wearing our hostname in a non-live state", async () => {
+    // Signature 2 needs a live state as well as our hostname: a box
+    // wearing the purchase hostname but already in error is not this
+    // order's box.
+    const args = makeArgs({
+      hostnameOnly: true,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 1815606,
+          state: "error",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: "Ubuntu 24.04",
+          subscription_id: "hsub-dead"
+        })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+  });
+
   it("disables auto-renew BEFORE pooling, and passes the claim guard", async () => {
     // Mirrors the scheduled sweep: pooling a still-renewing box means a
     // later failed adopt retires it with the subscription alive, invisible

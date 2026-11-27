@@ -367,6 +367,61 @@ describe("provisioning/progress", () => {
     expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:10:00Z" });
   });
 
+  it("getLatestPurchaseStatus falls back to created_at when purchaseStartedAt is not a date", async () => {
+    // A stored start time that does not parse is no anchor at all; the
+    // latest beat is the only fallback, same as a missing start time.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: {
+            percent: 12,
+            phase: "purchase_pending",
+            purchaseStartedAt: "not-a-date"
+          },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:10:00Z" });
+  });
+
+  it("getLatestPurchaseStatus returns an empty phase when the row has no phase", async () => {
+    // A row with no phase string still names the order's start time when
+    // it has one; the missing phase reads as empty, never undefined.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: {
+            percent: 12,
+            purchaseStartedAt: "2026-01-01T00:00:00Z"
+          },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "", updatedAt: "2026-01-01T00:00:00Z" });
+  });
+
   it("getLatestPurchaseStatus throws on db error", async () => {
     const db = {
       from: vi.fn().mockReturnThis(),
