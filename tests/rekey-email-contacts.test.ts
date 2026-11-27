@@ -591,14 +591,16 @@ describe("apply guards", () => {
 
   let logSpy: ReturnType<typeof vi.spyOn>;
   let savedArgv: string[];
-  let savedUrl: string | undefined;
-  let savedKey: string | undefined;
+  let savedEnv: NodeJS.ProcessEnv;
 
   beforeEach(() => {
     logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     savedArgv = process.argv;
-    savedUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    savedKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    // Full snapshot, not just the two Supabase variables: main() used to
+    // re-read the repo .env and write back every credential
+    // tests/setup-env.ts stripped, and the old two-variable restore let
+    // those live secrets stay in the test worker (Bugbot mQDo).
+    savedEnv = { ...process.env };
     process.env.NEXT_PUBLIC_SUPABASE_URL = "https://example.supabase.co";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-key";
   });
@@ -606,15 +608,18 @@ describe("apply guards", () => {
   afterEach(() => {
     logSpy.mockRestore();
     process.argv = savedArgv;
-    if (savedUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
-    else process.env.NEXT_PUBLIC_SUPABASE_URL = savedUrl;
-    if (savedKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    else process.env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
   });
 
   function runMain(flags: string[]): Promise<void> {
     process.argv = ["node", "rekey-email-contacts-to-phone.ts", ...flags];
-    return main();
+    // main() takes an injectable env loader: the unit suite passes a
+    // no-op so main() can never re-read the repo .env and put back the
+    // live credentials tests/setup-env.ts stripped (Bugbot mQDo).
+    return main(() => {});
   }
 
   it("refuses --apply when the prediction shows merges, with no writes", async () => {
@@ -773,5 +778,40 @@ describe("apply guards", () => {
     );
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect 3"));
     expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("main() does not reload credentials the unit setup stripped", async () => {
+    // FAILS on the old code (Bugbot mQDo): main() called the real
+    // loadEnv(), which re-read the repo .env and wrote back every
+    // credential tests/setup-env.ts stripped. A fresh .env in a temp cwd
+    // is the trap: loadEnv() looks at cwd first, so the sentinel lands
+    // in process.env if main() reads it.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rekey-env-main-"));
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".env"),
+        "RESEND_API_KEY=sentinel-from-dotenv\n" +
+          "NEXT_PUBLIC_SUPABASE_URL=https://example.supabase.co\n" +
+          "SUPABASE_SERVICE_ROLE_KEY=test-service-role-key\n"
+      );
+      const prevCwd = process.cwd();
+      process.chdir(dir);
+      try {
+        delete process.env.RESEND_API_KEY;
+        const { db } = makeMainDb({
+          businesses: [{ id: BIZ_A, name: "Biz A" }],
+          candidates: [],
+          phoneKeys: []
+        });
+        fakeDbHolder.db = db;
+        await runMain(["--tenant", BIZ_A, "--dry-run"]);
+        expect(process.env.RESEND_API_KEY).toBeUndefined();
+      } finally {
+        process.chdir(prevCwd);
+        delete process.env.RESEND_API_KEY;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

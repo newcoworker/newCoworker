@@ -31,6 +31,11 @@ import { loadEnv } from "./_shared.ts";
 // imported by the unit suite, and a module-scope call would re-read the
 // repo .env and put the live credentials back after tests/setup-env.ts
 // stripped them (see debug/audit-account.ts for the same pattern).
+// The loader is an injectable parameter so the unit suite can pass a
+// no-op: main() must never re-read the repo .env under test, or it would
+// write back every credential the setup stripped (Bugbot mQDo). The CLI
+// entry below calls main() with the default, so production behavior is
+// unchanged.
 
 type Candidate = {
   id: string;
@@ -272,8 +277,8 @@ export async function loadExistingPhoneKeys(
   return keys;
 }
 
-export async function main(): Promise<void> {
-  loadEnv();
+export async function main(loadEnvFn: () => void = loadEnv): Promise<void> {
+  loadEnvFn();
   const apply = process.argv.includes("--apply");
   const dryFlag = process.argv.includes("--dry-run");
   if (apply && dryFlag) fail("Pass only one of --dry-run or --apply.", 2);
