@@ -622,12 +622,22 @@ export async function provisionVpsForBusiness(
     let vm = order.virtualMachines[0];
     if (order.status === "payment_initiated") {
       // The charge landed but payment has not settled yet, so Hostinger
-      // returned an order with no VM. Poll until the VM appears under the
-      // hostname we bought it with; the billing subscription id is resolved
-      // in step 7 from the VM or a billing-list lookup, as on the completed
-      // path. The poll throws a HostingerApiError at the purchase endpoint on
-      // timeout, so the orchestrator's fail-but-charge reconciler goes and
-      // finds the box by hostname instead of abandoning a paid order.
+      // returned an order with no VM. Emit purchase_pending the moment
+      // this reply lands, BEFORE the inventory read below: a failing
+      // read or a multiple-match must still leave a pending row behind,
+      // or the next retry would buy again instead of refusing.
+      const pendingEmittedAtMs = now();
+      onProgress?.("purchase_pending", {
+        orderId: order.orderId,
+        hostname,
+        elapsedMs: 0
+      });
+      // Poll until the VM appears under the hostname we bought it with;
+      // the billing subscription id is resolved in step 7 from the VM or
+      // a billing-list lookup, as on the completed path. The poll throws
+      // a HostingerApiError at the purchase endpoint on timeout, so the
+      // orchestrator's fail-but-charge reconciler goes and finds the box
+      // by hostname instead of abandoning a paid order.
       //
       // Any VM id already in vps_inventory belongs to a previous order.
       // Read the exclusion set now (fail closed: a poll that cannot tell
@@ -654,7 +664,8 @@ export async function provisionVpsForBusiness(
         onProgress,
         purchaseStartedAtMs,
         inventoryVmIds,
-        now
+        now,
+        lastProgressAtMs: pendingEmittedAtMs
       });
     }
     onProgress?.("purchase_completed", {
@@ -1108,11 +1119,17 @@ async function waitForPendingOrderVm(args: {
   /** VM ids already recorded in vps_inventory; none of them is this order's VM. */
   inventoryVmIds?: Set<number>;
   now?: () => number;
+  /**
+   * Wall-clock ms of an already-emitted purchase_pending beat (the
+   * up-front emit in provisionVpsForBusiness). The poll's own beat must
+   * not double-emit within the first minute.
+   */
+  lastProgressAtMs?: number;
 }): Promise<VirtualMachine> {
   const now = args.now ?? Date.now;
   const deadline = now() + args.timeoutMs;
   const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
-  let lastProgressAt = 0;
+  let lastProgressAt = args.lastProgressAtMs ?? 0;
   for (;;) {
     let vms: VirtualMachine[];
     try {
@@ -1143,7 +1160,14 @@ async function waitForPendingOrderVm(args: {
       return true;
     });
     if (candidates.length > 1) {
-      throw new Error(
+      // Tag it as a HostingerApiError at the purchase endpoint, like the
+      // poll timeout: the charge landed, so the orchestrator's
+      // fail-but-charge reconciler must go find the box by hostname
+      // instead of abandoning a paid order.
+      throw new HostingerApiError(
+        "/api/vps/v1/virtual-machines",
+        200,
+        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
         `refusing to guess which VM the pending Hostinger order ${args.orderId ?? "unknown"} created for hostname ${args.hostname}: ` +
           `${candidates.length} fresh VMs match (ids ${candidates.map((vm) => vm.id).join(", ")}). Reconcile before retrying.`
       );

@@ -530,6 +530,105 @@ describe("provisionVpsForBusiness", () => {
     }
   });
 
+  it("tags the multiple-match refusal as a purchase-endpoint HostingerApiError for orphan recovery", async () => {
+    // Same setup as "throws instead of guessing", but asserting the error
+    // shape: the orchestrator's fail-but-charge reconciler only runs when
+    // the error is a HostingerApiError at the purchase endpoint, so a
+    // plain Error here would abandon a paid order instead of adopting it.
+    const freshCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      const hostname = purchaseArg.setup.hostname;
+      return [
+        { id: 81, state: "initial", hostname, created_at: freshCreatedAt },
+        { id: 82, state: "initial", hostname, created_at: freshCreatedAt }
+      ];
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { endpoint?: unknown }).endpoint).toBe(
+        "/api/vps/v1/virtual-machines"
+      );
+      expect((e as Error).message).toMatch(/refusing to guess which VM/);
+    }
+  });
+
+  it("emits purchase_pending before the inventory read, so a failing read still leaves a pending row", async () => {
+    // The inventory read gates the pending poll. If it fails, the poll
+    // never runs, so without an up-front emit no pending row exists and
+    // the next retry would buy again. The emit must land the moment the
+    // payment_initiated reply comes back, before the read.
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockRejectedValue(new Error("inventory db down"))
+          },
+          onProgress: (p) => phases.push(p)
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/cannot verify the pending Hostinger order/);
+      expect(phases).toEqual([
+        "keypair_generated",
+        "public_key_uploaded",
+        "purchase_initiated",
+        "purchase_pending"
+      ]);
+    }
+  });
+
   it("rides out transient list-VMs errors in the pending poll until a VM appears", async () => {
     // A 500 then a network failure (HostingerApiError status 0) must not
     // fail the poll: the order is still settling, so the poll keeps going
