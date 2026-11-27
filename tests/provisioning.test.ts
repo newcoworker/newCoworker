@@ -4643,6 +4643,10 @@ describe("provisioning/orchestrate", () => {
         phase: "purchase_pending",
         updatedAt: new Date().toISOString()
       });
+      // The fresh window now runs the orphan reconcile, so inject an empty
+      // one: the test must never reach the production reconciler (a live
+      // Hostinger call).
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
 
       await expect(
         orchestrateProvisioning(
@@ -4652,7 +4656,8 @@ describe("provisioning/orchestrate", () => {
             vpsAdopter: vi.fn(),
             vpsPool: pool,
             remoteExec,
-            latestPurchaseStatus
+            latestPurchaseStatus,
+            orphanReconciler
           }
         )
       ).rejects.toThrow(/still payment_initiated/);
@@ -4902,9 +4907,9 @@ describe("provisioning/orchestrate", () => {
       // The purchase_pending row is 48h old, so the refusal expired. But
       // the order's box may still exist: one reconciler pass finds it
       // (created after the pending row, our hostname, right size) and the
-      // provision adopts THAT box by id instead of purchasing. The pool
-      // claim returns nothing on the adopt-first pass (the orphan is not
-      // pooled yet), then the stale branch claims the specific VM.
+      // provision adopts THAT box by id instead of purchasing. The
+      // pending-order check now runs before the pool adopt, so the stale
+      // branch claims the specific VM and returns before any pool claim.
       const pool = makePool({
         claim: vi.fn().mockResolvedValue(null),
         claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
@@ -4940,8 +4945,9 @@ describe("provisioning/orchestrate", () => {
       expect(result.vpsId).toBe("1863856");
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-16");
-      // The stale branch adopts by id; it must not claim any pool box.
-      expect(pool.claim).toHaveBeenCalledTimes(1);
+      // The stale branch adopts by id and returns before the pool adopt
+      // runs, so no pool claim happens.
+      expect(pool.claim).not.toHaveBeenCalled();
       expect(orphanReconciler).toHaveBeenCalledWith(
         expect.objectContaining({ hostnameOnly: true })
       );
@@ -5401,6 +5407,35 @@ describe("provisioning/orchestrate", () => {
       await expect(
         orchestrateProvisioning(
           { businessId: "biz-pool-23", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalled();
+    });
+
+    it("refuses when the fresh pending-order orphan scan rejects a non-Error", async () => {
+      // Coverage for the fresh-branch scan-failure warning: a non-Error
+      // rejection still falls through to the still-settling refusal.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue("scan boom");
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-28", tier: "starter" },
           {
             vpsProvisioner,
             vpsAdopter: vi.fn(),
