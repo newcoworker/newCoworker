@@ -490,8 +490,9 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     return decodeURIComponent(endpoint.split("$filter=")[1]?.split("&$orderby")[0] ?? "");
   }
 
-  it("reads /me/messages across all folders with a server-side sender filter, so a filed-away reply is found (opt-in path: only the oneshot passes these options)", async () => {
+  it("reads /me/messages across all folders with a $search sender filter, so a filed-away reply is found (opt-in path: only the oneshot passes these options)", async () => {
     let endpoint = "";
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
     vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
       endpoint = req.endpoint;
       return {
@@ -502,7 +503,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
               subject: "Re: Black Friday",
               from: { emailAddress: { address: "platform-support@homelight.com" } },
               body: { contentType: "text", content: "Javier details" },
-              receivedDateTime: "2026-06-26T11:00:00Z"
+              receivedDateTime: recent
             }
           ]
         }
@@ -519,13 +520,13 @@ describe("findMatchingInboundEmail: Microsoft", () => {
       subject: "Re: Black Friday",
       from: "platform-support@homelight.com",
       bodyText: "Javier details",
-      receivedAt: "2026-06-26T11:00:00Z"
+      receivedAt: recent
     });
     expect(endpoint.startsWith("/v1.0/me/messages?")).toBe(true);
     expect(endpoint).not.toContain("mailFolders/inbox");
-    expect(graphFilter(endpoint)).toContain(
-      "from/emailAddress/address eq 'platform-support@homelight.com'"
-    );
+    expect(endpoint).toContain("$search=%22from%3Aplatform-support%40homelight.com%22");
+    expect(endpoint).not.toContain("$filter=");
+    expect(endpoint).not.toContain("$orderby=");
   });
 
   it("whenever $orderby is receivedDateTime desc, the $filter starts with receivedDateTime (Graph requires every $orderby property first, in order)", async () => {
@@ -537,15 +538,11 @@ describe("findMatchingInboundEmail: Microsoft", () => {
 
     const r = await findMatchingInboundEmail(
       { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
-      DB,
-      { providerSenderFilter: true }
+      DB
     );
     expect(r).toEqual({ found: false });
     expect(endpoint).toContain("$orderby=receivedDateTime%20desc");
     expect(graphFilter(endpoint).startsWith("receivedDateTime ge ")).toBe(true);
-    expect(graphFilter(endpoint)).toContain(
-      "from/emailAddress/address eq 'platform-support@homelight.com'"
-    );
   });
 
   it("on the default path the read stays in the inbox folder with no provider sender filter even for a full address", async () => {
@@ -614,6 +611,182 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     const r = await findMatchingInboundEmail(
       { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
       DB
+    );
+    expect(r).toEqual({ found: false, unknown: true });
+  });
+
+  it("matches a mixed-case From on the $search path, comparing lowercased addresses", async () => {
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    let endpoint = "";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      endpoint = req.endpoint;
+      return {
+        data: {
+          value: [
+            {
+              id: "g1",
+              subject: "Re: Black Friday",
+              from: { emailAddress: { address: "Platform-Support@HomeLight.com" } },
+              body: { contentType: "text", content: "Javier details" },
+              receivedDateTime: recent
+            }
+          ]
+        }
+      } as never;
+    }) as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { allFolders: true, providerSenderFilter: true }
+    );
+    expect(r).toEqual({
+      found: true,
+      subject: "Re: Black Friday",
+      from: "Platform-Support@HomeLight.com",
+      bodyText: "Javier details",
+      receivedAt: recent
+    });
+    expect(endpoint).toContain("$search=%22from%3Aplatform-support%40homelight.com%22");
+  });
+
+  it("filters $search results by receivedDateTime in code, so an old reply is not a match", async () => {
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        value: [
+          {
+            id: "g-old",
+            subject: "Re: Black Friday",
+            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            body: { contentType: "text", content: "Javier details" },
+            receivedDateTime: old
+          },
+          {
+            id: "g-new",
+            subject: "unrelated",
+            from: { emailAddress: { address: "other@zillow.com" } },
+            body: { contentType: "text", content: "unrelated" },
+            receivedDateTime: recent
+          }
+        ]
+      }
+    } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false });
+  });
+
+  it("sorts $search results newest-first in code and drops a match with no receivedDateTime", async () => {
+    const newer = new Date(Date.now() - 5 * 60_000).toISOString();
+    const older = new Date(Date.now() - 20 * 60_000).toISOString();
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        value: [
+          {
+            id: "g-older",
+            subject: "Older reply",
+            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            body: { contentType: "text", content: "Javier details" },
+            receivedDateTime: older
+          },
+          {
+            id: "g-newer",
+            subject: "Newer reply",
+            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            body: { contentType: "text", content: "Javier details" },
+            receivedDateTime: newer
+          },
+          {
+            id: "g-dateless",
+            subject: "Dateless reply",
+            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            body: { contentType: "text", content: "Javier details" }
+          }
+        ]
+      }
+    } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({
+      found: true,
+      subject: "Newer reply",
+      from: "platform-support@homelight.com",
+      bodyText: "Javier details",
+      receivedAt: newer
+    });
+  });
+
+  it("drops a dateless-only match on the $search path, since it cannot be proven recent", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        value: [
+          {
+            id: "g-dateless",
+            subject: "Dateless reply",
+            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            body: { contentType: "text", content: "Javier details" }
+          }
+        ]
+      }
+    } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false });
+  });
+
+  it("excludes a $search hit from another address, comparing lowercased addresses", async () => {
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        value: [
+          {
+            id: "g1",
+            subject: "Re: Black Friday",
+            from: { emailAddress: { address: "other@zillow.com" } },
+            body: { contentType: "text", content: "Javier details" },
+            receivedDateTime: recent
+          }
+        ]
+      }
+    } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false });
+  });
+
+  it("keeps the cap-means-unknown rule on the $search path when the page is full with no match", async () => {
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    const value = Array.from({ length: 25 }, (_, i) => ({
+      id: `g${i}`,
+      subject: "unrelated",
+      from: { emailAddress: { address: "other@zillow.com" } },
+      body: { contentType: "text", content: "unrelated" },
+      receivedDateTime: recent
+    }));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
     );
     expect(r).toEqual({ found: false, unknown: true });
   });

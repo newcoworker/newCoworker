@@ -59,7 +59,7 @@ export type EmailFetchResult =
 export type EmailFetchOptions = {
   /** Outlook reads /me/messages (all folders) instead of the inbox folder; Gmail drops in:inbox. */
   allFolders?: boolean;
-  /** Filter by sender on the provider side (Gmail from: / Graph from eq) when the caller passes a full address. */
+  /** Filter by sender on the provider side (Gmail from: / Graph $search) when the caller passes a full address. */
   providerSenderFilter?: boolean;
   /** Throw when a per-message Gmail fetch fails instead of skipping that message. */
   failOnMessageError?: boolean;
@@ -67,7 +67,7 @@ export type EmailFetchOptions = {
 
 /**
  * A fromContains that is a full address filters on the provider side
- * (Gmail `from:` / Graph `from/emailAddress/address eq`); a bare name or
+ * (Gmail `from:` / Graph `$search="from:<address>"`); a bare name or
  * domain substring cannot be expressed as a provider filter, so it stays a
  * client-side substring match in pickBestMatch. The reply check always
  * passes a full address, so it always filters provider-side.
@@ -187,15 +187,19 @@ type GraphMessage = {
  * Read the most recent messages after a moment from one Outlook mailbox.
  * By default the read stays in the inbox folder
  * (`/me/mailFolders/inbox/messages`, main's behavior) with no
- * server-side sender filter. With the oneshot opt-ins the read is across
- * ALL folders (`/me/messages`, not the inbox folder), so a reply the
- * owner filed away is still found, and the sender filter is server-side
- * (`from/emailAddress/address eq`) when the caller filters by a full
- * address. The $filter always leads with receivedDateTime: Graph
- * requires every $orderby property to appear in $filter first, in the
- * same order, or it returns 400 InefficientFilter. Returns whether the
- * 25-message cap was hit: with the cap hit and no match, the result is
- * unknown, not a clean miss.
+ * server-side sender filter, a server-side receivedDateTime filter, and
+ * newest-first ordering. The $filter always leads with receivedDateTime:
+ * Graph requires every $orderby property to appear in $filter first, in
+ * the same order, or it returns 400 InefficientFilter. With the oneshot
+ * opt-ins the read is across ALL folders (`/me/messages`, not the inbox
+ * folder), so a reply the owner filed away is still found, and the sender
+ * filter moves to Graph `$search="from:<address>"`: the `eq` comparison
+ * is case-sensitive, so a mixed-case From missed the reply. $search is
+ * case-insensitive, and the receivedDateTime window, the newest-first
+ * sort, and the lowercased address comparison all happen in code, so a
+ * $search hit from another address or outside the window never counts.
+ * Returns whether the 25-message cap was hit: with the cap hit and no
+ * match, the result is unknown, not a clean miss.
  */
 async function readMicrosoftInbox(
   businessId: string,
@@ -206,17 +210,17 @@ async function readMicrosoftInbox(
 ): Promise<{ messages: InboundEmailMessage[]; capped: boolean }> {
   const sinceIso = new Date(sinceMs).toISOString();
   const from = options.providerSenderFilter ? providerFromAddress(fromContains) : "";
-  const filter = from
-    ? `receivedDateTime ge ${sinceIso} and from/emailAddress/address eq '${from.replace(/'/g, "''")}'`
-    : `receivedDateTime ge ${sinceIso}`;
   const endpoint = options.allFolders
     ? "/v1.0/me/messages"
     : "/v1.0/me/mailFolders/inbox/messages";
-  const params =
-    `$filter=${encodeURIComponent(filter)}` +
-    `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
-    `&$top=${EMAIL_FETCH_MAX_MESSAGES}` +
-    `&$select=id,subject,from,body,receivedDateTime`;
+  const params = from
+    ? `$search=${encodeURIComponent(`"from:${from.replace(/"/g, "")}"`)}` +
+      `&$top=${EMAIL_FETCH_MAX_MESSAGES}` +
+      `&$select=id,subject,from,body,receivedDateTime`
+    : `$filter=${encodeURIComponent(`receivedDateTime ge ${sinceIso}`)}` +
+      `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
+      `&$top=${EMAIL_FETCH_MAX_MESSAGES}` +
+      `&$select=id,subject,from,body,receivedDateTime`;
   const res = await workspaceProxyForBusiness(businessId, link, {
     endpoint: `${endpoint}?${params}`,
     method: "GET"
@@ -235,7 +239,18 @@ async function readMicrosoftInbox(
           : (r.body?.content ?? ""),
       receivedAt: r.receivedDateTime
     }));
-  return { messages, capped: messages.length >= EMAIL_FETCH_MAX_MESSAGES };
+  const capped = messages.length >= EMAIL_FETCH_MAX_MESSAGES;
+  if (!from) return { messages, capped };
+  const wanted = from.toLowerCase();
+  const filtered = messages
+    .map((m) => ({ m, ms: m.receivedAt ? Date.parse(m.receivedAt) : NaN }))
+    .filter(
+      (x) =>
+        Number.isFinite(x.ms) && x.ms >= sinceMs && x.m.fromEmail.toLowerCase() === wanted
+    )
+    .sort((a, b) => b.ms - a.ms)
+    .map((x) => x.m);
+  return { messages: filtered, capped };
 }
 
 /**
