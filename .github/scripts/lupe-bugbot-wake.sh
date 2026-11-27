@@ -6,9 +6,10 @@
 # cannot live in this workflow under the name "lupe": a later unrelated
 # check_run would skip that job, and the checks API returns the latest run
 # per name, which would erase a real review. Dispatching lupe.yml from the
-# default branch attaches a fresh check named lupe to that SHA, and the
-# review definition is always main's: a PR that edits lupe.yml cannot
-# change its own review.
+# default branch runs the review definition from main's: a PR that edits
+# lupe.yml cannot change its own review. The dispatched run's own job check
+# named lupe lands on the default branch SHA, not the PR head; lupe.yml
+# creates the lupe check on the PR head itself via the Checks API.
 #
 # Do not dispatch when a lupe check for this head is already in progress.
 # lupe.yml cancels in-progress runs for the same PR, so a second start aborts
