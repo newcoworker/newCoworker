@@ -231,11 +231,12 @@ describe("knowledge_conflicts table", () => {
   });
 
   it("round 11: the resolution claim is atomic against real Postgres", async () => {
-    // The claim's truth is a PostgREST predicate (status open and
-    // resolved_by null) plus an update-returning row count, so only
-    // the real database can prove it: a mocked builder would happily
-    // return whatever it was told. Same shape as the round 6 dispatch
-    // claim, with resolved_by as the claim token instead of a stamp.
+    // The claim's truth is a PostgREST predicate (status open and no
+    // live claim: claimed_by null or claimed_at older than the TTL)
+    // plus an update-returning row count, so only the real database
+    // can prove it: a mocked builder would happily return whatever
+    // it was told. Same shape as the round 6 dispatch claim, with
+    // the claim in its own columns instead of a stamp.
     const biz = await seedBusiness(db, "Knowledge conflicts resolution claim");
     const { data: row, error: insErr } = await db
       .from("knowledge_conflicts")
@@ -254,26 +255,48 @@ describe("knowledge_conflicts table", () => {
     const readRow = async () => {
       const { data, error } = await db
         .from("knowledge_conflicts")
-        .select("status, resolved_by")
+        .select("status, resolved_by, resolution_claimed_by, resolution_claimed_at")
         .eq("id", row.id)
         .single();
       expect(error).toBeNull();
-      return data as { status: string; resolved_by: string | null };
+      return data as {
+        status: string;
+        resolved_by: string | null;
+        resolution_claimed_by: string | null;
+        resolution_claimed_at: string | null;
+      };
     };
 
-    // First claim wins and stamps resolved_by with the actor.
+    // First claim wins and stamps resolution_claimed_by with the
+    // actor; resolved_by stays null until the resolution is recorded.
     expect(await claimConflictResolution(row.id, "owner-1", db)).toBe(true);
-    expect((await readRow()).resolved_by).toBe("owner-1");
+    expect((await readRow()).resolution_claimed_by).toBe("owner-1");
+    expect((await readRow()).resolution_claimed_at).not.toBeNull();
+    expect((await readRow()).resolved_by).toBeNull();
     expect((await readRow()).status).toBe("open");
     // Second claim loses: the row is already claimed.
     expect(await claimConflictResolution(row.id, "owner-2", db)).toBe(false);
     // A release by another actor clears nothing, so the claim stands.
     await releaseConflictResolution(row.id, "owner-2", db);
-    expect((await readRow()).resolved_by).toBe("owner-1");
+    expect((await readRow()).resolution_claimed_by).toBe("owner-1");
     // A release by the claiming actor clears the claim, so a fresh
     // claim by another actor wins again.
     await releaseConflictResolution(row.id, "owner-1", db);
-    expect((await readRow()).resolved_by).toBeNull();
+    expect((await readRow()).resolution_claimed_by).toBeNull();
+    expect((await readRow()).resolution_claimed_at).toBeNull();
+    expect(await claimConflictResolution(row.id, "owner-2", db)).toBe(true);
+    // Round 12: a claim older than the TTL can be taken again.
+    // Backdate owner-2's claim past the TTL, so a third actor wins
+    // it. This also proves the expiry clause parses against real
+    // PostgREST.
+    const { error: backdateErr } = await db
+      .from("knowledge_conflicts")
+      .update({ resolution_claimed_at: new Date(Date.now() - 11 * 60 * 1000).toISOString() })
+      .eq("id", row.id);
+    expect(backdateErr).toBeNull();
+    expect(await claimConflictResolution(row.id, "owner-3", db)).toBe(true);
+    // Hand the claim back to owner-2 so the mark below matches it.
+    await releaseConflictResolution(row.id, "owner-3", db);
     expect(await claimConflictResolution(row.id, "owner-2", db)).toBe(true);
     // Once resolved, the claim can never win again, and a release
     // never clears a row that already resolved.
@@ -286,6 +309,8 @@ describe("knowledge_conflicts table", () => {
     await releaseConflictResolution(row.id, "owner-2", db);
     const kept = await readRow();
     expect(kept.resolved_by).toBe("owner-2");
+    expect(kept.resolution_claimed_by).toBeNull();
+    expect(kept.resolution_claimed_at).toBeNull();
     expect(kept.status).toBe("resolved");
   });
 });
