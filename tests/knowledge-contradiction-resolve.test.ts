@@ -503,6 +503,87 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
   });
 
+  it("rewrites the stale memory fact even when another fact already holds the confirmed value", async () => {
+    // Round 8 (lmSN): two facts share one subject and predicate. One
+    // already holds the confirmed value; the other still holds the
+    // stale value. The confirmed fact must not short-circuit the whole
+    // location to unchanged: the stale fact is rewritten, and only then
+    // is the conflict resolved. On the parent head the first location
+    // returns unchanged and the dedupe skips the second, so the stale
+    // fact stays live while the conflict is marked resolved.
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            },
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-2",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$200/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => factConflict) });
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $200/week.";
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "$100/week",
+        object_entity_id: null
+      },
+      {
+        id: "fact-2",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "$200/week",
+        object_entity_id: null
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    // The stale fact is rewritten; the graph replace retires every fact
+    // for the predicate, so the second location is skipped by the dedupe.
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    expect(result.edits.map((edit) => edit.status)).toEqual(["rewritten", "skipped", "skipped"]);
+    expect(result.edits[0]?.before).toBe("$100/week");
+    expect(result.edits[0]?.after).toBe("$200/week");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   /**
    * A policy:refund conflict. The identity location states the stale
    * claim; the soul location already says the confirmed value, so it

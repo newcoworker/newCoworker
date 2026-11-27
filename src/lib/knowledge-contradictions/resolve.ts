@@ -613,10 +613,22 @@ async function rewriteMemoryFactLocation(
     return [failedEdit(location, "This location is not a memory fact.")];
   }
   const current = await deps.listFacts(businessId, ref.subjectEntityId, ref.predicate);
+  const matching = current.find(
+    (row) =>
+      !row.object_entity_id &&
+      ((row.object_value ?? "").includes(location.excerpt) ||
+        (row.source_text ?? "").includes(location.excerpt))
+  );
   const already = current.find(
     (row) => !row.object_entity_id && (row.object_value ?? "") === confirmedValue
   );
-  if (already) {
+  // Round 8 (lmSN): a fact that already holds the confirmed value only
+  // short-circuits to unchanged when no active fact still holds the
+  // stale excerpt. When another fact for the same subject and predicate
+  // still states the stale value, that fact is the one to rewrite;
+  // returning unchanged here would leave it live while the conflict is
+  // marked resolved, and the per-predicate dedupe would skip it.
+  if (already && !matching) {
     // A retry after a partial confirm: the fact already says the
     // confirmed value. Record it as unchanged, with no undo entry:
     // a "rewritten" record with before set to the excerpt would hand
@@ -635,12 +647,6 @@ async function rewriteMemoryFactLocation(
       }
     ];
   }
-  const matching = current.find(
-    (row) =>
-      !row.object_entity_id &&
-      ((row.object_value ?? "").includes(location.excerpt) ||
-        (row.source_text ?? "").includes(location.excerpt))
-  );
   if (!matching) {
     return [failedEdit(location, "The fact changed since detection, so it was left unchanged.")];
   }
