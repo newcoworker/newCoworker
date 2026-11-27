@@ -124,12 +124,21 @@ class FakeQuery {
 
   async single(): Promise<{ data: Row | null; error: Error | null }> {
     const res = await this.execute();
+    if (res.error) return { data: null, error: res.error };
     const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
-    return { data, error: res.error };
+    if (data === null) {
+      // PostgREST .single() errors when no row matches (PGRST116); the
+      // store surfaces that error as a thrown error, which kills the sweep.
+      return { data: null, error: new Error("JSON object requested, multiple (or no) rows returned") };
+    }
+    return { data, error: null };
   }
 
   async maybeSingle(): Promise<{ data: Row | null; error: Error | null }> {
-    return this.single();
+    const res = await this.execute();
+    if (res.error) return { data: null, error: res.error };
+    const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
+    return { data, error: null };
   }
 
   then<TResult1 = { data: Row[] | Row | null; error: Error | null }, TResult2 = never>(
@@ -216,8 +225,8 @@ describe("knowledge-contradiction store", () => {
     // in updateConflictValues has to suspend for the lines after it to
     // count, so this call also covers the update body itself.
     const updated = await updateConflictValues(inserted.id, detected().values);
-    expect(updated.values).toHaveLength(2);
-    expect(updated.alerted_at).toBeNull();
+    expect(updated?.values).toHaveLength(2);
+    expect(updated?.alerted_at).toBeNull();
     // Round 6: the dispatch claim and release read the same service
     // client, and their first await has to suspend the same way for
     // the claim body to count.
@@ -500,11 +509,11 @@ describe("knowledge-contradiction store", () => {
     expect(match?.id).toBe(row.id);
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, changed)).toBe(true);
     const updated = await updateConflictValues(row.id, changed.values, db as never);
-    expect(updated.values).toHaveLength(3);
+    expect(updated?.values).toHaveLength(3);
     // The owner has not been told about the new value yet, so both
     // alert stamps clear and the next alert attempt re-sends it.
-    expect(updated.alerted_at).toBeNull();
-    expect(updated.dispatched_at).toBeNull();
+    expect(updated?.alerted_at).toBeNull();
+    expect(updated?.dispatched_at).toBeNull();
     const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
     expect(stored.values).toHaveLength(3);
     expect(stored.alerted_at).toBeNull();
@@ -662,6 +671,37 @@ describe("knowledge-contradiction store", () => {
     await expect(mergeConflictLocations(row, found, db as never)).rejects.toThrow(
       "mergeConflictLocations: db down"
     );
+  });
+
+  it("returns the row instead of throwing when the row was resolved before the location merge", async () => {
+    // Same concurrent-resolution miss on the merge write: the row is
+    // returned as it stands, so the sweep keeps going.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const found = detected();
+    found.values = [
+      {
+        ...found.values[0],
+        locations: [
+          ...found.values[0].locations,
+          {
+            source: "flow",
+            location: "flow KYP Leads",
+            excerpt: "$100/week",
+            ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s2", field: "body" }
+          }
+        ]
+      },
+      found.values[1]
+    ];
+    const merged = await mergeConflictLocations(row, found, db as never);
+    expect(merged.id).toBe(row.id);
+    expect(merged.values).toEqual(row.values);
   });
 
   it("does not match an open row that shares no agreeing value", async () => {
@@ -839,6 +879,21 @@ describe("knowledge-contradiction store", () => {
     expect(updated.alerted_at).toBeNull();
     // Both stamps cleared, so a fresh claim wins again.
     expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+  });
+
+  it("returns null instead of throwing when the row was resolved before the value update", async () => {
+    // The row was settled concurrently: the update's open-status filter
+    // matches nothing, so the write is a miss. The sweep logs it and
+    // moves on instead of dying on the single-row error.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const updated = await updateConflictValues(row.id, detected().values, db as never);
+    expect(updated).toBeNull();
   });
 
   it("throws a readable error when every query fails", async () => {

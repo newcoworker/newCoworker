@@ -29,7 +29,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
     status: "open",
     values: (detected as { values: unknown }).values
   }));
-  const updateValues = vi.fn().mockResolvedValue(undefined);
+  const updateValues = vi.fn().mockResolvedValue(kypOpenRow());
   const mergeLocations = vi.fn().mockResolvedValue(undefined);
   const claimDispatched = vi.fn().mockResolvedValue(true);
   const releaseDispatched = vi.fn().mockResolvedValue(undefined);
@@ -987,6 +987,32 @@ describe("knowledge-contradiction scan", () => {
     expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("skips the re-alert when the value update misses, and still syncs the vault", async () => {
+    // The row was settled between the match and the write: the update
+    // returns null, so no owner is asked about a conflict that is
+    // already resolved, but the vault still syncs.
+    const existing = kypOpenRow();
+    const updateValues = vi.fn().mockResolvedValue(null);
+    const { deps, dispatch } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "## Pricing\nOur weekly rate is $100/week.",
+        soul_md: "Our weekly rate is $300/week.",
+        memory_md: "The owner confirmed the price is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      updateValues
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(updateValues).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
   it("still schedules the vault when the owner alert throws a non-Error", async () => {

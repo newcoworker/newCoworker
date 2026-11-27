@@ -15,6 +15,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { logger } from "@/lib/logger";
 import { factValuesAgree, type DetectedConflict } from "./detect";
 import type { ConflictLocation, ConflictLocationRef, FactKind } from "./extract";
 
@@ -215,13 +216,15 @@ export async function findMatchingConflict(
  * Refresh an open row's values to the latest detection and clear both
  * alert stamps: the owner has not been told about the new value yet,
  * so the next alert attempt re-sends it. The caller re-alerts
- * best-effort and re-syncs the vault.
+ * best-effort and re-syncs the vault. Returns null when the row was
+ * settled between the match and the write, so the caller can skip the
+ * re-alert instead of dying on a missed update.
  */
 export async function updateConflictValues(
   conflictId: string,
   values: DetectedConflict["values"],
   client?: SupabaseClient
-): Promise<KnowledgeConflictRow> {
+): Promise<KnowledgeConflictRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
   const now = new Date().toISOString();
   const { data, error } = await db
@@ -230,8 +233,12 @@ export async function updateConflictValues(
     .eq("id", conflictId)
     .eq("status", "open")
     .select()
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`updateConflictValues: ${error.message}`);
+  if (data === null) {
+    logger.warn("knowledge-contradiction: value update missed, row already settled", { conflictId });
+    return null;
+  }
   return data as KnowledgeConflictRow;
 }
 
@@ -286,7 +293,9 @@ function mergeLocationsIntoValues(
  * value grew, so the owner card names every spot. A detection that adds
  * no new location writes nothing and returns the row as it stands.
  * Open rows only: the update filters on status open, so a settled
- * conflict's locations stay history.
+ * conflict's locations stay history. A write that misses because the
+ * row was settled first is a no-write case, so the row is returned as
+ * it stands instead of throwing.
  */
 export async function mergeConflictLocations(
   row: KnowledgeConflictRow,
@@ -303,8 +312,14 @@ export async function mergeConflictLocations(
     .eq("id", row.id)
     .eq("status", "open")
     .select()
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`mergeConflictLocations: ${error.message}`);
+  if (data === null) {
+    logger.warn("knowledge-contradiction: location merge missed, row already settled", {
+      conflictId: row.id
+    });
+    return row;
+  }
   return data as KnowledgeConflictRow;
 }
 

@@ -760,9 +760,12 @@ async function scanBusiness(
       }
       if (existing.status === "open" && conflictNeedsValueUpdate(existing, conflict)) {
         // A genuinely new value joined the disagreement: refresh the
-        // stored values and re-ask the owner, best-effort.
-        await resolved.updateValues(existing.id, conflict.values);
-        if ((await alertConflict(businessId, conflict, existing.id, resolved)).sent) {
+        // stored values and re-ask the owner, best-effort. When the row
+        // was settled between the match and the write the update
+        // returns null, so the re-alert is skipped: the owner was
+        // already answered by the resolution, and the vault still syncs.
+        const updated = await resolved.updateValues(existing.id, conflict.values);
+        if (updated && (await alertConflict(businessId, conflict, existing.id, resolved)).sent) {
           alertsSent += 1;
         }
         resolved.scheduleVault(businessId);
