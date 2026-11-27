@@ -2267,6 +2267,89 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     );
   });
 
+  it("lUXL: a --contact apply over duplicate leads holds the typo number when the real sibling replied", async () => {
+    const REAL = "+17805550150";
+    const TYPO = "+17805550151";
+    const DUP_EMAIL = "duplicate-lead@example.com";
+    const businessId = await seedBusiness(db, "SkipIfBooked Duplicate Leads");
+    await seedTelnyx(businessId);
+    await seedContact(db, businessId, REAL, { email: DUP_EMAIL });
+    await seedContact(db, businessId, TYPO, { email: DUP_EMAIL });
+    const flowId = await createFlow(db, businessId, twoTextFlow());
+    // The typo run is enqueued first so the corrected run is newer: the
+    // scan lists newest first, so the corrected plan is processed first
+    // and the shared sibling cache is the bug's trigger.
+    const runTypo = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: TYPO, lead_email: DUP_EMAIL, lead_name: "Dup Lead" }
+    );
+    const runReal = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: REAL, lead_email: DUP_EMAIL, lead_name: "Dup Lead" }
+    );
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+    expect((await getRun(db, runReal)).status).toBe("done");
+    expect((await getRun(db, runTypo)).status).toBe("done");
+
+    // The real sibling replied after the runs started.
+    const { data: realRow, error: realErr } = await db
+      .from("ai_flow_runs")
+      .select("created_at")
+      .eq("id", runReal)
+      .single();
+    expect(realErr).toBeNull();
+    const replyAt = new Date(
+      new Date((realRow as { created_at: string }).created_at).getTime() + 60_000
+    ).toISOString();
+    const { error: replyErr } = await db.from("sms_inbound_jobs").insert({
+      business_id: businessId,
+      customer_e164: REAL,
+      payload: { text: "I already booked" },
+      created_at: replyAt
+    });
+    expect(replyErr).toBeNull();
+
+    // One --contact apply by the shared email covers both runs.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    });
+    let code: number;
+    try {
+      code = await runRecoveryScript(["--flow-id", flowId, "--contact", DUP_EMAIL, "--apply"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(
+      logs.some((l) => l.includes(`Skipped run ${runTypo} step 0: possible_wrong_number.`))
+    ).toBe(true);
+    expect(
+      logs.some((l) =>
+        l.includes(`Skipped run ${runReal} step 0: inbound_reply_after_run_start.`)
+      )
+    ).toBe(true);
+    // Nothing is recovered, so the mistyped number is never texted.
+    const { data: recoveryRows, error: recErr } = await db
+      .from("ai_flow_runs")
+      .select("dedupe_key")
+      .eq("flow_id", flowId)
+      .neq("id", runReal)
+      .neq("id", runTypo);
+    expect(recErr).toBeNull();
+    expect(recoveryRows).toHaveLength(0);
+    await tickWorker();
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === TYPO)).toHaveLength(0);
+    expect(fakeApp.telnyxSends.filter((s) => s.body.to === REAL)).toHaveLength(0);
+  });
+
   it("row 1d: a manual text after the skip holds the step, and the dry run inserts nothing", async () => {
     const leadPhone = "+17805550138";
     const { businessId, flowId, runId } = await seedBookedRun(
