@@ -315,7 +315,7 @@ function hoursDayQualifier(text: string, start: number, end: number): string | n
  * non-money rewrite to the one sentence for the day in question, so an
  * identical hours string for another day is left alone.
  */
-export function sentenceCarriesDayQualifier(sentence: string, qualifier: string): boolean {
+function sentenceCarriesDayQualifier(sentence: string, qualifier: string): boolean {
   for (const match of sentence.matchAll(DAY_WORD_RE)) {
     if (canonicalDayQualifier(match[1] as string) === qualifier) return true;
   }
@@ -329,7 +329,7 @@ export function sentenceCarriesDayQualifier(sentence: string, qualifier: string)
  * hours belong to, and to tell a day-less segment from one naming a
  * day.
  */
-export function dayQualifiersIn(text: string): Set<string> {
+function dayQualifiersIn(text: string): Set<string> {
   const days = new Set<string>();
   for (const match of text.matchAll(DAY_WORD_RE)) {
     days.add(canonicalDayQualifier(match[1] as string));
