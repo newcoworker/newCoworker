@@ -186,10 +186,10 @@ export function HardwareSizePanel({
                   from the failed attempt is already in inventory, that box is
                   adopted and nothing new is bought. A retry never buys a
                   second box while an order is pending: if the failed
-                  attempt&apos;s order is still settling, the retry waits for
-                  it to settle instead of buying again. Allowed only when the
-                  latest job is a failed term renewal. The old box keeps
-                  renewing until cutover succeeds.
+                  attempt&apos;s order is still settling, the retry adopts
+                  the order&apos;s box once it appears instead of buying
+                  again. Allowed only when the latest job is a failed term
+                  renewal. The old box keeps renewing until cutover succeeds.
                 </p>
                 <div className="flex gap-2">
                   <Button

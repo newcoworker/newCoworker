@@ -742,10 +742,20 @@ export async function provisionVpsForBusiness(
     });
     onProgress?.("ssh_key_persisted", { sshKeyId: sshKey.id });
 
-    // `vm.subscription_id` is populated by Hostinger's purchase response. If
-    // absent we fall back to a subscriptions-list lookup below so the lifecycle
-    // engine always has a billing id to cancel.
-    let hostingerBillingSubscriptionId = typeof vm.subscription_id === "string" ? vm.subscription_id : null;
+    // Billing subscription id, first source that has one: the ready
+    // poll's VM detail (the list VM from the purchase response can lack
+    // it while the detail carries it), then the purchase response's VM,
+    // then the order itself. If all three are empty we fall back to a
+    // subscriptions-list lookup below so the lifecycle engine always has
+    // a billing id to cancel.
+    const readySubscriptionId =
+      typeof ready.subscription_id === "string" ? ready.subscription_id : null;
+    const vmSubscriptionId =
+      typeof vm.subscription_id === "string" ? vm.subscription_id : null;
+    const orderSubscriptionId =
+      typeof order.subscriptionId === "string" ? order.subscriptionId : null;
+    let hostingerBillingSubscriptionId =
+      readySubscriptionId ?? vmSubscriptionId ?? orderSubscriptionId;
     if (!hostingerBillingSubscriptionId) {
       try {
         const subs = await client.listBillingSubscriptions();

@@ -2084,23 +2084,14 @@ async function acquireVps(args: {
     }
   }
 
-  if (vpsPool && !skipPoolAdopt && hostingerManaged) {
-    const adopted = await tryAdoptFromPool({
-      businessId,
-      tier,
-      vpsSize,
-      vpsPool,
-      vpsAdopter,
-      getVmState: args.getVmState
-    });
-    if (adopted) return adopted;
-  }
   // No second purchase on retry. Both refusals below run before ANY
-  // Hostinger purchase (the reconciler-note refusal used to be
-  // skipPoolAdopt-only, so a non-renewal retry after a pending timeout
-  // bought again). Both reads fail CLOSED: an inventory or progress
-  // outage throws and buys nothing, exactly like a pool outage does on
-  // the term-renewal path. Buying blind could leave two boxes.
+  // Hostinger purchase or pool claim (the reconciler-note refusal used
+  // to be skipPoolAdopt-only, so a non-renewal retry after a pending
+  // timeout bought again, and the pool adopt used to run before the
+  // pending-order check). Both reads fail CLOSED: an inventory or
+  // progress outage throws and buys nothing, exactly like a pool
+  // outage does on the term-renewal path. Buying blind could leave two
+  // boxes.
   if (hostingerManaged) {
     // (a) A fail-but-charge orphan is pooled unassigned, so the assigned
     // count stays at one (the live box) and buying again would leave two
@@ -2110,8 +2101,8 @@ async function acquireVps(args: {
     // available until it lapses. That row must not block the next term
     // purchase. Do not adopt here: adopt recreates hardware, and this path
     // must not guess which box.
-    // `tied` was read before the pool adopt above and is reused here, so
-    // the refusal sees the same rows the kept-box check saw.
+    // `tied` was read before the kept-box check above and is reused
+    // here, so the refusal sees the same rows the kept-box check saw.
     const orphanPrefix = reconciledOrphanNotePrefix(businessId);
     const notedOrphans = tied.filter(
       (row) =>
@@ -2153,6 +2144,54 @@ async function acquireVps(args: {
         Number.isFinite(updatedAtMs) &&
         now() - updatedAtMs < PENDING_ORDER_REFUSAL_STALE_AFTER_MS
       ) {
+        // Still settling, but the box may already exist: run the same
+        // hostname-scoped reconcile the stale branch uses (from the
+        // order's first pending time, which is what updatedAtMs holds)
+        // and adopt the order's box when it is there. A scan failure
+        // inside the window falls through to the still-settling refusal
+        // below: refusing buys nothing and the order is settling either
+        // way, so a flaky scan does not change the outcome.
+        if (args.reconcileOrphans && vpsPool) {
+          let freshOrphans: ReconciledOrphan[] = [];
+          try {
+            freshOrphans = await args.reconcileOrphans({
+              maxAgeMs: now() - updatedAtMs + 60_000,
+              hostnameOnly: true
+            });
+          } catch (err) {
+            console.warn(
+              `[provisioning] fresh pending-order orphan scan failed for ${businessId}: ` +
+                `${err instanceof Error ? err.message : String(err)}; refusing as still settling`
+            );
+          }
+          const freshMatch = freshOrphans
+            .filter((orphan) =>
+              orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+            )
+            .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
+          if (freshMatch) {
+            const adopted = await tryAdoptSpecificVm({
+              businessId,
+              tier,
+              vpsSize,
+              virtualMachineId: freshMatch.vmId,
+              hostingerBillingSubscriptionId: freshMatch.hostingerBillingSubscriptionId ?? null,
+              vpsPool,
+              vpsAdopter,
+              notes: `adopted fresh pending-order orphan for ${businessId}`,
+              retireOnFailure: false,
+              getVmState: args.getVmState
+            });
+            if (!adopted) {
+              throw new Error(
+                `refusing another VPS purchase for ${businessId}: the pending order's box ` +
+                  `(VM ${freshMatch.vmId}) could not be adopted, so a still-settling Hostinger ` +
+                  "order cannot be ruled out. Buying nothing."
+              );
+            }
+            return adopted;
+          }
+        }
         throw new Error(
           `refusing another VPS purchase for ${businessId}: a Hostinger order for this business ` +
             `is still payment_initiated (latest purchase progress phase purchase_pending at ${latestPurchase.updatedAt}). ` +
@@ -2219,6 +2258,20 @@ async function acquireVps(args: {
         }
       }
     }
+  }
+
+  // The pending-order refusal above runs first: a retry with a still-
+  // settling order must refuse instead of claiming a pooled box.
+  if (vpsPool && !skipPoolAdopt && hostingerManaged) {
+    const adopted = await tryAdoptFromPool({
+      businessId,
+      tier,
+      vpsSize,
+      vpsPool,
+      vpsAdopter,
+      getVmState: args.getVmState
+    });
+    if (adopted) return adopted;
   }
 
   if (skipPoolAdopt && hostingerManaged) {

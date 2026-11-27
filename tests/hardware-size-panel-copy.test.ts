@@ -29,4 +29,12 @@ describe("HardwareSizePanel retry copy", () => {
     expect(text).not.toContain("a new purchase is attempted");
     expect(text).not.toContain("can buy a second box");
   });
+
+  it("says the retry adopts the order's box once it appears", () => {
+    // Bugbot (Medium) on merged #2340: a retry inside 24h now adopts the
+    // order's box instead of refusing, so the copy promises the adopt.
+    // The source spells the apostrophe as &apos;, match it raw.
+    expect(text).toContain("adopts the order&apos;s box once it appears");
+    expect(text).not.toContain("waits for it to settle instead of buying again");
+  });
 });
