@@ -148,7 +148,11 @@ while true; do
     }' -q '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length' \
     | jq -s 'add // 0')
   if [ "$unresolved" -gt 0 ]; then
-    echo "::error::e2e gate: ${unresolved} unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help)."
+    # The marker is the signal the auto-merge gate reads back: a failed
+    # Vercel Deploy / E2E check whose annotations carry
+    # e2e-gate-thread-block failed only because threads were open, so once
+    # they resolve the gate may re-request the job once per head SHA.
+    echo "::error::e2e-gate-thread-block: ${unresolved} unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help)."
     exit 1
   fi
 
