@@ -4949,7 +4949,13 @@ describe("provisioning/orchestrate", () => {
       // runs, so no pool claim happens.
       expect(pool.claim).not.toHaveBeenCalled();
       expect(orphanReconciler).toHaveBeenCalledWith(
-        expect.objectContaining({ hostnameOnly: true })
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the stale scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000
+        })
       );
     });
 
@@ -5332,9 +5338,10 @@ describe("provisioning/orchestrate", () => {
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const pendingAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
       const latestPurchaseStatus = vi.fn().mockResolvedValue({
         phase: "purchase_pending",
-        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+        updatedAt: pendingAt
       });
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
@@ -5358,7 +5365,13 @@ describe("provisioning/orchestrate", () => {
       expect(result.vpsId).toBe("1863856");
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-21");
       expect(orphanReconciler).toHaveBeenCalledWith(
-        expect.objectContaining({ hostnameOnly: true })
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the fresh scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000
+        })
       );
       expect(vpsProvisioner).not.toHaveBeenCalled();
     });

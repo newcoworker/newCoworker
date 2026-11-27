@@ -620,6 +620,12 @@ export async function provisionVpsForBusiness(
     // place that knows what a purchase reply looks like.
     const order = await client.purchaseVirtualMachine(purchaseReq);
     let vm = order.virtualMachines[0];
+    // True only when the VM below came from the pending-order poll: a
+    // completed purchase's response VM had its embedded setup applied by
+    // Hostinger, so it must never get a second /setup even when the
+    // response omits the hostname. Only a polled payment_initiated VM
+    // can be unbuilt (KYP: created with the default hostname, no setup).
+    let polledForPendingVm = false;
     if (order.status === "payment_initiated") {
       // The charge landed but payment has not settled yet, so Hostinger
       // returned an order with no VM. Emit purchase_pending the moment
@@ -679,9 +685,11 @@ export async function provisionVpsForBusiness(
         onProgress,
         purchaseStartedAtMs,
         inventoryVmIds,
+        expectedPlan: vpsSize,
         now,
         lastProgressAtMs: pendingEmittedAtMs
       });
+      polledForPendingVm = true;
     }
     onProgress?.("purchase_completed", {
       virtualMachineId: vm.id,
@@ -695,6 +703,23 @@ export async function provisionVpsForBusiness(
     // of abandoning it, a window it could not see when it keyed only on a
     // failure of the purchase CALL.
     return await postPurchase(vm.id, async () => {
+    // KYP: a payment_initiated order's VM is created with Hostinger's
+    // default hostname and NO setup, so waiting for `running` would spin
+    // until the ready timeout on a box that will never boot itself. Run
+    // the same setup payload the purchase carried the moment the poll
+    // matches such a box, then wait for it as usual. A box already
+    // wearing our hostname had its setup applied by Hostinger and is
+    // left alone, as is any VM from a completed purchase response.
+    // Inside postPurchase so a setup failure is retagged
+    // with the VM id and the reconciler can adopt the paid box.
+    if (polledForPendingVm && isUnbuiltHostingerVm(vm)) {
+      logger.warn("pending-order VM never had setup run; running /setup now", {
+        businessId: input.businessId,
+        virtualMachineId: vm.id,
+        hostname: vm.hostname ?? null
+      });
+      await client.setupVirtualMachine(vm.id, setup);
+    }
     // 5. Poll for `running` + public IPv4. Hostinger's API returns the VPS
     //    immediately in `initial`/`installing`; we don't get an SSH-ready IP
     //    until it flips to `running`.
@@ -1110,6 +1135,18 @@ function assertSafeTier(tier: string): asserts tier is "starter" | "standard" {
  * The hostname match is the same signature the fail-but-charge reconciler
  * uses, so a VM found here is the box this order paid for.
  *
+ * A `payment_initiated` order ALSO matches an unbuilt VM: Hostinger
+ * creates the box immediately with its default hostname
+ * (`srvNNNNNNN.hstgr.cloud`) and does NOT run the purchase-embedded
+ * setup (KYP, Nov 27 2026: VM 2206540 sat unbuilt for 25 minutes while
+ * the poll waited for a purchase hostname that could never appear). An
+ * unbuilt match needs every discriminator at once — fresh (created
+ * at/after the purchase started), absent from `vps_inventory`, the
+ * expected plan, still `initial` with no template and a default (or
+ * unset) hostname — and the poll fails closed when the hostname and
+ * unbuilt matches together number anything but exactly one. The caller
+ * runs `/setup` on an unbuilt match before waiting for `running`.
+ *
  * Emits `purchase_pending` progress at most once a minute so the job
  * heartbeat stays fresh through a long settle instead of going stale and
  * letting the stuck-job checker start a second run. On timeout throws a
@@ -1143,6 +1180,14 @@ async function waitForPendingOrderVm(args: {
   purchaseStartedAtMs: number;
   /** VM ids already recorded in vps_inventory; none of them is this order's VM. */
   inventoryVmIds?: Set<number>;
+  /**
+   * Hardware size this purchase bought. An unbuilt (default-hostname) VM
+   * counts only when its plan normalizes to this size: without it a
+   * concurrent same-second purchase for another business is
+   * indistinguishable from this order's box. When omitted the unbuilt
+   * match is disabled and the poll behaves as before.
+   */
+  expectedPlan?: VpsSize;
   now?: () => number;
   /**
    * Wall-clock ms of an already-emitted purchase_pending beat (the
@@ -1179,13 +1224,30 @@ async function waitForPendingOrderVm(args: {
     // (created at/after the purchase started, 5s skew slack), is absent
     // from vps_inventory, and is the ONLY such match. A VM with no usable
     // created_at cannot be proven fresh, so it never matches.
-    const candidates = vms.filter((vm) => {
-      if (vm.hostname !== args.hostname) return false;
+    const fresh = (vm: VirtualMachine): boolean => {
       if (args.inventoryVmIds?.has(vm.id)) return false;
       const createdAtMs = Date.parse(vm.created_at ?? "");
       if (!Number.isFinite(createdAtMs) || createdAtMs < earliestCreatedAtMs) return false;
       return true;
+    };
+    const hostnameCandidates = vms.filter((vm) => {
+      if (vm.hostname !== args.hostname) return false;
+      return fresh(vm);
     });
+    // KYP: a payment_initiated order's VM wears Hostinger's default
+    // hostname until /setup runs, so it never matches by hostname. Match
+    // it as unbuilt instead — fresh, right plan, still initial with no
+    // template and a default (or unset) hostname — so the caller can run
+    // /setup on it immediately instead of burning the poll window.
+    const unbuiltCandidates =
+      args.expectedPlan === undefined
+        ? []
+        : vms.filter((vm) => {
+            if (!fresh(vm)) return false;
+            if (!isUnbuiltHostingerVm(vm)) return false;
+            return normalizeHostingerPlanSlug(vm.plan) === args.expectedPlan;
+          });
+    const candidates = [...hostnameCandidates, ...unbuiltCandidates];
     if (candidates.length > 1) {
       // Tag it as a HostingerApiError at the purchase endpoint, like the
       // poll timeout: the charge landed, so the orchestrator's
@@ -1379,6 +1441,51 @@ export function truncateBusinessId(id: string): string {
  */
 export function defaultPurchaseHostname(businessId: string): string {
   return `nc-${truncateBusinessId(businessId)}.newcoworker.com`;
+}
+
+/**
+ * True when `hostname` is the one Hostinger assigns to a VM it creates
+ * before any setup runs: `srvNNNNNNN.hstgr.cloud` (or an unset hostname).
+ *
+ * KYP, Nov 27 2026: a `payment_initiated` purchase creates the VM
+ * immediately with this default hostname and does NOT run the
+ * purchase-embedded setup, so the box never wears our purchase hostname
+ * until something calls `/setup` on it. A hostname-only lookup can never
+ * see it, which burned the full 25-minute poll window. The default
+ * hostname is the tell that setup never ran.
+ */
+function isDefaultHostingerHostname(hostname: string | undefined | null): boolean {
+  if (typeof hostname !== "string" || hostname.trim().length === 0) return true;
+  return /^srv\d+\.hstgr\.cloud$/i.test(hostname.trim());
+}
+
+/**
+ * True when a VM was created by a purchase but its setup never ran:
+ * still in `initial`, no template applied, and wearing Hostinger's
+ * default hostname (or none). This is the same "never set up" signal
+ * `adoptVps` uses to decide to call `/setup` first.
+ *
+ * Exported for the fail-but-charge reconciler, which needs the same
+ * definition so its `hostnameOnly` lookups can find the KYP box.
+ */
+export function isUnbuiltHostingerVm(
+  vm: Pick<VirtualMachine, "state" | "template" | "hostname">
+): boolean {
+  return vm.state === "initial" && !vm.template && isDefaultHostingerHostname(vm.hostname);
+}
+
+/**
+ * Normalize Hostinger's human plan label ("KVM 2") to our VpsSize slug
+ * ("kvm2"). Mirrors `normalizeHostingerPlan` in
+ * `src/lib/provisioning/reconcile-orphans.ts`; kept separate because that
+ * module imports this one, so importing it back would be a cycle.
+ */
+function normalizeHostingerPlanSlug(plan: string | undefined | null): VpsSize | null {
+  if (!plan) return null;
+  const slug = plan.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return slug === "kvm1" || slug === "kvm2" || slug === "kvm4" || slug === "kvm8"
+    ? slug
+    : null;
 }
 
 /* c8 ignore next 3 -- trivial default; tests inject a mock sleep */
