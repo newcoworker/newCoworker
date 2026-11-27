@@ -389,11 +389,13 @@ function expandDayRange(first: string, last: string): Set<string> {
  * these states no day's hours ("holidays 9am-5pm" is holiday hours,
  * "lunch 12pm-1pm" is lunch hours, not any day's). A range in such
  * a segment is skipped in detection, and never inherits a
- * neighbouring day. Only a segment naming no day at all is
- * skipped: a day plus a label still binds the day ("Saturdays
- * lunch 11am-2pm" is Saturday hours).
+ * neighbouring day. Round 21 (blocker 4): the skip applies even
+ * when the segment also names a day ("Saturdays lunch 11am-2pm"
+ * is lunch hours, not Saturday hours), and it never becomes plain
+ * hours.
  */
-const NON_DAY_LABEL_RE = /\b(?:holidays?|lunch|dinner|by\s+appointment)\b/i;
+const NON_DAY_LABEL_RE =
+  /\b(?:holidays?|lunch|dinner|brunch|happy\s+hour|phones?|kitchen|by\s+appointment)\b/i;
 
 /** Whether a separator ends a comma run: a semicolon, or a pipe, which separates schedule entries the same way. */
 function endsCommaRun(char: string): boolean {
@@ -402,14 +404,16 @@ function endsCommaRun(char: string): boolean {
 
 /**
  * The segments of one sentence, as spans relative to the sentence:
- * split on comma, semicolon, "&", "|", and "and", except an "and",
- * "&", or "|" joining two day words, which stays inside one
- * segment. Detection, rewrite, and redaction all split sentences
- * this way, so a range's day in detection is the same day its
- * segment states in rewrite. A schedule like "9am-5pm weekdays and
- * 10am-2pm Saturdays" is one sentence with two segments, each naming
- * its own day, while "Monday and Tuesday 9am-5pm" and "Mon-Fri and
- * Sat 9am-5pm" stay one segment naming both days.
+ * split on comma, semicolon, "&", "|", and "and", except an "and"
+ * or "&" joining two day words, which stays inside one segment.
+ * Detection, rewrite, and redaction all split sentences this way,
+ * so a range's day in detection is the same day its segment states
+ * in rewrite. A schedule like "9am-5pm weekdays and 10am-2pm
+ * Saturdays" is one sentence with two segments, each naming its
+ * own day, while "Monday and Tuesday 9am-5pm" and "Mon-Fri and
+ * Sat 9am-5pm" stay one segment naming both days. Round 21: a "|"
+ * always splits, even between two day words, so "Mon-Fri | Sat
+ * 10am-2pm" never merges into a single Mon-Sat segment.
  */
 function sentenceSegments(sentence: string): Array<{ start: number; end: number }> {
   const segments: Array<{ start: number; end: number }> = [];
@@ -419,8 +423,8 @@ function sentenceSegments(sentence: string): Array<{ start: number; end: number 
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const index = match.index ?? 0;
     const token = match[0];
-    if (token !== "," && token !== ";") {
-      // "and" / "&" / "|" joins two day words: keep the phrase in one
+    if (token !== "," && token !== ";" && token !== "|") {
+      // "and" / "&" joins two day words: keep the phrase in one
       // segment instead of splitting it into two one-day segments.
       const beforeWord = sentence
         .slice(0, index)
@@ -503,9 +507,11 @@ function bindRangeDays(
   // Round 20 (item 2): a segment naming something other than a
   // day ("holidays", "lunch", "dinner", "by appointment") states
   // no day's hours, so the range is skipped and never inherits a
-  // neighbouring day. Only a segment naming no day at all is
-  // skipped: a day plus a label still binds the day.
-  if (NON_DAY_LABEL_RE.test(segText) && daySetIn(segText).size === 0) {
+  // neighbouring day. Round 21 (blocker 4): the skip applies even
+  // when the segment also names a day, and it covers brunch, happy
+  // hour, phones, and kitchen too: a qualified range never becomes
+  // plain hours.
+  if (NON_DAY_LABEL_RE.test(segText)) {
     return {
       days: new Set<string>(),
       ambiguous: false,
@@ -860,6 +866,18 @@ function adjacentListDays(
     // states nothing, so the list continues past it.
     if (isListFiller(text)) continue;
     if (!isBareDayList(text)) break;
+    // Round 21 (blocker 3): a bare day list with an hours range in
+    // the next segment past it is trailing that range, not leading
+    // this one: "Open 9am-5pm, Mon-Fri, Sat 10am-2pm" must not key
+    // the Saturday range Mon-Sat. The list ends here, without
+    // taking the trailing list's days.
+    const beyond = segments[j + direction];
+    if (
+      beyond !== undefined &&
+      sentence.slice(beyond.start, beyond.end).match(HOURS_RE) !== null
+    ) {
+      break;
+    }
     for (const day of daySetIn(text)) {
       days.add(day);
     }
@@ -1299,7 +1317,9 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   // conflict, a self-conflict, or a wrong edit is not. Only emitted
   // ranges count: a skipped range (ambiguous with a day set, or in
   // a segment naming something other than a day) states no fact, so
-  // it cannot suppress its sentence.
+  // it cannot suppress its sentence. Round 21 adds two more drops:
+  // the same excerpt tied to two containing day sets, and a
+  // day-less range followed by a bare day list after a pipe.
   const suppressedSpans = new Set<string>();
   {
     const bySentence = new Map<
@@ -1310,6 +1330,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
         excerpt: string;
         days: Set<string>;
         boundInOwnSegment: boolean;
+        start: number;
       }>
     >();
     for (const match of text.matchAll(HOURS_RE)) {
@@ -1332,7 +1353,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
         normalized: `${start}-${end}`,
         excerpt: match[0].trim().replace(/\s+/g, " "),
         days,
-        boundInOwnSegment
+        boundInOwnSegment,
+        start: matchStart
       });
       bySentence.set(spanKey, list);
     }
@@ -1362,11 +1384,57 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       // with the day set the excerpt is tied to is not a stuck
       // shape, and occurrences that each sit inside their own day
       // segment keep their facts, even when they share an excerpt.
+      // Round 21 (blocker 1): the same excerpt tied to two
+      // overlapping day sets where one contains the other is a
+      // stuck shape too: a confirm for the inner day fails at the
+      // wider occurrence ("Some locations could not be updated..."),
+      // so the sentence emits no hours fact. Equal sets are fine:
+      // the rewrite targets every occurrence whose bound set equals
+      // the key. Disjoint sets keep emitting.
+      const setsByExcerpt = new Map<string, Array<Set<string>>>();
+      for (const range of ranges) {
+        if (range.days.size === 0) continue;
+        const sets = setsByExcerpt.get(range.excerpt) ?? [];
+        sets.push(range.days);
+        setsByExcerpt.set(range.excerpt, sets);
+      }
+      let contained = false;
+      for (const sets of setsByExcerpt.values()) {
+        for (const a of sets) {
+          for (const b of sets) {
+            if (a.size < b.size && [...a].every((day) => b.has(day))) contained = true;
+          }
+        }
+      }
+      // Round 21 (blocker 2): a bare day list right after a pipe and
+      // after a day-less range leaves the binding unclear (round 19
+      // gave the weekday, round 20 gave plain hours), so the
+      // sentence is dropped instead of emitting either reading. A
+      // semicolon keeps the plain-hours reading: only a pipe
+      // triggers this.
+      const spanParts = spanKey.split("-").map(Number);
+      const spanStart = spanParts[0] as number;
+      const spanEnd = spanParts[1] as number;
+      const sentence = text.slice(spanStart, spanEnd);
+      const segments = sentenceSegments(sentence);
+      const hasPipeBareList = ranges.some((range) => {
+        if (range.days.size !== 0) return false;
+        const rangeStart = range.start - spanStart;
+        return segments.some(
+          (segment, j) =>
+            j > 0 &&
+            segment.start > rangeStart &&
+            sentence[segment.start - 1] === "|" &&
+            isBareDayList(sentence.slice(segment.start, segment.end))
+        );
+      });
       if (
         [...valuesByKey.values()].some((values) => values.size > 1) ||
         [...bindingsByExcerpt.values()].some(({ clear, unclear }) =>
           [...unclear].some((u) => [...clear].some((c) => c !== u))
-        )
+        ) ||
+        contained ||
+        hasPipeBareList
       ) {
         suppressedSpans.add(spanKey);
       }
@@ -1402,6 +1470,14 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     if (ambiguous && days.size > 0) continue;
     const factKey = canonicalHoursKey(days);
     const qualifier = factKey === "hours" ? null : factKey.slice("hours:".length);
+    // Round 21 (blocker 1, general guard): a day key is emitted
+    // only when the rewrite can pin it to exactly one sentence span
+    // for this excerpt. Several sentences stating the same day's
+    // hours would leave a confirm with no single span to rewrite,
+    // so the fact is dropped rather than stuck.
+    if (qualifier !== null && daySentenceSpans(text, display, qualifier).length !== 1) {
+      continue;
+    }
     push({
       kind: "hours",
       factKey,
