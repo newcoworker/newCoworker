@@ -670,6 +670,34 @@ function failedEdit(location: ConflictLocation, reason: string): ConflictEditRec
   };
 }
 
+/**
+ * Whether `text` states `excerpt` for `dayQualifier` in a segment
+ * naming both that day and another day: the stale hours are there,
+ * but no replacement can touch one day without rewriting the other.
+ */
+function excerptSitsInBothDaysSegment(text: string, excerpt: string, dayQualifier: string): boolean {
+  return daySentenceSpans(text, excerpt, dayQualifier).some((span) =>
+    daySegmentBothDaysOffsets(text.slice(span.start, span.end), excerpt, dayQualifier).length > 0
+  );
+}
+
+/**
+ * The failure reason when a rewrite leaves a stale copy behind: when
+ * the stale hours sit in a segment naming two days, say so, so the
+ * owner sees why the spot cannot be fixed automatically instead of
+ * being told the source moved.
+ */
+function staleCopyFailureReason(
+  before: string,
+  location: ConflictLocation,
+  dayQualifier?: string | null
+): string {
+  if (dayQualifier && excerptSitsInBothDaysSegment(before, location.excerpt, dayQualifier)) {
+    return "The hours sit in a segment naming two days, so the spot cannot be rewritten for one day alone and was left unchanged.";
+  }
+  return "A stale copy of the old value remains, so this spot was left unchanged.";
+}
+
 function skippedEdit(location: ConflictLocation, reason: string): ConflictEditRecord {
   return {
     location: location.location,
@@ -729,10 +757,7 @@ async function rewriteIdentityLocation(
     const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
     if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
       return [
-        failedEdit(
-          location,
-          "A stale copy of the old value remains, so this spot was left unchanged."
-        )
+        failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
       ];
     }
     planned.push({ index: target.index, before, after });
@@ -816,10 +841,7 @@ async function rewriteDocLocation(
     const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
     if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
       return [
-        failedEdit(
-          location,
-          "A stale copy of the old value remains, so this spot was left unchanged."
-        )
+        failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
       ];
     }
     const spliced = replaceIdentitySection(next, { index: target.index }, after);
@@ -894,10 +916,7 @@ async function rewriteFlowLocation(
   const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
   if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
     return [
-      failedEdit(
-        location,
-        "A stale copy of the old value remains, so this spot was left unchanged."
-      )
+      failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
     ];
   }
   step[ref.field] = after;
