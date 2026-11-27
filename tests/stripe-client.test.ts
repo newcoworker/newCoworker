@@ -132,9 +132,9 @@ describe("stripe/client", () => {
   it("getStripe returns a Stripe instance pinned to the endive API version", () => {
     const stripe = getStripe();
     expect(stripe).toBeDefined();
-    expect(STRIPE_API_VERSION).toBe("2026-10-28.endive");
+    expect(STRIPE_API_VERSION).toBe("2026-11-18.endive");
     expect(mockStripeCtor).toHaveBeenCalledWith("sk_test_mock", {
-      apiVersion: "2026-10-28.endive"
+      apiVersion: "2026-11-18.endive"
     });
   });
 
