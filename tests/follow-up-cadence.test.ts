@@ -24,10 +24,13 @@ import {
   defaultFirstWeekCadence,
   emptyCadenceState,
   followUpHumanReplied,
+  followUpLatestReplyNotInterested,
+  NURTURE_DEFAULT_PAUSE_DAYS,
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
   readResponsePauseTrigger,
+  responsePauseStampFromMs,
   responsePauseStartedAtMs,
   responsePauseUntilMs,
   usableEmail,
@@ -893,6 +896,22 @@ function emailRow(id: string, createdAtMs: number, from = REPLY_EMAIL) {
   };
 }
 
+/** An SMS row carrying a Telnyx webhook envelope for the reply text. */
+function smsPayloadRow(id: string, createdAtMs: number, text: string) {
+  return {
+    id,
+    business_id: REPLY_BIZ,
+    customer_e164: REPLY_PHONE,
+    created_at: new Date(createdAtMs).toISOString(),
+    payload: { data: { payload: { text } } }
+  };
+}
+
+/** An email row carrying the body preview the classifier reads. */
+function emailPreviewRow(id: string, createdAtMs: number, bodyPreview: string | null) {
+  return { ...emailRow(id, createdAtMs), body_preview: bodyPreview };
+}
+
 function replyDb(
   sms: FakeReplyRow[] = [],
   email: FakeReplyRow[] = [],
@@ -989,7 +1008,8 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
     const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
     expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)).toEqual({
       channel: "sms",
-      id: "sms-opening"
+      id: "sms-opening",
+      createdAtMs: pauseWriteAt + 30_000
     });
   });
 
@@ -1019,7 +1039,8 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
     const { db } = replyDb([], [emailRow("email-opening", pauseWriteAt + 30_000)]);
     expect(await followUpHumanReplied(db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)).toEqual({
       channel: "email",
-      id: "email-opening"
+      id: "email-opening",
+      createdAtMs: pauseWriteAt + 30_000
     });
   });
 
@@ -1032,7 +1053,7 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
       await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {
         sms: "sms-opening"
       })
-    ).toEqual({ channel: "sms", id: "sms-second" });
+    ).toEqual({ channel: "sms", id: "sms-second", createdAtMs: openingReplyAt + 2 * dayMs });
   });
 
   it("a reply from before the pause never counts", async () => {
@@ -1124,23 +1145,84 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
       cutoffMs,
       readResponsePauseTrigger(vars)
     );
-    expect(found).toEqual({ channel: "sms", id: "sms-opening" });
-    // The step extends the pause from this wake, so the decision defers
-    // on the new pause instead of sending the next touch.
-    const pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(wakeMs, 5));
-    expect(pausedUntilMs).toBe(wakeMs + 5 * dayMs);
+    expect(found).toEqual({
+      channel: "sms",
+      id: "sms-opening",
+      createdAtMs: pauseWriteAt + 30_000
+    });
+    // The step extends the pause from the reply's created_at, not this
+    // wake, so the decision defers on the new pause instead of sending
+    // the next touch. The new pause ends ~30s past the recorded end, so
+    // the wake here is just before the recorded end, still inside it.
+    if (!found) throw new Error("expected the opening reply");
+    const pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(found.createdAtMs, 5)
+    );
+    expect(pausedUntilMs).toBe(recordedPauseUntilMs + 30_000);
+    const earlyWakeMs = recordedPauseUntilMs - 60_000;
     const deferred = decideFollowUp({
       cadence,
       state: sentOne(),
-      facts: facts({ nowMs: wakeMs, humanReplied: found !== null, pausedUntilMs })
+      facts: facts({ nowMs: earlyWakeMs, humanReplied: found !== null, pausedUntilMs })
     });
     expect(deferred).toMatchObject({
       action: "defer",
       reason: "paused",
-      resumeAtMs: wakeMs + 5 * dayMs
+      resumeAtMs: recordedPauseUntilMs + 30_000
     });
     if (deferred.action !== "defer") return;
     expect(deferred.state.index).toBe(1);
+  });
+
+  it("a wake days after the reply pauses from the reply, not the wake", async () => {
+    // Round 18, item 7: the backstop pause starts at the reply's
+    // created_at, so a run that wakes days late does not stretch the
+    // pause by those days.
+    const lateWakeMs = recordedPauseUntilMs + 3 * dayMs;
+    const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {});
+    expect(found).toEqual({ channel: "sms", id: "sms-opening", createdAtMs: pauseWriteAt + 30_000 });
+    if (!found) throw new Error("expected the opening reply");
+    // The pause runs 5 days from the reply, not from the late wake: it
+    // ends ~30s past the recorded end, not 3 days past it.
+    const pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(found.createdAtMs, 5)
+    );
+    expect(pausedUntilMs).toBe(recordedPauseUntilMs + 30_000);
+    expect(pausedUntilMs).toBeLessThan(lateWakeMs);
+  });
+
+  it("a reply row with no usable created_at reads as 0", async () => {
+    // Round 18, item 7: createdAtMs is 0 when the row carries none or
+    // junk, so the backstop falls back to the wake for that reply.
+    const { db } = replyDb([
+      {
+        id: "sms-junk",
+        business_id: REPLY_BIZ,
+        customer_e164: REPLY_PHONE,
+        created_at: "not a date"
+      }
+    ]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})).toEqual(
+      { channel: "sms", id: "sms-junk", createdAtMs: 0 }
+    );
+    const vps = vpsReplyDb();
+    try {
+      const noDate = stubGateway([{ id: "email-vps-nodate" }]);
+      expect(
+        await followUpHumanReplied(vps.db, REPLY_BIZ_VPS, null, REPLY_EMAIL, cutoffMs, {})
+      ).toEqual({ channel: "email", id: "email-vps-nodate", createdAtMs: 0 });
+      expect(noDate.fetchMock).toHaveBeenCalledTimes(1);
+      const emptyDate = stubGateway([{ id: "email-vps-empty", created_at: "" }]);
+      expect(
+        await followUpHumanReplied(vps.db, REPLY_BIZ_VPS, null, REPLY_EMAIL, cutoffMs, {})
+      ).toEqual({ channel: "email", id: "email-vps-empty", createdAtMs: 0 });
+      expect(emptyDate.fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("wake at the original pause end sends the next touch on the email path too", async () => {
@@ -1201,7 +1283,9 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
 
   it("a vps tenant reads the reply from their box, not the central table", async () => {
     const { db } = vpsReplyDb();
-    const gateway = stubGateway([{ id: "email-vps" }]);
+    const gateway = stubGateway([
+      { id: "email-vps", created_at: new Date(pauseWriteAt + 30_000).toISOString() }
+    ]);
     try {
       const found = await followUpHumanReplied(
         db,
@@ -1211,7 +1295,11 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
         cutoffMs,
         {}
       );
-      expect(found).toEqual({ channel: "email", id: "email-vps" });
+      expect(found).toEqual({
+        channel: "email",
+        id: "email-vps",
+        createdAtMs: pauseWriteAt + 30_000
+      });
       expect(gateway.fetchMock).toHaveBeenCalledTimes(1);
       expect(gateway.calls[0]?.url).toContain("/v1/select");
       const sent = gateway.calls[0]?.body as { table?: string; filters?: unknown[] };
@@ -1249,6 +1337,314 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
   });
 });
 
+describe("o6i7: followUpHumanReplied returns the newest reply across channels", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const oldAt = anchor + 60 * 60_000;
+  const freshAt = anchor + 2 * dayMs;
+
+  it("an old and a fresh SMS: the newest wins even when the mock returns the old one first", async () => {
+    // The lookup used limit(1) with no ordering, so the row the store
+    // returned first won: an old reply could stand in for a fresh one
+    // and nurture could send right after the lead answered.
+    const { db, calls } = replyDb([smsRow("sms-old", oldAt), smsRow("sms-fresh", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-fresh",
+      createdAtMs: freshAt
+    });
+    expect(
+      calls.some(
+        (c) =>
+          c.table === "sms_inbound_jobs" &&
+          c.name === "order" &&
+          c.args[0] === "created_at" &&
+          (c.args[1] as { ascending: boolean }).ascending === false
+      )
+    ).toBe(true);
+  });
+
+  it("an older SMS with a newer email: the email wins", async () => {
+    // SMS was checked first and returned at once, so a newer email
+    // reply never counted.
+    const { db } = replyDb([smsRow("sms-old", oldAt)], [emailRow("email-new", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "email",
+      id: "email-new",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a same-instant SMS and email tie goes to the SMS", async () => {
+    // Same tie-break as the not-interested classifier: the SMS wins.
+    const { db } = replyDb([smsRow("sms-tie", freshAt)], [emailRow("email-tie", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-tie",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a vps tenant orders the box read newest-first too", async () => {
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([
+      { id: "email-vps", created_at: new Date(freshAt).toISOString() }
+    ]);
+    try {
+      expect(
+        await followUpHumanReplied(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor, {})
+      ).toEqual({ channel: "email", id: "email-vps", createdAtMs: freshAt });
+      const sent = gateway.calls[0]?.body as { order?: Array<Record<string, unknown>> };
+      expect(sent.order).toEqual([{ column: "created_at", ascending: false }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("o6i3/o5mi: the backstop stamps a finite pause from the wake", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const replyAt = anchor + 2 * 60 * 60_000;
+  const pauseDays = 5;
+  // A finite pauseOnResponse cadence, one touch already sent.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+
+  it("the stamp helper measures nurture from the reply and a finite flow from the wake", () => {
+    expect(responsePauseStampFromMs(true, replyAt, replyAt + 10 * dayMs)).toBe(replyAt);
+    expect(responsePauseStampFromMs(true, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+    expect(responsePauseStampFromMs(false, replyAt, replyAt + 10 * dayMs)).toBe(
+      replyAt + 10 * dayMs
+    );
+    expect(responsePauseStampFromMs(false, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+  });
+
+  it("a late wake on a finite pauseOnResponse flow defers as paused, on the decision itself", async () => {
+    // The reply is 10 days old, older than the 5-day pause, and no
+    // pause was ever stamped. A reply-anchored stamp would already be
+    // expired at this wake, so the series would end as human_replied.
+    // The wake-anchored stamp still defers for the full pause.
+    const cadence = hqDecayCadence();
+    const wakeMs = replyAt + 10 * dayMs;
+    const { db } = replyDb([smsRow("sms-old", replyAt)]);
+    const found = await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor, {});
+    expect(found).toEqual({ channel: "sms", id: "sms-old", createdAtMs: replyAt });
+    if (!found) throw new Error("expected the old reply");
+    const pausedUntilMs = Math.max(
+      0,
+      responsePauseUntilMs(responsePauseStampFromMs(false, found.createdAtMs, wakeMs), pauseDays)
+    );
+    expect(pausedUntilMs).toBe(wakeMs + pauseDays * dayMs);
+    const deferred = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: found !== null,
+        humanReplyAtMs: found.createdAtMs,
+        pausedUntilMs,
+        pauseDays
+      })
+    });
+    expect(deferred).toMatchObject({ action: "defer", reason: "paused" });
+    if (deferred.action !== "defer") return;
+    expect(deferred.resumeAtMs).toBe(pausedUntilMs);
+    expect(deferred.state.index).toBe(1);
+    // The contrast: stamped from the reply, the pause already ended,
+    // so the same wake ends the series as human_replied instead.
+    const replyAnchoredMs = responsePauseUntilMs(found.createdAtMs, pauseDays);
+    expect(replyAnchoredMs).toBeLessThan(wakeMs);
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sentOne(),
+        facts: facts({
+          nowMs: wakeMs,
+          humanReplied: true,
+          humanReplyAtMs: found.createdAtMs,
+          pausedUntilMs: replyAnchoredMs,
+          pauseDays
+        })
+      })
+    ).toMatchObject({ action: "done", reason: "human_replied" });
+  });
+});
+
+describe("nurture pause: the opening reply does not count again after the pause", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // A nurture flow sets no pauseOnResponse, so the backstop stamps the
+  // pause with the 5-day nurture default. The opening reply arrives 2h
+  // after the anchor; the pause is stamped at the next wake, 1h later.
+  // No trigger is recorded (a pause stamped before triggers were kept),
+  // so the time cutoff is the only guard: it must be the pause start.
+  const openingReplyAt = anchor + 2 * 60 * 60_000;
+  const pauseWriteAt = openingReplyAt + 60 * 60_000;
+  const recordedPauseUntilMs = pauseWriteAt + 5 * dayMs;
+
+  it("the effective nurture days put the pause start at the stamp", () => {
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)).toBe(
+      pauseWriteAt
+    );
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, null)).toBe(0);
+  });
+
+  it("the opening reply is not found at the pause-end wake", async () => {
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)
+    );
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toBeNull();
+  });
+
+  it("the same reply counts again when the cutoff uses the flow-only days", async () => {
+    // The bug mode, pinned so the contrast is explicit: with the flow-only
+    // days (null, no pauseOnResponse) the cutoff is 0, the opener counts
+    // again, and the series re-pauses forever instead of resuming.
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(anchor, responsePauseStartedAtMs(recordedPauseUntilMs, null));
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toEqual({ channel: "sms", id: "sms-opening", createdAtMs: openingReplyAt });
+  });
+});
+
+describe("latest reply classification: only the newer reply counts", () => {
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const hour = 60 * 60_000;
+  const check = (db: unknown, dial: string | null = REPLY_PHONE, email = REPLY_EMAIL) =>
+    followUpLatestReplyNotInterested(
+      db as never,
+      REPLY_BIZ,
+      dial,
+      email,
+      anchor
+    );
+
+  it("a refusal by text followed by re-engaging by email is not a refusal", async () => {
+    // Round 18, item 5: only the newer reply classifies. The older text
+    // refusal must not end the series once the lead re-engages by email.
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a re-engagement by text followed by a refusal by email is a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by text alone is a refusal", async () => {
+    const { db } = replyDb([
+      smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")
+    ]);
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by email alone is a refusal", async () => {
+    const { db } = replyDb(
+      [],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a warm reply alone is not a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Yes, Tuesday works for me.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("no replies is not a refusal", async () => {
+    const { db } = replyDb([]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("on a tie the SMS wins", async () => {
+    const refusalSms = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(refusalSms.db)).toBe(true);
+    const refusalEmail = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(refusalEmail.db)).toBe(false);
+  });
+
+  it("skips the SMS lookup with no dial, and the email lookup with no email", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db, null)).toBe(true);
+    expect(await check(db, REPLY_PHONE, "")).toBe(true);
+  });
+
+  it("a reply row with no payload does not count", async () => {
+    const { db } = replyDb(
+      [smsRow("sms-nopayload", anchor + hour)],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("an email preview of null reads as no reply", async () => {
+    const { db } = replyDb([], [emailPreviewRow("email-null", anchor + hour, null)]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a null page reads as no reply", async () => {
+    const smsNull = replyDb([], [], { sms_inbound_jobs: { data: null } });
+    expect(await check(smsNull.db)).toBe(false);
+    const emailNull = replyDb([], [], { email_log: { data: null } });
+    expect(await check(emailNull.db)).toBe(false);
+  });
+
+  it("a lookup error throws so the run retries instead of texting", async () => {
+    const smsDown = replyDb([], [], { sms_inbound_jobs: { error: { message: "sms down" } } });
+    await expect(check(smsDown.db)).rejects.toThrow("follow-up reply text lookup: sms down");
+    const emailDown = replyDb([], [], { email_log: { error: { message: "email down" } } });
+    await expect(check(emailDown.db)).rejects.toThrow("follow-up email reply lookup: email down");
+  });
+
+  it("a vps tenant reads the latest email from their box, not the central table", async () => {
+    const { db } = vpsReplyDb();
+    try {
+      const refusal = stubGateway([
+        {
+          id: "email-vps-refusal",
+          created_at: new Date(anchor + hour).toISOString(),
+          body_preview: "Please unsubscribe me."
+        }
+      ]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(true);
+      expect(refusal.fetchMock).toHaveBeenCalledTimes(1);
+      const empty = stubGateway([]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(false);
+      expect(empty.fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("runtime state and contact checks", () => {
   it("round-trips the counters and ignores junk", () => {
     const vars: Record<string, string> = {};
@@ -1258,7 +1654,11 @@ describe("runtime state and contact checks", () => {
       openingEmailSent: true,
       smsCount: 2,
       lastSmsMs: 40,
-      lastEmailMs: null
+      lastEmailMs: null,
+      rotation: 0,
+      nurtureOwner: null,
+      nurtureTagPresent: null,
+      lastNurtureMessage: null
     });
     expect(readCadenceState(vars, "s_cadence")).toMatchObject({
       index: 3,

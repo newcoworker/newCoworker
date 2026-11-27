@@ -114,7 +114,10 @@ import {
   type OwnerNotifyFallbackReason,
   type OwnerNotifyFallbackResult
 } from "../_shared/owner_notify_fallback.ts";
-import { telnyxSendSms, telnyxSendGroupMms } from "../_shared/telnyx_sms_compliance.ts";
+import {
+  telnyxSendSms,
+  telnyxSendGroupMms
+} from "../_shared/telnyx_sms_compliance.ts";
 import { smsTextUnits, MMS_TEXT_UNITS } from "../_shared/sms_text_units.ts";
 import {
   smsDestinationCountry,
@@ -317,12 +320,18 @@ import {
   decideFollowUp,
   defaultFirstWeekCadence,
   followUpHumanReplied,
+  followUpLatestReplyNotInterested,
+  isNurtureCadence,
+  nurtureEnteredOnSend,
+  nurturePauseDays,
+  orderNurtureContactRows,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
   readResponsePauseTrigger,
   responsePauseStartedAtMs,
+  responsePauseStampFromMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
@@ -4163,6 +4172,7 @@ async function followUpCadenceStep(
   const email = usableEmail(action.email) ? action.email.trim() : "";
   const cadence = await loadFollowUpCadence(supabase, run, scope, action);
   const prior = readCadenceState(scope.vars, action.stepId);
+  const nurture = isNurtureCadence(cadence);
   const nowMs = Date.now();
   let optedOut = false;
   if (dial) {
@@ -4184,7 +4194,14 @@ async function followUpCadenceStep(
   // still counts (pauses recorded before triggers were kept).
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
   const pauseTrigger = readResponsePauseTrigger(scope.vars);
-  const pauseDays = pauseOnResponseDays(scope.definition?.options);
+  // Nurture pauses on every reply by default (5 days); a flow
+  // pauseOnResponse wins when one is set, then the cadence's own
+  // pauseDays. The effective pause length is what
+  // responsePauseStartedAtMs subtracts, or the reply that opened the
+  // pause counts again when the run wakes.
+  const pauseDays = nurture
+    ? nurturePauseDays(cadence, pauseOnResponseDays(scope.definition?.options))
+    : pauseOnResponseDays(scope.definition?.options);
   const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
   let replyTrigger: FoundHumanReply | null = null;
   if (!optedOut && prior.anchorMs > 0) {
@@ -4202,14 +4219,57 @@ async function followUpCadenceStep(
   // arrived, so the parked-run lookup could not see it) still pauses
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
-  // pushes the claim out); this is the backstop, measured from this wake.
-  // The reply that stamps the pause becomes the new trigger, so the next
-  // wake does not count it again.
+  // pushes the claim out); this is the backstop. Nurture measures the
+  // pause from the reply itself, not from this wake, so a late wake does
+  // not stretch the pause; a finite pauseOnResponse flow stamps from
+  // this wake, so a late wake still defers for the full pause instead
+  // of ending the series at once. A row with no usable created_at falls
+  // back to this wake either way. The reply that stamps the pause
+  // becomes the new trigger, so the next wake does not count it again.
   let pausedUntilMs = recordedPauseUntilMs;
   if (replyTrigger && pauseDays !== null) {
-    pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
+    pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(
+        responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs),
+        pauseDays
+      )
+    );
     writeResponsePauseMs(scope.vars, pausedUntilMs);
     writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);
+  }
+  // Nurture stop facts. The booking precheck already ran before this step
+  // (follow_up_cadence is a COMM step), the contact row carries the tags,
+  // the owner, and never_auto_follow_up, and the latest reply since the
+  // anchor is classified for an explicit not-interested. A read failure
+  // throws so the run retries instead of texting past a stop it could not
+  // see; a missing contact row reads as unknown, never as a stop.
+  let booked = false;
+  let contactTags: string[] | null = null;
+  let contactOwner: string | null = null;
+  let contactOwners: string[] | null = null;
+  let neverAutoFollowUp = false;
+  let notInterested = false;
+  let marketingUnsubscribed = false;
+  if (nurture) {
+    booked = scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1";
+    const contact = await readNurtureContact(supabase, run.business_id, dial, email);
+    if (contact) {
+      contactTags = contact.tags;
+      contactOwner = contact.owner;
+      contactOwners = contact.owners;
+      neverAutoFollowUp = contact.neverAutoFollowUp;
+      marketingUnsubscribed = contact.marketingUnsubscribed;
+    }
+    if (prior.anchorMs > 0) {
+      notInterested = await followUpLatestReplyNotInterested(
+        supabase,
+        run.business_id,
+        dial,
+        email,
+        prior.anchorMs
+      );
+    }
   }
   const facts = {
     nowMs,
@@ -4217,8 +4277,20 @@ async function followUpCadenceStep(
     hasEmail: Boolean(email),
     connected: false,
     humanReplied,
+    // The reply behind humanReplied, so the decision measures the pause
+    // from the reply itself: a late wake (nurture interval longer than
+    // the pause) goes ahead and sends instead of deferring again.
+    humanReplyAtMs: replyTrigger ? replyTrigger.createdAtMs : 0,
     optedOut,
     pausedUntilMs,
+    booked,
+    contactTags,
+    contactOwner,
+    contactOwners,
+    neverAutoFollowUp,
+    notInterested,
+    marketingUnsubscribed,
+    pauseDays,
     leadName: cadenceGreetingName(
       action.name,
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
@@ -4231,13 +4303,37 @@ async function followUpCadenceStep(
   if (decision.action === "done" || decision.action === "defer") {
     persist(decision.state);
     if (decision.action === "done") {
-      return { kind: "ok", result: { cadence: decision.reason } };
+      // Nurture transitions, for the portal write-back: a conversion ends
+      // the series as converted, every other done reason as ended.
+      const transition: NurtureTransition | null = nurture
+        ? decision.reason === "converted"
+          ? "converted"
+          : "ended"
+        : null;
+      if (transition) {
+        await emitNurtureTransition(supabase, run, index, transition, {
+          reason: decision.reason
+        });
+      }
+      return {
+        kind: "ok",
+        result: {
+          cadence: decision.reason,
+          ...(transition ? { nurture_transition: transition } : {})
+        }
+      };
+    }
+    if (nurture && decision.reason === "paused") {
+      await emitNurtureTransition(supabase, run, index, "paused", {});
     }
     return {
       kind: "defer",
       resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
       reason: decision.reason,
-      event: "ai_flow_run_deferred_follow_up"
+      event: "ai_flow_run_deferred_follow_up",
+      ...(nurture && decision.reason === "paused"
+        ? { result: { nurture_transition: "paused" } }
+        : {})
     };
   }
   persist({ ...prior, anchorMs: decision.state.anchorMs });
@@ -4291,13 +4387,38 @@ async function followUpCadenceStep(
   }
   persist(settled.state);
   if (settled.kind === "finish") {
-    return { kind: "ok", result: { cadence: settled.reason, skipped: status === "opted_out" } };
+    const transition: NurtureTransition | null = nurture
+      ? settled.reason === "converted"
+        ? "converted"
+        : "ended"
+      : null;
+    if (transition) {
+      await emitNurtureTransition(supabase, run, index, transition, {
+        reason: settled.reason
+      });
+    }
+    return {
+      kind: "ok",
+      result: {
+        cadence: settled.reason,
+        skipped: status === "opted_out",
+        ...(transition ? { nurture_transition: transition } : {})
+      }
+    };
+  }
+  // The first pool message landing enters nurture. Only the first one:
+  // the opening email leaves it alone because it does not advance
+  // rotation, and later pool messages are already inside nurture.
+  const entered = nurture && nurtureEnteredOnSend(prior, settled.state);
+  if (entered) {
+    await emitNurtureTransition(supabase, run, index, "entered", {});
   }
   return {
     kind: "defer",
     resumeAtMs: applyResumeJitter(settled.resumeAtMs, WINDOW_RESUME_JITTER_MS),
     reason: settled.reason,
-    event: "ai_flow_run_deferred_follow_up"
+    event: "ai_flow_run_deferred_follow_up",
+    ...(entered ? { result: { nurture_transition: "entered" } } : {})
   };
 }
 
@@ -4334,6 +4455,120 @@ async function loadFollowUpCadence(
   const parsed = parseLeadFollowUpCadence(raw);
   if (!parsed) throw new Error("follow_up_cadence: saved schedule is not usable");
   return parsed;
+}
+
+
+/** Nurture state transitions, emitted for the portal write-back. */
+type NurtureTransition = "entered" | "paused" | "ended" | "converted";
+
+/**
+ * One nurture transition as a telemetry event and a system log, both under
+ * `ai_flow_run_nurture_<transition>`, with the run and step on the payload
+ * so the portal write-back can consume them without reading run vars.
+ * Best-effort: telemetryRecord and systemLog already swallow their own
+ * failures, so a transition can never fail the step.
+ */
+async function emitNurtureTransition(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  transition: NurtureTransition,
+  detail: Record<string, unknown>
+): Promise<void> {
+  const event = `ai_flow_run_nurture_${transition}`;
+  const payload = {
+    run_id: run.id,
+    business_id: run.business_id,
+    flow_id: run.flow_id,
+    step_index: index,
+    ...detail
+  };
+  await telemetryRecord(supabase, event, payload);
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "info",
+    event,
+    message: `Nurture ${transition} for run ${run.id}`,
+    payload
+  });
+}
+
+type NurtureContact = {
+  /** Tags across every contact row this lead matches (merged duplicates). */
+  tags: string[];
+  /** First non-empty owner_employee_id, "" when the lead has no owner. */
+  owner: string;
+  /** Every non-empty owner_employee_id, in row-preference order. */
+  owners: string[];
+  /** True when any matched row sets never_auto_follow_up. */
+  neverAutoFollowUp: boolean;
+  /** True when any matched row sets marketing_unsubscribed_at. */
+  marketingUnsubscribed: boolean;
+};
+
+/**
+ * The contact row(s) for a nurture lead, merged across duplicate rows the
+ * way isContactDoNotContact does: a phone can be the primary number on one
+ * row and an alias on another, and a stop tag on either row counts. Null
+ * when no row matches (the checks are skipped that wake). Throws when the
+ * read fails so the run retries instead of texting past a stop it could
+ * not see. A non-dialable phone and a missing email match nothing. The
+ * rows come back with the exact-e164 row first, then by id, so the
+ * owner the checks read is the primary row's owner.
+ */
+async function readNurtureContact(
+  supabase: Supabase,
+  businessId: string,
+  dial: string | null,
+  email: string
+): Promise<NurtureContact | null> {
+  const query = supabase
+    .from("contacts")
+    .select("id, customer_e164, tags, owner_employee_id, never_auto_follow_up, marketing_unsubscribed_at")
+    .eq("business_id", businessId)
+    .order("id", { ascending: true })
+    .limit(8);
+  if (dial) {
+    query.or(`customer_e164.eq.${dial},alias_e164s.cs.{${dial}}`);
+  } else if (email) {
+    query.ilike("email", emailIlikePattern(email));
+  } else {
+    return null;
+  }
+  const { data, error } = await query;
+  if (error) throw new Error(`nurture contact lookup: ${error.message}`);
+  const rows = (data ?? []) as Array<{
+    id: string | number;
+    customer_e164?: string | null;
+    tags?: unknown;
+    owner_employee_id?: unknown;
+    never_auto_follow_up?: unknown;
+    marketing_unsubscribed_at?: unknown;
+  }>;
+  if (rows.length === 0) return null;
+  const ordered = orderNurtureContactRows(rows, dial);
+  const tags: string[] = [];
+  const owners: string[] = [];
+  let neverAutoFollowUp = false;
+  let marketingUnsubscribed = false;
+  for (const row of ordered) {
+    for (const tag of Array.isArray(row.tags) ? row.tags : []) {
+      if (typeof tag === "string" && tag.trim() && !tags.includes(tag)) tags.push(tag);
+    }
+    if (
+      typeof row.owner_employee_id === "string" &&
+      row.owner_employee_id &&
+      !owners.includes(row.owner_employee_id)
+    ) {
+      owners.push(row.owner_employee_id);
+    }
+    if (row.never_auto_follow_up === true) neverAutoFollowUp = true;
+    if (row.marketing_unsubscribed_at !== null && row.marketing_unsubscribed_at !== undefined) {
+      marketingUnsubscribed = true;
+    }
+  }
+  return { tags, owner: owners[0] ?? "", owners, neverAutoFollowUp, marketingUnsubscribed };
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */

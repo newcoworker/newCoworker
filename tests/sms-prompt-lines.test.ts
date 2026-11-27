@@ -6,7 +6,8 @@ import {
   SMS_IDENTITY_LINE,
   SMS_STAFF_CLAIM_LINE,
   SMS_TIMEZONE_LINE,
-  SMS_UNKNOWN_TIMEZONE_LINE
+  SMS_UNKNOWN_TIMEZONE_LINE,
+  signupNextStepLine
 } from "../supabase/functions/_shared/sms_prompt_lines";
 
 /**
@@ -161,5 +162,15 @@ describe("SMS prompt lines", () => {
     expect(SMS_STAFF_CLAIM_LINE).toContain("Never say a lead is theirs");
     expect(SMS_STAFF_CLAIM_LINE).toContain("reply 1");
     expect(SMS_STAFF_CLAIM_LINE).toContain("1, the lead's first name");
+  });
+
+  it("signup next step: a saved link becomes the next step, nothing when no link", () => {
+    expect(signupNextStepLine(null)).toBeNull();
+    expect(signupNextStepLine(undefined)).toBeNull();
+    expect(signupNextStepLine("   ")).toBeNull();
+    const line = signupNextStepLine("https://example.com/signup");
+    expect(line).toContain("Next step:");
+    expect(line).toContain("https://example.com/signup");
+    expect(line).toContain("Do not paste the link on an unrelated turn.");
   });
 });

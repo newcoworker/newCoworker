@@ -290,8 +290,8 @@ function factsAt(nowMs: number, leadName: string, hasEmail: boolean): CadenceFac
     connected: false,
     humanReplied: false,
     optedOut: false,
-    pausedUntilMs: 0,
-    leadName
+    leadName,
+    pausedUntilMs: 0
   };
 }
 
@@ -344,7 +344,11 @@ export function phoneOnlyEmailTouchSubstitutes(
     openingEmailSent: false,
     smsCount: 1,
     lastEmailMs: null,
-    lastSmsMs: due - 60 * 60_000
+    lastSmsMs: due - 60 * 60_000,
+    rotation: 0,
+    nurtureOwner: null,
+    nurtureTagPresent: null,
+    lastNurtureMessage: null
   };
   const held = decideFollowUp({
     cadence,

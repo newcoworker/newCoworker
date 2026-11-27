@@ -3612,6 +3612,44 @@ describe("planStep: public lead source name on lead-facing copy", () => {
   });
 });
 
+describe("followUpCadenceStep: a nurture pause uses the nurture default for the reply cutoff", () => {
+  it("computes pauseDays from the nurture default when the flow sets none", async () => {
+    // #2299's responsePauseStartedAtMs subtracts only the flow's own pause
+    // days. A nurture flow with no pauseOnResponse still pauses 5 days on
+    // a reply, so the cutoff must use the pause length the nurture pause
+    // actually applies: with the flow-only days (null) the cutoff is 0,
+    // the reply that opened the pause counts again at the pause-end wake,
+    // and the series re-pauses forever instead of resuming. The default
+    // now lives in nurturePauseDays (flow, then cadence, then 5 days),
+    // which the worker calls here; the helper's own tests pin the
+    // fallback.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
+    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+  });
+});
+
+describe("followUpCadenceStep: a nurture reply pauses for the cadence's own pauseDays", () => {
+  it("honors cadence.nurture.pauseDays when the flow sets no pauseOnResponse", async () => {
+    // #2300 round 5: the worker paused 5 days on every nurture reply
+    // even when the cadence set its own pauseDays, because it read only
+    // the flow's pauseOnResponse (or the 5-day default). The decision
+    // layer already fell back to cadence.nurture.pauseDays, so the two
+    // disagreed: the worker stamped a 5-day pause while the decision
+    // deferred for the cadence's own length. The flow-only expression
+    // must be gone, not just supplemented.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
+    expect(body).not.toContain("pauseOnResponseDays(scope.definition?.options) ?? NURTURE_DEFAULT_PAUSE_DAYS");
+  });
+});
+
 describe("followUpCadenceStep: the reply cutoff is the pause start, not the pause end", () => {
   it("passes the pause start to followUpHumanReplied", async () => {
     // Bugbot: the backstop used the pause end as the reply cutoff, so a
@@ -3624,6 +3662,28 @@ describe("followUpCadenceStep: the reply cutoff is the pause start, not the paus
     expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
     expect(body).toContain("Math.max(prior.anchorMs, pauseStartedAtMs)");
     expect(body).not.toContain("Math.max(prior.anchorMs, recordedPauseUntilMs)");
+  });
+});
+
+describe("followUpCadenceStep: the backstop stamps nurture pauses from the reply and finite pauses from the wake", () => {
+  it("measures the nurture pause from the reply and a finite pause from the wake", async () => {
+    // Round 20, item b (o6i3/o5mi): the round 18 reply-anchored stamp
+    // now applies to non-nurture flows too, so on a finite
+    // pauseOnResponse flow a late wake saw an expired pause and ended
+    // the series as human_replied. Nurture keeps the reply-anchored
+    // stamp (a late wake must not stretch it); a finite flow stamps
+    // from the wake, matching the inbound pause write, so a late wake
+    // still defers for the full pause.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain(
+      "responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs)"
+    );
+    expect(body).not.toContain(
+      "responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)"
+    );
   });
 });
 
