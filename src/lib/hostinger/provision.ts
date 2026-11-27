@@ -630,7 +630,11 @@ export async function provisionVpsForBusiness(
       onProgress?.("purchase_pending", {
         orderId: order.orderId,
         hostname,
-        elapsedMs: 0
+        elapsedMs: 0,
+        // The order's start, stamped on every pending emit so the
+        // no-second-purchase refusal and the stale-match cutoff can read
+        // the FIRST pending time back (the poll re-emits every minute).
+        purchaseStartedAt: new Date(purchaseStartedAtMs).toISOString()
       });
       // Poll until the VM appears under the hostname we bought it with;
       // the billing subscription id is resolved in step 7 from the VM or
@@ -1179,7 +1183,10 @@ async function waitForPendingOrderVm(args: {
       args.onProgress?.("purchase_pending", {
         orderId: args.orderId,
         hostname: args.hostname,
-        elapsedMs: args.timeoutMs - (deadline - nowMs)
+        elapsedMs: args.timeoutMs - (deadline - nowMs),
+        // Same order start as the up-front emit: every re-emit carries
+        // it so the latest row still names the order's first pending time.
+        purchaseStartedAt: new Date(args.purchaseStartedAtMs).toISOString()
       });
     }
     if (nowMs >= deadline) {

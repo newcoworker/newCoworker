@@ -14,6 +14,13 @@ export type ProvisioningLogPayload = {
   percent: number;
   message: string;
   source: ProvisioningSource;
+  /**
+   * Extra progress detail stored on the row (order id, purchase start,
+   * hostname). The pending poll re-emits purchase_pending every minute,
+   * so `purchaseStartedAt` (the order's first pending time) is what the
+   * no-second-purchase refusal and the stale-match cutoff read back.
+   */
+  [key: string]: unknown;
 };
 
 function clampPercent(n: number): number {
@@ -40,9 +47,15 @@ export async function recordProvisioningProgress(params: {
   message: string;
   source: ProvisioningSource;
   status?: "thinking" | "success" | "error";
+  /**
+   * Extra progress detail stored on the row (order id, purchase start,
+   * hostname). Spread first so the base fields always win.
+   */
+  detail?: Record<string, unknown>;
 }): Promise<LogRow> {
   const percent = clampPercent(params.percent);
   const payload: ProvisioningLogPayload = {
+    ...params.detail,
     phase: params.phase,
     percent,
     message: params.message,
@@ -141,6 +154,13 @@ export type LatestPurchaseStatus = {
  * hide a still-settling order; the purchase lifecycle is what the
  * no-second-purchase refusal keys on. A pending row with no completed row
  * after it means a Hostinger order is still settling (or died unsettled).
+ *
+ * `updatedAt` is the order's FIRST pending time, not the latest row's
+ * created_at: the pending poll re-emits purchase_pending every minute, so
+ * created_at keeps advancing and the stale-match cutoff would exclude the
+ * box created at purchase time. The poll stamps the order's start on
+ * every emit as `purchaseStartedAt`; rows written before that field
+ * existed fall back to created_at.
  */
 export async function getLatestPurchaseStatus(
   businessId: string
@@ -160,9 +180,13 @@ export async function getLatestPurchaseStatus(
   if (!data?.log_payload) return null;
 
   const p = data.log_payload as ProvisioningLogPayload;
+  const startedAt = typeof p.purchaseStartedAt === "string" ? p.purchaseStartedAt : null;
   return {
     phase: typeof p.phase === "string" ? p.phase : "",
-    updatedAt: data.created_at as string
+    updatedAt:
+      startedAt && Number.isFinite(Date.parse(startedAt))
+        ? startedAt
+        : (data.created_at as string)
   };
 }
 

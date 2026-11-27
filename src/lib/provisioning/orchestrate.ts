@@ -778,7 +778,12 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
                   ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
                   : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
             source: "orchestrator",
-            status: "thinking"
+            status: "thinking",
+            // The progress detail (order id, purchase start, hostname)
+            // lands on the row so the no-second-purchase refusal and the
+            // stale-match cutoff can read the order's first pending time
+            // back instead of the latest re-emit.
+            detail: meta
           }).catch((err: unknown) => {
             logger.warn(`failed to record ${phase}`, {
               businessId,
