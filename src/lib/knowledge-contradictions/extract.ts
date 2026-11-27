@@ -338,6 +338,256 @@ export function dayQualifiersIn(text: string): Set<string> {
 }
 
 /**
+ * The day qualifier for an hours conflict, from its fact key
+ * ("hours:weekday"), else null. Only an hours conflict names a day, so
+ * only its rewrites and redactions are pinned to one day.
+ */
+export function dayQualifierForConflict(factKey: string): string | null {
+  if (!factKey.startsWith("hours:")) return null;
+  return factKey.slice("hours:".length);
+}
+
+/**
+ * The span of the sentence carrying the occurrence that starts at
+ * `start` and ends at `end`: the same boundaries hoursDayQualifier
+ * uses, a period, newline, exclamation, or question mark. The span
+ * excludes the terminator itself.
+ */
+function sentenceSpan(text: string, start: number, end: number): { start: number; end: number } {
+  const sentenceStart =
+    Math.max(
+      text.lastIndexOf(".", start),
+      text.lastIndexOf("\n", start),
+      text.lastIndexOf("!", start),
+      text.lastIndexOf("?", start)
+    ) + 1;
+  const afterCandidates = [
+    text.indexOf(".", end),
+    text.indexOf("\n", end),
+    text.indexOf("!", end),
+    text.indexOf("?", end)
+  ].filter((i) => i !== -1);
+  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
+  return { start: sentenceStart, end: sentenceEnd };
+}
+
+/**
+ * The distinct sentences in `text` that state `excerpt` for
+ * `dayQualifier`: each span is one sentence carrying both the excerpt
+ * and a day word for the qualifier. An excerpt stated twice in one
+ * sentence is one sentence, not two.
+ */
+export function daySentenceSpans(
+  text: string,
+  excerpt: string,
+  dayQualifier: string
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(excerpt, from);
+    if (index === -1) break;
+    const span = sentenceSpan(text, index, index + excerpt.length);
+    if (sentenceCarriesDayQualifier(text.slice(span.start, span.end), dayQualifier)) {
+      if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
+        spans.push(span);
+      }
+    }
+    from = index + excerpt.length;
+  }
+  return spans;
+}
+
+/**
+ * The comma or semicolon segments of one sentence, as spans relative
+ * to the sentence. A schedule like "Mon-Fri 9am-5pm, Sat 9am-5pm" is
+ * one sentence with two segments, each naming its own day.
+ */
+function daySegments(sentence: string): Array<{ start: number; end: number }> {
+  const segments: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  for (let i = 0; i < sentence.length; i++) {
+    if (sentence[i] === "," || sentence[i] === ";") {
+      segments.push({ start, end: i });
+      start = i + 1;
+    }
+  }
+  segments.push({ start, end: sentence.length });
+  return segments;
+}
+
+/**
+ * The days named by the segments after `segmentIndex` in the same
+ * comma run: a semicolon ends the run, so a day after one belongs to
+ * a different part of the sentence and does not bind a day-less part
+ * before it. Day-less segments name nothing and do not end the run.
+ */
+function segmentLaterDays(
+  sentence: string,
+  segments: Array<{ start: number; end: number }>,
+  segmentIndex: number
+): Set<string> {
+  const days = new Set<string>();
+  for (let j = segmentIndex + 1; j < segments.length; j++) {
+    const segment = segments[j] as { start: number; end: number };
+    if (sentence[segment.start - 1] === ";") break;
+    for (const day of dayQualifiersIn(sentence.slice(segment.start, segment.end))) {
+      days.add(day);
+    }
+  }
+  return days;
+}
+
+/**
+ * The days one comma or semicolon segment of a sentence states its
+ * hours for (round 10, rule 1, extended in round 11): the days it
+ * names, or the days of the nearest segment in the same sentence
+ * that names any, looking earlier first and then later in the same
+ * comma run, or none when no segment names a day. A segment naming
+ * two days keeps both, so it cannot be pinned to one day alone.
+ * `ambiguous` is true when the earlier and later sides both name a
+ * day and disagree: the part's day cannot be pinned down, so a
+ * rewrite must fail the location instead of guessing.
+ */
+function segmentEffectiveDays(
+  sentence: string,
+  segments: Array<{ start: number; end: number }>,
+  segmentIndex: number
+): { days: Set<string>; ambiguous: boolean } {
+  const segment = segments[segmentIndex] as { start: number; end: number };
+  const own = dayQualifiersIn(sentence.slice(segment.start, segment.end));
+  if (own.size > 0) return { days: own, ambiguous: false };
+  const earlier = new Set<string>();
+  for (let i = segmentIndex - 1; i >= 0; i--) {
+    const prior = segments[i] as { start: number; end: number };
+    for (const day of dayQualifiersIn(sentence.slice(prior.start, prior.end))) {
+      earlier.add(day);
+    }
+    if (earlier.size > 0) break;
+  }
+  const later = segmentLaterDays(sentence, segments, segmentIndex);
+  if (earlier.size > 0 && later.size > 0) {
+    const union = new Set([...earlier, ...later]);
+    if (union.size === 1) return { days: union, ambiguous: false };
+    return { days: union, ambiguous: true };
+  }
+  if (earlier.size > 0) return { days: earlier, ambiguous: false };
+  if (later.size > 0) return { days: later, ambiguous: false };
+  return { days: new Set<string>(), ambiguous: false };
+}
+
+/**
+ * The occurrences of `excerpt` in `sentence` split by how the day
+ * rule treats them for `dayQualifier`: `counts` states the hours for
+ * that day (a segment naming the day, or a day-less segment inheriting
+ * it, or a day-less segment with no segment naming a day);
+ * `bothDays` sits in a segment naming both that day and another, so
+ * it is stale but cannot be rewritten for one day alone; `ambiguous`
+ * sits in a day-less part whose day cannot be pinned down because the
+ * days before and after it disagree, and the target day is among
+ * them, so it cannot be rewritten for one day alone either.
+ */
+export function daySegmentOccurrenceKinds(
+  sentence: string,
+  excerpt: string,
+  dayQualifier: string
+): { counts: number[]; bothDays: number[]; ambiguous: number[] } {
+  const segments = daySegments(sentence);
+  const counts: number[] = [];
+  const bothDays: number[] = [];
+  const ambiguous: number[] = [];
+  let from = 0;
+  while (true) {
+    const index = sentence.indexOf(excerpt, from);
+    if (index === -1) break;
+    const segmentIndex = segments.findIndex((seen) => index >= seen.start && index < seen.end);
+    // daySegments partitions the sentence, so the occurrence always
+    // lands in a segment.
+    const { days, ambiguous: isAmbiguous } = segmentEffectiveDays(sentence, segments, segmentIndex);
+    if (isAmbiguous) {
+      // The part's day is one of the disagreeing days. Only when the
+      // target is among them is the occurrence ambiguous for it;
+      // otherwise the part is provably another day's hours.
+      if (days.has(dayQualifier)) ambiguous.push(index);
+    } else if (days.has(dayQualifier) && days.size > 1) {
+      bothDays.push(index);
+    } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
+      counts.push(index);
+    }
+    from = index + excerpt.length;
+  }
+  return { counts, bothDays, ambiguous };
+}
+
+/**
+ * Each occurrence of `excerpt` in `text` with the days its segment
+ * states it for (round 10, n80x): an empty set means the segment
+ * names no day, after the rule 1 inheritance from the nearest
+ * segment in the same sentence that names one. A sentence is found
+ * per occurrence, so occurrences in different sentences classify
+ * independently.
+ */
+export function plainHoursOccurrences(
+  text: string,
+  excerpt: string
+): Array<{ index: number; days: Set<string> }> {
+  const found: Array<{ index: number; days: Set<string> }> = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(excerpt, from);
+    if (index === -1) break;
+    const span = sentenceSpan(text, index, index + excerpt.length);
+    const sentence = text.slice(span.start, span.end);
+    const segments = daySegments(sentence);
+    const offset = index - span.start;
+    const segmentIndex = segments.findIndex((seen) => offset >= seen.start && offset < seen.end);
+    // daySegments partitions the sentence, so the occurrence always
+    // lands in a segment.
+    found.push({
+      index,
+      days: segmentEffectiveDays(sentence, segments, segmentIndex).days
+    });
+    from = index + excerpt.length;
+  }
+  return found;
+}
+
+/**
+ * The offsets, in `text`, of the occurrences of `excerpt` that are
+ * disputed for `dayQualifier`: they state the hours for that day, sit
+ * in a segment naming that day and another, sit in a part whose day
+ * cannot be pinned down, or sit in a sentence naming no day at all
+ * (fail safe: the hours could be that day's). An occurrence in a
+ * segment stating the hours for a different day only is not disputed
+ * for this day, so it stays quotable.
+ */
+export function dayQualifiedExcerptOffsets(
+  text: string,
+  excerpt: string,
+  dayQualifier: string
+): number[] {
+  const offsets: number[] = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(excerpt, from);
+    if (index === -1) break;
+    const span = sentenceSpan(text, index, index + excerpt.length);
+    const sentence = text.slice(span.start, span.end);
+    const kinds = daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier);
+    const offset = index - span.start;
+    if (
+      kinds.counts.includes(offset) ||
+      kinds.bothDays.includes(offset) ||
+      kinds.ambiguous.includes(offset)
+    ) {
+      offsets.push(index);
+    }
+    from = index + excerpt.length;
+  }
+  return offsets;
+}
+
+/**
  * Every distinct spelling in `text` of the money value with this
  * exact form: "$100/week" and "$100 per week" are the same value
  * written twice, and a rewrite must catch both. Only exact alternate

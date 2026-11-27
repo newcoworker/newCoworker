@@ -41,11 +41,13 @@ import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
 import {
-  dayQualifiersIn,
+  dayQualifierForConflict,
+  daySegmentOccurrenceKinds,
+  daySentenceSpans,
   extractFacts,
   moneySpellings,
+  plainHoursOccurrences,
   replaceExactMoneySpellings,
-  sentenceCarriesDayQualifier,
   type ConflictLocation,
   type ConflictLocationRef,
   type ExtractedFact,
@@ -194,175 +196,6 @@ function agreedLocationMayBeSkipped(
 }
 
 /**
- * The day qualifier for an hours conflict, from its fact key
- * ("hours:weekday"), else null. Only an hours conflict names a day, so
- * only its rewrites are pinned to one sentence.
- */
-function dayQualifierForConflict(factKey: string): string | null {
-  if (!factKey.startsWith("hours:")) return null;
-  return factKey.slice("hours:".length);
-}
-
-/**
- * The span of the sentence carrying the occurrence that starts at
- * `start` and ends at `end`: the same boundaries hoursDayQualifier
- * uses, a period, newline, exclamation, or question mark. The span
- * excludes the terminator itself.
- */
-function sentenceSpan(text: string, start: number, end: number): { start: number; end: number } {
-  const sentenceStart =
-    Math.max(
-      text.lastIndexOf(".", start),
-      text.lastIndexOf("\n", start),
-      text.lastIndexOf("!", start),
-      text.lastIndexOf("?", start)
-    ) + 1;
-  const afterCandidates = [
-    text.indexOf(".", end),
-    text.indexOf("\n", end),
-    text.indexOf("!", end),
-    text.indexOf("?", end)
-  ].filter((i) => i !== -1);
-  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
-  return { start: sentenceStart, end: sentenceEnd };
-}
-
-/**
- * The distinct sentences in `text` that state `excerpt` for
- * `dayQualifier`: each span is one sentence carrying both the excerpt
- * and a day word for the qualifier. An excerpt stated twice in one
- * sentence is one sentence, not two.
- */
-function daySentenceSpans(
-  text: string,
-  excerpt: string,
-  dayQualifier: string
-): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  let from = 0;
-  while (true) {
-    const index = text.indexOf(excerpt, from);
-    if (index === -1) break;
-    const span = sentenceSpan(text, index, index + excerpt.length);
-    if (sentenceCarriesDayQualifier(text.slice(span.start, span.end), dayQualifier)) {
-      if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
-        spans.push(span);
-      }
-    }
-    from = index + excerpt.length;
-  }
-  return spans;
-}
-
-/**
- * The comma or semicolon segments of one sentence, as spans relative
- * to the sentence. A schedule like "Mon-Fri 9am-5pm, Sat 9am-5pm" is
- * one sentence with two segments, each naming its own day.
- */
-function daySegments(sentence: string): Array<{ start: number; end: number }> {
-  const segments: Array<{ start: number; end: number }> = [];
-  let start = 0;
-  for (let i = 0; i < sentence.length; i++) {
-    if (sentence[i] === "," || sentence[i] === ";") {
-      segments.push({ start, end: i });
-      start = i + 1;
-    }
-  }
-  segments.push({ start, end: sentence.length });
-  return segments;
-}
-
-/**
- * The days one comma or semicolon segment of a sentence states its
- * hours for (round 10, rule 1): the days it names, or the days of the
- * nearest earlier segment in the same sentence that names any, or
- * none when no segment names a day. A segment naming two days keeps
- * both, so it cannot be pinned to one day alone.
- */
-function segmentEffectiveDays(
-  sentence: string,
-  segments: Array<{ start: number; end: number }>,
-  segmentIndex: number
-): Set<string> {
-  const segment = segments[segmentIndex] as { start: number; end: number };
-  const own = dayQualifiersIn(sentence.slice(segment.start, segment.end));
-  if (own.size > 0) return own;
-  for (let i = segmentIndex - 1; i >= 0; i--) {
-    const earlier = segments[i] as { start: number; end: number };
-    const days = dayQualifiersIn(sentence.slice(earlier.start, earlier.end));
-    if (days.size > 0) return days;
-  }
-  return new Set<string>();
-}
-
-/**
- * The occurrences of `excerpt` in `sentence` split by how the day
- * rule treats them for `dayQualifier`: `counts` states the hours for
- * that day (a segment naming the day, or a day-less segment inheriting
- * it, or a day-less segment with no earlier segment naming a day);
- * `bothDays` sits in a segment naming both that day and another, so
- * it is stale but cannot be rewritten for one day alone.
- */
-function daySegmentOccurrenceKinds(
-  sentence: string,
-  excerpt: string,
-  dayQualifier: string
-): { counts: number[]; bothDays: number[] } {
-  const segments = daySegments(sentence);
-  const counts: number[] = [];
-  const bothDays: number[] = [];
-  let from = 0;
-  while (true) {
-    const index = sentence.indexOf(excerpt, from);
-    if (index === -1) break;
-    const segmentIndex = segments.findIndex((seen) => index >= seen.start && index < seen.end);
-    // daySegments partitions the sentence, so the occurrence always
-    // lands in a segment.
-    const days = segmentEffectiveDays(sentence, segments, segmentIndex);
-    if (days.has(dayQualifier) && days.size > 1) {
-      bothDays.push(index);
-    } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
-      counts.push(index);
-    }
-    from = index + excerpt.length;
-  }
-  return { counts, bothDays };
-}
-
-/**
- * Each occurrence of `excerpt` in `text` with the days its segment
- * states it for (round 10, n80x): an empty set means the segment
- * names no day, after the rule 1 inheritance from the nearest earlier
- * segment in the same sentence that names one. A sentence is found
- * per occurrence, so occurrences in different sentences classify
- * independently.
- */
-function plainHoursOccurrences(
-  text: string,
-  excerpt: string
-): Array<{ index: number; days: Set<string> }> {
-  const found: Array<{ index: number; days: Set<string> }> = [];
-  let from = 0;
-  while (true) {
-    const index = text.indexOf(excerpt, from);
-    if (index === -1) break;
-    const span = sentenceSpan(text, index, index + excerpt.length);
-    const sentence = text.slice(span.start, span.end);
-    const segments = daySegments(sentence);
-    const offset = index - span.start;
-    const segmentIndex = segments.findIndex((seen) => offset >= seen.start && offset < seen.end);
-    // daySegments partitions the sentence, so the occurrence always
-    // lands in a segment.
-    found.push({
-      index,
-      days: segmentEffectiveDays(sentence, segments, segmentIndex)
-    });
-    from = index + excerpt.length;
-  }
-  return found;
-}
-
-/**
  * Replace `excerpt` with `confirmedValue` only where it states plain
  * hours: occurrences in segments naming no day. When any occurrence
  * sits in a segment naming a day, the text is returned unchanged so
@@ -410,6 +243,21 @@ function daySegmentBothDaysOffsets(
 }
 
 /**
+ * The offsets, within `sentence`, of the occurrences of `excerpt`
+ * that sit in a day-less part whose day cannot be pinned down: the
+ * days before and after it disagree and the target day is among
+ * them, so no replacement can touch one day without possibly
+ * rewriting the other, and the location fails instead.
+ */
+function daySegmentAmbiguousOffsets(
+  sentence: string,
+  excerpt: string,
+  dayQualifier: string
+): number[] {
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).ambiguous;
+}
+
+/**
  * Replace `excerpt` with `confirmedValue` only in the one sentence
  * that states it for `dayQualifier`, and only in the comma or
  * semicolon segments of that sentence that do not state the same
@@ -433,6 +281,13 @@ function replaceExcerptInDaySentence(
   // another day cannot be pinned to either: replacing there would
   // rewrite the other day too, so the whole location fails instead.
   if (daySegmentBothDaysOffsets(sentence, excerpt, dayQualifier).length > 0) {
+    return text;
+  }
+  // An occurrence in a day-less part whose day cannot be pinned down
+  // cannot be pinned to the day in question either: replacing there
+  // might rewrite another day's hours, so the whole location fails
+  // instead.
+  if (daySegmentAmbiguousOffsets(sentence, excerpt, dayQualifier).length > 0) {
     return text;
   }
   const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier);
@@ -536,7 +391,8 @@ function literalStaleSpellings(
       const sentence = text.slice(span.start, span.end);
       return (
         daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier).length > 0 ||
-        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier).length > 0
+        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier).length > 0 ||
+        daySegmentAmbiguousOffsets(sentence, location.excerpt, dayQualifier).length > 0
       );
     })
       ? [location.excerpt]
@@ -680,6 +536,22 @@ function excerptSitsInBothDaysSegment(text: string, excerpt: string, dayQualifie
 }
 
 /**
+ * Whether `text` states `excerpt` for `dayQualifier` in a day-less
+ * part whose day cannot be pinned down: the stale hours are there,
+ * but no replacement can touch one day without possibly rewriting
+ * the other.
+ */
+function excerptSitsInAmbiguousSegment(
+  text: string,
+  excerpt: string,
+  dayQualifier: string
+): boolean {
+  return daySentenceSpans(text, excerpt, dayQualifier).some((span) =>
+    daySegmentAmbiguousOffsets(text.slice(span.start, span.end), excerpt, dayQualifier).length > 0
+  );
+}
+
+/**
  * The failure reason when a rewrite leaves a stale copy behind: when
  * the stale hours sit in a segment naming two days, say so, so the
  * owner sees why the spot cannot be fixed automatically instead of
@@ -692,6 +564,9 @@ function staleCopyFailureReason(
 ): string {
   if (dayQualifier && excerptSitsInBothDaysSegment(before, location.excerpt, dayQualifier)) {
     return "The hours sit in a segment naming two days, so the spot cannot be rewritten for one day alone and was left unchanged.";
+  }
+  if (dayQualifier && excerptSitsInAmbiguousSegment(before, location.excerpt, dayQualifier)) {
+    return "The hours sit in a part whose day cannot be pinned down, so the spot cannot be rewritten for one day alone and was left unchanged.";
   }
   return "A stale copy of the old value remains, so this spot was left unchanged.";
 }

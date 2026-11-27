@@ -152,6 +152,8 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
   const replaceFact = vi.fn(async () => ({ factId: "fact-2", retired: 1, inserted: true }));
   const markResolved = vi.fn(async (_id: string, _resolution: ConflictResolution) => kypConflict());
   const reopen = vi.fn(async (_id: string) => kypConflict());
+  const claimResolution = vi.fn(async () => true);
+  const releaseResolution = vi.fn(async () => undefined);
   const scheduleVault = vi.fn();
   const deps = {
     getConflict: vi.fn(async () => kypConflict()),
@@ -165,6 +167,8 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     replaceFact,
     markResolved,
     reopen,
+    claimResolution,
+    releaseResolution,
     scheduleVault,
     ...overrides
   };
@@ -2327,6 +2331,252 @@ describe("knowledge-contradiction resolve", () => {
     expect(result.ok).toBe(true);
     expect(harness.state.identityDoc).toBe("Mon-Fri 8am-6pm, and then, usually 8am-6pm");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  /** An hours conflict with one identity location and one memory location. */
+  function hoursConflict(factKey: string): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: factKey,
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("rewrites only the Saturday segment when the day-less part takes the weekday from later in the same comma segment", async () => {
+    // Round 11 (item 1): the brief's sentence. The leading "Open
+    // 9am-5pm" names no day, and the part after it in the same comma
+    // run names the weekday ("Mon-Fri"), so it is weekday hours, not
+    // Saturday's, and only the Saturday segment is rewritten. On the
+    // parent head a day-less part with no earlier day always counts
+    // as the target day's hours, so both are rewritten.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
+    harness.state.identityDoc = "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 9am-5pm, Mon-Fri; Saturdays 8am-6pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails when a day-less part sits between days that disagree", async () => {
+    // Round 11 (item 1): the day-less "open 9am-5pm" has the weekday
+    // before it and Saturday after it in the same comma run, so its
+    // day cannot be pinned down. The location fails and the conflict
+    // stays open instead of guessing which day to rewrite. On the
+    // parent head the part takes the earlier weekday and is left
+    // alone, so the Saturday segment rewrites and the resolve succeeds.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, Sat 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 9am-5pm, open 9am-5pm, Sat 9am-5pm");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toBe(
+      "The hours sit in a part whose day cannot be pinned down, so the spot cannot be rewritten for one day alone and was left unchanged."
+    );
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("rewrites a day-less part when the days before and after it agree", async () => {
+    // Round 11 (item 1): the day-less "open 9am-5pm" has the weekday
+    // on both sides, so it is weekday hours and is rewritten with the
+    // rest. This pins the agree case: equal days on both sides are
+    // not ambiguous. It passes on the parent head too, where the part
+    // takes the earlier weekday.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, weekdays 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 8am-6pm, open 8am-6pm, weekdays 8am-6pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not take a day across a semicolon for a day-less part", async () => {
+    // Round 11 (item 1): the brief says a day-less part takes a day
+    // named later in the same comma segment. A semicolon ends the
+    // comma run, so the leading "Open 9am-5pm" does not take the
+    // weekday from across it, and with no day on either side it
+    // counts as Saturday's hours. This pins the semicolon boundary
+    // reading of "same comma segment". It passes on the parent head
+    // too, where a day-less part with no earlier day always counts.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
+    harness.state.identityDoc = "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 8am-6pm; Mon-Fri 9am-5pm, Saturdays 8am-6pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("only the first of two overlapping confirms rewrites; the second is told it is already being resolved", async () => {
+    // Round 11 (o0QC): the claim is the atomic guard. Two confirms
+    // racing each other share one claim mock that only the first
+    // caller wins; the loser returns before rewriting anything, so
+    // the locations are rewritten once and recorded once. On the
+    // parent head there is no claim, so both confirms succeed and
+    // markResolved is called twice.
+    let claimed = false;
+    const claimResolution = vi.fn(async () => {
+      if (claimed) return false;
+      claimed = true;
+      return true;
+    });
+    const harness = makeHarness({ claimResolution });
+    const results = await Promise.all([
+      resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps),
+      resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps)
+    ]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    const loser = results.find((result) => !result.ok) as (typeof results)[number];
+    expect(loser.message).toBe("That conflict is already being resolved.");
+    expect(loser.edits).toEqual([]);
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+    expect(harness.deps.releaseResolution).not.toHaveBeenCalled();
+  });
+
+  it("tells a losing confirm the conflict was already resolved when it resolved meanwhile", async () => {
+    // Round 11 (o0QC): the claim lost, so the row is re-read to tell
+    // a resolved conflict apart from one still being resolved. On
+    // the parent head there is no claim and no re-read, so the
+    // confirm succeeds.
+    const open = kypConflict();
+    const resolvedRow = { ...kypConflict(), status: "resolved" as const };
+    const getConflict = vi
+      .fn()
+      .mockResolvedValueOnce(open)
+      .mockResolvedValue(resolvedRow);
+    const harness = makeHarness({
+      getConflict,
+      claimResolution: vi.fn(async () => false)
+    });
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toBe("That conflict was already resolved.");
+    expect(result.edits).toEqual([]);
+    expect(harness.state.identityDoc).toContain("$100/week");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.deps.releaseResolution).not.toHaveBeenCalled();
+  });
+
+  it("releases the claim when a location fails, so the conflict can be confirmed again", async () => {
+    // Round 11 (o0QC): the identity location fails on a both-days
+    // segment, so the failed path runs and the claim is released.
+    // On the parent head the location still fails, but nothing
+    // releases the claim because there is no claim yet.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Mon-Fri and Sat 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.claimResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledTimes(1);
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("rolls back the first location when the second location's save throws, and leaves the conflict open", async () => {
+    // Round 11 (o1U2): the memory save is the second location's
+    // save. Its throw becomes a failed edit, so the existing
+    // rollback puts the identity rewrite back and the conflict stays
+    // open with the error surfaced. On the parent head the throw
+    // escapes resolveConflict instead of returning a failed result.
+    const harness = makeHarness();
+    harness.deps.patchConfig.mockRejectedValueOnce(new Error("config write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
+    expect(harness.state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
+    expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]?.body).toBe(
+      "Your first week is just $200/week."
+    );
+    const memoryEdit = result.edits.find((edit) => edit.ref.kind === "memory");
+    expect(memoryEdit?.status).toBe("failed");
+    expect(memoryEdit?.reason).toContain("config write failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("rolls back every rewrite when recording the resolution throws, and leaves the conflict open", async () => {
+    // Round 11 (o1U2): markResolved is the last step, so a throw
+    // there must not leave rewrites recorded nowhere. The failed
+    // edit names the recording failure, the rollback puts every
+    // location back, and the conflict stays open. On the parent head
+    // the throw escapes resolveConflict instead of returning a
+    // failed result.
+    const harness = makeHarness();
+    harness.deps.markResolved.mockRejectedValueOnce(new Error("resolution write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
+    expect(harness.state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
+    expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]?.body).toBe(
+      "Your first week is just $200/week."
+    );
+    const failed = result.edits.filter((edit) => edit.status === "failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.location).toBe("identity.md");
+    expect(failed[0]?.reason).toContain("resolution write failed");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("leaves a conflict with no locations open when recording the resolution throws", async () => {
+    // Round 11 (o1U2): with no locations there is no first location
+    // to blame for the recording failure, so no failed edit is
+    // pushed, but the resolve still fails and the claim is released.
+    // On the parent head the throw escapes resolveConflict instead
+    // of returning a failed result.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: []
+        },
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: []
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.deps.markResolved.mockRejectedValueOnce(new Error("resolution write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(result.edits).toEqual([]);
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
   });
 
   it("fails a plain hours location when another occurrence names a day", async () => {
