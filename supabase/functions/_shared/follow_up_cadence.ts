@@ -312,6 +312,26 @@ export function responsePauseUntilMs(nowMs: number, days: number): number {
   return nowMs + days * RESPONSE_PAUSE_DAY_MS;
 }
 
+/**
+ * Where the worker backstop stamps a reply pause from. Nurture measures
+ * the pause from the reply itself: a late wake (nurture interval longer
+ * than the pause) must not stretch it, so a wake past the pause goes
+ * ahead and sends. A finite pauseOnResponse flow stamps from the wake
+ * instead, matching the inbound pause write: the pause is a grace period
+ * the run applies when it notices the reply, so a late wake still defers
+ * for the full pause instead of ending the series as human_replied at
+ * once. A reply with no usable created_at falls back to the wake either
+ * way.
+ */
+export function responsePauseStampFromMs(
+  nurture: boolean,
+  replyCreatedAtMs: number,
+  nowMs: number
+): number {
+  if (!nurture) return nowMs;
+  return replyCreatedAtMs > 0 ? replyCreatedAtMs : nowMs;
+}
+
 /** Run var holding the inbound row that caused the recorded pause, as JSON. */
 export const RESPONSE_PAUSE_TRIGGER_VAR = "__fu_response_pause_trigger";
 

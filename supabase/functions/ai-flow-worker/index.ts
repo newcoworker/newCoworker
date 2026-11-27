@@ -331,6 +331,7 @@ import {
   readResponsePauseMs,
   readResponsePauseTrigger,
   responsePauseStartedAtMs,
+  responsePauseStampFromMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
@@ -4218,16 +4219,21 @@ async function followUpCadenceStep(
   // arrived, so the parked-run lookup could not see it) still pauses
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
-  // pushes the claim out); this is the backstop, measured from the reply
-  // itself, not from this wake, so a late wake does not stretch the
-  // pause. A row with no usable created_at falls back to this wake.
-  // The reply that stamps the pause becomes the new trigger, so the next
-  // wake does not count it again.
+  // pushes the claim out); this is the backstop. Nurture measures the
+  // pause from the reply itself, not from this wake, so a late wake does
+  // not stretch the pause; a finite pauseOnResponse flow stamps from
+  // this wake, so a late wake still defers for the full pause instead
+  // of ending the series at once. A row with no usable created_at falls
+  // back to this wake either way. The reply that stamps the pause
+  // becomes the new trigger, so the next wake does not count it again.
   let pausedUntilMs = recordedPauseUntilMs;
   if (replyTrigger && pauseDays !== null) {
     pausedUntilMs = Math.max(
       recordedPauseUntilMs,
-      responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)
+      responsePauseUntilMs(
+        responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs),
+        pauseDays
+      )
     );
     writeResponsePauseMs(scope.vars, pausedUntilMs);
     writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);

@@ -30,6 +30,7 @@ import {
   readCadenceState,
   readResponsePauseMs,
   readResponsePauseTrigger,
+  responsePauseStampFromMs,
   responsePauseStartedAtMs,
   responsePauseUntilMs,
   usableEmail,
@@ -1398,6 +1399,75 @@ describe("o6i7: followUpHumanReplied returns the newest reply across channels", 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("o6i3/o5mi: the backstop stamps a finite pause from the wake", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const replyAt = anchor + 2 * 60 * 60_000;
+  const pauseDays = 5;
+  // A finite pauseOnResponse cadence, one touch already sent.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+
+  it("the stamp helper measures nurture from the reply and a finite flow from the wake", () => {
+    expect(responsePauseStampFromMs(true, replyAt, replyAt + 10 * dayMs)).toBe(replyAt);
+    expect(responsePauseStampFromMs(true, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+    expect(responsePauseStampFromMs(false, replyAt, replyAt + 10 * dayMs)).toBe(
+      replyAt + 10 * dayMs
+    );
+    expect(responsePauseStampFromMs(false, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+  });
+
+  it("a late wake on a finite pauseOnResponse flow defers as paused, on the decision itself", async () => {
+    // The reply is 10 days old, older than the 5-day pause, and no
+    // pause was ever stamped. A reply-anchored stamp would already be
+    // expired at this wake, so the series would end as human_replied.
+    // The wake-anchored stamp still defers for the full pause.
+    const cadence = hqDecayCadence();
+    const wakeMs = replyAt + 10 * dayMs;
+    const { db } = replyDb([smsRow("sms-old", replyAt)]);
+    const found = await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor, {});
+    expect(found).toEqual({ channel: "sms", id: "sms-old", createdAtMs: replyAt });
+    if (!found) throw new Error("expected the old reply");
+    const pausedUntilMs = Math.max(
+      0,
+      responsePauseUntilMs(responsePauseStampFromMs(false, found.createdAtMs, wakeMs), pauseDays)
+    );
+    expect(pausedUntilMs).toBe(wakeMs + pauseDays * dayMs);
+    const deferred = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: found !== null,
+        humanReplyAtMs: found.createdAtMs,
+        pausedUntilMs,
+        pauseDays
+      })
+    });
+    expect(deferred).toMatchObject({ action: "defer", reason: "paused" });
+    if (deferred.action !== "defer") return;
+    expect(deferred.resumeAtMs).toBe(pausedUntilMs);
+    expect(deferred.state.index).toBe(1);
+    // The contrast: stamped from the reply, the pause already ended,
+    // so the same wake ends the series as human_replied instead.
+    const replyAnchoredMs = responsePauseUntilMs(found.createdAtMs, pauseDays);
+    expect(replyAnchoredMs).toBeLessThan(wakeMs);
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sentOne(),
+        facts: facts({
+          nowMs: wakeMs,
+          humanReplied: true,
+          humanReplyAtMs: found.createdAtMs,
+          pausedUntilMs: replyAnchoredMs,
+          pauseDays
+        })
+      })
+    ).toMatchObject({ action: "done", reason: "human_replied" });
   });
 });
 

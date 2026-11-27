@@ -3665,20 +3665,25 @@ describe("followUpCadenceStep: the reply cutoff is the pause start, not the paus
   });
 });
 
-describe("followUpCadenceStep: the backstop pause starts at the reply, not the wake", () => {
-  it("stamps the pause from the reply's created_at", async () => {
-    // Round 18, item 7: the backstop used to measure the pause from the
-    // wake, so a run that woke days late stretched the pause by those
-    // days. The pause now starts at the reply's created_at, falling back
-    // to the wake only when the row carries no usable created_at.
+describe("followUpCadenceStep: the backstop stamps nurture pauses from the reply and finite pauses from the wake", () => {
+  it("measures the nurture pause from the reply and a finite pause from the wake", async () => {
+    // Round 20, item b (o6i3/o5mi): the round 18 reply-anchored stamp
+    // now applies to non-nurture flows too, so on a finite
+    // pauseOnResponse flow a late wake saw an expired pause and ended
+    // the series as human_replied. Nurture keeps the reply-anchored
+    // stamp (a late wake must not stretch it); a finite flow stamps
+    // from the wake, matching the inbound pause write, so a late wake
+    // still defers for the full pause.
     const fs = await import("node:fs/promises");
     const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
     const start = src.indexOf("async function followUpCadenceStep(");
     const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
     expect(body).toContain(
+      "responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs)"
+    );
+    expect(body).not.toContain(
       "responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)"
     );
-    expect(body).not.toContain("responsePauseUntilMs(nowMs, pauseDays)");
   });
 });
 
