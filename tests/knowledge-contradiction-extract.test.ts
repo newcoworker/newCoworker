@@ -997,9 +997,11 @@ describe("knowledge-contradiction extract", () => {
   it("still binds a bare later day list to weekdays and keeps the semicolon pin", () => {
     // Round 12 (item 1): "Mon-Fri" names days and nothing else, so
     // the leading "9am-5pm" still takes the weekday from it, and the
-    // Saturday segment is the only Saturday occurrence. A semicolon
-    // ends the run, so the leading part of a semicolon sentence takes
-    // no day from across it and still counts for a Saturday confirm.
+    // Saturday segment is the only Saturday occurrence. Round 19
+    // (blocker 3): a semicolon ends the run, so the leading part of
+    // a semicolon sentence takes no day from across it, and with no
+    // day on either side it states plain hours, not Saturday's
+    // hours, so only the Saturdays occurrence counts for Saturday.
     expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm", "9am-5pm", "saturday")).toEqual({
       counts: [33],
       bothDays: [],
@@ -1013,7 +1015,7 @@ describe("knowledge-contradiction extract", () => {
     expect(
       daySegmentOccurrenceKinds("Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm", "9am-5pm", "saturday")
     ).toEqual({
-      counts: [5, 41],
+      counts: [41],
       bothDays: [],
       ambiguous: []
     });

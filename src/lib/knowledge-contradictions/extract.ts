@@ -539,13 +539,21 @@ function bindRangeDays(
   const markerBefore = [
     ...segText.slice(0, segRangeStart).matchAll(/\b(?:except|excluding|closed|not\s+on)\b/gi)
   ].pop();
-  const ownStart =
-    markerBefore === undefined ? 0 : (markerBefore.index ?? 0) + markerBefore[0].length;
+  let ownStart = 0;
+  if (markerBefore !== undefined) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    ownStart = (markerBefore.index ?? 0) + markerBefore[0].length;
+  }
   const ownDays = daySetIn(
     segText.slice(ownStart, exclusionIndex === undefined ? segText.length : exclusionIndex)
   );
   if (ownDays.size > 0) return { days: ownDays, ambiguous: false };
-  const earlierDays = segmentEarlierDays(segments, sentence, ownIndex);
+  const earlierDays = segmentEarlierDays(
+    segments,
+    sentence,
+    ownIndex,
+    normalizeHoursRange(sentence.slice(rangeStart, rangeEnd))
+  );
   const laterDays = segmentLaterDays(segments, sentence, ownIndex);
   if (earlierDays.size > 0 && laterDays.size > 0) {
     return setsEqual(earlierDays, laterDays)
@@ -725,18 +733,38 @@ function segmentLaterDays(
 /**
  * The days of the nearest segment before `segmentIndex` that names
  * any day, in the same sentence: the whole segment's days, so a
- * segment naming two days keeps both. Empty when no earlier segment
- * names a day.
+ * segment naming two days keeps both. A segment stating hours with
+ * a value different from this range's value does not bind it, and
+ * the search stops there: a bare "open <hours>" after a day range
+ * states general hours, not the range's days, and jumping past the
+ * mismatching segment to an earlier one would be guessing. A
+ * segment stating no hours, or only this range's value, binds as
+ * before. Empty when no earlier segment binds.
  */
 function segmentEarlierDays(
   segments: Array<{ start: number; end: number }>,
   sentence: string,
-  segmentIndex: number
+  segmentIndex: number,
+  rangeValue: string | null
 ): Set<string> {
   for (let i = segmentIndex - 1; i >= 0; i--) {
     const prior = segments[i] as { start: number; end: number };
-    const days = daySetIn(sentence.slice(prior.start, prior.end));
-    if (days.size > 0) return days;
+    const text = sentence.slice(prior.start, prior.end);
+    const days = daySetIn(text);
+    if (days.size === 0) continue;
+    /* c8 ignore next -- the range is always an hours range, so its
+       value always normalizes; the null case is a seatbelt for a
+       non-hours excerpt, which inherits as before. */
+    if (rangeValue === null) return days;
+    let statesOtherValue = false;
+    for (const range of text.matchAll(HOURS_RE)) {
+      if (normalizeHoursRange(range[0]) !== rangeValue) {
+        statesOtherValue = true;
+        break;
+      }
+    }
+    if (statesOtherValue) return new Set<string>();
+    return days;
   }
   return new Set<string>();
 }
@@ -782,20 +810,20 @@ function adjacentListDays(
  * One occurrence's bucket for a day qualifier, with the day set it
  * binds to: the same binding detection keys from, so the two cannot
  * disagree. `counts` states the hours for that day (the bound set
- * equals the target set, or a day-less segment inheriting it, or a
- * day-less segment with no segment naming a day); `bothDays` sits in
- * a segment stating the hours for that day and another, so it is
- * stale but cannot be rewritten for one day alone; `ambiguous` sits
- * in a day-less part bound to no day in a run naming a day, whose
- * day cannot be pinned down. An ambiguous part bound to a day set
- * is skipped by detection, so it lands in no bucket here either:
- * the rewrite classifier skips exactly the occurrences detection
- * skips. A sentence states a day set's hours only when its bound
- * set equals the target set: a group word covering the day does
- * not name it, so a weekend sentence is not a Saturday sentence
- * and does not land in bothDays, and a bound set that is only part
- * of the target states that part's hours, not the target's, so it
- * lands nowhere.
+ * equals the target set); `bothDays` sits in a segment stating the
+ * hours for that day and another, so it is stale but cannot be
+ * rewritten for one day alone; `ambiguous` sits in a part bound to
+ * no day in a run naming a day, whose day cannot be pinned down. A
+ * day-less occurrence states plain hours and lands in no bucket for
+ * any day: a day-keyed confirm never rewrites it. An ambiguous part
+ * bound to a day set is skipped by detection, so it lands in no
+ * bucket here either: the rewrite classifier skips exactly the
+ * occurrences detection skips. A sentence states a day set's hours
+ * only when its bound set equals the target set: a group word
+ * covering the day does not name it, so a weekend sentence is not
+ * a Saturday sentence and does not land in bothDays, and a bound
+ * set that is only part of the target states that part's hours, not
+ * the target's, so it lands nowhere.
  */
 function classifyDayOccurrence(
   sentence: string,
@@ -815,7 +843,13 @@ function classifyDayOccurrence(
     if (days.size > 0) return { bucket: "none", days };
     return { bucket: "ambiguous", days };
   }
-  if (days.size === 0 || setsEqual(days, target)) return { bucket: "counts", days };
+  // A day-less occurrence states plain hours, not any day's hours:
+  // it counts for no day at all, so a day-keyed confirm never
+  // rewrites it. Only a bound set equal to the target counts for
+  // that day. A day-less occurrence used to count for every day,
+  // so a Saturday confirm rewrote the general hours across a
+  // semicolon too.
+  if (setsEqual(days, target)) return { bucket: "counts", days };
   // A bound set that is only part of the target states that part's
   // hours, not the target's: Saturday inside weekend is Saturday
   // hours, not weekend hours.
@@ -836,14 +870,14 @@ function classifyDayOccurrence(
 /**
  * The occurrences of `excerpt` in `sentence` split by how the day
  * rule treats them for `dayQualifier`: `counts` states the hours for
- * that day (the bound set equals the target set, or a day-less
- * segment inheriting it, or a day-less segment with no segment naming
- * a day); `bothDays` sits in a segment stating the hours for that
- * day and another, so it is stale but cannot be rewritten for one
- * day alone; `ambiguous` sits in a part bound to no day in a run
- * naming a day, so it cannot be rewritten for one day alone
- * either. An ambiguous part bound to a day set lands in no bucket:
- * detection skips it, so the rewrite does too.
+ * that day (the bound set equals the target set); `bothDays` sits in
+ * a segment stating the hours for that day and another, so it is
+ * stale but cannot be rewritten for one day alone; `ambiguous` sits
+ * in a part bound to no day in a run naming a day, so it cannot be
+ * rewritten for one day alone either. A day-less occurrence states
+ * plain hours and lands in no bucket for any day. An ambiguous part
+ * bound to a day set lands in no bucket: detection skips it, so the
+ * rewrite does too.
  */
 export function daySegmentOccurrenceKinds(
   sentence: string,
@@ -1099,6 +1133,22 @@ function toMinutes(hourRaw: string, minuteRaw: string | undefined, meridiem: str
   return hour24 * 60 + Number(minuteRaw ?? "0");
 }
 
+/**
+ * The normalized "start-end" minutes value of an hours range text
+ * ("9am-5pm" is "540-1020"), or null when the text is not an hours
+ * range. The same value detection keys from, so two ranges stating
+ * the same hours compare equal whatever their spelling.
+ */
+function normalizeHoursRange(text: string): string | null {
+  const match = new RegExp(HOURS_RE.source, "i").exec(text.trim());
+  /* c8 ignore next -- callers pass an hours range, so the match
+     always lands; the null case is a seatbelt for other text. */
+  if (match === null) return null;
+  const start = toMinutes(match[1] as string, match[2], match[3] as string);
+  const end = toMinutes(match[4] as string, match[5], match[6] as string);
+  return `${start}-${end}`;
+}
+
 function normalizeAddress(raw: string): string {
   return raw.toLowerCase().replace(/[.,]/g, "").replace(/\s+/g, " ").trim();
 }
@@ -1168,12 +1218,68 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     });
   }
 
+  // Round 19: the conservative rule, computed before any fact is
+  // pushed. Group the emitted hours ranges by sentence span: a
+  // sentence that would bind one key to two values, or the same
+  // excerpt to two different day sets, emits no hours fact at all.
+  // A missed conflict is acceptable; a stuck conflict, a
+  // self-conflict, or a wrong edit is not. Only emitted ranges
+  // count: a skipped range (ambiguous with a day set) states no
+  // fact, so it cannot suppress its sentence.
+  const suppressedSpans = new Set<string>();
+  {
+    const bySentence = new Map<
+      string,
+      Array<{ key: string; normalized: string; excerpt: string; days: Set<string> }>
+    >();
+    for (const match of text.matchAll(HOURS_RE)) {
+      /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+      const matchStart = match.index ?? 0;
+      const { days, ambiguous } = bindRangeDays(text, matchStart, matchStart + match[0].length);
+      if (ambiguous && days.size > 0) continue;
+      const span = sentenceSpan(text, matchStart, matchStart + match[0].length);
+      const spanKey = `${span.start}-${span.end}`;
+      const start = toMinutes(match[1] as string, match[2], match[3] as string);
+      const end = toMinutes(match[4] as string, match[5], match[6] as string);
+      const list = bySentence.get(spanKey) ?? [];
+      list.push({
+        key: canonicalHoursKey(days),
+        normalized: `${start}-${end}`,
+        excerpt: match[0].trim().replace(/\s+/g, " "),
+        days
+      });
+      bySentence.set(spanKey, list);
+    }
+    for (const [spanKey, ranges] of bySentence) {
+      const valuesByKey = new Map<string, Set<string>>();
+      const bindingsByExcerpt = new Map<string, Set<string>>();
+      for (const range of ranges) {
+        const values = valuesByKey.get(range.key) ?? new Set<string>();
+        values.add(range.normalized);
+        valuesByKey.set(range.key, values);
+        const bindings = bindingsByExcerpt.get(range.excerpt) ?? new Set<string>();
+        bindings.add([...range.days].sort().join("+"));
+        bindingsByExcerpt.set(range.excerpt, bindings);
+      }
+      if (
+        [...valuesByKey.values()].some((values) => values.size > 1) ||
+        [...bindingsByExcerpt.values()].some((bindings) => bindings.size > 1)
+      ) {
+        suppressedSpans.add(spanKey);
+      }
+    }
+  }
+
   for (const match of text.matchAll(HOURS_RE)) {
     const start = toMinutes(match[1] as string, match[2], match[3] as string);
     const end = toMinutes(match[4] as string, match[5], match[6] as string);
     const display = match[0].trim().replace(/\s+/g, " ");
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const matchStart = match.index ?? 0;
+    // A suppressed sentence emits no hours fact at all: it would
+    // bind one key to two values, or one excerpt to two day sets.
+    const span = sentenceSpan(text, matchStart, matchStart + match[0].length);
+    if (suppressedSpans.has(`${span.start}-${span.end}`)) continue;
     // The same binding rewrite and redaction classify by, so a
     // multi-day range keys to its days, never to one day alone or
     // to bare hours. An ambiguous range bound to a day set gets a
