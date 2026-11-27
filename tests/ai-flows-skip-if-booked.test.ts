@@ -2171,6 +2171,22 @@ describe("fetchInboundEmailAt", () => {
     );
   });
 
+  it("matches a stored display-name sender, extracting the bracketed address", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane Doe <jane@example.com>" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+  });
+
+  it("does not match a display-name row whose bracketed address is someone else's", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane Doe <other@example.com>" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
   it("returns null when the contact never emailed after the run started", async () => {
     const { client } = emailDb({ rows: [] });
     expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
@@ -2183,17 +2199,19 @@ describe("fetchInboundEmailAt", () => {
     expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
   });
 
-  it("escapes LIKE metacharacters in the address, so an underscore stays literal", async () => {
-    let pattern: unknown = null;
+  it("escapes LIKE metacharacters in the address, so an underscore stays literal in both patterns", async () => {
+    let condition: unknown = null;
     const { client } = emailDb({
       rows: [],
       onQuery: (_table, q) => {
-        const ilikeCall = q.calls.find((c) => c[0] === "ilike");
-        if (ilikeCall) pattern = ilikeCall[2];
+        const orCall = q.calls.find((c) => c[0] === "or");
+        if (orCall) condition = orCall[1];
       }
     });
     await fetchInboundEmailAt(client, BIZ_ID, "jane_doe@example.com", SINCE);
-    expect(pattern).toBe("jane\\_doe@example.com");
+    expect(condition).toBe(
+      'from_email.ilike."jane\\\\_doe@example.com",from_email.ilike."%<jane\\\\_doe@example.com>"'
+    );
   });
 
   it("throws when the read fails, so the caller holds fail-closed", async () => {

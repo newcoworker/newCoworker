@@ -435,15 +435,39 @@ function escapeLikeLiteral(value: string): string {
 }
 
 /**
+ * Quote a value for an `or()` filter. Mirrors
+ * src/lib/dashboard/keyset.ts quoteFilterLiteral; the script cannot
+ * import that module without pulling its server deps. `.` and `:` split
+ * the filter grammar, and a timestamp is full of both. Double quotes make
+ * the whole token one literal. `"` and `\` inside the value are
+ * backslash-escaped, which is what the filter grammar requires.
+ */
+function quoteFilterLiteral(value: string): string {
+  return `"${value.replace(/["\\]/g, "\\$&")}"`;
+}
+
+/**
+ * The address a stored from_email carries: the bracketed part of a
+ * display-name value ("Jane Doe <jane@example.com>"), or the whole value
+ * when there are no brackets. Lowercased for the exact-match re-check.
+ */
+function extractBracketedAddress(value: string): string {
+  const match = /<([^<>]+)>/.exec(value);
+  return (match ? match[1] : value).trim().toLowerCase();
+}
+
+/**
  * The latest inbound email from one address after a moment, or null when
- * there is none. Case-insensitive exact match on from_email (the stored
- * value keeps its original casing, and may carry a display name; the
- * escaped ILIKE buys case-insensitivity without rewriting the stored
- * value, the same two layers listPriorEmailLogForThreadAndSender uses).
- * Only email_log is read: inbound mail the platform never saw (an
- * owner-mailbox reply) is invisible here, the caller decides what that
- * blindness means. Throws on a read failure so the caller can hold the
- * step fail-closed.
+ * there is none. Case-insensitive match on from_email (the stored value
+ * keeps its original casing, and may carry a display name like
+ * "Jane Doe <jane@example.com>"): the query ORs an escaped exact ILIKE
+ * with an escaped ILIKE for the bracketed form (`%<addr>`), and the
+ * exact-match re-check extracts the bracketed address first. The two
+ * layers (LIKE escape, then filter-grammar quote) are the same ones
+ * listPriorEmailLogForThreadAndSender uses. Only email_log is read:
+ * inbound mail the platform never saw (an owner-mailbox reply) is
+ * invisible here, the caller decides what that blindness means. Throws
+ * on a read failure so the caller can hold the step fail-closed.
  */
 export async function fetchInboundEmailAt(
   db: SupabaseClient,
@@ -451,13 +475,21 @@ export async function fetchInboundEmailAt(
   email: string,
   sinceIso: string
 ): Promise<string | null> {
-  const wanted = email.trim().toLowerCase();
+  const addr = email.trim();
+  const wanted = addr.toLowerCase();
+  const exactPattern = escapeLikeLiteral(addr);
+  const bracketPattern = `%<${escapeLikeLiteral(addr)}>`;
   const { data, error } = await db
     .from("email_log")
     .select("created_at,from_email")
     .eq("business_id", businessId)
     .eq("direction", "inbound")
-    .ilike("from_email", escapeLikeLiteral(email.trim()))
+    .or(
+      [
+        `from_email.ilike.${quoteFilterLiteral(exactPattern)}`,
+        `from_email.ilike.${quoteFilterLiteral(bracketPattern)}`
+      ].join(",")
+    )
     .gt("created_at", sinceIso)
     .is("deleted_at", null)
     .order("created_at", { ascending: false })
@@ -467,9 +499,10 @@ export async function fetchInboundEmailAt(
     | { created_at?: string | null; from_email?: string | null }
     | undefined;
   if (!row || typeof row.created_at !== "string" || row.created_at.length === 0) return null;
-  // Belt-and-braces exact match: the escaped ILIKE is already literal,
+  // Belt-and-braces exact match: the escaped ILIKEs are already literal,
   // but a reply from someone else's address must never hold a step.
-  if (typeof row.from_email !== "string" || row.from_email.toLowerCase() !== wanted) return null;
+  if (typeof row.from_email !== "string" || extractBracketedAddress(row.from_email) !== wanted)
+    return null;
   return row.created_at;
 }
 
