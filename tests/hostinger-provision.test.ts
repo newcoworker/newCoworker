@@ -690,6 +690,82 @@ describe("provisionVpsForBusiness", () => {
     ]);
   });
 
+  it("matches a payment_initiated VM with no hostname yet and runs setup immediately (KYP)", async () => {
+    // Hostinger may create the payment_initiated box with no hostname at
+    // all (not even the default srvNNNNNNN.hstgr.cloud): an unset hostname
+    // is the same "setup never ran" tell as the default one, so the poll
+    // must match it and run /setup immediately. This also covers the
+    // logger's `vm.hostname ?? null` fallback on the setup path.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 2206540,
+          state: "initial",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 2206540,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "2206540",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsert,
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        }
+      }
+    );
+
+    expect(result.virtualMachineId).toBe(2206540);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(setupVirtualMachine.mock.calls[0][0]).toBe(2206540);
+  });
+
   it("does not run setup for a pending-order VM that already wears the purchase hostname", async () => {
     // A hostname match means Hostinger applied the purchase-embedded
     // setup; calling /setup again would re-provision a box that is
@@ -808,6 +884,107 @@ describe("provisionVpsForBusiness", () => {
         state: "initial",
         hostname: "srv2206540.hstgr.cloud",
         plan: "KVM 4",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM with no plan label", async () => {
+    // A plan the API did not report cannot be attributed to this order:
+    // normalizeHostingerPlanSlug returns null, so the box is not a
+    // candidate and the poll keeps waiting instead of adopting it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM with an unknown plan label", async () => {
+    // "KVM 16" normalizes to no known size, so the plan check fails and
+    // the box is not a candidate. The unknown slug also exercises the
+    // final `kvm8` comparison and the null arm of the plan normalizer.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 16",
         created_at: new Date().toISOString()
       }
     ]);

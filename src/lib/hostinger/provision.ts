@@ -1184,10 +1184,11 @@ async function waitForPendingOrderVm(args: {
    * Hardware size this purchase bought. An unbuilt (default-hostname) VM
    * counts only when its plan normalizes to this size: without it a
    * concurrent same-second purchase for another business is
-   * indistinguishable from this order's box. When omitted the unbuilt
-   * match is disabled and the poll behaves as before.
+   * indistinguishable from this order's box. Required: the poll cannot
+   * attribute an unbuilt box without the plan, and the only caller always
+   * knows it.
    */
-  expectedPlan?: VpsSize;
+  expectedPlan: VpsSize;
   now?: () => number;
   /**
    * Wall-clock ms of an already-emitted purchase_pending beat (the
@@ -1239,14 +1240,11 @@ async function waitForPendingOrderVm(args: {
     // it as unbuilt instead — fresh, right plan, still initial with no
     // template and a default (or unset) hostname — so the caller can run
     // /setup on it immediately instead of burning the poll window.
-    const unbuiltCandidates =
-      args.expectedPlan === undefined
-        ? []
-        : vms.filter((vm) => {
-            if (!fresh(vm)) return false;
-            if (!isUnbuiltHostingerVm(vm)) return false;
-            return normalizeHostingerPlanSlug(vm.plan) === args.expectedPlan;
-          });
+    const unbuiltCandidates = vms.filter((vm) => {
+      if (!fresh(vm)) return false;
+      if (!isUnbuiltHostingerVm(vm)) return false;
+      return normalizeHostingerPlanSlug(vm.plan) === args.expectedPlan;
+    });
     const candidates = [...hostnameCandidates, ...unbuiltCandidates];
     if (candidates.length > 1) {
       // Tag it as a HostingerApiError at the purchase endpoint, like the

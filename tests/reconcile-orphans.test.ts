@@ -204,6 +204,22 @@ describe("reconcileOrphanedPurchases", () => {
     expect(args.release).not.toHaveBeenCalled();
   });
 
+  it("hostnameOnly with expectedPlan skips an unbuilt box with no created_at", async () => {
+    // A VM that reports no created_at cannot be proven fresh: the
+    // signature-3 attribution fails closed instead of guessing it is this
+    // order's box.
+    const args = makeArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, created_at: undefined, subscription_id: "hsub-nodate" })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+    expect(args.release).not.toHaveBeenCalled();
+  });
+
   it("hostnameOnly throws instead of guessing when two unbuilt boxes match", async () => {
     // Two concurrent same-plan purchases leave two unbuilt
     // default-hostname boxes in the window. Pooling either would risk
