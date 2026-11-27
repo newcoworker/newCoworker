@@ -2377,18 +2377,21 @@ describe("knowledge-contradiction resolve", () => {
   });
 
   it("fails when a day-less part sits between days that disagree", async () => {
-    // Round 11 (item 1): the day-less "open 9am-5pm" has the weekday
-    // before it and Saturday after it in the same comma run, so its
-    // day cannot be pinned down. The location fails and the conflict
-    // stays open instead of guessing which day to rewrite. On the
+    // Round 11 (item 1), updated in round 12: the day-less "open
+    // 9am-5pm" has the weekday before it and a bare "Sat" after it in
+    // the same comma run, so its day cannot be pinned down. The
+    // location fails and the conflict stays open instead of guessing
+    // which day to rewrite. The later list must be bare: a later
+    // segment stating its own hours ("Sat 9am-5pm") binds nothing,
+    // so the part would take the earlier weekday instead. On the
     // parent head the part takes the earlier weekday and is left
     // alone, so the Saturday segment rewrites and the resolve succeeds.
     const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
-    harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, Sat 9am-5pm";
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, Sat";
     harness.state.memoryDoc = "Open 8am-6pm.";
     const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
     expect(result.ok).toBe(false);
-    expect(harness.state.identityDoc).toBe("Mon-Fri 9am-5pm, open 9am-5pm, Sat 9am-5pm");
+    expect(harness.state.identityDoc).toBe("Mon-Fri 9am-5pm, open 9am-5pm, Sat");
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("failed");
     expect(identityEdit?.reason).toBe(
@@ -2444,6 +2447,84 @@ describe("knowledge-contradiction resolve", () => {
     expect(result.ok).toBe(true);
     expect(harness.state.identityDoc).toBe("Sat 8am-6pm, Mon-Fri 9am-5pm, open 9am-5pm, Sun 9am-5pm");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a Saturday confirm when the day-less part only borrows a day from a later segment with its own hours", async () => {
+    // Round 12 (item 1): "Saturdays 10am-2pm" states its own hours,
+    // so it is not a bare list of days and the leading "9am-5pm"
+    // takes no day from it. The sentence names Saturday but the part
+    // is bound to no day, so it is ambiguous for every day and the
+    // rewrite fails at that spot instead of rewriting Saturday's
+    // hours as the leading part. On the parent head the leading part
+    // takes Saturday from the later segment and is rewritten.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
+    harness.state.identityDoc = "Open 9am-5pm, Saturdays 10am-2pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Open 9am-5pm, Saturdays 10am-2pm");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toContain("cannot be pinned down");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("fails a weekday confirm when the day-less part only borrows a day from a later segment with its own hours", async () => {
+    // Round 12 (item 1): the same sentence for a weekday confirm.
+    // The part is ambiguous for every day, so the weekday rewrite
+    // fails at that spot too, with the pinned-down reason rather
+    // than the generic moved-sentence reason. On the parent head it
+    // fails with the moved-sentence reason instead.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Open 9am-5pm, Saturdays 10am-2pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Open 9am-5pm, Saturdays 10am-2pm");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toContain("cannot be pinned down");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("fails a Sunday confirm when the later segment closes or excepts Sunday", async () => {
+    // Round 12 (item 1): "closed Sundays" and "except Sundays" state
+    // something of their own, so neither is a bare list of days and
+    // the leading "9am-5pm" takes no day from them. A Sunday confirm
+    // fails at that spot. On the parent head the leading part takes
+    // Sunday from the later segment and is rewritten.
+    for (const doc of ["Hours: 9am-5pm, closed Sundays", "open 9am-5pm, except Sundays"]) {
+      const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:sunday")) });
+      harness.state.identityDoc = doc;
+      harness.state.memoryDoc = "Open 8am-6pm.";
+      const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+      expect(result.ok).toBe(false);
+      expect(harness.state.identityDoc).toBe(doc);
+      const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+      expect(identityEdit?.status).toBe("failed");
+      expect(identityEdit?.reason).toContain("cannot be pinned down");
+      expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rewrites plain hours when the later segment closes or excepts Sunday", async () => {
+    // Round 12 (item 1): a plain-hours confirm has no day, so the
+    // day-less occurrence still rewrites even though the sentence
+    // names Sunday in a closing or excepting segment. On the parent
+    // head the leading part takes Sunday from the later segment and
+    // the plain-hours path refuses to rewrite it.
+    for (const [doc, expected] of [
+      ["Hours: 9am-5pm, closed Sundays", "Hours: 8am-6pm, closed Sundays"],
+      ["open 9am-5pm, except Sundays", "open 8am-6pm, except Sundays"]
+    ] as const) {
+      const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours")) });
+      harness.state.identityDoc = doc;
+      harness.state.memoryDoc = "Open 8am-6pm.";
+      const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+      expect(result.ok).toBe(true);
+      expect(harness.state.identityDoc).toBe(expected);
+      expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("rolls back the first location when the second location's save throws a non-Error, and leaves the conflict open", async () => {

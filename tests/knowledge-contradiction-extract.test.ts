@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  dayQualifiedExcerptOffsets,
+  daySegmentOccurrenceKinds,
   extractFacts,
   moneySpellings,
   moneyValuesAgree,
+  plainHoursOccurrences,
   replaceExactMoneySpellings,
   type ExtractInput
 } from "@/lib/knowledge-contradictions/extract";
@@ -634,5 +637,98 @@ describe("knowledge-contradiction extract", () => {
         { normalized: 100, unit: null }
       )
     ).toBe(false);
+  });
+
+  it("marks a day-less part ambiguous when the later segment has its own hours", () => {
+    // Round 12 (item 1): "Saturdays 10am-2pm" states its own hours,
+    // so it is not a bare list of days and the leading "9am-5pm"
+    // takes no day from it. The sentence names a day but the part is
+    // bound to none, so it is ambiguous for every day: the rewrite
+    // fails at that spot and redaction errs toward hiding it.
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "saturday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [5]
+    });
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "weekday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [5]
+    });
+    expect(dayQualifiedExcerptOffsets("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "saturday")).toEqual([5]);
+    expect(dayQualifiedExcerptOffsets("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "weekday")).toEqual([5]);
+  });
+
+  it("marks a day-less part ambiguous when the later segment closes or excepts a day", () => {
+    // Round 12 (item 1): "closed Sundays" and "except Sundays" state
+    // something of their own, so neither is a bare list of days and
+    // the leading "9am-5pm" takes no day from them. A Sunday confirm
+    // fails at that spot, while a plain-hours confirm still rewrites
+    // the day-less occurrence.
+    expect(daySegmentOccurrenceKinds("Hours: 9am-5pm, closed Sundays", "9am-5pm", "sunday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [7]
+    });
+    expect(daySegmentOccurrenceKinds("open 9am-5pm, except Sundays", "9am-5pm", "sunday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [5]
+    });
+    expect(
+      plainHoursOccurrences("Hours: 9am-5pm, closed Sundays", "9am-5pm").map((found) => ({
+        index: found.index,
+        days: found.days.size
+      }))
+    ).toEqual([{ index: 7, days: 0 }]);
+    expect(
+      plainHoursOccurrences("open 9am-5pm, except Sundays", "9am-5pm").map((found) => ({
+        index: found.index,
+        days: found.days.size
+      }))
+    ).toEqual([{ index: 5, days: 0 }]);
+  });
+
+  it("still binds a bare later day list to weekdays and keeps the semicolon pin", () => {
+    // Round 12 (item 1): "Mon-Fri" names days and nothing else, so
+    // the leading "9am-5pm" still takes the weekday from it, and the
+    // Saturday segment is the only Saturday occurrence. A semicolon
+    // ends the run, so the leading part of a semicolon sentence takes
+    // no day from across it and still counts for a Saturday confirm.
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm", "9am-5pm", "saturday")).toEqual({
+      counts: [33],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm", "9am-5pm", "weekday")).toEqual({
+      counts: [5],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(
+      daySegmentOccurrenceKinds("Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm", "9am-5pm", "saturday")
+    ).toEqual({
+      counts: [5, 41],
+      bothDays: [],
+      ambiguous: []
+    });
+  });
+
+  it("marks a day-less part ambiguous when the run names a day but the part is bound to none", () => {
+    // Round 12 (item 1): "Mon-Fri 9am-5pm" states its own hours, so
+    // it is not a bare list and the leading part takes no day from
+    // it, but the run names a day, so the part is ambiguous for every
+    // day. When the later list is bare, the part binds to weekdays
+    // and is not ambiguous for Saturday.
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri 9am-5pm", "9am-5pm", "saturday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [5]
+    });
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri", "9am-5pm", "saturday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: []
+    });
   });
 });

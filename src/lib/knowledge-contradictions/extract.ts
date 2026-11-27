@@ -375,7 +375,11 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
  * The distinct sentences in `text` that state `excerpt` for
  * `dayQualifier`: each span is one sentence carrying both the excerpt
  * and a day word for the qualifier. An excerpt stated twice in one
- * sentence is one sentence, not two.
+ * sentence is one sentence, not two. A sentence also counts when the
+ * excerpt sits in a part whose day cannot be pinned down: the part
+ * could be any day the sentence names, so it is ambiguous for the
+ * qualifier too, and the rewrite fails at that spot instead of the
+ * location failing with the generic moved-sentence reason.
  */
 export function daySentenceSpans(
   text: string,
@@ -388,7 +392,10 @@ export function daySentenceSpans(
     const index = text.indexOf(excerpt, from);
     if (index === -1) break;
     const span = sentenceSpan(text, index, index + excerpt.length);
-    if (sentenceCarriesDayQualifier(text.slice(span.start, span.end), dayQualifier)) {
+    const sentence = text.slice(span.start, span.end);
+    const offset = index - span.start;
+    const isAmbiguous = daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).ambiguous.includes(offset);
+    if (sentenceCarriesDayQualifier(sentence, dayQualifier) || isAmbiguous) {
       if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
         spans.push(span);
       }
@@ -417,10 +424,30 @@ function daySegments(sentence: string): Array<{ start: number; end: number }> {
 }
 
 /**
+ * Whether a segment is a bare list of days: it names days and nothing
+ * else. The day words and the joins between them ("and", "or", "&")
+ * are the whole segment, so "Mon-Fri" or "Mon-Fri and Sat" can bind a
+ * day-less part before it, while "Saturdays 10-2", "closed Sundays",
+ * and "except Sundays" cannot: each states something of its own.
+ */
+function isBareDayList(segment: string): boolean {
+  if (dayQualifiersIn(segment).size === 0) return false;
+  const stripped = segment
+    .replace(DAY_WORD_RE, "")
+    .replace(/\b(and|or)\b/gi, "")
+    .replace(/&/g, "")
+    .replace(/[,\s;]+/g, "");
+  return stripped.length === 0;
+}
+
+/**
  * The days named by the segments after `segmentIndex` in the same
  * comma run: a semicolon ends the run, so a day after one belongs to
  * a different part of the sentence and does not bind a day-less part
  * before it. Day-less segments name nothing and do not end the run.
+ * Only a bare list of days binds: a later segment stating its own
+ * hours, or closing or excepting a day, names a day without binding
+ * the day-less part before it.
  */
 function segmentLaterDays(
   sentence: string,
@@ -431,6 +458,7 @@ function segmentLaterDays(
   for (let j = segmentIndex + 1; j < segments.length; j++) {
     const segment = segments[j] as { start: number; end: number };
     if (sentence[segment.start - 1] === ";") break;
+    if (!isBareDayList(sentence.slice(segment.start, segment.end))) continue;
     for (const day of dayQualifiersIn(sentence.slice(segment.start, segment.end))) {
       days.add(day);
     }
@@ -440,14 +468,17 @@ function segmentLaterDays(
 
 /**
  * The days one comma or semicolon segment of a sentence states its
- * hours for (round 10, rule 1, extended in round 11): the days it
- * names, or the days of the nearest segment in the same sentence
- * that names any, looking earlier first and then later in the same
- * comma run, or none when no segment names a day. A segment naming
- * two days keeps both, so it cannot be pinned to one day alone.
- * `ambiguous` is true when the earlier and later sides both name a
- * day and disagree: the part's day cannot be pinned down, so a
- * rewrite must fail the location instead of guessing.
+ * hours for (round 10, rule 1, extended in round 11, narrowed in
+ * round 12): the days it names, or the days of the nearest segment in
+ * the same sentence that names any, looking earlier first and then
+ * later in the same comma run, or none when no segment names a day.
+ * A later day binds only from a bare list of days: a later segment
+ * stating its own hours, or closing or excepting a day, binds
+ * nothing. A segment naming two days keeps both, so it cannot be
+ * pinned to one day alone. `ambiguous` is true when the earlier and
+ * later sides both name a day and disagree, or when the part is bound
+ * to no day but its comma run names one: then the part could be any
+ * of them, so a rewrite must fail the location instead of guessing.
  */
 function segmentEffectiveDays(
   sentence: string,
@@ -473,6 +504,28 @@ function segmentEffectiveDays(
   }
   if (earlier.size > 0) return { days: earlier, ambiguous: false };
   if (later.size > 0) return { days: later, ambiguous: false };
+  // The part is bound to no day, but its comma run names a day
+  // somewhere: it could be any of them, so it is ambiguous for every
+  // day, with no days of its own. A plain-hours confirm still
+  // rewrites it, because that path keys on the days being empty.
+  // A semicolon ends the run, so days across one do not count.
+  const runDays = new Set<string>();
+  for (let i = segmentIndex - 1; i >= 0; i--) {
+    const prior = segments[i + 1] as { start: number; end: number };
+    if (sentence[prior.start - 1] === ";") break;
+    const segmentText = segments[i] as { start: number; end: number };
+    for (const day of dayQualifiersIn(sentence.slice(segmentText.start, segmentText.end))) {
+      runDays.add(day);
+    }
+  }
+  for (let j = segmentIndex + 1; j < segments.length; j++) {
+    const segmentText = segments[j] as { start: number; end: number };
+    if (sentence[segmentText.start - 1] === ";") break;
+    for (const day of dayQualifiersIn(sentence.slice(segmentText.start, segmentText.end))) {
+      runDays.add(day);
+    }
+  }
+  if (runDays.size > 0) return { days: new Set<string>(), ambiguous: true };
   return { days: new Set<string>(), ambiguous: false };
 }
 
@@ -484,8 +537,9 @@ function segmentEffectiveDays(
  * `bothDays` sits in a segment naming both that day and another, so
  * it is stale but cannot be rewritten for one day alone; `ambiguous`
  * sits in a day-less part whose day cannot be pinned down because the
- * days before and after it disagree, and the target day is among
- * them, so it cannot be rewritten for one day alone either.
+ * days before and after it disagree and the target day is among
+ * them, or because the part is bound to no day in a run naming a
+ * day, so it cannot be rewritten for one day alone either.
  */
 export function daySegmentOccurrenceKinds(
   sentence: string,
@@ -505,10 +559,13 @@ export function daySegmentOccurrenceKinds(
     // lands in a segment.
     const { days, ambiguous: isAmbiguous } = segmentEffectiveDays(sentence, segments, segmentIndex);
     if (isAmbiguous) {
-      // The part's day is one of the disagreeing days. Only when the
-      // target is among them is the occurrence ambiguous for it;
-      // otherwise the part is provably another day's hours.
-      if (days.has(dayQualifier)) ambiguous.push(index);
+      // The part's day is one of the disagreeing days, or it is bound
+      // to no day in a run naming a day. Only when the target is
+      // among the disagreeing days is the occurrence ambiguous for
+      // it; a part bound to no day has no days of its own, so it is
+      // ambiguous for every day instead. Otherwise the part is
+      // provably another day's hours.
+      if (days.size === 0 || days.has(dayQualifier)) ambiguous.push(index);
     } else if (days.has(dayQualifier) && days.size > 1) {
       bothDays.push(index);
     } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
