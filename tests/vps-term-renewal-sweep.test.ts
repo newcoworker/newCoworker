@@ -666,31 +666,55 @@ describe("runTermRenewalSweep", () => {
     expect(deps.releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
   });
 
-  it("heartbeats the migration job through cutover so the stuck-job checker cannot start a second run", async () => {
-    const heartbeatProvisioningJob = vi.fn(async () => undefined);
-    const deps = makeDeps({ heartbeatProvisioningJob });
-    const result = await runTermRenewalSweep(deps, { now: NOW });
+  it("heartbeats the migration job through a long restore so the stuck-job checker cannot start a second run", async () => {
+    // The cutover phases write no progress rows, so a background beat
+    // every 60s keeps the job fresh for the whole migration. A restore
+    // that takes 10 minutes must see a beat every minute of it; without
+    // the interval the job goes stale at 10 minutes and the watchdog
+    // claims it, starting a second migration on the same tenant.
+    vi.useFakeTimers();
+    try {
+      const heartbeatProvisioningJob = vi.fn(async () => undefined);
+      const deps = makeDeps({
+        heartbeatProvisioningJob,
+        restoreBusinessData: vi.fn(async () => {
+          await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+          return {};
+        })
+      });
+      const result = await runTermRenewalSweep(deps, { now: NOW });
 
-    expect(result.migrated).toBe(1);
-    // Cutover runs after orchestrate returns with no progress rows at all:
-    // provision return, restore, billing repoint, old-box stop/pool. Without
-    // a beat at each phase boundary the job goes stale at 10 minutes and the
-    // watchdog claims it, starting a second migration on the same tenant.
-    expect(heartbeatProvisioningJob).toHaveBeenCalledTimes(4);
-    expect(heartbeatProvisioningJob).toHaveBeenCalledWith(BIZ);
+      expect(result.migrated).toBe(1);
+      expect(heartbeatProvisioningJob).toHaveBeenCalledTimes(10);
+      expect(heartbeatProvisioningJob).toHaveBeenCalledWith(BIZ);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("still counts a migration when the heartbeat throws", async () => {
     // Both rejection shapes: a real Error, and a bare thrown value, which
-    // the handler has to stringify rather than read `.message` off.
-    for (const thrown of [new Error("ledger down"), "ledger down, no Error wrapper"]) {
-      const deps = makeDeps({
-        heartbeatProvisioningJob: vi.fn(async () => {
-          throw thrown;
-        })
-      });
-      const result = await runTermRenewalSweep(deps, { now: NOW });
-      expect(result.migrated).toBe(1);
+    // the handler has to stringify rather than read `.message` off. The
+    // beat has to actually fire during the migration, so the restore holds
+    // the job for two minutes while the interval beats (and throws) twice.
+    vi.useFakeTimers();
+    try {
+      for (const thrown of [new Error("ledger down"), "ledger down, no Error wrapper"]) {
+        const deps = makeDeps({
+          heartbeatProvisioningJob: vi.fn(async () => {
+            throw thrown;
+          }),
+          restoreBusinessData: vi.fn(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
+            return {};
+          })
+        });
+        const result = await runTermRenewalSweep(deps, { now: NOW });
+        expect(result.migrated).toBe(1);
+        expect(deps.heartbeatProvisioningJob).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 

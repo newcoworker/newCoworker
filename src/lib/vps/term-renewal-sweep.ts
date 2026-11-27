@@ -839,57 +839,88 @@ export function guardCandidate(business: BusinessRow): string | null {
 
 type MigrateOutcome = { ok: true; detail: string } | { ok: false; detail: string };
 
+type MigrateTenantToFreshBoxInput = {
+  businessId: string;
+  vpsSize: VpsSize;
+  /**
+   * Size of the box being replaced. The caller computes this with
+   * `servingHardwareSize`: a null pin is the legacy size of the oldest
+   * plan, not the current tier's fallback.
+   */
+  fromSize: VpsSize;
+  /**
+   * Human-readable "why we are doing this" line for the ops emails. The
+   * two sweeps that share this migration justify it differently (renewal
+   * price vs contract coverage), so the reasoning is the caller's to
+   * write and this function only relays it.
+   */
+  economicsDetail: string;
+  /**
+   * Ledger purpose for the provisioning job. Distinct per sweep so each
+   * one's purchase cooldown sees only its OWN purchases.
+   */
+  purpose: ProvisioningJobPurpose;
+  /** Who claimed the migration lease; shown in the ops email. */
+  requestedBy: string;
+  /**
+   * Explicit Hostinger term to buy. The contract-upgrade sweep computes
+   * this from the tenant's REMAINING contract, which is not always the
+   * term their billing period implies. Null keeps the legacy behavior of
+   * deriving it from the subscription's billing period.
+   */
+  hostingerTerm: HostingerBillingTerm | null;
+  /**
+   * Hostinger paid-through for the OLD box, recorded on the pooled row.
+   * Deliberately not nextBillingAt: that helper prefers next_billing_at,
+   * while vps_inventory.expires_at means paid-through and
+   * paidThroughFromBillingSub prefers expires_at. Using the wrong one can
+   * record a later date than the box actually has and weaken the runway
+   * floor this stamping exists to feed.
+   */
+  paidThroughAt: string | null;
+  /** Date.now() when the sweep route began, for the deploy budget. */
+  budgetStartedAtMs: number;
+  /**
+   * When set, the provision adopts this VM instead of purchasing. Closed
+   * over by the orchestrate callback below (that object is rebuilt field
+   * by field). Not written to the job row.
+   */
+  adoptVmId?: number | null;
+  /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
+  vmLookupRetryDelaysMs?: number[];
+};
+
 export async function migrateTenantToFreshBox(
-  input: {
-    businessId: string;
-    vpsSize: VpsSize;
-    /**
-     * Size of the box being replaced. The caller computes this with
-     * `servingHardwareSize`: a null pin is the legacy size of the oldest
-     * plan, not the current tier's fallback.
-     */
-    fromSize: VpsSize;
-    /**
-     * Human-readable "why we are doing this" line for the ops emails. The
-     * two sweeps that share this migration justify it differently (renewal
-     * price vs contract coverage), so the reasoning is the caller's to
-     * write and this function only relays it.
-     */
-    economicsDetail: string;
-    /**
-     * Ledger purpose for the provisioning job. Distinct per sweep so each
-     * one's purchase cooldown sees only its OWN purchases.
-     */
-    purpose: ProvisioningJobPurpose;
-    /** Who claimed the migration lease; shown in the ops email. */
-    requestedBy: string;
-    /**
-     * Explicit Hostinger term to buy. The contract-upgrade sweep computes
-     * this from the tenant's REMAINING contract, which is not always the
-     * term their billing period implies. Null keeps the legacy behavior of
-     * deriving it from the subscription's billing period.
-     */
-    hostingerTerm: HostingerBillingTerm | null;
-    /**
-     * Hostinger paid-through for the OLD box, recorded on the pooled row.
-     * Deliberately not nextBillingAt: that helper prefers next_billing_at,
-     * while vps_inventory.expires_at means paid-through and
-     * paidThroughFromBillingSub prefers expires_at. Using the wrong one can
-     * record a later date than the box actually has and weaken the runway
-     * floor this stamping exists to feed.
-     */
-    paidThroughAt: string | null;
-    /** Date.now() when the sweep route began, for the deploy budget. */
-    budgetStartedAtMs: number;
-    /**
-     * When set, the provision adopts this VM instead of purchasing. Closed
-     * over by the orchestrate callback below (that object is rebuilt field
-     * by field). Not written to the job row.
-     */
-    adoptVmId?: number | null;
-    /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
-    vmLookupRetryDelaysMs?: number[];
-  },
+  input: MigrateTenantToFreshBoxInput,
+  deps: TermRenewalSweepDeps
+): Promise<MigrateOutcome> {
+  // Whole-migration heartbeat: the cutover phases (restore especially)
+  // write no progress rows, so a background beat every 60s keeps the job
+  // fresh for the stuck-job checker from job start to job end. A failed
+  // beat never fails the migration: the ledger write is bookkeeping, the
+  // cutover is the work.
+  /* c8 ignore next -- production default; tests inject */
+  const beat = deps.heartbeatProvisioningJob ?? heartbeatProvisioningJob;
+  const heartbeat = async (): Promise<void> => {
+    await beat(input.businessId).catch((err: unknown) => {
+      logger.warn("term-renewal sweep: heartbeat failed (continuing)", {
+        businessId: input.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    });
+  };
+  const timer = setInterval(() => {
+    void heartbeat();
+  }, 60_000);
+  try {
+    return await migrateTenantToFreshBoxBody(input, deps);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+async function migrateTenantToFreshBoxBody(
+  input: MigrateTenantToFreshBoxInput,
   deps: TermRenewalSweepDeps
 ): Promise<MigrateOutcome> {
   const { businessId, vpsSize, requestedBy } = input;
@@ -972,22 +1003,8 @@ export async function migrateTenantToFreshBox(
   };
 
   // Best-effort liveness bump for the migration job. Cutover runs after
-  // orchestrate returns with no progress rows at all, so without a beat at
-  // each phase boundary the job goes stale at 10 minutes and the stuck-job
-  // checker claims it, starting a second migration on the same tenant. A
-  // failed beat must never fail the migration: the ledger write is
-  // bookkeeping, the cutover is the work.
-  /* c8 ignore next -- production default; tests inject */
-  const beat = deps.heartbeatProvisioningJob ?? heartbeatProvisioningJob;
-  const heartbeat = async (): Promise<void> => {
-    await beat(businessId).catch((err: unknown) => {
-      logger.warn("term-renewal sweep: heartbeat failed (continuing)", {
-        businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
-    });
-  };
-
+  // The background heartbeat in migrateTenantToFreshBox covers the whole
+  // migration (see above); the phases below no longer beat individually.
   const flowLine =
     adoptVmId != null
       ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
@@ -1154,10 +1171,8 @@ export async function migrateTenantToFreshBox(
   }
 
   // Cutover starts here: orchestrate has returned and no progress row will
-  // be written again until the job is marked succeeded, so beat now and at
-  // each phase boundary below.
-  await heartbeat();
-
+  // be written again until the job is marked succeeded. The background
+  // heartbeat covers this stretch (restore writes nothing either).
   const newVmId = Number.parseInt(newProv.vpsId, 10);
   let newVmIp: string | null = null;
   try {
@@ -1186,8 +1201,6 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
-
-  await heartbeat();
 
   let newBillingId: string | null = newProv.hostingerBillingSubscriptionId;
   if (!newBillingId) {
@@ -1228,8 +1241,6 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
-
-  await heartbeat();
 
   let oldVmStopped = false;
   try {
@@ -1337,8 +1348,6 @@ export async function migrateTenantToFreshBox(
     await markMigrationJobFailed(deps, businessId, detail);
     return { ok: false, detail };
   }
-
-  await heartbeat();
 
   const followUpParts: string[] = [];
   if (!oldVmStopped) {
