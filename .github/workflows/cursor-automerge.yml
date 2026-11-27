@@ -16,8 +16,12 @@ name: Cursor auto-merge
 #   - mergeStateStatus CLEAN on two reads 30s apart (required checks appear
 #     in waves; a one-shot all-success list is a false green).
 #
-# Drafts are the hold: convert back to draft to stop a merge. The hourly
-# sweep catches a PR that was marked ready after CI had already finished.
+# Drafts are the hold: convert back to draft to stop a merge. A PR marked
+# Ready is evaluated right away by the pull_request_target ready_for_review
+# trigger below, so a review that finished while the PR was still a draft
+# does not wait for the hourly sweep. pull_request_target loads the workflow
+# from the default branch (never the PR), and the checkout below pins the
+# default branch too, so the job never checks out or runs PR head code.
 # Do not add a pull_request trigger: that would run the workflow file from
 # the PR itself. workflow_run / check_run / check_suite / status / schedule
 # always load this file from the default branch.
@@ -52,6 +56,8 @@ on:
   check_suite:
     types: [completed]
   status:
+  pull_request_target:
+    types: [ready_for_review]
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
@@ -73,14 +79,16 @@ jobs:
     # sweeps (schedule / workflow_dispatch) fall back to github.run_id,
     # so each sweep gets its own group and sweeps never cancel each other.
     # The head-SHA key also covers status events (Vercel): their
-    # github.event.sha is the PR head, so a status run serializes with
-    # that PR's other runs instead of getting a run_id group of its own,
-    # which is what makes "one run at a time per PR head" true.
+    # github.event.sha is the PR head, so a status run serializes with that
+    # PR's other runs instead of getting a run_id group of its own, which
+    # is what makes "one run at a time per PR head" true. For
+    # pull_request_target, github.event.sha is the merge commit, not the
+    # head, so the group keys on the pull request head SHA instead.
     # With cancel-in-progress false, GitHub keeps at most one pending run per group.
     # A newer pending run for the same PR supersedes the older one, which is
     # safe because the newer run re-reads live state before deciding anything.
     concurrency:
-      group: cursor-auto-merge-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.sha || github.run_id }}
+      group: cursor-auto-merge-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.pull_request.head.sha || github.event.sha || github.run_id }}
       cancel-in-progress: false
     if: >-
       (github.event_name == 'workflow_run' &&
@@ -93,6 +101,8 @@ jobs:
        github.event.check_suite.conclusion == 'success') ||
       (github.event_name == 'status' &&
        github.event.state == 'success') ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'ready_for_review') ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch'
     steps:
@@ -109,8 +119,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || github.event.check_suite.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.check_suite.head_sha || github.event.pull_request.head.sha || github.event.sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || github.event.check_suite.head_branch || github.event.pull_request.head.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EXCLUDE_CHECKS: '["label-dependabot","auto-merge","cursor-auto-merge","lupe-bugbot-wake"]'
         run: bash .github/scripts/cursor-automerge.sh
