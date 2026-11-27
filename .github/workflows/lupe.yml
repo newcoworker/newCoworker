@@ -23,8 +23,8 @@ name: lupe
 # default branch. workflow_dispatch may set profile (chill or assertive),
 # thorough (true or false), and max_cost (USD, default 10).
 # pull_request_target stays chill, thorough false, and the two dollar cap.
-# A second dispatched run leaves a cancelled lupe check that blocks
-# auto-merge.
+# A second dispatched run cancels the first, and the cancelled job check is
+# a non-success until the new run creates its own lupe check on the head.
 # v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
 # cap. The pull_request_target cap stays 2. Dispatch still uses max_cost
 # (default 10).
@@ -32,6 +32,11 @@ name: lupe
 # stale-head guard, but it never checks that head out: the checkout is
 # the default branch, and the lupe check lands on the default branch
 # SHA, not the PR head. pull_request_target still passes the event head SHA.
+# The dispatched run creates a lupe check-run on the PR head itself via
+# the Checks API (in_progress at the start, completed with the job's real
+# conclusion at the end), so the merge gate reads the review result from
+# the head. pull_request_target already has its own lupe job check on the
+# head, so no check-run is created there.
 # workflow_dispatch builds a temp event and exports GITHUB_EVENT_PATH in
 # the same shell that starts node apps/action/dist/index.js. A later uses:
 # step does not see that path. Fetch the public Loupe repo with no auth
@@ -87,6 +92,14 @@ jobs:
   review:
     name: lupe
     runs-on: ubuntu-latest
+    # A dispatched run creates and completes a lupe check-run on the PR
+    # head via the Checks API, so this job needs checks: write. Job
+    # permissions override the top-level block, so repeat the full set.
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+      statuses: write
     # Drafts, forks, and Dependabot still skip inside the gate. Every other
     # pull request is reviewed, including when Bugbot has already succeeded.
     timeout-minutes: 30
@@ -159,6 +172,28 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+
+      # A dispatched run loads this file from the default branch, so its own
+      # job check named lupe lands on the default branch SHA, not the PR
+      # head. The merge gate reads check-runs on the PR head SHA, so create
+      # a check-run named exactly lupe on the target head here and complete
+      # it at the end with the job's real conclusion. pull_request_target
+      # already has a lupe job check on the head, so this runs for
+      # workflow_dispatch only.
+      - name: Create the lupe check on the pull request head
+        id: dispatch-check
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          id=$(bash .github/scripts/lupe-dispatch-check.sh create "$SHA")
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether Loupe reviews
         if: >-
@@ -301,3 +336,21 @@ jobs:
             -f state=success \
             -f context=loupe-reviewed \
             -f description="Loupe reviewed this head"
+
+      # Complete the check created above with the job's real conclusion. A
+      # failed or cancelled review is failure, never success, so the merge
+      # gate refuses the head. Runs even when an earlier step failed or the
+      # run was cancelled. Skipped when no check was created by this run.
+      - name: Complete the lupe check on the pull request head
+        if: >-
+          always() &&
+          github.event_name == 'workflow_dispatch' &&
+          steps.dispatch-check.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECK_RUN_ID: ${{ steps.dispatch-check.outputs.id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/lupe-dispatch-check.sh complete "$CHECK_RUN_ID" "$JOB_STATUS"
