@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const GATE = join(__dirname, "..", ".github", "scripts", "lupe-fallback-gate.sh");
 const WAKE = join(__dirname, "..", ".github", "scripts", "lupe-bugbot-wake.sh");
+const DISPATCH_CHECK = join(__dirname, "..", ".github", "scripts", "lupe-dispatch-check.sh");
 const LUPE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe.yml");
 const WAKE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe-bugbot-wake.yml");
 const LUPE_CONFIG = join(__dirname, "..", ".lupe.yaml");
@@ -70,6 +71,11 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   else
     apply_jq '{"headRefName":"","headRefOid":"","isDraft":false,"isCrossRepository":false}'
   fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/check-runs/"* ]]; then
+  apply_jq '{"id": 1, "status": "completed", "conclusion": "success"}'
   exit 0
 fi
 
@@ -140,9 +146,10 @@ function runScript(
   script: string,
   dir: string,
   bin: string,
-  env: Record<string, string>
+  env: Record<string, string>,
+  args: string[] = []
 ): { status: number | null; stdout: string; stderr: string; workflows: string; log: string } {
-  const res = spawnSync("bash", [script], {
+  const res = spawnSync("bash", [script, ...args], {
     cwd: dir,
     encoding: "utf8",
     env: {
@@ -479,6 +486,103 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(1);
     expect(res.stderr).toMatch(/not on main/);
     expect(res.workflows).toBe("");
+  });
+});
+
+describe("lupe-dispatch-check.sh", () => {
+  it("creates a lupe check-run on the target head SHA and prints its id", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", { id: 12345 });
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["create", SHA]);
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("12345");
+    expect(res.log).toMatch(/--method\tPOST/);
+    expect(res.log).toMatch(/repos\/owner\/repo\/check-runs/);
+    expect(res.log).toMatch(/-f\tname=lupe/);
+    expect(res.log).toMatch(new RegExp(`-f\\thead_sha=${SHA}`));
+    expect(res.log).toMatch(/-f\tstatus=in_progress/);
+    // The head SHA comes from the workflow's resolved target, never from
+    // the run's own GITHUB_SHA (which is main's SHA for a dispatch).
+    expect(res.log).not.toMatch(/GITHUB_SHA/);
+  });
+
+  it("refuses to create a check-run without a full head SHA", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["create", "not-a-sha"]);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/No pull request head SHA/);
+    expect(res.log).not.toMatch(/check-runs/);
+  });
+
+  it("completes the check as failure for a failed review", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "failure"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/--method\tPATCH/);
+    expect(res.log).toMatch(/repos\/owner\/repo\/check-runs\/12345/);
+    expect(res.log).toMatch(/-f\tstatus=completed/);
+    expect(res.log).toMatch(/-f\tconclusion=failure/);
+  });
+
+  it("completes the check as failure for a cancelled review, never success", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "cancelled"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/-f\tconclusion=failure/);
+    expect(res.log).not.toMatch(/conclusion=cancelled/);
+    expect(res.log).not.toMatch(/conclusion=success/);
+  });
+
+  it("completes the check as success for a successful review", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "success"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/-f\tconclusion=success/);
+  });
+
+  it("refuses an unknown job status instead of completing with it", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "bogus"]);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/Unknown job status/);
+    expect(res.log).not.toMatch(/conclusion=bogus/);
+  });
+});
+
+describe("Dispatched lupe check-run on the pull request head", () => {
+  it("creates exactly one lupe check on the resolved head, dispatch only", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    const wakeScript = readFileSync(WAKE, "utf8");
+    // The review job needs checks: write to create and complete the
+    // check-run. Job permissions override the top-level block, so the job
+    // repeats the full set. The top level stays checks: read.
+    expect(workflow).toContain("checks: write");
+    expect(workflow).toContain("checks: read");
+    // One create step and one complete step, both dispatch-only.
+    expect(workflow.match(/lupe-dispatch-check\.sh create/g)?.length).toBe(1);
+    expect(workflow.match(/lupe-dispatch-check\.sh complete/g)?.length).toBe(1);
+    expect(workflow).toContain("github.event_name == 'workflow_dispatch'");
+    expect(workflow).toContain("bash .github/scripts/lupe-dispatch-check.sh create");
+    expect(workflow).toContain("bash .github/scripts/lupe-dispatch-check.sh complete");
+    // The head is the resolved target PR head, never the run's own SHA
+    // (main's SHA for a dispatch) and never the default branch ref.
+    expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    expect(workflow).not.toContain("head_sha: ${{ github.sha }}");
+    // The workflow itself never calls the check-runs API directly; the
+    // helper script owns those calls. pull_request_target therefore cannot
+    // create a second lupe check: its own job check is the one on the head.
+    expect(workflow).not.toContain("repos/$REPO/check-runs");
+    // The completion runs even when an earlier step failed or the run was
+    // cancelled, with the job's real conclusion, and only when a check
+    // was created by this run.
+    expect(workflow).toContain("always()");
+    expect(workflow).toContain("JOB_STATUS: ${{ job.status }}");
+    expect(workflow).toContain("steps.dispatch-check.outputs.id != ''");
+    // The wake header no longer claims the dispatch attaches a fresh lupe
+    // check to the PR head: the dispatched run's own job check lands on
+    // the default branch SHA, and lupe.yml creates the head check itself.
+    expect(wakeScript).not.toContain("attaches a fresh check named lupe to that SHA");
+    expect(wakeScript).toContain("lands on the default branch SHA");
   });
 });
 
