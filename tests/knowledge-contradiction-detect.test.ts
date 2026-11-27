@@ -289,6 +289,42 @@ describe("knowledge-contradiction detect", () => {
     expect(saturday[0]?.factKey).toBe("hours:saturday");
   });
 
+  it("does not raise a false conflict for general hours against a multi-day key", () => {
+    // Round 16 (item 4): a multi-day range used to fall to bare
+    // "hours", so it false-conflicted with general hours. Each
+    // multi-day key is its own fact, so general hours never conflict
+    // with it, while the same multi-day key with different values
+    // still conflicts.
+    for (const multiDay of [
+      "Sat and Sun 10am-2pm.",
+      "Monday and Tuesday 10am-2pm.",
+      "Monday through Saturday 10am-2pm.",
+      "Tuesday-Thursday 10am-2pm."
+    ]) {
+      expect(detectConflicts([source("Open 9am-5pm."), source(multiDay, "soul.md")])).toHaveLength(
+        0
+      );
+    }
+    const weekend = detectConflicts([
+      source("Sat and Sun 10am-2pm."),
+      source("Sat and Sun 11am-3pm.", "soul.md")
+    ]);
+    expect(weekend).toHaveLength(1);
+    expect(weekend[0]?.factKey).toBe("hours:weekend");
+    const pair = detectConflicts([
+      source("Monday and Tuesday 10am-2pm."),
+      source("Monday and Tuesday 11am-3pm.", "soul.md")
+    ]);
+    expect(pair).toHaveLength(1);
+    expect(pair[0]?.factKey).toBe("hours:monday+tuesday");
+    const span = detectConflicts([
+      source("Monday through Saturday 9am-5pm."),
+      source("Monday through Saturday 10am-2pm.", "soul.md")
+    ]);
+    expect(span).toHaveLength(1);
+    expect(span[0]?.factKey).toBe("hours:monday+saturday");
+  });
+
   it("does not flag a range against an amount inside it (KYP $25-$30/day vs $30/day)", () => {
     const conflicts = detectConflicts([
       source("Ad spend runs $25-$30/day."),

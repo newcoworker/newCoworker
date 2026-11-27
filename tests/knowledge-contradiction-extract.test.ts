@@ -20,6 +20,228 @@ function input(text: string, overrides: Partial<ExtractInput> = {}): ExtractInpu
   };
 }
 
+/** The individual days a fact key names: weekday is Mon-Fri, weekend is Sat+Sun. */
+function daysForKey(key: string): Set<string> {
+  if (key === "hours") return new Set<string>();
+  const qualifier = key.slice("hours:".length);
+  if (qualifier === "weekday") {
+    return new Set(["monday", "tuesday", "wednesday", "thursday", "friday"]);
+  }
+  if (qualifier === "weekend") return new Set(["saturday", "sunday"]);
+  return new Set(qualifier.split("+"));
+}
+
+type CorpusRange = { excerpt: string; key: string; ambiguous: boolean };
+
+/**
+ * Every hours phrasing from rounds 12 to 16, plus the round 16
+ * extras: each range's detection key, and whether its binding is
+ * ambiguous (so the rewrite classifier must fail it instead of
+ * counting it). A multi-day set keys to the sorted days joined by
+ * "+", in week order; Mon to Fri keys weekday, Sat plus Sun keys
+ * weekend, and a multi-day set never falls to bare "hours".
+ */
+const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[] }> = [
+  // Round 12: a later segment with its own hours never binds a day-less range.
+  {
+    sentence: "Open 9am-5pm, Saturdays 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: true },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Hours: 9am-5pm, closed Sundays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: true }]
+  },
+  {
+    sentence: "open 9am-5pm, except Sundays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: true }]
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri, holidays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, open 9am-5pm, weekdays",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, open 9am-5pm, Sat",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      {
+        excerpt: "9am-5pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: true
+      }
+    ]
+  },
+  // Round 14: each range binds to the day in its own segment.
+  {
+    sentence: "We are open 9am-5pm weekdays and 10am-2pm Saturdays",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm weekdays, 10am-2pm Saturdays",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Saturdays 10am-2pm, weekdays 9am-5pm",
+    ranges: [
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, open 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  // Round 15: the bare-day-list fallback, and day ranges as one span.
+  {
+    sentence: "Hours: 9am-5pm, Mon-Fri",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Open 9am-5pm and Saturdays 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: true },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm; Mon-Fri",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "Weekdays 9am-5pm and open 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Monday through Friday 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Mon to Fri 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "9am-5pm Monday through Friday",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Monday and Tuesday 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false }]
+  },
+  {
+    sentence: "9am-5pm Monday and Tuesday",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false }]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "9am-5pm weekdays 10am-2pm Saturdays",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 16: multi-day sets never fall to bare hours, and the
+  // later-day lookup stops at any semicolon after the range.
+  {
+    sentence: "We open at 9am-5pm daily, Saturdays and Sundays 10am-4pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: true },
+      { excerpt: "10am-4pm", key: "hours:weekend", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "Sat and Sun 10am-2pm",
+    ranges: [{ excerpt: "10am-2pm", key: "hours:weekend", ambiguous: false }]
+  },
+  {
+    sentence: "Monday and Tuesday 10am-2pm",
+    ranges: [{ excerpt: "10am-2pm", key: "hours:monday+tuesday", ambiguous: false }]
+  },
+  {
+    sentence: "Monday and Tuesday, 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false }]
+  },
+  {
+    sentence: "Open 9am-5pm; call first, Mon-Fri",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "Monday through Saturday 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:monday+saturday", ambiguous: false }]
+  },
+  {
+    sentence: "Tuesday-Thursday 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:tuesday+thursday", ambiguous: false }]
+  },
+  {
+    sentence: "Open 7am-7pm, except Sundays 10am-2pm",
+    ranges: [
+      { excerpt: "7am-7pm", key: "hours", ambiguous: true },
+      { excerpt: "10am-2pm", key: "hours:sunday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon to Fri 8am-6pm, Sat 9am-1pm, closed Sunday",
+    ranges: [
+      { excerpt: "8am-6pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-1pm", key: "hours:saturday", ambiguous: false }
+    ]
+  }
+];
+
 describe("knowledge-contradiction extract", () => {
   it("extracts a weekly rate and normalizes it to monthly", () => {
     const facts = extractFacts(input("Our rate is $100/week."));
@@ -405,8 +627,8 @@ describe("knowledge-contradiction extract", () => {
     // Round 15 (item 3): "Monday through Friday" and "Mon to Fri"
     // are one weekday span, not two day words, so they key weekday
     // instead of friday, before the range and after it. "Monday and
-    // Tuesday" names two days, so the range is ambiguous and stays on
-    // the bare hours key rather than keying tuesday, or monday, alone.
+    // Tuesday" names two days, so the range keys to the pair, not to
+    // tuesday, or monday, alone.
     expect(extractFacts(input("Monday through Friday 9am-5pm."))[0]?.factKey).toBe(
       "hours:weekday"
     );
@@ -414,8 +636,12 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("9am-5pm Monday through Friday."))[0]?.factKey).toBe(
       "hours:weekday"
     );
-    expect(extractFacts(input("Monday and Tuesday 9am-5pm."))[0]?.factKey).toBe("hours");
-    expect(extractFacts(input("9am-5pm Monday and Tuesday."))[0]?.factKey).toBe("hours");
+    expect(extractFacts(input("Monday and Tuesday 9am-5pm."))[0]?.factKey).toBe(
+      "hours:monday+tuesday"
+    );
+    expect(extractFacts(input("9am-5pm Monday and Tuesday."))[0]?.factKey).toBe(
+      "hours:monday+tuesday"
+    );
     expect(extractFacts(input("Mon-Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
     // Only the day words beside a range count: in a segment holding
     // two ranges with no separator, the first range still takes the
@@ -423,6 +649,89 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("9am-5pm weekdays 10am-2pm Saturdays"))[0]?.factKey).toBe(
       "hours:weekday"
     );
+  });
+
+  it("never drops a multi-day range to bare hours", () => {
+    // Round 16 (item 3a): a range naming two days keyed bare hours,
+    // so it false-conflicted with general hours and with the other
+    // range in its own sentence. A multi-day set keys to the pair,
+    // and Sat plus Sun keys to the weekend.
+    const daily = extractFacts(input("We open at 9am-5pm daily, Saturdays and Sundays 10am-4pm."));
+    expect(daily.map((fact) => fact.factKey)).toEqual(["hours", "hours:weekend"]);
+    expect(daily.map((fact) => fact.normalized)).toEqual(["540-1020", "600-960"]);
+    expect(extractFacts(input("Sat and Sun 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
+    expect(extractFacts(input("Monday and Tuesday 10am-2pm."))[0]?.factKey).toBe(
+      "hours:monday+tuesday"
+    );
+  });
+
+  it("keys a comma-separated pair from the whole earlier segment, not the last word", () => {
+    // Round 16 (item 3b, Bugbot t9q4): "Monday and Tuesday,
+    // 9am-5pm." detected hours:tuesday while rewrite said bothDays.
+    // The range takes the earlier segment's whole day set.
+    expect(extractFacts(input("Monday and Tuesday, 9am-5pm."))[0]?.factKey).toBe(
+      "hours:monday+tuesday"
+    );
+  });
+
+  it("stops the later-day lookup at any semicolon after the range", () => {
+    // Round 16 (item 3c, Bugbot t9q-): the later-day loop only
+    // checked for a semicolon before the day segment, so a bare list
+    // after "call first," bound the range across the semicolon.
+    expect(extractFacts(input("Open 9am-5pm; call first, Mon-Fri."))[0]?.factKey).toBe("hours");
+  });
+
+  it("keys every hours range from the same binding the rewrite classifies by", () => {
+    // Round 16: detection and rewrite each decided day binding with
+    // their own rules, so one kept trading a binding bug for another.
+    // One function now binds both: for every phrasing in the corpus,
+    // the detection key for each range is the key of the day set the
+    // rewrite classifier derives for that same range, and the range
+    // classifies as counts (or ambiguous, when the binding is
+    // ambiguous) for that key and for no other day.
+    for (const { sentence, ranges } of DAY_BINDING_CORPUS) {
+      const facts = extractFacts(input(`${sentence}.`));
+      expect(facts.map((fact) => fact.factKey)).toEqual(ranges.map((range) => range.key));
+      let cursor = 0;
+      for (const range of ranges) {
+        const offset = sentence.indexOf(range.excerpt, cursor);
+        expect(offset).toBeGreaterThanOrEqual(0);
+        cursor = offset + range.excerpt.length;
+        const plain = plainHoursOccurrences(sentence, range.excerpt).find(
+          (found) => found.index === offset
+        );
+        expect(plain?.days.size).toBe(range.key === "hours" ? 0 : daysForKey(range.key).size);
+        if (range.key === "hours") {
+          if (range.ambiguous) {
+            expect(
+              daySegmentOccurrenceKinds(sentence, range.excerpt, "saturday").ambiguous
+            ).toContain(offset);
+            expect(
+              daySegmentOccurrenceKinds(sentence, range.excerpt, "weekday").ambiguous
+            ).toContain(offset);
+          } else {
+            expect(
+              daySegmentOccurrenceKinds(sentence, range.excerpt, "saturday").counts
+            ).toContain(offset);
+          }
+          continue;
+        }
+        const qualifier = range.key.slice("hours:".length);
+        const kinds = daySegmentOccurrenceKinds(sentence, range.excerpt, qualifier);
+        if (range.ambiguous) {
+          expect(kinds.ambiguous).toContain(offset);
+        } else {
+          expect(kinds.counts).toContain(offset);
+        }
+        expect(kinds.bothDays).not.toContain(offset);
+        const keyDays = daysForKey(range.key);
+        const disjoint = keyDays.has("sunday") ? "monday" : "sunday";
+        const other = daySegmentOccurrenceKinds(sentence, range.excerpt, disjoint);
+        expect(other.counts).not.toContain(offset);
+        expect(other.bothDays).not.toContain(offset);
+        expect(other.ambiguous).not.toContain(offset);
+      }
+    }
   });
 
   it("extracts hours with minutes and a to separator", () => {
