@@ -20,7 +20,19 @@ export function daysForKey(key: string): Set<string> {
 export type CorpusRange = { excerpt: string; key: string; ambiguous: boolean; skipped?: boolean };
 
 /**
- * Every hours phrasing from rounds 12 to 18, plus the round 16
+ * A corpus row is suppressed when the sentence emits no hours fact
+ * at all: the conservative rule (round 19) drops a sentence that
+ * would bind one key to two values, or the same excerpt to two
+ * different day sets. The ranges still record what each range
+ * would bind to, so the table test can pin the bindings, but
+ * detection emits nothing for the sentence and the property test
+ * takes no case for it. A missed conflict is acceptable; a stuck
+ * conflict, a self-conflict, or a wrong edit is not.
+ */
+export type CorpusRow = { sentence: string; ranges: CorpusRange[]; suppressed?: boolean };
+
+/**
+ * Every hours phrasing from rounds 12 to 19, plus the round 16
  * extras: each range's detection key, and whether its binding is
  * ambiguous (so the rewrite classifier must fail it instead of
  * counting it). A multi-day set keys to the sorted days joined by
@@ -31,7 +43,7 @@ export type CorpusRange = { excerpt: string; key: string; ambiguous: boolean; sk
  * resolve. An ambiguous bare-hours range still emits "hours", and
  * the plain-hours path rewrites it.
  */
-export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[] }> = [
+export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
   // Round 12: a later segment with its own hours never binds a day-less range.
   {
     sentence: "Open 9am-5pm, Saturdays 10am-2pm",
@@ -48,23 +60,36 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
     sentence: "open 9am-5pm, except Sundays",
     ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: true }]
   },
+  // Round 19 (blocker 1): the same excerpt stated for plain hours
+  // and for a day, so neither conflict can resolve. Suppressed: the
+  // sentence emits no hours fact at all.
   {
     sentence: "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm",
+    suppressed: true,
     ranges: [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
     ]
   },
+  // Round 19 (blockers 1 and 3): the same excerpt stated for plain
+  // hours, the weekday, and Saturday, so a day-keyed confirm would
+  // rewrite the plain hours too. Suppressed: the sentence emits no
+  // hours fact at all.
   {
     sentence: "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm",
+    suppressed: true,
     ranges: [
       { excerpt: "9am-5pm", key: "hours", ambiguous: false },
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
     ]
   },
+  // Round 19 (blocker 1): the same excerpt stated for plain hours
+  // and for a day, so neither conflict can resolve. Suppressed: the
+  // sentence emits no hours fact at all.
   {
     sentence: "Open 9am-5pm, Mon-Fri 9am-5pm",
+    suppressed: true,
     ranges: [
       { excerpt: "9am-5pm", key: "hours", ambiguous: true },
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
@@ -119,11 +144,15 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
     ]
   },
+  // Round 19 (blocker 2): a bare "open <hours>" after a day range
+  // states general hours, so it must not inherit the range's days.
+  // The second range keys bare hours, not weekday, and each fact
+  // resolves on its own.
   {
     sentence: "Mon-Fri 9am-5pm, open 10am-2pm",
     ranges: [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
-      { excerpt: "10am-2pm", key: "hours:weekday", ambiguous: false }
+      { excerpt: "10am-2pm", key: "hours", ambiguous: false }
     ]
   },
   // Round 15: the bare-day-list fallback, and day ranges as one span.
@@ -142,11 +171,13 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
     sentence: "Open 9am-5pm; Mon-Fri",
     ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
   },
+  // Round 19 (blocker 2): the same bare-open shape joined by
+  // "and": the second range keys bare hours, not weekday.
   {
     sentence: "Weekdays 9am-5pm and open 10am-2pm",
     ranges: [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
-      { excerpt: "10am-2pm", key: "hours:weekday", ambiguous: false }
+      { excerpt: "10am-2pm", key: "hours", ambiguous: false }
     ]
   },
   {
@@ -246,8 +277,13 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
   // The own-segment fallback: a range whose segment names a day but
   // puts it beside another range still takes the segment's day, so
   // detection agrees with the rewrite classifier.
+  // Round 19 (blocker 2): one segment states two values for one
+  // key, so the sentence emits no hours fact at all. The ranges
+  // still bind Saturday; detection drops the sentence because the
+  // key carries two values.
   {
     sentence: "Saturdays 9am-5pm 10am-2pm",
+    suppressed: true,
     ranges: [
       { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false },
       { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
@@ -255,6 +291,7 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
   },
   {
     sentence: "9am-5pm 10am-2pm Saturdays",
+    suppressed: true,
     ranges: [
       { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false },
       { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
@@ -418,5 +455,16 @@ export const DAY_BINDING_CORPUS: Array<{ sentence: string; ranges: CorpusRange[]
   {
     sentence: "Weekends 9am-5pm",
     ranges: [{ excerpt: "9am-5pm", key: "hours:weekend", ambiguous: false }]
+  },
+  // Round 19 (blocker 4): the Fridays part keys friday, not the
+  // whole weekday set. "Weekdays" before the except marker must not
+  // bind the range after it, and the plural "Fridays" must
+  // canonicalize to friday, not leak as "fridays" into the key.
+  {
+    sentence: "Weekdays 8am-6pm except Fridays 8am-2pm",
+    ranges: [
+      { excerpt: "8am-6pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-2pm", key: "hours:friday", ambiguous: false }
+    ]
   }
 ];

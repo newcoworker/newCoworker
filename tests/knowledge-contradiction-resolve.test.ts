@@ -2559,16 +2559,17 @@ describe("knowledge-contradiction resolve", () => {
     // Round 11 (item 1): the brief says a day-less part takes a day
     // named later in the same comma segment. A semicolon ends the
     // comma run, so the leading "Open 9am-5pm" does not take the
-    // weekday from across it, and with no day on either side it
-    // counts as Saturday's hours. This pins the semicolon boundary
-    // reading of "same comma segment". It passes on the parent head
-    // too, where a day-less part with no earlier day always counts.
+    // weekday from across it. Round 19 (blocker 3): with no day on
+    // either side it states plain hours, not any day's hours, so a
+    // Saturday confirm must never rewrite it. This pins both the
+    // semicolon boundary reading of "same comma segment" and the
+    // plain-hours reading of a day-less part.
     const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:saturday")) });
     harness.state.identityDoc = "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm";
     harness.state.memoryDoc = "Open 8am-6pm.";
     const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
     expect(result.ok).toBe(true);
-    expect(harness.state.identityDoc).toBe("Open 8am-6pm; Mon-Fri 9am-5pm, Saturdays 8am-6pm");
+    expect(harness.state.identityDoc).toBe("Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 8am-6pm");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
@@ -3841,6 +3842,7 @@ describe("knowledge-contradiction resolve", () => {
 
   it("resolves every hours fact in the corpus end to end", async () => {
     // Round 18: the property that stops the round-by-round churn.
+    // Round 19: it holds unconditionally, with no exemption list.
     // For every hours fact detection emits from a corpus sentence,
     // build a memory source that states the fact's hours as 6am-7am
     // and drive the pair through the real resolveConflict harness:
@@ -3848,29 +3850,17 @@ describe("knowledge-contradiction resolve", () => {
     // returns ok, and identity ends up exactly equal to memory.
     // Redaction must cover every occurrence whose bound days overlap
     // the key, and neither source may conflict with itself. The
-    // memory changes every occurrence the confirm rewrites for that
-    // key: the occurrences that classify as counts for it (a
-    // day-less occurrence counts for every day, so confirming a day
-    // rewrites it too), or every occurrence of the excerpt for bare
-    // hours. A skipped range emits no fact, so it takes no case.
-    //
-    // Six cases are known-blocked by pinned limitations this round
-    // does not change, so they assert detection and redaction only:
-    // the three bare-hours facts whose excerpt is also stated for a
-    // day in the same sentence (the plain-hours path refuses to
-    // rewrite one day's hours as plain hours, round 10 n80x), and
-    // the weekday and Saturday facts of the two sentences where an
-    // ambiguous day-less occurrence sits beside the day's own hours
-    // (the rewrite fails at that spot instead of guessing, round 12).
-    const KNOWN_BLOCKED = new Set([
-      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours",
-      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours:weekday",
-      "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm||hours:saturday",
-      "Open 9am-5pm, Mon-Fri 9am-5pm||hours",
-      "Open 9am-5pm, Mon-Fri 9am-5pm||hours:weekday",
-      "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm||hours"
-    ]);
+    // memory changes exactly the occurrences that state the fact:
+    // the ones whose bound day set equals the key (for a day key),
+    // or that bind to no day (for bare hours), read off
+    // plainHoursOccurrences, not off the rewrite classifier, so the
+    // test catches a classifier that rewrites more than the fact
+    // states. The confirm must change only those occurrences: every
+    // other occurrence of the excerpt stays exactly as written.
+    // A suppressed row emits no hours fact, so it takes no case.
     const CONFIRMED = "6am-7am";
+    const sameDays = (a: Set<string>, b: Set<string>): boolean =>
+      a.size === b.size && [...a].every((day) => b.has(day));
     const replaceAt = (text: string, offsets: number[], excerpt: string): string => {
       let next = text;
       for (const offset of [...offsets].sort((a, b) => b - a)) {
@@ -3878,7 +3868,8 @@ describe("knowledge-contradiction resolve", () => {
       }
       return next;
     };
-    for (const { sentence, ranges } of DAY_BINDING_CORPUS) {
+    for (const { sentence, ranges, suppressed } of DAY_BINDING_CORPUS) {
+      if (suppressed) continue;
       const groups = new Map<string, { key: string; excerpt: string }>();
       for (const range of ranges) {
         if (range.skipped) continue;
@@ -3886,11 +3877,18 @@ describe("knowledge-contradiction resolve", () => {
       }
       for (const { key, excerpt } of groups.values()) {
         const qualifier = key === "hours" ? null : key.slice("hours:".length);
-        const counts =
-          qualifier === null
-            ? plainHoursOccurrences(sentence, excerpt).map((found) => found.index)
-            : daySegmentOccurrenceKinds(sentence, excerpt, qualifier).counts;
-        const memorySentence = replaceAt(sentence, counts, excerpt);
+        const targetDays = qualifier === null ? new Set<string>() : daysForKey(key);
+        // The occurrences stating this fact, read off the binding
+        // itself: a day key is stated by the occurrences whose bound
+        // set equals it, bare hours by the occurrences binding to no
+        // day. A day-less occurrence never states a day's hours.
+        const targeted = plainHoursOccurrences(sentence, excerpt)
+          .filter((found) =>
+            qualifier === null ? found.days.size === 0 : sameDays(found.days, targetDays)
+          )
+          .map((found) => found.index);
+        expect(targeted.length, `${sentence} / ${key} targeted`).toBeGreaterThan(0);
+        const memorySentence = replaceAt(sentence, targeted, excerpt);
         const identityDoc = `## Hours\n${sentence}.`;
         const memoryDoc = `## Hours\n${memorySentence}.`;
         const identitySource = {
@@ -3908,38 +3906,16 @@ describe("knowledge-contradiction resolve", () => {
         const conflicts = detectConflicts([identitySource, memorySource]);
         const matching = conflicts.filter((c) => c.factKey === key);
         expect(matching, `${sentence} / ${key}`).toHaveLength(1);
-        // Neither source conflicts with itself: the memory is uniform
-        // for every key by construction, and the identity is too
-        // unless the row intentionally states two values for one key
-        // (a second range taking the same day, as in "Mon-Fri
-        // 9am-5pm, open 10am-2pm", where the second range takes the
-        // earlier weekday). The memory inherits that shape: changing
-        // one of the two values still leaves two values for the key.
-        const memoryFacts = extractFacts(memorySource);
-        const memoryByKey = new Map<string, Set<string | number>>();
-        for (const fact of memoryFacts) {
-          const seen = memoryByKey.get(fact.factKey) ?? new Set<string | number>();
-          seen.add(fact.normalized);
-          memoryByKey.set(fact.factKey, seen);
-        }
-        if (![...memoryByKey.values()].some((values) => values.size > 1)) {
-          expect(detectConflicts([memorySource]), `${sentence} / ${key} memory`).toHaveLength(0);
-        }
-        const identityFacts = extractFacts(identitySource);
-        const byKey = new Map<string, Set<string | number>>();
-        for (const fact of identityFacts) {
-          const seen = byKey.get(fact.factKey) ?? new Set<string | number>();
-          seen.add(fact.normalized);
-          byKey.set(fact.factKey, seen);
-        }
-        if (![...byKey.values()].some((values) => values.size > 1)) {
-          expect(detectConflicts([identitySource]), `${sentence} / ${key} identity`).toHaveLength(0);
-        }
+        // Neither source conflicts with itself, unconditionally:
+        // a sentence stating two values for one key emits no fact
+        // for that key at all, so a single source never disagrees
+        // with itself.
+        expect(detectConflicts([memorySource]), `${sentence} / ${key} memory`).toHaveLength(0);
+        expect(detectConflicts([identitySource]), `${sentence} / ${key} identity`).toHaveLength(0);
         // Redaction covers every occurrence whose bound days overlap
         // the key. Bare hours names no day, so there is no qualifier
         // to redact for.
         if (qualifier !== null) {
-          const targetDays = daysForKey(key);
           const offsets = dayQualifiedExcerptOffsets(sentence, excerpt, qualifier);
           for (const found of plainHoursOccurrences(sentence, excerpt)) {
             if ([...found.days].some((day) => targetDays.has(day))) {
@@ -3947,7 +3923,6 @@ describe("knowledge-contradiction resolve", () => {
             }
           }
         }
-        if (KNOWN_BLOCKED.has(`${sentence}||${key}`)) continue;
         const detected = matching[0] as NonNullable<(typeof matching)[number]>;
         const conflictRow = {
           ...kypConflict(),
@@ -3962,6 +3937,32 @@ describe("knowledge-contradiction resolve", () => {
         const result = await resolveConflict(BIZ, "conflict-1", CONFIRMED, ACTOR, harness.deps);
         expect(result.ok, `${sentence} / ${key}: ${result.message}`).toBe(true);
         expect(harness.state.identityDoc, `${sentence} / ${key}`).toBe(harness.state.memoryDoc);
+        // The confirm changes only the targeted occurrences: every
+        // other occurrence of the excerpt stays exactly as written.
+        // The docs share the "## Hours\n" prefix, so sentence
+        // offsets shift by its length; replacements before an
+        // occurrence shift it by the length difference.
+        const prefix = "## Hours\n".length;
+        const targetedDoc = targeted.map((offset) => offset + prefix);
+        const shiftAt = (offset: number): number =>
+          targetedDoc
+            .filter((target) => target < offset)
+            .reduce((shift, target) => shift + (CONFIRMED.length - excerpt.length), 0);
+        for (const found of plainHoursOccurrences(sentence, excerpt)) {
+          const docOffset = found.index + prefix;
+          const at = docOffset + shiftAt(docOffset);
+          if (targetedDoc.includes(docOffset)) {
+            expect(
+              harness.state.identityDoc.slice(at, at + CONFIRMED.length),
+              `${sentence} / ${key} targeted ${found.index}`
+            ).toBe(CONFIRMED);
+          } else {
+            expect(
+              harness.state.identityDoc.slice(at, at + excerpt.length),
+              `${sentence} / ${key} untargeted ${found.index}`
+            ).toBe(excerpt);
+          }
+        }
       }
     }
   });

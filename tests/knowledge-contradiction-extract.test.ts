@@ -379,8 +379,11 @@ describe("knowledge-contradiction extract", () => {
     // through the neighbor fallback, and a day in an earlier segment
     // binds a later day-less range the same way.
     expect(extractFacts(input("Open 9am-5pm, Mon-Fri."))[0]?.factKey).toBe("hours:weekday");
+    // Round 19 (blocker 2): a bare "open <hours>" after a day range
+    // states general hours, so it must not inherit the range's days.
+    // The second range keys bare hours, not weekday.
     const facts = extractFacts(input("Mon-Fri 9am-5pm, open 10am-2pm."));
-    expect(facts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:weekday"]);
+    expect(facts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours"]);
   });
 
   it("does not let a day-less range take a day from a later segment with its own hours", () => {
@@ -403,9 +406,11 @@ describe("knowledge-contradiction extract", () => {
     // sentence, so even a bare list there binds nothing.
     expect(extractFacts(input("Open 9am-5pm; Mon-Fri."))[0]?.factKey).toBe("hours");
     // An "and" after a day word but before a plain word still splits:
-    // the later range takes the weekday from the earlier segment.
+    // the later range takes the weekday from the earlier segment,
+    // unless it is a bare "open <hours>" stating general hours with a
+    // different value (round 19, blocker 2): then it keys bare hours.
     const splitFacts = extractFacts(input("Weekdays 9am-5pm and open 10am-2pm."));
-    expect(splitFacts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:weekday"]);
+    expect(splitFacts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours"]);
   });
 
   it("keys a day range to weekday and never keys two days to one alone", () => {
@@ -474,23 +479,42 @@ describe("knowledge-contradiction extract", () => {
     // rewrite classifier derives for that same range, and the range
     // classifies as counts (or ambiguous, when the binding is
     // ambiguous) for that key and for no other day.
-    for (const { sentence, ranges } of DAY_BINDING_CORPUS) {
+    for (const { sentence, ranges, suppressed } of DAY_BINDING_CORPUS) {
       const facts = extractFacts(input(`${sentence}.`));
       // extractFacts dedupes the same key and value in one source, so
       // two identical ranges yield one fact; the classifier walk
-      // below still checks every range occurrence.
+      // below still checks every range occurrence. A suppressed row
+      // emits no hours fact at all: the conservative rule drops a
+      // sentence that would bind one key to two values, or the same
+      // excerpt to two different day sets.
       const expectedKeys: string[] = [];
       const seenKeys = new Set<string>();
       for (const range of ranges) {
         // Round 17 (item 3): an ambiguous range with a day set is
         // skipped in detection, so it emits no key at all.
-        if (range.skipped) continue;
+        if (range.skipped || suppressed) continue;
         const dedupKey = `${range.key}|${range.excerpt}`;
         if (seenKeys.has(dedupKey)) continue;
         seenKeys.add(dedupKey);
         expectedKeys.push(range.key);
       }
       expect(facts.map((fact) => fact.factKey)).toEqual(expectedKeys);
+      // Round 19 (blocker 4): no emitted key is a non-canonical
+      // spelling of weekday or weekend. A full Mon-Fri set keys
+      // hours:weekday and Sat plus Sun keys hours:weekend, never
+      // the expanded day list.
+      for (const fact of facts) {
+        const keyDays = daysForKey(fact.factKey);
+        const isWeekday =
+          keyDays.size === 5 &&
+          ["monday", "tuesday", "wednesday", "thursday", "friday"].every((day) =>
+            keyDays.has(day)
+          );
+        const isWeekend =
+          keyDays.size === 2 && keyDays.has("saturday") && keyDays.has("sunday");
+        if (isWeekday) expect(fact.factKey).toBe("hours:weekday");
+        if (isWeekend) expect(fact.factKey).toBe("hours:weekend");
+      }
       let cursor = 0;
       for (const range of ranges) {
         const offset = sentence.indexOf(range.excerpt, cursor);
@@ -509,9 +533,18 @@ describe("knowledge-contradiction extract", () => {
               daySegmentOccurrenceKinds(sentence, range.excerpt, "weekday").ambiguous
             ).toContain(offset);
           } else {
-            expect(
-              daySegmentOccurrenceKinds(sentence, range.excerpt, "saturday").counts
-            ).toContain(offset);
+            // Round 19 (blocker 3): a day-less occurrence states
+            // plain hours, not any day's hours, so it counts for no
+            // day at all. A day-keyed confirm must never rewrite it.
+            // Before this round it counted for every day, so a
+            // Saturday confirm rewrote the general hours across a
+            // semicolon too.
+            for (const day of ["saturday", "weekday"] as const) {
+              const dayKinds = daySegmentOccurrenceKinds(sentence, range.excerpt, day);
+              expect(dayKinds.counts).not.toContain(offset);
+              expect(dayKinds.bothDays).not.toContain(offset);
+              expect(dayKinds.ambiguous).not.toContain(offset);
+            }
           }
           continue;
         }
@@ -537,8 +570,10 @@ describe("knowledge-contradiction extract", () => {
         // one sentence span is a conflict no confirm can resolve, so
         // it must not reach detection. Bare "hours" ranges rewrite
         // through the plain-hours path instead, and skipped ranges
-        // emit no key, so neither takes this check.
-        if (!range.ambiguous && !range.skipped) {
+        // emit no key, so neither takes this check. A suppressed row
+        // emits no key at all, so its ranges take no rewritable check
+        // either: the sentence is dropped before any confirm runs.
+        if (!range.ambiguous && !range.skipped && !suppressed) {
           expect(daySentenceSpans(sentence, range.excerpt, qualifier)).toHaveLength(1);
         }
         const keyDays = daysForKey(range.key);
@@ -549,6 +584,71 @@ describe("knowledge-contradiction extract", () => {
         expect(other.ambiguous).not.toContain(offset);
       }
     }
+  });
+
+  it("never emits a non-canonical spelling of weekday or weekend", () => {
+    // Round 19 (blocker 4): "Weekdays 8am-6pm except Fridays
+    // 8am-2pm." keyed the Fridays part as
+    // hours:monday+tuesday+wednesday+thursday+friday, because the
+    // plural "Fridays" canonicalized to "fridays" and never matched
+    // the weekday set. A full Mon-Fri set keys hours:weekday and
+    // Sat plus Sun keys hours:weekend, everywhere, and a plural day
+    // word names the same day as the singular.
+    expect(extractFacts(input("Fridays 9am-5pm."))[0]?.factKey).toBe("hours:friday");
+    expect(extractFacts(input("Mondays 9am-5pm."))[0]?.factKey).toBe("hours:monday");
+    expect(extractFacts(input("Tuesdays 9am-5pm."))[0]?.factKey).toBe("hours:tuesday");
+    expect(extractFacts(input("Wednesdays 9am-5pm."))[0]?.factKey).toBe("hours:wednesday");
+    expect(extractFacts(input("Thursdays 9am-5pm."))[0]?.factKey).toBe("hours:thursday");
+    expect(extractFacts(input("Saturdays 9am-5pm."))[0]?.factKey).toBe("hours:saturday");
+    expect(extractFacts(input("Sundays 9am-5pm."))[0]?.factKey).toBe("hours:sunday");
+    const facts = extractFacts(input("Weekdays 8am-6pm except Fridays 8am-2pm."));
+    expect(facts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:friday"]);
+    expect(facts.map((fact) => fact.normalized)).toEqual(["480-1080", "480-840"]);
+  });
+
+  it("emits no hours fact for a sentence that binds one key to two values", () => {
+    // Round 19 (blocker 2): "Saturdays 9am-5pm 10am-2pm" states
+    // two values for hours:saturday, and "9am-5pm 10am-2pm
+    // Saturdays" does the same. A sentence that would bind one key
+    // to two values emits no hours fact at all: a missed conflict is
+    // acceptable, a self-conflict is not.
+    expect(extractFacts(input("Saturdays 9am-5pm 10am-2pm."))).toHaveLength(0);
+    expect(extractFacts(input("9am-5pm 10am-2pm Saturdays."))).toHaveLength(0);
+  });
+
+  it("emits no hours fact when the same excerpt binds to two day sets", () => {
+    // Round 19 (blockers 1 and 3): the same "9am-5pm" stated for
+    // plain hours and for a day can never resolve: the plain-hours
+    // path refuses when another occurrence has a day, and the day
+    // confirm fails at the ambiguous spot. The sentence emits no
+    // hours fact at all, for either key.
+    expect(extractFacts(input("Open 9am-5pm, Mon-Fri 9am-5pm."))).toHaveLength(0);
+    expect(
+      extractFacts(input("Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm."))
+    ).toHaveLength(0);
+    expect(extractFacts(input("Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm."))).toHaveLength(0);
+  });
+
+  it("never counts a day-less occurrence for a day", () => {
+    // Round 19 (blocker 3): in "Open 9am-5pm; Mon-Fri 9am-5pm,
+    // Saturdays 9am-5pm", the leading "9am-5pm" states plain hours
+    // across a semicolon from the day ranges. A Saturday confirm
+    // rewrote it too, because a day-less occurrence counted for
+    // every day. Now it counts for no day: only the Saturdays
+    // occurrence counts for Saturday, and only the weekday one for
+    // the weekday.
+    const sentence = "Open 9am-5pm; Mon-Fri 9am-5pm, Saturdays 9am-5pm";
+    expect(daySegmentOccurrenceKinds(sentence, "9am-5pm", "saturday")).toEqual({
+      counts: [41],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySegmentOccurrenceKinds(sentence, "9am-5pm", "weekday")).toEqual({
+      counts: [22],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySentenceSpans(sentence, "9am-5pm", "saturday")).toHaveLength(1);
   });
 
   it("extracts hours with minutes and a to separator", () => {
