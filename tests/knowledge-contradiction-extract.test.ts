@@ -731,4 +731,43 @@ describe("knowledge-contradiction extract", () => {
       ambiguous: []
     });
   });
+
+  it("skips a day-less later segment when collecting a bare day list, and agrees when both sides name the weekday", () => {
+    // Round 12 (item 1): "holidays" names no day, so it binds
+    // nothing and the leading part still takes the weekday from the
+    // bare "Mon-Fri" before it. A bare "weekdays" after the part
+    // agrees with the weekday before it, so the part is weekday
+    // hours, not ambiguous.
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri, holidays", "9am-5pm", "weekday")).toEqual({
+      counts: [5],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySegmentOccurrenceKinds("Open 9am-5pm, Mon-Fri, holidays", "9am-5pm", "saturday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySegmentOccurrenceKinds("Mon-Fri 9am-5pm, open 9am-5pm, weekdays", "9am-5pm", "weekday")).toEqual({
+      counts: [8, 22],
+      bothDays: [],
+      ambiguous: []
+    });
+  });
+
+  it("leaves an ambiguous part alone when the target day is not among its candidates", () => {
+    // Round 12 (item 1): the day-less part sits between a weekday
+    // before it and a bare "Sat" after it, so it is ambiguous for
+    // the weekday and Saturday, but provably not Sunday's hours.
+    expect(daySegmentOccurrenceKinds("Mon-Fri 9am-5pm, open 9am-5pm, Sat", "9am-5pm", "sunday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: []
+    });
+    expect(daySegmentOccurrenceKinds("Mon-Fri 9am-5pm, open 9am-5pm, Sat", "9am-5pm", "saturday")).toEqual({
+      counts: [],
+      bothDays: [],
+      ambiguous: [22]
+    });
+  });
 });

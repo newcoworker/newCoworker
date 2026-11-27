@@ -505,19 +505,13 @@ function segmentEffectiveDays(
   if (earlier.size > 0) return { days: earlier, ambiguous: false };
   if (later.size > 0) return { days: later, ambiguous: false };
   // The part is bound to no day, but its comma run names a day
-  // somewhere: it could be any of them, so it is ambiguous for every
-  // day, with no days of its own. A plain-hours confirm still
-  // rewrites it, because that path keys on the days being empty.
-  // A semicolon ends the run, so days across one do not count.
+  // somewhere later: it could be any of them, so it is ambiguous for
+  // every day, with no days of its own. A plain-hours confirm still
+  // rewrites it, because that path keys on the days being empty. A
+  // semicolon ends the run, so days across one do not count. There is
+  // no left walk: reaching here means no earlier segment names a day
+  // at all, so the run's days can only come from later segments.
   const runDays = new Set<string>();
-  for (let i = segmentIndex - 1; i >= 0; i--) {
-    const prior = segments[i + 1] as { start: number; end: number };
-    if (sentence[prior.start - 1] === ";") break;
-    const segmentText = segments[i] as { start: number; end: number };
-    for (const day of dayQualifiersIn(sentence.slice(segmentText.start, segmentText.end))) {
-      runDays.add(day);
-    }
-  }
   for (let j = segmentIndex + 1; j < segments.length; j++) {
     const segmentText = segments[j] as { start: number; end: number };
     if (sentence[segmentText.start - 1] === ";") break;

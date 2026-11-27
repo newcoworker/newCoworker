@@ -2527,6 +2527,21 @@ describe("knowledge-contradiction resolve", () => {
     }
   });
 
+  it("rewrites a day-less part when the days before and after it agree through a bare list", async () => {
+    // Round 12 (item 1): the day-less "open 9am-5pm" has the weekday
+    // before it and a bare "weekdays" after it, so it is weekday
+    // hours and is rewritten with the rest. The later list must be
+    // bare: a later segment stating its own hours would bind nothing
+    // and the agree case would not apply.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, open 9am-5pm, weekdays";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 8am-6pm, open 8am-6pm, weekdays");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rolls back the first location when the second location's save throws a non-Error, and leaves the conflict open", async () => {
     // Round 11 (o1U2): a save can throw a bare string, not an Error,
     // and the catch still turns it into a failed edit with the thrown
@@ -2645,6 +2660,82 @@ describe("knowledge-contradiction resolve", () => {
     expect(memoryEdit?.reason).toContain("config write failed");
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
     expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
+  it("records a failed rollback edit when the first spot's revert throws a non-Error, and still releases the claim", async () => {
+    // Round 12 (item 2): the same revert-throw path with a bare
+    // string instead of an Error: the thrown text still becomes the
+    // failed rollback reason. On the parent head the revert throw
+    // escapes resolveConflict instead of returning.
+    const harness = makeHarness();
+    harness.deps.patchConfig.mockRejectedValueOnce(new Error("config write failed"));
+    const updateKnowledge = harness.deps.updateKnowledge;
+    const original = updateKnowledge.getMockImplementation();
+    updateKnowledge
+      .mockImplementationOnce(async (biz, args) => original!(biz, args))
+      .mockRejectedValueOnce("undo write failed");
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("could not be put back");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $200/week.");
+    expect(harness.deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("still returns the failed result when the claim release itself throws a non-Error", async () => {
+    // Round 12 (item 2): the release runs in a finally, so a bare
+    // string thrown from it is logged instead of escaping, just like
+    // an Error. On the parent head the release throw escapes
+    // resolveConflict instead of returning.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Mon-Fri and Sat 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    harness.deps.releaseResolution.mockRejectedValueOnce("release write failed");
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(harness.deps.releaseResolution).toHaveBeenCalledTimes(1);
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("records a failed rollback edit when an undo revert throws a non-Error, and leaves the resolution in place", async () => {
+    // Round 12 (item 2): the undo path's revert catch takes the same
+    // non-Error branch: the thrown text becomes the failed rollback
+    // reason. On the parent head the throw escapes
+    // revertConflictResolution instead of returning.
+    const resolved = {
+      ...kypConflict(),
+      status: "resolved" as const,
+      resolution: {
+        confirmedValue: "$200/week",
+        confirmedBy: ACTOR,
+        edits: [
+          {
+            location: "identity.md",
+            source: "identity",
+            before: "Our weekly rate is $100/week.",
+            after: "Our weekly rate is $200/week.",
+            status: "rewritten" as const,
+            reason: "",
+            ref: { kind: "identity" as const }
+          }
+        ],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => resolved) });
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $200/week.";
+    harness.deps.updateKnowledge.mockRejectedValueOnce("undo write failed");
+    const result = await revertConflictResolution(BIZ, "conflict-1", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("could not be put back");
+    expect(result.edits).toHaveLength(1);
+    expect(result.edits[0]?.status).toBe("failed");
+    expect(result.edits[0]?.reason).toContain("undo write failed");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $200/week.");
+    expect(harness.deps.reopen).not.toHaveBeenCalled();
     expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
   });
 
