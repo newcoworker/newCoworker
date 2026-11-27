@@ -743,15 +743,24 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // would claim the job at 10 minutes and start a second run.
         // `vps_waiting_ready` is the same heartbeat for the ready wait.
         onProgress: (phase, meta) => {
-          if (phase !== "purchase_initiated" && phase !== "purchase_pending" && phase !== "vps_waiting_ready") return;
+          if (
+            phase !== "purchase_initiated" &&
+            phase !== "purchase_pending" &&
+            phase !== "purchase_completed" &&
+            phase !== "vps_waiting_ready"
+          )
+            return;
           const pending = phase === "purchase_pending";
+          const completed = phase === "purchase_completed";
           const waiting = phase === "vps_waiting_ready";
           logger.info(
             waiting
               ? "Hostinger VPS waiting ready"
-              : pending
-                ? "Hostinger purchase pending"
-                : "Hostinger purchase initiated",
+              : completed
+                ? "Hostinger purchase completed"
+                : pending
+                  ? "Hostinger purchase pending"
+                  : "Hostinger purchase initiated",
             {
               businessId,
               ...meta
@@ -760,12 +769,14 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
           void recordProvisioningProgress({
             businessId,
             phase,
-            percent: waiting ? 14 : pending ? 12 : 10,
+            percent: waiting ? 14 : completed ? 13 : pending ? 12 : 10,
             message: waiting
               ? `Waiting for Hostinger VM ${String(meta?.virtualMachineId)} to become ready`
-              : pending
-                ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
-                : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
+              : completed
+                ? `Hostinger order ${String(meta?.orderId)} completed: VM ${String(meta?.virtualMachineId)} purchased`
+                : pending
+                  ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
+                  : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
             source: "orchestrator",
             status: "thinking"
           }).catch((err: unknown) => {

@@ -37,6 +37,7 @@ vi.mock("@/lib/provisioning/progress", () => ({
 import {
   formatFailButChargeRecoveryMessage,
   formatHostingerErrorBody,
+  defaultVpsProvisioner,
   orchestrateProvisioning,
   remainingDeployDeadlineMs
 } from "@/lib/provisioning/orchestrate";
@@ -150,6 +151,24 @@ vi.mock("@/lib/db/vps-inventory", () => ({
   // tests, every reconciliation test injects its own reconciler).
   listVpsInventory: vi.fn().mockResolvedValue([]),
   listVpsInventoryForBusiness: vi.fn().mockResolvedValue([])
+}));
+
+// The default provisioner persists the minted SSH key through the real
+// insertVpsSshKey; stub it so filter tests never touch Supabase. Adopt
+// tests inject their own db stub, so this default is never reached there.
+vi.mock("@/lib/db/vps-ssh-keys", () => ({
+  insertVpsSshKey: vi.fn().mockResolvedValue({
+    id: "row-uuid",
+    business_id: "biz-1",
+    hostinger_vps_id: "42",
+    hostinger_public_key_id: 9,
+    public_key: "ssh-ed25519 AAA test\n",
+    private_key_pem: "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
+    fingerprint_sha256: "SHA256:abcdef",
+    ssh_username: "root",
+    created_at: "2026-01-01T00:00:00Z",
+    rotated_at: null
+  })
 }));
 
 // Adopt-time stale-tenant cascade (admin release-to-pool flow). Mocked
@@ -4573,6 +4592,96 @@ describe("provisioning/orchestrate", () => {
       );
       expect(result.vpsId).toBe("123");
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("buys again when the latest purchase completed", async () => {
+      // A purchase_completed row means the order settled: the 24h refusal
+      // must lift so the next purchase is unblocked. This only works when
+      // the provisioner's onProgress records purchase_completed at all.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_completed",
+        updatedAt: new Date().toISOString()
+      });
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-14", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("defaultVpsProvisioner records purchase_completed progress", async () => {
+      // Item 4: the provisioner's onProgress filter dropped
+      // purchase_completed, so getLatestPurchaseStatus never saw a completed
+      // row and the 24h refusal never lifted. Drive the real provisioner
+      // with a stubbed client and assert the completed row is recorded.
+      const client = {
+        createPublicKey: vi.fn().mockResolvedValue({ id: 9, name: "k", key: "ssh-ed25519 AAA k" }),
+        createPostInstallScript: vi.fn().mockResolvedValue({ id: 555, name: "pis", content: "#!/bin/bash" }),
+        purchaseVirtualMachine: vi.fn().mockResolvedValue({
+          orderId: "o1",
+          virtualMachines: [{ id: 42, state: "initial" }]
+        }),
+        deletePublicKey: vi.fn().mockResolvedValue(undefined),
+        getVirtualMachine: vi.fn().mockResolvedValue({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        }),
+        installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
+        listCatalog: vi.fn().mockResolvedValue([
+          {
+            id: "hostingercom-vps",
+            name: "VPS",
+            category: "VPS",
+            prices: ["kvm1", "kvm2", "kvm4", "kvm8"].flatMap((size) =>
+              ["1m", "1y", "2y"].map((term) => ({
+                id: `hostingercom-vps-${size}-usd-${term}`,
+                name: `${size} ${term}`,
+                price: 2449,
+                first_period_price: 1399,
+                period: 1,
+                period_unit: "month",
+                currency: "USD"
+              }))
+            )
+          }
+        ]),
+        listPaymentMethods: vi.fn().mockResolvedValue([
+          {
+            id: 1,
+            name: "Visa",
+            identifier: "4242",
+            payment_method: "card",
+            is_default: true,
+            is_expired: false,
+            is_suspended: false
+          }
+        ])
+      };
+      vi.mocked(recordProvisioningProgress).mockClear();
+
+      const provisioner = defaultVpsProvisioner(client as never);
+      const result = await provisioner({ businessId: "biz-pool-15", tier: "starter", vpsSize: "kvm1" });
+      expect(result.virtualMachineId).toBe(42);
+      expect(recordProvisioningProgress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          businessId: "biz-pool-15",
+          phase: "purchase_completed",
+          percent: 13,
+          message: expect.stringContaining("o1")
+        })
+      );
     });
 
     it("fails closed when the pre-purchase inventory read errors", async () => {
