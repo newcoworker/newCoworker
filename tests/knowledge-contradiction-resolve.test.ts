@@ -2648,6 +2648,86 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
   });
 
+  it("records a failed rollback edit when the first spot's revert throws, and still releases the claim", async () => {
+    // Round 12 (item 2): the second location's save throws, so the
+    // first location's rewrite rolls back; the revert itself throws,
+    // so the rollback is recorded as a failed edit, the vault is
+    // scheduled, and the claim is still released. On the parent head
+    // the revert throw escapes resolveConflict instead of returning.
+    const harness = makeHarness();
+    harness.deps.patchConfig.mockRejectedValueOnce(new Error("config write failed"));
+    const updateKnowledge = harness.deps.updateKnowledge;
+    const original = updateKnowledge.getMockImplementation();
+    updateKnowledge
+      .mockImplementationOnce(async (biz, args) => original!(biz, args))
+      .mockRejectedValueOnce(new Error("undo write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(result.message).toContain("could not be put back");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $200/week.");
+    expect(harness.state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
+    expect(harness.deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledWith("conflict-1", ACTOR);
+    expect(harness.deps.releaseResolution).toHaveBeenCalledTimes(1);
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("still returns the failed result when the claim release itself throws", async () => {
+    // Round 12 (item 2): the release runs in a finally, so a throw
+    // from it is logged instead of escaping: the confirm still
+    // returns its failed result. On the parent head the release throw
+    // escapes resolveConflict instead of returning.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours:weekday")) });
+    harness.state.identityDoc = "Mon-Fri and Sat 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    harness.deps.releaseResolution.mockRejectedValueOnce(new Error("release write failed"));
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stays open");
+    expect(harness.deps.releaseResolution).toHaveBeenCalledTimes(1);
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("records a failed rollback edit when an undo revert throws, and leaves the resolution in place", async () => {
+    // Round 12 (item 2): the undo path calls the same revertEdit, so
+    // a throw there is a failed rollback edit too, and the resolution
+    // stays in place. On the parent head the throw escapes
+    // revertConflictResolution instead of returning.
+    const resolved = {
+      ...kypConflict(),
+      status: "resolved" as const,
+      resolution: {
+        confirmedValue: "$200/week",
+        confirmedBy: ACTOR,
+        edits: [
+          {
+            location: "identity.md",
+            source: "identity",
+            before: "Our weekly rate is $100/week.",
+            after: "Our weekly rate is $200/week.",
+            status: "rewritten" as const,
+            reason: "",
+            ref: { kind: "identity" as const }
+          }
+        ],
+        resolvedAt: "2026-11-20T16:00:00Z"
+      }
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => resolved) });
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $200/week.";
+    harness.deps.updateKnowledge.mockRejectedValueOnce(new Error("undo write failed"));
+    const result = await revertConflictResolution(BIZ, "conflict-1", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("could not be put back");
+    expect(result.edits).toHaveLength(1);
+    expect(result.edits[0]?.status).toBe("failed");
+    expect(result.edits[0]?.reason).toContain("undo write failed");
+    expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $200/week.");
+    expect(harness.deps.reopen).not.toHaveBeenCalled();
+    expect(harness.deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
   it("rolls back every rewrite when recording the resolution throws, and leaves the conflict open", async () => {
     // Round 11 (o1U2): markResolved is the last step, so a throw
     // there must not leave rewrites recorded nowhere. The failed
