@@ -871,6 +871,14 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
     ]
   },
+  // Round 24: the backward list walk ends at a segment stating no
+  // hours ("holidays"), so the walk reports no next range and the
+  // day list before the range still binds to it: "holidays, Mon,
+  // Tue 9am-5pm" states Monday and Tuesday hours.
+  {
+    sentence: "holidays, Mon, Tue 9am-5pm",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false }]
+  },
   // Round 23 (item 2, lupe follow-up): unlabeled main hours count
   // too. "Open 9am-5pm" and "Mon-Fri 9am-5pm" state the main
   // business hours with no naming word, so the gym range next to
