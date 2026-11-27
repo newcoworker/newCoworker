@@ -199,6 +199,47 @@ describe("adoptVpsForBusiness", () => {
     expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
+  it("reassigns a previous tenant's key row AND still recreates even with freshPurchase, inherited keys never skip the wipe", async () => {
+    // Round 1 repro (fails on a5073573): the same inherited-key path with
+    // freshPurchase: true. The flag must not override the inherited key:
+    // the previous tenant's key still logs into their own live disk, so
+    // skipping the wipe would hand the new tenant their filesystem.
+    const prevTenantRow = { ...keyRow, business_id: "biz-previous" };
+    const reassignedRow = { ...keyRow, business_id: "biz-new" };
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        // initial-state check: running (no setup needed)
+        .mockResolvedValueOnce(runningVm)
+        // recreateOnce: pre-recreate state read, leave loop, waitRunning
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce({ state: "recreating", ipv4: [] })
+        .mockResolvedValue(runningVm)
+    });
+    const reassign = vi.fn().mockResolvedValue(reassignedRow);
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(prevTenantRow),
+        reassignVpsSshKeyBusiness: reassign
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      {
+        businessId: "biz-new",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        freshPurchase: true
+      },
+      deps
+    );
+    expect(reassign).toHaveBeenCalledWith("row-1", "biz-new");
+    expect(res.sshKey).toEqual(reassignedRow);
+    expect(deps.db!.insertVpsSshKey).not.toHaveBeenCalled();
+    // The old tenant's data is wiped even though their key authenticated.
+    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
+  });
+
   it("clears a stale host-key pin on the reused row after recreate (re-image = new host keys)", async () => {
     const pinnedRow = { ...keyRow, business_id: "biz-previous", host_key_fingerprint: "SHA256:stale" };
     const reassignedRow = { ...pinnedRow, business_id: "biz-new" };
@@ -297,13 +338,23 @@ describe("adoptVpsForBusiness", () => {
     expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
-  it("skips recreate for a verified fresh purchase when the freshly minted key already authenticates", async () => {
-    // Fresh purchase (a VM our order just created, never pooled, never had
-    // a tenant): there is no previous tenant data to wipe, so the
-    // recreate's only remaining purpose is the key attach, and the probe
-    // proves the key is already attached (setup honored public_key_ids or
-    // ran the PIS). Mint path, no reusable row, box already running.
-    const client = makeClient();
+  it("skips recreate for a verified fresh purchase on the real KYP/KIN path: initial, setup once, probe passes", async () => {
+    // Round 1: the previous skip test asserted a box already running with
+    // no setup, which never happens on the real path: a VM our order just
+    // created is `initial`, so this attempt runs /setup first. The skip is
+    // honored only because BOTH hold: the key was minted by this attempt
+    // (no reusable row) AND this attempt ran /setup because the box was
+    // initial. Probe passes, recreate not called, quiescence probe runs.
+    // Pin: this behavior is already correct on the parent; it pins the
+    // real path rather than failing first.
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        // initial-state check: initial, so setup runs
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        // waitRunning("setup") + preState: running with IP
+        .mockResolvedValue(runningVm)
+    });
     const deps = makeDeps(client);
     const res = await adoptVpsForBusiness(
       {
@@ -315,11 +366,50 @@ describe("adoptVpsForBusiness", () => {
       deps
     );
     expect(res.publicIp).toBe("1.2.3.4");
-    // Key minted as usual, but no setup (already running) and no recreate.
+    // Key minted as usual, setup ran once with the post-install payload.
     expect(deps.generateKeypair).toHaveBeenCalledTimes(1);
     expect(deps.db!.insertVpsSshKey).toHaveBeenCalledTimes(1);
-    expect(client.setupVirtualMachine).not.toHaveBeenCalled();
+    expect(client.setupVirtualMachine).toHaveBeenCalledTimes(1);
+    const setupArg = client.setupVirtualMachine.mock.calls[0][1] as Record<string, unknown>;
+    expect(setupArg).toMatchObject({
+      hostname: "nc-biz-1.newcoworker.com",
+      post_install_script_id: 555,
+      public_key_ids: [9]
+    });
     expect(client.recreateVirtualMachine).not.toHaveBeenCalled();
+    // The PIS quiescence probe still runs before handing off.
+    expect(deps.pisQuiescentProbe).toHaveBeenCalled();
+  });
+
+  it("still recreates a fresh purchase on an already-running box with no setup this attempt", async () => {
+    // Round 1: freshPurchase alone proves nothing when this attempt did
+    // not run /setup: the box could be a previous tenant's live disk (or
+    // the already-paid adoptVmId site, whose VMs come from inventory rows
+    // and were never reconciler-verified). Minted key + probe passing is
+    // not enough; without a setup this attempt the wipe must run.
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        // initial-state check + preState: already running, no setup
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce(runningVm)
+        // recreateOnce: pre-state read, leave loop, waitRunning
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce({ state: "recreating", ipv4: [] })
+        .mockResolvedValue(runningVm)
+    });
+    const deps = makeDeps(client);
+    await adoptVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        freshPurchase: true
+      },
+      deps
+    );
+    expect(client.setupVirtualMachine).not.toHaveBeenCalled();
+    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
   it("still recreates a fresh purchase when the key does not authenticate", async () => {
