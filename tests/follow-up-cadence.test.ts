@@ -1304,7 +1304,8 @@ describe("runtime state and contact checks", () => {
       lastEmailMs: null,
       rotation: 0,
       nurtureOwner: null,
-      nurtureTagPresent: null
+      nurtureTagPresent: null,
+      lastNurtureMessage: null
     });
     expect(readCadenceState(vars, "s_cadence")).toMatchObject({
       index: 3,

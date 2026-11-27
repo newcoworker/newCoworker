@@ -167,6 +167,12 @@ export type CadenceRuntimeState = {
    */
   nurtureOwner: string | null;
   /**
+   * Nurture only: key of the last nurture message sent (channel plus
+   * bodies), so a pool edit that shifts the rotation cannot resend it.
+   * Null until the first nurture send.
+   */
+  lastNurtureMessage: string | null;
+  /**
    * Nurture only: whether the nurture tag was present when nurture first
    * read the contact. Null until the first successful read, or when no
    * nurture tag is configured.
@@ -260,7 +266,8 @@ export function emptyCadenceState(): CadenceRuntimeState {
     lastEmailMs: null,
     rotation: 0,
     nurtureOwner: null,
-    nurtureTagPresent: null
+    nurtureTagPresent: null,
+    lastNurtureMessage: null
   };
 }
 
@@ -500,6 +507,7 @@ export function readCadenceState(
   const emailRaw = vars[stateKey(stepId, "last_email")];
   const ownerRaw = vars[stateKey(stepId, "nurture_owner")];
   const tagRaw = vars[stateKey(stepId, "nurture_tag")];
+  const lastMsgRaw = vars[stateKey(stepId, "last_nurture_message")];
   return {
     index: readNonNeg(vars, stateKey(stepId, "index")),
     anchorMs: readNonNeg(vars, stateKey(stepId, "anchor")),
@@ -518,7 +526,11 @@ export function readCadenceState(
           ? ownerRaw
           : String(ownerRaw),
     nurtureTagPresent:
-      tagRaw === "1" || tagRaw === 1 ? true : tagRaw === "0" || tagRaw === 0 ? false : null
+      tagRaw === "1" || tagRaw === 1 ? true : tagRaw === "0" || tagRaw === 0 ? false : null,
+    lastNurtureMessage:
+      lastMsgRaw === undefined || lastMsgRaw === null || lastMsgRaw === ""
+        ? null
+        : String(lastMsgRaw)
   };
 }
 
@@ -536,6 +548,8 @@ export function writeCadenceState(
   else vars[stateKey(stepId, "nurture_owner")] = state.nurtureOwner;
   if (state.nurtureTagPresent === null) delete vars[stateKey(stepId, "nurture_tag")];
   else vars[stateKey(stepId, "nurture_tag")] = state.nurtureTagPresent ? "1" : "0";
+  if (state.lastNurtureMessage === null) delete vars[stateKey(stepId, "last_nurture_message")];
+  else vars[stateKey(stepId, "last_nurture_message")] = state.lastNurtureMessage;
   if (state.lastSmsMs) vars[stateKey(stepId, "last_sms")] = String(state.lastSmsMs);
   else delete vars[stateKey(stepId, "last_sms")];
   if (state.lastEmailMs) vars[stateKey(stepId, "last_email")] = String(state.lastEmailMs);
@@ -2456,13 +2470,30 @@ function sendDecision(
 }
 
 /**
+ * Stable key for one nurture message (channel plus bodies), so a pool
+ * edit that shifts the rotation cannot resend the message that just
+ * went out. NurtureMessage has no id, so the text itself is the key.
+ */
+function nurtureMessageKey(message: NurtureMessage): string {
+  const text = [message.channel, message.smsBody, message.emailSubject, message.emailBody].join("\n");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/**
  * One nurture message: the pool rotates by `rotation`, so consecutive sends
  * never repeat while the pool holds at least two distinct texts. The first
  * message is due three hours after the anchor (the day-0 window, like the
  * first touch of the finite schedule); later ones land one interval after
  * the previous send. A flow edit that reorders or shrinks the pool applies
  * to the next message, and the rotation keeps counting, so the run never
- * restarts or resends.
+ * restarts or resends. When the edit shifts the rotation onto the message
+ * that just went out, the pick steps forward to the first message that
+ * differs from it instead of sending a repeat.
  */
 function decideNurtureSend(
   cadence: LeadFollowUpCadence,
@@ -2471,7 +2502,20 @@ function decideNurtureSend(
 ): CadenceDecision {
   const pool = cadence.nurture?.messages ?? [];
   if (pool.length === 0) return { action: "done", reason: "complete", state };
-  const message = pool[state.rotation % pool.length];
+  let message = pool[state.rotation % pool.length];
+  if (
+    pool.length > 1 &&
+    state.lastNurtureMessage &&
+    nurtureMessageKey(message) === state.lastNurtureMessage
+  ) {
+    for (let step = 1; step < pool.length; step += 1) {
+      const candidate = pool[(state.rotation + step) % pool.length];
+      if (nurtureMessageKey(candidate) !== state.lastNurtureMessage) {
+        message = candidate;
+        break;
+      }
+    }
+  }
   const lastTouchMs = Math.max(state.lastSmsMs ?? 0, state.lastEmailMs ?? 0, state.anchorMs);
   const intervalMs =
     (cadence.nurture?.intervalDays ?? NURTURE_MIN_INTERVAL_DAYS) * DAY_MS;
@@ -2494,7 +2538,8 @@ function decideNurtureSend(
     rotation: state.rotation + 1,
     smsCount: pick.channel === "sms" ? state.smsCount + 1 : state.smsCount,
     lastSmsMs: pick.channel === "sms" ? facts.nowMs : state.lastSmsMs,
-    lastEmailMs: pick.channel === "email" ? facts.nowMs : state.lastEmailMs
+    lastEmailMs: pick.channel === "email" ? facts.nowMs : state.lastEmailMs,
+    lastNurtureMessage: nurtureMessageKey(message)
   };
   return sendDecision(next, facts, touch, pick.channel);
 }

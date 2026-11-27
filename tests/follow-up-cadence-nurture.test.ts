@@ -260,6 +260,62 @@ describe("nurture rotation", () => {
     expect(end.index).toBe(0);
   });
 
+  it("skips the last sent message when a shrink shifts rotation onto it", () => {
+    // Round 18, item 6: send A then B from the 3-message pool, then drop
+    // A. Rotation 2 would land on B again (pool [B, C], 2 % 2 = 0), so
+    // the next send must be C, not a repeat of B.
+    const { end } = sendBodies(cadence, 2);
+    const shrunk = nurtureCadence({}, { messages: [messages()[1], messages()[2]] });
+    const next = decideFollowUp({
+      cadence: shrunk,
+      state: end,
+      facts: facts({ nowMs: (end.lastEmailMs ?? 0) + 14 * 24 * 60 * 60_000 })
+    });
+    expect(next.action).toBe("send_sms");
+    if (next.action !== "send_sms") return;
+    expect(next.body).toContain("moving fast");
+    expect(next.state.rotation).toBe(3);
+  });
+
+  it("skips the last sent message when a reorder shifts rotation onto it", () => {
+    // Round 18, item 6: send A then B, then reorder the pool to
+    // [C, A, B]. Rotation 2 would land on B again (2 % 3 = 2), so the
+    // next send must step forward to C.
+    const { end } = sendBodies(cadence, 2);
+    const reordered = nurtureCadence(
+      {},
+      { messages: [messages()[2], messages()[0], messages()[1]] }
+    );
+    const next = decideFollowUp({
+      cadence: reordered,
+      state: end,
+      facts: facts({ nowMs: (end.lastEmailMs ?? 0) + 14 * 24 * 60 * 60_000 })
+    });
+    expect(next.action).toBe("send_sms");
+    if (next.action !== "send_sms") return;
+    expect(next.body).toContain("moving fast");
+    expect(next.state.rotation).toBe(3);
+  });
+
+  it("still sends a one-message pool, with nothing to skip to", () => {
+    // Round 18, item 6: a pool of one has no other message to step to,
+    // so the same text repeats rather than stalling.
+    const single = nurtureCadence({}, { messages: [messages()[0]] });
+    const { bodies } = sendBodies(single, 2);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toBe(bodies[1]);
+    expect(bodies[0]).toContain("still thinking about selling");
+  });
+
+  it("repeats when every message in the pool is the same text", () => {
+    // Round 18, item 6: the skip only helps when another message differs;
+    // a pool of identical texts has nothing to step to, so it repeats.
+    const identical = nurtureCadence({}, { messages: [messages()[0], messages()[0]] });
+    const { bodies } = sendBodies(identical, 2);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toBe(bodies[1]);
+  });
+
   it("keys each send off its rotation, so retries reuse a key no other send uses", () => {
     const { end } = sendBodies(cadence, 3);
     expect(end.rotation).toBe(3);
@@ -2030,7 +2086,8 @@ describe("nurture long run", () => {
       "__fu_s_nurture_nurture_owner",
       "__fu_s_nurture_nurture_tag",
       "__fu_s_nurture_last_sms",
-      "__fu_s_nurture_last_email"
+      "__fu_s_nurture_last_email",
+      "__fu_s_nurture_last_nurture_message"
     ]);
     for (const keys of keySets) {
       expect(keys.size).toBeLessThanOrEqual(allowed.size);
