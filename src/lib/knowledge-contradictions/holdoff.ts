@@ -18,7 +18,12 @@
  * that heads the owner context block when no conflict is open.
  */
 
-import { extractFacts, replaceExactMoneySpellings } from "./extract";
+import {
+  dayQualifierForConflict,
+  dayQualifiedExcerptOffsets,
+  extractFacts,
+  replaceExactMoneySpellings
+} from "./extract";
 import type { ExtractedFact } from "./extract";
 import type { KnowledgeConflictRow } from "./store";
 
@@ -41,19 +46,47 @@ export const UNCONFIRMED_MARKER = "[unconfirmed]";
  * [unconfirmed] of purchase.") and never hides a sentence the claim
  * only paraphrases ("Refunds are not offered." states "no refunds"
  * without containing those words). Redacting the stored sentence
- * hides the whole thing.
+ * hides the whole thing. Each excerpt carries the day its conflict
+ * names, if any, so a day-qualified hours spelling redacts only the
+ * occurrence stating the hours for that day.
  */
-function contestedSentences(conflicts: KnowledgeConflictRow[]): string[] {
-  const sentences = new Set<string>();
+function contestedSentences(conflicts: KnowledgeConflictRow[]): Array<{
+  excerpt: string;
+  dayQualifier: string | null;
+}> {
+  const seen = new Set<string>();
+  const excerpts: Array<{ excerpt: string; dayQualifier: string | null }> = [];
   for (const conflict of conflicts) {
     if (conflict.status !== "open") continue;
+    const dayQualifier = dayQualifierForConflict(conflict.fact_key);
     for (const value of conflict.values) {
       for (const location of value.locations) {
-        if (location.excerpt.trim() !== "") sentences.add(location.excerpt);
+        if (location.excerpt.trim() === "") continue;
+        const key = `${dayQualifier ?? ""}\0${location.excerpt}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        excerpts.push({ excerpt: location.excerpt, dayQualifier });
       }
     }
   }
-  return [...sentences].sort((a, b) => b.length - a.length);
+  return excerpts.sort((a, b) => b.excerpt.length - a.excerpt.length);
+}
+
+/**
+ * Replace only the occurrences of `excerpt` in `text` that state the
+ * hours for `dayQualifier` with the unconfirmed marker, leaving an
+ * identical hours string for another day quotable.
+ */
+function redactDayQualifiedExcerpt(text: string, excerpt: string, dayQualifier: string): string {
+  const offsets = dayQualifiedExcerptOffsets(text, excerpt, dayQualifier);
+  if (offsets.length === 0) return text;
+  let redacted = "";
+  let cursor = 0;
+  for (const offset of offsets) {
+    redacted += text.slice(cursor, offset) + UNCONFIRMED_MARKER;
+    cursor = offset + excerpt.length;
+  }
+  return redacted + text.slice(cursor);
 }
 
 /**
@@ -69,7 +102,7 @@ function contestedSentences(conflicts: KnowledgeConflictRow[]): string[] {
  */
 export function redactContestedValues(text: string, conflicts: KnowledgeConflictRow[]): string {
   let redacted = text;
-  for (const sentence of contestedSentences(conflicts)) {
+  for (const { excerpt: sentence, dayQualifier } of contestedSentences(conflicts)) {
     const money = extractFacts({
       source: "identity",
       location: "contested sentence",
@@ -90,6 +123,8 @@ export function redactContestedValues(text: string, conflicts: KnowledgeConflict
         },
         UNCONFIRMED_MARKER
       );
+    } else if (dayQualifier) {
+      redacted = redactDayQualifiedExcerpt(redacted, sentence, dayQualifier);
     } else {
       redacted = redacted.split(sentence).join(UNCONFIRMED_MARKER);
     }

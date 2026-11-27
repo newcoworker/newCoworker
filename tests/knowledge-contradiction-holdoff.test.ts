@@ -219,6 +219,111 @@ describe("knowledge-contradiction holdoff", () => {
     );
   });
 
+  it("redacts only the day-qualified occurrence of a contested hours spelling", async () => {
+    // Round 11 (o0P7): the contested Saturday hours "9am-5pm" also
+    // appear as the undisputed weekday hours, and the plain
+    // split-and-join redacted both. Only the occurrence stating the
+    // hours for Saturday is marked, so the weekday copy stays
+    // quotable. On the parent head both copies are redacted.
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Mon-Fri 9am-5pm, Sat 9am-5pm.", [saturday])).toBe(
+      "Mon-Fri 9am-5pm, Sat [unconfirmed]."
+    );
+  });
+
+  it("still redacts a day-qualified hours spelling when its sentence names no day", async () => {
+    // Round 11 (o0P7): a sentence naming no day cannot prove the
+    // hours are another day's, so the spelling is redacted rather
+    // than left quotable. This pins the fail-safe side of the
+    // day-qualified redaction. It passes on the parent head too,
+    // where the plain split-and-join redacts it.
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Open 9am-5pm.", [saturday])).toBe("Open [unconfirmed].");
+  });
+
+  it("redacts a day-qualified hours spelling in a segment naming two days", async () => {
+    // Round 11 (o0P7): the occurrence sits in a segment naming both
+    // the weekday and Saturday, so it cannot be pinned to one day
+    // and is redacted. It passes on the parent head too, where the
+    // plain split-and-join redacts it.
+    const saturday = row({
+      fact_key: "hours:saturday",
+      fact_label: "Saturday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Mon-Fri and Sat 9am-5pm.", [saturday])).toBe(
+      "Mon-Fri and Sat [unconfirmed]."
+    );
+  });
+
+  it("redacts both copies when the same spelling is contested for two days", async () => {
+    // Round 11 (o0P7): the same "9am-5pm" is contested for Saturday
+    // in one conflict and for the weekday in another. Each conflict
+    // redacts only its own day's occurrence, so together both are
+    // marked. It passes on the parent head too, where each conflict
+    // redacts every copy.
+    const hoursRow = (factKey: string, label: string) =>
+      row({
+        fact_key: factKey,
+        fact_label: label,
+        kind: "hours",
+        values: [
+          {
+            displayValue: "9am-5pm",
+            displayValues: ["9am-5pm"],
+            normalized: "540-1020",
+            locations: [
+              { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+            ]
+          }
+        ]
+      });
+    expect(
+      redactContestedValues("Mon-Fri 9am-5pm, Sat 9am-5pm.", [
+        hoursRow("hours:saturday", "Saturday hours"),
+        hoursRow("hours:weekday", "weekday hours")
+      ])
+    ).toBe("Mon-Fri [unconfirmed], Sat [unconfirmed].");
+  });
+
   it("formats the block for every open conflict, or null when none", () => {
     const note = formatHoldOffNote([row(), row({ id: "conflict-2", fact_key: "hours", fact_label: "business hours", kind: "hours" })]);
     expect(note).toContain("UNCONFIRMED FACTS");
