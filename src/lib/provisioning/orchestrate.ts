@@ -1931,6 +1931,13 @@ async function acquireVps(args: {
    * the box if adopt fails.
    */
   adoptVmId: number | null;
+  /**
+   * The business's CURRENT live VM id, from businesses.hostinger_vps_id.
+   * The kept-box check below excludes it: the live box is itself an
+   * assigned inventory row, and adopting it would recreate running
+   * hardware. Null when the business has no live box yet (signup path).
+   */
+  currentVirtualMachineId?: number | null;
   vpsPool: VpsPool | null;
   vpsAdopter: VpsAdopter;
   vpsProvisioner: VpsProvisioner;
@@ -2003,6 +2010,66 @@ async function acquireVps(args: {
   /* c8 ignore next -- production default; tests inject now */
   const now = args.now ?? Date.now;
 
+  // The business's inventory rows, read once here and reused by the
+  // refusal checks below. The read runs before any claim or purchase so
+  // the kept-box check can see it, and a failed read fails closed: buying
+  // past a kept box the read could not see would leave two boxes.
+  /* c8 ignore next -- production default; tests inject listInventoryFor */
+  const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
+  let tied: Awaited<ReturnType<typeof listInventoryFor>> = [];
+  if (hostingerManaged) {
+    try {
+      tied = await listInventoryFor(businessId);
+    } catch (err) {
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: inventory lookup failed ` +
+          `(${err instanceof Error ? err.message : String(err)}), so a paid orphan naming this ` +
+          "business cannot be ruled out. Buying nothing."
+      );
+    }
+  }
+
+  if (vpsPool && hostingerManaged) {
+    // Kept-box recovery (item-2 keep rule): a pooled box whose adopt
+    // failed on a not-proven-bad box stays assigned to this business, but
+    // a later retry would otherwise claim or buy another. Adopt the kept
+    // box by id before claiming or buying. The tenant's live box is
+    // itself an assigned row, so it is excluded by id: adopting it would
+    // recreate running hardware. A null return (claim lost, or the adopt
+    // failed on a proven-bad box left in inventory) fails the job instead
+    // of falling through to a purchase; a still-building adopt throws
+    // inside tryAdoptSpecificVm.
+    const kept = tied
+      .filter(
+        (row) =>
+          row.state === "assigned" &&
+          row.assigned_business_id === businessId &&
+          row.plan === vpsSize &&
+          (args.currentVirtualMachineId == null || row.vm_id !== args.currentVirtualMachineId)
+      )
+      .sort((a, b) => String(a.assigned_at ?? "").localeCompare(String(b.assigned_at ?? "")))[0];
+    if (kept) {
+      const adopted = await tryAdoptSpecificVm({
+        businessId,
+        tier,
+        vpsSize,
+        virtualMachineId: kept.vm_id,
+        hostingerBillingSubscriptionId: kept.hostinger_billing_subscription_id ?? null,
+        vpsPool,
+        vpsAdopter,
+        notes: `adopted kept pooled box ${kept.vm_id} for ${businessId}`,
+        retireOnFailure: false,
+        getVmState: args.getVmState
+      });
+      if (!adopted) {
+        throw new Error(
+          `refusing another VPS purchase for ${businessId}: adopt of kept box vm ${kept.vm_id} did not complete. The paid box was left in inventory.`
+        );
+      }
+      return adopted;
+    }
+  }
+
   if (vpsPool && !skipPoolAdopt && hostingerManaged) {
     const adopted = await tryAdoptFromPool({
       businessId,
@@ -2029,18 +2096,8 @@ async function acquireVps(args: {
     // available until it lapses. That row must not block the next term
     // purchase. Do not adopt here: adopt recreates hardware, and this path
     // must not guess which box.
-    /* c8 ignore next -- production default; tests inject listInventoryFor */
-    const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
-    let tied: Awaited<ReturnType<typeof listInventoryFor>> = [];
-    try {
-      tied = await listInventoryFor(businessId);
-    } catch (err) {
-      throw new Error(
-        `refusing another VPS purchase for ${businessId}: inventory lookup failed ` +
-          `(${err instanceof Error ? err.message : String(err)}), so a paid orphan naming this ` +
-          "business cannot be ruled out. Buying nothing."
-      );
-    }
+    // `tied` was read before the pool adopt above and is reused here, so
+    // the refusal sees the same rows the kept-box check saw.
     const orphanPrefix = reconciledOrphanNotePrefix(businessId);
     const notedOrphans = tied.filter(
       (row) =>
@@ -2092,7 +2149,8 @@ async function acquireVps(args: {
       // still be out there. One reconciler pass, scoped to boxes created
       // after the pending row, wearing our purchase hostname, and absent
       // from inventory; adopt one before allowing a fresh purchase. A
-      // scan failure never blocks the purchase: fall through as today.
+      // scan failure fails the job: buying blind past a box the scan may
+      // have found would leave two boxes.
       if (Number.isFinite(updatedAtMs) && args.reconcileOrphans && vpsPool) {
         let staleOrphans: ReconciledOrphan[] = [];
         try {
@@ -2101,10 +2159,10 @@ async function acquireVps(args: {
             hostnameOnly: true
           });
         } catch (err) {
-          logger.warn("stale pending-order orphan scan failed, falling through to purchase", {
-            businessId,
-            error: err instanceof Error ? err.message : String(err)
-          });
+          throw new Error(
+            `refusing another VPS purchase for ${businessId}: stale pending-order orphan scan failed ` +
+              `(${err instanceof Error ? err.message : String(err)}), so a paid box for this order cannot be ruled out. Buying nothing.`
+          );
         }
         const staleMatch = staleOrphans
           .filter((orphan) =>
@@ -2112,37 +2170,38 @@ async function acquireVps(args: {
           )
           .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
         if (staleMatch) {
-          const adopted = skipPoolAdopt
-            ? await tryAdoptSpecificVm({
-                businessId,
-                tier,
-                vpsSize,
-                virtualMachineId: staleMatch.vmId,
-                hostingerBillingSubscriptionId: staleMatch.hostingerBillingSubscriptionId ?? null,
-                vpsPool,
-                vpsAdopter,
-                notes: `adopted stale pending-order orphan for ${businessId}`,
-                getVmState: args.getVmState
-              })
-            : await tryAdoptFromPool({
-                businessId,
-                tier,
-                vpsSize,
-                vpsPool,
-                vpsAdopter,
-                getVmState: args.getVmState
-              });
-          if (adopted) {
-            logger.warn(
-              "stale pending order resolved by adopting the reconciled orphan instead of purchasing",
-              {
-                businessId,
-                adoptedVirtualMachineId: adopted.virtualMachineId,
-                reconciledVmId: staleMatch.vmId
-              }
+          // Never buy after finding the old box: adopt THAT VM by id on
+          // both paths (the signup path used to claim any pool box). A
+          // null return (claim lost, or the adopt failed on a proven-bad
+          // box left in inventory) fails the job instead of falling
+          // through to a purchase; a still-building adopt throws inside
+          // tryAdoptSpecificVm.
+          const adopted = await tryAdoptSpecificVm({
+            businessId,
+            tier,
+            vpsSize,
+            virtualMachineId: staleMatch.vmId,
+            hostingerBillingSubscriptionId: staleMatch.hostingerBillingSubscriptionId ?? null,
+            vpsPool,
+            vpsAdopter,
+            notes: `adopted stale pending-order orphan for ${businessId}`,
+            retireOnFailure: false,
+            getVmState: args.getVmState
+          });
+          if (!adopted) {
+            throw new Error(
+              `refusing another VPS purchase for ${businessId}: the stale pending-order box vm ${staleMatch.vmId} could not be adopted. Buying nothing.`
             );
-            return adopted;
           }
+          logger.warn(
+            "stale pending order resolved by adopting the reconciled orphan instead of purchasing",
+            {
+              businessId,
+              adoptedVirtualMachineId: adopted.virtualMachineId,
+              reconciledVmId: staleMatch.vmId
+            }
+          );
+          return adopted;
         }
       }
     }
@@ -2487,6 +2546,12 @@ async function runOrchestrator(
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
     adoptVmId: input.adoptVmId ?? null,
+    // The tenant's live box, so the kept-box check never adopts it by
+    // mistake. Null on the signup path (no live box yet).
+    currentVirtualMachineId:
+      businessRow?.hostinger_vps_id && /^\d+$/.test(businessRow.hostinger_vps_id)
+        ? Number.parseInt(businessRow.hostinger_vps_id, 10)
+        : null,
     vpsPool,
     vpsAdopter,
     vpsProvisioner,

@@ -4696,14 +4696,12 @@ describe("provisioning/orchestrate", () => {
       // The purchase_pending row is 48h old, so the refusal expired. But
       // the order's box may still exist: one reconciler pass finds it
       // (created after the pending row, our hostname, right size) and the
-      // provision adopts it instead of purchasing. The pool claim returns
-      // nothing on the adopt-first pass (the orphan is not pooled yet),
-      // then the reconciled row on the stale-branch pass.
+      // provision adopts THAT box by id instead of purchasing. The pool
+      // claim returns nothing on the adopt-first pass (the orphan is not
+      // pooled yet), then the stale branch claims the specific VM.
       const pool = makePool({
-        claim: vi
-          .fn()
-          .mockResolvedValueOnce(null)
-          .mockResolvedValueOnce({ ...claimedRow, vm_id: 1863856 })
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
       });
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
@@ -4735,6 +4733,9 @@ describe("provisioning/orchestrate", () => {
       );
       expect(result.vpsId).toBe("1863856");
       expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-16");
+      // The stale branch adopts by id; it must not claim any pool box.
+      expect(pool.claim).toHaveBeenCalledTimes(1);
       expect(orphanReconciler).toHaveBeenCalledWith(
         expect.objectContaining({ hostnameOnly: true })
       );
@@ -4765,6 +4766,187 @@ describe("provisioning/orchestrate", () => {
       );
       expect(result.vpsId).toBe("123");
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses to buy when the stale pending order's box cannot be claimed", async () => {
+      // NCPO r3 add-on item 1: a stale match whose claim returns null must
+      // fail the job, never fall through to a purchase (0 purchases). The
+      // box was found, so buying another is forbidden.
+      const pool = makePool({ claimSpecific: vi.fn().mockResolvedValue(null) });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy when the stale pending order's box fails adopt on a running box", async () => {
+      // NCPO r3 add-on item 1: the stale box is found and claimed, but the
+      // adopt fails on a box that already reached running (proven bad, left
+      // in inventory with retireOnFailure false). Fail, do not buy another.
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("recreate 422"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18b", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler,
+            hostinger: hostinger as never
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-18b");
+    });
+
+    it("refuses to buy when the stale pending-order orphan scan errors", async () => {
+      // NCPO r3 add-on item 1: a scan failure must throw instead of buying
+      // blind past a box the scan may have found.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue(new Error("reconciler down"));
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18c", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("adopts the business's kept box by id before claiming or buying", async () => {
+      // NCPO r3 add-on item 3: the item-2 keep rule leaves a pooled box
+      // assigned to the business; a later signup retry must adopt THAT
+      // box by id instead of claiming or buying another.
+      const keptRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19",
+        plan: "kvm1"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue(keptRow),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([keptRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19");
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-19",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856
+      });
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("does not adopt the business's live box as a kept box", async () => {
+      // The kept-box rule must never adopt the tenant's current box:
+      // adopt recreates hardware, so the live id is excluded and the
+      // normal pool path runs instead.
+      vi.mocked(getBusiness).mockResolvedValue({
+        business_type: "real_estate",
+        status: "online",
+        hostinger_vps_id: "1800985"
+      } as never);
+      const liveRow = { ...claimedRow, vm_id: 1800985, assigned_business_id: "biz-pool-19b" };
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(liveRow) });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1800985"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19b", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([liveRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1800985");
+      expect(pool.claimSpecific).not.toHaveBeenCalled();
+      expect(pool.claim).toHaveBeenCalledWith("kvm1", "biz-pool-19b");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
     });
 
     it("fails closed when the pre-purchase inventory read errors", async () => {
