@@ -1047,6 +1047,7 @@ const REFUSAL_PHRASES = [
   "dont contact me",
   "stop contacting me",
   "leave me alone",
+  "send me nothing",
   "not for me",
   "unsubscribe",
   "stop",
@@ -1515,16 +1516,17 @@ function hasRedirectWidener(cleaned: string): boolean {
 
 /**
  * True when "send me" (or "keep sending", "sigue mandandome",
- * "mandame") fires a redirect in this clause. A "send me" that asks
- * for nothing is a refusal, not a redirect: "send me nothing",
- * "send me anything", "send me no more", "send me nada". So is one
- * that sits after a negator in the same clause: "please dont ever
- * send me anything again". The negator check runs per clause (split
- * on the raw text, like the another-agent rule) so a negator in an
- * earlier clause ("Dont text me, send me listings") still lets the
- * later clause redirect. Without raw text the whole input is one
- * clause. The immediately-before negator ("do not send me") stays in
- * the cue pattern itself.
+ * "mandame") fires a redirect in this clause. A "send me" or
+ * "mandame" that asks for nothing is a refusal, not a redirect:
+ * "send me nothing", "send me anything", "send me no more",
+ * "send me nada", "mandame nada". So is one that sits after a
+ * negator in the same clause: "please dont ever send me anything
+ * again". The negator check runs per clause (split on the raw text,
+ * like the another-agent rule) so a negator in an earlier clause
+ * ("Dont text me, send me listings") still lets the later clause
+ * redirect. Without raw text the whole input is one clause. The
+ * immediately-before negator ("do not send me") stays in the cue
+ * pattern itself.
  */
 const SEND_ME_NOTHING_AFTER = /^(nothing|anything|no more|nada)\b/;
 const SEND_ME_CLAUSE_NEGATOR = /\b(not|dont|never|no)\b/;
@@ -1543,8 +1545,12 @@ function hasSendMeRedirect(cleaned: string, raw?: string): boolean {
     )) {
       const cue = match[0];
       const at = match.index ?? 0;
-      if (cue === "send me") {
+      // "mandame nada" asks for nothing, like "send me nothing": the
+      // nothing check covers both cues, not just "send me".
+      if (cue === "send me" || cue === "mandame") {
         if (SEND_ME_NOTHING_AFTER.test(clause.slice(at + cue.length).trimStart())) continue;
+      }
+      if (cue === "send me") {
         if (SEND_ME_CLAUSE_NEGATOR.test(clause.slice(0, at))) continue;
       }
       return true;
@@ -1587,7 +1593,9 @@ function hasRedirect(cleaned: string, raw?: string): boolean {
   if (/\bmejor\b[ ,]*(llamame|escribeme|manana|despues)\b/.test(cleaned)) return true;
   if (/\bmejor por (whatsapp|correo|email|mensaje|texto|telefono)\b/.test(cleaned)) return true;
   if (/\bmejor en (la (manana|tarde|noche)|otro momento)\b/.test(cleaned)) return true;
-  if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never)\b)/.test(cleaned)) return true;
+  // "mandame nada" and "mandame nada mas" ask for nothing, so the
+  // redirect is blocked by nada as well as nunca / jamas / never.
+  if (/\b(escribeme|llamame|mandame)( (un )?(mensaje|correo))?\b(?!\s+(nunca|jamas|never|nada mas|nada)\b)/.test(cleaned)) return true;
   // A positive request to keep the listings coming is a redirect:
   // "we went with another agent but keep sending me listings" and
   // "vamos con otro agente, pero sigue mandandome casas" pause the

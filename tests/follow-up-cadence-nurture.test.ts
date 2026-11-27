@@ -1352,6 +1352,20 @@ describe("classifyCadenceReply", () => {
     ["Stop texting me, send me anything", "not_interested"],
     ["Stop texting me, send me nada", "not_interested"],
     ["Stop texting me, please don't ever send me anything again", "not_interested"],
+    // Round 18, item 3: a bare "send me nothing" is a refusal, with or
+    // without a leading STOP.
+    ["Send me nothing", "not_interested"],
+    ["STOP send me nothing", "not_interested"],
+    ["STOP. send me nothing", "not_interested"],
+    // Round 18, item 4: the Spanish "mandame nada" blocks the mandame
+    // redirect, so "Deja de escribirme" still ends the series.
+    ["Deja de escribirme, mandame nada", "not_interested"],
+    ["Deja de escribirme, mandame nada mas", "not_interested"],
+    // Round 18, item 2 (coverage): a negator earlier in the clause
+    // blocks the send-me redirect, and a send-me after "about" still
+    // redirects past an opt-out.
+    ["Stop texting me, dont call send me the listings", "not_interested"],
+    ["dont call me about the house send me listings", "other"],
     // Round 17, mS0l pins: a positive "send me listings" in its own
     // clause is still a redirect, even after a hard opt-out.
     ["Stop texting me, send me listings", "other"],
