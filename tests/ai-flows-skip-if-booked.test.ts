@@ -93,7 +93,9 @@ import {
   recoveryClaimTimes,
   refuseVpsBusiness,
   screenRecoveryPlan,
+  siblingPhonesForPlan,
   splitValidRunIds,
+  type SiblingContactRow,
   type ConnectionReplyCheck,
   type FetchConnectionReply
 } from "../scripts/oneshot/rerun-skipifbooked-skipped";
@@ -3510,6 +3512,57 @@ describe("applyOutOfBandDuplicateGuard", () => {
     expect(held[0].checkFailed).toBe(false);
   });
 
+  it("round 7 (lUXL): two duplicate-lead plans share one sibling read, and the typo plan is held in both orders", async () => {
+    const REAL = "+15551234567";
+    const TYPO = "+15551234568";
+    const ALIAS = "+15551234569";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const siblingRows = [
+      { customer_e164: REAL, alias_e164s: [ALIAS], email: "jane@example.com" },
+      { customer_e164: TYPO, alias_e164s: [], email: "jane@example.com" }
+    ];
+    const inboundRows = [{ created_at: REPLY_AT, customer_e164: REAL }];
+    const realPlan: RecoveryPlan = {
+      ...dupPlan(RUN_A, 1),
+      contact: { name: "Jane", phone: REAL, email: "jane@example.com" }
+    };
+    const typoPlan: RecoveryPlan = {
+      ...dupPlan(RUN_B, 1),
+      contact: { name: "Jane", phone: TYPO, email: "jane@example.com" }
+    };
+    const opts = dupOpts({
+      skipTimes: [
+        [`${RUN_A}:1`, SKIP_AT],
+        [`${RUN_B}:1`, SKIP_AT]
+      ],
+      runTimes: [
+        [RUN_A, "2026-11-20T18:00:00.000Z"],
+        [RUN_B, "2026-11-20T18:00:00.000Z"]
+      ]
+    });
+    for (const plans of [
+      [realPlan, typoPlan],
+      [typoPlan, realPlan]
+    ]) {
+      const { client } = dupDb({ smsRows: [], siblingRows, inboundRows });
+      const { plans: kept, held } = await applyOutOfBandDuplicateGuard(
+        client,
+        BIZ_ID,
+        plans,
+        opts
+      );
+      // The corrected plan keeps: its own number replied, so it is not a
+      // wrong number, and no sibling text went out.
+      expect(kept.map((p) => p.originalRunId)).toEqual([RUN_A]);
+      // The typo plan is held: its number has no history, but the real
+      // sibling replied, and the hold names the real number, never its own.
+      expect(held).toHaveLength(1);
+      expect(held[0].plan.originalRunId).toBe(RUN_B);
+      expect(held[0].reason).toBe("possible_wrong_number");
+      expect(held[0].siblingPhone).toBe(REAL);
+    }
+  });
+
   it("row 3a: the sibling replied only before the skip and the plan's number was never used, so it is held as possible_wrong_number", async () => {
     const SIBLING = "+15551234568";
     const REPLY_AT = "2026-11-19T12:00:00.000Z";
@@ -3724,6 +3777,91 @@ describe("fetchSiblingContactPhones", () => {
     await expect(fetchSiblingContactPhones(failing, BIZ_ID, "jane@example.com")).rejects.toThrow(
       "contacts boom"
     );
+  });
+});
+
+describe("siblingPhonesForPlan", () => {
+  const REAL = "+15551234567";
+  const TYPO = "+15551234568";
+  const ALIAS = "+15551234569";
+  const EMAIL = "jane@example.com";
+  const ROWS = [
+    { customer_e164: REAL, alias_e164s: [ALIAS], email: EMAIL },
+    { customer_e164: TYPO, alias_e164s: [], email: EMAIL }
+  ];
+
+  function siblingPlan(runId: string, phone: string): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone, email: EMAIL },
+      step: { index: 1, type: "send_sms", preview: "send_sms #1" },
+      stepId: "s1"
+    };
+  }
+
+  function countingSiblingDb(
+    rows: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>
+  ): { client: SupabaseClient; reads: () => number } {
+    let reads = 0;
+    const { client } = stubDb({
+      query: (table) => {
+        if (table === "contacts") {
+          reads += 1;
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+    return { client, reads: () => reads };
+  }
+
+  it("two plans sharing an email see each other's number and never their own, in both orders", async () => {
+    for (const [first, second] of [
+      [REAL, TYPO],
+      [TYPO, REAL]
+    ] as const) {
+      const { client, reads } = countingSiblingDb(ROWS);
+      const cache = new Map<string, SiblingContactRow[]>();
+      const firstPhones = await siblingPhonesForPlan(
+        client,
+        BIZ_ID,
+        siblingPlan(RUN_A, first),
+        cache
+      );
+      const secondPhones = await siblingPhonesForPlan(
+        client,
+        BIZ_ID,
+        siblingPlan(RUN_B, second),
+        cache
+      );
+      // The corrected plan sees only the typo number, never its own phone
+      // or its own alias; the typo plan sees the real number and its alias.
+      expect(firstPhones.sort()).toEqual(first === REAL ? [TYPO] : [REAL, ALIAS]);
+      expect(secondPhones.sort()).toEqual(second === REAL ? [TYPO] : [REAL, ALIAS]);
+      // One shared sibling read for both plans, not one per plan.
+      expect(reads()).toBe(1);
+    }
+  });
+
+  it("excludes the plan's own number when it sits as an alias on another row", async () => {
+    const { client } = countingSiblingDb([
+      { customer_e164: "+15551234570", alias_e164s: [REAL], email: EMAIL },
+      { customer_e164: TYPO, alias_e164s: [], email: EMAIL }
+    ]);
+    const cache = new Map<string, SiblingContactRow[]>();
+    const phones = await siblingPhonesForPlan(client, BIZ_ID, siblingPlan(RUN_A, REAL), cache);
+    expect(phones.sort()).toEqual([TYPO]);
+  });
+
+  it("returns an empty list when the plan has no email, without reading", async () => {
+    const { client, reads } = countingSiblingDb(ROWS);
+    const cache = new Map<string, SiblingContactRow[]>();
+    const plan = siblingPlan(RUN_A, REAL);
+    plan.contact.email = "   ";
+    expect(await siblingPhonesForPlan(client, BIZ_ID, plan, cache)).toEqual([]);
+    expect(reads()).toBe(0);
   });
 });
 

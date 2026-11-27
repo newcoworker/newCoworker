@@ -536,6 +536,39 @@ export async function fetchOutboundTextAt(
   };
 }
 
+/** One contacts row as the sibling lookup reads it. */
+export type SiblingContactRow = {
+  customer_e164?: string | null;
+  alias_e164s?: string[] | null;
+  email?: string | null;
+};
+
+/**
+ * The contacts rows sharing one email address, case-insensitively,
+ * including email:<addr> placeholder contacts. The exact-email check is
+ * belt-and-braces: the escaped ILIKE is already literal, but a row for
+ * another address must never contribute its numbers. Throws on a read
+ * failure so the caller can hold the step fail-closed.
+ */
+async function fetchSiblingContactRows(
+  db: SupabaseClient,
+  businessId: string,
+  email: string
+): Promise<SiblingContactRow[]> {
+  const wanted = email.trim().toLowerCase();
+  if (!wanted) return [];
+  const { data, error } = await db
+    .from("contacts")
+    .select("customer_e164,alias_e164s,email")
+    .eq("business_id", businessId)
+    .ilike("email", escapeLikeLiteral(email.trim()))
+    .limit(10);
+  if (error) throw new Error(`Sibling contact read failed: ${error.message}`);
+  return ((data ?? []) as SiblingContactRow[]).filter(
+    (row) => typeof row.email === "string" && row.email.toLowerCase() === wanted
+  );
+}
+
 /**
  * The phone numbers of every other contact in the business that shares one
  * email address, case-insensitively, including email:<addr> placeholder
@@ -553,24 +586,9 @@ export async function fetchSiblingContactPhones(
   email: string,
   excludePhone?: string
 ): Promise<string[]> {
-  const wanted = email.trim().toLowerCase();
-  if (!wanted) return [];
-  const { data, error } = await db
-    .from("contacts")
-    .select("customer_e164,alias_e164s,email")
-    .eq("business_id", businessId)
-    .ilike("email", escapeLikeLiteral(email.trim()))
-    .limit(10);
-  if (error) throw new Error(`Sibling contact read failed: ${error.message}`);
+  const rows = await fetchSiblingContactRows(db, businessId, email);
   const phones = new Set<string>();
-  for (const row of (data ?? []) as Array<{
-    customer_e164?: string | null;
-    alias_e164s?: string[] | null;
-    email?: string | null;
-  }>) {
-    // Belt-and-braces exact match: the escaped ILIKE is already literal,
-    // but a row for another address must never contribute its numbers.
-    if (typeof row.email !== "string" || row.email.toLowerCase() !== wanted) continue;
+  for (const row of rows) {
     for (const n of [row.customer_e164, ...(row.alias_e164s ?? [])]) {
       if (typeof n !== "string" || !/^\+[0-9]{7,15}$/.test(n)) continue;
       if (n === excludePhone) continue;
@@ -812,7 +830,7 @@ export async function applyOutOfBandDuplicateGuard(
   const held: OutOfBandDuplicateHeld[] = [];
   const textCache = new Map<string, { createdAt: string; source: string; body: string; toE164?: string } | null>();
   const emailCache = new Map<string, { createdAt: string; source: string; preview: string } | null>();
-  const siblingCache = new Map<string, string[]>();
+  const siblingCache = new Map<string, SiblingContactRow[]>();
   const inboundCache = new Map<string, string | null>();
   const allowDuplicateFor = opts.allowDuplicateFor ?? new Set<string>();
   for (const plan of plans) {
@@ -981,23 +999,46 @@ export async function applyOutOfBandDuplicateGuard(
 }
 
 /**
- * Sibling numbers for one plan's contact, memoized per email: the numbers
- * of every other contact in the business with the same email. Empty when
- * the plan has no email. The caller excludes the plan's own phone.
+ * Sibling numbers for one plan's contact. The unfiltered per-email rows
+ * are memoized per email, and each call filters out the plan's own phone
+ * and its aliases: caching the filtered list would hand a later plan with
+ * the same email a list that omits the first plan's number and can include
+ * its own. Empty when the plan has no email.
  */
-async function siblingPhonesForPlan(
+export async function siblingPhonesForPlan(
   db: SupabaseClient,
   businessId: string,
   plan: RecoveryPlan,
-  cache: Map<string, string[]>
+  cache: Map<string, SiblingContactRow[]>
 ): Promise<string[]> {
   const email = plan.contact.email.trim().toLowerCase();
   if (!email) return [];
-  const cached = cache.get(email);
-  if (cached !== undefined) return cached;
-  const phones = await fetchSiblingContactPhones(db, businessId, plan.contact.email, plan.contact.phone);
-  cache.set(email, phones);
-  return phones;
+  let rows = cache.get(email);
+  if (rows === undefined) {
+    rows = await fetchSiblingContactRows(db, businessId, plan.contact.email);
+    cache.set(email, rows);
+  }
+  // The plan's own numbers: its phone plus every number on the contact row
+  // that owns that phone, the row whose customer number is the plan phone
+  // or whose aliases contain it. Everything else sharing the email is a
+  // sibling of this plan.
+  const own = new Set<string>([plan.contact.phone]);
+  for (const row of rows) {
+    const aliases = row.alias_e164s ?? [];
+    if (row.customer_e164 === plan.contact.phone || aliases.includes(plan.contact.phone)) {
+      if (row.customer_e164) own.add(row.customer_e164);
+      for (const alias of aliases) own.add(alias);
+    }
+  }
+  const phones = new Set<string>();
+  for (const row of rows) {
+    for (const n of [row.customer_e164, ...(row.alias_e164s ?? [])]) {
+      if (typeof n !== "string" || !/^\+[0-9]{7,15}$/.test(n)) continue;
+      if (own.has(n)) continue;
+      phones.add(n);
+    }
+  }
+  return [...phones];
 }
 
 /** Result of checking one owner's mailbox for a reply from one sender. */
@@ -1198,7 +1239,7 @@ export async function applyInboundReplyGuard(
   // Sibling numbers per email, memoized: a reply from a sibling number
   // (another contact in the business with the same email) is the same
   // contact replying, so it holds a guarded step too.
-  const siblingCache = new Map<string, string[]>();
+  const siblingCache = new Map<string, SiblingContactRow[]>();
 
   for (const plan of plans) {
     const isFirstInApply = !seenForRun.has(plan.originalRunId);
