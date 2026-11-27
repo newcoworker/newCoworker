@@ -385,26 +385,42 @@ function expandDayRange(first: string, last: string): Set<string> {
 }
 
 /**
+ * Words naming something other than a day: a segment naming one of
+ * these states no day's hours ("holidays 9am-5pm" is holiday hours,
+ * "lunch 12pm-1pm" is lunch hours, not any day's). A range in such
+ * a segment is skipped in detection, and never inherits a
+ * neighbouring day. Only a segment naming no day at all is
+ * skipped: a day plus a label still binds the day ("Saturdays
+ * lunch 11am-2pm" is Saturday hours).
+ */
+const NON_DAY_LABEL_RE = /\b(?:holidays?|lunch|dinner|by\s+appointment)\b/i;
+
+/** Whether a separator ends a comma run: a semicolon, or a pipe, which separates schedule entries the same way. */
+function endsCommaRun(char: string): boolean {
+  return char === ";" || char === "|";
+}
+
+/**
  * The segments of one sentence, as spans relative to the sentence:
- * split on comma, semicolon, "&", and "and", except an "and" or "&"
- * joining two day words, which stays inside one segment. Detection,
- * rewrite, and redaction all split sentences this way, so a range's
- * day in detection is the same day its segment states in rewrite. A
- * schedule like "9am-5pm weekdays and 10am-2pm Saturdays" is one
- * sentence with two segments, each naming its own day, while "Monday
- * and Tuesday 9am-5pm" and "Mon-Fri and Sat 9am-5pm" stay one
- * segment naming both days.
+ * split on comma, semicolon, "&", "|", and "and", except an "and",
+ * "&", or "|" joining two day words, which stays inside one
+ * segment. Detection, rewrite, and redaction all split sentences
+ * this way, so a range's day in detection is the same day its
+ * segment states in rewrite. A schedule like "9am-5pm weekdays and
+ * 10am-2pm Saturdays" is one sentence with two segments, each naming
+ * its own day, while "Monday and Tuesday 9am-5pm" and "Mon-Fri and
+ * Sat 9am-5pm" stay one segment naming both days.
  */
 function sentenceSegments(sentence: string): Array<{ start: number; end: number }> {
   const segments: Array<{ start: number; end: number }> = [];
   let start = 0;
-  const separator = /[,;&]|\band\b/gi;
+  const separator = /[,;&|]|\band\b/gi;
   for (const match of sentence.matchAll(separator)) {
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const index = match.index ?? 0;
     const token = match[0];
     if (token !== "," && token !== ";") {
-      // "and" / "&" joins two day words: keep the phrase in one
+      // "and" / "&" / "|" joins two day words: keep the phrase in one
       // segment instead of splitting it into two one-day segments.
       const beforeWord = sentence
         .slice(0, index)
@@ -455,13 +471,21 @@ function sentenceSegments(sentence: string): Array<{ start: number; end: number 
  * it. Empty and not ambiguous when the sentence names no day at all,
  * so unqualified hours keep the bare "hours" key. Weekday hours and
  * Saturday hours are different facts, never a conflict with each
- * other.
+ * other. A range in a segment naming something other than a day is
+ * skipped: it states no day's hours, so detection emits no fact
+ * for it and the rewrite lands it in no bucket. boundInOwnSegment
+ * says whether the binding came from day words in the range's own
+ * segment: a borrowed binding (from an earlier or later segment,
+ * or no binding at all) leaves the occurrence appearing with no
+ * day of its own, so the same excerpt tied to a day elsewhere in
+ * the sentence is still a stuck shape even when the borrowed
+ * binding names a day.
  */
 function bindRangeDays(
   text: string,
   start: number,
   end: number
-): { days: Set<string>; ambiguous: boolean } {
+): { days: Set<string>; ambiguous: boolean; skipped: boolean; boundInOwnSegment: boolean } {
   const span = sentenceSpan(text, start, end);
   const sentence = text.slice(span.start, span.end);
   const rangeStart = start - span.start;
@@ -476,6 +500,19 @@ function bindRangeDays(
   const segText = sentence.slice(own.start, own.end);
   const segRangeStart = rangeStart - own.start;
   const segRangeEnd = rangeEnd - own.start;
+  // Round 20 (item 2): a segment naming something other than a
+  // day ("holidays", "lunch", "dinner", "by appointment") states
+  // no day's hours, so the range is skipped and never inherits a
+  // neighbouring day. Only a segment naming no day at all is
+  // skipped: a day plus a label still binds the day.
+  if (NON_DAY_LABEL_RE.test(segText) && daySetIn(segText).size === 0) {
+    return {
+      days: new Set<string>(),
+      ambiguous: false,
+      skipped: true,
+      boundInOwnSegment: false
+    };
+  }
   // The day words beside this range in its own segment: before it,
   // but only when no earlier range in the segment sits between them,
   // and after it up to the next range. A day word right after an
@@ -504,7 +541,7 @@ function bindRangeDays(
     for (const day of adjacentListDays(segments, sentence, ownIndex, -1)) {
       beforeDays.add(day);
     }
-    return { days: beforeDays, ambiguous: false };
+    return { days: beforeDays, ambiguous: false, skipped: false, boundInOwnSegment: true };
   }
   // A day word after an exclusion marker never binds the range
   // before it: "Open 9am-5pm except Sundays" states plain hours
@@ -527,7 +564,7 @@ function bindRangeDays(
     for (const day of adjacentListDays(segments, sentence, ownIndex, 1)) {
       afterDays.add(day);
     }
-    return { days: afterDays, ambiguous: false };
+    return { days: afterDays, ambiguous: false, skipped: false, boundInOwnSegment: true };
   }
   // A range after an exclusion marker in its own segment belongs to
   // the exception, not to the days before the marker: "Weekdays
@@ -547,7 +584,8 @@ function bindRangeDays(
   const ownDays = daySetIn(
     segText.slice(ownStart, exclusionIndex === undefined ? segText.length : exclusionIndex)
   );
-  if (ownDays.size > 0) return { days: ownDays, ambiguous: false };
+  if (ownDays.size > 0)
+    return { days: ownDays, ambiguous: false, skipped: false, boundInOwnSegment: true };
   const earlierDays = segmentEarlierDays(
     segments,
     sentence,
@@ -557,11 +595,23 @@ function bindRangeDays(
   const laterDays = segmentLaterDays(segments, sentence, ownIndex);
   if (earlierDays.size > 0 && laterDays.size > 0) {
     return setsEqual(earlierDays, laterDays)
-      ? { days: earlierDays, ambiguous: false }
-      : { days: new Set([...earlierDays, ...laterDays]), ambiguous: true };
+      ? {
+          days: earlierDays,
+          ambiguous: false,
+          skipped: false,
+          boundInOwnSegment: false
+        }
+      : {
+          days: new Set([...earlierDays, ...laterDays]),
+          ambiguous: true,
+          skipped: false,
+          boundInOwnSegment: false
+        };
   }
-  if (earlierDays.size > 0) return { days: earlierDays, ambiguous: false };
-  if (laterDays.size > 0) return { days: laterDays, ambiguous: false };
+  if (earlierDays.size > 0)
+    return { days: earlierDays, ambiguous: false, skipped: false, boundInOwnSegment: false };
+  if (laterDays.size > 0)
+    return { days: laterDays, ambiguous: false, skipped: false, boundInOwnSegment: false };
   // No side binds, but a day named later in the same comma run
   // still leaves the range ambiguous: it sits in a run naming a
   // day without belonging to it. The same holds for a day after an
@@ -576,13 +626,24 @@ function bindRangeDays(
   }
   for (let i = ownIndex + 1; i < segments.length; i++) {
     const segment = segments[i] as { start: number; end: number };
-    if (sentence[segment.start - 1] === ";") break;
+    if (endsCommaRun(sentence[segment.start - 1])) break;
     for (const day of daySetIn(sentence.slice(segment.start, segment.end))) {
       runDays.add(day);
     }
   }
-  if (runDays.size > 0) return { days: new Set<string>(), ambiguous: true };
-  return { days: new Set<string>(), ambiguous: false };
+  if (runDays.size > 0)
+    return {
+      days: new Set<string>(),
+      ambiguous: true,
+      skipped: false,
+      boundInOwnSegment: false
+    };
+  return {
+    days: new Set<string>(),
+    ambiguous: false,
+    skipped: false,
+    boundInOwnSegment: false
+  };
 }
 
 /**
@@ -706,12 +767,12 @@ function isBareDayList(segment: string): boolean {
 
 /**
  * The days named by the segments after `segmentIndex` in the same
- * comma run: a semicolon ends the run, so a day after one belongs to
- * a different part of the sentence and does not bind a day-less part
- * before it. Day-less segments name nothing and do not end the run.
- * Only a bare list of days binds: a later segment stating its own
- * hours, or closing or excepting a day, names a day without binding
- * the day-less part before it.
+ * comma run: a semicolon or pipe ends the run, so a day after one
+ * belongs to a different part of the sentence and does not bind a
+ * day-less part before it. Day-less segments name nothing and do not
+ * end the run. Only a bare list of days binds: a later segment
+ * stating its own hours, or closing or excepting a day, names a day
+ * without binding the day-less part before it.
  */
 function segmentLaterDays(
   segments: Array<{ start: number; end: number }>,
@@ -721,7 +782,7 @@ function segmentLaterDays(
   const days = new Set<string>();
   for (let j = segmentIndex + 1; j < segments.length; j++) {
     const segment = segments[j] as { start: number; end: number };
-    if (sentence[segment.start - 1] === ";") break;
+    if (endsCommaRun(sentence[segment.start - 1])) break;
     if (!isBareDayList(sentence.slice(segment.start, segment.end))) continue;
     for (const day of daySetIn(sentence.slice(segment.start, segment.end))) {
       days.add(day);
@@ -773,8 +834,8 @@ function segmentEarlierDays(
  * The days of the bare-day-list segments next to `segmentIndex` in
  * the same comma run, in `direction`: a day list continues across
  * comma, "&", and "and" boundaries, so "Mon, Wed & Fri" is one list
- * naming all three days. A semicolon ends the run, and a segment
- * stating its own hours ends the list.
+ * naming all three days. A semicolon or pipe ends the run, and a
+ * segment stating its own hours ends the list.
  */
 function adjacentListDays(
   segments: Array<{ start: number; end: number }>,
@@ -786,13 +847,13 @@ function adjacentListDays(
   for (let j = segmentIndex + direction; j >= 0 && j < segments.length; j += direction) {
     const segment = segments[j] as { start: number; end: number };
     // The separator between this segment and the one toward the
-    // range: a semicolon ends the run, so a day after one belongs to
+    // range: a semicolon or pipe ends the run, so a day after one belongs to
     // a different part of the sentence. The segment toward the range
     // always exists: forward it is the one before this segment, and
     // backward it is the one after it, both inside the loop bounds.
     const towardOwn = segments[j - direction] as { start: number; end: number };
     const separatorIndex = direction === 1 ? segment.start - 1 : towardOwn.start - 1;
-    if (sentence[separatorIndex] === ";") break;
+    if (endsCommaRun(sentence[separatorIndex])) break;
     const text = sentence.slice(segment.start, segment.end);
     // The "and" split leaves a filler segment (a space, or "and"
     // alone) between the comma and the day: it names nothing and
@@ -817,8 +878,9 @@ function adjacentListDays(
  * day-less occurrence states plain hours and lands in no bucket for
  * any day: a day-keyed confirm never rewrites it. An ambiguous part
  * bound to a day set is skipped by detection, so it lands in no
- * bucket here either: the rewrite classifier skips exactly the
- * occurrences detection skips. A sentence states a day set's hours
+ * bucket here either, and so is a range in a segment naming
+ * something other than a day: the rewrite classifier skips exactly
+ * the occurrences detection skips. A sentence states a day set's hours
  * only when its bound set equals the target set: a group word
  * covering the day does not name it, so a weekend sentence is not
  * a Saturday sentence and does not land in bothDays, and a bound
@@ -832,7 +894,13 @@ function classifyDayOccurrence(
   dayQualifier: string
 ): { bucket: "counts" | "bothDays" | "ambiguous" | "none"; days: Set<string> } {
   const target = daySetForQualifier(dayQualifier);
-  const { days, ambiguous } = bindRangeDays(sentence, index, index + excerpt.length);
+  const { days, ambiguous, skipped } = bindRangeDays(sentence, index, index + excerpt.length);
+  if (skipped) {
+    // Detection skips a range in a segment naming something other
+    // than a day, so the rewrite skips it too: both use the same
+    // bindRangeDays flag, never parallel logic.
+    return { bucket: "none", days };
+  }
   if (ambiguous) {
     // Detection skips an ambiguous range bound to a day set, so
     // the rewrite skips it too: both use the same bindRangeDays
@@ -876,8 +944,9 @@ function classifyDayOccurrence(
  * in a part bound to no day in a run naming a day, so it cannot be
  * rewritten for one day alone either. A day-less occurrence states
  * plain hours and lands in no bucket for any day. An ambiguous part
- * bound to a day set lands in no bucket: detection skips it, so the
- * rewrite does too.
+ * bound to a day set lands in no bucket, and so does a range in a
+ * segment naming something other than a day: detection skips both,
+ * so the rewrite does too.
  */
 export function daySegmentOccurrenceKinds(
   sentence: string,
@@ -1218,24 +1287,40 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     });
   }
 
-  // Round 19: the conservative rule, computed before any fact is
-  // pushed. Group the emitted hours ranges by sentence span: a
-  // sentence that would bind one key to two values, or the same
-  // excerpt to two different day sets, emits no hours fact at all.
-  // A missed conflict is acceptable; a stuck conflict, a
-  // self-conflict, or a wrong edit is not. Only emitted ranges
-  // count: a skipped range (ambiguous with a day set) states no
-  // fact, so it cannot suppress its sentence.
+  // Round 19: the conservative rule, narrowed in round 20,
+  // computed before any fact is pushed. Group the emitted hours
+  // ranges by sentence span: a sentence that would bind one key to
+  // two values, or the same excerpt with no day (or an unclear day)
+  // and tied to a day, emits no hours fact at all. Two days
+  // sharing the same hours is an ordinary sentence: each occurrence
+  // sits inside its own day segment and keeps its fact, so the
+  // sentence is dropped only when the excerpt also appears with no
+  // day or an unclear day. A missed conflict is acceptable; a stuck
+  // conflict, a self-conflict, or a wrong edit is not. Only emitted
+  // ranges count: a skipped range (ambiguous with a day set, or in
+  // a segment naming something other than a day) states no fact, so
+  // it cannot suppress its sentence.
   const suppressedSpans = new Set<string>();
   {
     const bySentence = new Map<
       string,
-      Array<{ key: string; normalized: string; excerpt: string; days: Set<string> }>
+      Array<{
+        key: string;
+        normalized: string;
+        excerpt: string;
+        days: Set<string>;
+        boundInOwnSegment: boolean;
+      }>
     >();
     for (const match of text.matchAll(HOURS_RE)) {
       /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
       const matchStart = match.index ?? 0;
-      const { days, ambiguous } = bindRangeDays(text, matchStart, matchStart + match[0].length);
+      const { days, ambiguous, skipped, boundInOwnSegment } = bindRangeDays(
+        text,
+        matchStart,
+        matchStart + match[0].length
+      );
+      if (skipped) continue;
       if (ambiguous && days.size > 0) continue;
       const span = sentenceSpan(text, matchStart, matchStart + match[0].length);
       const spanKey = `${span.start}-${span.end}`;
@@ -1246,24 +1331,42 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
         key: canonicalHoursKey(days),
         normalized: `${start}-${end}`,
         excerpt: match[0].trim().replace(/\s+/g, " "),
-        days
+        days,
+        boundInOwnSegment
       });
       bySentence.set(spanKey, list);
     }
     for (const [spanKey, ranges] of bySentence) {
       const valuesByKey = new Map<string, Set<string>>();
-      const bindingsByExcerpt = new Map<string, Set<string>>();
+      const bindingsByExcerpt = new Map<
+        string,
+        { clear: Set<string>; unclear: Set<string> }
+      >();
       for (const range of ranges) {
         const values = valuesByKey.get(range.key) ?? new Set<string>();
         values.add(range.normalized);
         valuesByKey.set(range.key, values);
-        const bindings = bindingsByExcerpt.get(range.excerpt) ?? new Set<string>();
-        bindings.add([...range.days].sort().join("+"));
+        const bindings = bindingsByExcerpt.get(range.excerpt) ?? {
+          clear: new Set<string>(),
+          unclear: new Set<string>()
+        };
+        const binding = [...range.days].sort().join("+");
+        if (range.boundInOwnSegment) bindings.clear.add(binding);
+        else bindings.unclear.add(binding);
         bindingsByExcerpt.set(range.excerpt, bindings);
       }
+      // A sentence is dropped only when an excerpt appears with no
+      // day of its own (borrowed from another segment, or day-less)
+      // and tied to a different day set in its own segment: those
+      // are the real stuck shapes. A borrowed binding that agrees
+      // with the day set the excerpt is tied to is not a stuck
+      // shape, and occurrences that each sit inside their own day
+      // segment keep their facts, even when they share an excerpt.
       if (
         [...valuesByKey.values()].some((values) => values.size > 1) ||
-        [...bindingsByExcerpt.values()].some((bindings) => bindings.size > 1)
+        [...bindingsByExcerpt.values()].some(({ clear, unclear }) =>
+          [...unclear].some((u) => [...clear].some((c) => c !== u))
+        )
       ) {
         suppressedSpans.add(spanKey);
       }
@@ -1277,7 +1380,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const matchStart = match.index ?? 0;
     // A suppressed sentence emits no hours fact at all: it would
-    // bind one key to two values, or one excerpt to two day sets.
+    // bind one key to two values, or one excerpt with no day and
+    // tied to a day.
     const span = sentenceSpan(text, matchStart, matchStart + match[0].length);
     if (suppressedSpans.has(`${span.start}-${span.end}`)) continue;
     // The same binding rewrite and redaction classify by, so a
@@ -1285,9 +1389,16 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     // to bare hours. An ambiguous range bound to a day set gets a
     // key no confirm can resolve (every confirm fails at that
     // spot), so detection skips it: no conflict we cannot resolve.
-    // An ambiguous range bound to no day still emits bare "hours":
-    // the plain-hours path can rewrite it.
-    const { days, ambiguous } = bindRangeDays(text, matchStart, matchStart + match[0].length);
+    // A range in a segment naming something other than a day is
+    // skipped the same way: it states no day's hours. An ambiguous
+    // range bound to no day still emits bare "hours": the
+    // plain-hours path can rewrite it.
+    const { days, ambiguous, skipped } = bindRangeDays(
+      text,
+      matchStart,
+      matchStart + match[0].length
+    );
+    if (skipped) continue;
     if (ambiguous && days.size > 0) continue;
     const factKey = canonicalHoursKey(days);
     const qualifier = factKey === "hours" ? null : factKey.slice("hours:".length);

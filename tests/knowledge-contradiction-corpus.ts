@@ -64,9 +64,15 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
     sentence: "open 9am-5pm, except Sundays",
     ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: true }]
   },
-  // Round 19 (blocker 1): the same excerpt stated for plain hours
-  // and for a day, so neither conflict can resolve. Suppressed: the
+  // Round 19 (blocker 1), narrowed in round 20: the same excerpt
+  // appears with no day of its own (the first range borrows
+  // weekday from the bare "Mon-Fri" list after it) and tied to
+  // Saturday, so neither conflict can resolve. Suppressed: the
   // sentence emits no hours fact at all.
+  // Round 20: the borrowed binding still counts as appearing
+  // with no day, so this row stays suppressed, unlike the
+  // round-20 rows where every occurrence sits inside its own
+  // day segment.
   {
     sentence: "Open 9am-5pm, Mon-Fri; Saturdays 9am-5pm",
     suppressed: true,
