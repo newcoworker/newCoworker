@@ -315,15 +315,14 @@ function daySegmentOccurrenceKinds(
   while (true) {
     const index = sentence.indexOf(excerpt, from);
     if (index === -1) break;
-    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
-    if (segment) {
-      const segmentIndex = segments.indexOf(segment);
-      const days = segmentEffectiveDays(sentence, segments, segmentIndex);
-      if (days.has(dayQualifier) && days.size > 1) {
-        bothDays.push(index);
-      } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
-        counts.push(index);
-      }
+    const segmentIndex = segments.findIndex((seen) => index >= seen.start && index < seen.end);
+    // daySegments partitions the sentence, so the occurrence always
+    // lands in a segment.
+    const days = segmentEffectiveDays(sentence, segments, segmentIndex);
+    if (days.has(dayQualifier) && days.size > 1) {
+      bothDays.push(index);
+    } else if (days.size === 0 || (days.size === 1 && days.has(dayQualifier))) {
+      counts.push(index);
     }
     from = index + excerpt.length;
   }
@@ -351,13 +350,13 @@ function plainHoursOccurrences(
     const sentence = text.slice(span.start, span.end);
     const segments = daySegments(sentence);
     const offset = index - span.start;
-    const segment = segments.find((seen) => offset >= seen.start && offset < seen.end);
-    if (segment) {
-      found.push({
-        index,
-        days: segmentEffectiveDays(sentence, segments, segments.indexOf(segment))
-      });
-    }
+    const segmentIndex = segments.findIndex((seen) => offset >= seen.start && offset < seen.end);
+    // daySegments partitions the sentence, so the occurrence always
+    // lands in a segment.
+    found.push({
+      index,
+      days: segmentEffectiveDays(sentence, segments, segmentIndex)
+    });
     from = index + excerpt.length;
   }
   return found;
@@ -437,7 +436,6 @@ function replaceExcerptInDaySentence(
     return text;
   }
   const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier);
-  if (offsets.length === 0) return text;
   let replaced = "";
   let cursor = 0;
   for (const offset of offsets) {

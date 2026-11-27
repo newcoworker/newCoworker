@@ -323,20 +323,6 @@ export function sentenceCarriesDayQualifier(sentence: string, qualifier: string)
 }
 
 /**
- * Whether `sentence` names any day other than `qualifier`: any day
- * word in the sentence canonicalizes to something else. "Sat 9am-5pm"
- * names another day for a weekday rewrite; "open 9am-5pm" names none.
- * The resolve uses it to keep a rewrite out of a comma or semicolon
- * segment stating the same hours for a different day.
- */
-export function sentenceCarriesOtherDayQualifier(sentence: string, qualifier: string): boolean {
-  for (const match of sentence.matchAll(DAY_WORD_RE)) {
-    if (canonicalDayQualifier(match[1] as string) !== qualifier) return true;
-  }
-  return false;
-}
-
-/**
  * Every canonical day qualifier named by a day word in `text`, each
  * once: "Mon-Fri and Sat" names weekday and saturday; "open 9am-5pm"
  * names none. The resolve uses it to pin a segment to the day its
