@@ -4575,6 +4575,53 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
+    it("fails closed when the pre-purchase inventory read errors", async () => {
+      // The inventory read is the reconciler-note refusal: if it cannot be
+      // read, buying could leave two boxes. Fail the job instead of
+      // degrading to a purchase.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-12", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            listInventoryFor: vi.fn().mockRejectedValue(new Error("inventory db down"))
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when the pre-purchase latest-purchase read errors", async () => {
+      // The latest-purchase read is the still-settling refusal: if it
+      // cannot be read, buying could leave two boxes. Fail the job
+      // instead of degrading to a purchase.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockRejectedValue(new Error("progress db down"));
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-13", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
     it("continues when post-adopt inventory bookkeeping fails", async () => {
       const pool = makePool({
         claim: vi.fn().mockResolvedValue(claimedRow),

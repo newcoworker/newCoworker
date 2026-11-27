@@ -2000,8 +2000,9 @@ async function acquireVps(args: {
   // No second purchase on retry. Both refusals below run before ANY
   // Hostinger purchase (the reconciler-note refusal used to be
   // skipPoolAdopt-only, so a non-renewal retry after a pending timeout
-  // bought again). Both reads are best-effort: an inventory or progress
-  // outage degrades to buying, exactly like a pool outage does.
+  // bought again). Both reads fail CLOSED: an inventory or progress
+  // outage throws and buys nothing, exactly like a pool outage does on
+  // the term-renewal path. Buying blind could leave two boxes.
   if (hostingerManaged) {
     // (a) A fail-but-charge orphan is pooled unassigned, so the assigned
     // count stays at one (the live box) and buying again would leave two
@@ -2017,10 +2018,11 @@ async function acquireVps(args: {
     try {
       tied = await listInventoryFor(businessId);
     } catch (err) {
-      logger.warn("no-second-purchase refusal: inventory lookup failed, continuing to purchase", {
-        businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: inventory lookup failed ` +
+          `(${err instanceof Error ? err.message : String(err)}), so a paid orphan naming this ` +
+          "business cannot be ruled out. Buying nothing."
+      );
     }
     const orphanPrefix = reconciledOrphanNotePrefix(businessId);
     const notedOrphans = tied.filter(
@@ -2051,10 +2053,11 @@ async function acquireVps(args: {
     try {
       latestPurchase = await latestPurchaseFor(businessId);
     } catch (err) {
-      logger.warn("no-second-purchase refusal: latest-purchase lookup failed, continuing to purchase", {
-        businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: latest-purchase lookup failed ` +
+          `(${err instanceof Error ? err.message : String(err)}), so a still-settling Hostinger ` +
+          "order cannot be ruled out. Buying nothing."
+      );
     }
     if (latestPurchase?.phase === "purchase_pending") {
       const updatedAtMs = Date.parse(latestPurchase.updatedAt);
