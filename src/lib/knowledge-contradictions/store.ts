@@ -421,7 +421,7 @@ export async function releaseConflictDispatch(
  * blocking the conflict soon after. The confirm route sets no
  * maxDuration, so the platform default applies, well under 10 minutes.
  */
-export const RESOLUTION_CLAIM_TTL_MS = 10 * 60 * 1000;
+const RESOLUTION_CLAIM_TTL_MS = 10 * 60 * 1000;
 
 /**
  * Atomically claim the right to resolve this conflict: stamp the

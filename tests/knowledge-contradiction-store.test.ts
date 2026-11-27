@@ -1071,6 +1071,30 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
   });
 
+  it("round 13: reopenConflict clears a claim a resolved row still holds", async () => {
+    // Round 12's reopen test resolves first, and markConflictResolved
+    // already clears the claim, so it never exercises reopen's own
+    // clear. This test re-stamps a claim onto the resolved row, so
+    // only reopen's clear can remove it. On the parent head, with
+    // the clear removed from reopenConflict, the claim survives.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    (db.rows[0] as Row).resolution_claimed_by = "owner-1";
+    (db.rows[0] as Row).resolution_claimed_at = new Date().toISOString();
+    const reopened = await reopenConflict(row.id, db as never);
+    expect(reopened.status).toBe("open");
+    expect(reopened.resolution_claimed_by).toBeNull();
+    expect(reopened.resolution_claimed_at).toBeNull();
+    expect((db.rows[0] as Row).resolution_claimed_by).toBeNull();
+    expect((db.rows[0] as Row).resolution_claimed_at).toBeNull();
+  });
+
   it("round 11: a claim on a missing row loses", async () => {
     const db = new FakeDb();
     expect(await claimConflictResolution("no-such-id", "owner-1", db as never)).toBe(false);
