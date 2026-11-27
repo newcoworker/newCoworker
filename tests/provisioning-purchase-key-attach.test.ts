@@ -41,7 +41,7 @@ vi.mock("@/lib/hostinger/provision", async (importOriginal) => {
 
 vi.mock("@/lib/provisioning/progress", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/provisioning/progress")>();
-  return { ...actual, recordProvisioningProgress };
+  return { ...actual, recordProvisioningProgress, getLatestPurchaseStatus: vi.fn().mockResolvedValue(null) };
 });
 
 const { defaultVpsProvisioner, waitForPostInstallQuiescence } = await import(

@@ -1523,6 +1523,26 @@ function adoptFailedWhileBuilding(err: unknown, vmState: string | null): boolean
   return /not running after \d+ms/.test(message);
 }
 
+/**
+ * True when an adopt failure proves the box is bad enough to retire: the
+ * VM state is explicitly terminal (error, destroyed, or gone/404), the box
+ * reached running and the adopt still failed, or the adopt error itself is
+ * a 404. Everything else defaults to KEEP: an unknown state (the lookup
+ * errored or was never wired) or a build state (initial, installing,
+ * recreating, starting) never retires, because retiring on an unknown
+ * state could throw away a paid box that is still coming up.
+ */
+function isRetirableAdoptFailure(err: unknown, vmState: string | null): boolean {
+  if (vmState === "error" || vmState === "destroyed" || vmState === "gone") return true;
+  if (vmState === "running") return true;
+  return isHostingerNotFound(err);
+}
+
+function isHostingerNotFound(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name !== "HostingerApiError") return false;
+  return (err as Error & { status?: unknown }).status === 404;
+}
+
 /** Best-effort VM state lookup for an adopt failure; null when unknown. */
 async function readVmStateForAdoptFailure(
   getVmState: ((vmId: number) => Promise<string | null>) | undefined,
@@ -1533,7 +1553,14 @@ async function readVmStateForAdoptFailure(
   try {
     return await getVmState(vmId);
   } catch (err) {
-    logger.warn("adopt-failure VM state lookup failed, falling back to the timeout heuristic", {
+    if (isHostingerNotFound(err)) {
+      logger.warn("adopt-failure VM state lookup 404: the box is gone", {
+        businessId,
+        virtualMachineId: vmId
+      });
+      return "gone";
+    }
+    logger.warn("adopt-failure VM state lookup failed, keeping the box (unknown state never retires)", {
       businessId,
       virtualMachineId: vmId,
       error: err instanceof Error ? err.message : String(err)
@@ -1642,10 +1669,11 @@ async function tryAdoptFromPool(args: {
     if (!adoptFailedWhileBuilding(err, null)) {
       vmState = await readVmStateForAdoptFailure(args.getVmState, businessId, claimed.vm_id);
     }
-    if (adoptFailedWhileBuilding(err, vmState)) {
-      logger.warn("vps adopt failed on a still-building box, keeping it in inventory and failing", {
+    if (adoptFailedWhileBuilding(err, vmState) || !isRetirableAdoptFailure(err, vmState)) {
+      logger.warn("vps adopt failed on a box that is not proven bad, keeping it in inventory and failing", {
         businessId,
         virtualMachineId: claimed.vm_id,
+        vmState,
         error: err instanceof Error ? err.message : String(err)
       });
       throw new Error(stillBuildingAdoptMessage(businessId, claimed.vm_id, vmState));
@@ -1782,10 +1810,11 @@ async function tryAdoptSpecificVm(args: {
     if (!adoptFailedWhileBuilding(err, null)) {
       vmState = await readVmStateForAdoptFailure(args.getVmState, businessId, virtualMachineId);
     }
-    if (adoptFailedWhileBuilding(err, vmState)) {
-      logger.warn("specific adopt failed on a still-building box, keeping it in inventory and failing", {
+    if (adoptFailedWhileBuilding(err, vmState) || !isRetirableAdoptFailure(err, vmState)) {
+      logger.warn("specific adopt failed on a box that is not proven bad, keeping it in inventory and failing", {
         businessId,
         virtualMachineId,
+        vmState,
         error: message
       });
       throw new Error(stillBuildingAdoptMessage(businessId, virtualMachineId, vmState));

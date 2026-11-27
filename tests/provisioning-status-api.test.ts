@@ -13,7 +13,8 @@ vi.mock("@/lib/provisioning/progress", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/provisioning/progress")>();
   return {
     ...actual,
-    getLatestProvisioningStatus: vi.fn()
+    getLatestProvisioningStatus: vi.fn(),
+    getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
   };
 });
 
