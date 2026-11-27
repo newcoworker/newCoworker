@@ -367,6 +367,15 @@ describe("knowledge-contradiction extract", () => {
     expect(facts.map((fact) => fact.normalized)).toEqual(["600-840", "540-1020"]);
   });
 
+  it("falls back to a day in a neighboring segment when the range's own segment names none", () => {
+    // Round 14 (spYl): "9am-5pm, Mon-Fri" still binds to weekdays
+    // through the neighbor fallback, and a day in an earlier segment
+    // binds a later day-less range the same way.
+    expect(extractFacts(input("Open 9am-5pm, Mon-Fri."))[0]?.factKey).toBe("hours:weekday");
+    const facts = extractFacts(input("Mon-Fri 9am-5pm, open 10am-2pm."));
+    expect(facts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:weekday"]);
+  });
+
   it("extracts hours with minutes and a to separator", () => {
     const facts = extractFacts(input("Open 9:30 AM to 6:00 PM."));
     expect(facts).toHaveLength(1);

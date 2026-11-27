@@ -289,6 +289,7 @@ function hoursSegments(sentence: string): Array<{ start: number; end: number }> 
   let start = 0;
   const separator = /[,;&]|\band\b/gi;
   for (const match of sentence.matchAll(separator)) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const index = match.index ?? 0;
     segments.push({ start, end: index });
     start = index + match[0].length;
@@ -315,9 +316,11 @@ function hoursDayQualifier(text: string, start: number, end: number): string | n
   const rangeStart = start - span.start;
   const rangeEnd = end - span.start;
   const segments = hoursSegments(sentence);
-  const own =
-    segments.find((segment) => rangeStart >= segment.start && rangeStart < segment.end) ??
-    (segments[segments.length - 1] as { start: number; end: number });
+  // The segments partition the sentence and the range starts inside
+  // it, so the find always lands on one.
+  const own = segments.find(
+    (segment) => rangeStart >= segment.start && rangeStart < segment.end
+  ) as { start: number; end: number };
   const ownBefore = [...sentence.slice(own.start, rangeStart).matchAll(DAY_WORD_RE)];
   const lastOwnBefore = ownBefore[ownBefore.length - 1]?.[1];
   if (lastOwnBefore) return canonicalDayQualifier(lastOwnBefore);
