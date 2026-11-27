@@ -4659,6 +4659,40 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).not.toHaveBeenCalled();
     });
 
+    it("never claims from the pool while a Hostinger order is still settling", async () => {
+      // Bugbot (High) on merged #2340: the pool adopt ran before the
+      // pending-order check, so a signup retry with a fresh
+      // purchase_pending row claimed a pooled box instead of refusing.
+      // The refusal now runs above tryAdoptFromPool.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1800999"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-20", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
     it("buys again when the pending-order row is stale", async () => {
       // A purchase_pending row older than a day is a dead order, not a
       // settling one: the refusal must not brick the tenant forever.
