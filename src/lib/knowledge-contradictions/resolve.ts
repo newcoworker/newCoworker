@@ -39,7 +39,7 @@ import {
 } from "@/lib/knowledge-tools/identity-sections";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
-import type { ConflictValue, DetectedConflict } from "./detect";
+import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
 import {
   extractFacts,
   moneySpellings,
@@ -131,6 +131,64 @@ function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
     ref: location.ref,
     text: location.excerpt
   })[0];
+}
+
+/**
+ * Whether one cluster already agrees with the confirmed value: the
+ * confirmed value is one of the cluster's spellings, or a fact
+ * extracted from it agrees with the cluster's value by the one shared
+ * agreement function (a spelling of the same price, the same hours,
+ * the same policy claim). A location in such a cluster already states
+ * the confirmed value in its own words, so confirming must leave it
+ * alone instead of replacing it with the bare canonical fragment.
+ * No raw substring fallback: a vague typed value could agree with two
+ * clusters, so only the shared agreement function decides.
+ */
+function clusterAgreesWithConfirmedValue(
+  value: ConflictValue,
+  confirmedValue: string,
+  kind: ExtractedFact["kind"]
+): boolean {
+  if (value.displayValues.includes(confirmedValue)) return true;
+  const confirmedFact = extractFacts({
+    source: "identity",
+    location: "confirmed value",
+    ref: { kind: "identity" },
+    text: confirmedValue
+  })[0];
+  if (!confirmedFact) return false;
+  return factValuesAgree(
+    {
+      kind,
+      normalized: value.normalized,
+      rangeHigh: value.rangeHigh,
+      unit: value.unit
+    },
+    confirmedFact
+  );
+}
+
+/**
+ * Whether a location in an agreeing cluster may actually be left
+ * alone instead of rewritten. Two cases still rewrite. A money
+ * spelling is normalized, not skipped: the money path rewrites
+ * "$200  /  week" to "$200/week", and the owner expects that cleanup,
+ * so a price fact never takes the cluster skip. And a restatement,
+ * where the confirmed value contains the stale excerpt, must run the
+ * normal path so the stale-copy guard fails it instead of marking it
+ * unchanged with the stale value still inside the confirmed text.
+ */
+function agreedLocationMayBeSkipped(
+  location: ConflictLocation,
+  confirmedValue: string,
+  isPolicy: boolean
+): boolean {
+  const fact = excerptFact(location);
+  if (fact && fact.kind === "price" && typeof fact.normalized === "number" && !isPolicy) {
+    return false;
+  }
+  if (confirmedValue.includes(location.excerpt)) return false;
+  return true;
 }
 
 /**
@@ -259,6 +317,26 @@ function alreadyConfirmedEdit(
   };
 }
 
+/**
+ * A rewrite record for a spot whose cluster already agrees with the
+ * confirmed value (round 8, lmSG): the spot states the confirmed claim
+ * in its own words, so replacing it with the bare canonical fragment
+ * would garble it. Recorded as unchanged, with no undo entry: the
+ * before and after are the stored excerpt, and revert only touches
+ * "rewritten" edits.
+ */
+function unchangedEdit(location: ConflictLocation, reason: string): ConflictEditRecord {
+  return {
+    location: location.location,
+    source: location.source,
+    before: location.excerpt,
+    after: location.excerpt,
+    status: "unchanged",
+    reason,
+    ref: location.ref
+  };
+}
+
 function failedEdit(location: ConflictLocation, reason: string): ConflictEditRecord {
   return {
     location: location.location,
@@ -293,7 +371,8 @@ async function rewriteIdentityLocation(
   location: ConflictLocation,
   confirmedValue: string,
   deps: ResolvedDeps,
-  claim?: string
+  claim?: string,
+  clusterAgrees?: boolean
 ): Promise<ConflictEditRecord[]> {
   const read = await deps.readKnowledge(businessId);
   const sections = read.sections;
@@ -304,6 +383,18 @@ async function rewriteIdentityLocation(
     const already = sections.find((section) => section.content.includes(confirmedValue));
     if (already) return [alreadyConfirmedEdit(location, already.content)];
     return [failedEdit(location, "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged.")];
+  }
+  // Round 8 (lmSG): the cluster already agrees, and a target section
+  // proves the live text still carries the excerpt, so this spot states
+  // the confirmed value in its own words. Leave it alone; a moved spot
+  // has no target and fails above instead of being marked unchanged.
+  if (clusterAgrees) {
+    return [
+      unchangedEdit(
+        location,
+        "This spot already agrees with the confirmed value, so there was nothing to rewrite."
+      )
+    ];
   }
   // Plan every section first: a stale copy that survives the rewrite
   // (a spelling the finder cannot match) fails the whole location
@@ -360,7 +451,8 @@ async function rewriteDocLocation(
   confirmedValue: string,
   field: "soul_md" | "memory_md",
   deps: ResolvedDeps,
-  claim?: string
+  claim?: string,
+  clusterAgrees?: boolean
 ): Promise<ConflictEditRecord[]> {
   const config = await deps.readConfig(businessId);
   const doc = config?.[field] ?? "";
@@ -374,6 +466,18 @@ async function rewriteDocLocation(
       return [alreadyConfirmedEdit(location, sectionBody(already))];
     }
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
+  }
+  // Round 8 (lmSG): the cluster already agrees, and a target section
+  // proves the live text still carries the excerpt, so this spot states
+  // the confirmed value in its own words. Leave it alone; a moved spot
+  // has no target and fails above instead of being marked unchanged.
+  if (clusterAgrees) {
+    return [
+      unchangedEdit(
+        location,
+        "This spot already agrees with the confirmed value, so there was nothing to rewrite."
+      )
+    ];
   }
   // Same splice the identity editor uses: one section's body swapped, the
   // heading and every other section preserved verbatim. Every touched
@@ -416,7 +520,8 @@ async function rewriteFlowLocation(
   confirmedValue: string,
   actor: string,
   deps: ResolvedDeps,
-  claim?: string
+  claim?: string,
+  clusterAgrees?: boolean
 ): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
@@ -445,6 +550,19 @@ async function rewriteFlowLocation(
       return [alreadyConfirmedEdit(location, before)];
     }
     return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
+  }
+  // Round 8 (lmSG): the cluster already agrees, and a stale spelling
+  // proves the live step still carries the excerpt, so this spot states
+  // the confirmed value in its own words. Leave it alone; a deleted
+  // automation skips above, and a moved step fails above, instead of
+  // being marked unchanged.
+  if (clusterAgrees) {
+    return [
+      unchangedEdit(
+        location,
+        "This spot already agrees with the confirmed value, so there was nothing to rewrite."
+      )
+    ];
   }
   const after = replaceStaleSpellings(before, location, confirmedValue, claim);
   if (hasStaleSpelling(after, location, confirmedValue, claim)) {
@@ -562,18 +680,23 @@ async function rewriteLocation(
   confirmedValue: string,
   actor: string,
   deps: ResolvedDeps,
-  claim?: string
+  claim?: string,
+  clusterAgrees?: boolean
 ): Promise<ConflictEditRecord[]> {
   switch (location.ref.kind) {
     case "identity":
-      return rewriteIdentityLocation(businessId, location, confirmedValue, deps, claim);
+      return rewriteIdentityLocation(businessId, location, confirmedValue, deps, claim, clusterAgrees);
     case "soul":
-      return rewriteDocLocation(businessId, location, confirmedValue, "soul_md", deps, claim);
+      return rewriteDocLocation(businessId, location, confirmedValue, "soul_md", deps, claim, clusterAgrees);
     case "memory":
-      return rewriteDocLocation(businessId, location, confirmedValue, "memory_md", deps, claim);
+      return rewriteDocLocation(businessId, location, confirmedValue, "memory_md", deps, claim, clusterAgrees);
     case "flow":
-      return rewriteFlowLocation(businessId, location, confirmedValue, actor, deps, claim);
+      return rewriteFlowLocation(businessId, location, confirmedValue, actor, deps, claim, clusterAgrees);
     case "memory_fact":
+      // No cluster skip here: the memory-fact path reads the live fact
+      // from the graph, so a stale stored cluster must not mask a fact
+      // that still needs rewriting. It records unchanged itself when
+      // the fact already holds the confirmed value.
       return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps);
     case "outbound":
       return [
@@ -682,7 +805,18 @@ export async function resolveConflict(
         confirmedValue,
         actor,
         resolved,
-        isPolicy ? value.displayValue : undefined
+        isPolicy ? value.displayValue : undefined,
+        // Round 8 (lmSG): a location whose cluster already agrees with
+        // the confirmed value is left alone and recorded unchanged,
+        // never rewritten to the bare canonical fragment. Memory facts
+        // ignore this flag in rewriteLocation: their live value is read
+        // from the graph. The flag is only consulted once the live text
+        // proves the excerpt is still there, so a moved spot still fails.
+        // A money spelling and a restatement are never skipped: the money
+        // path normalizes the spelling, and a restatement must fail on
+        // the stale copy it leaves behind.
+        clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
+          agreedLocationMayBeSkipped(location, confirmedValue, isPolicy)
       ))
     );
   }

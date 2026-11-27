@@ -667,6 +667,186 @@ describe("knowledge-contradiction resolve", () => {
     expect(identityEdit?.after).toBe("no refunds");
   });
 
+  it("leaves a policy sentence that already states the confirmed claim alone, and records it unchanged", async () => {
+    // Round 8 (lmSG): confirming "full refund within 30 days" must not
+    // replace the identity sentence that already states it in its own
+    // words ("We offer a full refund within 30 days.") with the bare
+    // canonical fragment. The agreeing location is recorded unchanged;
+    // only the soul sentence stating the stale claim is rewritten.
+    const conflict = policyRefundConflict("We offer a full refund within 30 days.", true);
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Policies\nWe offer a full refund within 30 days.";
+    harness.state.soulDoc = "Our policy is no refunds.";
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "full refund within 30 days",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    // The agreeing sentence survives byte-for-byte: no identity rewrite.
+    expect(harness.state.identityDoc).toBe("## Policies\nWe offer a full refund within 30 days.");
+    expect(harness.deps.updateKnowledge).not.toHaveBeenCalled();
+    // The stale soul sentence is rewritten to the confirmed claim.
+    expect(harness.state.soulDoc).toBe("Our policy is full refund within 30 days.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("unchanged");
+    expect(identityEdit?.before).toBe("We offer a full refund within 30 days.");
+    expect(identityEdit?.after).toBe("We offer a full refund within 30 days.");
+    expect(identityEdit?.reason).toContain("already agrees");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a soul sentence that already states the confirmed claim alone, and records it unchanged", async () => {
+    // Round 8 (lmSG): the cluster skip applies to soul and memory docs
+    // too, not just identity: a soul sentence stating the confirmed
+    // claim in its own words is left alone, while the stale identity
+    // sentence is rewritten to the confirmed claim.
+    const conflict: KnowledgeConflictRow = {
+      id: "conflict-1",
+      business_id: BIZ,
+      fact_key: "policy:refund",
+      fact_label: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: [
+            {
+              source: "soul",
+              location: "soul.md",
+              excerpt: "We offer a full refund within 30 days.",
+              ref: { kind: "soul" }
+            }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: "no refunds",
+              ref: { kind: "identity" }
+            }
+          ]
+        }
+      ],
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: "2026-11-20T15:05:00Z",
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z"
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Policies\nOur policy is no refunds.";
+    harness.state.soulDoc = "Our policy is: We offer a full refund within 30 days.";
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "full refund within 30 days",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    expect(harness.state.soulDoc).toBe("Our policy is: We offer a full refund within 30 days.");
+    expect(harness.deps.patchConfig).not.toHaveBeenCalled();
+    expect(harness.state.identityDoc).toBe("## Policies\nOur policy is full refund within 30 days.");
+    const soulEdit = result.edits.find((edit) => edit.ref.kind === "soul");
+    expect(soulEdit?.status).toBe("unchanged");
+    expect(soulEdit?.before).toBe("We offer a full refund within 30 days.");
+    expect(soulEdit?.reason).toContain("already agrees");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a flow step that already states the confirmed claim alone, and records it unchanged", async () => {
+    // Round 8 (lmSG): the cluster skip applies to flow steps too: a
+    // step stating the confirmed claim in its own words is left alone
+    // (no versioned save), while the stale identity sentence is
+    // rewritten to the confirmed claim.
+    const conflict: KnowledgeConflictRow = {
+      id: "conflict-1",
+      business_id: BIZ,
+      fact_key: "policy:refund",
+      fact_label: "refund policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: "full refund within 30 days",
+          displayValues: ["full refund within 30 days"],
+          normalized: "full refund within 30 days",
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "We offer a full refund within 30 days.",
+              ref: {
+                kind: "flow",
+                flowId: FLOW_ID,
+                flowName: "KYP Leads",
+                stepId: "send_sms",
+                field: "body"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "no refunds",
+          displayValues: ["no refunds"],
+          normalized: "no refunds",
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: "no refunds",
+              ref: { kind: "identity" }
+            }
+          ]
+        }
+      ],
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: "2026-11-20T15:05:00Z",
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z"
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Policies\nOur policy is no refunds.";
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
+      "We offer a full refund within 30 days.";
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "full refund within 30 days",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    const step = (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<
+      string,
+      unknown
+    >;
+    expect(step.body).toBe("We offer a full refund within 30 days.");
+    expect(harness.deps.persistFlow).not.toHaveBeenCalled();
+    expect(harness.state.identityDoc).toBe("## Policies\nOur policy is full refund within 30 days.");
+    const flowEdit = result.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("unchanged");
+    expect(flowEdit?.before).toBe("We offer a full refund within 30 days.");
+    expect(flowEdit?.reason).toContain("already agrees");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a memory fact that changed since detection", async () => {
     const factConflict: KnowledgeConflictRow = {
       ...kypConflict(),
