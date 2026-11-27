@@ -279,31 +279,54 @@ function canonicalDayQualifier(raw: string): string {
 }
 
 /**
+ * The comma, semicolon, "and", and "&" segments of one sentence, as
+ * spans relative to the sentence. A schedule like "9am-5pm weekdays
+ * and 10am-2pm Saturdays" is one sentence with two segments, each
+ * naming its own day.
+ */
+function hoursSegments(sentence: string): Array<{ start: number; end: number }> {
+  const segments: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  const separator = /[,;&]|\band\b/gi;
+  for (const match of sentence.matchAll(separator)) {
+    const index = match.index ?? 0;
+    segments.push({ start, end: index });
+    start = index + match[0].length;
+  }
+  segments.push({ start, end: sentence.length });
+  return segments;
+}
+
+/**
  * The day qualifier for one hours range, from the nearest day word in
- * the same sentence: the last one before the range, else the first one
- * after it. Null when the sentence names no day, so unqualified hours
+ * the range's own segment first: the last one before the range in
+ * that segment, else the first one after it, so a day word right
+ * after a range belongs to that range, not the next one. Only when
+ * the segment names no day does it fall back to the nearest day word
+ * in the rest of the sentence, before first and then after, so a bare
+ * later day list ("9am-5pm, Mon-Fri") still binds the range to
+ * weekdays. Null when the sentence names no day, so unqualified hours
  * keep the bare "hours" key. Weekday hours and Saturday hours are
  * different facts, never a conflict with each other.
  */
 function hoursDayQualifier(text: string, start: number, end: number): string | null {
-  const sentenceStart =
-    Math.max(
-      text.lastIndexOf(".", start),
-      text.lastIndexOf("\n", start),
-      text.lastIndexOf("!", start),
-      text.lastIndexOf("?", start)
-    ) + 1;
-  const afterCandidates = [
-    text.indexOf(".", end),
-    text.indexOf("\n", end),
-    text.indexOf("!", end),
-    text.indexOf("?", end)
-  ].filter((i) => i !== -1);
-  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
-  const beforeMatches = [...text.slice(sentenceStart, start).matchAll(DAY_WORD_RE)];
+  const span = sentenceSpan(text, start, end);
+  const sentence = text.slice(span.start, span.end);
+  const rangeStart = start - span.start;
+  const rangeEnd = end - span.start;
+  const segments = hoursSegments(sentence);
+  const own =
+    segments.find((segment) => rangeStart >= segment.start && rangeStart < segment.end) ??
+    (segments[segments.length - 1] as { start: number; end: number });
+  const ownBefore = [...sentence.slice(own.start, rangeStart).matchAll(DAY_WORD_RE)];
+  const lastOwnBefore = ownBefore[ownBefore.length - 1]?.[1];
+  if (lastOwnBefore) return canonicalDayQualifier(lastOwnBefore);
+  const firstOwnAfter = [...sentence.slice(rangeEnd, own.end).matchAll(DAY_WORD_RE)][0]?.[1];
+  if (firstOwnAfter) return canonicalDayQualifier(firstOwnAfter);
+  const beforeMatches = [...sentence.slice(0, rangeStart).matchAll(DAY_WORD_RE)];
   const lastBefore = beforeMatches[beforeMatches.length - 1]?.[1];
   if (lastBefore) return canonicalDayQualifier(lastBefore);
-  const firstAfter = [...text.slice(end, sentenceEnd).matchAll(DAY_WORD_RE)][0]?.[1];
+  const firstAfter = [...sentence.slice(rangeEnd).matchAll(DAY_WORD_RE)][0]?.[1];
   if (firstAfter) return canonicalDayQualifier(firstAfter);
   return null;
 }

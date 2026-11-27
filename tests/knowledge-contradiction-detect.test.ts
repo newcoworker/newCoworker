@@ -252,6 +252,18 @@ describe("knowledge-contradiction detect", () => {
     expect(conflicts).toHaveLength(0);
   });
 
+  it("does not raise a false weekday conflict when one sentence states weekday and Saturday hours", () => {
+    // Round 14 (spYl): the Saturday range in the first sentence was
+    // keyed hours:weekday, so it conflicted with the weekday hours
+    // in the second source. Each range keys to its own day, so the
+    // weekday hours agree and the Saturday hours are stated once.
+    const conflicts = detectConflicts([
+      source("We are open 9am-5pm weekdays and 10am-2pm Saturdays."),
+      source("Weekday hours are 9am-5pm.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
   it("still flags hours that share a day qualifier", () => {
     const weekday = detectConflicts([
       source("Open 9am-5pm weekdays."),

@@ -346,6 +346,27 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("Weekends 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
     expect(extractFacts(input("Open 9am-5pm"))[0]?.factKey).toBe("hours");
   });
+  it("binds each hours range to the day in its own segment, not a day from another segment", () => {
+    // Round 14 (spYl): hoursDayQualifier took the last day word
+    // before a range anywhere in the sentence, so the Saturday range
+    // inherited the weekday from the range before it and raised a
+    // false weekday conflict.
+    const andFacts = extractFacts(input("We are open 9am-5pm weekdays and 10am-2pm Saturdays."));
+    expect(andFacts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:saturday"]);
+    expect(andFacts.map((fact) => fact.normalized)).toEqual(["540-1020", "600-840"]);
+    const commaFacts = extractFacts(input("Open 9am-5pm weekdays, 10am-2pm Saturdays."));
+    expect(commaFacts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:saturday"]);
+    expect(commaFacts.map((fact) => fact.normalized)).toEqual(["540-1020", "600-840"]);
+  });
+
+  it("still binds a day before the range when it sits in the same segment", () => {
+    // Round 14 (spYl): "Saturdays 10am-2pm, weekdays 9am-5pm" keys
+    // each range to the day before it in its own segment.
+    const facts = extractFacts(input("Saturdays 10am-2pm, weekdays 9am-5pm."));
+    expect(facts.map((fact) => fact.factKey)).toEqual(["hours:saturday", "hours:weekday"]);
+    expect(facts.map((fact) => fact.normalized)).toEqual(["600-840", "540-1020"]);
+  });
+
   it("extracts hours with minutes and a to separator", () => {
     const facts = extractFacts(input("Open 9:30 AM to 6:00 PM."));
     expect(facts).toHaveLength(1);
