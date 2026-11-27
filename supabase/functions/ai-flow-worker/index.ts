@@ -115,7 +115,6 @@ import {
   type OwnerNotifyFallbackResult
 } from "../_shared/owner_notify_fallback.ts";
 import {
-  inboundSmsBody,
   telnyxSendSms,
   telnyxSendGroupMms
 } from "../_shared/telnyx_sms_compliance.ts";
@@ -317,11 +316,11 @@ import {
 import {
   cadenceGreetingName,
   cadenceIdempotencySuffix,
-  classifyCadenceReply,
   continueAfterCadenceSend,
   decideFollowUp,
   defaultFirstWeekCadence,
   followUpHumanReplied,
+  followUpLatestReplyNotInterested,
   isNurtureCadence,
   nurtureEnteredOnSend,
   nurturePauseDays,
@@ -333,7 +332,6 @@ import {
   readResponsePauseTrigger,
   responsePauseStartedAtMs,
   responsePauseUntilMs,
-  topReplyText,
   usableEmail,
   usablePhone,
   writeCadenceState,
@@ -343,7 +341,6 @@ import {
   type FoundHumanReply,
   type LeadFollowUpCadence
 } from "../_shared/follow_up_cadence.ts";
-import { edgeIsVpsReadMode, edgeReadMovedRows } from "../_shared/residency.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
   isContactDoNotContact
@@ -4562,86 +4559,6 @@ async function readNurtureContact(
     }
   }
   return { tags, owner: owners[0] ?? "", owners, neverAutoFollowUp, marketingUnsubscribed };
-}
-
-/**
- * The latest inbound reply since the anchor, SMS or email, read as an
- * explicit not-interested. Only the latest reply counts: a refusal followed
- * by a re-engagement is not a refusal anymore. The SMS body is unwrapped
- * the same way the contact timeline does (payload.data.payload), and the
- * email body is the log preview (first ~500 chars, enough to classify).
- * Throws on a read failure so the run retries instead of texting someone
- * who already said no.
- */
-async function followUpLatestReplyNotInterested(
-  supabase: Supabase,
-  businessId: string,
-  dial: string | null,
-  email: string,
-  anchorMs: number
-): Promise<boolean> {
-  const sinceIso = new Date(anchorMs).toISOString();
-  if (dial) {
-    const { data, error } = await supabase
-      .from("sms_inbound_jobs")
-      .select("payload, created_at")
-      .eq("business_id", businessId)
-      .eq("customer_e164", dial)
-      .gt("created_at", sinceIso)
-      .order("created_at", { ascending: false })
-      .limit(1);
-    if (error) throw new Error(`follow-up reply text lookup: ${error.message}`);
-    const row = ((data ?? []) as Array<{ payload?: unknown }>)[0];
-    const envelope = row?.payload as { data?: { payload?: Record<string, unknown> } } | null;
-    const inner = envelope?.data?.payload ?? (row?.payload as Record<string, unknown> | undefined);
-    if (inner && classifyCadenceReply(inboundSmsBody(inner)) === "not_interested") {
-      return true;
-    }
-  }
-  if (email) {
-    const body = await followUpLatestInboundEmailPreview(supabase, businessId, email, sinceIso);
-    // The preview quotes our own footer ("You can unsubscribe here"), so
-    // classify only what the lead typed above the quoted history.
-    if (body && classifyCadenceReply(topReplyText(body)) === "not_interested") return true;
-  }
-  return false;
-}
-
-/** Latest inbound email body preview since an instant, "" when none. */
-async function followUpLatestInboundEmailPreview(
-  supabase: Supabase,
-  businessId: string,
-  email: string,
-  sinceIso: string
-): Promise<string> {
-  // Same residency split as the reply check: email_log lives on the box
-  // for a vps tenant, and a box failure throws so the run retries.
-  if (await edgeIsVpsReadMode(supabase, businessId)) {
-    const rows = await edgeReadMovedRows<{ body_preview: string | null }>(supabase, businessId, {
-      table: "email_log",
-      columns: ["body_preview"],
-      filters: [
-        { column: "business_id", op: "eq", value: businessId },
-        { column: "direction", op: "eq", value: "inbound" },
-        { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
-        { column: "created_at", op: "gt", value: sinceIso }
-      ],
-      order: [{ column: "created_at", ascending: false }],
-      limit: 1
-    });
-    return rows[0]?.body_preview ?? "";
-  }
-  const { data, error } = await supabase
-    .from("email_log")
-    .select("body_preview")
-    .eq("business_id", businessId)
-    .eq("direction", "inbound")
-    .ilike("from_email", emailIlikePattern(email))
-    .gt("created_at", sinceIso)
-    .order("created_at", { ascending: false })
-    .limit(1);
-  if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
-  return ((data ?? []) as Array<{ body_preview?: string | null }>)[0]?.body_preview ?? "";
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */

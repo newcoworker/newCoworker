@@ -24,6 +24,7 @@ import {
   defaultFirstWeekCadence,
   emptyCadenceState,
   followUpHumanReplied,
+  followUpLatestReplyNotInterested,
   NURTURE_DEFAULT_PAUSE_DAYS,
   pauseOnResponseDays,
   readCadenceState,
@@ -894,6 +895,22 @@ function emailRow(id: string, createdAtMs: number, from = REPLY_EMAIL) {
   };
 }
 
+/** An SMS row carrying a Telnyx webhook envelope for the reply text. */
+function smsPayloadRow(id: string, createdAtMs: number, text: string) {
+  return {
+    id,
+    business_id: REPLY_BIZ,
+    customer_e164: REPLY_PHONE,
+    created_at: new Date(createdAtMs).toISOString(),
+    payload: { data: { payload: { text } } }
+  };
+}
+
+/** An email row carrying the body preview the classifier reads. */
+function emailPreviewRow(id: string, createdAtMs: number, bodyPreview: string | null) {
+  return { ...emailRow(id, createdAtMs), body_preview: bodyPreview };
+}
+
 function replyDb(
   sms: FakeReplyRow[] = [],
   email: FakeReplyRow[] = [],
@@ -1358,6 +1375,138 @@ describe("nurture pause: the opening reply does not count again after the pause"
     expect(
       await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
     ).toEqual({ channel: "sms", id: "sms-opening", createdAtMs: openingReplyAt });
+  });
+});
+
+describe("latest reply classification: only the newer reply counts", () => {
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const hour = 60 * 60_000;
+  const check = (db: unknown, dial: string | null = REPLY_PHONE, email = REPLY_EMAIL) =>
+    followUpLatestReplyNotInterested(
+      db as never,
+      REPLY_BIZ,
+      dial,
+      email,
+      anchor
+    );
+
+  it("a refusal by text followed by re-engaging by email is not a refusal", async () => {
+    // Round 18, item 5: only the newer reply classifies. The older text
+    // refusal must not end the series once the lead re-engages by email.
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a re-engagement by text followed by a refusal by email is a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by text alone is a refusal", async () => {
+    const { db } = replyDb([
+      smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")
+    ]);
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by email alone is a refusal", async () => {
+    const { db } = replyDb(
+      [],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a warm reply alone is not a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Yes, Tuesday works for me.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("no replies is not a refusal", async () => {
+    const { db } = replyDb([]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("on a tie the SMS wins", async () => {
+    const refusalSms = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(refusalSms.db)).toBe(true);
+    const refusalEmail = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(refusalEmail.db)).toBe(false);
+  });
+
+  it("skips the SMS lookup with no dial, and the email lookup with no email", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db, null)).toBe(true);
+    expect(await check(db, REPLY_PHONE, "")).toBe(true);
+  });
+
+  it("a reply row with no payload does not count", async () => {
+    const { db } = replyDb(
+      [smsRow("sms-nopayload", anchor + hour)],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("an email preview of null reads as no reply", async () => {
+    const { db } = replyDb([], [emailPreviewRow("email-null", anchor + hour, null)]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a null page reads as no reply", async () => {
+    const smsNull = replyDb([], [], { sms_inbound_jobs: { data: null } });
+    expect(await check(smsNull.db)).toBe(false);
+    const emailNull = replyDb([], [], { email_log: { data: null } });
+    expect(await check(emailNull.db)).toBe(false);
+  });
+
+  it("a lookup error throws so the run retries instead of texting", async () => {
+    const smsDown = replyDb([], [], { sms_inbound_jobs: { error: { message: "sms down" } } });
+    await expect(check(smsDown.db)).rejects.toThrow("follow-up reply text lookup: sms down");
+    const emailDown = replyDb([], [], { email_log: { error: { message: "email down" } } });
+    await expect(check(emailDown.db)).rejects.toThrow("follow-up email reply lookup: email down");
+  });
+
+  it("a vps tenant reads the latest email from their box, not the central table", async () => {
+    const { db } = vpsReplyDb();
+    try {
+      const refusal = stubGateway([
+        {
+          id: "email-vps-refusal",
+          created_at: new Date(anchor + hour).toISOString(),
+          body_preview: "Please unsubscribe me."
+        }
+      ]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(true);
+      expect(refusal.fetchMock).toHaveBeenCalledTimes(1);
+      const empty = stubGateway([]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(false);
+      expect(empty.fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

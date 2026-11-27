@@ -24,6 +24,7 @@ import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
 import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
 import { emailIlikePattern } from "./contact_key.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRows } from "./residency.ts";
+import { inboundSmsBody } from "./telnyx_sms_compliance.ts";
 
 export const FIRST_WEEK_DELAYS = [180, 1440, 2880, 4320, 5760, 7200, 8640, 10080] as const;
 
@@ -454,6 +455,108 @@ export async function followUpHumanReplied(
     }
   }
   return null;
+}
+
+/**
+ * The latest inbound reply since the anchor, SMS or email, read as an
+ * explicit not-interested. Only the newer reply counts: a refusal followed
+ * by a re-engagement is not a refusal anymore, and a re-engagement followed
+ * by a refusal still is. The two channels are compared by created_at; on a
+ * tie the SMS wins. The SMS body is unwrapped the same way the contact
+ * timeline does (payload.data.payload), and the email body is the log
+ * preview (first ~500 chars, enough to classify). Throws on a read failure
+ * so the run retries instead of texting someone who already said no.
+ */
+export async function followUpLatestReplyNotInterested(
+  supabase: AnyClient,
+  businessId: string,
+  dial: string | null,
+  email: string,
+  anchorMs: number
+): Promise<boolean> {
+  const sinceIso = new Date(anchorMs).toISOString();
+  let sms: { text: string; createdAtMs: number } | null = null;
+  if (dial) {
+    const { data, error } = await supabase
+      .from("sms_inbound_jobs")
+      .select("payload,created_at")
+      .eq("business_id", businessId)
+      .eq("customer_e164", dial)
+      .gt("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(`follow-up reply text lookup: ${error.message}`);
+    const row = ((data ?? []) as Array<{ payload?: unknown; created_at?: unknown }>)[0];
+    const envelope = row?.payload as { data?: { payload?: Record<string, unknown> } } | null;
+    const inner = envelope?.data?.payload ?? (row?.payload as Record<string, unknown> | undefined);
+    if (inner) {
+      sms = { text: inboundSmsBody(inner), createdAtMs: replyCreatedAtMs(row?.created_at) };
+    }
+  }
+  let emailReply: { text: string; createdAtMs: number } | null = null;
+  if (email) {
+    const preview = await followUpLatestInboundEmailPreview(supabase, businessId, email, sinceIso);
+    // The preview quotes our own footer ("You can unsubscribe here"), so
+    // classify only what the lead typed above the quoted history.
+    if (preview.body) {
+      emailReply = { text: topReplyText(preview.body), createdAtMs: preview.createdAtMs };
+    }
+  }
+  // Only the newer reply classifies; on a tie the SMS wins.
+  const latest =
+    sms && emailReply
+      ? sms.createdAtMs >= emailReply.createdAtMs
+        ? sms
+        : emailReply
+      : sms ?? emailReply;
+  if (!latest) return false;
+  return classifyCadenceReply(latest.text) === "not_interested";
+}
+
+/**
+ * Latest inbound email body preview since an instant, plus its created_at:
+ * "" and 0 when none. Same residency split as the reply check: email_log
+ * lives on the box for a vps tenant, and a box failure throws so the run
+ * retries.
+ */
+export async function followUpLatestInboundEmailPreview(
+  supabase: AnyClient,
+  businessId: string,
+  email: string,
+  sinceIso: string
+): Promise<{ body: string; createdAtMs: number }> {
+  if (await edgeIsVpsReadMode(supabase, businessId)) {
+    const rows = await edgeReadMovedRows<{ body_preview: string | null; created_at?: string }>(
+      supabase,
+      businessId,
+      {
+        table: "email_log",
+        columns: ["body_preview", "created_at"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "inbound" },
+          { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
+          { column: "created_at", op: "gt", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: 1
+      }
+    );
+    const row = rows[0];
+    return { body: row?.body_preview ?? "", createdAtMs: replyCreatedAtMs(row?.created_at) };
+  }
+  const { data, error } = await supabase
+    .from("email_log")
+    .select("body_preview,created_at")
+    .eq("business_id", businessId)
+    .eq("direction", "inbound")
+    .ilike("from_email", emailIlikePattern(email))
+    .gt("created_at", sinceIso)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
+  const row = ((data ?? []) as Array<{ body_preview?: string | null; created_at?: unknown }>)[0];
+  return { body: row?.body_preview ?? "", createdAtMs: replyCreatedAtMs(row?.created_at) };
 }
 
 /**

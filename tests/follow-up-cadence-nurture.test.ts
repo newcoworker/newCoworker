@@ -1812,21 +1812,29 @@ describe("topReplyText for nurture email previews", () => {
   });
 });
 
-describe("email preview wiring in ai-flow-worker", () => {
+describe("email preview wiring in follow_up_cadence", () => {
   it("pins topReplyText around the email preview before classifying", async () => {
     // followUpLatestReplyNotInterested reads the latest inbound email as a
     // ~500-char preview that quotes our own unsubscribe footer, so it must
     // classify only what the lead typed above the quoted history. A warm
     // reply quoting the footer must not end the series, and an opt-out
-    // written above it still must.
+    // written above it still must. The function moved from the worker to
+    // the shared cadence module in round 18, item 5, when it learned to
+    // compare the two channels by created_at and classify only the newer.
     const fs = await import("node:fs/promises");
-    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
-    const start = src.indexOf("async function followUpLatestReplyNotInterested(");
+    const src = await fs.readFile(
+      "supabase/functions/_shared/follow_up_cadence.ts",
+      "utf8"
+    );
+    const start = src.indexOf("export async function followUpLatestReplyNotInterested(");
     expect(start).toBeGreaterThan(-1);
-    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
-    expect(body).toContain("classifyCadenceReply(topReplyText(body))");
+    const body = src.slice(start, src.indexOf("\nexport async function ", start + 10));
+    expect(body).toContain("topReplyText(preview.body)");
     // The SMS branch has no quoted footer to strip.
-    expect(body).toContain("classifyCadenceReply(inboundSmsBody(inner))");
+    expect(body).toContain("inboundSmsBody(inner)");
+    // Only the newer reply classifies; on a tie the SMS wins.
+    expect(body).toContain("sms.createdAtMs >= emailReply.createdAtMs");
+    expect(body).toContain("classifyCadenceReply(latest.text)");
   });
 });
 
