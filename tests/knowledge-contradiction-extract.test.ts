@@ -726,6 +726,30 @@ describe("knowledge-contradiction extract", () => {
     ).toEqual(["hours:sunday"]);
   });
 
+  it("does not let one amenity sentence make another amenity main hours", () => {
+    // Round 25 (item 1): the source-level check only counts an
+    // unlabeled range as main hours. Two amenity-only sentences
+    // state no main hours anywhere, so neither range is secondary
+    // and both still emit.
+    expect(extractFacts(input("Gym 5am-11pm. Spa 9am-5pm.")).map((f) => f.factKey)).toEqual([
+      "hours",
+      "hours"
+    ]);
+    expect(extractFacts(input("Gym 5am-11pm. Spa 9am-5pm.")).map((f) => f.normalized)).toEqual([
+      "300-1380",
+      "540-1020"
+    ]);
+  });
+
+  it("counts all-day hours in another sentence as main hours", () => {
+    // Round 25 (item 1): "Front desk 24 hours" states main hours
+    // for the whole source, so the gym range in the next sentence
+    // is secondary and skipped, and the source emits no hours fact.
+    expect(extractFacts(input("Front desk 24 hours. Gym 5am-11pm.")).map((f) => f.factKey)).toEqual(
+      []
+    );
+  });
+
   it("treats a pipe as a segment separator", () => {
     // Round 20 (item 4): "Mon: 9am-5pm | Tue: 9am-5pm |
     // Sat: 10am-2pm" must never emit monday+tuesday+saturday: each

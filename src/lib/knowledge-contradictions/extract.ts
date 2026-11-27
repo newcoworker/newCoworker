@@ -522,6 +522,62 @@ function hasOtherMainHours(
 }
 
 /**
+ * The sentence spans of `text`, split on the same terminators
+ * sentenceSpan uses: a period, newline, exclamation, or question
+ * mark. A span excludes its terminator, and a trailing span without
+ * one runs to the end of the text.
+ */
+function sentenceSpans(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i] as string;
+    if (char === "." || char === "\n" || char === "!" || char === "?") {
+      spans.push({ start, end: i });
+      start = i + 1;
+    }
+  }
+  if (start < text.length) spans.push({ start, end: text.length });
+  return spans;
+}
+
+/**
+ * Whether the source states main hours in a sentence other than
+ * the range's own: an hours range in another sentence whose segment
+ * names no non-day label ("Open 9am-5pm", "Mon-Fri 9am-5pm"), or
+ * another sentence with an all-day segment ("Front desk 24
+ * hours"). A range in another sentence naming an amenity is that
+ * amenity's hours, not the main business hours, so two amenity-only
+ * sentences do not make each other main hours. The sentence-level
+ * check owns ranges in the range's own sentence, so this skips it.
+ */
+function hasMainHoursInOtherSentence(
+  text: string,
+  ownSpan: { start: number; end: number }
+): boolean {
+  for (const span of sentenceSpans(text)) {
+    if (span.start === ownSpan.start && span.end === ownSpan.end) continue;
+    const sentence = text.slice(span.start, span.end);
+    const segments = sentenceSegments(sentence);
+    for (const match of sentence.matchAll(HOURS_RE)) {
+      /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+      const matchStart = match.index ?? 0;
+      const segIndex = segments.findIndex(
+        (candidate) => matchStart >= candidate.start && matchStart < candidate.end
+      );
+      const segment = segments[segIndex] as { start: number; end: number };
+      const segText = sentence.slice(segment.start, segment.end);
+      if (NON_DAY_LABEL_RE.test(segText)) continue;
+      return true;
+    }
+    for (const segment of segments) {
+      if (/\b24\s*hours?\b/i.test(sentence.slice(segment.start, segment.end))) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Whether a non-day label in `segText` qualifies the range at
  * [segRangeStart, segRangeEnd): a label before the range names
  * what the range states ("holidays 9am-5pm" is holiday hours),
@@ -714,13 +770,19 @@ function bindRangeDays(
   // Round 23 (item 2): an amenity label qualifies only when the
   // sentence also states the main business hours. Round 23
   // (item 3): a leading label applies only to the next range.
+  // Round 25 (item 1, lupe 688N3h): the amenity main-hours check is
+  // source level, not sentence level, so main hours stated in
+  // another sentence still make this range secondary.
+  const otherMainHours =
+    hasOtherMainHours(sentence, segments, ownIndex, rangeStart, rangeEnd) ||
+    hasMainHoursInOtherSentence(text, span);
   if (
     nonDayLabelQualifiesRange(
       segText,
       segRangeStart,
       segRangeEnd,
       nextRangeStart,
-      hasOtherMainHours(sentence, segments, ownIndex, rangeStart, rangeEnd)
+      otherMainHours
     )
   ) {
     return {
