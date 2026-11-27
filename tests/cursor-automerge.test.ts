@@ -143,7 +143,19 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
 fi
 
 if [ "\$endpoint" = "graphql" ]; then
-  apply_jq "\$(cat "$STUB_DIR/graphql.json")"
+  # With --paginate, gh prints one JSON object per page and applies --jq
+  # to each page in turn. The stub mirrors that when graphql-pages.json
+  # lists the pages; otherwise it falls back to the single graphql.json.
+  if printf '%s\n' "$@" | grep -q -- "--paginate" && [ -f "$STUB_DIR/graphql-pages.json" ]; then
+    page_count=$(jq 'length' "$STUB_DIR/graphql-pages.json")
+    i=0
+    while [ "$i" -lt "$page_count" ]; do
+      apply_jq "$(jq -c ".[$i]" "$STUB_DIR/graphql-pages.json")"
+      i=$((i + 1))
+    done
+  else
+    apply_jq "\$(cat "$STUB_DIR/graphql.json")"
+  fi
   exit 0
 fi
 
@@ -1535,6 +1547,47 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.merges).toMatch(/pr merge 85 /);
+  });
+
+  // A check run that never started has no started_at, so sorting by
+  // started_at puts it last even when it was created first: a
+  // never-started cancelled lupe run must not beat a later lupe
+  // SUCCESS. The collapse keeps the highest check-run id per name,
+  // and ids grow with creation, so the later success wins.
+  it("a never-started cancelled check does not beat a later success", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 87);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success", id: 1, started_at: "2026-11-23T23:00:00Z" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success", id: 2, started_at: "2026-11-23T23:00:00Z" },
+        { name: "lupe", status: "completed", conclusion: "cancelled", id: 10, started_at: null },
+        { name: "lupe", status: "completed", conclusion: "success", id: 20, started_at: "2026-11-23T23:05:00Z" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 87 /);
+  });
+
+  // The unresolved-thread count must page through all review threads,
+  // the way e2e-gate.sh does: an unresolved thread past the first 100
+  // must still hold the gate.
+  it("counts an unresolved thread past the first 100 review threads", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 88);
+    const page1 = {
+      data: { repository: { pullRequest: { reviewThreads: { nodes: Array.from({ length: 100 }, () => ({ isResolved: true })) } } } }
+    };
+    const page2 = {
+      data: { repository: { pullRequest: { reviewThreads: { nodes: [{ isResolved: false }] } } } }
+    };
+    writeJson(sb, "graphql.json", page1);
+    writeJson(sb, "graphql-pages.json", [page1, page2]);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/1 unresolved review thread/);
+    expect(res.merges).toBe("");
   });
 
   // The lupe sticky read paginates: a sticky at comment 31 or later must
