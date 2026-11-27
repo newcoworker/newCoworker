@@ -871,7 +871,7 @@ function bindRangeDays(
     ownIndex,
     normalizeHoursRange(sentence.slice(rangeStart, rangeEnd))
   );
-  const laterDays = segmentLaterDays(segments, sentence, ownIndex);
+  const laterDays = segmentLaterDays(segments, sentence, ownIndex, earlierDays.size > 0);
   if (earlierDays.size > 0 && laterDays.size > 0) {
     return setsEqual(earlierDays, laterDays)
       ? {
@@ -1051,19 +1051,30 @@ function isBareDayList(segment: string): boolean {
  * day-less part before it. Day-less segments name nothing and do not
  * end the run. Only a bare list of days binds: a later segment
  * stating its own hours, or closing or excepting a day, names a day
- * without binding the day-less part before it.
+ * without binding the day-less part before it. Round 25 (item 3):
+ * a segment stating its own hours ends the walk, so a bare list
+ * after it belongs to that segment, not to the range before it. When
+ * the range already has days from the earlier side, a bare list the
+ * next range owns is that range's, not this one's; without earlier
+ * days the range takes the list whole.
  */
 function segmentLaterDays(
   segments: Array<{ start: number; end: number }>,
   sentence: string,
-  segmentIndex: number
+  segmentIndex: number,
+  hasEarlierDays: boolean
 ): Set<string> {
   const days = new Set<string>();
   for (let j = segmentIndex + 1; j < segments.length; j++) {
     const segment = segments[j] as { start: number; end: number };
     if (endsCommaRun(sentence[segment.start - 1])) break;
-    if (!isBareDayList(sentence.slice(segment.start, segment.end))) continue;
-    for (const day of daySetIn(sentence.slice(segment.start, segment.end))) {
+    const text = sentence.slice(segment.start, segment.end);
+    if (!isBareDayList(text)) {
+      if (dayQualifiersIn(text).size > 0 || [...text.matchAll(HOURS_RE)].length > 0) break;
+      continue;
+    }
+    if (hasEarlierDays && runOwnedByNextRange(segments, sentence, j, 1)) break;
+    for (const day of daySetIn(text)) {
       days.add(day);
     }
   }
@@ -1079,7 +1090,11 @@ function segmentLaterDays(
  * states general hours, not the range's days, and jumping past the
  * mismatching segment to an earlier one would be guessing. A
  * segment stating no hours, or only this range's value, binds as
- * before. Empty when no earlier segment binds.
+ * before. Round 25 (item 3): when the nearest day-naming segment is
+ * a bare day list, the list continues across its comma run, so the
+ * whole list binds: "Mon, Tue 9am-5pm, Wed, Thu, 10am-2pm" gives
+ * Wednesday plus Thursday to the second range, not Thursday alone.
+ * Empty when no earlier segment binds.
  */
 function segmentEarlierDays(
   segments: Array<{ start: number; end: number }>,
@@ -1104,7 +1119,22 @@ function segmentEarlierDays(
       }
     }
     if (statesOtherValue) return new Set<string>();
-    return days;
+    if (!isBareDayList(text)) return days;
+    // Round 25 (item 3): the nearest day-naming segment is a bare
+    // list, so collect the whole list: walk back through bare lists
+    // and fillers in the same comma run, stopping at any segment
+    // stating hours, or at a comma-run boundary.
+    const collected = new Set<string>(days);
+    for (let k = i - 1; k >= 0; k--) {
+      const earlier = segments[k] as { start: number; end: number };
+      const next = segments[k + 1] as { start: number; end: number };
+      if (endsCommaRun(sentence[next.start - 1])) break;
+      const earlierText = sentence.slice(earlier.start, earlier.end);
+      if (isListFiller(earlierText)) continue;
+      if (!isBareDayList(earlierText)) break;
+      for (const day of daySetIn(earlierText)) collected.add(day);
+    }
+    return collected;
   }
   return new Set<string>();
 }
@@ -1118,7 +1148,11 @@ function segmentEarlierDays(
  * takes its days from the list after it ("Open 9am-5pm Monday,
  * Wednesday, Friday" is one list headed by Monday), while a range
  * that already names a day before its hours ("Mon 9am-5pm") is
- * settled and the list after it is free. A separator between the
+ * settled and the list after it is free. Round 25 (item 3): on the
+ * forward walk a range with a day after its hours is settled too
+ * ("9am-5pm Mon, Tue, 10am-2pm Sat" leaves Tuesday with the first
+ * range), so the run is owned only when the range has no day on
+ * either side of its hours. A separator between the
  * run and that segment does not bound the run: a day-less range in
  * the next part can still own the list ("9am-5pm | Mon-Fri, Sat
  * 10am-2pm" leaves Saturday alone), so the scan reads past it and
@@ -1147,7 +1181,21 @@ function runOwnedByNextRange(
     const nearest = direction === -1 ? ranges[ranges.length - 1] : ranges[0];
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const rangeIndex = (nearest as RegExpMatchArray).index ?? 0;
-    return daySetIn(text.slice(0, rangeIndex)).size === 0;
+    if (daySetIn(text.slice(0, rangeIndex)).size > 0) return false;
+    // Round 25 (item 3): a range with a day after its hours in its
+    // segment already has its own day, so it does not need the list
+    // before it ("9am-5pm Mon, Tue, 10am-2pm Sat" gives Monday plus
+    // Tuesday to the first range). Only the forward walk can tell:
+    // the list sits before the range, and a day after the range
+    // cannot be part of that list. The backward walk keeps the old
+    // rule: a day after the range there can head the list itself.
+    if (direction === 1) {
+      const rangeEnd = rangeIndex + (nearest as RegExpMatchArray)[0].length;
+      const nextRange = ranges[1];
+      const afterEnd = nextRange === undefined ? text.length : (nextRange.index as number);
+      if (daySetIn(text.slice(rangeEnd, afterEnd)).size > 0) return false;
+    }
+    return true;
   }
 }
 
