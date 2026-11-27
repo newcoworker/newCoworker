@@ -2026,6 +2026,50 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites only the Saturday segment when one sentence states weekday and Saturday hours joined by and", async () => {
+    // Round 15 (item 1, tS1d): detection splits "9am-5pm weekdays
+    // and 10am-2pm Saturdays" into two segments, but rewrite still
+    // used daySegments, which splits only on comma and semicolon, so
+    // both ranges sat in one segment naming both days and a Saturday
+    // confirm failed at that spot. With one shared segmenter, a
+    // Saturday confirm rewrites only 10am-2pm and leaves 9am-5pm.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:saturday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "10am-2pm",
+          displayValues: ["10am-2pm"],
+          normalized: "600-840",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "10am-2pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "9am-3pm",
+          displayValues: ["9am-3pm"],
+          normalized: "540-900",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "9am-3pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "We are open 9am-5pm weekdays and 10am-2pm Saturdays.";
+    harness.state.memoryDoc = "Open 9am-3pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "9am-3pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("We are open 9am-5pm weekdays and 9am-3pm Saturdays.");
+    expect(harness.state.memoryDoc).toBe("Open 9am-3pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("We are open 9am-5pm weekdays and 10am-2pm Saturdays.");
+    expect(identityEdit?.after).toBe("We are open 9am-5pm weekdays and 9am-3pm Saturdays.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites only the day segment across a semicolon", async () => {
     // Follow-up (lk7a, nJEx, nJ9z): same two-days-one-sentence shape,
     // joined by a semicolon instead of a comma. Only the weekday

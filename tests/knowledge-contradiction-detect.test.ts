@@ -264,6 +264,16 @@ describe("knowledge-contradiction detect", () => {
     expect(conflicts).toHaveLength(0);
   });
 
+  it("does not raise a false Saturday conflict for a day-less range before a Saturday range", () => {
+    // Round 15 (item 2): "Open 9am-5pm, Saturdays 10am-2pm." keyed
+    // both ranges hours:saturday, so one sentence raised a Saturday
+    // conflict against itself. The day-less range stays on the bare
+    // hours key, so the sentence states two different facts and no
+    // conflict.
+    const conflicts = detectConflicts([source("Open 9am-5pm, Saturdays 10am-2pm.")]);
+    expect(conflicts).toHaveLength(0);
+  });
+
   it("still flags hours that share a day qualifier", () => {
     const weekday = detectConflicts([
       source("Open 9am-5pm weekdays."),

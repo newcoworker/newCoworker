@@ -376,6 +376,38 @@ describe("knowledge-contradiction extract", () => {
     expect(facts.map((fact) => fact.factKey)).toEqual(["hours:weekday", "hours:weekday"]);
   });
 
+  it("does not let a day-less range take a day from a later segment with its own hours", () => {
+    // Round 15 (item 2): the hoursDayQualifier fallback took the
+    // first day word after the range anywhere in the sentence, so
+    // "9am-5pm" in "Open 9am-5pm, Saturdays 10am-2pm." keyed
+    // hours:saturday and conflicted with the Saturday range. A later
+    // day binds only from a bare list of days, the round 12 rule, so
+    // the day-less range stays on the bare hours key, while
+    // "9am-5pm, Mon-Fri" still binds to weekdays.
+    const facts = extractFacts(input("Open 9am-5pm, Saturdays 10am-2pm."));
+    expect(facts.map((fact) => fact.factKey)).toEqual(["hours", "hours:saturday"]);
+    expect(facts.map((fact) => fact.normalized)).toEqual(["540-1020", "600-840"]);
+    expect(extractFacts(input("Hours: 9am-5pm, Mon-Fri."))[0]?.factKey).toBe("hours:weekday");
+  });
+
+  it("keys a day range to weekday and never keys two days to one alone", () => {
+    // Round 15 (item 3): "Monday through Friday" and "Mon to Fri"
+    // are one weekday span, not two day words, so they key weekday
+    // instead of friday, before the range and after it. "Monday and
+    // Tuesday" names two days, so the range is ambiguous and stays on
+    // the bare hours key rather than keying tuesday, or monday, alone.
+    expect(extractFacts(input("Monday through Friday 9am-5pm."))[0]?.factKey).toBe(
+      "hours:weekday"
+    );
+    expect(extractFacts(input("Mon to Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
+    expect(extractFacts(input("9am-5pm Monday through Friday."))[0]?.factKey).toBe(
+      "hours:weekday"
+    );
+    expect(extractFacts(input("Monday and Tuesday 9am-5pm."))[0]?.factKey).toBe("hours");
+    expect(extractFacts(input("9am-5pm Monday and Tuesday."))[0]?.factKey).toBe("hours");
+    expect(extractFacts(input("Mon-Fri 9am-5pm."))[0]?.factKey).toBe("hours:weekday");
+  });
+
   it("extracts hours with minutes and a to separator", () => {
     const facts = extractFacts(input("Open 9:30 AM to 6:00 PM."));
     expect(facts).toHaveLength(1);
