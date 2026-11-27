@@ -578,8 +578,119 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
     ]
   },
+  // Round 21 (blocker 2): a bare day list right after a pipe and
+  // after a day-less range leaves the binding unclear (round 19
+  // gave the weekday, round 20 gave plain hours), so the sentence
+  // is dropped instead of emitting either reading.
   {
     sentence: "Open 9am-5pm | Mon-Fri",
-    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }],
+    suppressed: true
+  },
+  // Round 21 (blocker 1): the same excerpt tied to two overlapping
+  // day sets where one contains the other is a stuck shape: a
+  // confirm for the inner day fails at the wider occurrence, so
+  // the sentence emits no hours fact at all. Separate day sets
+  // with the same hours (see the row above the round 18 block)
+  // keep emitting.
+  {
+    sentence: "Weekdays 9am-5pm, Monday 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:monday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, Fri 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours:friday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "Mon-Sat 9am-5pm, Saturday 9am-5pm",
+    ranges: [
+      {
+        excerpt: "9am-5pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: false
+      },
+      { excerpt: "9am-5pm", key: "hours:saturday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "Weekends 10am-4pm, Sunday 10am-4pm",
+    ranges: [
+      { excerpt: "10am-4pm", key: "hours:weekend", ambiguous: false },
+      { excerpt: "10am-4pm", key: "hours:sunday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  // Round 21 (blocker 2): a bare day list must never merge with the
+  // next segment's day into a combined key, whether the separator
+  // is a pipe or a comma; where the day-less range leaves the
+  // binding unclear the sentence is dropped.
+  {
+    sentence: "Open 9am-5pm | Mon-Fri | Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "9am-5pm | Mon-Fri, Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri | Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 21 (blocker 3): the same rule without a pipe: a trailing
+  // bare day list must never merge with the next segment's day, so
+  // the Saturday range keys Saturday and the weekday range keeps
+  // its weekday key from the later bare list.
+  {
+    sentence: "Open 9am-5pm, Mon-Fri, Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 21 (blocker 4): a range whose own segment names a
+  // non-day qualifier (lunch, dinner, brunch, happy hour, phones,
+  // kitchen, holidays, by appointment) is skipped even when that
+  // segment also names a day, and it never becomes plain hours.
+  {
+    sentence: "Mon-Fri lunch 11am-2pm, dinner 5pm-9pm",
+    ranges: [
+      { excerpt: "11am-2pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "5pm-9pm", key: "hours", ambiguous: false, skipped: true }
+    ],
+    suppressed: true
+  },
+  {
+    sentence: "Weekdays 9am-5pm, happy hour 4pm-6pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "4pm-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, phones 8am-6pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
   }
 ];

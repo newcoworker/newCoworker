@@ -685,7 +685,10 @@ describe("knowledge-contradiction extract", () => {
     // appointment" name no day, so a range in such a segment states
     // no day's hours: only that range is skipped, and it never
     // inherits a neighbouring day. The rest of the sentence keeps
-    // its facts.
+    // its facts. Round 21 (blocker 4): the skip applies even when
+    // the segment also names a day, and it covers brunch, happy
+    // hour, phones, and kitchen too: a qualified range never
+    // becomes plain hours.
     expect(
       extractFacts(input("Mon-Fri 9am-5pm, Sat 10am-2pm, holidays 9am-5pm.")).map(
         (f) => f.factKey
@@ -698,10 +701,24 @@ describe("knowledge-contradiction extract", () => {
       "hours"
     ]);
     expect(extractFacts(input("Open 9am-5pm by appointment.")).map((f) => f.factKey)).toEqual([]);
-    // A segment naming a day and a label still binds the day.
-    expect(extractFacts(input("Saturdays lunch 11am-2pm.")).map((f) => f.factKey)).toEqual([
-      "hours:saturday"
-    ]);
+    // A segment naming a day and a label is skipped too: lunch
+    // hours are not the day's open hours.
+    expect(extractFacts(input("Saturdays lunch 11am-2pm.")).map((f) => f.factKey)).toEqual([]);
+    expect(
+      extractFacts(input("Mon-Fri lunch 11am-2pm, dinner 5pm-9pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    expect(
+      extractFacts(input("Weekdays 9am-5pm, happy hour 4pm-6pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday"]);
+    expect(
+      extractFacts(input("Mon-Fri 9am-5pm, phones 8am-6pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday"]);
+    expect(
+      extractFacts(input("Mon-Fri 9am-5pm, kitchen 11am-10pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday"]);
+    expect(
+      extractFacts(input("Sundays 9am-5pm, brunch 10am-2pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:sunday"]);
   });
 
   it("treats a pipe as a segment separator", () => {
@@ -709,13 +726,49 @@ describe("knowledge-contradiction extract", () => {
     // Sat: 10am-2pm" must never emit monday+tuesday+saturday: each
     // range binds to the day in its own pipe-separated segment. A
     // pipe ends a comma run like a semicolon, so a day after one
-    // does not bind a day-less range before it.
+    // does not bind a day-less range before it. Round 21 (blocker
+    // 2): a bare day list right after a pipe and after a day-less
+    // range leaves the binding unclear, so the sentence is dropped
+    // instead of pinning the range to plain hours.
     expect(
       extractFacts(input("Mon: 9am-5pm | Tue: 9am-5pm | Sat: 10am-2pm.")).map((f) => f.factKey)
     ).toEqual(["hours:monday", "hours:tuesday", "hours:saturday"]);
-    expect(extractFacts(input("Open 9am-5pm | Mon-Fri.")).map((f) => f.factKey)).toEqual([
-      "hours"
-    ]);
+    expect(extractFacts(input("Open 9am-5pm | Mon-Fri.")).map((f) => f.factKey)).toEqual([]);
+    expect(
+      extractFacts(input("Open 9am-5pm | Mon-Fri | Sat 10am-2pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    expect(
+      extractFacts(input("9am-5pm | Mon-Fri, Sat 10am-2pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    // A bare day list must never merge with the next segment's day
+    // into a combined key: the Saturday range keys Saturday.
+    expect(
+      extractFacts(input("Open 9am-5pm, Mon-Fri | Sat 10am-2pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday", "hours:saturday"]);
+    expect(
+      extractFacts(input("Open 9am-5pm, Mon-Fri, Sat 10am-2pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday", "hours:saturday"]);
+  });
+
+  it("drops a sentence where one excerpt binds two containing day sets", () => {
+    // Round 21 (blocker 1): when a day sits inside a wider range
+    // with the same time, the day-key confirm fails at the wider
+    // occurrence ("Some locations could not be updated..."), so the
+    // sentence emits no hours fact. Separate day sets with the
+    // same hours keep emitting.
+    expect(
+      extractFacts(input("Weekdays 9am-5pm, Monday 9am-5pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    expect(extractFacts(input("Mon-Fri 9am-5pm, Fri 9am-5pm.")).map((f) => f.factKey)).toEqual([]);
+    expect(
+      extractFacts(input("Mon-Sat 9am-5pm, Saturday 9am-5pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    expect(
+      extractFacts(input("Weekends 10am-4pm, Sunday 10am-4pm.")).map((f) => f.factKey)
+    ).toEqual([]);
+    expect(
+      extractFacts(input("Mon-Fri 9am-5pm, Sat 9am-5pm.")).map((f) => f.factKey)
+    ).toEqual(["hours:weekday", "hours:saturday"]);
   });
 
   it("never counts a day-less occurrence for a day", () => {

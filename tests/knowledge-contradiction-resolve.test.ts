@@ -3840,6 +3840,36 @@ describe("knowledge-contradiction resolve", () => {
     expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
   });
 
+  it("raises no hours conflict for a pipe sentence that must not rewrite weekday hours", () => {
+    // Round 21 (blocker 2): identity "Open 9am-5pm | Mon-Fri |
+    // Sat 10am-2pm." against memory "Open 10am-2pm. Mon-Fri
+    // 9am-5pm." used to raise a false hours conflict, and
+    // confirming 10am-2pm rewrote the identity to "Open 10am-2pm
+    // | Mon-Fri | Sat 10am-2pm.", destroying the weekday hours.
+    // The pipe sentence is dropped in detection now, so no hours
+    // conflict is raised at all and the weekday hours survive.
+    const identitySource = {
+      source: "identity" as const,
+      location: "identity.md",
+      text: "## Hours\nOpen 9am-5pm | Mon-Fri | Sat 10am-2pm.",
+      ref: { kind: "identity" } as const
+    };
+    const memorySource = {
+      source: "memory" as const,
+      location: "memory.md",
+      text: "Open 10am-2pm. Mon-Fri 9am-5pm.",
+      ref: { kind: "memory" } as const
+    };
+    const conflicts = detectConflicts([identitySource, memorySource]);
+    expect(conflicts.filter((c) => c.factKey === "hours")).toHaveLength(0);
+    expect(conflicts).toHaveLength(0);
+    // The memory side still states its own hours: the weekday
+    // fact is real, it just has nothing to conflict with now.
+    expect(
+      extractFacts(memorySource).map((f) => `${f.factKey}=${f.displayValue}`)
+    ).toEqual(["hours=10am-2pm", "hours:weekday=9am-5pm"]);
+  });
+
   it("resolves every hours fact in the corpus end to end", async () => {
     // Round 18: the property that stops the round-by-round churn.
     // Round 19: it holds unconditionally, with no exemption list.
