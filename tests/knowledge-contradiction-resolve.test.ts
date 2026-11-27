@@ -1978,6 +1978,125 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites only the day segment when one sentence states the same hours for two days", async () => {
+    // Follow-up (lk7a, nJEx, nJ9z): the weekday and Saturday hours are
+    // the same string in one comma-joined sentence. Confirming 8am-6pm
+    // for weekdays must rewrite only the segment naming the weekday;
+    // the Saturday segment states the same hours for a different day
+    // and must survive byte-for-byte. On the parent head the
+    // replaceAll inside the pinned sentence rewrites both.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, Sat 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 8am-6pm, Sat 9am-5pm");
+    expect(harness.state.memoryDoc).toBe("Open 8am-6pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Mon-Fri 9am-5pm, Sat 9am-5pm");
+    expect(identityEdit?.after).toBe("Mon-Fri 8am-6pm, Sat 9am-5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the day segment across a semicolon", async () => {
+    // Follow-up (lk7a, nJEx, nJ9z): same two-days-one-sentence shape,
+    // joined by a semicolon instead of a comma. Only the weekday
+    // segment is rewritten; the Saturday segment is left alone.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm; Sat 9am-5pm";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 8am-6pm; Sat 9am-5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails when the one segment naming the day also names another day", async () => {
+    // Follow-up (lk7a, nJEx, nJ9z): the stale hours sit in a segment
+    // naming both the weekday and Saturday, so no replacement can
+    // touch the weekday hours without rewriting Saturday too. The
+    // location fails and the conflict stays open instead of guessing.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon-Fri and Sat 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Mon-Fri and Sat 9am-5pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
   it("fails when two sentences carry the excerpt for the same day", async () => {
     // Round 8 (lk7a): two sentences both name the weekday and both
     // state the stale hours, so the sentence to rewrite cannot be

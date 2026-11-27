@@ -318,6 +318,20 @@ export function sentenceCarriesDayQualifier(sentence: string, qualifier: string)
 }
 
 /**
+ * Whether `sentence` names any day other than `qualifier`: any day
+ * word in the sentence canonicalizes to something else. "Sat 9am-5pm"
+ * names another day for a weekday rewrite; "open 9am-5pm" names none.
+ * The resolve uses it to keep a rewrite out of a comma or semicolon
+ * segment stating the same hours for a different day.
+ */
+export function sentenceCarriesOtherDayQualifier(sentence: string, qualifier: string): boolean {
+  for (const match of sentence.matchAll(DAY_WORD_RE)) {
+    if (canonicalDayQualifier(match[1] as string) !== qualifier) return true;
+  }
+  return false;
+}
+
+/**
  * Every distinct spelling in `text` of the money value with this
  * exact form: "$100/week" and "$100 per week" are the same value
  * written twice, and a rewrite must catch both. Only exact alternate

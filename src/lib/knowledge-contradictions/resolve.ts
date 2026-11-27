@@ -45,6 +45,7 @@ import {
   moneySpellings,
   replaceExactMoneySpellings,
   sentenceCarriesDayQualifier,
+  sentenceCarriesOtherDayQualifier,
   type ConflictLocation,
   type ConflictLocationRef,
   type ExtractedFact,
@@ -254,10 +255,65 @@ function daySentenceSpans(
 }
 
 /**
+ * The comma or semicolon segments of one sentence, as spans relative
+ * to the sentence. A schedule like "Mon-Fri 9am-5pm, Sat 9am-5pm" is
+ * one sentence with two segments, each naming its own day.
+ */
+function daySegments(sentence: string): Array<{ start: number; end: number }> {
+  const segments: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  for (let i = 0; i < sentence.length; i++) {
+    if (sentence[i] === "," || sentence[i] === ";") {
+      segments.push({ start, end: i });
+      start = i + 1;
+    }
+  }
+  segments.push({ start, end: sentence.length });
+  return segments;
+}
+
+/**
+ * The offsets, within `sentence`, of the occurrences of `excerpt`
+ * that state the hours for `dayQualifier`: the ones in a segment that
+ * does not name a different day. A segment naming the day, or naming
+ * no day at all (a continuation like "open 9am-5pm" in a weekday
+ * sentence), counts; a segment naming another day ("Sat 9am-5pm")
+ * does not, so an identical hours string for another day is never a
+ * stale spelling for this day. A segment naming both the day and
+ * another day names a different day, so its occurrence does not
+ * count either: there is no segment to pin it to.
+ */
+function daySegmentExcerptOffsets(
+  sentence: string,
+  excerpt: string,
+  dayQualifier: string
+): number[] {
+  const segments = daySegments(sentence);
+  const offsets: number[] = [];
+  let from = 0;
+  while (true) {
+    const index = sentence.indexOf(excerpt, from);
+    if (index === -1) break;
+    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
+    if (
+      segment &&
+      !sentenceCarriesOtherDayQualifier(sentence.slice(segment.start, segment.end), dayQualifier)
+    ) {
+      offsets.push(index);
+    }
+    from = index + excerpt.length;
+  }
+  return offsets;
+}
+
+/**
  * Replace `excerpt` with `confirmedValue` only in the one sentence
- * that states it for `dayQualifier`. When the sentence cannot be
- * pinned down (no sentence, or several sentences, carry the excerpt
- * for that day), the text is returned unchanged so the stale-copy
+ * that states it for `dayQualifier`, and only in the comma or
+ * semicolon segments of that sentence that do not state the same
+ * hours for a different day. When the sentence cannot be pinned down
+ * (no sentence, or several sentences, carry the excerpt for that
+ * day), or when an occurrence sits in a segment naming both the day
+ * and another day, the text is returned unchanged so the stale-copy
  * check fails the location instead of guessing which day to rewrite.
  */
 function replaceExcerptInDaySentence(
@@ -270,11 +326,36 @@ function replaceExcerptInDaySentence(
   if (spans.length !== 1) return text;
   const span = spans[0] as { start: number; end: number };
   const sentence = text.slice(span.start, span.end);
-  return (
-    text.slice(0, span.start) +
-    replaceAll(sentence, excerpt, confirmedValue) +
-    text.slice(span.end)
-  );
+  const segments = daySegments(sentence);
+  // An occurrence in a segment naming both the day in question and
+  // another day cannot be pinned to either: replacing there would
+  // rewrite the other day too, so the whole location fails instead.
+  let from = 0;
+  while (true) {
+    const index = sentence.indexOf(excerpt, from);
+    if (index === -1) break;
+    const segment = segments.find((seen) => index >= seen.start && index < seen.end);
+    if (segment) {
+      const segmentText = sentence.slice(segment.start, segment.end);
+      if (
+        sentenceCarriesDayQualifier(segmentText, dayQualifier) &&
+        sentenceCarriesOtherDayQualifier(segmentText, dayQualifier)
+      ) {
+        return text;
+      }
+    }
+    from = index + excerpt.length;
+  }
+  const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier);
+  if (offsets.length === 0) return text;
+  let replaced = "";
+  let cursor = 0;
+  for (const offset of offsets) {
+    replaced += sentence.slice(cursor, offset) + confirmedValue;
+    cursor = offset + excerpt.length;
+  }
+  replaced += sentence.slice(cursor);
+  return text.slice(0, span.start) + replaced + text.slice(span.end);
 }
 
 /**
@@ -346,7 +427,14 @@ function literalStaleSpellings(
 ): string[] {
   if (location.excerpt === confirmedValue) return [];
   if (dayQualifier) {
-    return daySentenceSpans(text, location.excerpt, dayQualifier).length > 0
+    // Segment-aware: an identical hours string in a segment naming
+    // another day ("Sat 9am-5pm" in a weekday sentence) is not a
+    // stale spelling for this day, so it neither targets the section
+    // nor survives as a leftover after the rewrite.
+    return daySentenceSpans(text, location.excerpt, dayQualifier).some((span) =>
+      daySegmentExcerptOffsets(text.slice(span.start, span.end), location.excerpt, dayQualifier)
+        .length > 0
+    )
       ? [location.excerpt]
       : [];
   }
