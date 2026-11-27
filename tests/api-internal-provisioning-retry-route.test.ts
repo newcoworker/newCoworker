@@ -8,7 +8,10 @@ vi.mock("@/lib/provisioning/stuck-alert", () => ({
   scanAndAlertStuckProvisioning: vi.fn()
 }));
 vi.mock("@/lib/provisioning/resume-migration-deploy", () => ({ resumeMigrationDeploy: vi.fn() }));
-vi.mock("@/lib/provisioning/progress", () => ({ getLatestProvisioningStatus: vi.fn() }));
+vi.mock("@/lib/provisioning/progress", () => ({
+  getLatestProvisioningStatus: vi.fn(),
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
+}));
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/db/subscriptions", () => ({ getSubscription: vi.fn(), updateSubscription: vi.fn() }));
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn(async () => ({})) }));

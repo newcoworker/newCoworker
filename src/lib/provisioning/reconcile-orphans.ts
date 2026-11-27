@@ -131,8 +131,17 @@ const LIVE_PURCHASE_STATES: ReadonlySet<string> = new Set(["initial", "installin
  */
 function carriesOrphanSignature(
   vm: Pick<VirtualMachine, "state" | "template" | "hostname">,
-  ourPurchaseHostname: string
+  ourPurchaseHostname: string,
+  /**
+   * When true, only signature 2 qualifies: the box must wear our purchase
+   * hostname. The stale pending-order lookup uses this so an unrelated
+   * never-set-up box (signature 1) is never adopted as this order's box.
+   */
+  hostnameOnly?: boolean
 ): boolean {
+  if (hostnameOnly) {
+    return vm.hostname === ourPurchaseHostname && LIVE_PURCHASE_STATES.has(vm.state);
+  }
   if (vm.state === "initial" && !vm.template) return true;
   return vm.hostname === ourPurchaseHostname && LIVE_PURCHASE_STATES.has(vm.state);
 }
@@ -188,6 +197,12 @@ export async function reconcileOrphanedPurchases(args: {
   now?: () => number;
   /** Recency window; defaults to {@link ORPHAN_MAX_AGE_MS}. */
   maxAgeMs?: number;
+  /**
+   * When true, only boxes wearing this business's purchase hostname are
+   * pooled (signature 2). The stale pending-order lookup uses this: an
+   * unrelated never-set-up box must never be adopted as this order's box.
+   */
+  hostnameOnly?: boolean;
 }): Promise<ReconciledOrphan[]> {
   const nowMs = args.now?.() ?? Date.now();
   const maxAgeMs = args.maxAgeMs ?? ORPHAN_MAX_AGE_MS;
@@ -199,7 +214,7 @@ export async function reconcileOrphanedPurchases(args: {
   const needBillingLookup = vms.some(
     (vm) =>
       !knownVmIds.has(vm.id) &&
-      carriesOrphanSignature(vm, defaultPurchaseHostname(args.businessId)) &&
+      carriesOrphanSignature(vm, defaultPurchaseHostname(args.businessId), args.hostnameOnly) &&
       !(typeof vm.subscription_id === "string" && vm.subscription_id.length > 0)
   );
   if (needBillingLookup && args.listBillingSubscriptions) {
@@ -218,7 +233,7 @@ export async function reconcileOrphanedPurchases(args: {
   const reconciled: ReconciledOrphan[] = [];
   for (const vm of vms) {
     if (knownVmIds.has(vm.id)) continue;
-    if (!carriesOrphanSignature(vm, ourPurchaseHostname)) continue;
+    if (!carriesOrphanSignature(vm, ourPurchaseHostname, args.hostnameOnly)) continue;
     const createdAtMs = vm.created_at ? Date.parse(vm.created_at) : NaN;
     if (!Number.isFinite(createdAtMs) || nowMs - createdAtMs > maxAgeMs) continue;
     const plan = normalizeHostingerPlan(vm.plan);
