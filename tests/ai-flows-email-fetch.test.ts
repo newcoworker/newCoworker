@@ -790,4 +790,69 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     );
     expect(r).toEqual({ found: false, unknown: true });
   });
+
+  it("returns a clean miss on the $search path when all 25 hits are older than the run start (n4sC)", async () => {
+    const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const value = Array.from({ length: 25 }, (_, i) => ({
+      id: `g${i}`,
+      subject: "unrelated",
+      from: { emailAddress: { address: "platform-support@homelight.com" } },
+      body: { contentType: "text", content: "unrelated" },
+      receivedDateTime: old
+    }));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false });
+  });
+
+  it("still reports unknown on the $search path when all 25 hits are in-window with no match (n4sC)", async () => {
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    const value = Array.from({ length: 25 }, (_, i) => ({
+      id: `g${i}`,
+      subject: "unrelated",
+      from: { emailAddress: { address: "platform-support@homelight.com" } },
+      body: { contentType: "text", content: "unrelated" },
+      receivedDateTime: recent
+    }));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false, unknown: true });
+  });
+
+  it("keeps the cap on the $search path when one of the 25 hits has no receivedDateTime, failing closed (n4sC)", async () => {
+    const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const value = [
+      {
+        id: "g-dateless",
+        subject: "unrelated",
+        from: { emailAddress: { address: "platform-support@homelight.com" } },
+        body: { contentType: "text", content: "unrelated" }
+      },
+      ...Array.from({ length: 24 }, (_, i) => ({
+        id: `g${i}`,
+        subject: "unrelated",
+        from: { emailAddress: { address: "platform-support@homelight.com" } },
+        body: { contentType: "text", content: "unrelated" },
+        receivedDateTime: old
+      }))
+    ];
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
+
+    const r = await findMatchingInboundEmail(
+      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      DB,
+      { providerSenderFilter: true }
+    );
+    expect(r).toEqual({ found: false, unknown: true });
+  });
 });

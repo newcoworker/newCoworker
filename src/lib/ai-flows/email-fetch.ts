@@ -199,7 +199,10 @@ type GraphMessage = {
  * sort, and the lowercased address comparison all happen in code, so a
  * $search hit from another address or outside the window never counts.
  * Returns whether the 25-message cap was hit: with the cap hit and no
- * match, the result is unknown, not a clean miss.
+ * match, the result is unknown, not a clean miss. On the $search path the
+ * cap only counts when the oldest returned hit is still at or after the
+ * run start, since $search has no received-time filter and a sender with
+ * 25 older hits cannot hide an in-window reply past them.
  */
 async function readMicrosoftInbox(
   businessId: string,
@@ -250,7 +253,17 @@ async function readMicrosoftInbox(
     )
     .sort((a, b) => b.ms - a.ms)
     .map((x) => x.m);
-  return { messages: filtered, capped };
+  // $search has no received-time filter, so a sender with 25 older hits
+  // would report capped even though every unseen hit is older still and
+  // no in-window reply can exist past them. On this path only count the
+  // cap when the oldest returned hit is still at or after the run start
+  // (Graph returns $search results newest first). A hit with no parseable
+  // date keeps the cap, failing closed.
+  const receivedMs = messages.map((m) => (m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN));
+  const searchCapped =
+    capped &&
+    (receivedMs.some((ms) => !Number.isFinite(ms)) || Math.min(...receivedMs) >= sinceMs);
+  return { messages: filtered, capped: searchCapped };
 }
 
 /**
