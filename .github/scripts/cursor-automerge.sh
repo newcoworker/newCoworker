@@ -416,17 +416,25 @@ lupe_sticky_sha() {
 }
 
 # Echo the number of unresolved review threads on a pull request.
+# Cursor-paginated, the way e2e-gate.sh does it: a PR can carry more
+# than one page of threads, and an unresolved thread beyond page one
+# must still hold the gate.
 unresolved_thread_count() {
   local pr="$1"
-  gh api graphql -f query='
-    query($owner:String!, $repo:String!, $pr:Int!) {
+  gh api graphql --paginate \
+    -F owner="${REPO%/*}" -F repo="${REPO#*/}" -F pr="$pr" \
+    -f query='
+    query($owner:String!, $repo:String!, $pr:Int!, $endCursor:String) {
       repository(owner:$owner, name:$repo) {
         pullRequest(number:$pr) {
-          reviewThreads(first:100) { nodes { isResolved } }
+          reviewThreads(first:100, after:$endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes { isResolved }
+          }
         }
       }
-    }' -F owner="${REPO%/*}" -F repo="${REPO#*/}" -F pr="$pr" \
-    --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
+    }' --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length' \
+    | jq -s 'add // 0'
 }
 
 # Re-run gate-held jobs that failed only on the e2e thread gate, capped at
@@ -576,18 +584,19 @@ gate_reasons() {
   # on BLOCKED too. The lupe and sticky gates still apply first, so a
   # rerun never fires for a PR whose review has not passed on this head.
   checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
-    --jq '.check_runs[] | {name, status, conclusion, id, started_at, details_url, completed_at}')
+    --jq '.check_runs[] | {name, status, conclusion, id, details_url, completed_at}')
 
-  # Collapse to the latest run per check name: the most recently started
-  # (a run that has not started yet sorts last), including runs still
-  # queued or in progress, with the id breaking started_at ties. Check
-  # runs have no created_at, so it is not part of the key. Collapsing to
-  # the latest completed run only would hide a queued real lupe review
-  # behind an earlier draft skip SUCCESS.
+  # Collapse to the latest run per check name: the highest check-run id,
+  # including runs still queued or in progress. Check-run ids grow with
+  # creation, so the highest id is the newest run. Sorting by started_at
+  # instead lets a never-started cancelled or skipped check (no
+  # started_at) sort after a later success and block the merge.
+  # Collapsing to the latest completed run only would hide a queued real
+  # lupe review behind an earlier draft skip SUCCESS.
   latest=$(printf '%s' "${checks:-}" | jq -s -c '
-    sort_by(.name, (.started_at // "9999"), .id)
+    sort_by(.name)
     | group_by(.name)
-    | map(.[-1]) | .[]')
+    | map(max_by(.id)) | .[]')
 
   filtered=$(printf '%s' "${latest:-}" | jq -s -c --argjson ex "$EXCLUDE_CHECKS" \
     '.[] | select((.name) as $n | ($ex | index($n)) | not)')

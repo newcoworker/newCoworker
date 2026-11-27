@@ -1530,9 +1530,9 @@ describe("cursor-automerge.sh", () => {
     expect(calls).toHaveLength(1);
   });
 
-  // Check runs have no created_at, so the collapse sorts by started_at
-  // and breaks ties by id: two runs with the same started_at must resolve
-  // to the higher id, not whichever the input order happened to list last.
+  // The collapse keeps the highest check-run id per name: two runs with
+  // the same started_at must resolve to the higher id, not whichever the
+  // input order happened to list last.
   it("picks the higher id when two runs share the same started_at", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 85);
