@@ -2682,6 +2682,9 @@ function templateStringsForStep(step: FlowStep): string[] {
       const row = cadence as {
         openingEmail?: { subject?: string; body?: string } | null;
         touches?: Array<{ smsBody?: string; emailSubject?: string; emailBody?: string }>;
+        nurture?: {
+          messages?: Array<{ smsBody?: string; emailSubject?: string; emailBody?: string }>;
+        };
       };
       const out: string[] = [];
       if (row.openingEmail) {
@@ -2689,6 +2692,9 @@ function templateStringsForStep(step: FlowStep): string[] {
       }
       for (const touch of row.touches ?? []) {
         out.push(touch.smsBody ?? "", touch.emailSubject ?? "", touch.emailBody ?? "");
+      }
+      for (const message of row.nurture?.messages ?? []) {
+        out.push(message.smsBody ?? "", message.emailSubject ?? "", message.emailBody ?? "");
       }
       return out;
     }
@@ -3288,6 +3294,21 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         for (const problem of problems) {
           issues.push(`Step "${step.id}" schedule: ${problem}`);
         }
+        // Contradiction guard: nurture pauses on a reply instead of
+        // ending, so a flow that stops on response would cancel the very
+        // run the nurture series is parked on. A stored schedule cannot be
+        // checked here (it lives on the business, not the definition), so
+        // this covers the inline schedule the author can see.
+        if (
+          step.cadence !== undefined &&
+          typeof step.cadence === "object" &&
+          (step.cadence as { mode?: unknown }).mode === "nurture" &&
+          def.options?.stopOnResponse === true
+        ) {
+          issues.push(
+            `Step "${step.id}" runs a nurture series, but this flow is set to stop when the contact replies; nurture pauses on a reply instead, so turn off "stop on response" or drop nurture mode.`
+          );
+        }
       }
     }
 
@@ -3466,6 +3487,25 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         if (ev.kind === "replied" && def.options?.pauseOnResponse !== undefined) {
           issues.push(
             `Step "${step.id}" watches for a reply, but this flow is set to pause when the contact replies; turn off "pause on response" or remove the replied goal.`
+          );
+        }
+        // Same contradiction for nurture mode: the reply pauses the series,
+        // it cannot also jump it to the checkpoint. Only the inline
+        // schedule is visible here; a stored nurture schedule is the
+        // author's responsibility.
+        if (
+          ev.kind === "replied" &&
+          def.steps.some(
+            (s) =>
+              s.type === "follow_up_cadence" &&
+              (s.source ?? "stored") === "inline" &&
+              s.cadence !== undefined &&
+              typeof s.cadence === "object" &&
+              (s.cadence as { mode?: unknown }).mode === "nurture"
+          )
+        ) {
+          issues.push(
+            `Step "${step.id}" watches for a reply, but this flow runs a nurture series that pauses when the contact replies; turn off nurture mode or remove the replied goal.`
           );
         }
       }

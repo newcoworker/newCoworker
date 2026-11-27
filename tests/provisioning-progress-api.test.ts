@@ -8,7 +8,8 @@ vi.mock("@/lib/provisioning/progress", () => ({
     status: "thinking",
     log_payload: {},
     created_at: "2026-01-01T00:00:00Z"
-  })
+  }),
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
 }));
 
 // Keep extractBearerToken real (used by the explicit-token check); stub the

@@ -360,6 +360,190 @@ describe("adoptVpsForBusiness", () => {
     expect(deps.db!.insertVpsSshKey).toHaveBeenCalled();
   });
 
+  it("rotates the freshly minted key when the adopt fails after minting", async () => {
+    // The mint happened for THIS attempt and the box never came up, so the
+    // key must not stay the box's active key: a later attempt would find the
+    // row, assume the key is attached, and skip the recreate that wipes the
+    // disk. Rotating it forces the next attempt to mint fresh.
+    const rotate = vi.fn();
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValue({ state: "starting", ipv4: [] })
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn().mockResolvedValue({ ...keyRow, private_key_pem: "FRESH-PEM" }),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(null),
+        rotateVpsSshKey: rotate
+      }
+    });
+    await expect(
+      adoptVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "standard",
+          virtualMachineId: 1800985,
+          pollIntervalMs: 10_000,
+          readyTimeoutMs: 25_000
+        },
+        deps
+      )
+    ).rejects.toThrow(/not running after 25000ms in setup/);
+    expect(rotate).toHaveBeenCalledTimes(1);
+    expect(rotate).toHaveBeenCalledWith("row-1");
+  });
+
+  it("does not rotate a reused key when the adopt fails", async () => {
+    // The row belongs to a prior attempt for this same business, not to this
+    // one: rotating it would invalidate a key another attempt may still
+    // need, so only a key minted by THIS attempt is rotated on failure.
+    const rotate = vi.fn();
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValue({ state: "starting", ipv4: [] })
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow),
+        rotateVpsSshKey: rotate
+      }
+    });
+    await expect(
+      adoptVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "standard",
+          virtualMachineId: 1800985,
+          pollIntervalMs: 10_000,
+          readyTimeoutMs: 25_000
+        },
+        deps
+      )
+    ).rejects.toThrow(/not running after 25000ms in setup/);
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
+  it("still throws the original error when the rotate itself fails", async () => {
+    // Both rejection shapes: a real Error, and a bare thrown value, which
+    // the handler has to stringify rather than read `.message` off.
+    for (const thrown of [new Error("db down"), "db down, no Error wrapper"]) {
+      const rotate = vi.fn().mockRejectedValue(thrown);
+      const client = makeClient({
+        getVirtualMachine: vi
+          .fn()
+          .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+          .mockResolvedValue({ state: "starting", ipv4: [] })
+      });
+      const deps = makeDeps(client, {
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({ ...keyRow, private_key_pem: "FRESH-PEM" }),
+          getActiveVpsSshKey: vi.fn().mockResolvedValue(null),
+          rotateVpsSshKey: rotate
+        }
+      });
+      await expect(
+        adoptVpsForBusiness(
+          {
+            businessId: "biz-1",
+            tier: "standard",
+            virtualMachineId: 1800985,
+            pollIntervalMs: 10_000,
+            readyTimeoutMs: 25_000
+          },
+          deps
+        )
+      ).rejects.toThrow(/not running after 25000ms in setup/);
+      expect(rotate).toHaveBeenCalledWith("row-1");
+    }
+  });
+
+  it("heartbeats at least every 10 minutes during a 20 minute setup wait", async () => {
+    // Adopt's waitRunning polls a box that takes 20 minutes to reach
+    // running after setup. The stuck-job checker kills jobs after 10
+    // minutes of silence, so the wait must emit vps_waiting_ready at most
+    // once a minute for the whole build. The fake clock advances on each
+    // sleep so the 20 minutes pass without waiting.
+    const clock = makeClock();
+    let polls = 0;
+    const client = makeClient({
+      getVirtualMachine: vi.fn().mockImplementation(async () => {
+        polls += 1;
+        if (polls === 1) return { state: "initial", ipv4: [] };
+        if (polls < 21) return { state: "installing", ipv4: [] };
+        return runningVm;
+      })
+    });
+    const beats: number[] = [];
+    const deps = makeDeps(client, {
+      now: clock.now,
+      sleep: clock.sleep,
+      onProgress: (phase) => {
+        if (phase === "vps_waiting_ready") beats.push(clock.now());
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        pollIntervalMs: 60_000,
+        readyTimeoutMs: 25 * 60 * 1000
+      },
+      deps
+    );
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(beats.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < beats.length; i += 1) {
+      expect(beats[i] - beats[i - 1]).toBeLessThanOrEqual(10 * 60 * 1000);
+    }
+  });
+
+  it("heartbeats at least every 10 minutes during a long post-install quiescence wait", async () => {
+    // Same rule as the setup wait, for the quiescence loop: the stuck-job
+    // checker kills jobs after 10 minutes of silence, so the wait must
+    // emit vps_waiting_ready at most once a minute until the post-install
+    // script goes quiet. The fake clock advances 15s per loop iteration.
+    const clock = makeClock();
+    const client = makeClient();
+    let probes = 0;
+    const beats: number[] = [];
+    const deps = makeDeps(client, {
+      now: clock.now,
+      sleep: clock.sleep,
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow)
+      },
+      pisQuiescentProbe: vi.fn().mockImplementation(async () => {
+        probes += 1;
+        return probes >= 10;
+      }),
+      onProgress: (phase) => {
+        if (phase === "vps_waiting_ready") beats.push(clock.now());
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        pollIntervalMs: 60_000,
+        readyTimeoutMs: 25 * 60 * 1000
+      },
+      deps
+    );
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(beats.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < beats.length; i += 1) {
+      expect(beats[i] - beats[i - 1]).toBeLessThanOrEqual(10 * 60 * 1000);
+    }
+  });
+
   it("runs setup first when the box is stuck in `initial`, then recreates when auth fails pre-recreate", async () => {
     const client = makeClient({
       getVirtualMachine: vi
@@ -501,6 +685,41 @@ describe("adoptVpsForBusiness", () => {
         deps
       )
     ).rejects.toThrow(/not running after 25000ms in setup/);
+  });
+
+  it("waits for a VM that is still building at 20 minutes instead of retiring it", async () => {
+    // A paid box can take ~20 minutes to finish building. The old 15-minute
+    // default timed out here, the adopt failed, and the orchestrator retired
+    // the box it had just paid for. The default wait is now ~25 minutes, so
+    // a box that comes up at 20 minutes is adopted, not retired.
+    const getVirtualMachine = vi.fn();
+    getVirtualMachine.mockResolvedValueOnce({ state: "initial", ipv4: [] });
+    // 20 minutes of building at the default 10s poll interval.
+    for (let i = 0; i < 120; i++) {
+      getVirtualMachine.mockResolvedValueOnce({ state: "installing", ipv4: [] });
+    }
+    getVirtualMachine.mockResolvedValue(runningVm);
+    const client = makeClient({
+      getVirtualMachine,
+      listBillingSubscriptions: vi
+        .fn()
+        .mockResolvedValue([{ id: "hsub-1", resource_id: "1800985" }])
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow)
+      }
+    });
+    const res = await adoptVpsForBusiness(
+      // No readyTimeoutMs: this pins the DEFAULT, which is what retired the box.
+      { businessId: "biz-1", tier: "standard", vpsSize: "kvm2", virtualMachineId: 1800985 },
+      deps
+    );
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(res.hostingerBillingSubscriptionId).toBe("hsub-1");
+    expect(client.setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(client.recreateVirtualMachine).not.toHaveBeenCalled();
   });
 
   it("gives up waiting for the VM to leave its pre-recreate state after the leave deadline", async () => {
