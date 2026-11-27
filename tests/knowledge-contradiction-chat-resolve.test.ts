@@ -776,6 +776,8 @@ describe("chat resolution through the real resolve path", () => {
       replaceFact: vi.fn(async () => ({ factId: "fact-2", retired: 1, inserted: true })),
       markResolved,
       reopen,
+      claimResolution: vi.fn(async () => true),
+      releaseResolution: vi.fn(async () => undefined),
       scheduleVault: vi.fn()
     };
     return { state, deps };

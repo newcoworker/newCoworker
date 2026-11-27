@@ -10,8 +10,11 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   claimConflictDispatch,
+  claimConflictResolution,
   markConflictAlerted,
-  releaseConflictDispatch
+  markConflictResolved,
+  releaseConflictDispatch,
+  releaseConflictResolution
 } from "@/lib/knowledge-contradictions/store";
 import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
 
@@ -225,5 +228,64 @@ describe("knowledge_conflicts table", () => {
     const kept = await readRow();
     expect(kept.dispatched_at).not.toBeNull();
     expect(kept.alerted_at).not.toBeNull();
+  });
+
+  it("round 11: the resolution claim is atomic against real Postgres", async () => {
+    // The claim's truth is a PostgREST predicate (status open and
+    // resolved_by null) plus an update-returning row count, so only
+    // the real database can prove it: a mocked builder would happily
+    // return whatever it was told. Same shape as the round 6 dispatch
+    // claim, with resolved_by as the claim token instead of a stamp.
+    const biz = await seedBusiness(db, "Knowledge conflicts resolution claim");
+    const { data: row, error: insErr } = await db
+      .from("knowledge_conflicts")
+      .insert({
+        business_id: biz,
+        fact_key: "price",
+        fact_label: "price",
+        kind: "price",
+        values: CONFLICT_VALUES,
+        status: "open"
+      })
+      .select()
+      .single();
+    expect(insErr).toBeNull();
+
+    const readRow = async () => {
+      const { data, error } = await db
+        .from("knowledge_conflicts")
+        .select("status, resolved_by")
+        .eq("id", row.id)
+        .single();
+      expect(error).toBeNull();
+      return data as { status: string; resolved_by: string | null };
+    };
+
+    // First claim wins and stamps resolved_by with the actor.
+    expect(await claimConflictResolution(row.id, "owner-1", db)).toBe(true);
+    expect((await readRow()).resolved_by).toBe("owner-1");
+    expect((await readRow()).status).toBe("open");
+    // Second claim loses: the row is already claimed.
+    expect(await claimConflictResolution(row.id, "owner-2", db)).toBe(false);
+    // A release by another actor clears nothing, so the claim stands.
+    await releaseConflictResolution(row.id, "owner-2", db);
+    expect((await readRow()).resolved_by).toBe("owner-1");
+    // A release by the claiming actor clears the claim, so a fresh
+    // claim by another actor wins again.
+    await releaseConflictResolution(row.id, "owner-1", db);
+    expect((await readRow()).resolved_by).toBeNull();
+    expect(await claimConflictResolution(row.id, "owner-2", db)).toBe(true);
+    // Once resolved, the claim can never win again, and a release
+    // never clears a row that already resolved.
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-2", edits: [], resolvedAt: new Date().toISOString() },
+      db
+    );
+    expect(await claimConflictResolution(row.id, "owner-3", db)).toBe(false);
+    await releaseConflictResolution(row.id, "owner-2", db);
+    const kept = await readRow();
+    expect(kept.resolved_by).toBe("owner-2");
+    expect(kept.status).toBe("resolved");
   });
 });

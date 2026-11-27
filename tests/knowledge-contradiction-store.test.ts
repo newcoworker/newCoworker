@@ -6,6 +6,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   claimConflictDispatch,
+  claimConflictResolution,
   conflictNeedsValueUpdate,
   findMatchingConflict,
   getConflictById,
@@ -16,6 +17,7 @@ import {
   markConflictResolved,
   mergeConflictLocations,
   releaseConflictDispatch,
+  releaseConflictResolution,
   reopenConflict,
   updateConflictValues,
   type KnowledgeConflictRow
@@ -879,6 +881,70 @@ describe("knowledge-contradiction store", () => {
     expect(updated.alerted_at).toBeNull();
     // Both stamps cleared, so a fresh claim wins again.
     expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+  });
+
+  it("round 11: claims a resolution once, then refuses the second claim", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    const claimed = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(claimed.resolved_by).toBe("owner-1");
+    expect(claimed.status).toBe("open");
+    // A second claim on the same row loses: the row is already claimed.
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(false);
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.resolved_by).toBe("owner-1");
+  });
+
+  it("round 11: never claims a row that is already resolved", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(false);
+  });
+
+  it("round 11: a released claim can be claimed again, by another actor", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await releaseConflictResolution(row.id, "owner-1", db as never);
+    const released = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(released.resolved_by).toBeNull();
+    expect(released.status).toBe("open");
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
+  });
+
+  it("round 11: a release only clears its own actor's claim", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await releaseConflictResolution(row.id, "owner-2", db as never);
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.resolved_by).toBe("owner-1");
+  });
+
+  it("round 11: a release never clears a row that already resolved", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    await releaseConflictResolution(row.id, "owner-1", db as never);
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.resolved_by).toBe("owner-1");
+    expect(kept.status).toBe("resolved");
+  });
+
+  it("round 11: a claim on a missing row loses", async () => {
+    const db = new FakeDb();
+    expect(await claimConflictResolution("no-such-id", "owner-1", db as never)).toBe(false);
   });
 
   it("returns null instead of throwing when the row was resolved before the value update", async () => {

@@ -280,6 +280,8 @@ describe("KYP pricing contradiction, end to end", () => {
       replaceFact: vi.fn(async () => ({ factId: "f", retired: 0, inserted: false })),
       markResolved,
       reopen,
+      claimResolution: vi.fn(async () => true),
+      releaseResolution: vi.fn(async () => undefined),
       scheduleVault
     };
 

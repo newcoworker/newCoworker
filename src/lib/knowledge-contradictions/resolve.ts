@@ -54,8 +54,10 @@ import {
   type MoneyValue
 } from "./extract";
 import {
+  claimConflictResolution,
   getConflictById,
   markConflictResolved,
+  releaseConflictResolution,
   reopenConflict,
   type ConflictEditRecord,
   type KnowledgeConflictRow
@@ -75,6 +77,8 @@ export type ResolveDeps = {
   replaceFact?: typeof replaceActiveLiteralFact;
   markResolved?: typeof markConflictResolved;
   reopen?: typeof reopenConflict;
+  claimResolution?: typeof claimConflictResolution;
+  releaseResolution?: typeof releaseConflictResolution;
   scheduleVault?: typeof scheduleVaultSync;
 };
 
@@ -118,6 +122,8 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
     replaceFact: deps.replaceFact ?? replaceActiveLiteralFact,
     markResolved: deps.markResolved ?? markConflictResolved,
     reopen: deps.reopen ?? reopenConflict,
+    claimResolution: deps.claimResolution ?? claimConflictResolution,
+    releaseResolution: deps.releaseResolution ?? releaseConflictResolution,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync
   };
   /* c8 ignore stop */
@@ -1031,6 +1037,18 @@ export async function resolveConflict(
   if (conflict.status !== "open") {
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already resolved." };
   }
+  // Round 11 (o0QC): claim the row before rewriting anything, so two
+  // confirms overlapping each other cannot rewrite the same locations
+  // twice. A lost claim means another confirm holds it, or the row
+  // resolved meanwhile: re-read the row to tell the two apart.
+  const claimed = await resolved.claimResolution(conflictId, actor);
+  if (!claimed) {
+    const reread = await resolved.getConflict(businessId, conflictId);
+    if (reread?.status === "resolved") {
+      return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already resolved." };
+    }
+    return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict is already being resolved." };
+  }
   const edits: ConflictEditRecord[] = [];
   // Two memory-fact locations can share one subject and predicate, and
   // the first rewrite retires every fact for that predicate. Rewriting
@@ -1111,6 +1129,9 @@ export async function resolveConflict(
       rollbackFailed.length > 0
         ? " Some locations could not be put back, so a retry may still see spots that already say the confirmed value."
         : " The locations updated in this attempt were put back, so a retry starts clean.";
+    // Round 11 (o0QC): the confirm failed, so the claim is released
+    // and the owner can confirm the conflict again.
+    await resolved.releaseResolution(conflictId, actor);
     return {
       ok: false,
       conflictId,

@@ -404,6 +404,60 @@ export async function releaseConflictDispatch(
   if (error) throw new Error(`releaseConflictDispatch: ${error.message}`);
 }
 
+/**
+ * Atomically claim the right to resolve this conflict: stamp
+ * resolved_by with the actor only when the row is still open and no
+ * claim is held, and report whether exactly one row was claimed.
+ * The confirm rewrites only when this returns true, so two confirms
+ * overlapping each other cannot rewrite the same locations twice,
+ * even if the first is killed between the claim and the record. A
+ * lost claim (false) means another confirm holds it, or the row
+ * already resolved: the caller rewrites nothing and re-reads the row
+ * to tell the two apart. resolved_by is the claim token while the
+ * row is open; markConflictResolved overwrites it with the actor
+ * that recorded the resolution.
+ */
+export async function claimConflictResolution(
+  conflictId: string,
+  actor: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({ resolved_by: actor, updated_at: now })
+    .eq("id", conflictId)
+    .eq("status", "open")
+    .is("resolved_by", null)
+    .select();
+  if (error) throw new Error(`claimConflictResolution: ${error.message}`);
+  return (data ?? []).length === 1;
+}
+
+/**
+ * Release a claim taken by claimConflictResolution after the confirm
+ * failed, so the owner can confirm the conflict again. Only releases
+ * the claiming actor's own claim and only while the row is still
+ * open: a recorded resolution stamps the row resolved right after,
+ * and a released claim must never clear a row that already resolved
+ * or steal another actor's claim.
+ */
+export async function releaseConflictResolution(
+  conflictId: string,
+  actor: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("knowledge_conflicts")
+    .update({ resolved_by: null, updated_at: new Date().toISOString() })
+    .eq("id", conflictId)
+    .eq("status", "open")
+    .eq("resolved_by", actor);
+  if (error) throw new Error(`releaseConflictResolution: ${error.message}`);
+}
+
 export async function markConflictResolved(
   conflictId: string,
   resolution: ConflictResolution,
