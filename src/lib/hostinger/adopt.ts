@@ -309,9 +309,13 @@ export async function adoptVpsForBusiness(
     };
 
     // 3. A box stuck in `initial` was never set up, run setup first.
+    //    Track whether THIS attempt ran setup: the freshPurchase fast
+    //    path below is honored only for a box this attempt set up.
     const initialState = (await client.getVirtualMachine(vmId)).state;
+    let ranSetupThisAttempt = false;
     if (initialState === "initial") {
       await client.setupVirtualMachine(vmId, setupPayload);
+      ranSetupThisAttempt = true;
       await waitRunning("setup");
     }
 
@@ -350,18 +354,26 @@ export async function adoptVpsForBusiness(
     //    THIS SAME BUSINESS already attached our key (the box is a freshly
     //    recreated image; the orchestrator's idempotent SSH bootstrap
     //    follows), OR when the caller verified this is a fresh purchase our
-    //    order just created (never pooled, never had a tenant, so there is
-    //    no previous tenant data to wipe). In both cases the key must
-    //    already authenticate: the probe is the safety net, and a failed
-    //    probe still recreates. A key inherited from a previous tenant
-    //    authenticating is NOT sufficient, skipping recreate there would
-    //    hand the new tenant the previous tenant's live filesystem.
-    //    Otherwise recreate (which wipes the disk), probe, retry once.
+    //    order just created AND this attempt proves it: the key was minted
+    //    by THIS attempt (no reused row) and this attempt ran /setup
+    //    because the box was initial (never pooled, never had a tenant, so
+    //    there is no previous tenant data to wipe). The flag alone proves
+    //    nothing: the already-paid adoptVmId site passes freshPurchase for
+    //    VMs taken from inventory rows that were never reconciler-verified,
+    //    and a reused key row may belong to a previous tenant. In both
+    //    cases the key must already authenticate: the probe is the safety
+    //    net, and a failed probe still recreates. A key inherited from a
+    //    previous tenant authenticating is NOT sufficient, skipping
+    //    recreate there would hand the new tenant the previous tenant's
+    //    live filesystem. Otherwise recreate (which wipes the disk),
+    //    probe, retry once.
+    const freshPurchaseVerified =
+      input.freshPurchase === true && mintedThisAttempt && ranSetupThisAttempt;
     const preState = await client.getVirtualMachine(vmId);
     const preIp = preState.ipv4?.[0]?.address ?? null;
     let publicIp: string;
     if (
-      (sameBusinessRetry || input.freshPurchase === true) &&
+      (sameBusinessRetry || freshPurchaseVerified) &&
       preState.state === "running" &&
       preIp &&
       (await sshAuthOk(preIp))

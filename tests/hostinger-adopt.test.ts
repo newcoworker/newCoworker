@@ -414,7 +414,12 @@ describe("adoptVpsForBusiness", () => {
 
   it("still recreates a fresh purchase when the key does not authenticate", async () => {
     // The probe is the safety net: if setup did not attach the key, the
-    // recreate must run, exactly like the non-fresh mint path.
+    // recreate must run, exactly like the non-fresh mint path. Round 1:
+    // the freshPurchase gate is now decided by minted-key + ran-setup, not
+    // by probing, so the three failing probes land on the post-recreate
+    // check instead of the old skip gate. The key still not attaching
+    // after the first recreate triggers the documented retry-once, so the
+    // recreate runs twice and the key attaches on the second image.
     const client = makeClient({
       getVirtualMachine: vi
         .fn()
@@ -440,7 +445,7 @@ describe("adoptVpsForBusiness", () => {
       },
       deps
     );
-    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(2);
   });
 
   it("still recreates a fresh purchase on a stopped box even when the key would authenticate", async () => {
