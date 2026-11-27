@@ -2330,7 +2330,21 @@ function nurtureStopReason(
       if (tagsContain(facts.contactTags, tag)) return "converted";
     }
   }
+  // An owner change counts only when the owner recorded at entry is no
+  // longer among the current owners: with duplicate contact rows the
+  // entry owner can still own one of them even after the preferred
+  // row's owner changes. When the facts carry no owner set, fall back
+  // to the single-owner comparison. An empty set means no owner on any
+  // row, which is not a change.
   if (
+    state.nurtureOwner !== null &&
+    facts.contactOwners !== null &&
+    facts.contactOwners !== undefined
+  ) {
+    if (facts.contactOwners.length > 0 && !facts.contactOwners.includes(state.nurtureOwner)) {
+      return "converted";
+    }
+  } else if (
     state.nurtureOwner !== null &&
     facts.contactOwner !== null &&
     facts.contactOwner !== undefined &&

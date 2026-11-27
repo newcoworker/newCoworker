@@ -325,6 +325,7 @@ import {
   isNurtureCadence,
   nurtureEnteredOnSend,
   nurturePauseDays,
+  orderNurtureContactRows,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
@@ -4238,6 +4239,7 @@ async function followUpCadenceStep(
   let booked = false;
   let contactTags: string[] | null = null;
   let contactOwner: string | null = null;
+  let contactOwners: string[] | null = null;
   let neverAutoFollowUp = false;
   let notInterested = false;
   let marketingUnsubscribed = false;
@@ -4247,6 +4249,7 @@ async function followUpCadenceStep(
     if (contact) {
       contactTags = contact.tags;
       contactOwner = contact.owner;
+      contactOwners = contact.owners;
       neverAutoFollowUp = contact.neverAutoFollowUp;
       marketingUnsubscribed = contact.marketingUnsubscribed;
     }
@@ -4271,6 +4274,7 @@ async function followUpCadenceStep(
     booked,
     contactTags,
     contactOwner,
+    contactOwners,
     neverAutoFollowUp,
     notInterested,
     marketingUnsubscribed,
@@ -4483,6 +4487,8 @@ type NurtureContact = {
   tags: string[];
   /** First non-empty owner_employee_id, "" when the lead has no owner. */
   owner: string;
+  /** Every non-empty owner_employee_id, in row-preference order. */
+  owners: string[];
   /** True when any matched row sets never_auto_follow_up. */
   neverAutoFollowUp: boolean;
   /** True when any matched row sets marketing_unsubscribed_at. */
@@ -4495,7 +4501,9 @@ type NurtureContact = {
  * row and an alias on another, and a stop tag on either row counts. Null
  * when no row matches (the checks are skipped that wake). Throws when the
  * read fails so the run retries instead of texting past a stop it could
- * not see. A non-dialable phone and a missing email match nothing.
+ * not see. A non-dialable phone and a missing email match nothing. The
+ * rows come back with the exact-e164 row first, then by id, so the
+ * owner the checks read is the primary row's owner.
  */
 async function readNurtureContact(
   supabase: Supabase,
@@ -4505,8 +4513,9 @@ async function readNurtureContact(
 ): Promise<NurtureContact | null> {
   const query = supabase
     .from("contacts")
-    .select("tags, owner_employee_id, never_auto_follow_up, marketing_unsubscribed_at")
+    .select("id, customer_e164, tags, owner_employee_id, never_auto_follow_up, marketing_unsubscribed_at")
     .eq("business_id", businessId)
+    .order("id", { ascending: true })
     .limit(8);
   if (dial) {
     query.or(`customer_e164.eq.${dial},alias_e164s.cs.{${dial}}`);
@@ -4518,29 +4527,36 @@ async function readNurtureContact(
   const { data, error } = await query;
   if (error) throw new Error(`nurture contact lookup: ${error.message}`);
   const rows = (data ?? []) as Array<{
+    id: string | number;
+    customer_e164?: string | null;
     tags?: unknown;
     owner_employee_id?: unknown;
     never_auto_follow_up?: unknown;
     marketing_unsubscribed_at?: unknown;
   }>;
   if (rows.length === 0) return null;
+  const ordered = orderNurtureContactRows(rows, dial);
   const tags: string[] = [];
-  let owner = "";
+  const owners: string[] = [];
   let neverAutoFollowUp = false;
   let marketingUnsubscribed = false;
-  for (const row of rows) {
+  for (const row of ordered) {
     for (const tag of Array.isArray(row.tags) ? row.tags : []) {
       if (typeof tag === "string" && tag.trim() && !tags.includes(tag)) tags.push(tag);
     }
-    if (!owner && typeof row.owner_employee_id === "string" && row.owner_employee_id) {
-      owner = row.owner_employee_id;
+    if (
+      typeof row.owner_employee_id === "string" &&
+      row.owner_employee_id &&
+      !owners.includes(row.owner_employee_id)
+    ) {
+      owners.push(row.owner_employee_id);
     }
     if (row.never_auto_follow_up === true) neverAutoFollowUp = true;
     if (row.marketing_unsubscribed_at !== null && row.marketing_unsubscribed_at !== undefined) {
       marketingUnsubscribed = true;
     }
   }
-  return { tags, owner, neverAutoFollowUp, marketingUnsubscribed };
+  return { tags, owner: owners[0] ?? "", owners, neverAutoFollowUp, marketingUnsubscribed };
 }
 
 /**
