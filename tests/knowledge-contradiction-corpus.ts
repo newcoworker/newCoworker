@@ -896,5 +896,130 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "5am-10pm", key: "hours", ambiguous: false, skipped: true }
     ]
+  },
+  // Round 25 (item 1, lupe 688N3h): the amenity main-hours check is
+  // source level, not sentence level. Main hours stated in another
+  // sentence still make the amenity range secondary, so only the
+  // main range emits and the source never conflicts with itself.
+  {
+    sentence: "Open 9am-5pm. Gym 5am-11pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Hours: 9am-5pm.\nDelivery: 11am-9pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "We are open 9am-5pm. The pool is open 7am-9pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "7am-9pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm.\nPool 8am-8pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "- Mon-Fri: 9am-5pm\n- Pool: 8am-8pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 25 (item 1, keep as is): a lone amenity label with no
+  // main hours anywhere still states the hours: "Open 9am-5pm for
+  // delivery." is plain hours, not delivery hours.
+  {
+    sentence: "Open 9am-5pm for delivery.",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  // Round 25 (item 2): a segment led by "open", "hours", or "we're
+  // open" states main hours and is never a bare continuation, so
+  // the amenity range before it is skipped. A day-less amenity
+  // range followed by a range that names days is not a continuation
+  // either, so it fails closed the same way.
+  {
+    sentence: "Delivery 11am-9pm, open Mon-Fri 9am-5pm.",
+    ranges: [
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Spa 10am-6pm, open Mon-Sat 9am-5pm.",
+    ranges: [
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true },
+      {
+        excerpt: "9am-5pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: false
+      }
+    ]
+  },
+  {
+    sentence: "Gym 5am-11pm, Mon-Fri 9am-5pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  // Round 25 (item 3): a range alone in its own segment takes a day
+  // list whole or not at all. The list before a range continues
+  // across its comma run, and a list after a range stops at the
+  // segment stating the next range's hours.
+  {
+    sentence: "Mon, Tue 9am-5pm, Wed, Thu, 10am-2pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:wednesday+thursday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Mon-Fri, 9am-5pm, Sat, Sun, 10am-2pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:weekend", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "9am-5pm Mon, Tue, 10am-2pm Sat.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm, Mon-Fri, and 10am-2pm, Sat.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      {
+        excerpt: "10am-2pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: true,
+        skipped: true
+      }
+    ]
+  },
+  {
+    sentence: "9am-5pm, Mon-Fri, 10am-2pm, Sat.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      {
+        excerpt: "10am-2pm",
+        key: "hours:monday+tuesday+wednesday+thursday+friday+saturday",
+        ambiguous: true,
+        skipped: true
+      }
+    ]
   }
 ];
