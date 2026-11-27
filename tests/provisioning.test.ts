@@ -4579,6 +4579,10 @@ describe("provisioning/orchestrate", () => {
         phase: "purchase_pending",
         updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
       });
+      // No orphan behind the stale row: the reconciler finds nothing, so
+      // the purchase proceeds. Inject it explicitly so the test never
+      // reaches the production reconciler (a live Hostinger call).
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
 
       const result = await orchestrateProvisioning(
         { businessId: "biz-pool-11", tier: "starter" },
@@ -4587,7 +4591,8 @@ describe("provisioning/orchestrate", () => {
           vpsAdopter: vi.fn(),
           vpsPool: pool,
           remoteExec,
-          latestPurchaseStatus
+          latestPurchaseStatus,
+          orphanReconciler
         }
       );
       expect(result.vpsId).toBe("123");
@@ -4682,6 +4687,81 @@ describe("provisioning/orchestrate", () => {
           message: expect.stringContaining("o1")
         })
       );
+    });
+
+    it("adopts the stale pending order's box instead of buying again", async () => {
+      // The purchase_pending row is 48h old, so the refusal expired. But
+      // the order's box may still exist: one reconciler pass finds it
+      // (created after the pending row, our hostname, right size) and the
+      // provision adopts it instead of purchasing. The pool claim returns
+      // nothing on the adopt-first pass (the orphan is not pooled yet),
+      // then the reconciled row on the stale-branch pass.
+      const pool = makePool({
+        claim: vi
+          .fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const pendingAt = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: pendingAt
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-16", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalledWith(
+        expect.objectContaining({ hostnameOnly: true })
+      );
+    });
+
+    it("buys again when the stale pending order's box is gone", async () => {
+      // Same expired row, but the reconciler finds nothing: fall through
+      // to the purchase as today.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-17", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
     it("fails closed when the pre-purchase inventory read errors", async () => {

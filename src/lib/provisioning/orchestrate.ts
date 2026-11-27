@@ -1214,9 +1214,13 @@ export async function orchestrateProvisioning(
      * recent box `vps_inventory` doesn't know about so the provision can
      * adopt it instead of failing (see `reconcileOrphanedPurchases`).
      * Defaults to the real implementation on the Hostinger client; pass
-     * `null` to disable (tests, break-glass).
+     * `null` to disable (tests, break-glass). Callers may scope a scan
+     * with `maxAgeMs` and `hostnameOnly`; the fail-but-charge retry loop
+     * calls it with no args.
      */
-    orphanReconciler?: (() => Promise<ReconciledOrphan[]>) | null;
+    orphanReconciler?:
+      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+      | null;
     /**
      * Hostinger paid-through lookup used to stamp `vps_inventory.expires_at`
      * on a freshly purchased box. Defaults to the real Hostinger list call;
@@ -1931,7 +1935,9 @@ async function acquireVps(args: {
   vpsAdopter: VpsAdopter;
   vpsProvisioner: VpsProvisioner;
   /** Orphan reconciler for fail-but-charge purchases. Null disables. */
-  reconcileOrphans: (() => Promise<ReconciledOrphan[]>) | null;
+  reconcileOrphans:
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | null;
   /**
    * Hostinger paid-through lookup for the box we just bought, stamped onto
    * the inventory row so adopt-first ranking knows its runway immediately
@@ -2081,6 +2087,63 @@ async function acquireVps(args: {
             `is still payment_initiated (latest purchase progress phase purchase_pending at ${latestPurchase.updatedAt}). ` +
             "Wait for the order to settle or reclaim the box instead of buying another."
         );
+      }
+      // Expired refusal: the order is dead, but the box it paid for may
+      // still be out there. One reconciler pass, scoped to boxes created
+      // after the pending row, wearing our purchase hostname, and absent
+      // from inventory; adopt one before allowing a fresh purchase. A
+      // scan failure never blocks the purchase: fall through as today.
+      if (Number.isFinite(updatedAtMs) && args.reconcileOrphans && vpsPool) {
+        let staleOrphans: ReconciledOrphan[] = [];
+        try {
+          staleOrphans = await args.reconcileOrphans({
+            maxAgeMs: now() - updatedAtMs + 60_000,
+            hostnameOnly: true
+          });
+        } catch (err) {
+          logger.warn("stale pending-order orphan scan failed, falling through to purchase", {
+            businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+        const staleMatch = staleOrphans
+          .filter((orphan) =>
+            orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+          )
+          .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
+        if (staleMatch) {
+          const adopted = skipPoolAdopt
+            ? await tryAdoptSpecificVm({
+                businessId,
+                tier,
+                vpsSize,
+                virtualMachineId: staleMatch.vmId,
+                hostingerBillingSubscriptionId: staleMatch.hostingerBillingSubscriptionId ?? null,
+                vpsPool,
+                vpsAdopter,
+                notes: `adopted stale pending-order orphan for ${businessId}`,
+                getVmState: args.getVmState
+              })
+            : await tryAdoptFromPool({
+                businessId,
+                tier,
+                vpsSize,
+                vpsPool,
+                vpsAdopter,
+                getVmState: args.getVmState
+              });
+          if (adopted) {
+            logger.warn(
+              "stale pending order resolved by adopting the reconciled orphan instead of purchasing",
+              {
+                businessId,
+                adoptedVirtualMachineId: adopted.virtualMachineId,
+                reconciledVmId: staleMatch.vmId
+              }
+            );
+            return adopted;
+          }
+        }
       }
     }
   }
@@ -2383,19 +2446,23 @@ async function runOrchestrator(
   // Fail-but-charge orphan reconciler (see acquireVps). Built lazily on the
   // same Hostinger client; only ever invoked when the purchase endpoint
   // throws, so the default costs nothing on the happy path.
-  let orphanReconciler: (() => Promise<ReconciledOrphan[]>) | null = null;
+  let orphanReconciler:
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | null = null;
   if (deps?.orphanReconciler !== undefined) {
     orphanReconciler = deps.orphanReconciler;
   } else {
     /* c8 ignore start -- production default; tests inject orphanReconciler */
-    orphanReconciler = () =>
+    orphanReconciler = (opts) =>
       reconcileOrphanedPurchases({
         businessId,
         listVirtualMachines: () => hostinger.listVirtualMachines(),
         listInventory: () => listVpsInventory(),
         listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),
         disableAutoRenew: (id) => hostinger.disableBillingAutoRenewal(id),
-        release: releaseVpsToPool
+        release: releaseVpsToPool,
+        maxAgeMs: opts?.maxAgeMs,
+        hostnameOnly: opts?.hostnameOnly
       });
     /* c8 ignore stop */
   }
