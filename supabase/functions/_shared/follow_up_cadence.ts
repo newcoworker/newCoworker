@@ -1231,6 +1231,7 @@ const REFUSAL_PHRASES = [
   "mandame nada",
   "no me mandes nada",
   "no me mandes nada mas",
+  "no mandes nada",
   "not now"
 ] as const;
 

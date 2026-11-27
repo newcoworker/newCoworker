@@ -1486,6 +1486,8 @@ describe("classifyCadenceReply", () => {
     ["Mandame nada", "not_interested"],
     ["No me mandes nada", "not_interested"],
     ["No me mandes nada mas", "not_interested"],
+    // Round 20, item c: "no mandes nada" without "me" is a refusal too.
+    ["No mandes nada", "not_interested"],
     ["Send me anything", "other"],
     // Round 18, item 4: the Spanish "mandame nada" blocks the mandame
     // redirect, so "Deja de escribirme" still ends the series.
