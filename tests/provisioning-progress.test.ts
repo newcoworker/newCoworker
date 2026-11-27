@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   recordProvisioningProgress,
   getLatestProvisioningStatus,
+  getLatestPurchaseStatus,
   getProvisioningLogs,
   hasPriorOpsNewSignupAlert,
   hasPriorOpsProvisioningStuckAlert,
@@ -261,6 +262,220 @@ describe("provisioning/progress", () => {
       "log_payload->>phase",
       "eq",
       "ops_provisioning_stuck_alert_sent"
+    );
+  });
+
+  it("getLatestPurchaseStatus only reads purchase_pending / purchase_completed rows", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: { percent: 12, phase: "purchase_pending" },
+          created_at: "2026-01-01T00:00:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:00:00Z" });
+    // The query must filter to the purchase lifecycle only: the plain
+    // latest row is usually the terminal `failed` row a bad attempt wrote,
+    // which would hide a still-settling order from the no-second-purchase
+    // refusal.
+    expect(db.in).toHaveBeenCalledWith("log_payload->>phase", [
+      "purchase_pending",
+      "purchase_completed"
+    ]);
+  });
+
+  it("getLatestPurchaseStatus returns null when no purchase row", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await expect(
+      getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001")
+    ).resolves.toBeNull();
+  });
+
+  it("getLatestPurchaseStatus returns the order's first purchase_pending time, not the latest beat", async () => {
+    // The pending poll re-emits purchase_pending every minute, so the
+    // latest row's created_at keeps advancing; the refusal and stale-match
+    // cutoffs need the order's FIRST pending time, stored on the row as
+    // purchaseStartedAt. Without it the box created at purchase time falls
+    // outside the stale-match window.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: {
+            percent: 12,
+            phase: "purchase_pending",
+            purchaseStartedAt: "2026-01-01T00:00:00Z"
+          },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:00:00Z" });
+  });
+
+  it("getLatestPurchaseStatus falls back to created_at when the row has no purchaseStartedAt", async () => {
+    // Rows written before purchaseStartedAt was stored carry no start
+    // time; the latest beat is the only anchor they have.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: { percent: 12, phase: "purchase_pending" },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:10:00Z" });
+  });
+
+  it("getLatestPurchaseStatus falls back to created_at when purchaseStartedAt is not a date", async () => {
+    // A stored start time that does not parse is no anchor at all; the
+    // latest beat is the only fallback, same as a missing start time.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: {
+            percent: 12,
+            phase: "purchase_pending",
+            purchaseStartedAt: "not-a-date"
+          },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:10:00Z" });
+  });
+
+  it("getLatestPurchaseStatus returns an empty phase when the row has no phase", async () => {
+    // A row with no phase string still names the order's start time when
+    // it has one; the missing phase reads as empty, never undefined.
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: {
+            percent: 12,
+            purchaseStartedAt: "2026-01-01T00:00:00Z"
+          },
+          created_at: "2026-01-01T00:10:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "", updatedAt: "2026-01-01T00:00:00Z" });
+  });
+
+  it("getLatestPurchaseStatus throws on db error", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: "db fail" } })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await expect(
+      getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001")
+    ).rejects.toThrow(/getLatestPurchaseStatus: db fail/);
+  });
+
+  it("getLatestPurchaseStatus returns null when the latest row has no payload", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { log_payload: null, created_at: "2026-01-01T00:00:00Z" },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await expect(
+      getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001")
+    ).resolves.toBeNull();
+  });
+
+  it("recordProvisioningProgress stores detail on the row", async () => {
+    await recordProvisioningProgress({
+      businessId: "00000000-0000-4000-8000-000000000001",
+      phase: "purchase_pending",
+      percent: 12,
+      message: "m",
+      source: "orchestrator",
+      detail: { orderId: "o1", purchaseStartedAt: "2026-01-01T00:00:00Z" }
+    });
+    expect(insertCoworkerLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        log_payload: expect.objectContaining({
+          phase: "purchase_pending",
+          orderId: "o1",
+          purchaseStartedAt: "2026-01-01T00:00:00Z"
+        })
+      })
     );
   });
 

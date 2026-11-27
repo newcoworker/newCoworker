@@ -27,13 +27,11 @@ import {
   getExistingCustomerMonthlyDisplay,
   getRenewalRateDisplay
 } from "@/lib/pricing";
+import { MembershipPackAddOns } from "@/components/billing/MembershipPackAddOns";
 import {
-  MembershipPackAddOns,
-  membershipPackAddOnsDueTodayCents
-} from "@/components/billing/MembershipPackAddOns";
-import type {
-  MembershipPackAddonOption,
-  MembershipPackAddonSelection
+  membershipPackAddOnsDueTodayCents,
+  type MembershipPackAddonOption,
+  type MembershipPackAddonSelection
 } from "@/lib/billing/membership-pack-addons";
 import {
   formatPlanChangePaidThroughDate,

@@ -12,7 +12,6 @@ import { getCommitmentMonths } from "@/lib/plans/tier";
 import {
   discountedPackCents,
   MEMBERSHIP_PACK_MAX_QTY,
-  membershipPackAddOnsDueTodayCents,
   membershipPackDiscountPercent,
   type MembershipPackAddonCategory,
   type MembershipPackAddonOption,
@@ -162,5 +161,3 @@ export function MembershipPackAddOns({
     </div>
   );
 }
-
-export { membershipPackAddOnsDueTodayCents };

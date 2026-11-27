@@ -112,6 +112,59 @@ describe("reconcileOrphanedPurchases", () => {
     );
   });
 
+  it("hostnameOnly pools only a box wearing this business's purchase hostname", async () => {
+    // The stale pending-order lookup passes hostnameOnly so an unrelated
+    // never-set-up box is never adopted as this order's box. A running box
+    // wearing our purchase hostname still qualifies (signature 2); the
+    // never-set-up box next to it does not.
+    const args = makeArgs({
+      hostnameOnly: true,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 1815606,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-hostname-only"
+        }),
+        vm({ id: 1815607, state: "initial", subscription_id: "hsub-other" })
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([1815606]);
+  });
+
+  it("hostnameOnly skips a never-set-up box wearing another hostname", async () => {
+    // Signature 1 (initial, no template) would qualify on its own, but
+    // hostnameOnly requires the box to wear this business's hostname.
+    const args = makeArgs({
+      hostnameOnly: true,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 1815606, state: "initial", subscription_id: "hsub-other" })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+  });
+
+  it("hostnameOnly skips a box wearing our hostname in a non-live state", async () => {
+    // Signature 2 needs a live state as well as our hostname: a box
+    // wearing the purchase hostname but already in error is not this
+    // order's box.
+    const args = makeArgs({
+      hostnameOnly: true,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 1815606,
+          state: "error",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-dead"
+        })
+      ])
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+  });
+
   it("disables auto-renew BEFORE pooling, and passes the claim guard", async () => {
     // Mirrors the scheduled sweep: pooling a still-renewing box means a
     // later failed adopt retires it with the subscription alive, invisible

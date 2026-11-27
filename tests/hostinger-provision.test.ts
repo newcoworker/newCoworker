@@ -40,6 +40,7 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
       orderId: "o1",
       virtualMachines: [{ id: 42, state: "initial" }]
     }),
+    deletePublicKey: vi.fn().mockResolvedValue(undefined),
     getVirtualMachine: vi.fn(),
     installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
     // Pre-charge preconditions. Defaults are the healthy account: every size
@@ -51,6 +52,7 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
     createPublicKey: ReturnType<typeof vi.fn>;
     createPostInstallScript: ReturnType<typeof vi.fn>;
     purchaseVirtualMachine: ReturnType<typeof vi.fn>;
+    deletePublicKey: ReturnType<typeof vi.fn>;
     getVirtualMachine: ReturnType<typeof vi.fn>;
     installMonarx: ReturnType<typeof vi.fn>;
     listCatalog: ReturnType<typeof vi.fn>;
@@ -156,7 +158,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -197,6 +199,837 @@ describe("provisionVpsForBusiness", () => {
     expect(purchaseArg.setup.install_monarx).toBe(false);
     // FQDN required: Hostinger 422s bare labels since Jul 2026 (VPS:2004).
     expect(purchaseArg.setup.hostname).toMatch(/^nc-[A-Za-z0-9-]+\.newcoworker\.com$/);
+  });
+
+  it("polls for the VM when the purchase returns a pending payment_initiated order", async () => {
+    // The purchase replies with an order and no VM; the VM appears under the
+    // hostname we bought it with once payment settles. The list mock returns
+    // nothing on the first poll, then the VM wearing the purchase hostname.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 42,
+            state: "initial",
+            hostname: purchaseArg.setup.hostname,
+            created_at: new Date().toISOString()
+          }
+        ];
+      });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    const phases: string[] = [];
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: dbInsert },
+        onProgress: (p) => { phases.push(p); }
+      }
+    );
+
+    expect(result.virtualMachineId).toBe(42);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(listVirtualMachines).toHaveBeenCalledTimes(2);
+    expect(phases).toEqual([
+      "keypair_generated",
+      "public_key_uploaded",
+      "purchase_initiated",
+      "purchase_pending",
+      "purchase_completed",
+      "vps_running",
+      "monarx_installed",
+      "ssh_key_persisted"
+    ]);
+  });
+
+  it("polls a pending order without a progress hook", async () => {
+    // The pending poll's progress emission is optional: a caller with no
+    // onProgress must still resolve the order instead of crashing on the
+    // missing hook.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [
+            {
+              id: 42,
+              state: "initial",
+              hostname: purchaseArg.setup.hostname,
+              created_at: new Date().toISOString()
+            }
+          ];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+  });
+
+  it("throws a reconcilable HostingerApiError when a pending order never produces a VM", async () => {
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: (p) => { phases.push(p); }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      // The orchestrator's fail-but-charge reconciler keys on exactly this
+      // shape: HostingerApiError at the purchase endpoint, so it goes and
+      // finds the box by hostname instead of abandoning a paid order.
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { endpoint?: unknown }).endpoint).toBe(
+        "/api/vps/v1/virtual-machines"
+      );
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect((e as Error).message).toMatch(/reconcile before retrying/);
+      expect(phases).toContain("purchase_pending");
+    }
+  });
+
+  it("never picks the tenant's live box when it wears the purchase hostname", async () => {
+    // The hostname is fixed per business, so the tenant's LIVE box matches
+    // the pending poll on the first try. It is in vps_inventory (assigned
+    // to this business), so the poll must skip it even though its
+    // created_at looks fresh, and time out instead of handing the live
+    // box to the provisioner as if it were the new order's VM.
+    const liveCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      return [
+        {
+          id: 77,
+          state: "running",
+          hostname: purchaseArg.setup.hostname,
+          created_at: liveCreatedAt
+        }
+      ];
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([
+              {
+                vm_id: 77,
+                assigned_business_id: "biz-1",
+                state: "assigned"
+              }
+            ])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+  });
+
+  it("never picks a prior failed attempt's box when it wears the purchase hostname", async () => {
+    // A box from an earlier failed attempt wears the same fixed hostname
+    // and is NOT in vps_inventory, so the inventory exclusion cannot save
+    // us. Its created_at predates this purchase, so the freshness window
+    // (no earlier than 5s before the purchase started) must skip it and
+    // the poll must time out instead of adopting the stale box.
+    const staleCreatedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      return [
+        {
+          id: 78,
+          state: "running",
+          hostname: purchaseArg.setup.hostname,
+          created_at: staleCreatedAt
+        }
+      ];
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+  });
+
+  it("throws instead of guessing when two fresh VMs match the purchase hostname", async () => {
+    const freshCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      const hostname = purchaseArg.setup.hostname;
+      return [
+        { id: 81, state: "initial", hostname, created_at: freshCreatedAt },
+        { id: 82, state: "initial", hostname, created_at: freshCreatedAt }
+      ];
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/refusing to guess which VM/);
+      expect((e as Error).message).toMatch(/2 fresh VMs match/);
+    }
+  });
+
+  it("tags the multiple-match refusal as a purchase-endpoint HostingerApiError for orphan recovery", async () => {
+    // Same setup as "throws instead of guessing", but asserting the error
+    // shape: the orchestrator's fail-but-charge reconciler only runs when
+    // the error is a HostingerApiError at the purchase endpoint, so a
+    // plain Error here would abandon a paid order instead of adopting it.
+    const freshCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      const hostname = purchaseArg.setup.hostname;
+      return [
+        { id: 81, state: "initial", hostname, created_at: freshCreatedAt },
+        { id: 82, state: "initial", hostname, created_at: freshCreatedAt }
+      ];
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { endpoint?: unknown }).endpoint).toBe(
+        "/api/vps/v1/virtual-machines"
+      );
+      expect((e as Error).message).toMatch(/refusing to guess which VM/);
+    }
+  });
+
+  it("emits purchase_pending before the inventory read, so a failing read still leaves a pending row", async () => {
+    // The inventory read gates the pending poll. If it fails, the poll
+    // never runs, so without an up-front emit no pending row exists and
+    // the next retry would buy again. The emit must land the moment the
+    // payment_initiated reply comes back, before the read.
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockRejectedValue(new Error("inventory db down"))
+          },
+          onProgress: (p) => { phases.push(p); }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/cannot verify the pending Hostinger order/);
+      expect(phases).toEqual([
+        "keypair_generated",
+        "public_key_uploaded",
+        "purchase_initiated",
+        "purchase_pending"
+      ]);
+    }
+  });
+
+  it("fails closed when the up-front purchase_pending write errors", async () => {
+    // The 24 hour no-second-purchase block lives on the pending row. If
+    // its write fails and the poll runs anyway, a later failure leaves no
+    // row behind and the next retry buys again. Await the write and fail
+    // before polling.
+    const listVirtualMachines = vi.fn().mockResolvedValue([]);
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      }),
+      listVirtualMachines
+    });
+    const onProgress = vi.fn(async (phase: string) => {
+      if (phase === "purchase_pending") throw new Error("progress db down");
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress
+        }
+      )
+    ).rejects.toThrow(/purchase_pending write failed/);
+    expect(listVirtualMachines).not.toHaveBeenCalled();
+  });
+
+  it("re-emits purchase_pending from the poll after a minute so the job heartbeat stays fresh", async () => {
+    // The pending poll beats at most once a minute. A settle that takes
+    // over a minute must re-emit (carrying the same purchaseStartedAt) so
+    // the stuck-job checker never claims the job mid-settle.
+    const T0 = Date.now();
+    let nowCalls = 0;
+    const now = vi.fn(() => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? T0 : T0 + 61_000;
+    });
+    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [
+            {
+              id: 42,
+              state: "initial",
+              hostname: purchaseArg.setup.hostname,
+              created_at: new Date(T0 + 30_000).toISOString()
+            }
+          ];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        // The fake clock jumps 61s for the beat, so the poll window must
+        // outlast the jump.
+        readyTimeoutMs: 300_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) },
+        now,
+        onProgress: (phase, detail) => {
+          progress.push({ phase, detail });
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+    const pending = progress.filter((p) => p.phase === "purchase_pending");
+    expect(pending).toHaveLength(2);
+    expect(pending[0]?.detail).toMatchObject({ orderId: "o-pending", elapsedMs: 0 });
+    expect(pending[1]?.detail).toMatchObject({
+      orderId: "o-pending",
+      purchaseStartedAt: new Date(T0).toISOString()
+    });
+    expect(pending[1]?.detail.elapsedMs).toBeGreaterThan(0);
+  });
+
+  it("skips a VM with no created_at in the pending poll (it cannot be proven fresh)", async () => {
+    // Coverage for the created_at fallback in waitForPendingOrderVm: a VM
+    // wearing our hostname but carrying no created_at can never be proven
+    // to be this order's box, so the poll rides it out until the deadline
+    // instead of adopting it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 99,
+            state: "running",
+            hostname: purchaseArg.setup.hostname
+          }
+        ];
+      })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: vi.fn()
+        }
+      )
+    ).rejects.toThrow(/still payment_initiated/);
+  });
+
+  it("ignores VMs wearing another hostname in the pending poll", async () => {
+    // Coverage for the hostname-mismatch arm of the pending poll filter:
+    // a VM from another tenant's order must never count, even when it is
+    // fresh. The poll waits past it until this order's own VM appears.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            id: 99,
+            state: "running",
+            hostname: "someone-else.newcoworker.com",
+            created_at: new Date().toISOString()
+          }
+        ])
+        .mockImplementation(async () => {
+          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+          return [
+            {
+              id: 42,
+              state: "initial",
+              hostname: purchaseArg.setup.hostname,
+              created_at: new Date().toISOString()
+            }
+          ];
+        }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 50
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) },
+        onProgress: vi.fn()
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+  });
+
+  it("names an unknown order in the multiple-match refusal when the purchase returned no order id", async () => {
+    // Coverage for the orderId fallback in waitForPendingOrderVm: two
+    // fresh VMs wearing our hostname with no order id on the purchase
+    // must refuse to guess, naming the order unknown.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: null,
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        const fresh = new Date().toISOString();
+        return [
+          { id: 42, state: "running", hostname: purchaseArg.setup.hostname, created_at: fresh },
+          { id: 43, state: "running", hostname: purchaseArg.setup.hostname, created_at: fresh }
+        ];
+      })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: { insertVpsSshKey: vi.fn() },
+          onProgress: vi.fn()
+        }
+      )
+    ).rejects.toThrow(/refusing to guess which VM the pending Hostinger order unknown created/);
+  });
+
+  it("rides out transient list-VMs errors in the pending poll until a VM appears", async () => {
+    // A 500 then a network failure (HostingerApiError status 0) must not
+    // fail the poll: the order is still settling, so the poll keeps going
+    // until the deadline and accepts the VM when it finally appears.
+    const freshCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 500, { message: "boom" })
+      )
+      .mockRejectedValueOnce(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 0, null)
+      )
+      .mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 42,
+            state: "initial",
+            hostname: purchaseArg.setup.hostname,
+            created_at: freshCreatedAt
+          }
+        ];
+      });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+    expect(listVirtualMachines).toHaveBeenCalledTimes(3);
+  });
+
+  it("fails fast on a non-transient list-VMs error in the pending poll", async () => {
+    // A 422 is not transient: the list call itself is wrong (bad token,
+    // bad filter), and retrying it until the deadline would only burn the
+    // 25 minute window. Fail immediately so the orchestrator sees the real
+    // error.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 422, {
+          message: "unprocessable"
+        })
+      );
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { status?: unknown }).status).toBe(422);
+      expect(listVirtualMachines).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("heartbeats at least every 10 minutes during a 20 minute build", async () => {
+    // waitForVpsReady polls a box that takes 20 minutes to reach running.
+    // The stuck-job checker kills jobs after 10 minutes of silence, so the
+    // wait must emit vps_waiting_ready at most once a minute for the whole
+    // build. A fake clock advances on each sleep so the 20 minutes pass
+    // without waiting.
+    let fakeNow = 0;
+    const now = () => fakeNow;
+    const sleep = vi.fn().mockImplementation(async (ms: number) => {
+      fakeNow += ms;
+    });
+    let polls = 0;
+    const client = makeClientStub({
+      getVirtualMachine: vi.fn().mockImplementation(async () => {
+        polls += 1;
+        if (polls < 20) return { id: 42, state: "installing", ipv4: [] };
+        return { id: 42, state: "running", ipv4: [{ id: 1, address: "1.2.3.4" }] };
+      })
+    });
+    const beats: number[] = [];
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 60_000,
+        readyTimeoutMs: 25 * 60 * 1000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep,
+        now,
+        db: { insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }) },
+        onProgress: (p) => {
+          if (p === "vps_waiting_ready") beats.push(fakeNow);
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(beats.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < beats.length; i += 1) {
+      expect(beats[i] - beats[i - 1]).toBeLessThanOrEqual(10 * 60 * 1000);
+    }
   });
 
   it("uses Hostinger billing subscription lookup when purchase response omits subscription_id", async () => {
@@ -534,7 +1367,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -653,7 +1486,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -713,7 +1546,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -764,7 +1597,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 
@@ -1091,6 +1924,104 @@ describe("provisionVpsForBusiness", () => {
     });
   });
 
+  describe("uploaded SSH key revocation on failure", () => {
+    it("revokes the uploaded public key when the purchase fails", async () => {
+      const client = makeClientStub({
+        purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("card declined"))
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/card declined/);
+      // The key was uploaded (id 9) but no DB row references it: the row is
+      // only written on success in step 7. Revoke it so the failed attempt
+      // leaves no live credential behind.
+      expect(client.deletePublicKey).toHaveBeenCalledTimes(1);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
+    });
+
+    it("revokes the uploaded public key when a post-purchase step fails", async () => {
+      const client = makeClientStub({
+        getVirtualMachine: vi
+          .fn()
+          .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+          .mockResolvedValueOnce({ id: 42, state: "error", ipv4: [] })
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/state=error/);
+      expect(client.deletePublicKey).toHaveBeenCalledTimes(1);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
+    });
+
+    it("does not revoke the key when provisioning succeeds", async () => {
+      const client = makeClientStub({
+        getVirtualMachine: vi.fn().mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+      });
+      await provisionVpsForBusiness(
+        { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn().mockResolvedValue({
+              id: "row-uuid",
+              business_id: "biz-1",
+              hostinger_vps_id: "42",
+              hostinger_public_key_id: 9,
+              public_key: fakeKeypair.publicKey,
+              private_key_pem: fakeKeypair.privateKeyPem,
+              fingerprint_sha256: fakeKeypair.fingerprintSha256,
+              ssh_username: "root",
+              created_at: "2026-01-01T00:00:00Z",
+              rotated_at: null
+            })
+          }
+        }
+      );
+      expect(client.deletePublicKey).not.toHaveBeenCalled();
+    });
+
+    it("still throws the original error when the revoke itself fails", async () => {
+      const client = makeClientStub({
+        deletePublicKey: vi.fn().mockRejectedValue(new Error("Hostinger 500")),
+        purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("card declined"))
+      });
+      await expect(
+        provisionVpsForBusiness(
+          { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+          {
+            client: client as unknown as HostingerClient,
+            generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            db: { insertVpsSshKey: vi.fn() }
+          }
+        )
+      ).rejects.toThrow(/card declined/);
+      expect(client.deletePublicKey).toHaveBeenCalledWith(9);
+    });
+  });
+
   it("bails when getVirtualMachine eventually reports state=error", async () => {
     const client = makeClientStub({
       getVirtualMachine: vi
@@ -1117,7 +2048,7 @@ describe("provisionVpsForBusiness", () => {
   // Regression: the poll loop previously only checked state=error, so a VPS
   // that landed in `stopped` (billing decline / manual hPanel stop) or
   // `suspended` (account review) during provisioning would be polled for
-  // the full readyTimeout (default 15 min) before failing. Both are
+  // the full readyTimeout (default 25 min) before failing. Both are
   // terminal from the orchestrator's perspective and must fail fast.
   it.each(["stopped", "suspended"] as const)(
     "bails when getVirtualMachine reports terminal state=%s",
@@ -1234,7 +2165,7 @@ describe("provisionVpsForBusiness", () => {
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
         db: { insertVpsSshKey: dbInsert },
-        onProgress: (p) => phases.push(p)
+        onProgress: (p) => { phases.push(p); }
       }
     );
 

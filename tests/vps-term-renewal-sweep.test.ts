@@ -666,6 +666,58 @@ describe("runTermRenewalSweep", () => {
     expect(deps.releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
   });
 
+  it("heartbeats the migration job through a long restore so the stuck-job checker cannot start a second run", async () => {
+    // The cutover phases write no progress rows, so a background beat
+    // every 60s keeps the job fresh for the whole migration. A restore
+    // that takes 10 minutes must see a beat every minute of it; without
+    // the interval the job goes stale at 10 minutes and the watchdog
+    // claims it, starting a second migration on the same tenant.
+    vi.useFakeTimers();
+    try {
+      const heartbeatProvisioningJob = vi.fn(async () => undefined);
+      const deps = makeDeps({
+        heartbeatProvisioningJob,
+        restoreBusinessData: vi.fn(async () => {
+          await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+          return {};
+        })
+      });
+      const result = await runTermRenewalSweep(deps, { now: NOW });
+
+      expect(result.migrated).toBe(1);
+      expect(heartbeatProvisioningJob).toHaveBeenCalledTimes(10);
+      expect(heartbeatProvisioningJob).toHaveBeenCalledWith(BIZ);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still counts a migration when the heartbeat throws", async () => {
+    // Both rejection shapes: a real Error, and a bare thrown value, which
+    // the handler has to stringify rather than read `.message` off. The
+    // beat has to actually fire during the migration, so the restore holds
+    // the job for two minutes while the interval beats (and throws) twice.
+    vi.useFakeTimers();
+    try {
+      for (const thrown of [new Error("ledger down"), "ledger down, no Error wrapper"]) {
+        const deps = makeDeps({
+          heartbeatProvisioningJob: vi.fn(async () => {
+            throw thrown;
+          }),
+          restoreBusinessData: vi.fn(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
+            return {};
+          })
+        });
+        const result = await runTermRenewalSweep(deps, { now: NOW });
+        expect(result.migrated).toBe(1);
+        expect(deps.heartbeatProvisioningJob).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // The pooled row's expires_at means paid-through, so it must follow
   // paidThroughFromBillingSub (expires_at first). nextBillingTimestamp has the
   // opposite precedence, and using it would record a LATER date than the box
@@ -941,6 +993,43 @@ describe("runTermRenewalSweep", () => {
       deps
     );
     expect(result).toEqual({ ok: false, detail: "business not found" });
+  });
+
+  it("refuses cutover when the new box id equals the old box id", async () => {
+    // The pending-order poll guards against mistaking the tenant's live
+    // box for a fresh VM, but the cutover is the last line of defense: if
+    // the provision somehow returns the live box's own id as the "new"
+    // box, cutting over would stop the only live box and then never-renew
+    // it. Refuse, fail the job, and leave the old box running.
+    const deps = makeDeps({
+      orchestrateProvisioning: vi.fn(async () => ({
+        vpsId: "1800985",
+        hostingerBillingSubscriptionId: "hbs-old"
+      }))
+    });
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "test",
+        purpose: "term_renewal",
+        requestedBy: "test",
+        hostingerTerm: "1m",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      deps
+    );
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/refusing cutover/);
+    expect(result.detail).toMatch(/1800985/);
+    expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.stringContaining("refusing cutover")
+    );
+    expect(deps.hostinger.stopVirtualMachine).not.toHaveBeenCalled();
   });
 
   it("stops after three 503 retries and aborts before backup", async () => {

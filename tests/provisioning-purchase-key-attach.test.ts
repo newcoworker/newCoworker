@@ -41,7 +41,7 @@ vi.mock("@/lib/hostinger/provision", async (importOriginal) => {
 
 vi.mock("@/lib/provisioning/progress", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/provisioning/progress")>();
-  return { ...actual, recordProvisioningProgress };
+  return { ...actual, recordProvisioningProgress, getLatestPurchaseStatus: vi.fn().mockResolvedValue(null) };
 });
 
 const { defaultVpsProvisioner, waitForPostInstallQuiescence } = await import(
@@ -134,6 +134,41 @@ describe("production purchase wiring", () => {
       percent: 10
     });
     expect(recordProvisioningProgress.mock.calls[0][0].message).toContain("item-x");
+  });
+
+  it("records a purchase_pending breadcrumb while a pending order settles", async () => {
+    provisionVpsForBusiness.mockResolvedValue({
+      virtualMachineId: 42,
+      publicIp: "1.2.3.4",
+      sshUsername: "root",
+      sshKey: {},
+      publicKeyId: 9,
+      postInstallScriptId: 555,
+      hostingerBillingSubscriptionId: "sub_1"
+    });
+    await defaultVpsProvisioner({} as unknown as HostingerClient)({
+      businessId: "biz-1",
+      tier: "standard",
+      vpsSize: "kvm2"
+    });
+    const deps = provisionVpsForBusiness.mock.calls[0][1] as {
+      onProgress: (phase: string, meta?: Record<string, unknown>) => void;
+    };
+
+    // A pending order settles for minutes with no other progress, and each
+    // of these rows is also the job heartbeat: without them the stuck-job
+    // checker would claim the job at 10 minutes and start a second run.
+    deps.onProgress("purchase_pending", {
+      orderId: "o-pending",
+      hostname: "nc-biz.example.com"
+    });
+    expect(recordProvisioningProgress).toHaveBeenCalledTimes(1);
+    expect(recordProvisioningProgress.mock.calls[0][0]).toMatchObject({
+      businessId: "biz-1",
+      phase: "purchase_pending",
+      percent: 12
+    });
+    expect(recordProvisioningProgress.mock.calls[0][0].message).toContain("o-pending");
   });
 
   it("swallows a failed breadcrumb write: the charge must not hinge on a log row", async () => {
