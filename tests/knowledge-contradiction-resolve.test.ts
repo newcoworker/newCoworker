@@ -3910,8 +3910,21 @@ describe("knowledge-contradiction resolve", () => {
         expect(matching, `${sentence} / ${key}`).toHaveLength(1);
         // Neither source conflicts with itself: the memory is uniform
         // for every key by construction, and the identity is too
-        // unless the row intentionally states two values for one key.
-        expect(detectConflicts([memorySource]), `${sentence} / ${key} memory`).toHaveLength(0);
+        // unless the row intentionally states two values for one key
+        // (a second range taking the same day, as in "Mon-Fri
+        // 9am-5pm, open 10am-2pm", where the second range takes the
+        // earlier weekday). The memory inherits that shape: changing
+        // one of the two values still leaves two values for the key.
+        const memoryFacts = extractFacts(memorySource);
+        const memoryByKey = new Map<string, Set<string | number>>();
+        for (const fact of memoryFacts) {
+          const seen = memoryByKey.get(fact.factKey) ?? new Set<string | number>();
+          seen.add(fact.normalized);
+          memoryByKey.set(fact.factKey, seen);
+        }
+        if (![...memoryByKey.values()].some((values) => values.size > 1)) {
+          expect(detectConflicts([memorySource]), `${sentence} / ${key} memory`).toHaveLength(0);
+        }
         const identityFacts = extractFacts(identitySource);
         const byKey = new Map<string, Set<string | number>>();
         for (const fact of identityFacts) {
