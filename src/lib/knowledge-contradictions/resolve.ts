@@ -331,6 +331,52 @@ function daySegmentOccurrenceKinds(
 }
 
 /**
+ * Each occurrence of `excerpt` in `text` with the days its segment
+ * states it for (round 10, n80x): an empty set means the segment
+ * names no day, after the rule 1 inheritance from the nearest earlier
+ * segment in the same sentence that names one. A sentence is found
+ * per occurrence, so occurrences in different sentences classify
+ * independently.
+ */
+function plainHoursOccurrences(
+  text: string,
+  excerpt: string
+): Array<{ index: number; days: Set<string> }> {
+  const found: Array<{ index: number; days: Set<string> }> = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(excerpt, from);
+    if (index === -1) break;
+    const span = sentenceSpan(text, index, index + excerpt.length);
+    const sentence = text.slice(span.start, span.end);
+    const segments = daySegments(sentence);
+    const offset = index - span.start;
+    const segment = segments.find((seen) => offset >= seen.start && offset < seen.end);
+    if (segment) {
+      found.push({
+        index,
+        days: segmentEffectiveDays(sentence, segments, segments.indexOf(segment))
+      });
+    }
+    from = index + excerpt.length;
+  }
+  return found;
+}
+
+/**
+ * Replace `excerpt` with `confirmedValue` only where it states plain
+ * hours: occurrences in segments naming no day. When any occurrence
+ * sits in a segment naming a day, the text is returned unchanged so
+ * the location fails instead of rewriting one day's hours as plain
+ * hours.
+ */
+function replacePlainHoursExcerpt(text: string, excerpt: string, confirmedValue: string): string {
+  const occurrences = plainHoursOccurrences(text, excerpt);
+  if (occurrences.some((found) => found.days.size > 0)) return text;
+  return replaceAll(text, excerpt, confirmedValue);
+}
+
+/**
  * The offsets, within `sentence`, of the occurrences of `excerpt`
  * that state the hours for `dayQualifier` (round 10, rule 1): a
  * segment naming the day counts; a segment naming another day does
@@ -455,6 +501,16 @@ function staleSpellingsIn(
       } satisfies MoneyValue
     ).filter((spelling) => spelling !== confirmedValue);
   }
+  // Round 10 (n80x): a plain hours conflict names no day, so only an
+  // occurrence in a segment naming no day counts as a stale spelling;
+  // an identical hours string stated for a day is not one. The
+  // confirmed value itself is never stale.
+  if (fact.kind === "hours" && !dayQualifier) {
+    if (location.excerpt === confirmedValue) return [];
+    return plainHoursOccurrences(text, location.excerpt).some((found) => found.days.size === 0)
+      ? [location.excerpt]
+      : [];
+  }
   return literalStaleSpellings(text, location, confirmedValue, dayQualifier);
 }
 
@@ -533,6 +589,13 @@ function replaceStaleSpellings(
   // the location instead of guessing which day to rewrite.
   if (dayQualifier) {
     return replaceExcerptInDaySentence(text, location.excerpt, dayQualifier, confirmedValue);
+  }
+  // Round 10 (n80x): a plain hours conflict rewrites only occurrences
+  // in segments naming no day; when any occurrence names a day the
+  // text is returned unchanged so the location fails instead of
+  // rewriting one day's hours as plain hours.
+  if (claim === undefined && fact?.kind === "hours") {
+    return replacePlainHoursExcerpt(text, location.excerpt, confirmedValue);
   }
   let next = text;
   for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim)) {
