@@ -3870,6 +3870,122 @@ describe("knowledge-contradiction resolve", () => {
     ).toEqual(["hours=10am-2pm", "hours:weekday=9am-5pm"]);
   });
 
+  it("rewrites only the plain hours occurrence when a skipped range shares the excerpt", async () => {
+    // Round 22 (part 1, test a): identity "Open 9am-5pm,
+    // holidays 9am-5pm." against memory "Open 6am-7am.": the
+    // confirm rewrites only the first 9am-5pm and leaves the
+    // holidays range exactly as written. On the parent head the
+    // plain replace rewrites every occurrence, including the
+    // skipped one.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 9am-5pm, holidays 9am-5pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 6am-7am, holidays 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a skipped lunch range alone on a weekday confirm", async () => {
+    // Round 22 (part 1, test b): identity "Mon-Fri 9am-5pm,
+    // closed for lunch 12pm-1pm.": no lunch range changes on the
+    // weekday confirm, or on any confirm: the lunch hours are
+    // skipped in detection, so they are never a rewrite target.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Mon-Fri 9am-5pm, closed for lunch 12pm-1pm.";
+    harness.state.memoryDoc = "Mon-Fri 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Mon-Fri 6am-7am, closed for lunch 12pm-1pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a plain hours location whose excerpt only sits in a skipped range", async () => {
+    // Round 22 (part 1, fail closed): the excerpt "9am-5pm"
+    // occurs only as holidays hours, so there is no plain-hours
+    // occurrence to rewrite. The location fails and the conflict
+    // stays open instead of editing the skipped range. On the
+    // parent head the plain replace rewrites the holidays range.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "holidays 9am-5pm.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("holidays 9am-5pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
   it("resolves every hours fact in the corpus end to end", async () => {
     // Round 18: the property that stops the round-by-round churn.
     // Round 19: it holds unconditionally, with no exemption list.
@@ -3912,9 +4028,15 @@ describe("knowledge-contradiction resolve", () => {
         // itself: a day key is stated by the occurrences whose bound
         // set equals it, bare hours by the occurrences binding to no
         // day. A day-less occurrence never states a day's hours.
+        // Round 22 (part 1): a skipped occurrence states no fact at
+        // all, so it is never targeted: the memory keeps it as
+        // written, and the tail check below asserts the confirm
+        // leaves every skipped range byte-identical.
         const targeted = plainHoursOccurrences(sentence, excerpt)
-          .filter((found) =>
-            qualifier === null ? found.days.size === 0 : sameDays(found.days, targetDays)
+          .filter(
+            (found) =>
+              !found.skipped &&
+              (qualifier === null ? found.days.size === 0 : sameDays(found.days, targetDays))
           )
           .map((found) => found.index);
         expect(targeted.length, `${sentence} / ${key} targeted`).toBeGreaterThan(0);

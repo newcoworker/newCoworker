@@ -692,5 +692,89 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
       { excerpt: "8am-6pm", key: "hours", ambiguous: false, skipped: true }
     ]
+  },
+  // Round 22 (part 1): a plain-hours confirm must never rewrite a
+  // skipped range that shares the excerpt: the first range states
+  // plain hours and the holidays range is skipped, so a confirm
+  // rewrites only the first occurrence.
+  {
+    sentence: "Open 9am-5pm, holidays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 22 (part 1): the weekday confirm rewrites the weekday
+  // range and leaves the skipped lunch range byte-identical.
+  {
+    sentence: "Mon-Fri 9am-5pm, closed for lunch 12pm-1pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "12pm-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 22 (part 2): "except holidays" is an exclusion that keeps
+  // the range's own day binding, the same way ", closed holidays"
+  // already works. Only a range that is holidays' own hours is
+  // skipped.
+  {
+    sentence: "Mon-Fri 9am-5pm except holidays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  {
+    sentence: "Fridays 8am-2pm except holidays",
+    ranges: [{ excerpt: "8am-2pm", key: "hours:friday", ambiguous: false }]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm except major holidays, Sat 10am-2pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm except holidays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "We are open 9am-5pm except on holidays",
+    ranges: [{ excerpt: "9am-5pm", key: "hours", ambiguous: false }]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm, holidays 9am-5pm",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 22 (part 2): amenity ranges are skipped like the other
+  // non-day qualifiers: the pool hours never become plain hours.
+  {
+    sentence: "Front desk 24 hours, pool 8am-8pm",
+    suppressed: true,
+    ranges: [{ excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true }]
+  },
+  // Round 22 (part 2): a label after a range in its own segment
+  // names that range, up to the next range: "lunch" after the
+  // first range skips it just as "lunch" before the second range
+  // skips that one, so the sentence states no day's hours.
+  {
+    sentence: "Open 9am-5pm lunch 12pm-1pm",
+    suppressed: true,
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "12pm-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 22 (part 2): a label past the next range belongs to
+  // that later range, not to the range before it: only the lunch
+  // range is skipped, and the first range still states plain
+  // hours.
+  {
+    sentence: "Open 9am-5pm 10am-2pm lunch",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours", ambiguous: false, skipped: true }
+    ]
   }
 ];
