@@ -1231,6 +1231,8 @@ const REFUSAL_PHRASES = [
   "mandame nada",
   "no me mandes nada",
   "no me mandes nada mas",
+  // Bare only: findRefusal only lets this through as the whole reply
+  // or with a "mas" / "por favor" / "gracias" tail.
   "no mandes nada",
   "not now"
 ] as const;
@@ -2340,6 +2342,22 @@ function findRefusal(body: string): { phrase: string; rest: string } | null {
     }
     // "unsubscribe" counts only bare or as "unsubscribe me".
     if (phrase === "unsubscribe" && rest.startsWith("from ")) continue;
+    // "No mandes nada" refuses only as a bare refusal: the whole
+    // message, or followed by "mas", "por favor", "gracias" or
+    // punctuation (cleanup already strips punctuation, so a bare
+    // "no mandes nada" with a comma after it reads as the whole
+    // message here). Any other trailing text stays other: "no mandes
+    // nada a mi esposa" is about someone else, "no mandes nada
+    // hasta enero" is a time limit, not a refusal.
+    if (
+      phrase === "no mandes nada" &&
+      rest !== "" &&
+      rest !== "mas" &&
+      rest !== "por favor" &&
+      rest !== "gracias"
+    ) {
+      continue;
+    }
     // Continuations match whole words only: "how" inside "showings"
     // and "what" inside "somewhat" are not continuations, so the
     // refusal stands. A real whole-word "how" still continues.

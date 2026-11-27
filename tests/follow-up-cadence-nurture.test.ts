@@ -1488,6 +1488,15 @@ describe("classifyCadenceReply", () => {
     ["No me mandes nada mas", "not_interested"],
     // Round 20, item c: "no mandes nada" without "me" is a refusal too.
     ["No mandes nada", "not_interested"],
+    // Round 21: bare "no mandes nada" refuses only as the whole reply,
+    // optionally followed by "mas", "por favor", "gracias" or
+    // punctuation. Any other trailing text stays other.
+    ["No mandes nada mas", "not_interested"],
+    ["No mandes nada, gracias", "not_interested"],
+    ["No mandes nada por favor", "not_interested"],
+    ["No mandes nada a mi esposa", "other"],
+    ["No mandes nada a mi correo", "other"],
+    ["No mandes nada hasta enero", "other"],
     ["Send me anything", "other"],
     // Round 18, item 4: the Spanish "mandame nada" blocks the mandame
     // redirect, so "Deja de escribirme" still ends the series.
