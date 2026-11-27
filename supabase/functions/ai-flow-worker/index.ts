@@ -4271,6 +4271,10 @@ async function followUpCadenceStep(
     hasEmail: Boolean(email),
     connected: false,
     humanReplied,
+    // The reply behind humanReplied, so the decision measures the pause
+    // from the reply itself: a late wake (nurture interval longer than
+    // the pause) goes ahead and sends instead of deferring again.
+    humanReplyAtMs: replyTrigger ? replyTrigger.createdAtMs : 0,
     optedOut,
     pausedUntilMs,
     booked,

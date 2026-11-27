@@ -750,6 +750,56 @@ describe("nurture pause on reply", () => {
     expect(resumed.state.rotation).toBe(2);
   });
 
+  it("a late wake after the reply-anchored pause ended goes ahead and sends", () => {
+    const first = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR }),
+      facts: facts({ nowMs: ANCHOR + 180 * 60_000 })
+    });
+    expect(first.action).toBe("send_sms");
+    if (first.action !== "send_sms") return;
+    // Reply one day after the anchor; the worker stamps the pause from
+    // the reply itself, so it ends five days later. The next pool
+    // message is due one interval after the first send, and the wake
+    // lands on it, eight days after the pause already ended.
+    const replyAtMs = ANCHOR + 24 * 60 * 60_000;
+    const pauseEnd = replyAtMs + 5 * 24 * 60 * 60_000;
+    const wakeMs = ANCHOR + 180 * 60_000 + 14 * 24 * 60 * 60_000;
+    const late = decideFollowUp({
+      cadence,
+      state: first.state,
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: true,
+        humanReplyAtMs: replyAtMs,
+        pausedUntilMs: pauseEnd
+      })
+    });
+    expect(late.action).toBe("send_email");
+    if (late.action !== "send_email") return;
+    expect(late.body).toContain("A quick note from Amy");
+    expect(late.state.rotation).toBe(2);
+  });
+
+  it("measures a nurture reply pause from the reply, not from the wake", () => {
+    const replyAtMs = ANCHOR + 24 * 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: ANCHOR, rotation: 1 }),
+      facts: facts({
+        nowMs: ANCHOR + 3 * 24 * 60 * 60_000,
+        humanReplied: true,
+        humanReplyAtMs: replyAtMs,
+        pausedUntilMs: 0
+      })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: replyAtMs + 5 * 24 * 60 * 60_000
+    });
+  });
+
   it("extends the pause when a reply lands during it", () => {
     const pauseEnd = ANCHOR + 5 * 24 * 60 * 60_000;
     const extended = decideFollowUp({

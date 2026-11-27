@@ -229,6 +229,14 @@ export type CadenceFacts = {
    * nurture mode.
    */
   pauseDays?: number | null;
+  /**
+   * Nurture only: created_at of the reply behind humanReplied, as UTC
+   * millis, 0 when the reply carries none or junk. The decision measures
+   * the pause from the reply, never from the wake: a late wake (nurture
+   * interval longer than the pause) goes ahead and sends instead of
+   * deferring again.
+   */
+  humanReplyAtMs?: number;
 };
 
 export type CadenceDoneReason =
@@ -2698,14 +2706,26 @@ export function decideFollowUp(input: {
   }
   if (facts.humanReplied) {
     if (nurture) {
-      // A plain reply pauses nurture instead of ending it. The worker
+      // A plain reply pauses nurture instead of ending it. The pause is
+      // measured from the reply itself, not from this wake: when the
+      // nurture interval is longer than the pause, the wake lands after
+      // the pause already ended, and deferring again from the wake
+      // would stretch it. A late wake goes ahead and sends. The worker
       // stamps the pause var too, so a reply during the pause extends it
       // and the inbound path parks the run; this is the backstop when the
-      // var was never stamped.
+      // var was never stamped. A reply with no usable created_at falls
+      // back to this wake, matching the worker's backstop.
       const days = nurturePauseDays(cadence, facts.pauseDays);
-      return defer("paused", pushOutOfQuiet(cadence, facts.nowMs + days * DAY_MS), state);
+      const replyAtMs = facts.humanReplyAtMs ?? 0;
+      const pauseEndMs =
+        replyAtMs > 0 ? replyAtMs + days * DAY_MS : facts.nowMs + days * DAY_MS;
+      if (pauseEndMs > facts.nowMs) {
+        return defer("paused", pushOutOfQuiet(cadence, pauseEndMs), state);
+      }
+      // The reply-anchored pause already ended: fall through and send.
+    } else {
+      return { action: "done", reason: "human_replied", state };
     }
-    return { action: "done", reason: "human_replied", state };
   }
 
   if (!state.anchorMs) state.anchorMs = facts.nowMs;
