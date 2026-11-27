@@ -390,6 +390,11 @@ type AnyClient = any;
  * the pause was stamped, so a created_at cutoff alone cannot tell it from
  * a genuinely new reply. Without a recorded trigger the time cutoff is the
  * only guard, and a late insert still counts (the pre-trigger behavior).
+ * Both channels are read, newest first, and the later reply wins; on a
+ * tie the SMS wins, matching the not-interested classifier. An unordered
+ * limit(1) used to return whichever row the store handed back first, so
+ * an old reply could stand in for a fresh one and nurture could send
+ * right after the lead answered.
  * Returns the found row's channel, id, and created_at so the caller can
  * record it as the trigger and stamp a new pause from the reply itself
  * when it stamps a new pause from this reply.
@@ -403,6 +408,7 @@ export async function followUpHumanReplied(
   trigger: ResponsePauseTrigger = {}
 ): Promise<FoundHumanReply | null> {
   const sinceIso = new Date(anchorMs).toISOString();
+  let sms: FoundHumanReply | null = null;
   if (dial) {
     // The trigger row is excluded by id: it may have been inserted after
     // the pause was stamped, so its created_at alone cannot tell it from
@@ -415,13 +421,14 @@ export async function followUpHumanReplied(
       .eq("customer_e164", dial)
       .gt("created_at", sinceIso);
     if (trigger.sms) smsQuery = smsQuery.neq("id", trigger.sms);
-    const { data, error } = await smsQuery.limit(1);
+    const { data, error } = await smsQuery.order("created_at", { ascending: false }).limit(1);
     if (error) throw new Error(`follow-up reply lookup: ${error.message}`);
     const row = ((data ?? []) as Array<{ id?: unknown; created_at?: unknown }>)[0];
     if (row && typeof row.id === "string" && row.id) {
-      return { channel: "sms", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+      sms = { channel: "sms", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
     }
   }
+  let emailReply: FoundHumanReply | null = null;
   if (email) {
     // email_log is purged from central for a vps tenant. A reply weeks into
     // this series only exists on their box. A box failure throws so the run
@@ -439,11 +446,12 @@ export async function followUpHumanReplied(
             ? [{ column: "id", op: "neq" as const, value: trigger.email }]
             : [])
         ],
+        order: [{ column: "created_at", ascending: false }],
         limit: 1
       });
       const row = rows[0];
       if (row && typeof row.id === "string" && row.id) {
-        return { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+        emailReply = { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
       }
     } else {
       let emailQuery = supabase
@@ -454,15 +462,17 @@ export async function followUpHumanReplied(
         .ilike("from_email", emailIlikePattern(email))
         .gt("created_at", sinceIso);
       if (trigger.email) emailQuery = emailQuery.neq("id", trigger.email);
-      const { data, error } = await emailQuery.limit(1);
+      const { data, error } = await emailQuery.order("created_at", { ascending: false }).limit(1);
       if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
       const row = ((data ?? []) as Array<{ id?: unknown; created_at?: unknown }>)[0];
       if (row && typeof row.id === "string" && row.id) {
-        return { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
+        emailReply = { channel: "email", id: row.id, createdAtMs: replyCreatedAtMs(row.created_at) };
       }
     }
   }
-  return null;
+  // Only the newer reply counts; on a tie the SMS wins.
+  if (sms && emailReply) return sms.createdAtMs >= emailReply.createdAtMs ? sms : emailReply;
+  return sms ?? emailReply;
 }
 
 /**

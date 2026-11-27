@@ -1336,6 +1336,71 @@ describe("pause trigger: the opening reply is excluded by its row id", () => {
   });
 });
 
+describe("o6i7: followUpHumanReplied returns the newest reply across channels", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const oldAt = anchor + 60 * 60_000;
+  const freshAt = anchor + 2 * dayMs;
+
+  it("an old and a fresh SMS: the newest wins even when the mock returns the old one first", async () => {
+    // The lookup used limit(1) with no ordering, so the row the store
+    // returned first won: an old reply could stand in for a fresh one
+    // and nurture could send right after the lead answered.
+    const { db, calls } = replyDb([smsRow("sms-old", oldAt), smsRow("sms-fresh", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-fresh",
+      createdAtMs: freshAt
+    });
+    expect(
+      calls.some(
+        (c) =>
+          c.table === "sms_inbound_jobs" &&
+          c.name === "order" &&
+          c.args[0] === "created_at" &&
+          (c.args[1] as { ascending: boolean }).ascending === false
+      )
+    ).toBe(true);
+  });
+
+  it("an older SMS with a newer email: the email wins", async () => {
+    // SMS was checked first and returned at once, so a newer email
+    // reply never counted.
+    const { db } = replyDb([smsRow("sms-old", oldAt)], [emailRow("email-new", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "email",
+      id: "email-new",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a same-instant SMS and email tie goes to the SMS", async () => {
+    // Same tie-break as the not-interested classifier: the SMS wins.
+    const { db } = replyDb([smsRow("sms-tie", freshAt)], [emailRow("email-tie", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-tie",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a vps tenant orders the box read newest-first too", async () => {
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([
+      { id: "email-vps", created_at: new Date(freshAt).toISOString() }
+    ]);
+    try {
+      expect(
+        await followUpHumanReplied(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor, {})
+      ).toEqual({ channel: "email", id: "email-vps", createdAtMs: freshAt });
+      const sent = gateway.calls[0]?.body as { order?: Array<Record<string, unknown>> };
+      expect(sent.order).toEqual([{ column: "created_at", ascending: false }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("nurture pause: the opening reply does not count again after the pause", () => {
   const dayMs = 24 * 60 * 60_000;
   const anchor = Date.parse("2026-06-15T22:00:00.000Z");
