@@ -392,10 +392,44 @@ function expandDayRange(first: string, last: string): Set<string> {
  * neighbouring day. Round 21 (blocker 4): the skip applies even
  * when the segment also names a day ("Saturdays lunch 11am-2pm"
  * is lunch hours, not Saturday hours), and it never becomes plain
- * hours.
+ * hours. Round 22 (part 2): amenity ranges are skipped the same
+ * way ("pool 8am-8pm" is pool hours, not business hours).
  */
 const NON_DAY_LABEL_RE =
-  /\b(?:holidays?|lunch|dinner|brunch|happy\s+hour|phones?|kitchen|by\s+appointment)\b/i;
+  /\b(?:holidays?|lunch|dinner|brunch|happy\s+hour|phones?|kitchen|by\s+appointment|pool|gym|spa|front\s+desk|delivery)\b/i;
+
+/**
+ * Whether a non-day label in `segText` qualifies the range at
+ * [segRangeStart, segRangeEnd): a label before the range names
+ * what the range states ("holidays 9am-5pm" is holiday hours),
+ * and a label after the range names it too, up to the next range.
+ * A label after an exclusion marker that follows the range
+ * ("Mon-Fri 9am-5pm except holidays") does not: the marker says
+ * the range holds except on holidays, so the range keeps its own
+ * day binding. A label after the marker but before the range
+ * ("except holidays 9am-5pm") still qualifies: that range is the
+ * exception's own hours.
+ */
+function nonDayLabelQualifiesRange(
+  segText: string,
+  segRangeStart: number,
+  segRangeEnd: number,
+  nextRangeStart: number
+): boolean {
+  const labelRe = new RegExp(NON_DAY_LABEL_RE.source, "gi");
+  const exclusionRe = /\b(?:except|excluding|closed|not\s+on)\b/gi;
+  for (const match of segText.matchAll(labelRe)) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const matchStart = match.index ?? 0;
+    const matchEnd = matchStart + match[0].length;
+    if (matchEnd <= segRangeStart) return true;
+    if (matchStart >= segRangeEnd && matchStart < nextRangeStart) {
+      const markerBetween = [...segText.slice(segRangeEnd, matchStart).matchAll(exclusionRe)];
+      if (markerBetween.length === 0) return true;
+    }
+  }
+  return false;
+}
 
 /** Whether a separator ends a comma run: a semicolon, or a pipe, which separates schedule entries the same way. */
 function endsCommaRun(char: string): boolean {
@@ -504,27 +538,14 @@ function bindRangeDays(
   const segText = sentence.slice(own.start, own.end);
   const segRangeStart = rangeStart - own.start;
   const segRangeEnd = rangeEnd - own.start;
-  // Round 20 (item 2): a segment naming something other than a
-  // day ("holidays", "lunch", "dinner", "by appointment") states
-  // no day's hours, so the range is skipped and never inherits a
-  // neighbouring day. Round 21 (blocker 4): the skip applies even
-  // when the segment also names a day, and it covers brunch, happy
-  // hour, phones, and kitchen too: a qualified range never becomes
-  // plain hours.
-  if (NON_DAY_LABEL_RE.test(segText)) {
-    return {
-      days: new Set<string>(),
-      ambiguous: false,
-      skipped: true,
-      boundInOwnSegment: false
-    };
-  }
   // The day words beside this range in its own segment: before it,
   // but only when no earlier range in the segment sits between them,
   // and after it up to the next range. A day word right after an
   // earlier range belongs to that range, not this one, so in
   // "9am-5pm weekdays 10am-2pm Saturdays" the second range takes
-  // Saturdays, not the weekdays after the first range.
+  // Saturdays, not the weekdays after the first range. The next
+  // range start is needed by the non-day skip below, so it is
+  // computed before it.
   let hasEarlierRange = false;
   let nextRangeStart = segText.length;
   for (const range of segText.matchAll(HOURS_RE)) {
@@ -536,6 +557,24 @@ function bindRangeDays(
       nextRangeStart = rangeIndex;
       break;
     }
+  }
+  // Round 20 (item 2): a segment naming something other than a
+  // day ("holidays", "lunch", "dinner", "by appointment") states
+  // no day's hours, so the range is skipped and never inherits a
+  // neighbouring day. Round 21 (blocker 4): the skip applies even
+  // when the segment also names a day, and it covers brunch, happy
+  // hour, phones, and kitchen too: a qualified range never becomes
+  // plain hours. Round 22 (part 2): the skip only fires when the
+  // label qualifies this range: "except holidays" after the range
+  // is an exclusion, so the range keeps its own day binding, while
+  // "holidays 9am-5pm" is still skipped as holidays' own hours.
+  if (nonDayLabelQualifiesRange(segText, segRangeStart, segRangeEnd, nextRangeStart)) {
+    return {
+      days: new Set<string>(),
+      ambiguous: false,
+      skipped: true,
+      boundInOwnSegment: false
+    };
   }
   const beforeDays = hasEarlierRange
     ? new Set<string>()
@@ -992,18 +1031,22 @@ export function daySegmentOccurrenceKinds(
  * (round 10, n80x): the same binding detection keys from, so an
  * empty set means the range binds to no day. A sentence is found per
  * occurrence, so occurrences in different sentences classify
- * independently.
+ * independently. Round 22 (part 1): each occurrence also carries
+ * whether detection skipped it (a holidays, lunch, or similar label
+ * range), so the plain-hours rewrite can leave it exactly as
+ * written instead of replacing it along with the plain hours.
  */
 export function plainHoursOccurrences(
   text: string,
   excerpt: string
-): Array<{ index: number; days: Set<string> }> {
-  const found: Array<{ index: number; days: Set<string> }> = [];
+): Array<{ index: number; days: Set<string>; skipped: boolean }> {
+  const found: Array<{ index: number; days: Set<string>; skipped: boolean }> = [];
   let from = 0;
   while (true) {
     const index = text.indexOf(excerpt, from);
     if (index === -1) break;
-    found.push({ index, days: bindRangeDays(text, index, index + excerpt.length).days });
+    const { days, skipped } = bindRangeDays(text, index, index + excerpt.length);
+    found.push({ index, days, skipped });
     from = index + excerpt.length;
   }
   return found;

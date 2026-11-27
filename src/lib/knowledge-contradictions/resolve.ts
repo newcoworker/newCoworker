@@ -206,12 +206,25 @@ function agreedLocationMayBeSkipped(
  * hours: occurrences in segments naming no day. When any occurrence
  * sits in a segment naming a day, the text is returned unchanged so
  * the location fails instead of rewriting one day's hours as plain
- * hours.
+ * hours. Round 22 (part 1): a skipped range is never rewritten,
+ * even when it shares the excerpt: only the occurrences detection
+ * did not skip are replaced, by offset, so "Open 9am-5pm, holidays
+ * 9am-5pm." confirms to "Open 6am-7am, holidays 9am-5pm.". When
+ * every occurrence is skipped there is nothing to rewrite, so the
+ * text is returned unchanged and the location fails instead of
+ * editing a skipped range.
  */
 function replacePlainHoursExcerpt(text: string, excerpt: string, confirmedValue: string): string {
   const occurrences = plainHoursOccurrences(text, excerpt);
   if (occurrences.some((found) => found.days.size > 0)) return text;
-  return replaceAll(text, excerpt, confirmedValue);
+  let next = "";
+  let cursor = 0;
+  for (const found of occurrences) {
+    if (found.skipped) continue;
+    next += text.slice(cursor, found.index) + confirmedValue;
+    cursor = found.index + excerpt.length;
+  }
+  return next + text.slice(cursor);
 }
 
 /**
@@ -362,10 +375,16 @@ function staleSpellingsIn(
   // Round 10 (n80x): a plain hours conflict names no day, so only an
   // occurrence in a segment naming no day counts as a stale spelling;
   // an identical hours string stated for a day is not one. The
-  // confirmed value itself is never stale.
+  // confirmed value itself is never stale. Round 22 (part 1): a
+  // skipped occurrence is not one either: detection emits no fact
+  // for a holidays, lunch, or similar label range, so the rewrite
+  // must never touch it, and a location whose excerpt sits only in
+  // skipped ranges has no stale spelling to rewrite.
   if (fact.kind === "hours" && !dayQualifier) {
     if (location.excerpt === confirmedValue) return [];
-    return plainHoursOccurrences(text, location.excerpt).some((found) => found.days.size === 0)
+    return plainHoursOccurrences(text, location.excerpt).some(
+      (found) => found.days.size === 0 && !found.skipped
+    )
       ? [location.excerpt]
       : [];
   }
