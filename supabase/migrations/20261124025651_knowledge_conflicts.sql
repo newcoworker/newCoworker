@@ -32,6 +32,11 @@ create table public.knowledge_conflicts (
   resolved_at timestamptz,
   -- Who confirmed the value (owner user id, or "system" for a revert).
   resolved_by text,
+  -- Round 12 (qgE6/qfjh): the resolution claim, so two confirms cannot
+  -- rewrite the same locations twice, and a claim stuck by a killed
+  -- confirm expires instead of blocking the conflict forever.
+  resolution_claimed_at timestamptz,
+  resolution_claimed_by text,
   -- { confirmed_value, confirmed_by, edits: [{ location, source, before,
   --   after, status, reason }], skipped: [...] } on resolve; null while open.
   resolution jsonb,

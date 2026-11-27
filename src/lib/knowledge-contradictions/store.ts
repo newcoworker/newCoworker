@@ -64,6 +64,15 @@ export type KnowledgeConflictRow = {
    * from the table after the migration always carry it.
    */
   dispatched_at?: string | null;
+  /**
+   * When the resolution claim was taken, and by whom (the confirming
+   * actor). A claim older than RESOLUTION_CLAIM_TTL_MS is expired and
+   * may be taken again. Optional for the same reason as
+   * dispatched_at: rows read from the table after the migration
+   * always carry it.
+   */
+  resolution_claimed_at?: string | null;
+  resolution_claimed_by?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -405,17 +414,27 @@ export async function releaseConflictDispatch(
 }
 
 /**
- * Atomically claim the right to resolve this conflict: stamp
- * resolved_by with the actor only when the row is still open and no
- * claim is held, and report whether exactly one row was claimed.
+ * How long a resolution claim lives: about 10 minutes. It must exceed
+ * the confirm route's maxDuration, so a confirm still running when its
+ * route is killed cannot leave a live claim behind that outlives the
+ * attempt, and it must be short enough that a killed confirm stops
+ * blocking the conflict soon after. The confirm route sets no
+ * maxDuration, so the platform default applies, well under 10 minutes.
+ */
+export const RESOLUTION_CLAIM_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Atomically claim the right to resolve this conflict: stamp the
+ * claim columns with the actor and now, only when the row is still
+ * open and no live claim is held, and report whether exactly one row
+ * was claimed. A claim succeeds when none is held or the existing
+ * one is older than the TTL, so a confirm killed between the claim
+ * and the record stops blocking the conflict after about 10 minutes.
  * The confirm rewrites only when this returns true, so two confirms
- * overlapping each other cannot rewrite the same locations twice,
- * even if the first is killed between the claim and the record. A
- * lost claim (false) means another confirm holds it, or the row
+ * overlapping each other cannot rewrite the same locations twice.
+ * A lost claim (false) means another confirm holds it, or the row
  * already resolved: the caller rewrites nothing and re-reads the row
- * to tell the two apart. resolved_by is the claim token while the
- * row is open; markConflictResolved overwrites it with the actor
- * that recorded the resolution.
+ * to tell the two apart.
  */
 export async function claimConflictResolution(
   conflictId: string,
@@ -424,12 +443,13 @@ export async function claimConflictResolution(
 ): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
   const now = new Date().toISOString();
+  const cutoff = new Date(Date.now() - RESOLUTION_CLAIM_TTL_MS).toISOString();
   const { data, error } = await db
     .from("knowledge_conflicts")
-    .update({ resolved_by: actor, updated_at: now })
+    .update({ resolution_claimed_by: actor, resolution_claimed_at: now, updated_at: now })
     .eq("id", conflictId)
     .eq("status", "open")
-    .is("resolved_by", null)
+    .or(`resolution_claimed_by.is.null,resolution_claimed_at.lt.${cutoff}`)
     .select();
   if (error) throw new Error(`claimConflictResolution: ${error.message}`);
   return (data ?? []).length === 1;
@@ -451,10 +471,10 @@ export async function releaseConflictResolution(
   const db = client ?? (await createSupabaseServiceClient());
   const { error } = await db
     .from("knowledge_conflicts")
-    .update({ resolved_by: null, updated_at: new Date().toISOString() })
+    .update({ resolution_claimed_by: null, resolution_claimed_at: null, updated_at: new Date().toISOString() })
     .eq("id", conflictId)
     .eq("status", "open")
-    .eq("resolved_by", actor);
+    .eq("resolution_claimed_by", actor);
   if (error) throw new Error(`releaseConflictResolution: ${error.message}`);
 }
 
@@ -472,10 +492,16 @@ export async function markConflictResolved(
       resolved_at: now,
       resolved_by: resolution.confirmedBy,
       resolution,
+      resolution_claimed_by: null,
+      resolution_claimed_at: null,
       updated_at: now
     })
     .eq("id", conflictId)
     .eq("status", "open")
+    // Round 12 (qgE6/qfjh): the mark matches the claim, so the late
+    // finisher of a taken claim fails here instead of recording over
+    // the winner. The claim is cleared by the same write.
+    .eq("resolution_claimed_by", resolution.confirmedBy)
     .select()
     .single();
   if (error) throw new Error(`markConflictResolved: ${error.message}`);
@@ -495,6 +521,8 @@ export async function reopenConflict(
       resolved_at: null,
       resolved_by: null,
       resolution: null,
+      resolution_claimed_at: null,
+      resolution_claimed_by: null,
       updated_at: now
     })
     .eq("id", conflictId)

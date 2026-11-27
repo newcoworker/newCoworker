@@ -75,6 +75,33 @@ class FakeQuery {
     return this;
   }
 
+  /**
+   * A PostgREST `.or()` group: comma-separated `col.op.value`
+   * conditions, where the value is everything after the second dot
+   * (an ISO timestamp carries dots of its own). A row matches when
+   * any condition matches; the group itself ANDs with the other
+   * filters, like the real client.
+   */
+  or(filter: string): this {
+    const conditions = filter.split(",").map((part) => {
+      const segments = part.split(".");
+      return {
+        col: segments[0] as string,
+        op: segments[1] as string,
+        value: segments.slice(2).join(".")
+      };
+    });
+    this.filters.push((row) =>
+      conditions.some(({ col, op, value }) => {
+        if (op === "is" && value === "null") return row[col] == null;
+        if (op === "lt") return row[col] != null && String(row[col]) < value;
+        if (op === "eq") return row[col] === value;
+        return false;
+      })
+    );
+    return this;
+  }
+
   in(col: string, values: unknown[]): this {
     this.filters.push((row) => values.includes(row[col]));
     return this;
@@ -108,6 +135,8 @@ class FakeQuery {
         resolved_at: null,
         resolved_by: null,
         resolution: null,
+        resolution_claimed_at: null,
+        resolution_claimed_by: null,
         alerted_at: null,
         dispatched_at: null,
         created_at: "2026-11-20T15:00:00Z",
@@ -247,7 +276,7 @@ describe("knowledge-contradiction store", () => {
     await markConflictAlerted(inserted.id);
     const resolved = await markConflictResolved(inserted.id, {
       confirmedValue: "$200/week",
-      confirmedBy: "owner-1",
+      confirmedBy: "owner-2",
       edits: [],
       resolvedAt: "2026-11-20T16:00:00Z"
     });
@@ -293,6 +322,8 @@ describe("knowledge-contradiction store", () => {
     const db = new FakeDb();
     await insertConflict(BIZ, detected(), db as never);
     const resolved = await insertConflict(BIZ, { ...detected(), factKey: "hours", kind: "hours" }, db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(resolved.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       resolved.id,
       { confirmedValue: "9am-5pm", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -315,6 +346,8 @@ describe("knowledge-contradiction store", () => {
     const db = new FakeDb();
     await insertConflict(BIZ, detected(), db as never);
     const resolved = await insertConflict(BIZ, { ...detected(), factKey: "hours", kind: "hours" }, db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(resolved.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       resolved.id,
       { confirmedValue: "9am-5pm", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -474,6 +507,8 @@ describe("knowledge-contradiction store", () => {
       ]
     };
     const row = await insertConflict(BIZ, first, db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "full refund", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -686,6 +721,8 @@ describe("knowledge-contradiction store", () => {
     // returned as it stands, so the sweep keeps going.
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -757,6 +794,8 @@ describe("knowledge-contradiction store", () => {
   it("matches a resolved row only on full agreement, so a new value after resolution is a new conflict", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -780,6 +819,8 @@ describe("knowledge-contradiction store", () => {
   it("matches a resolved conflict with the same signature, so it is never re-asked", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -814,6 +855,8 @@ describe("knowledge-contradiction store", () => {
     // The alert stamp does not set the dispatched stamp: the two
     // stamps record different steps.
     expect(alerted.dispatched_at).toBeNull();
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     const resolved = await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -894,17 +937,23 @@ describe("knowledge-contradiction store", () => {
     const row = await insertConflict(BIZ, detected(), db as never);
     expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     const claimed = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(claimed.resolved_by).toBe("owner-1");
+    // Round 12: the claim lives in its own columns now; resolved_by
+    // stays null until the resolution is recorded.
+    expect(claimed.resolution_claimed_by).toBe("owner-1");
+    expect(claimed.resolution_claimed_at).not.toBeNull();
+    expect(claimed.resolved_by).toBeNull();
     expect(claimed.status).toBe("open");
     // A second claim on the same row loses: the row is already claimed.
     expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(false);
     const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(kept.resolved_by).toBe("owner-1");
+    expect(kept.resolution_claimed_by).toBe("owner-1");
   });
 
   it("round 11: never claims a row that is already resolved", async () => {
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
@@ -919,7 +968,9 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await releaseConflictResolution(row.id, "owner-1", db as never);
     const released = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(released.resolved_by).toBeNull();
+    // Round 12: the release clears the claim columns, not resolved_by.
+    expect(released.resolution_claimed_by).toBeNull();
+    expect(released.resolution_claimed_at).toBeNull();
     expect(released.status).toBe("open");
     expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
   });
@@ -930,7 +981,8 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await releaseConflictResolution(row.id, "owner-2", db as never);
     const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(kept.resolved_by).toBe("owner-1");
+    // Round 12: the claim lives in its own columns now.
+    expect(kept.resolution_claimed_by).toBe("owner-1");
   });
 
   it("round 11: a release never clears a row that already resolved", async () => {
@@ -946,6 +998,77 @@ describe("knowledge-contradiction store", () => {
     const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
     expect(kept.resolved_by).toBe("owner-1");
     expect(kept.status).toBe("resolved");
+  });
+
+  it("round 12: an expired claim can be re-claimed, a fresh one cannot", async () => {
+    // A claim expires after about 10 minutes, so a confirm killed
+    // mid-flight stops blocking the conflict. A fresh claim still
+    // blocks a second confirmer. On the parent head a claim never
+    // expires, so the re-claim after 11 minutes fails.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(false);
+    // 9 minutes in, the claim is still fresh.
+    (db.rows[0] as Row).resolution_claimed_at = new Date(Date.now() - 9 * 60 * 1000).toISOString();
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(false);
+    // 11 minutes in, it has expired and the second confirmer wins.
+    (db.rows[0] as Row).resolution_claimed_at = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(false);
+  });
+
+  it("round 12: the late finisher of a taken claim fails at markResolved, and the win clears the claim", async () => {
+    // markResolved matches the claim, so the confirmer who lost it
+    // fails there instead of recording over the winner. The winner's
+    // mark clears the claim columns. On the parent head the mark
+    // matches no claim and succeeds for either confirmer.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await expect(
+      markConflictResolved(
+        row.id,
+        { confirmedValue: "$200/week", confirmedBy: "owner-2", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+        db as never
+      )
+    ).rejects.toThrow("markConflictResolved");
+    const resolved = await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    expect(resolved.status).toBe("resolved");
+    expect((db.rows[0] as Row).resolution_claimed_by).toBeNull();
+    expect((db.rows[0] as Row).resolution_claimed_at).toBeNull();
+    // The loser still cannot mark after the win: the row is resolved.
+    await expect(
+      markConflictResolved(
+        row.id,
+        { confirmedValue: "$200/week", confirmedBy: "owner-2", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+        db as never
+      )
+    ).rejects.toThrow("markConflictResolved");
+  });
+
+  it("round 12: reopening a resolved row clears the claim, so it can be claimed again", async () => {
+    // The claim is cleared on resolve, reopen, and release alike, so
+    // no path leaves a stale claim behind: if reopen forgot the
+    // clear, the re-claim below would lose to the winner's own stale
+    // claim.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const reopened = await reopenConflict(row.id, db as never);
+    expect(reopened.status).toBe("open");
+    expect((db.rows[0] as Row).resolution_claimed_by).toBeNull();
+    expect((db.rows[0] as Row).resolution_claimed_at).toBeNull();
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
   });
 
   it("round 11: a claim on a missing row loses", async () => {
@@ -967,6 +1090,8 @@ describe("knowledge-contradiction store", () => {
     // moves on instead of dying on the single-row error.
     const db = new FakeDb();
     const row = await insertConflict(BIZ, detected(), db as never);
+    // Round 12: marking matches the claim, so the claim comes first.
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
     await markConflictResolved(
       row.id,
       { confirmedValue: "$200/week", confirmedBy: "owner-1", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
