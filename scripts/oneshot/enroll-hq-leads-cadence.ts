@@ -347,7 +347,8 @@ export function phoneOnlyEmailTouchSubstitutes(
     lastSmsMs: due - 60 * 60_000,
     rotation: 0,
     nurtureOwner: null,
-    nurtureTagPresent: null
+    nurtureTagPresent: null,
+    lastNurtureMessage: null
   };
   const held = decideFollowUp({
     cadence,
