@@ -5,7 +5,20 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { byTenantReport, loadExistingPhoneKeys, resolveTenant } from "../debug/rekey-email-contacts-to-phone";
+import { byTenantReport, loadExistingPhoneKeys, main, resolveTenant } from "../debug/rekey-email-contacts-to-phone";
+
+/**
+ * main() builds its client with createClient, so the apply-guard tests
+ * below drive it through a fake client. The resolveTenant/byTenantReport
+ * tests above pass their own fake db directly and never call createClient.
+ */
+const { fakeDbHolder } = vi.hoisted(() => ({
+  fakeDbHolder: { db: null as unknown }
+}));
+
+vi.mock("@supabase/supabase-js", () => ({
+  createClient: () => fakeDbHolder.db
+}));
 
 /**
  * Coverage for the rekey script's tenant lookup
@@ -435,5 +448,370 @@ describe("loadExistingPhoneKeys", () => {
       { column: "business_id", ascending: true },
       { column: "customer_e164", ascending: true }
     ]);
+  });
+});
+
+/**
+ * The --apply pre-write guards, driven through main() end to end against a
+ * fake Supabase client that records every rpc call, so a test can assert a
+ * refused --apply performed no writes.
+ *
+ * A candidate is an email-keyed contact with a dialable phone alias. It is
+ * a predicted merge when a phone-keyed contact with its phone already
+ * exists in the same business.
+ */
+type RekeyCandidateRow = {
+  id: string;
+  business_id: string;
+  customer_e164: string;
+  email: string | null;
+  display_name: string | null;
+  alias_e164s: string[] | null;
+  do_not_contact: boolean | null;
+};
+
+type PhoneKeyRow = { business_id: string; customer_e164: string };
+
+function makeMainDb(opts: {
+  businesses: BusinessRow[];
+  candidates: RekeyCandidateRow[];
+  phoneKeys: PhoneKeyRow[];
+}): { db: SupabaseClient; rpcCalls: Array<{ name: string; args: Record<string, string> }> } {
+  const rpcCalls: Array<{ name: string; args: Record<string, string> }> = [];
+
+  function contactsBuilder() {
+    let likePattern: string | null = null;
+    let inValues: string[] | null = null;
+    const eqFilters: Array<[string, string]> = [];
+    let gtId: string | null = null;
+    let limitN: number | null = null;
+    // loadExistingPhoneKeys pages with .range() past PostgREST's 1000-row
+    // cap; the candidate scan never calls it, so the default is the whole
+    // filtered set.
+    let rangeStart = 0;
+    let rangeEnd = Number.POSITIVE_INFINITY;
+    const builder: Record<string, unknown> = {
+      select() {
+        return builder;
+      },
+      like(_col: string, pattern: string) {
+        likePattern = pattern;
+        return builder;
+      },
+      in(_col: string, values: string[]) {
+        inValues = values;
+        return builder;
+      },
+      eq(col: string, value: string) {
+        eqFilters.push([col, value]);
+        return builder;
+      },
+      gt(_col: string, value: string) {
+        gtId = value;
+        return builder;
+      },
+      order() {
+        return builder;
+      },
+      limit(n: number) {
+        limitN = n;
+        return builder;
+      },
+      range(from: number, to: number) {
+        rangeStart = from;
+        rangeEnd = to;
+        return builder;
+      },
+      then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
+        let data: unknown[];
+        if (likePattern !== null) {
+          // Candidate scan: email-keyed contacts, ordered by id, paged.
+          const prefix = likePattern.replace(/%$/, "");
+          let rows = opts.candidates.filter((r) => r.customer_e164.startsWith(prefix));
+          for (const [col, v] of eqFilters) {
+            rows = rows.filter((r) => String((r as unknown as Record<string, unknown>)[col]) === v);
+          }
+          if (gtId) rows = rows.filter((r) => r.id > gtId!);
+          rows = [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
+          if (limitN !== null) rows = rows.slice(0, limitN);
+          data = rows;
+        } else {
+          // Phone-key scan: existing phone-keyed contacts for these phones.
+          let rows = [...opts.phoneKeys];
+          if (inValues) rows = rows.filter((r) => inValues!.includes(r.customer_e164));
+          for (const [col, v] of eqFilters) {
+            rows = rows.filter((r) => String((r as unknown as Record<string, unknown>)[col]) === v);
+          }
+          data = rows;
+        }
+        return Promise.resolve({ data: data.slice(rangeStart, rangeEnd + 1), error: null }).then(
+          resolve,
+          reject
+        );
+      }
+    };
+    return builder;
+  }
+
+  const db = {
+    from(table: string) {
+      if (table === "businesses") return makeDb(opts.businesses).from(table);
+      if (table === "contacts") return contactsBuilder();
+      throw new Error(`unexpected table ${table}`);
+    },
+    async rpc(name: string, args: Record<string, string>) {
+      rpcCalls.push({ name, args });
+      const candidate = opts.candidates.find((c) => c.customer_e164 === args.p_email_key);
+      const existing = opts.phoneKeys.find(
+        (k) => k.business_id === args.p_business_id && k.customer_e164 === args.p_phone
+      );
+      // A merge folds into the existing phone-keyed contact; otherwise the
+      // candidate promotes in place.
+      const survivorId = existing ? `phone-contact-for-${args.p_phone}` : candidate?.id;
+      return { data: [{ id: survivorId, customer_e164: args.p_phone }], error: null };
+    }
+  };
+  return { db: db as unknown as SupabaseClient, rpcCalls };
+}
+
+describe("apply guards", () => {
+  const BIZ_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const PHONE_1 = "+16025551001";
+  const PHONE_2 = "+16025551002";
+
+  const candidate = (id: string, email: string, phone: string): RekeyCandidateRow => ({
+    id,
+    business_id: BIZ_A,
+    customer_e164: `email:${email}`,
+    email,
+    display_name: null,
+    alias_e164s: [phone],
+    do_not_contact: false
+  });
+
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let savedArgv: string[];
+  let savedEnv: NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    savedArgv = process.argv;
+    // Full snapshot, not just the two Supabase variables: main() used to
+    // re-read the repo .env and write back every credential
+    // tests/setup-env.ts stripped, and the old two-variable restore let
+    // those live secrets stay in the test worker (Bugbot mQDo).
+    savedEnv = { ...process.env };
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://example.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-key";
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    process.argv = savedArgv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
+  });
+
+  function runMain(flags: string[]): Promise<void> {
+    process.argv = ["node", "rekey-email-contacts-to-phone.ts", ...flags];
+    // main() takes an injectable env loader: the unit suite passes a
+    // no-op so main() can never re-read the repo .env and put back the
+    // live credentials tests/setup-env.ts stripped (Bugbot mQDo).
+    return main(() => {});
+  }
+
+  it("refuses --apply when the prediction shows merges, with no writes", async () => {
+    // FAILS on the old code: there is no guard, so main() proceeds to the
+    // write loop and calls the promote rpc.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [candidate("c1", "alice@example.com", PHONE_1)],
+      phoneKeys: [{ business_id: BIZ_A, customer_e164: PHONE_1 }]
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply"])).rejects.toThrow("process.exit(1)");
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("merge"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--allow-merge proceeds when merges are predicted", async () => {
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [candidate("c1", "alice@example.com", PHONE_1)],
+      phoneKeys: [{ business_id: BIZ_A, customer_e164: PHONE_1 }]
+    });
+    fakeDbHolder.db = db;
+    await runMain(["--tenant", BIZ_A, "--apply", "--allow-merge"]);
+    expect(rpcCalls).toHaveLength(1);
+    expect(rpcCalls[0]!.name).toBe("promote_email_contact_to_phone");
+  });
+
+  it("an --expect mismatch aborts --apply with no writes", async () => {
+    // FAILS on the old code: there is no --expect, so main() proceeds to
+    // the write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect", "3"])).rejects.toThrow(
+      "process.exit(1)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect 3"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("a matching --expect proceeds", async () => {
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await runMain(["--tenant", BIZ_A, "--apply", "--expect", "2"]);
+    expect(rpcCalls).toHaveLength(2);
+  });
+
+  it("a valueless --expect is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") returns null when the next word
+    // is missing, so expect stays null, the guard is skipped, and main()
+    // proceeds to the write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect followed by another flag is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") returns null when the next word
+    // starts with "--", so expect stays null, the guard is skipped, and
+    // main() proceeds to the write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--expect", "--apply"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect=abc is a usage error, with no writes", async () => {
+    // FAILS on the old code: arg("expect") looks for the exact token
+    // "--expect" and never sees "--expect=abc", so expect stays null, the
+    // guard is skipped, and main() proceeds to the write loop and calls
+    // the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect=abc"])).rejects.toThrow(
+      "process.exit(2)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("--expect=2 proceeds with 2 contacts", async () => {
+    // Pin: the equals form is accepted and the count guard holds, so the
+    // write loop runs. Passes on the old code too, for the wrong reason:
+    // the old arg() never sees "--expect=2", so expect stays null and the
+    // guard is skipped entirely.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await runMain(["--tenant", BIZ_A, "--apply", "--expect=2"]);
+    expect(rpcCalls).toHaveLength(2);
+  });
+
+  it("--expect=3 refuses when there are 2 candidates, with no writes", async () => {
+    // FAILS on the old code: arg("expect") never sees "--expect=3", so
+    // expect stays null, the guard is skipped, and main() proceeds to the
+    // write loop and calls the promote rpc twice.
+    const { db, rpcCalls } = makeMainDb({
+      businesses: [{ id: BIZ_A, name: "Biz A" }],
+      candidates: [
+        candidate("c1", "alice@example.com", PHONE_1),
+        candidate("c2", "bob@example.com", PHONE_2)
+      ],
+      phoneKeys: []
+    });
+    fakeDbHolder.db = db;
+    await expect(runMain(["--tenant", BIZ_A, "--apply", "--expect=3"])).rejects.toThrow(
+      "process.exit(1)"
+    );
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("--expect 3"));
+    expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("main() does not reload credentials the unit setup stripped", async () => {
+    // FAILS on the old code (Bugbot mQDo): main() called the real
+    // loadEnv(), which re-read the repo .env and wrote back every
+    // credential tests/setup-env.ts stripped. A fresh .env in a temp cwd
+    // is the trap: loadEnv() looks at cwd first, so the sentinel lands
+    // in process.env if main() reads it.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rekey-env-main-"));
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".env"),
+        "RESEND_API_KEY=sentinel-from-dotenv\n" +
+          "NEXT_PUBLIC_SUPABASE_URL=https://example.supabase.co\n" +
+          "SUPABASE_SERVICE_ROLE_KEY=test-service-role-key\n"
+      );
+      const prevCwd = process.cwd();
+      process.chdir(dir);
+      try {
+        delete process.env.RESEND_API_KEY;
+        const { db } = makeMainDb({
+          businesses: [{ id: BIZ_A, name: "Biz A" }],
+          candidates: [],
+          phoneKeys: []
+        });
+        fakeDbHolder.db = db;
+        await runMain(["--tenant", BIZ_A, "--dry-run"]);
+        expect(process.env.RESEND_API_KEY).toBeUndefined();
+      } finally {
+        process.chdir(prevCwd);
+        delete process.env.RESEND_API_KEY;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
