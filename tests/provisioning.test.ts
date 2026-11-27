@@ -4433,6 +4433,85 @@ describe("provisioning/orchestrate", () => {
       );
     });
 
+    it("refuses to buy when a reconciled orphan note names the business, even without skipPoolAdopt", async () => {
+      // The reconciler-note refusal used to run only on the skipPoolAdopt
+      // (term-renewal) path. A retry after a pending timeout is the same
+      // shape on the non-renewal path: the paid box is pooled unassigned
+      // with the reconciler's note, and buying again would leave two boxes.
+      // Refuse on every path.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const listInventoryFor = vi.fn().mockResolvedValue([
+        {
+          vm_id: 1800999,
+          state: "available",
+          assigned_business_id: null,
+          notes: "orphaned purchase reconciled for biz-pool-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-9", tier: "starter" },
+          { vpsProvisioner, vpsAdopter: vi.fn(), vpsPool: pool, remoteExec, listInventoryFor }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase.*paid orphan/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy while a Hostinger order for the business is still settling", async () => {
+      // The purchase_pending progress row records the unsettled order (its
+      // id and hostname) against the business. A retry that runs before it
+      // settles must refuse instead of buying a second box.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-10", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("buys again when the pending-order row is stale", async () => {
+      // A purchase_pending row older than a day is a dead order, not a
+      // settling one: the refusal must not brick the tenant forever.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-11", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
     it("continues when post-adopt inventory bookkeeping fails", async () => {
       const pool = makePool({
         claim: vi.fn().mockResolvedValue(claimedRow),

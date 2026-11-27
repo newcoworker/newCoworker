@@ -129,6 +129,43 @@ export function shouldMountProvisioningWidget(
 }
 
 /** Latest provisioning row for owner progress UI (percent is source of truth). */
+export type LatestPurchaseStatus = {
+  phase: string;
+  updatedAt: string;
+} | null;
+
+/**
+ * Latest purchase-lifecycle row for the business: the newest
+ * `purchase_pending` or `purchase_completed` progress row. The plain latest
+ * row is usually a terminal `failed` row after a bad attempt, which would
+ * hide a still-settling order; the purchase lifecycle is what the
+ * no-second-purchase refusal keys on. A pending row with no completed row
+ * after it means a Hostinger order is still settling (or died unsettled).
+ */
+export async function getLatestPurchaseStatus(
+  businessId: string
+): Promise<LatestPurchaseStatus> {
+  const db = await createSupabaseServiceClient();
+  const { data, error } = await db
+    .from("coworker_logs")
+    .select("log_payload, created_at")
+    .eq("business_id", businessId)
+    .eq("task_type", "provisioning")
+    .in("log_payload->>phase", ["purchase_pending", "purchase_completed"])
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw new Error(`getLatestPurchaseStatus: ${error.message}`);
+  if (!data?.log_payload) return null;
+
+  const p = data.log_payload as ProvisioningLogPayload;
+  return {
+    phase: typeof p.phase === "string" ? p.phase : "",
+    updatedAt: data.created_at as string
+  };
+}
+
 export async function getLatestProvisioningStatus(
   businessId: string
 ): Promise<LatestProvisioningStatus> {

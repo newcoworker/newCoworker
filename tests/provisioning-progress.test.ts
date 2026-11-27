@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   recordProvisioningProgress,
   getLatestProvisioningStatus,
+  getLatestPurchaseStatus,
   getProvisioningLogs,
   hasPriorOpsNewSignupAlert,
   hasPriorOpsProvisioningStuckAlert,
@@ -262,6 +263,53 @@ describe("provisioning/progress", () => {
       "eq",
       "ops_provisioning_stuck_alert_sent"
     );
+  });
+
+  it("getLatestPurchaseStatus only reads purchase_pending / purchase_completed rows", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: {
+          log_payload: { percent: 12, phase: "purchase_pending" },
+          created_at: "2026-01-01T00:00:00Z"
+        },
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001");
+    expect(latest).toEqual({ phase: "purchase_pending", updatedAt: "2026-01-01T00:00:00Z" });
+    // The query must filter to the purchase lifecycle only: the plain
+    // latest row is usually the terminal `failed` row a bad attempt wrote,
+    // which would hide a still-settling order from the no-second-purchase
+    // refusal.
+    expect(db.in).toHaveBeenCalledWith("log_payload->>phase", [
+      "purchase_pending",
+      "purchase_completed"
+    ]);
+  });
+
+  it("getLatestPurchaseStatus returns null when no purchase row", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await expect(
+      getLatestPurchaseStatus("00000000-0000-4000-8000-000000000001")
+    ).resolves.toBeNull();
   });
 
   it("getLatestProvisioningStatus throws on db error", async () => {

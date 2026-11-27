@@ -3,13 +3,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
- * The failed-term-renewal retry confirmation in HardwareSizePanel used to
- * promise "Otherwise a fresh box is bought." That is false when the failed
- * attempt bought nothing, and worse when its order is still settling
- * (`payment_initiated`): the retry then attempts a NEW purchase, which can
- * buy a second box before the first one appears. The copy must say a
- * purchase is attempted, and name the still-settling case, instead of
- * stating a fresh box as the outcome.
+ * The failed-term-renewal retry confirmation in HardwareSizePanel must say
+ * a retry never buys a second box while an order is pending. An earlier
+ * version warned the retry "can buy a second box before the first one
+ * appears" while an order was still settling; the orchestrator now refuses
+ * to buy again until the order settles (reconciler-note refusal on every
+ * path, plus the pending-order refusal), so the copy must promise the
+ * refusal instead of warning about a second purchase.
  */
 describe("HardwareSizePanel retry copy", () => {
   // The copy wraps across lines, so collapse whitespace before matching.
@@ -23,8 +23,10 @@ describe("HardwareSizePanel retry copy", () => {
     expect(text).not.toContain("a fresh box will be bought");
   });
 
-  it("says a new purchase is attempted, and names the still-settling order", () => {
-    expect(text).toContain("a new purchase is attempted");
+  it("says a retry never buys a second box while an order is pending", () => {
+    expect(text).toContain("never buys a second box");
     expect(text).toContain("still settling");
+    expect(text).not.toContain("a new purchase is attempted");
+    expect(text).not.toContain("can buy a second box");
   });
 });
