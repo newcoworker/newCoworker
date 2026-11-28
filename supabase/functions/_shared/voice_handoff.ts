@@ -311,7 +311,7 @@ export function planHandoffAdvance(args: {
 // for one missed call. Every other chain keeps per-step notices: a ring
 // chain has no terminal broadcast, and a ladder that takes the AI takeover
 // never reaches one.
-export function shouldSendPerStepMiss(ctx: HandoffContext): boolean {
+export function shouldSendPerStepMiss(ctx: { missed_callback?: boolean }): boolean {
   return ctx.missed_callback !== true;
 }
 
