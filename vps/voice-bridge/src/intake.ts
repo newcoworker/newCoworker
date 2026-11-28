@@ -968,9 +968,9 @@ function replaceCoarseAddressLine(body: string, street: string): string {
 
 /**
  * The captured fields as rendered lines, in body order: the standard five
- * first, then any custom capture fields. Shared by the body and the digest
- * so the two can never disagree about what was captured. An address that
- * only says the street is unknown ("the area") renders nothing.
+ * first, then any custom capture fields. The digest never repeats them:
+ * they stay here, once, in the body. An address that only says the street
+ * is unknown ("the area") renders nothing.
  */
 function renderedCapturedFieldLines(lead: CapturedLead): string[] {
   const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
@@ -1066,13 +1066,20 @@ function intakeWordCount(text: string): number {
  * supabase/functions/_shared/ai_flows/contact_said.ts (the bridge cannot
  * import that module): drop two-word pleasantries when the call contains
  * anything longer, keep the LAST turns, because a lead states what they
- * want at the end of a call. When every turn is short, nothing is dropped.
+ * want at the end of a call. A question back to the AI ("Do you cover
+ * Phoenix?") is not what they want either, so it drops too when other
+ * substantive turns exist. When every turn is short, or every substantive
+ * turn is a question, nothing is dropped: short answers and bare questions
+ * are all the call produced, and hiding them would make a real call look
+ * silent.
  */
 function lastSubstantiveTurns(values: readonly string[], maxTurns: number): string[] {
   const cleaned = values.map((v) => v.trim()).filter((v) => v.length > 0);
   if (cleaned.length === 0) return [];
   const substantive = cleaned.filter((v) => intakeWordCount(v) > 2);
-  const pool = substantive.length > 0 ? substantive : cleaned;
+  const statements = substantive.filter((v) => !v.endsWith("?"));
+  const pool =
+    statements.length > 0 ? statements : substantive.length > 0 ? substantive : cleaned;
   return pool.slice(-maxTurns);
 }
 
@@ -1090,50 +1097,58 @@ const DIGEST_WANTS_MAX_CHARS = 300;
 const DIGEST_NEXT_STEP_MAX_CHARS = 200;
 
 /**
- * The "What was said" digest, built at hangup from the live turns, the run
- * vars, and the captured fields. It never waits for the 4 to 5 minute
- * voice_call_transcripts.summary sweep: the turns are already on the
- * transcript, and the summary is empty exactly when a just-finished call
- * matters most.
+ * The "What was said" digest, built at hangup from the live turns. It never
+ * waits for the 4 to 5 minute voice_call_transcripts.summary sweep: the
+ * turns are already on the transcript, and the summary is empty exactly
+ * when a just-finished call matters most.
  *
- * Wording is provisional until the NCPO findings file lands: lead type,
- * what they want (the caller's last turns), the captured answers, and the
- * next step the AI promised (its last substantive turn). Returns null when
- * there is nothing to digest: no caller turns, no captured fields, and no
- * promised next step. The lead type alone never carries the block, because
- * the header above it already prints it.
+ * Two lines at most: what the caller said ("They said:", their last
+ * substantive turns, questions back to the AI dropped) and the next step
+ * the AI promised. The next step comes only from an AI turn after at least
+ * one substantive caller turn, and is left out when it repeats the
+ * transcript's last turn, which is printed anyway just below. The lead type
+ * and the captured answers are never repeated here: the header above prints
+ * the lead type and the body prints the captured fields, so repeating them
+ * would only spend segments restating lines the owner already read.
+ * Returns null when there is nothing to digest: no caller turns worth
+ * repeating and no promised next step.
  */
 function buildWhatWasSaidDigest(args: {
-  leadType: string;
   transcript: string;
-  answers: readonly string[];
 }): string[] | null {
   const blocks = parseIntakeTranscriptBlocks(args.transcript.split("\n"));
   const turns = blocks.flatMap((block) => (block.kind === "turn" ? [block.turn] : []));
   const callerTexts = turns.filter((t) => t.who === "Client").map((t) => t.text);
-  const aiTexts = turns.filter((t) => t.who === "AI").map((t) => t.text);
   const wants = lastSubstantiveTurns(callerTexts, DIGEST_WANTS_MAX_TURNS).join(" ");
-  // A promise is a sentence, not a greeting: a bare "Hi" or "Thanks,
-  // goodbye" is never a next step.
-  const substantiveAi = aiTexts.filter((t) => intakeWordCount(t) > 2);
-  const nextStep = substantiveAi.length > 0 ? substantiveAi[substantiveAi.length - 1] : "";
-  // The address has its own line, with upgrade and dedup rules the digest
-  // must not second-guess: repeating it here would print two Address lines
-  // and could resurrect a coarse address the header already replaced.
-  const answers = args.answers.filter((line) => !/^address\s*:/i.test(line));
-  if (!wants && answers.length === 0 && !nextStep) return null;
+  // A promise is a sentence, not a greeting, and it has to come after the
+  // caller said something substantive: an AI turn before the first real
+  // caller turn promises nothing. A bare "Hi" or "Thanks, goodbye" is never
+  // a next step.
+  const firstSubstantiveCallerIdx = turns.findIndex(
+    (t) => t.who === "Client" && intakeWordCount(t.text) > 2
+  );
+  let nextStep = "";
+  if (firstSubstantiveCallerIdx >= 0) {
+    const promised = turns.filter(
+      (t, i) =>
+        t.who === "AI" && i > firstSubstantiveCallerIdx && intakeWordCount(t.text) > 2
+    );
+    if (promised.length > 0) nextStep = promised[promised.length - 1].text;
+  }
+  // The closing promise is printed anyway as the transcript's last turn:
+  // repeating it as the next step doubles the longest line in the body.
+  const lastTurn = turns[turns.length - 1];
+  if (nextStep && lastTurn && sameDigestText(nextStep, lastTurn.text)) nextStep = "";
+  if (!wants && !nextStep) return null;
   const lines: string[] = ["What was said:"];
-  if (args.leadType && args.leadType !== "Unknown") lines.push(`Lead type: ${args.leadType}`);
-  if (wants) lines.push(`Wants: ${clipDigestText(wants, DIGEST_WANTS_MAX_CHARS)}`);
-  lines.push(...answers);
+  if (wants) lines.push(`They said: ${clipDigestText(wants, DIGEST_WANTS_MAX_CHARS)}`);
   if (nextStep) lines.push(`Next step: ${clipDigestText(nextStep, DIGEST_NEXT_STEP_MAX_CHARS)}`);
   return lines;
 }
 
-/** The "Lead type:" value the standard header stamped, or "" when none. */
-function leadTypeLineValue(body: string): string {
-  const match = /^Lead type:\s*(.+)$/m.exec(body);
-  return match ? match[1].trim() : "";
+/** Whitespace-normalized equality, so a re-wrapped turn still matches. */
+function sameDigestText(a: string, b: string): boolean {
+  return a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " ");
 }
 
 /**
@@ -1424,15 +1439,13 @@ export function composeIntakeLeadSms(input: {
   // The "What was said" digest, built at hangup from the live turns. It
   // sits above the transcript so the owner reads the gist without opening
   // the dashboard, and it survives the trim below, which only ever drops
-  // transcript turns. The lead type is read off the headed text, where the
-  // standard header already canonicalized it. Without a transcript the
-  // block lands at the end of the body instead.
+  // transcript turns. A voicemail has no live conversation to digest: the
+  // mailbox greeting and the scripted message are not what the caller said.
+  // Without a transcript the block lands at the end of the body instead.
   let withDigest = withBriefingAddress;
-  const digest = buildWhatWasSaidDigest({
-    leadType: leadTypeLineValue(withBriefingAddress),
-    transcript: input.transcript,
-    answers: capturedLines
-  });
+  const digest = reachedMachine
+    ? null
+    : buildWhatWasSaidDigest({ transcript: input.transcript });
   if (digest) {
     const digestLines = withBriefingAddress.split("\n");
     const transcriptIdx = digestLines.findIndex((line) => line === "Transcript:");

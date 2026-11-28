@@ -768,13 +768,13 @@ describe("composeIntakeLeadSms", () => {
     );
     const text = composeIntakeLeadSms({
       businessName: "Acme",
-      lead: { name: "Ray Gonzales", phone: "+14805550100" },
+      lead: { name: "Pat Example", phone: "+16025550100" },
       transcript: turns.join("\n"),
       maxChars: 3000,
       runVars: { lead_type: "seller", lead_address: "456 Oak Avenue, Mesa AZ 85209" },
       callDirection: "outbound",
       flowContextNote:
-        "Call briefing: Ray Gonzales via RealEstateAgents.com, seller, 456 Oak Avenue."
+        "Call briefing: Pat Example via RealEstateAgents.com, seller, 456 Oak Avenue."
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     // The head and the tail survive; the middle does not. Scoped to the
@@ -1016,11 +1016,12 @@ describe("composeIntakeLeadSms", () => {
     expect(transcriptSection).toContain("100 Example Street, Phoenix, Arizona");
     expect(transcriptSection).toContain("I'll have the team reach out shortly. Goodbye.");
     // The duplicates are gone, so the trim keeps more turns than before:
-    // count the turns the transcript section kept.
+    // 15 of the 19 survive here, up from 12 with the old digest repeating
+    // the lead type, the captured answers, and the closing promise.
     const keptTurns = transcriptSection
       .split("\n")
       .filter((line) => line.startsWith("AI: ") || line.startsWith("Client: ")).length;
-    expect(keptTurns).toBe(19);
+    expect(keptTurns).toBe(15);
   });
 
   it("trims a caller-only transcript from the middle too", () => {
@@ -1069,7 +1070,7 @@ describe("composeIntakeLeadSms", () => {
       transcript: "",
       maxChars: 3000,
       callDirection: "outbound",
-      flowContextNote: "Ray Gonzales, 72 Farnsworth Drive, Mesa AZ 85209"
+      flowContextNote: "Pat Example, 72 Farnsworth Drive, Mesa AZ 85209"
     });
     expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
     // No run vars, so no Lead type line: the address lands right after the header.
@@ -1083,7 +1084,7 @@ describe("composeIntakeLeadSms", () => {
       transcript: "",
       maxChars: 3000,
       callDirection: "outbound",
-      flowContextNote: "Ray Gonzales, 72 Farnsworth Drive, Mesa AZ 85209",
+      flowContextNote: "Pat Example, 72 Farnsworth Drive, Mesa AZ 85209",
       runVars: { lead_type: "seller" }
     });
     expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
@@ -3027,8 +3028,8 @@ describe("voice personas never invent a money figure", () => {
 });
 
 /**
- * Telnyx hard-rejects any SMS over 10 segments (error 40302). Karen Vigil's
- * and Billy Riddle's Nov 17 2026 owner summaries composed to ~1575 chars
+ * Telnyx hard-rejects any SMS over 10 segments (error 40302). Pat Example's
+ * and Sam Rivera's Nov 17 2026 owner summaries composed to ~1575 chars
  * (11 GSM segments) and never arrived: the bridge capped the text at 3000
  * chars and sent it raw, so Telnyx refused the whole message and the owner
  * got nothing. The composer must fit the Telnyx-sendable limit, trimming
@@ -3059,10 +3060,10 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     ].join("\n"),
     maxChars: 3000,
     callDirection: "outbound" as const,
-    leadE164: "+17193138743",
-    known: { name: "Karen Vigil" },
+    leadE164: "+16025550102",
+    known: { name: "Pat Example" },
     flowContextNote:
-      "Patient name: Karen Vigil. Clinic: Weight Loss Champion. Number dialed: +17193138743. Booking page: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching",
+      "Patient name: Pat Example. Clinic: Weight Loss Champion. Number dialed: +16025550102. Booking page: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching",
     voicemail: { detected: true, messageLeft: true },
     noAnswerSummaryNote: "and sent text"
   };
@@ -3076,17 +3077,21 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     const text = composeIntakeLeadSms(karenLike);
     expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
     expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
-    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
-    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+    expect(text).toContain("Lead: Pat Example (+16025550102)");
+    expect(text).toContain("Call briefing: Patient name: Pat Example.");
     expect(text).toContain("Transcript:");
     expect(text).toContain("Hi Karen, this is Quinn");
     // The middle of the transcript is what gives way, not the briefing and
-    // not the closing promise (Ray Gonzales, Nov 24 2026: the tail trim cut
+    // not the closing promise (Pat Example, Nov 24 2026: the tail trim cut
     // closing promises and addresses). Scoped to the transcript section so
-    // the digest above it cannot stand in for the tail.
+    // the digest above it cannot stand in for the tail. A voicemail carries
+    // no digest at all, so the trim drops less than it used to: the turn
+    // about the diets now survives, and only the booking turn gives way.
     const transcript = text.slice(text.indexOf("Transcript:"));
     expect(transcript).toContain("have a great day.");
-    expect(transcript).not.toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).not.toContain("Noted. I will have Brett reach out to book your intro call");
+    expect(transcript.split("\n").some((line) => line === "...")).toBe(true);
   });
 
   it("fits a UCS-2 transcript in 10 segments too", () => {
@@ -3096,17 +3101,17 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
-    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
+    expect(text).toContain("Lead: Pat Example (+16025550102)");
   });
 
   it("leaves a short summary untouched", () => {
     const text = composeIntakeLeadSms({
       ...karenLike,
       transcript: "AI: Hi Karen, this is Quinn.",
-      flowContextNote: "Patient name: Karen Vigil."
+      flowContextNote: "Patient name: Pat Example."
     });
     expect(text).toContain("AI: Hi Karen, this is Quinn.");
-    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+    expect(text).toContain("Call briefing: Patient name: Pat Example.");
   });
 });
 
@@ -3190,11 +3195,11 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
     transcript: "",
     maxChars: 3000,
     callDirection: "outbound" as const,
-    leadE164: "+17193138743",
-    known: { name: "Sam Rivera" }
+    leadE164: "+16025550102",
+    known: { name: "Brittnee Smith" }
   };
 
-  it("renders 'no message left' for a cut-short read (Sam)", () => {
+  it("renders 'no message left' for a cut-short read (Brittnee)", () => {
     const text = composeIntakeLeadSms({
       ...base,
       voicemail: { detected: true, messageLeft: false, messageBeingLeft: false }
