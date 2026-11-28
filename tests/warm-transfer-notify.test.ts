@@ -125,6 +125,22 @@ describe("message builders", () => {
     expect(formatBusinessTime(at, "America/New_York")).toBe("8:42 PM EST");
     expect(formatBusinessTime(at, "Not/AZone")).toBe("1:42 AM UTC");
   });
+
+  it("owner success + failure", () => {
+    expect(buildOwnerMessage("success", "Dave +16025555555", "Bob Smith +16021112222")).toBe(
+      "Dave +16025555555 received a successful warm transfer for Bob Smith +16021112222."
+    );
+    expect(buildOwnerMessage("failed", "Dave +16025555555", "Bob Smith +16021112222")).toBe(
+      "Dave +16025555555 missed a warm transfer for Bob Smith +16021112222."
+    );
+  });
+
+  it("uses number-only labels when names are unknown", () => {
+    const callerLabel = labelFor("", "+16026866672");
+    expect(buildRecipientMessage("success", callerLabel)).toBe(
+      "Warm transfer successful for +16026866672."
+    );
+  });
 });
 
 describe("wt: machine verdict + delayed success", () => {
@@ -198,22 +214,5 @@ describe("missed-callback copy", () => {
     expect(MISSED_CALLBACK_MESSAGE).toBe("Sorry we missed you. We will call you right back.");
     expect(MISSED_CALLBACK_WAIT_MS).toBeGreaterThanOrEqual(4000);
     expect(MISSED_CALLBACK_WAIT_MS).toBeLessThanOrEqual(8000);
-  });
-});
-
-  it("owner success + failure", () => {
-    expect(buildOwnerMessage("success", "Dave +16025555555", "Bob Smith +16021112222")).toBe(
-      "Dave +16025555555 received a successful warm transfer for Bob Smith +16021112222."
-    );
-    expect(buildOwnerMessage("failed", "Dave +16025555555", "Bob Smith +16021112222")).toBe(
-      "Dave +16025555555 missed a warm transfer for Bob Smith +16021112222."
-    );
-  });
-
-  it("uses number-only labels when names are unknown", () => {
-    const callerLabel = labelFor("", "+16026866672");
-    expect(buildRecipientMessage("success", callerLabel)).toBe(
-      "Warm transfer successful for +16026866672."
-    );
   });
 });
