@@ -3681,6 +3681,17 @@ describe("voice trigger + voice steps", () => {
       );
     });
 
+    it("rejects a ring_handoff that sets both toE164 and toRef", () => {
+      const def = aiFlowDefinitionSchema.parse({
+        version: 1,
+        trigger: { channel: "voice", fromE164: "+14159851909" },
+        steps: [{ id: "r", type: "ring_handoff", toE164: "+16026951142", toRef: empRef }]
+      });
+      expect(validateDefinitionSemantics(def)).toContain(
+        'Step "r" sets both toE164 and toRef; use only one.'
+      );
+    });
+
     it("rejects a voice_transfer that sets both toE164 and toRef", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
@@ -3689,6 +3700,17 @@ describe("voice trigger + voice steps", () => {
       });
       expect(validateDefinitionSemantics(def)).toContain(
         'Step "t" sets both toE164 and toRef; use only one.'
+      );
+    });
+
+    it("rejects a single-target voice_transfer with neither toE164 nor toRef", () => {
+      const def = aiFlowDefinitionSchema.parse({
+        version: 1,
+        trigger: { channel: "voice", fromE164: "+14159851909" },
+        steps: [{ id: "t", type: "voice_transfer" }]
+      });
+      expect(validateDefinitionSemantics(def)).toContain(
+        'Step "t" has no number to ring; set toE164 or pick a saved contact (toRef).'
       );
     });
 
