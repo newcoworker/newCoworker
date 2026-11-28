@@ -1381,6 +1381,24 @@ async function waitForPendingOrderVm(args: {
   const now = args.now ?? Date.now;
   const deadline = now() + args.timeoutMs;
   const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
+  // Bound on tolerated heartbeat failures. A throwing renew is transient
+  // only while the lease is provably still held: track the last
+  // successful claim or renew, and once it is older than the TTL minus 2
+  // min, fail closed with the same "purchase lock lost" error as a false
+  // heartbeat. Initialized at poll start (approximating the claim time;
+  // the 2 min margin absorbs the claim-to-poll gap, and the false-return
+  // path below covers a lease that actually expired). Without the bound,
+  // preconditions plus the 180s purchase timeout plus the 25 min poll
+  // can reach 30 min while the poll keeps trusting a dead lease.
+  let lastHeartbeatSuccessMs = now();
+  const purchaseLockLostError = () =>
+    new HostingerApiError(
+      "/api/vps/v1/virtual-machines",
+      200,
+      { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+      `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
+        "another purchaser may have claimed the lease. Reconcile before retrying."
+    );
   /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes lastProgressAtMs */
   let lastProgressAt = args.lastProgressAtMs ?? 0;
   for (;;) {
@@ -1402,12 +1420,18 @@ async function waitForPendingOrderVm(args: {
     // Heartbeat: the lock is what serializes identification. A false
     // return means the lease is gone (expired, or another purchaser
     // claimed it), so fail closed instead of attributing a box we can no
-    // longer claim. A throwing heartbeat is transient: the TTL still
-    // holds the lease, so log and keep polling.
+    // longer claim. A throwing heartbeat is transient only while the
+    // last successful claim or renew is within the TTL bound: past it,
+    // the lease may already have expired under us, so fail closed the
+    // same way instead of polling on a dead lease.
     let held = true;
     try {
       held = await args.purchaseLockHandle.heartbeat();
+      if (held) lastHeartbeatSuccessMs = now();
     } catch (heartbeatErr) {
+      if (now() - lastHeartbeatSuccessMs > PURCHASE_LOCK_TTL_MS - 2 * 60_000) {
+        throw purchaseLockLostError();
+      }
       logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
         hostname: args.hostname,
         orderId: args.orderId,
@@ -1415,13 +1439,7 @@ async function waitForPendingOrderVm(args: {
       });
     }
     if (!held) {
-      throw new HostingerApiError(
-        "/api/vps/v1/virtual-machines",
-        200,
-        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
-        `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
-          "another purchaser may have claimed the lease. Reconcile before retrying."
-      );
+      throw purchaseLockLostError();
     }
     // Guard: while another business has an unresolved purchase at the
     // same size, an unbuilt box cannot be proven ours, so unbuilt
