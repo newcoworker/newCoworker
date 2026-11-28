@@ -31,7 +31,10 @@ vi.mock("@/lib/provisioning/progress", () => ({
   }),
   // No purchase-lifecycle row by default, so the no-second-purchase
   // refusal stays out of the way unless a test injects one.
-  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null),
+  // No other business has an unresolved purchase by default, so the
+  // pending-order poll's guard stays clear unless a test injects one.
+  listUnresolvedPurchasesAtSize: vi.fn().mockResolvedValue([])
 }));
 
 import {
@@ -55,6 +58,7 @@ import {
   VPS_REPO_PATH
 } from "@/lib/hostinger/provision";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import type { SshExecResult } from "@/lib/hostinger/ssh";
 
 vi.mock("@/lib/db/businesses", () => ({
@@ -4926,7 +4930,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.parse(pendingAt) + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -4954,7 +4958,10 @@ describe("provisioning/orchestrate", () => {
           // KYP: the stale scan attributes an unbuilt default-hostname box
           // by plan + order-start floor.
           expectedPlan: "kvm1",
-          minCreatedAtMs: Date.parse(pendingAt) - 5_000
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
         })
       );
     });
@@ -5031,7 +5038,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5073,7 +5080,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5176,7 +5183,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5219,7 +5226,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5262,13 +5269,13 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863857,
           plan: "kvm1",
-          createdAtMs: Date.now() - 46 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 2 * 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-10"
         },
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5307,7 +5314,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000
         }
       ]);
 
@@ -5347,7 +5354,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -5370,7 +5377,10 @@ describe("provisioning/orchestrate", () => {
           // KYP: the fresh scan attributes an unbuilt default-hostname box
           // by plan + order-start floor.
           expectedPlan: "kvm1",
-          minCreatedAtMs: Date.parse(pendingAt) - 5_000
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
         })
       );
       expect(vpsProvisioner).not.toHaveBeenCalled();
@@ -5492,7 +5502,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -5531,12 +5541,12 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863857,
           plan: "kvm1",
-          createdAtMs: Date.now() - 10 * 60 * 1000
+          createdAtMs: Date.now() - 54 * 60 * 1000
         },
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -6156,6 +6166,29 @@ describe("provisioning/orchestrate", () => {
         expect.objectContaining({ virtualMachineId: 1815606 })
       );
       // Only ONE purchase attempt, the whole point is not buying twice.
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows a purchase-lock yield before the fail-but-charge branch", async () => {
+      // A yield means no purchase POST ran, so no charge was made and
+      // there is nothing to reconcile: the error must surface unchanged
+      // so the resumable flow retries, not route through the orphan
+      // reconciler as if a box had been paid for.
+      const pool = makePool();
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(new HostingerPurchaseLockYieldError("biz-yield", 300_000));
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+        )
+      ).rejects.toThrow(/purchase lock/);
+      expect(orphanReconciler).not.toHaveBeenCalled();
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 

@@ -3,8 +3,10 @@ import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
   chargedVirtualMachineId,
+  PURCHASE_ATTRIBUTION_CEILING_MS,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
@@ -93,6 +95,7 @@ import {
   hasPriorOpsNewSignupAlert,
   getLatestProvisioningStatus,
   getLatestPurchaseStatus,
+  listUnresolvedPurchasesAtSize,
   type LatestProvisioningStatus,
   type LatestPurchaseStatus
 } from "@/lib/provisioning/progress";
@@ -732,6 +735,14 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // never mistakes the tenant's live box (or a prior attempt's box)
         // for this order's VM; see provisionVpsForBusiness.
         db: { listVpsInventory },
+        // The unresolved-purchase guard: while another business has an
+        // open purchase at the same size, the poll skips unbuilt
+        // attribution instead of guessing. The account-wide purchase
+        // lock is NOT wired here yet: its store needs a migration (a
+        // lock table with an atomic claim RPC), which needs Brian's own
+        // OK. Until then the provisioner logs a warning and proceeds
+        // under this guard + the attribution ceiling alone.
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize,
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was
         // never passed here, so a fail-but-charge left no durable trace of the
@@ -1957,7 +1968,7 @@ async function acquireVps(args: {
   vpsProvisioner: VpsProvisioner;
   /** Orphan reconciler for fail-but-charge purchases. Null disables. */
   reconcileOrphans:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null;
   /**
    * Hostinger paid-through lookup for the box we just bought, stamped onto
@@ -2160,7 +2171,10 @@ async function acquireVps(args: {
               // KYP: attribute an unbuilt default-hostname box to this
               // order by plan + order-start floor, or it stays invisible.
               expectedPlan: vpsSize,
-              minCreatedAtMs: updatedAtMs - 5_000
+              minCreatedAtMs: updatedAtMs - 5_000,
+              // Ceiling: a box created more than 10 min after the order
+              // started belongs to a later purchase, not this one.
+              maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
             });
           } catch (err) {
             console.warn(
@@ -2170,7 +2184,12 @@ async function acquireVps(args: {
           }
           const freshMatch = freshOrphans
             .filter((orphan) =>
-              orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+              orphanMatchesPurchaseAttempt(
+                orphan,
+                vpsSize,
+                updatedAtMs - 5_000,
+                updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+              )
             )
             .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
           if (freshMatch) {
@@ -2217,7 +2236,10 @@ async function acquireVps(args: {
             // KYP: attribute an unbuilt default-hostname box to this
             // order by plan + order-start floor, or it stays invisible.
             expectedPlan: vpsSize,
-            minCreatedAtMs: updatedAtMs - 5_000
+            minCreatedAtMs: updatedAtMs - 5_000,
+            // Ceiling: a box created more than 10 min after the order
+            // started belongs to a later purchase, not this one.
+            maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
           });
         } catch (err) {
           throw new Error(
@@ -2227,7 +2249,12 @@ async function acquireVps(args: {
         }
         const staleMatch = staleOrphans
           .filter((orphan) =>
-            orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+            orphanMatchesPurchaseAttempt(
+              orphan,
+              vpsSize,
+              updatedAtMs - 5_000,
+              updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+            )
           )
           .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
         if (staleMatch) {
@@ -2323,6 +2350,10 @@ async function acquireVps(args: {
   try {
     purchased = await vpsProvisioner({ businessId, tier, vpsSize, billingPeriod, hostingerTerm });
   } catch (err) {
+    // A lock yield is not a purchase failure: no purchase POST ran, so
+    // no charge was made and there is nothing to reconcile. Rethrow
+    // before the fail-but-charge branch so the resumable flow retries.
+    if (err instanceof HostingerPurchaseLockYieldError) throw err;
     // Purchase failed. If this was the Hostinger purchase endpoint, the VM
     // may exist anyway (fail-but-charge), reconcile orphans into the pool
     // (with retries for Hostinger's async materialization), then adopt so
@@ -2581,7 +2612,7 @@ async function runOrchestrator(
   // same Hostinger client; only ever invoked when the purchase endpoint
   // throws, so the default costs nothing on the happy path.
   let orphanReconciler:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null = null;
   if (deps?.orphanReconciler !== undefined) {
     orphanReconciler = deps.orphanReconciler;
@@ -2598,7 +2629,9 @@ async function runOrchestrator(
         maxAgeMs: opts?.maxAgeMs,
         hostnameOnly: opts?.hostnameOnly,
         expectedPlan: opts?.expectedPlan,
-        minCreatedAtMs: opts?.minCreatedAtMs
+        minCreatedAtMs: opts?.minCreatedAtMs,
+        maxCreatedAtMs: opts?.maxCreatedAtMs,
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize
       });
     /* c8 ignore stop */
   }
