@@ -464,4 +464,32 @@ describe("alertFromWatchdogResult", () => {
       expect.objectContaining({ businessId: "biz-a", phase: "unknown" })
     );
   });
+
+  it("sends no alert for retry_yielded (the purchase is waiting, not failing)", async () => {
+    // A yield means another purchase holds the lock; the job stays
+    // running and the watchdog will re-claim it. Alerting ops on it
+    // would cry failure for a purchase that is simply waiting its turn.
+    const sendEmail = vi.fn(async () => true);
+    await alertFromWatchdogResult(
+      // Regression guard, not a fail-first test: the alert function needs
+      // no change for the new kind (it only alerts on retry_failed and
+      // exhaustedFailed), so this passes before and after. The cast keeps
+      // the literal typeable until jobs.ts gains the retry_yielded kind.
+      { kind: "retry_yielded", businessId: "biz-a", attempts: 1 } as never,
+      {
+        sendEmail,
+        hasPriorAlert: async () => false,
+        recordProgress: vi.fn(async () => ({}) as never),
+        getBusinessName: async (id) => id,
+        getLatestStatus: async () => ({
+          percent: 5,
+          phase: "started",
+          updatedAt: "2026-07-29T10:00:00.000Z",
+          logStatus: "thinking"
+        }),
+        now: () => Date.parse("2026-07-29T10:30:00.000Z")
+      }
+    );
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
 });

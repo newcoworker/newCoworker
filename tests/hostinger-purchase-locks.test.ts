@@ -13,6 +13,9 @@ import {
 } from "@/lib/db/hostinger-purchase-locks";
 import { PURCHASE_LOCK_TTL_MS } from "@/lib/hostinger/purchase-lock";
 
+const HOLDER_A = "11111111-1111-4111-8111-111111111111";
+const HOLDER_B = "22222222-2222-4222-8222-222222222222";
+
 /** rpc mock keyed by function name, so one client can answer claim/renew/release differently. */
 function makeDb(
   responses: Record<string, { data?: unknown; error?: { message: string } | null }>
@@ -27,21 +30,21 @@ describe("tryClaimHostingerPurchaseLock", () => {
     vi.clearAllMocks();
   });
 
-  it("returns true when the RPC grants the lease", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+  it("returns the holder id when the RPC grants the lease", async () => {
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     defaultClientSpy.mockReturnValue(db);
-    await expect(tryClaimHostingerPurchaseLock("biz-1")).resolves.toBe(true);
+    await expect(tryClaimHostingerPurchaseLock("biz-1")).resolves.toBe(HOLDER_A);
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
       p_business_id: "biz-1",
       p_lease_minutes: 30
     });
   });
 
-  it("returns false when a lease is already held", async () => {
+  it("returns null when a lease is already held", async () => {
     defaultClientSpy.mockReturnValue(
-      makeDb({ try_claim_hostinger_purchase_lock: { data: false } })
+      makeDb({ try_claim_hostinger_purchase_lock: { data: null } })
     );
-    await expect(tryClaimHostingerPurchaseLock("biz-1")).resolves.toBe(false);
+    await expect(tryClaimHostingerPurchaseLock("biz-1")).resolves.toBeNull();
   });
 
   it("throws on RPC error", async () => {
@@ -54,9 +57,9 @@ describe("tryClaimHostingerPurchaseLock", () => {
   });
 
   it("passes an explicit lease through", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     defaultClientSpy.mockReturnValue(db);
-    await expect(tryClaimHostingerPurchaseLock("biz-1", 5)).resolves.toBe(true);
+    await expect(tryClaimHostingerPurchaseLock("biz-1", 5)).resolves.toBe(HOLDER_A);
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
       p_business_id: "biz-1",
       p_lease_minutes: 5
@@ -64,8 +67,8 @@ describe("tryClaimHostingerPurchaseLock", () => {
   });
 
   it("uses an injected client instead of the default", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
-    await expect(tryClaimHostingerPurchaseLock("biz-1", 30, db as never)).resolves.toBe(true);
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
+    await expect(tryClaimHostingerPurchaseLock("biz-1", 30, db as never)).resolves.toBe(HOLDER_A);
     expect(defaultClientSpy).not.toHaveBeenCalled();
   });
 });
@@ -78,9 +81,10 @@ describe("renewHostingerPurchaseLock", () => {
   it("extends a lease this caller already holds", async () => {
     const db = makeDb({ renew_hostinger_purchase_lock: { data: true } });
     defaultClientSpy.mockReturnValue(db);
-    await expect(renewHostingerPurchaseLock("biz-1")).resolves.toBe(true);
+    await expect(renewHostingerPurchaseLock("biz-1", HOLDER_A)).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("renew_hostinger_purchase_lock", {
       p_business_id: "biz-1",
+      p_holder_id: HOLDER_A,
       p_lease_minutes: 30
     });
   });
@@ -89,18 +93,18 @@ describe("renewHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(
       makeDb({ renew_hostinger_purchase_lock: { data: false } })
     );
-    await expect(renewHostingerPurchaseLock("biz-1")).resolves.toBe(false);
+    await expect(renewHostingerPurchaseLock("biz-1", HOLDER_B)).resolves.toBe(false);
   });
 
   it("throws on RPC error and can use an injected client", async () => {
     defaultClientSpy.mockReturnValue(
       makeDb({ renew_hostinger_purchase_lock: { error: { message: "db down" } } })
     );
-    await expect(renewHostingerPurchaseLock("biz-1")).rejects.toThrow(
+    await expect(renewHostingerPurchaseLock("biz-1", HOLDER_A)).rejects.toThrow(
       "renewHostingerPurchaseLock: db down"
     );
     const db = makeDb({ renew_hostinger_purchase_lock: { data: true } });
-    await expect(renewHostingerPurchaseLock("biz-1", 30, db as never)).resolves.toBe(true);
+    await expect(renewHostingerPurchaseLock("biz-1", HOLDER_A, 30, db as never)).resolves.toBe(true);
     expect(defaultClientSpy).toHaveBeenCalledTimes(1);
   });
 });
@@ -113,9 +117,10 @@ describe("releaseHostingerPurchaseLock", () => {
   it("returns true when the holder releases", async () => {
     const db = makeDb({ release_hostinger_purchase_lock: { data: true } });
     defaultClientSpy.mockReturnValue(db);
-    await expect(releaseHostingerPurchaseLock("biz-1")).resolves.toBe(true);
+    await expect(releaseHostingerPurchaseLock("biz-1", HOLDER_A)).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
-      p_business_id: "biz-1"
+      p_business_id: "biz-1",
+      p_holder_id: HOLDER_A
     });
   });
 
@@ -123,21 +128,21 @@ describe("releaseHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(
       makeDb({ release_hostinger_purchase_lock: { data: false } })
     );
-    await expect(releaseHostingerPurchaseLock("biz-other")).resolves.toBe(false);
+    await expect(releaseHostingerPurchaseLock("biz-1", HOLDER_B)).resolves.toBe(false);
   });
 
   it("throws on RPC error", async () => {
     defaultClientSpy.mockReturnValue(
       makeDb({ release_hostinger_purchase_lock: { error: { message: "db down" } } })
     );
-    await expect(releaseHostingerPurchaseLock("biz-1")).rejects.toThrow(
+    await expect(releaseHostingerPurchaseLock("biz-1", HOLDER_A)).rejects.toThrow(
       "releaseHostingerPurchaseLock: db down"
     );
   });
 
   it("uses an injected client instead of the default", async () => {
     const db = makeDb({ release_hostinger_purchase_lock: { data: true } });
-    await expect(releaseHostingerPurchaseLock("biz-1", db as never)).resolves.toBe(true);
+    await expect(releaseHostingerPurchaseLock("biz-1", HOLDER_A, db as never)).resolves.toBe(true);
     expect(defaultClientSpy).not.toHaveBeenCalled();
   });
 });
@@ -148,7 +153,7 @@ describe("createHostingerPurchaseLockStore", () => {
   });
 
   it("acquire maps businessId to p_business_id and ttlMs to lease minutes", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     defaultClientSpy.mockReturnValue(db);
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1", ttlMs: 90_000 })).resolves.not.toBeNull();
@@ -159,7 +164,7 @@ describe("createHostingerPurchaseLockStore", () => {
   });
 
   it("acquire defaults ttlMs to PURCHASE_LOCK_TTL_MS (30 minutes)", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     defaultClientSpy.mockReturnValue(db);
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1" })).resolves.not.toBeNull();
@@ -171,7 +176,7 @@ describe("createHostingerPurchaseLockStore", () => {
   });
 
   it("acquire floors the lease at one minute", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     defaultClientSpy.mockReturnValue(db);
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1", ttlMs: 1 })).resolves.not.toBeNull();
@@ -183,7 +188,7 @@ describe("createHostingerPurchaseLockStore", () => {
 
   it("acquire returns null when the claim is refused", async () => {
     defaultClientSpy.mockReturnValue(
-      makeDb({ try_claim_hostinger_purchase_lock: { data: false } })
+      makeDb({ try_claim_hostinger_purchase_lock: { data: null } })
     );
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1" })).resolves.toBeNull();
@@ -200,7 +205,7 @@ describe("createHostingerPurchaseLockStore", () => {
   });
 
   it("uses an injected client instead of the default", async () => {
-    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
+    const db = makeDb({ try_claim_hostinger_purchase_lock: { data: HOLDER_A } });
     const store = createHostingerPurchaseLockStore(db as never);
     await expect(store.acquire({ businessId: "biz-1" })).resolves.not.toBeNull();
     expect(defaultClientSpy).not.toHaveBeenCalled();
@@ -208,7 +213,7 @@ describe("createHostingerPurchaseLockStore", () => {
 
   it("release is idempotent: a second call is a no-op", async () => {
     const db = makeDb({
-      try_claim_hostinger_purchase_lock: { data: true },
+      try_claim_hostinger_purchase_lock: { data: HOLDER_A },
       release_hostinger_purchase_lock: { data: true }
     });
     defaultClientSpy.mockReturnValue(db);
@@ -222,13 +227,14 @@ describe("createHostingerPurchaseLockStore", () => {
     );
     expect(releaseCalls).toHaveLength(1);
     expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
-      p_business_id: "biz-1"
+      p_business_id: "biz-1",
+      p_holder_id: HOLDER_A
     });
   });
 
   it("release throws on RPC error", async () => {
     const db = makeDb({
-      try_claim_hostinger_purchase_lock: { data: true },
+      try_claim_hostinger_purchase_lock: { data: HOLDER_A },
       release_hostinger_purchase_lock: { error: { message: "db down" } }
     });
     defaultClientSpy.mockReturnValue(db);
@@ -239,7 +245,7 @@ describe("createHostingerPurchaseLockStore", () => {
 
   it("heartbeat passes renew through: true while held, false when lost", async () => {
     const db = makeDb({
-      try_claim_hostinger_purchase_lock: { data: true },
+      try_claim_hostinger_purchase_lock: { data: HOLDER_A },
       renew_hostinger_purchase_lock: { data: true }
     });
     defaultClientSpy.mockReturnValue(db);
@@ -248,12 +254,13 @@ describe("createHostingerPurchaseLockStore", () => {
     await expect(handle!.heartbeat()).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("renew_hostinger_purchase_lock", {
       p_business_id: "biz-1",
+      p_holder_id: HOLDER_A,
       p_lease_minutes: 30
     });
 
     defaultClientSpy.mockReturnValue(
       makeDb({
-        try_claim_hostinger_purchase_lock: { data: true },
+        try_claim_hostinger_purchase_lock: { data: HOLDER_A },
         renew_hostinger_purchase_lock: { data: false }
       })
     );
@@ -263,12 +270,41 @@ describe("createHostingerPurchaseLockStore", () => {
 
   it("heartbeat throws on RPC error", async () => {
     const db = makeDb({
-      try_claim_hostinger_purchase_lock: { data: true },
+      try_claim_hostinger_purchase_lock: { data: HOLDER_A },
       renew_hostinger_purchase_lock: { error: { message: "db down" } }
     });
     defaultClientSpy.mockReturnValue(db);
     const store = createHostingerPurchaseLockStore();
     const handle = await store.acquire({ businessId: "biz-1" });
     await expect(handle!.heartbeat()).rejects.toThrow("renewHostingerPurchaseLock: db down");
+  });
+
+  it("a stale attempt renews and releases with its own holder id, which the RPC refuses", async () => {
+    // Attempt 1 claims the lock and gets holder A. Its lease expires, so
+    // attempt 2 claims the same business and gets holder B. The stale
+    // attempt 1 handle must still pass ITS holder id to renew and
+    // release: the RPC checks holder_id, so a stale renew or release
+    // cannot touch the newer claim. The unit level proves the handle
+    // carries its own id; the integration test proves the SQL refuses it.
+    const db = makeDb({
+      try_claim_hostinger_purchase_lock: { data: HOLDER_A },
+      renew_hostinger_purchase_lock: { data: false },
+      release_hostinger_purchase_lock: { data: false }
+    });
+    defaultClientSpy.mockReturnValue(db);
+    const store = createHostingerPurchaseLockStore();
+    const staleHandle = await store.acquire({ businessId: "biz-1" });
+    expect(staleHandle).not.toBeNull();
+    await expect(staleHandle!.heartbeat()).resolves.toBe(false);
+    await staleHandle!.release();
+    expect(db.rpc).toHaveBeenCalledWith("renew_hostinger_purchase_lock", {
+      p_business_id: "biz-1",
+      p_holder_id: HOLDER_A,
+      p_lease_minutes: 30
+    });
+    expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
+      p_business_id: "biz-1",
+      p_holder_id: HOLDER_A
+    });
   });
 });
