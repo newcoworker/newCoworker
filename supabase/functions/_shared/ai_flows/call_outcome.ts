@@ -5,7 +5,9 @@
  * Writers (status-guarded, so only the FIRST outcome lands):
  *   - telnyx-voice-call-end on the outbound leg's hangup ("transferred" /
  *     "answered" / "no_answer", derived from the session's transfer_initiated
- *     stamp and the reservation's answer_issued_at);
+ *     stamp, the reservation's answer_issued_at, and the caller-turn read:
+ *     an answered leg with no caller speech scores "no_answer", while a
+ *     missing transcript row is unknown and keeps "answered");
  *   - telnyx-voice-call-end on an inbound AI-intake hangup when a
  *     `wait_for_call` step stamped `flow_run` ("answered"). The bridge also
  *     writes this, after captured fields; hangup is the timely backstop when
@@ -29,6 +31,76 @@ import { callOutcomeCompanionVars, callOutcomeLabel } from "./call_outcome_meta.
 
 /** Outcomes a voice-path resume can deliver (sweep adds "no_answer" on timeout). */
 export type PlaceCallOutcome = "transferred" | "answered" | "no_answer";
+
+/**
+ * Inputs for deriving the outcome a place_ai_call hangup resumes with.
+ * `callerSpoke` is null when the transcript row is missing or unreadable:
+ * the hangup raced the bridge finalize, so caller speech is UNKNOWN, not
+ * silence, and the derivation must keep the current "answered".
+ */
+export type PlaceCallOutcomeInput = {
+  transferInitiated: boolean;
+  machine: boolean;
+  answered: boolean;
+  callerSpoke: boolean | null;
+};
+
+/**
+ * Derive the outcome from the session stamps and the caller-turn read. A
+ * connected leg with no caller speech is a no-answer for cadence purposes:
+ * the lead never engaged (Joanne Patterson, 15 s, AI greeting only, the
+ * no-answer text skipped because the leg counted as "answered"). Transfer
+ * and machine verdicts keep their existing precedence.
+ */
+export function derivePlaceCallOutcome(input: PlaceCallOutcomeInput): PlaceCallOutcome {
+  if (input.transferInitiated) return "transferred";
+  if (input.machine) return "no_answer";
+  if (input.answered && input.callerSpoke === false) return "no_answer";
+  return input.answered ? "answered" : "no_answer";
+}
+
+/**
+ * Did the caller say anything on this leg? Reads the transcript row for
+ * the call_control_id, then its caller turns. Returns null when the row is
+ * missing or either read fails: unknown, never silence. The bridge writes
+ * turns live, turn by turn, so a present row with zero non-empty caller
+ * turns means the caller never spoke. The 1000 cap only bounds the read;
+ * no follow-up call has that many caller turns.
+ */
+export async function callerSpokeOnCall(
+  supabase: AnyClient,
+  callControlId: string
+): Promise<boolean | null> {
+  try {
+    const { data: transcript, error: transcriptErr } = await supabase
+      .from("voice_call_transcripts")
+      .select("id")
+      .eq("call_control_id", callControlId)
+      .maybeSingle();
+    if (transcriptErr) {
+      console.error("call_outcome: transcript lookup", transcriptErr);
+      return null;
+    }
+    const transcriptId = (transcript as { id?: string } | null)?.id;
+    if (!transcriptId) return null;
+    const { data: turns, error: turnsErr } = await supabase
+      .from("voice_call_transcript_turns")
+      .select("content")
+      .eq("transcript_id", transcriptId)
+      .eq("role", "caller")
+      .limit(1000);
+    if (turnsErr) {
+      console.error("call_outcome: caller turns lookup", turnsErr);
+      return null;
+    }
+    return ((turns ?? []) as Array<{ content?: string | null }>).some(
+      (t) => (t.content ?? "").trim().length > 0
+    );
+  } catch (e) {
+    console.error("call_outcome: caller spoke check threw", e);
+    return null;
+  }
+}
 
 // Minimal structural client (matches the _shared convention).
 // deno-lint-ignore no-explicit-any
