@@ -58,6 +58,8 @@ import { renewVpsMigrationLock } from "@/lib/db/vps-migration-locks";
 import { resumeMigrationDeploy } from "@/lib/provisioning/resume-migration-deploy";
 import {
   firstIncompletePhase,
+  isResumableMigrationStatus,
+  migrationIdFor,
   migrationStateFromStatus,
   recordMigrationPhase,
   type MigrationPhase,
@@ -1042,6 +1044,12 @@ type MigrateTenantToFreshBoxInput = {
   /** Date.now() when the sweep route began, for the deploy budget. */
   budgetStartedAtMs: number;
   /**
+   * Internal: true when called from resumeMigration (the watchdog path).
+   * Only a resume may treat a complete row as a no-op; a fresh start
+   * ignores it and starts a new migration instead.
+   */
+  resume?: boolean;
+  /**
    * When set, the provision adopts this VM instead of purchasing. Closed
    * over by the orchestrate callback below (that object is rebuilt field
    * by field). Not written to the job row.
@@ -1114,12 +1122,28 @@ export async function resumeMigration(
   const nowMs = deps.nowMs ?? Date.now;
   const status =
     await (deps.getLatestMigrationStatus ?? getLatestMigrationStatus)(businessId);
-  const persisted = migrationStateFromStatus(status);
+  const releaseLock = async (): Promise<void> => {
+    await deps.releaseVpsMigrationLock(businessId).catch((err: unknown) => {
+      logger.warn("term-renewal sweep: migration lock release failed", {
+        businessId,
+        error: errMsg(err)
+      });
+    });
+  };
 
   const biz = await deps.getBusiness(businessId);
   if (!biz) {
     return { ok: false, terminal: true, detail: "business not found" };
   }
+  // Only a recent incomplete row is this migration's state. A stale row
+  // belongs to an attempt the watchdog stopped retrying, so the resume
+  // re-derives from the live rows instead of adopting its old box ids
+  // and dead budget; the body stops terminally when the stale row
+  // already paid for a box, and no-ops when the row is complete.
+  const persisted = isResumableMigrationStatus(status, nowMs())
+    ? migrationStateFromStatus(status)
+    : null;
+
   const sub = await deps.getSubscription(businessId);
   const activeSub = sub && sub.status === "active" ? sub : null;
 
@@ -1174,12 +1198,7 @@ export async function resumeMigration(
     // The migration is done one way or the other: free the lease so a
     // later sweep can start a fresh migration (or re-enter this one's
     // persisted phases) instead of waiting out the 60-minute TTL.
-    await deps.releaseVpsMigrationLock(businessId).catch((err: unknown) => {
-      logger.warn("term-renewal sweep: migration lock release failed", {
-        businessId,
-        error: errMsg(err)
-      });
-    });
+    await releaseLock();
   }
   return outcome;
 }
@@ -1268,13 +1287,53 @@ async function migrateTenantToFreshBoxBody(
   // The persisted state is authoritative for the old box: after deploy,
   // the business row already points at the NEW box, so the live row can
   // no longer name the old one. A fresh migration reads the live row.
+  // Only a recent incomplete row may be adopted: a complete row belongs
+  // to a finished migration and a stale row to an attempt the watchdog
+  // stopped retrying, so a fresh start ignores both and builds its state
+  // from the input and the live rows. A stale complete row therefore
+  // never turns into a "migration already complete" no-op.
   const status = await getMigrationStatus(businessId);
-  const persisted = migrationStateFromStatus(status);
+  const rawPersisted = migrationStateFromStatus(status);
+  const resumable = isResumableMigrationStatus(status, nowMs());
+  const persisted = resumable ? rawPersisted : null;
+  // A complete row is kept only for a watchdog resume, which no-ops on
+  // it below; a fresh start ignores it and starts a new migration.
+  let effectiveStatus: LatestMigrationStatus = resumable ? status : null;
+  if (!resumable && input.resume && status?.phase === "migration_complete") {
+    effectiveStatus = status;
+  }
   const liveOldVmId =
     biz.hostinger_vps_id && /^\d+$/.test(biz.hostinger_vps_id)
       ? Number.parseInt(biz.hostinger_vps_id, 10)
       : null;
   const oldVmId = persisted?.oldVmId ?? liveOldVmId;
+
+  // A stale incomplete row that already paid for a box must never be
+  // silently started over: the paid box would be orphaned and a second
+  // box bought. Tell ops which two boxes are involved and stop.
+  if (
+    status &&
+    !resumable &&
+    status.phase !== "migration_complete" &&
+    rawPersisted?.newVmId != null
+  ) {
+    const staleOldVmId = rawPersisted.oldVmId ?? liveOldVmId;
+    const detail =
+      `stale migration ${rawPersisted.migrationId} already paid for a box: ` +
+      `old srv${staleOldVmId ?? "unknown"}, new srv${rawPersisted.newVmId} ` +
+      `(last row ${status.updatedAt}); not starting over, ` +
+      "old box left running + renewing";
+    await deps.sendOpsEmail({
+      phase: "failed",
+      businessId,
+      businessName: biz.name,
+      requestedBy,
+      fromSize,
+      toSize,
+      detail
+    });
+    return { ok: false, terminal: true, detail };
+  }
   let oldBillingId: string | null =
     persisted?.oldBillingId ?? activeSub?.hostinger_billing_subscription_id ?? null;
   let oldVmIp: string | null = null;
@@ -1333,6 +1392,8 @@ async function migrateTenantToFreshBoxBody(
     newBillingId: null,
     orderId: null,
     backupPath: null,
+    migrationId: migrationIdFor(input.purpose, input.budgetStartedAtMs),
+    paidThroughAt: input.paidThroughAt,
     budgetStartedAtMs: input.budgetStartedAtMs,
     waitingVmId: null,
     restoreError: null,
@@ -1340,7 +1401,7 @@ async function migrateTenantToFreshBoxBody(
     decisionEmailSent: false
   };
 
-  const startPhase = firstIncompletePhase(status);
+  const startPhase = firstIncompletePhase(effectiveStatus);
   if (startPhase === null) {
     return { ok: true, terminal: true, detail: "migration already complete" };
   }
@@ -1453,8 +1514,8 @@ async function migrateTenantToFreshBoxBody(
   async function phaseDeploy(): Promise<PhaseResult> {
     // The started email goes out for a fresh migration even when the
     // guards below abort it: ops needs to see the attempt. A resume
-    // never re-sends it.
-    if (status === null) {
+    // never re-sends it. A stale row ignored above counts as fresh.
+    if (effectiveStatus === null) {
       const flowLine =
         adoptVmId != null
           ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
