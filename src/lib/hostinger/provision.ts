@@ -677,8 +677,7 @@ export async function provisionVpsForBusiness(
     // defence, not a replacement. A second purchaser waits a bounded time
     // and then yields (no charge, no reconcile) so the resumable flow
     // retries.
-    let purchaseLockHandle: HostingerPurchaseLockHandle | null = null;
-    purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
+    const purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
       businessId: input.businessId,
       waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
       retryMs: pollInterval,
@@ -806,17 +805,16 @@ export async function provisionVpsForBusiness(
     } finally {
       // The VM is identified (or the attempt failed closed): release the
       // lock so the next purchaser can buy. A failed release must never
-      // mask the outcome; the TTL reclaims a leaked lease.
-      if (purchaseLockHandle) {
-        try {
-          await purchaseLockHandle.release();
-        } catch (releaseErr) {
-          logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
-            businessId: input.businessId,
-            error: errToMessage(releaseErr)
-          });
-        }
-        purchaseLockHandle = null;
+      // mask the outcome; the TTL reclaims a leaked lease. The handle is
+      // always held here: the lock is required, and a failed claim throws
+      // before the try.
+      try {
+        await purchaseLockHandle.release();
+      } catch (releaseErr) {
+        logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
+          businessId: input.businessId,
+          error: errToMessage(releaseErr)
+        });
       }
     }
     onProgress?.("purchase_completed", {
@@ -1308,10 +1306,11 @@ async function waitForPendingOrderVm(args: {
    */
   orderSubscriptionId?: string | null;
   /**
-   * Held purchase lock. Heartbeated every poll iteration; a false return
-   * fails closed. Null when the provisioner runs without a lock.
+   * Held purchase lock, required: the provisioner always claims it before
+   * the purchase POST. Heartbeated every poll iteration; a false return
+   * fails closed.
    */
-  purchaseLockHandle?: HostingerPurchaseLockHandle | null;
+  purchaseLockHandle: HostingerPurchaseLockHandle;
   /** Unresolved-purchase guard read; when absent no guard check runs. */
   listUnresolvedPurchases?: ListUnresolvedPurchases;
   pollInterval: number;
@@ -1369,26 +1368,24 @@ async function waitForPendingOrderVm(args: {
     // claimed it), so fail closed instead of attributing a box we can no
     // longer claim. A throwing heartbeat is transient: the TTL still
     // holds the lease, so log and keep polling.
-    if (args.purchaseLockHandle) {
-      let held = true;
-      try {
-        held = await args.purchaseLockHandle.heartbeat();
-      } catch (heartbeatErr) {
-        logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
-          hostname: args.hostname,
-          orderId: args.orderId,
-          error: errToMessage(heartbeatErr)
-        });
-      }
-      if (!held) {
-        throw new HostingerApiError(
-          "/api/vps/v1/virtual-machines",
-          200,
-          { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
-          `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
-            "another purchaser may have claimed the lease. Reconcile before retrying."
-        );
-      }
+    let held = true;
+    try {
+      held = await args.purchaseLockHandle.heartbeat();
+    } catch (heartbeatErr) {
+      logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
+        hostname: args.hostname,
+        orderId: args.orderId,
+        error: errToMessage(heartbeatErr)
+      });
+    }
+    if (!held) {
+      throw new HostingerApiError(
+        "/api/vps/v1/virtual-machines",
+        200,
+        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+        `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
+          "another purchaser may have claimed the lease. Reconcile before retrying."
+      );
     }
     // Guard: while another business has an unresolved purchase at the
     // same size, an unbuilt box cannot be proven ours, so unbuilt

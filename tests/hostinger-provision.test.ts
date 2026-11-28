@@ -125,6 +125,34 @@ const fakeKeypair = {
   fingerprintSha256: "SHA256:abcdef"
 };
 
+/**
+ * In-memory purchase lock: single non-blocking claim, JS-atomic
+ * check-and-set. Module scope so every provisionVpsForBusiness call site
+ * can inject a fresh one: the lock dep is required since round 2, and a
+ * call without it fails closed instead of buying unserialized.
+ */
+function makeFakePurchaseLock() {
+  let heldBy: string | null = null;
+  const events: string[] = [];
+  return {
+    events,
+    lock: {
+      acquire: async ({ businessId }: { businessId: string }) => {
+        if (heldBy !== null) return null;
+        heldBy = businessId;
+        events.push(`acquired:${businessId}`);
+        return {
+          release: async () => {
+            heldBy = null;
+            events.push(`released:${businessId}`);
+          },
+          heartbeat: async () => true
+        };
+      }
+    }
+  };
+}
+
 describe("provisionVpsForBusiness", () => {
   it("runs the full happy path: keypair → upload → purchase → poll → monarx → persist (no Hostinger post-install hook)", async () => {
     const client = makeClientStub({
@@ -161,6 +189,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -263,6 +292,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -326,6 +356,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -355,6 +386,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -415,6 +447,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -475,6 +508,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -521,6 +555,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -571,6 +606,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -655,6 +691,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -751,6 +788,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -807,6 +845,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -852,6 +891,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -904,6 +944,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -954,6 +995,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1005,6 +1047,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1056,6 +1099,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1106,6 +1150,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1171,6 +1216,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1211,6 +1257,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1260,6 +1307,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1276,34 +1324,38 @@ describe("provisionVpsForBusiness", () => {
     // over a minute must re-emit (carrying the same purchaseStartedAt) so
     // the stuck-job checker never claims the job mid-settle.
     const T0 = Date.now();
-    let nowCalls = 0;
-    const now = vi.fn(() => {
-      nowCalls += 1;
-      return nowCalls <= 3 ? T0 : T0 + 61_000;
-    });
-    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
     const purchaseVirtualMachine = vi.fn().mockResolvedValue({
       orderId: "o-pending",
       virtualMachines: [],
       status: "payment_initiated",
       subscriptionId: null
     });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 42,
+            state: "initial",
+            hostname: purchaseArg.setup.hostname,
+            created_at: new Date(T0 + 30_000).toISOString()
+          }
+        ];
+      });
+    // The fake clock jumps 61s once the poll starts ticking (first
+    // list-VMs call): the up-front stamps stay at T0, and the poll's
+    // first iteration sees T0 + 61s, so its beat re-emits with a positive
+    // elapsedMs. Keyed on the list call, not on a now() call count, so
+    // the lock wait's own deadline call does not shift the jump.
+    const now = vi.fn(() =>
+      listVirtualMachines.mock.calls.length === 0 ? T0 : T0 + 61_000
+    );
+    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
     const client = makeClientStub({
       purchaseVirtualMachine,
-      listVirtualMachines: vi
-        .fn()
-        .mockResolvedValueOnce([])
-        .mockImplementation(async () => {
-          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
-          return [
-            {
-              id: 42,
-              state: "initial",
-              hostname: purchaseArg.setup.hostname,
-              created_at: new Date(T0 + 30_000).toISOString()
-            }
-          ];
-        }),
+      listVirtualMachines,
       getVirtualMachine: vi.fn().mockResolvedValue({
         id: 42,
         state: "running",
@@ -1320,6 +1372,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 300_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1374,6 +1427,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1431,6 +1485,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 50
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1471,6 +1526,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1528,6 +1584,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1573,6 +1630,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1618,6 +1676,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 25 * 60 * 1000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep,
@@ -1669,6 +1728,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1711,6 +1771,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1756,6 +1817,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1802,6 +1864,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1850,6 +1913,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1889,6 +1953,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1935,6 +2000,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1971,6 +2037,7 @@ describe("provisionVpsForBusiness", () => {
     await provisionVpsForBusiness(
       { businessId: "biz-term", tier: "starter", pollIntervalMs: 1, ...input },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -2016,6 +2083,7 @@ describe("provisionVpsForBusiness", () => {
     await provisionVpsForBusiness(
       { businessId: "biz-term-m", tier: "starter", billingPeriod: "monthly", pollIntervalMs: 1 },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -2061,6 +2129,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2122,6 +2191,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2180,6 +2250,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2240,6 +2311,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2291,6 +2363,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2327,6 +2400,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn(),
@@ -2379,6 +2453,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -2405,6 +2480,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -2447,6 +2523,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2495,6 +2572,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2521,6 +2599,7 @@ describe("provisionVpsForBusiness", () => {
         await provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn(),
@@ -2576,6 +2655,7 @@ describe("provisionVpsForBusiness", () => {
         await provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn()
@@ -2631,6 +2711,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2656,6 +2737,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2678,6 +2760,7 @@ describe("provisionVpsForBusiness", () => {
       await provisionVpsForBusiness(
         { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -2709,6 +2792,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2735,6 +2819,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -2769,6 +2854,7 @@ describe("provisionVpsForBusiness", () => {
             readyTimeoutMs: 15 * 60 * 1000
           },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep
@@ -2795,6 +2881,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined)
@@ -2821,6 +2908,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined)
@@ -2859,6 +2947,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2921,6 +3010,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2965,6 +3055,7 @@ describe("provisionVpsForBusiness", () => {
         tier: "starter",
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -3001,6 +3092,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -3549,29 +3641,6 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
     });
   }
 
-  /** In-memory purchase lock: single non-blocking claim, JS-atomic check-and-set. */
-  function makeFakePurchaseLock() {
-    let heldBy: string | null = null;
-    const events: string[] = [];
-    return {
-      events,
-      lock: {
-        acquire: async ({ businessId }: { businessId: string }) => {
-          if (heldBy !== null) return null;
-          heldBy = businessId;
-          events.push(`acquired:${businessId}`);
-          return {
-            release: async () => {
-              heldBy = null;
-              events.push(`released:${businessId}`);
-            },
-            heartbeat: async () => true
-          };
-        }
-      }
-    };
-  }
-
   it("never sets up another business's box when a concurrent purchase is unresolved (repro)", async () => {
     // NCPO repro, Nov 27 2026: two concurrent same-plan purchases. Check 1
     // lists only the foreign box (3000001, initial, default hostname, KVM 1,
@@ -3693,6 +3762,7 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: async (ms: number) => {
@@ -3752,6 +3822,7 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -3819,6 +3890,7 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -3872,6 +3944,7 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -4262,6 +4335,7 @@ describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", 
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -4331,6 +4405,7 @@ describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", 
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -4429,6 +4504,7 @@ describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", 
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -4445,5 +4521,58 @@ describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", 
       expect((e as Error).message).toMatch(/still payment_initiated/);
     }
     expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+});
+
+describe("provisionVpsForBusiness purchase lock required (round 2)", () => {
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("fails closed without buying when no purchase lock is configured", async () => {
+    // The warning-only fallback is gone: without the account-wide lock
+    // there is nothing serializing purchases, so the provision refuses
+    // before minting a keypair, uploading a key, or charging anything.
+    const generateKeypair = vi.fn().mockResolvedValue(fakeKeypair);
+    const purchaseVirtualMachine = vi.fn();
+    const client = makeClientStub({ purchaseVirtualMachine });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair,
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: undefined as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/purchaseLock is required/);
+    }
+    expect(generateKeypair).not.toHaveBeenCalled();
+    expect(client.createPublicKey).not.toHaveBeenCalled();
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
   });
 });
