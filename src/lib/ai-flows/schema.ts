@@ -2254,18 +2254,41 @@ const nonBranchStepMembers = [
     briefFromSmsContaining: z.string().min(2).max(200).optional(),
     when: whenSchema.optional()
   }),
-  // Single blind warm transfer (e.g. a known partner line that should connect
-  // straight to a person, bypassing the AI). Optional `whisper` is spoken to the
-  // caller before the bridge. A voice_transfer flow has exactly one step and no
-  // ring_handoff/voice_ai_intake (enforced in validateVoiceFlow).
+  // Live transfer (e.g. a known partner line that should connect straight to
+  // a person, bypassing the AI). The caller is rung through the same
+  // ring ladder as ring_handoff: ordered targets, each with its own ring
+  // window (default 20s), premium AMD, and a next-target path, so a carrier
+  // voicemail pickup never reads as a human answer. Optional `whisper` is
+  // spoken to the caller before the first ring. A voice_transfer flow has
+  // exactly one step and no ring_handoff/voice_ai_intake (enforced in
+  // validateVoiceFlow).
   z.object({
     id: stepId,
     type: z.literal("voice_transfer"),
-    // Exactly one of toE164 / toRef (enforced in validateVoiceFlow).
+    // Exactly one of toE164 / toRef, OR a non-empty targets list (enforced in
+    // validateVoiceFlow; a single target and a list never mix).
     toE164: e164.optional(),
     // Dynamic transfer target (saved employee/contact, resolved live).
     toRef: contactRefSchema.optional(),
+    // Ordered ring ladder: each target is rung in order until one answers.
+    // A target carries exactly one of toE164 / toRef, plus an optional
+    // per-target ringSeconds (default 20).
+    targets: z
+      .array(
+        z.object({
+          toE164: e164.optional(),
+          toRef: contactRefSchema.optional(),
+          ringSeconds: z.number().int().min(5).max(120).optional()
+        })
+      )
+      .optional(),
+    // Ring window for the single-target form (default 20).
+    ringSeconds: z.number().int().min(5).max(120).optional(),
     whisper: z.string().min(1).max(300).optional(),
+    // Missed-callback at the end of the ladder (spoken "we will call you
+    // right back" + a missed text to every target). Default-on; set false
+    // to opt a step out.
+    missedCallback: z.boolean().optional(),
     when: whenSchema.optional()
   }),
   // Outbound origination: place a call and, when the callee answers, let the AI
@@ -2762,9 +2785,9 @@ const VOICE_STEPS = new Set<string>(VOICE_STEP_TYPES);
  * Voice flows have no vars/templates, so they get their own rules instead of the
  * scope checks below:
  *   - every step must be a voice step (ring_handoff/voice_ai_intake/voice_transfer);
- *   - a flow is EITHER a single blind transfer (exactly one voice_transfer, nothing
- *     else) OR a handoff chain (>= 1 ring_handoff, then an OPTIONAL single trailing
- *     voice_ai_intake); the two shapes never mix;
+ *   - a flow is EITHER a voice_transfer ladder (exactly one voice_transfer,
+ *     nothing else) OR a handoff chain (>= 1 ring_handoff, then an OPTIONAL
+ *     single trailing voice_ai_intake); the two shapes never mix;
  *   - voice_ai_intake must be the LAST step and needs a preceding ring_handoff
  *     (the product always rings a human before the AI takes over).
  * Returns human-readable issues (step-id uniqueness is checked by the caller).
@@ -2787,7 +2810,44 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
   // would strand the caller. Checked before the shape rules (which have early
   // returns) so every step gets a source check regardless of flow shape.
   for (const s of steps) {
-    if (s.type === "ring_handoff" || s.type === "voice_transfer") {
+    if (s.type === "voice_transfer") {
+      // A transfer step is EITHER one number (toE164 / toRef) OR an ordered
+      // targets list; each target carries exactly one source of its own.
+      if (Array.isArray(s.targets)) {
+        if (s.toE164 || s.toRef) {
+          issues.push(`Step "${s.id}" sets both toE164 and targets; use only one.`);
+        } else {
+          if (s.targets.length === 0) {
+            issues.push(
+              `Step "${s.id}" has no number to ring; set toE164 or pick a saved contact (toRef).`
+            );
+          }
+          s.targets.forEach((t, i) => {
+            const targetSources = [Boolean(t.toE164), Boolean(t.toRef)].filter(Boolean).length;
+            if (targetSources === 0) {
+              issues.push(
+                `Step "${s.id}" target ${i + 1} has no number to ring; set toE164 or pick a saved contact (toRef).`
+              );
+            } else if (targetSources > 1) {
+              issues.push(
+                `Step "${s.id}" target ${i + 1} sets both toE164 and toRef; use only one.`
+              );
+            }
+          });
+        }
+        continue;
+      }
+      const sources = [Boolean(s.toE164), Boolean(s.toRef)].filter(Boolean).length;
+      if (sources !== 1) {
+        issues.push(
+          sources === 0
+            ? `Step "${s.id}" has no number to ring; set toE164 or pick a saved contact (toRef).`
+            : `Step "${s.id}" sets both toE164 and toRef; use only one.`
+        );
+      }
+      continue;
+    }
+    if (s.type === "ring_handoff") {
       const sources = [Boolean(s.toE164), Boolean(s.toRef)].filter(Boolean).length;
       if (sources !== 1) {
         issues.push(
@@ -2901,10 +2961,10 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
   const intakes = steps.filter((s) => s.type === "voice_ai_intake");
 
   if (transfers.length > 0) {
-    // Blind-transfer flow: it must be the ONLY step.
+    // Transfer-ladder flow: it must be the ONLY step.
     if (steps.length !== 1) {
       issues.push(
-        "A voice_transfer flow connects the caller straight to one number; it must be the only step (no ring_handoff/voice_ai_intake)."
+        "A voice_transfer flow rings its targets in order; it must be the only step (no ring_handoff/voice_ai_intake)."
       );
     }
     return issues;

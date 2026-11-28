@@ -211,6 +211,38 @@ describe("resolveVoiceContactRefs", () => {
     expect((def.steps[0] as { toE164?: string }).toE164).toBeUndefined();
   });
 
+  it("resolves toRef inside voice_transfer targets, in order", async () => {
+    const { db } = stubDb({
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
+    });
+    const def = voiceDef([
+      {
+        id: "t",
+        type: "voice_transfer",
+        targets: [
+          { toRef: empRef, ringSeconds: 25 },
+          { toE164: "+16025559999" },
+          { toRef: conRef }
+        ]
+      }
+    ]);
+    const out = await resolveVoiceContactRefs(db, "biz", def);
+    expect(out).not.toBe(def);
+    expect(out.steps[0]).toEqual({
+      id: "t",
+      type: "voice_transfer",
+      targets: [
+        { toRef: empRef, ringSeconds: 25, toE164: "+16025551234" },
+        { toE164: "+16025559999" },
+        { toRef: conRef, toE164: "+16025550000" }
+      ]
+    });
+    // An unresolvable target keeps its ref so compile drops it, like a
+    // single-target step whose ref went stale.
+    expect((def.steps[0] as { targets?: Array<{ toE164?: string }> }).targets?.[0]?.toE164).toBeUndefined();
+  });
+
   it("memoizes repeated refs to one query", async () => {
     const { db, calls } = stubDb({
       ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }

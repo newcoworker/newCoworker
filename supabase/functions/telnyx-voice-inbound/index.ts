@@ -988,6 +988,20 @@ serve(async (req: Request) => {
       });
       return jsonOk("handoff_answer_failed");
     }
+    // A transfer ladder's whisper is spoken to the caller before the first
+    // ring (the old blind transfer spoke it before the bridge); same pacing
+    // so the line finishes playing before the transfer lands.
+    if (briefed.transfer_whisper) {
+      const sp = await telnyxSpeak(apiKey, callControlId, briefed.transfer_whisper);
+      if (!sp.ok) {
+        console.error("handoff: whisper failed", sp.status, (await sp.text()).slice(0, 300));
+      }
+      const delayRaw = Deno.env.get("VOICE_SAFE_MODE_TRANSFER_DELAY_MS");
+      const delayMs = delayRaw ? Number(delayRaw) : 2500;
+      if (Number.isFinite(delayMs) && delayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
     return await transferToFirstStep(briefed, "first_transfer");
   };
 
@@ -1143,27 +1157,9 @@ serve(async (req: Request) => {
       } catch (e) {
         console.error("compileVoiceFlow", e);
       }
-      if (plan?.kind === "transfer") {
-        const availability = await rosterAvailability();
-        if (availability && !handoffTargetAvailable(plan.toE164, availability)) {
-          await systemLog(supabase, {
-            businessId,
-            source: "voice",
-            level: "warn",
-            event: "voice_handoff_unavailable",
-            message: `Live transfer to ${plan.toE164} skipped: not on the active, available roster`,
-            payload: { call_control_id: callControlId, to: plan.toE164, flow_id: flowRow.id }
-          });
-        } else {
-          await telemetryRecord(supabase, "voice_flow_matched", {
-            business_id: businessId,
-            call_control_id: callControlId,
-            flow_id: flowRow.id,
-            kind: "transfer"
-          });
-          return await runBlindTransfer(plan.toE164, plan.whisper);
-        }
-      }
+      // A voice_transfer flow compiles to a handoff plan too (its targets are
+      // the ladder steps), so it runs through the same branch below; the
+      // ladder's ring timeout + premium AMD replace the old blind transfer.
       if (plan?.kind === "handoff") {
         const availability = await rosterAvailability();
         const ctx = availability ? filterHandoffContext(plan.context, availability) : plan.context;

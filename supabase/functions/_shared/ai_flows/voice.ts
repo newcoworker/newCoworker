@@ -7,8 +7,9 @@
  * authors call routing as a flow (so it's visible + CRUD-able alongside their
  * other AiFlows), and this compiler maps its steps onto the SAME real-time
  * state machine the legacy rows drove. It produces either:
- *   - a single blind warm transfer (one `voice_transfer` step → the old
- *     per-caller transfer rule), or
+ *   - a warm-handoff chain for a `voice_transfer` step (its ordered targets
+ *     become the ladder steps, with the whisper spoken after answering and
+ *     the missed-callback armed), or
  *   - a warm-handoff chain (`ring_handoff` steps + an optional trailing
  *     `voice_ai_intake` → the old handoff chain), reusing buildHandoffContext.
  *
@@ -18,9 +19,7 @@
 import { buildHandoffContext, type HandoffContext } from "../voice_handoff.ts";
 import type { AiFlowDefinition, FlowStep } from "./types.ts";
 
-export type VoicePlan =
-  | { kind: "transfer"; toE164: string; whisper: string }
-  | { kind: "handoff"; context: HandoffContext };
+export type VoicePlan = { kind: "handoff"; context: HandoffContext };
 
 /**
  * Compile a voice flow definition into a {@link VoicePlan}, or null when the
@@ -43,12 +42,36 @@ export function compileVoiceFlow(
   if (def.trigger?.direction === "outbound") return null;
   const steps: FlowStep[] = Array.isArray(def.steps) ? def.steps : [];
 
-  // Blind transfer wins if present: connect the caller straight to the number.
+  // A voice_transfer step rings its targets through the ladder: a blind
+  // transfer rings forever with no AMD and no second target, so a carrier
+  // voicemail pickup reads as a human answer. The ladder gives each target
+  // a ring window, premium AMD, and a next-target path. The single-target
+  // form (toE164, optional ringSeconds) is the one-step ladder.
   for (const s of steps) {
     if (s.type === "voice_transfer") {
-      const to = typeof s.toE164 === "string" ? s.toE164.trim() : "";
-      if (!to) return null;
-      return { kind: "transfer", toE164: to, whisper: (s.whisper ?? "").trim() };
+      const vt = s;
+      const rawSteps = Array.isArray(vt.targets)
+        ? vt.targets.map((t) => ({
+            to_e164: typeof t.toE164 === "string" ? t.toE164.trim() : t.toE164,
+            ring_secs: t.ringSeconds
+          }))
+        : [
+            {
+              to_e164: typeof vt.toE164 === "string" ? vt.toE164.trim() : vt.toE164,
+              ring_secs: vt.ringSeconds
+            }
+          ];
+      const context = buildHandoffContext({
+        toE164,
+        steps: rawSteps,
+        aiTakeover: null,
+        starAlerts: def.options?.starAlerts === true,
+        transferWhisper: typeof vt.whisper === "string" ? vt.whisper : undefined,
+        // Default-on: only an explicit false opts the step out.
+        missedCallback: vt.missedCallback !== false
+      });
+      if (context.steps.length === 0) return null;
+      return { kind: "handoff", context };
     }
   }
 

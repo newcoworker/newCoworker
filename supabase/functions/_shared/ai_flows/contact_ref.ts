@@ -251,6 +251,24 @@ export async function resolveVoiceContactRefs(
   const steps: FlowStep[] = [];
   let changed = false;
   for (const step of def.steps) {
+    if (step.type === "voice_transfer" && Array.isArray(step.targets)) {
+      // A ladder target's ref resolves the same way as the single-target
+      // form; an unresolvable target keeps its ref so compile drops it.
+      let nextTargets = step.targets;
+      let targetsChanged = false;
+      for (const target of step.targets) {
+        if (!target.toE164 && isRef(target.toRef)) {
+          const hit = await resolve(target.toRef);
+          nextTargets = nextTargets.map((t) =>
+            t === target ? (hit ? { ...t, toE164: hit.phone } : t) : t
+          );
+          targetsChanged = true;
+        }
+      }
+      steps.push(targetsChanged ? { ...step, targets: nextTargets } : step);
+      if (targetsChanged) changed = true;
+      continue;
+    }
     if (
       (step.type === "ring_handoff" || step.type === "voice_transfer") &&
       !step.toE164 &&

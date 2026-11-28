@@ -158,6 +158,40 @@ describe("buildHandoffContext", () => {
       { to_e164: "+16026951142", ring_secs: 30 }
     ]);
   });
+
+  it("carries a transfer ladder's whisper and missed-callback flag onto the context", () => {
+    // A voice_transfer flow compiles to this same chain; the whisper is spoken
+    // after answering and the flag arms the terminal missed-callback path.
+    const ctx = buildHandoffContext({
+      toE164: "+1a",
+      steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
+      aiTakeover: null,
+      transferWhisper: "Connecting you now.",
+      missedCallback: true
+    });
+    expect(ctx.transfer_whisper).toBe("Connecting you now.");
+    expect(ctx.missed_callback).toBe(true);
+  });
+
+  it("omits transfer_whisper and missed_callback when the ladder is not a transfer", () => {
+    // Legacy chains and ring_handoff flows never pass them, so their persisted
+    // context stays byte-identical to the pre-transfer shape.
+    for (const extra of [
+      {},
+      { transferWhisper: "" },
+      { transferWhisper: "   " },
+      { missedCallback: false }
+    ]) {
+      const ctx = buildHandoffContext({
+        toE164: "+1a",
+        steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
+        aiTakeover: null,
+        ...extra
+      });
+      expect(Object.keys(ctx)).not.toContain("transfer_whisper");
+      expect(Object.keys(ctx)).not.toContain("missed_callback");
+    }
+  });
 });
 
 describe("coerceRingSecs", () => {

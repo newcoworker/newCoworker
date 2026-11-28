@@ -3475,6 +3475,38 @@ describe("voice trigger + voice steps", () => {
     expect(validateDefinitionSemantics(def)).toEqual([]);
   });
 
+  it("accepts a voice_transfer ladder with ordered targets and per-target ring windows", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "voice", fromE164: "+13056133412" },
+      steps: [
+        {
+          id: "t",
+          type: "voice_transfer",
+          targets: [
+            { toE164: "+16025245719", ringSeconds: 25 },
+            { toRef: { source: "employee", id: "11111111-1111-4111-8111-111111111111", label: "Dave" } }
+          ],
+          ringSeconds: 30,
+          missedCallback: false,
+          whisper: "Connecting you now."
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a voice_transfer with an empty targets list", () => {
+    const def = aiFlowDefinitionSchema.parse({
+      version: 1,
+      trigger: { channel: "voice", fromE164: "+14159851909" },
+      steps: [{ id: "t", type: "voice_transfer", targets: [] }]
+    });
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "t" has no number to ring; set toE164 or pick a saved contact (toRef).'
+    );
+  });
+
   describe("AI-first intake (answerFirst)", () => {
     const aiFirstFlow = (intake: Record<string, unknown>) => ({
       version: 1,
@@ -3660,6 +3692,68 @@ describe("voice trigger + voice steps", () => {
       );
     });
 
+    it("rejects a voice_transfer that sets both a single target and a targets list", () => {
+      const def = aiFlowDefinitionSchema.parse({
+        version: 1,
+        trigger: { channel: "voice", fromE164: "+14159851909" },
+        steps: [
+          {
+            id: "t",
+            type: "voice_transfer",
+            toE164: "+16026951142",
+            targets: [{ toE164: "+16025245719" }]
+          }
+        ]
+      });
+      expect(validateDefinitionSemantics(def)).toContain(
+        'Step "t" sets both toE164 and targets; use only one.'
+      );
+    });
+
+    it("rejects a voice_transfer target with neither or both number sources", () => {
+      const neither = aiFlowDefinitionSchema.parse({
+        version: 1,
+        trigger: { channel: "voice", fromE164: "+14159851909" },
+        steps: [
+          {
+            id: "t",
+            type: "voice_transfer",
+            targets: [{ toE164: "+16025245719" }, { ringSeconds: 20 }]
+          }
+        ]
+      });
+      expect(validateDefinitionSemantics(neither)).toContain(
+        'Step "t" target 2 has no number to ring; set toE164 or pick a saved contact (toRef).'
+      );
+      const both = aiFlowDefinitionSchema.parse({
+        version: 1,
+        trigger: { channel: "voice", fromE164: "+14159851909" },
+        steps: [
+          {
+            id: "t",
+            type: "voice_transfer",
+            targets: [{ toE164: "+16025245719", toRef: empRef }]
+          }
+        ]
+      });
+      expect(validateDefinitionSemantics(both)).toContain(
+        'Step "t" target 1 sets both toE164 and toRef; use only one.'
+      );
+    });
+
+    it("rejects a voice_transfer ring window outside 5 to 120 seconds", () => {
+      // Zod bounds, so the author hears about it at save time, not mid-call.
+      for (const ringSeconds of [4, 121]) {
+        expect(() =>
+          parseAiFlowDefinition({
+            version: 1,
+            trigger: { channel: "voice", fromE164: "+14159851909" },
+            steps: [{ id: "t", type: "voice_transfer", toE164: "+16026951142", ringSeconds }]
+          })
+        ).toThrow(AiFlowValidationError);
+      }
+    });
+
     it("rejects a voice_ai_intake with no notify source (and both sources)", () => {
       const neither = aiFlowDefinitionSchema.parse({
         version: 1,
@@ -3825,7 +3919,7 @@ describe("voice trigger + voice steps", () => {
       ]
     });
     expect(validateDefinitionSemantics(parsed)).toContain(
-      "A voice_transfer flow connects the caller straight to one number; it must be the only step (no ring_handoff/voice_ai_intake)."
+      "A voice_transfer flow rings its targets in order; it must be the only step (no ring_handoff/voice_ai_intake)."
     );
   });
 

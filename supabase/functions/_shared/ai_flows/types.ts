@@ -1821,16 +1821,28 @@ export type FlowStep =
   | {
       id: string;
       /**
-       * Single blind warm transfer: connect the caller straight to `toE164`,
-       * optionally speaking `whisper` first. A voice_transfer flow has exactly
-       * one step (no ring_handoff/voice_ai_intake).
+       * Live transfer: ring the targets in order through the warm-handoff
+       * ladder (per-target ring window, premium AMD, next-target advance),
+       * optionally speaking `whisper` first. A voice_transfer flow has
+       * exactly one step (no ring_handoff/voice_ai_intake). The single-target
+       * form (toE164 / toRef, optional ringSeconds) stays backward
+       * compatible; `targets` carries the ordered ladder.
        */
       type: "voice_transfer";
-      /** Exactly one of toE164 / toRef (validated at author time). */
+      /** Exactly one of toE164 / toRef, unless `targets` is set (validated at author time). */
       toE164?: string;
       /** Dynamic transfer target resolved live just before compile. */
       toRef?: ContactRef;
+      /** Ordered ladder targets; exactly one of toE164 / toRef per target. */
+      targets?: Array<{ toE164?: string; toRef?: ContactRef; ringSeconds?: number }>;
+      /** Ring window (seconds) for the single-target form; default 20. */
+      ringSeconds?: number;
       whisper?: string;
+      /**
+       * Missed-callback at the end of the ladder (spoken callback message +
+       * missed text to every target). Default-on; false opts the step out.
+       */
+      missedCallback?: boolean;
       when?: StepCondition;
     }
   | {
