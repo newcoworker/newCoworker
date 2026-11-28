@@ -7163,6 +7163,54 @@ describe("provisioning/orchestrate", () => {
       expect(waiting?.businessId).toBe("biz-yield-1");
     });
 
+    it("does not mask the yield when the thinking-row write itself fails", async () => {
+      // Companion to the failed-row tests above, for the yield branch:
+      // the first call (the upfront `started` row) succeeds, the second
+      // (the catch-block thinking row) blows up. The orchestrator must
+      // still surface the original yield to the caller.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce(new Error("supabase down"));
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-2", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-2", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    });
+
+    it("stringifies non-Error rejections from the thinking-row write", async () => {
+      // Covers the `String(logErr)` half of the guard inside the
+      // yield catch-block's logger.warn.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce("supabase string-thrown");
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-3", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-3", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    });
+
     it("includes endpoint, status, and body in the failure message when the error is a HostingerApiError", async () => {
       const recordMock = vi.mocked(recordProvisioningProgress);
       recordMock.mockClear();
