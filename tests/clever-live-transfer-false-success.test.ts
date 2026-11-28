@@ -115,3 +115,88 @@ describe("terminal no-answer: missed callback", () => {
     expect(blk).toContain('outcome: "failed"');
   });
 });
+
+describe("round 1: missed-callback terminal branch", () => {
+  // Slice of advanceHandoff starting at the terminal missed-callback branch.
+  function terminalBlock(): string {
+    const blk = block(callEnd, "async function advanceHandoff", 12000);
+    const at = blk.indexOf("if (ctx.missed_callback === true)");
+    expect(at, "terminal missed-callback branch missing").toBeGreaterThan(-1);
+    return blk.slice(at);
+  }
+
+  it("texts the owner copy on a one-target ladder (item 1)", () => {
+    // The old branch broadcast with skipOwnerCopy and skipped the per-step
+    // failed notice that carried the owner copy, so a one-target ladder to
+    // a teammate never texted the owner at all.
+    const terminal = terminalBlock();
+    expect(terminal).toContain("planMissedCallbackTexts");
+    expect(terminal).toContain("forward_to_e164");
+  });
+
+  it("resolves the caller name for the terminal text (item 3)", () => {
+    // The old branch called labelFor("", from) so the text read "Missed live
+    // transfer for +15550100050 at ...". It now resolves the contact name
+    // with the same lookup the warm-transfer notifier uses.
+    const terminal = terminalBlock();
+    expect(terminal).toContain('wtLookupName');
+    expect(terminal).toContain('"contacts"');
+    expect(terminal).toContain("labelFor(callerName");
+    expect(terminal).not.toContain('labelFor("", sess.from_e164');
+  });
+
+  it("claims the terminal step before speaking (item 4)", () => {
+    // The old branch spoke, waited, texted, and only then claimed done, so
+    // a redelivered/concurrent hangup webhook could speak twice. The claim
+    // now comes first and the loser bails out.
+    const terminal = terminalBlock();
+    const claim = terminal.indexOf('claimStep(deps, aLeg, failedStep, { status: "done" })');
+    expect(claim).toBeGreaterThan(-1);
+    expect(claim).toBeLessThan(terminal.indexOf("telnyxSpeak"));
+    expect(terminal).toContain("handoff_already_advanced");
+  });
+});
+
+describe("round 1: per-step notices on a missed-callback ladder (item 2)", () => {
+  it("skips the per-step failed notice while advancing a missed-callback ladder", () => {
+    // A per-step notice after step 0 plus the terminal broadcast was 4 texts
+    // for one missed call on a two-target ladder. Only the terminal
+    // broadcast goes out now.
+    const blk = block(callEnd, "async function advanceHandoff", 12000);
+    const transfer = blk.slice(
+      blk.indexOf('if (plan.kind === "transfer")'),
+      blk.indexOf('if (plan.kind === "ai_takeover"')
+    );
+    expect(transfer).toContain("shouldSendPerStepMiss");
+  });
+
+  it("keeps the per-step failed notice on the AI-takeover path", () => {
+    // These ladders never reach ai_takeover, and a ladder that does take over
+    // never reaches the terminal broadcast, so its per-step notice is the
+    // only notice and stays.
+    const blk = block(callEnd, "async function advanceHandoff", 12000);
+    const takeover = blk.slice(blk.indexOf('if (plan.kind === "ai_takeover"'));
+    expect(takeover).toContain('outcome: "failed"');
+  });
+});
+
+describe("round 1: success delay shares the AMD yank window (item 5)", () => {
+  it("derives the success delay from the same constant as the yank window", () => {
+    // WT_SUCCESS_DELAY_MS was 11 s, HANDOFF_AMD_YANK_WINDOW_MS 15 s, so a
+    // verdict landing 11-15 s sent "success" then "missed". Both now come
+    // from one shared constant.
+    expect(callEnd).toContain("HANDOFF_AMD_YANK_WINDOW_MS");
+    expect(callEnd).not.toContain("const HANDOFF_AMD_YANK_WINDOW_MS = 15_000");
+  });
+});
+
+describe("round 1: receptionist legs stay up on a machine verdict", () => {
+  it("leaves a voice-bridge leg up so the caller can leave a voicemail", () => {
+    // A machine verdict on a bridge transfer_to_owner leg records the failure
+    // but does not hang the leg up; the caller can still leave the owner a
+    // voicemail. Any other blind-transfer leg is hung up as before.
+    const blk = block(callEnd, "async function handleWtAmd");
+    expect(blk).toContain('wt.kind !== "bridge"');
+    expect(blk).toContain("telnyxHangupCall");
+  });
+});

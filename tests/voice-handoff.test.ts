@@ -5,6 +5,7 @@ import {
   encodeHandoffClientState,
   parseHandoffClientState,
   planHandoffAdvance,
+  shouldSendPerStepMiss,
   type HandoffStep
 } from "../supabase/functions/_shared/voice_handoff";
 
@@ -212,5 +213,18 @@ describe("coerceRingSecs", () => {
     expect(coerceRingSecs(null)).toBe(20);
     expect(coerceRingSecs(undefined)).toBe(20);
     expect(coerceRingSecs({})).toBe(20);
+  });
+});
+
+describe("shouldSendPerStepMiss", () => {
+  it("skips the per-step failed notice on a missed-callback ladder", () => {
+    // The terminal broadcast texts every target once; a per-step notice on
+    // top of it would double-text the ladder for one missed call.
+    expect(shouldSendPerStepMiss({ missed_callback: true })).toBe(false);
+  });
+
+  it("keeps the per-step failed notice on every other chain", () => {
+    expect(shouldSendPerStepMiss({ missed_callback: false })).toBe(true);
+    expect(shouldSendPerStepMiss({})).toBe(true);
   });
 });

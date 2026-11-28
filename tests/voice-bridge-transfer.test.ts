@@ -72,19 +72,30 @@ describe("bridge telnyxTransferCall: ring timeout + AMD", () => {
   });
 });
 
-describe("bridge transfer call sites: both blind transfers carry timeout + AMD", () => {
+describe("bridge transfer call sites: Telnyx default timeout + AMD", () => {
   const src = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
 
-  it("passes a ring timeout and premium AMD on every telnyxTransferCall", () => {
-    // Both the receptionist transfer and the flow live transfer go through
-    // this helper; a site that forgets either option silently reintroduces
-    // the voicemail-as-human bug.
+  it("leaves the ring timeout at the Telnyx default on every telnyxTransferCall", () => {
+    // The AI receptionist transfer_to_owner paths keep the Telnyx default
+    // ring timeout (no 20 s cap) so the caller can still leave the owner a
+    // voicemail; the 20 s cap plus hang-up-and-advance applies only to
+    // voice_transfer ladders, ring_handoff, and the Clever cue transfer
+    // (runBlindTransfer in telnyx-voice-inbound).
     const sites = [...src.matchAll(/telnyxTransferCall\(telnyxApiKey, callControlId, \{/g)];
     expect(sites.length).toBe(2);
     for (const m of sites) {
       const block = src.slice(m.index!, m.index! + 500);
-      expect(block).toContain("timeoutSecs:");
+      expect(block).not.toContain("timeoutSecs:");
+    }
+  });
+
+  it("keeps premium AMD and marks the leg as a bridge leg on every site", () => {
+    const sites = [...src.matchAll(/telnyxTransferCall\(telnyxApiKey, callControlId, \{/g)];
+    expect(sites.length).toBe(2);
+    for (const m of sites) {
+      const block = src.slice(m.index!, m.index! + 500);
       expect(block).toContain('answeringMachineDetection: "premium"');
+      expect(block).toContain(":bridge`");
     }
   });
 });

@@ -6,10 +6,12 @@ import {
   decideWtHangup,
   encodeWtClientState,
   formatBusinessTime,
+  HANDOFF_AMD_YANK_WINDOW_MS,
   labelFor,
   MISSED_CALLBACK_MESSAGE,
   MISSED_CALLBACK_WAIT_MS,
   parseWtClientState,
+  planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
   shouldSendDelayedSuccess,
@@ -55,6 +57,45 @@ describe("warm_transfer_notify client_state", () => {
       callerE164: "",
       recipientE164: "+1602"
     });
+  });
+
+  it("round-trips a bridge receptionist leg (fifth :bridge segment)", () => {
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16026866672",
+      recipientE164: "+16025245719",
+      kind: "bridge"
+    });
+    expect(cs).toBe(`wt:${BIZ}:+16026866672:+16025245719:bridge`);
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16026866672",
+      recipientE164: "+16025245719",
+      kind: "bridge"
+    });
+    // Base64 form, as Telnyx echoes it.
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16026866672",
+      recipientE164: "+16025245719",
+      kind: "bridge"
+    });
+  });
+
+  it("parses a legacy four-segment leg with no kind", () => {
+    expect(
+      parseWtClientState(`wt:${BIZ}:+16026866672:+16025245719`)
+    ).toEqual({
+      businessId: BIZ,
+      callerE164: "+16026866672",
+      recipientE164: "+16025245719",
+      kind: undefined
+    });
+  });
+
+  it("returns null for an unknown fifth segment", () => {
+    expect(parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery`)).toBeNull();
   });
 
   it("returns null for missing / non-wt / malformed client_state", () => {
@@ -145,9 +186,14 @@ describe("message builders", () => {
 });
 
 describe("wt: machine verdict + delayed success", () => {
-  it("keeps the success delay inside the 10 to 12 second window", () => {
-    expect(WT_SUCCESS_DELAY_MS).toBeGreaterThanOrEqual(10_000);
-    expect(WT_SUCCESS_DELAY_MS).toBeLessThanOrEqual(12_000);
+  it("waits at least the AMD yank window before the success text goes out", () => {
+    // A verdict landing 11-15 s after the bridge used to send "success"
+    // then "missed": the delay was 11 s, the yank window 15 s. Both now
+    // derive from one shared constant, so the text never goes out while a
+    // verdict can still yank the leg.
+    expect(WT_SUCCESS_DELAY_MS).toBe(15_000);
+    expect(HANDOFF_AMD_YANK_WINDOW_MS).toBe(15_000);
+    expect(WT_SUCCESS_DELAY_MS).toBeGreaterThanOrEqual(HANDOFF_AMD_YANK_WINDOW_MS);
   });
 
   it("cancels a delayed success once a machine verdict is marked", () => {
@@ -215,5 +261,92 @@ describe("missed-callback copy", () => {
     expect(MISSED_CALLBACK_MESSAGE).toBe("Sorry we missed you. We will call you right back.");
     expect(MISSED_CALLBACK_WAIT_MS).toBeGreaterThanOrEqual(4000);
     expect(MISSED_CALLBACK_WAIT_MS).toBeLessThanOrEqual(8000);
+  });
+});
+
+describe("planMissedCallbackTexts", () => {
+  const A_LEG = "cc-abc";
+  const TEAM = "+16025245719";
+  const TEAM2 = "+16026951142";
+  const OWNER = "+16026866672";
+
+  it("texts one teammate target, then the owner copy", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: TEAM }],
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:owner` }
+    ]);
+  });
+
+  it("texts [teammate, owner] with no duplicate owner copy", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: TEAM }, { to_e164: OWNER }],
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:1` }
+    ]);
+  });
+
+  it("texts only the owner when the owner is the only target", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: OWNER }],
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([{ toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:0` }]);
+  });
+
+  it("keeps every target on a two-target ladder, then the owner", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: TEAM }, { to_e164: TEAM2 }],
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: TEAM2, dedupeKey: `hl:missed:${A_LEG}:1` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:owner` }
+    ]);
+  });
+
+  it("skips empty and repeated targets, keeping the original step indices", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: "" }, { to_e164: TEAM }, { to_e164: TEAM }],
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:1` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:owner` }
+    ]);
+  });
+
+  it("sends no owner copy when no owner number is configured", () => {
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: TEAM }],
+        ownerE164: "",
+        aLeg: A_LEG
+      })
+    ).toEqual([{ toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` }]);
+    expect(
+      planMissedCallbackTexts({
+        steps: [{ to_e164: TEAM }],
+        ownerE164: undefined,
+        aLeg: A_LEG
+      })
+    ).toEqual([{ toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` }]);
   });
 });
