@@ -206,6 +206,27 @@ describe("outboundSessionContext", () => {
     expect(ctx.transfer).toEqual({ to_e164: "+16025245719" });
     expect(ctx).not.toHaveProperty("flow_run");
   });
+
+  it("stamps the assigned-agent copy onto also_notify_e164, and omits it when unset", () => {
+    // The bridge already appends also_notify_e164 to the summary recipients
+    // (deduped against notify_e164), so carrying the resolved copy number
+    // here is the whole bridge side of the option.
+    const ctx = outboundSessionContext({
+      toE164: "+19178628675",
+      notifyE164: "+16026951142",
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: "+16025245719"
+    });
+    expect(ctx.ai_takeover.also_notify_e164).toBe("+16025245719");
+    const without = outboundSessionContext({
+      toE164: "+19178628675",
+      notifyE164: "+16026951142",
+      persona: null,
+      captureFields: null
+    });
+    expect(without.ai_takeover).not.toHaveProperty("also_notify_e164");
+  });
 });
 
 describe("parsePlaceCallPayload", () => {
@@ -265,6 +286,19 @@ describe("parsePlaceCallPayload", () => {
       "noAnswerSummaryNote"
     );
     expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("noAnswerSummaryNote");
+  });
+
+  it("carries a trimmed assigned-agent copy number, and drops a blank or non-string one", () => {
+    expect(
+      parsePlaceCallPayload({ ...BASE, copyNotifyE164: "  +16025245719  " })
+    ).toMatchObject({ copyNotifyE164: "+16025245719" });
+    expect(parsePlaceCallPayload({ ...BASE, copyNotifyE164: "   " })).not.toHaveProperty(
+      "copyNotifyE164"
+    );
+    expect(parsePlaceCallPayload({ ...BASE, copyNotifyE164: 16025245719 })).not.toHaveProperty(
+      "copyNotifyE164"
+    );
+    expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("copyNotifyE164");
   });
 
   it("parses a minimal payload (no persona/captureFields/transfer/flowRun)", () => {
@@ -484,6 +518,22 @@ describe("buildPlaceCallOriginatePayload", () => {
     expect(emptyCaps).not.toHaveProperty("captureFields");
     expect(emptyCaps).not.toHaveProperty("transfer");
     expect(emptyCaps).not.toHaveProperty("reach");
+  });
+
+  it("carries the assigned-agent copy number, and omits it when unset", () => {
+    const withCopy = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025245719",
+      copyNotifyE164: "+16025245719",
+      flowRun
+    });
+    expect(withCopy.copyNotifyE164).toBe("+16025245719");
+    const without = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025245719",
+      flowRun
+    });
+    expect(without).not.toHaveProperty("copyNotifyE164");
   });
 });
 
@@ -723,10 +773,38 @@ describe("readRingoutOwnerContext", () => {
     });
     expect(readRingoutOwnerContext(ctx)).toEqual({
       notifyE164: RING_OWNER,
+      copyE164: "",
       noAnswerSummaryNote: "and sent text",
       transferred: false,
       machineOrVoicemail: false
     });
+  });
+
+  it("reads the assigned-agent copy from also_notify_e164, and dedupes it against the owner", () => {
+    const ctx = outboundSessionContext({
+      toE164: RING_LEAD,
+      notifyE164: RING_OWNER,
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: "+16025245719"
+    });
+    expect(readRingoutOwnerContext(ctx).copyE164).toBe("+16025245719");
+    // The copy is the same number as the primary recipient: one text, not two.
+    const same = outboundSessionContext({
+      toE164: RING_LEAD,
+      notifyE164: RING_OWNER,
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: RING_OWNER
+    });
+    expect(readRingoutOwnerContext(same).copyE164).toBe("");
+    expect(readRingoutOwnerContext({}).copyE164).toBe("");
+    expect(readRingoutOwnerContext({ ai_takeover: { also_notify_e164: 1602 } }).copyE164).toBe(
+      ""
+    );
+    expect(
+      readRingoutOwnerContext({ ai_takeover: { also_notify_e164: "  +16025245719  " } }).copyE164
+    ).toBe("+16025245719");
   });
 
   it("treats a missing or non-string recipient as none", () => {

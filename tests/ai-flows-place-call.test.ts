@@ -138,6 +138,67 @@ describe("schema: place_ai_call", () => {
     }
   });
 
+  /**
+   * copySummaryToAssignedAgent is a COPY, not a fifth notify source: the
+   * exactly-one rule still counts only notifyE164 / notifyRef / notifyOwner /
+   * notifyFirstReachTarget, and the owner still always gets the summary.
+   */
+  it("accepts copySummaryToAssignedAgent alongside the sole notify recipient", () => {
+    const def = parseAiFlowDefinition(
+      defWith({
+        toVar: "lead_phone",
+        personaTemplate: "Hi",
+        notifyOwner: true,
+        copySummaryToAssignedAgent: true
+      })
+    );
+    expect(def.steps[1]).toMatchObject({ notifyOwner: true, copySummaryToAssignedAgent: true });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("does not count the copy toward the exactly-one notify rule", () => {
+    // Two real recipients plus the copy is still two, not three.
+    expect(
+      issuesOf(
+        defWith({
+          toVar: "lead_phone",
+          personaTemplate: "Hi",
+          notifyE164: "+16025245719",
+          notifyRef: EMP_REF,
+          copySummaryToAssignedAgent: true
+        })
+      ).join("\n")
+    ).toContain("more than one call-summary recipient");
+    // One real recipient plus the copy is still one.
+    expect(
+      validateDefinitionSemantics(
+        parseAiFlowDefinition(
+          defWith({
+            toVar: "lead_phone",
+            personaTemplate: "Hi",
+            notifyE164: "+16025245719",
+            copySummaryToAssignedAgent: true
+          })
+        )
+      )
+    ).toEqual([]);
+  });
+
+  it("rejects non-true values for copySummaryToAssignedAgent (absence is the off state)", () => {
+    for (const value of [false, "yes", 1]) {
+      expect(
+        issuesOf(
+          defWith({
+            toVar: "lead_phone",
+            personaTemplate: "Hi",
+            notifyOwner: true,
+            copySummaryToAssignedAgent: value
+          })
+        ).join("\n")
+      ).toContain("copySummaryToAssignedAgent");
+    }
+  });
+
   it("requires exactly one transfer target when a transfer is configured", () => {
     expect(
       issuesOf(
@@ -386,6 +447,24 @@ describe("planStep: place_ai_call", () => {
     const without = planStep(step(), { vars: { lead_phone: "+17572390150" } });
     expect(
       without.ok && without.action.kind === "place_ai_call" && "notifyOwner" in without.action
+    ).toBe(false);
+  });
+
+  it("carries copySummaryToAssignedAgent through to the action (the worker resolves the agent)", () => {
+    const plan = planStep(
+      step({ notifyE164: undefined, notifyOwner: true, copySummaryToAssignedAgent: true }),
+      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+    );
+    expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
+      notifyOwner: true,
+      copySummaryToAssignedAgent: true
+    });
+    // Absence stays absent: existing flows get no copy by default.
+    const without = planStep(step(), { vars: { lead_phone: "+17572390150" } });
+    expect(
+      without.ok &&
+        without.action.kind === "place_ai_call" &&
+        "copySummaryToAssignedAgent" in without.action
     ).toBe(false);
   });
 
