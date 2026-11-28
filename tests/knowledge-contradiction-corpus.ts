@@ -1021,5 +1021,35 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
         skipped: true
       }
     ]
+  },
+  // Round 25 (item 3): a semicolon ends the backward list walk, so
+  // the range takes only the list on its own side of it.
+  {
+    sentence: "Mon, Tue; Wed, Thu, 10am-2pm",
+    ranges: [{ excerpt: "10am-2pm", key: "hours:wednesday+thursday", ambiguous: false }]
+  },
+  // Round 25 (item 3): the backward list walk continues past the
+  // filler segment an "and" split leaves behind, so the whole list
+  // still binds.
+  {
+    sentence: "Mon, Tue, Wed, and Thu, 10am-2pm",
+    ranges: [
+      {
+        excerpt: "10am-2pm",
+        key: "hours:monday+tuesday+wednesday+thursday",
+        ambiguous: false
+      }
+    ]
+  },
+  // Round 25 (item 3): a range with a day after its hours in a
+  // segment holding two ranges still does not need the list before
+  // it, so the first range takes Monday plus Tuesday.
+  {
+    sentence: "9am-5pm Mon, Tue, 10am-2pm Sat 3pm-4pm Sun",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "3pm-4pm", key: "hours:sunday", ambiguous: false }
+    ]
   }
 ];
