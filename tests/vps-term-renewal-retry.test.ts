@@ -172,6 +172,20 @@ function makeDeps(overrides: Partial<TermRenewalRetryDeps> = {}): {
       };
     }),
     markProvisioningJobOutcome: vi.fn(async () => undefined),
+    // Hermetic defaults for the resumable migration's persisted state:
+    // without these the migrate body calls the production progress readers
+    // and hits the real Supabase client (KYP state machine, Nov 27 2026).
+    recordProgress: vi.fn(async () => ({}) as never),
+    getLatestMigrationStatus: vi.fn(async () => null),
+    getLatestProvisioningStatus: vi.fn(async () => null),
+    renewVpsMigrationLock: vi.fn(async () => true),
+    sendOwnerDecisionEmail: vi.fn(async () => undefined),
+    // The verify phase's recovery probe must confirm the new box, the same
+    // deploy-complete stub the term-renewal harness uses.
+    tryRecoverDeployCompleteNewBox: vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    })),
     releaseVpsToPool: vi.fn(async () => "pooled" as const),
     markVpsNeverRenew: vi.fn(async () => undefined),
     sendOpsEmail: vi.fn(async () => undefined),
@@ -627,7 +641,11 @@ describe("term-renewal retry", () => {
     const { deps, traps } = makeDeps({
       orchestrateProvisioning: vi.fn(async () => {
         throw new Error("Hostinger API HTTP 422 [Billing:422] Payment failed");
-      })
+      }),
+      // The payment failed, so no box was bought and the recovery probe
+      // must find nothing: a deploy-complete stub here would lie and the
+      // migration would cut over onto a box that does not exist.
+      tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
     });
     const result = await retryFailedTermRenewal(
       { businessId: BIZ, requestedBy: "admin@example.com", now: NOW },
@@ -746,7 +764,14 @@ describe("term-renewal retry", () => {
     );
     expect(result.ok).toBe(true);
     expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
-      expect.objectContaining({ expiresAt: null })
+      // The pool row's billing id is resolved from the billing list by
+      // resource id (hbs-old), not invented; its paid-through is now
+      // derived from the same billing-list entry instead of null, so the
+      // pool knows the old box's runway immediately.
+      expect.objectContaining({
+        hostingerBillingSubscriptionId: "hbs-old",
+        expiresAt: PAID_THROUGH
+      })
     );
   });
 

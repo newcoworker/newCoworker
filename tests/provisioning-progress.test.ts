@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   recordProvisioningProgress,
+  getLatestMigrationStatus,
   getLatestProvisioningStatus,
   getLatestPurchaseStatus,
   getProvisioningLogs,
@@ -1159,5 +1160,104 @@ describe("listUnresolvedPurchasesAtSize", () => {
       [{ id: "biz-other", tier: "starter", vps_size: "kvm2" }]
     );
     await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([]);
+  });
+});
+
+describe("getLatestMigrationStatus", () => {
+  const BIZ = "00000000-0000-4000-8000-000000000001";
+
+  function migrationDb(maybeSingleResult: unknown) {
+    return {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      like: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue(maybeSingleResult)
+    };
+  }
+
+  it("returns the newest migration row with phase fields stripped from the detail bag", async () => {
+    const db = migrationDb({
+      data: {
+        log_payload: {
+          phase: "migration_deploy",
+          percent: 25,
+          message: "deploy complete",
+          source: "vps",
+          newVmId: 1900001,
+          oldVmId: 1800985
+        },
+        created_at: "2026-07-20T12:00:00.000Z",
+        status: "success"
+      },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestMigrationStatus(BIZ);
+    expect(latest).toEqual({
+      phase: "migration_deploy",
+      percent: 25,
+      updatedAt: "2026-07-20T12:00:00.000Z",
+      logStatus: "success",
+      detail: { newVmId: 1900001, oldVmId: 1800985 }
+    });
+    // The query itself must scope to migration rows for this business, newest first.
+    expect(db.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(db.eq).toHaveBeenCalledWith("task_type", "provisioning");
+    expect(db.like).toHaveBeenCalledWith("log_payload->>phase", "migration_%");
+    expect(db.order).toHaveBeenCalledWith("created_at", { ascending: false });
+    expect(db.limit).toHaveBeenCalledWith(1);
+  });
+
+  it("returns null when there is no migration row, or the row has no payload", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      migrationDb({ data: null, error: null }) as never
+    );
+    await expect(getLatestMigrationStatus(BIZ)).resolves.toBeNull();
+
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      migrationDb({
+        data: { log_payload: null, created_at: "2026-07-20T12:00:00.000Z", status: "thinking" },
+        error: null
+      }) as never
+    );
+    await expect(getLatestMigrationStatus(BIZ)).resolves.toBeNull();
+  });
+
+  it("throws on db error", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      migrationDb({ data: null, error: { message: "db fail" } }) as never
+    );
+    await expect(getLatestMigrationStatus(BIZ)).rejects.toThrow("getLatestMigrationStatus: db fail");
+  });
+
+  it("coerces a non-string phase and a non-number percent", async () => {
+    const db = migrationDb({
+      data: {
+        log_payload: {
+          phase: 42,
+          percent: "high",
+          message: "deploy complete",
+          source: "vps",
+          newVmId: 1900001
+        },
+        created_at: "2026-07-20T12:00:00.000Z",
+        status: "thinking"
+      },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestMigrationStatus(BIZ);
+    expect(latest).toEqual({
+      phase: "",
+      percent: 0,
+      updatedAt: "2026-07-20T12:00:00.000Z",
+      logStatus: "thinking",
+      detail: { newVmId: 1900001 }
+    });
   });
 });

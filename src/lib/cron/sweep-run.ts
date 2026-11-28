@@ -15,11 +15,15 @@
  *    ok=false row mean "the sweep ran and blew up" and error_count > 0 on an
  *    ok=true row mean "it ran and part of the work failed" (the silent-200
  *    case), which nothing could distinguish before.
- *  - A MISSING row is the signal for "never ran or never finished". A sweep
- *    killed by a timeout never reaches this code, so absence is evidence,
- *    not an inconclusive gap. That only holds while recordSweepRun never
- *    throws and never rejects: a recording failure must not turn a healthy
- *    sweep into a missing row, so the IO is wrapped and swallowed.
+ *  - A row is inserted at ENTRY (withSweepRun) and updated at the end, so a
+ *    sweep killed by a timeout still leaves its start row behind, marked
+ *    ok=false with SWEEP_RUN_STARTED_MESSAGE. A MISSING row now means
+ *    "never started" (the start insert itself failed, or the function never
+ *    got that far); a row carrying the start message means "started but
+ *    killed before the finish write". Before this change a killed sweep left
+ *    no row at all (KYP term-renewal sweep, Nov 27 2026: the 30-minute
+ *    Vercel cap killed the function and there was no row to show for it),
+ *    so absence was ambiguous between "never ran" and "ran and died".
  *
  * The pure row builder is split from the IO so the 100% coverage gate can
  * reach every branch without a database.
@@ -38,6 +42,17 @@ export const SWEEP_ERRORS_MAX = 25;
 
 /** Individual error entries are truncated to keep one row small. */
 export const SWEEP_ERROR_TEXT_MAX = 500;
+
+/**
+ * The error a start row carries until the finish write replaces it. A row
+ * still carrying this message when the watchdog reads it is a run that
+ * started and was killed (timeout, crash, deploy) before it could finish.
+ * Exported so the watchdog reader can tell a placeholder row from a real
+ * crash: a latest row carrying only this message means "started, outcome
+ * unknown", never "threw".
+ */
+export const SWEEP_RUN_STARTED_MESSAGE =
+  "run started; no finish recorded (killed before the finish write)";
 
 /** Result keys that are not part of the "what did it count" summary. */
 const NON_SUMMARY_KEYS = new Set(["errors", "failures", "durationMs"]);
@@ -207,14 +222,24 @@ export function parseSweepBody(status: number, text: string): ParsedSweepBody {
  * several return points). One wrapper gives all of them the same row, and
  * gives tests/cron-sweep-run-coverage.test.ts a single thing to enforce.
  *
- * Two behaviours worth stating outright:
+ * The row is inserted at entry and updated at the end (by the id the start
+ * insert returns), so a function killed mid-run still leaves a row behind
+ * carrying SWEEP_RUN_STARTED_MESSAGE. When the start insert yields no id,
+ * the finish falls back to a plain insert, so the run is still recorded.
+ *
+ * Three behaviours worth stating outright:
  *
  *  - 401/403 are NOT recorded. Those are a bad cron bearer, so recording
  *    them would let any unauthenticated prod probe fabricate sweep runs and
- *    mask a genuinely missing one.
+ *    mask a genuinely missing one. The start row is deleted best-effort so
+ *    a probe leaves nothing behind.
  *  - A handler that throws is recorded and then rethrown unchanged. The
  *    framework still produces its own 500; this only makes sure the blow-up
  *    is not silent.
+ *  - Recording never throws and never rejects: a bookkeeping failure must
+ *    not fail the sweep that already did its work, and must not be able to
+ *    fabricate the "missing row" the watchdog reads as an outage. A failed
+ *    write is logged loudly instead.
  */
 export function withSweepRun(
   sweep: string,
@@ -223,11 +248,12 @@ export function withSweepRun(
   return async (request: Request): Promise<Response> => {
     const startedAt = Date.now();
     const source = request.headers.get(CRON_SOURCE_HEADER)?.trim() || DIRECT_SOURCE;
+    const runId = await recordSweepRunStart({ sweep, source, startedAt });
     let response: Response;
     try {
       response = await handler(request);
     } catch (err) {
-      await recordSweepRun({
+      await finishSweepRun(runId, {
         sweep,
         source,
         startedAt,
@@ -238,7 +264,10 @@ export function withSweepRun(
       throw err;
     }
     const durationMs = Date.now() - startedAt;
-    if (response.status === 401 || response.status === 403) return response;
+    if (response.status === 401 || response.status === 403) {
+      if (runId != null) await deleteSweepRun(runId);
+      return response;
+    }
 
     // Clone before reading: the caller still needs an unconsumed body.
     let text = "";
@@ -251,7 +280,7 @@ export function withSweepRun(
       });
     }
     const parsed = parseSweepBody(response.status, text);
-    await recordSweepRun({
+    await finishSweepRun(runId, {
       sweep,
       source,
       startedAt,
@@ -262,6 +291,106 @@ export function withSweepRun(
     });
     return response;
   };
+}
+
+/**
+ * Finish a run: update the start row when one was recorded, otherwise fall
+ * back to a plain insert so the run is still recorded.
+ */
+async function finishSweepRun(runId: number | null, input: SweepRunInput): Promise<void> {
+  if (runId != null) {
+    await updateSweepRun(runId, input);
+  } else {
+    await recordSweepRun(input);
+  }
+}
+
+/**
+ * Insert the start row for a run: ok=false, a single "no finish recorded"
+ * error, finished_at equal to started_at (duration 0). Returns the new row's
+ * id, or null when the insert failed (the wrapper then falls back to a plain
+ * insert at the end). Never throws and never rejects.
+ */
+async function recordSweepRunStart(input: {
+  sweep: string;
+  source?: string;
+  startedAt: number;
+}): Promise<number | null> {
+  const row = buildSweepRunRow({
+    sweep: input.sweep,
+    source: input.source,
+    startedAt: input.startedAt,
+    durationMs: 0,
+    ok: false,
+    error: SWEEP_RUN_STARTED_MESSAGE
+  });
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { data, error } = await supabase
+      .from("cron_sweep_runs")
+      .insert(row)
+      .select("id")
+      .single();
+    if (error) {
+      logger.error("recordSweepRunStart insert failed", {
+        sweep: input.sweep,
+        error: error.message
+      });
+      return null;
+    }
+    const id = (data as { id?: unknown } | null)?.id;
+    return typeof id === "number" ? id : null;
+  } catch (err) {
+    logger.error("recordSweepRunStart threw", {
+      sweep: input.sweep,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
+
+/**
+ * Replace a start row with the run's final outcome. Never throws and never
+ * rejects; on failure the start row stays as the honest "no finish recorded"
+ * record rather than a second finish row being inserted alongside it.
+ */
+async function updateSweepRun(runId: number, input: SweepRunInput): Promise<void> {
+  const row = buildSweepRunRow(input);
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { error } = await supabase.from("cron_sweep_runs").update(row).eq("id", runId);
+    if (error) {
+      logger.error("updateSweepRun update failed", {
+        sweep: input.sweep,
+        error: error.message
+      });
+    }
+  } catch (err) {
+    logger.error("updateSweepRun threw", {
+      sweep: input.sweep,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Remove a start row, used when the handler answered 401/403 (a rejected
+ * cron bearer must not fabricate a run). Never throws and never rejects.
+ */
+async function deleteSweepRun(runId: number): Promise<void> {
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { error } = await supabase.from("cron_sweep_runs").delete().eq("id", runId);
+    if (error) {
+      logger.error("deleteSweepRun delete failed", {
+        error: error.message
+      });
+    }
+  } catch (err) {
+    logger.error("deleteSweepRun threw", {
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
 }
 
 /**

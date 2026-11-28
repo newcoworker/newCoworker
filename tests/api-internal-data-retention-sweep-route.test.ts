@@ -18,17 +18,35 @@ vi.mock("@/lib/marketing/ai-traffic", () => ({
 vi.mock("@/lib/calendar-tools/booking-slot-sms", () => ({
   pruneBookingSlotChoice: vi.fn(async () => 0)
 }));
-const sweepRows = vi.hoisted(() => ({ inserts: [] as unknown[] }));
+const sweepRows = vi.hoisted(() => ({ inserts: [] as unknown[], updates: [] as unknown[] }));
+
+/**
+ * The sweep-run recorder's Supabase chain, shared by the module mock and
+ * the per-test clients below: the start insert returns the new row's id,
+ * so the finish UPDATES that row instead of inserting a second one.
+ */
+function sweepRunChain(table: string) {
+  return {
+    insert: (row: unknown) => {
+      sweepRows.inserts.push({ table, row });
+      return {
+        select: () => ({
+          single: async () => ({ data: { id: sweepRows.inserts.length }, error: null })
+        })
+      };
+    },
+    update: (row: unknown) => {
+      sweepRows.updates.push({ table, row });
+      return { eq: async () => ({ error: null }) };
+    },
+    delete: () => ({ eq: async () => ({ error: null }) })
+  };
+}
 
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => ({
     storage: { from: () => ({}) },
-    from: (table: string) => ({
-      insert: async (row: unknown) => {
-        sweepRows.inserts.push({ table, row });
-        return { error: null };
-      }
-    })
+    from: (table: string) => sweepRunChain(table)
   }))
 }));
 vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
@@ -102,12 +120,7 @@ function makeRequest(): Request {
 function sweepDb() {
   return {
     storage: { from: () => ({}) },
-    from: (table: string) => ({
-      insert: async (row: unknown) => {
-        sweepRows.inserts.push({ table, row });
-        return { error: null };
-      }
-    })
+    from: (table: string) => sweepRunChain(table)
   };
 }
 
@@ -115,6 +128,7 @@ describe("api/internal/data-retention-sweep route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sweepRows.inserts.length = 0;
+    sweepRows.updates.length = 0;
     vi.mocked(assertCronAuth).mockReturnValue(true);
     vi.mocked(createSupabaseServiceClient).mockImplementation(async () => sweepDb() as never);
   });
@@ -335,7 +349,19 @@ describe("api/internal/data-retention-sweep route", () => {
       }
     ]);
     expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+    // One run writes ONE row: the start insert (ok:false, "no finish
+    // recorded") and the finish UPDATE that replaces it with the outcome.
     expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({
+          sweep: "data-retention-sweep",
+          ok: false,
+          errors: ["run started; no finish recorded (killed before the finish write)"]
+        })
+      })
+    ]);
+    expect(sweepRows.updates).toEqual([
       expect.objectContaining({
         table: "cron_sweep_runs",
         row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
@@ -374,7 +400,19 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(json.data.screenshotsNextPrefix).toBeNull();
     expect(releaseScreenshotSweepLease).not.toHaveBeenCalled();
     expect(json.data.errors[0].message).toBe("sweep lease held; no screenshots deleted");
+    // One run writes ONE row: the start insert (ok:false, "no finish
+    // recorded") and the finish UPDATE that replaces it with the outcome.
     expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({
+          sweep: "data-retention-sweep",
+          ok: false,
+          errors: ["run started; no finish recorded (killed before the finish write)"]
+        })
+      })
+    ]);
+    expect(sweepRows.updates).toEqual([
       expect.objectContaining({
         table: "cron_sweep_runs",
         row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
@@ -414,7 +452,19 @@ describe("api/internal/data-retention-sweep route", () => {
       { businessId: "aiflow-screenshots", message: "scan down" }
     ]);
     expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+    // One run writes ONE row: the start insert (ok:false, "no finish
+    // recorded") and the finish UPDATE that replaces it with the outcome.
     expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({
+          sweep: "data-retention-sweep",
+          ok: false,
+          errors: ["run started; no finish recorded (killed before the finish write)"]
+        })
+      })
+    ]);
+    expect(sweepRows.updates).toEqual([
       expect.objectContaining({
         table: "cron_sweep_runs",
         row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
@@ -442,12 +492,7 @@ describe("api/internal/data-retention-sweep route", () => {
             })
         })
       },
-      from: (table: string) => ({
-        insert: async (row: unknown) => {
-          sweepRows.inserts.push({ table, row });
-          return { error: null };
-        }
-      })
+      from: (table: string) => sweepRunChain(table)
     }) as never);
     vi.mocked(runEmailedScreenshotBackfill).mockImplementationOnce(async (args) => {
       const downloaded = await args.store.download("aiflow-screenshots", "biz/run/old.jpg");
@@ -470,7 +515,19 @@ describe("api/internal/data-retention-sweep route", () => {
       const json = await (await pending).json();
       expect(json.data.screenshotsDeleted).toBe(0);
       expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+      // One run writes ONE row: the start insert (ok:false, "no finish
+      // recorded") and the finish UPDATE that replaces it with the outcome.
       expect(sweepRows.inserts).toEqual([
+        expect.objectContaining({
+          table: "cron_sweep_runs",
+          row: expect.objectContaining({
+            sweep: "data-retention-sweep",
+            ok: false,
+            errors: ["run started; no finish recorded (killed before the finish write)"]
+          })
+        })
+      ]);
+      expect(sweepRows.updates).toEqual([
         expect.objectContaining({
           table: "cron_sweep_runs",
           row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })

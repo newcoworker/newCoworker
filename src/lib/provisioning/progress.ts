@@ -281,6 +281,50 @@ export async function listUnresolvedPurchasesAtSize(opts: {
     .map(([businessId, { startedAtMs }]) => ({ businessId, purchaseStartedAtMs: startedAtMs }));
 }
 
+/** Latest migration-phase row for a business, with its persisted state bag. */
+export type LatestMigrationStatus = {
+  phase: string;
+  percent: number;
+  updatedAt: string;
+  logStatus: ProvisioningLogRowStatus;
+  detail: Record<string, unknown>;
+} | null;
+
+/**
+ * Latest `migration_*` progress row for the business: the durable state of
+ * a term-renewal (or contract-upgrade) migration. The detail bag carries
+ * the migration's inputs and durable facts (old/new VM ids, billing ids,
+ * backup path, budget start) so a watchdog tick can resume at the first
+ * incomplete phase without re-deriving them from the live rows.
+ */
+export async function getLatestMigrationStatus(
+  businessId: string
+): Promise<LatestMigrationStatus> {
+  const db = await createSupabaseServiceClient();
+  const { data, error } = await db
+    .from("coworker_logs")
+    .select("log_payload, created_at, status")
+    .eq("business_id", businessId)
+    .eq("task_type", "provisioning")
+    .like("log_payload->>phase", "migration_%")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw new Error(`getLatestMigrationStatus: ${error.message}`);
+  if (!data?.log_payload) return null;
+
+  const p = data.log_payload as ProvisioningLogPayload;
+  const { phase: _phase, percent: _percent, message: _message, source: _source, ...detail } = p;
+  return {
+    phase: typeof p.phase === "string" ? p.phase : "",
+    percent: clampPercent(typeof p.percent === "number" ? p.percent : 0),
+    updatedAt: data.created_at as string,
+    logStatus: normalizeLogStatus((data as { status?: unknown }).status),
+    detail
+  };
+}
+
 export async function getLatestProvisioningStatus(
   businessId: string
 ): Promise<LatestProvisioningStatus> {

@@ -35,6 +35,16 @@ import { logger } from "@/lib/logger";
 export const PURCHASE_LOCK_WAIT_MS = 5 * 60 * 1000;
 
 /**
+ * Minimum post-purchase poll window. A purchase whose ready budget has
+ * shrunk below this after the lock wait is not started: the POST would
+ * charge and the poll would time out, leaving a paid box to the
+ * reconciler. Yield instead, so the next tick retries with a fresh
+ * chunk budget. Three minutes covers the pending-order poll plus the
+ * ready wait for a box that is already building.
+ */
+export const MIN_POST_PURCHASE_POLL_MS = 3 * 60 * 1000;
+
+/**
  * How long a claimed lock lives without a heartbeat before another
  * purchaser may take it. Thirty minutes covers the 25-minute poll window
  * with slack; the holder heartbeats every poll iteration, so a live

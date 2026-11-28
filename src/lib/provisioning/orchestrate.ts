@@ -179,6 +179,21 @@ type ProvisioningInput = {
    * Omitted for signup, which gets {@link DEPLOY_CLIENT_DEADLINE_DEFAULT_MS}.
    */
   deployBudgetStartedAtMs?: number;
+  /**
+   * Total budget for the purchase/ready wait. Defaults to the
+   * provisioner's 25 minutes; migrations pass the remaining route budget
+   * (see {@link remainingDeployDeadlineMs}) so a slow Hostinger build
+   * yields to the next watchdog tick instead of burning the sweep
+   * function to its cap. Omitted for signup.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock. Defaults to the
+   * provisioner's 5 minutes; migrations pass the same remaining route
+   * budget as the ready timeout, so the lock wait cannot eat the whole
+   * window before the poll starts. Omitted for signup.
+   */
+  purchaseLockWaitMs?: number;
   /** When true, send the ops "[ops] New signup live" alert after first successful deploy. */
   notifyOpsNewSignup?: boolean;
 };
@@ -608,6 +623,10 @@ export type VpsProvisioner = (input: {
    * and the contract-upgrade sweep can buy exactly the shortfall term.
    */
   hostingerTerm?: HostingerBillingTerm | null;
+  /** Total budget for the purchase/ready wait (default 25 min). */
+  readyTimeoutMs?: number;
+  /** Bounded wait for the account-wide purchase lock (default 5 min). */
+  purchaseLockWaitMs?: number;
 }) => Promise<ProvisionVpsForBusinessResult>;
 
 /**
@@ -706,7 +725,7 @@ function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
  * minted key in the post-install script".
  */
 export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
-  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm }) =>
+  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm, readyTimeoutMs, purchaseLockWaitMs }) =>
     provisionVpsForBusiness(
       {
         businessId,
@@ -714,6 +733,7 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         vpsSize,
         billingPeriod: billingPeriod ?? null,
         hostingerTerm: hostingerTerm ?? null,
+        readyTimeoutMs,
         // Attempt to attach the bootstrap as Hostinger's first-boot
         // post-install script. provisionVpsForBusiness gracefully degrades
         // on the 403 chicken-and-egg ("account doesn't yet own a VPS") so
@@ -744,6 +764,7 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // provisioner fails closed when it is absent. The guard + the
         // attribution ceiling are the second line, not a replacement.
         purchaseLock: createHostingerPurchaseLockStore(),
+        purchaseLockWaitMs,
         listUnresolvedPurchases: listUnresolvedPurchasesAtSize,
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was
@@ -1315,7 +1336,16 @@ export async function orchestrateProvisioning(
         // Route-budget start. Same rebuild: leaving this off makes
         // deployDeadlineForBudget see undefined, and the poll keeps the
         // flat 28-minute signup deadline instead of the time still left.
-        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs
+        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs,
+        // Ready-wait bound. Same rebuild: leaving this off makes the
+        // provisioner keep its flat 25-minute ready timeout, so a slow
+        // Hostinger build burns the sweep function to its cap instead of
+        // yielding to the next watchdog tick (KYP, Nov 27 2026).
+        readyTimeoutMs: input.readyTimeoutMs,
+        // Lock-wait bound. Same rebuild: leaving this off makes the
+        // provisioner wait its flat 5-minute default for the lock, which
+        // runs before the poll and would otherwise eat the ready budget.
+        purchaseLockWaitMs: input.purchaseLockWaitMs
       },
       deps
     );
@@ -1978,6 +2008,16 @@ async function acquireVps(args: {
   hostingerTerm: HostingerBillingTerm | null;
   skipPoolAdopt: boolean;
   /**
+   * Total budget for the purchase/ready wait, threaded to the provisioner.
+   * Omitted keeps the provisioner's 25-minute default.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock, threaded to the
+   * provisioner. Omitted keeps the provisioner's 5-minute default.
+   */
+  purchaseLockWaitMs?: number;
+  /**
    * When set, adopt this VM and return. Do not purchase, and do not retire
    * the box if adopt fails.
    */
@@ -2374,7 +2414,15 @@ async function acquireVps(args: {
 
   let purchased: ProvisionVpsForBusinessResult;
   try {
-    purchased = await vpsProvisioner({ businessId, tier, vpsSize, billingPeriod, hostingerTerm });
+    purchased = await vpsProvisioner({
+      businessId,
+      tier,
+      vpsSize,
+      billingPeriod,
+      hostingerTerm,
+      readyTimeoutMs: args.readyTimeoutMs,
+      purchaseLockWaitMs: args.purchaseLockWaitMs
+    });
   } catch (err) {
     // A lock yield is not a purchase failure: no purchase POST ran, so
     // no charge was made and there is nothing to reconcile. Rethrow
@@ -2682,6 +2730,8 @@ async function runOrchestrator(
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
     adoptVmId: input.adoptVmId ?? null,
+    readyTimeoutMs: input.readyTimeoutMs,
+    purchaseLockWaitMs: input.purchaseLockWaitMs,
     // The tenant's live box, so the kept-box check never adopts it by
     // mistake. Null on the signup path (no live box yet).
     currentVirtualMachineId:
