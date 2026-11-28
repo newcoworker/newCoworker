@@ -6203,6 +6203,31 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
+    it("rethrows a duck-typed purchase-lock yield before the fail-but-charge branch", async () => {
+      // Bugbot thread on orchestrate.ts:2382 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // error falls into the fail-but-charge branch, reconciling a box
+      // that was never bought.
+      const pool = makePool();
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+      expect(orphanReconciler).not.toHaveBeenCalled();
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
     it("rethrows the still-building error when the recovery adopt times out", async () => {
       // Coverage for the still-building rethrow in the fail-but-charge
       // recovery: the purchase charged, the reconciler found the box, but
@@ -7152,6 +7177,37 @@ describe("provisioning/orchestrate", () => {
           { vpsProvisioner, remoteExec: vi.fn() }
         )
       ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
+    });
+
+    it("records a non-terminal thinking row for a duck-typed purchase-lock yield", async () => {
+      // Bugbot thread on orchestrate.ts:1329 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // top-level catch records a terminal failed row instead of the
+      // thinking row, taking the job out of the watchdog's retry set.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield-1 waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield-1", tier: "starter" },
+        { vpsProvisioner, remoteExec: vi.fn() }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
 
       const rows = recordMock.mock.calls.map((c) => c[0]);
       expect(rows.find((p) => p.phase === "failed")).toBeUndefined();

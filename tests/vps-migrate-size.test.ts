@@ -483,6 +483,40 @@ describe("migrateBusinessVpsSize, provision + pin", () => {
     expect(deps.hostinger.stopVirtualMachine).not.toHaveBeenCalled();
   });
 
+  it("does not notify ops or mark the job failed when the yield comes from a duplicate module instance", async () => {
+    // Bugbot thread on migrate-size.ts:469 (round 5). Same as above, but
+    // the yield carries the name without the class identity (duplicate
+    // module instance across a route bundle). An instanceof check misses
+    // it and the migration sends the ops "failed" email and marks the
+    // job failed for a purchase that never posted.
+    const duckYield = new Error(
+      `Hostinger purchase lock: ${BIZ} waited 1ms for the account-wide purchase lock and is yielding`
+    );
+    duckYield.name = "HostingerPurchaseLockYieldError";
+    const deps = makeDeps({
+      orchestrateProvisioning: vi.fn(async () => {
+        throw duckYield;
+      }),
+      tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
+    });
+    const out = await migrateBusinessVpsSize(input, deps);
+    expect(out.ok).toBe(false);
+    if (!out.ok) {
+      expect(out.stage).toBe("provision");
+      expect(out.error).toMatch(/purchase lock/);
+    }
+    expect(deps.sendOpsEmail).not.toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "failed" })
+    );
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.anything()
+    );
+    expect(deps.updateBusinessVpsSize).not.toHaveBeenCalled();
+    expect(deps.hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+  });
+
   it("continues cutover when provision throws but new box is deploy-complete", async () => {
     const deps = makeDeps({
       orchestrateProvisioning: vi.fn(async () => {

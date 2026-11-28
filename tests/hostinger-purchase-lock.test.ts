@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   acquirePurchaseLockWithWait,
   HostingerPurchaseLockYieldError,
+  isHostingerPurchaseLockYieldError,
   PURCHASE_LOCK_TTL_MS,
   PURCHASE_LOCK_WAIT_MS,
   type HostingerPurchaseLock
@@ -101,5 +102,35 @@ describe("HostingerPurchaseLockYieldError", () => {
     expect(err.name).toBe("HostingerPurchaseLockYieldError");
     expect(err.message).toMatch(/biz-1 waited 300000ms/);
     expect(err.message).toMatch(/no charge was made/);
+  });
+});
+
+describe("isHostingerPurchaseLockYieldError", () => {
+  it("matches a real yield error by instanceof", () => {
+    expect(
+      isHostingerPurchaseLockYieldError(new HostingerPurchaseLockYieldError("biz-1", 1))
+    ).toBe(true);
+  });
+
+  it("matches a plain Error carrying the yield name from a duplicate module instance", () => {
+    // Route bundles can load duplicate module instances, so the yield
+    // class identity differs even though the error IS a yield. The guard
+    // must duck-type on the name, the same way the repo already
+    // duck-types HostingerApiError by err.name.
+    const err = new Error(
+      "Hostinger purchase lock: biz-1 waited 1ms for the account-wide purchase lock and is yielding"
+    );
+    err.name = "HostingerPurchaseLockYieldError";
+    expect(isHostingerPurchaseLockYieldError(err)).toBe(true);
+  });
+
+  it("rejects other errors and non-errors", () => {
+    expect(isHostingerPurchaseLockYieldError(new Error("boom"))).toBe(false);
+    const wrongName = new Error("yield?");
+    wrongName.name = "HostingerApiError";
+    expect(isHostingerPurchaseLockYieldError(wrongName)).toBe(false);
+    expect(isHostingerPurchaseLockYieldError("HostingerPurchaseLockYieldError")).toBe(false);
+    expect(isHostingerPurchaseLockYieldError(null)).toBe(false);
+    expect(isHostingerPurchaseLockYieldError(undefined)).toBe(false);
   });
 });
