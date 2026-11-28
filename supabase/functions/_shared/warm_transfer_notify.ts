@@ -105,6 +105,91 @@ export function buildRecipientMessage(outcome: WtOutcome, callerLabel: string): 
     : `Missed warm transfer for ${callerLabel}, please follow up.`;
 }
 
+/**
+ * Delay before a bridged transfer's success text goes out (10 to 12 seconds).
+ * A carrier voicemail pickup bridges the leg, and the AMD verdict lands
+ * seconds after the bridge; sending success immediately told the owner the
+ * transfer succeeded before the verdict could cancel it. The text now waits
+ * this long in a background task, and a machine verdict inside the window
+ * claims the leg's dedup key with a failure notice, so the delayed send finds
+ * it taken and stays silent. A verdict after the window is the known residual:
+ * the text already went out and cannot be recalled.
+ */
+export const WT_SUCCESS_DELAY_MS = 11_000;
+
+/** Should a delayed success text go out? A marked machine cancels it. */
+export function shouldSendDelayedSuccess(machineMarked: boolean): boolean {
+  return !machineMarked;
+}
+
+/** The dedup key for a single-leg transfer, shared by its success/failure claims. */
+export function wtMachineDedupeKey(legCallControlId: string): string {
+  return `${WT_CS_PREFIX}:${legCallControlId}`;
+}
+
+/**
+ * What a wt: leg's hangup means, decided from the notification already
+ * claimed for the leg rather than from the hangup cause alone:
+ *   - a "failed" claim means the machine handler proved a voicemail
+ *     answered, so even a normal_clearing hangup (an API hangup on an
+ *     answered leg) stays missed and unmetered;
+ *   - a "success" claim means the delayed success already proved a human
+ *     answered, so the leg is answered and metered whatever the cause;
+ *   - no claim yet means neither fired (a short bridge that ends before the
+ *     delayed send), so the hangup cause decides, as before.
+ */
+export type WtHangupDecision = {
+  notifyOutcome: WtOutcome;
+  recordOutcome: "answered" | "missed";
+  /** Meter the leg's carrier time: only a human answer bills. */
+  meter: boolean;
+};
+
+export function decideWtHangup(args: {
+  notifiedOutcome: "success" | "failed" | null;
+  hangupCause: string;
+}): WtHangupDecision {
+  if (args.notifiedOutcome === "failed") {
+    return { notifyOutcome: "failed", recordOutcome: "missed", meter: false };
+  }
+  if (args.notifiedOutcome === "success") {
+    return { notifyOutcome: "success", recordOutcome: "answered", meter: true };
+  }
+  const answered = args.hangupCause.trim().toLowerCase() === "normal_clearing";
+  return answered
+    ? { notifyOutcome: "success", recordOutcome: "answered", meter: true }
+    : { notifyOutcome: "failed", recordOutcome: "missed", meter: false };
+}
+
+/** Short callback spoken to the caller when no ladder target answers. */
+export const MISSED_CALLBACK_MESSAGE = "Sorry we missed you. We will call you right back.";
+
+/** Wait after speaking the callback message before hanging up, so it plays out. */
+export const MISSED_CALLBACK_WAIT_MS = 5000;
+
+/** Terminal missed-transfer text to a ladder target: caller + business-local time. */
+export function buildMissedTransferMessage(callerLabel: string, timeLabel: string): string {
+  return `Missed live transfer for ${callerLabel} at ${timeLabel}. Please call back.`;
+}
+
+/**
+ * Format a moment in the business timezone (e.g. "6:42 PM MST"). An unknown
+ * zone falls back to UTC rather than lying about the time.
+ */
+export function formatBusinessTime(date: Date, timeZone: string): string {
+  const options: Intl.DateTimeFormatOptions = {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone,
+    timeZoneName: "short"
+  };
+  try {
+    return new Intl.DateTimeFormat("en-US", options).format(date);
+  } catch {
+    return new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" }).format(date);
+  }
+}
+
 export function buildOwnerMessage(
   outcome: WtOutcome,
   recipientLabel: string,

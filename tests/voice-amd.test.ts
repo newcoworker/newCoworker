@@ -3,8 +3,9 @@ import {
   AMD_DETECTION_EVENTS,
   AMD_GREETING_EVENTS,
   AMD_SCREENING_EVENTS,
-  classifyGreetingEvent,
   classifyAmdResult,
+  classifyGreetingEvent,
+  classifyWtAmdEvent,
   greetingImpliesMachine,
   isAmdEvent
 } from "../supabase/functions/_shared/voice_amd";
@@ -104,8 +105,7 @@ describe("AMD event vocabulary", () => {
   });
 });
 
-describe("greetingImpliesMachine", () => {
-  // Telnyx documents detection.ended as always preceding greeting.ended, so in
+describe("greetingImpliesMachine", () => {  // Telnyx documents detection.ended as always preceding greeting.ended, so in
   // principle this is redundant. It exists so correctness does not DEPEND on
   // that ordering: a beep is its own proof of a voicemail, and being wrong
   // about the ordering would silently re-introduce the exact bug this module
@@ -195,5 +195,47 @@ describe("classifyGreetingEvent", () => {
   it("tolerates casing and whitespace like the rest of the vocabulary", () => {
     expect(classifyGreetingEvent("  PROMPT_ENDED ", screened)).toBe("screening_person");
     expect(classifyGreetingEvent("  PROMPT_ENDED ", nothingKnown)).toBe("noted");
+  });
+});
+
+/**
+ * classifyWtAmdEvent: the verdict for a single-leg warm-transfer (wt:) leg.
+ *
+ * A carrier voicemail pickup on a blind transfer bridges the caller straight
+ * into the greeting, and the old call.bridged handler read that bridge as a
+ * human answer. The machine verdict is what tells the two apart, so this
+ * classification decides whether the leg is failed (machine), left alone
+ * (human / unknown), or not an AMD event at all (ignored).
+ */
+describe("classifyWtAmdEvent", () => {
+  const detection = "call.machine.premium.detection.ended";
+  const greeting = "call.machine.premium.greeting.ended";
+
+  it("reads a detection verdict like the other legs", () => {
+    expect(classifyWtAmdEvent(detection, "machine")).toBe("machine");
+    expect(classifyWtAmdEvent(detection, "human_business")).toBe("human");
+    expect(classifyWtAmdEvent(detection, "not_sure")).toBe("unknown");
+    expect(classifyWtAmdEvent(detection, "something_new")).toBe("unknown");
+  });
+
+  it("treats a greeting beep as machine evidence in its own right", () => {
+    expect(classifyWtAmdEvent(greeting, "beep_detected")).toBe("machine");
+  });
+
+  it("ignores greeting results that prove nothing on their own", () => {
+    for (const r of ["prompt_ended", "no_beep_detected", "ended", "", null, undefined]) {
+      expect(classifyWtAmdEvent(greeting, r), String(r)).toBe("ignored");
+    }
+  });
+
+  it("ignores screening events: a live person is deciding, not a machine", () => {
+    expect(
+      classifyWtAmdEvent("call.machine.premium.call_screening.detected", "screening")
+    ).toBe("ignored");
+  });
+
+  it("ignores non-AMD events entirely", () => {
+    expect(classifyWtAmdEvent("call.bridged", "machine")).toBe("ignored");
+    expect(classifyWtAmdEvent("", "machine")).toBe("ignored");
   });
 });

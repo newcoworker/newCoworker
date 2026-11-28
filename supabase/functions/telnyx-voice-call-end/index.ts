@@ -15,6 +15,7 @@ import {
   telnyxDialCall,
   telnyxHangupCall,
   telnyxSendDtmf,
+  telnyxSpeak,
   telnyxTransferCall
 } from "../_shared/telnyx_call_actions.ts";
 import {
@@ -56,6 +57,7 @@ import {
   AMD_SCREENING_EVENTS,
   classifyAmdResult,
   classifyGreetingEvent,
+  classifyWtAmdEvent,
   greetingImpliesMachine,
   isAmdEvent
 } from "../_shared/voice_amd.ts";
@@ -74,14 +76,22 @@ import {
   type FlowRunLink
 } from "../_shared/ai_flows/call_outcome.ts";
 import {
+  buildMissedTransferMessage,
   buildOwnerMessage,
   buildRecipientMessage,
+  decideWtHangup,
+  formatBusinessTime,
   labelFor,
+  MISSED_CALLBACK_MESSAGE,
+  MISSED_CALLBACK_WAIT_MS,
   normE164,
   parseWtClientState,
   recipientIsOwner,
   shouldNotifyOwner,
-  type WtOutcome
+  shouldSendDelayedSuccess,
+  type WtOutcome,
+  WT_SUCCESS_DELAY_MS,
+  wtMachineDedupeKey
 } from "../_shared/warm_transfer_notify.ts";
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
@@ -988,6 +998,12 @@ async function handleMachineDetection(
     return await handleHandoffAmd(supabase, eventType, payload, handoff, callControlId);
   }
 
+  // A single-leg warm-transfer leg: a machine verdict records the leg failed.
+  const wt = parseWtClientState(payload["client_state"] as string | undefined);
+  if (wt) {
+    return await handleWtAmd(supabase, eventType, payload, wt, callControlId);
+  }
+
   const outbound = parseOutboundClientState(payload["client_state"] as string | undefined);
   if (!outbound) {
     return jsonOk("amd_not_outbound");
@@ -1342,6 +1358,52 @@ async function handleHandoffAmd(
     .select("call_control_id");
   if (!(flipped ?? []).length) return jsonOk("amd_handoff_flip_lost");
   return await markThenHangUp("amd_handoff_machine_unstuck");
+}
+
+/**
+ * AMD verdict for a single-leg warm-transfer (`wt:`) leg.
+ *
+ * A blind transfer auto-bridges on answer, so a carrier voicemail pickup
+ * looks exactly like a human answer to the call.bridged handler, which used
+ * to text success immediately. On a machine verdict:
+ *   - send the FAILURE notice now, claiming the leg's dedup key, so the
+ *     delayed success send (and the hangup success send) both find it taken
+ *     and stay silent;
+ *   - hang the B leg up, so the caller is not left listening to a greeting.
+ * A human or unknown verdict leaves the leg alone (a maybe-person is never
+ * cut off), and the delayed success fires on its own schedule. There is no
+ * next target on a blind transfer: the ladder lives on the handoff chain,
+ * and voice_transfer flows compile to it.
+ */
+async function handleWtAmd(
+  supabase: SupabaseClient,
+  eventType: string,
+  payload: Record<string, unknown>,
+  wt: { businessId: string; callerE164: string; recipientE164: string },
+  bLegCallControlId: string
+): Promise<Response> {
+  const verdict = classifyWtAmdEvent(eventType, payload["result"]);
+  await telemetryRecord(supabase, "voice_amd_verdict", {
+    call_control_id: bLegCallControlId,
+    business_id: wt.businessId,
+    event_type: eventType,
+    result: typeof payload["result"] === "string" ? payload["result"] : null,
+    verdict,
+    leg: "wt"
+  });
+  if (verdict === "ignored") return jsonOk("amd_wt_ignored");
+  if (verdict !== "machine") return jsonOk(`amd_wt_${verdict}`);
+  // Failure first: the claim is what blocks the delayed success send, and it
+  // must land before the hangup the leg is about to receive.
+  await sendWarmTransferNotifications(supabase, Deno.env.get("TELNYX_API_KEY") ?? "", {
+    businessId: wt.businessId,
+    callerE164: wt.callerE164,
+    recipientE164: wt.recipientE164,
+    outcome: "failed",
+    dedupeKey: wtMachineDedupeKey(bLegCallControlId)
+  });
+  await telnyxHangupCall(Deno.env.get("TELNYX_API_KEY") ?? "", bLegCallControlId);
+  return jsonOk("amd_wt_machine");
 }
 
 /**
