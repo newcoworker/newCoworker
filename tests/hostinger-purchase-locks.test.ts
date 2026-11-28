@@ -32,7 +32,7 @@ describe("tryClaimHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(db);
     await expect(tryClaimHostingerPurchaseLock("biz-1")).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 30
     });
   });
@@ -58,7 +58,7 @@ describe("tryClaimHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(db);
     await expect(tryClaimHostingerPurchaseLock("biz-1", 5)).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 5
     });
   });
@@ -80,7 +80,7 @@ describe("renewHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(db);
     await expect(renewHostingerPurchaseLock("biz-1")).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("renew_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 30
     });
   });
@@ -115,7 +115,7 @@ describe("releaseHostingerPurchaseLock", () => {
     defaultClientSpy.mockReturnValue(db);
     await expect(releaseHostingerPurchaseLock("biz-1")).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
-      p_holder_id: "biz-1"
+      p_business_id: "biz-1"
     });
   });
 
@@ -147,13 +147,13 @@ describe("createHostingerPurchaseLockStore", () => {
     vi.clearAllMocks();
   });
 
-  it("acquire maps businessId to p_holder_id and ttlMs to lease minutes", async () => {
+  it("acquire maps businessId to p_business_id and ttlMs to lease minutes", async () => {
     const db = makeDb({ try_claim_hostinger_purchase_lock: { data: true } });
     defaultClientSpy.mockReturnValue(db);
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1", ttlMs: 90_000 })).resolves.not.toBeNull();
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 2
     });
   });
@@ -164,7 +164,7 @@ describe("createHostingerPurchaseLockStore", () => {
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1" })).resolves.not.toBeNull();
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 30
     });
     expect(PURCHASE_LOCK_TTL_MS).toBe(30 * 60 * 1000);
@@ -176,7 +176,7 @@ describe("createHostingerPurchaseLockStore", () => {
     const store = createHostingerPurchaseLockStore();
     await expect(store.acquire({ businessId: "biz-1", ttlMs: 1 })).resolves.not.toBeNull();
     expect(db.rpc).toHaveBeenCalledWith("try_claim_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 1
     });
   });
@@ -222,7 +222,7 @@ describe("createHostingerPurchaseLockStore", () => {
     );
     expect(releaseCalls).toHaveLength(1);
     expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
-      p_holder_id: "biz-1"
+      p_business_id: "biz-1"
     });
   });
 
@@ -247,7 +247,7 @@ describe("createHostingerPurchaseLockStore", () => {
     const handle = await store.acquire({ businessId: "biz-1" });
     await expect(handle!.heartbeat()).resolves.toBe(true);
     expect(db.rpc).toHaveBeenCalledWith("renew_hostinger_purchase_lock", {
-      p_holder_id: "biz-1",
+      p_business_id: "biz-1",
       p_lease_minutes: 30
     });
 
