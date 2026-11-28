@@ -50,6 +50,7 @@ import type { BusinessRow } from "@/lib/db/businesses";
 import type { SubscriptionRow } from "@/lib/db/subscriptions";
 import type { CatalogItem } from "@/lib/hostinger/client";
 import { HostingerApiError } from "@/lib/hostinger/client";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
 
 const BIZ = "11111111-2222-3333-4444-555555555555";
@@ -670,7 +671,9 @@ describe("runTermRenewalSweep", () => {
       // exactly in tests/provisioning-deploy-budget.test.ts.
       deployBudgetStartedAtMs: expect.any(Number),
       // The ready wait is bounded by the same remaining budget.
-      readyTimeoutMs: expect.any(Number)
+      readyTimeoutMs: expect.any(Number),
+      // The lock wait is bounded by the same remaining budget.
+      purchaseLockWaitMs: expect.any(Number)
     });
     expect(deps.updateSubscription).toHaveBeenCalledWith("sub-1", {
       hostinger_billing_subscription_id: "hbs-new"
@@ -830,6 +833,74 @@ describe("runTermRenewalSweep", () => {
       BIZ,
       "failed",
       expect.stringContaining("purchase failed")
+    );
+  });
+
+  it("a purchase-lock yield on tick 1 is non-terminal; tick 2 purchases once and the job never fails", async () => {
+    // Gap 1: the deploy phase must treat a HostingerPurchaseLockYieldError
+    // like the readyWaiting sentinel but with no VM id: record a waiting
+    // row, return terminal false, no failed notify, no failed job mark,
+    // and the next tick retries the deploy phase.
+    const orchestrate = vi.fn(async () => {
+      throw new HostingerPurchaseLockYieldError(BIZ, 300_000);
+    });
+    const deps = makeDeps({
+      orchestrateProvisioning: orchestrate,
+      tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
+    });
+    const first = await runTermRenewalSweep(deps, { now: NOW });
+    expect(first.findings[0]?.kind).toBe("migration_pending");
+    expect(first.migrated).toBe(0);
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).not.toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "failed" })
+    );
+    expect(deps.recordProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "migration_deploy_waiting" })
+    );
+    expect(deps.releaseVpsMigrationLock).not.toHaveBeenCalled();
+    // Tick 2: the lock is free, the purchase lands, the migration completes.
+    // The recovery probe goes back to the default (deploy-complete box) so
+    // the verify phase can confirm the new box is serving.
+    (deps.tryRecoverDeployCompleteNewBox as ReturnType<typeof vi.fn>).mockImplementation(
+      async () => ({
+        vpsId: "1900001",
+        hostingerBillingSubscriptionId: "hbs-new"
+      })
+    );
+    orchestrate.mockImplementationOnce(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    }));
+    const second = await runTermRenewalSweep(deps, { now: NOW });
+    expect(second.migrated).toBe(1);
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.anything()
+    );
+    // One purchase total: the tick-1 call yielded (no purchase ran) and
+    // the tick-2 call is the only one that returned a box. (mock.results
+    // records the returned promise either way, so await each call's value.)
+    const [firstCall, secondCall] = orchestrate.mock.results;
+    await expect(firstCall?.value).rejects.toBeInstanceOf(
+      HostingerPurchaseLockYieldError
+    );
+    await expect(secondCall?.value).resolves.toMatchObject({ vpsId: "1900001" });
+    expect(deps.hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs-old");
+  });
+
+  it("bounds the purchase-lock wait by the remaining deploy budget", async () => {
+    // Gap 2: the lock wait runs before the ready poll and must be bounded
+    // by the same remaining budget the ready timeout is computed from.
+    const deps = makeDeps();
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({
+        readyTimeoutMs: 28 * 60 * 1000,
+        purchaseLockWaitMs: 5 * 60 * 1000
+      })
     );
   });
 

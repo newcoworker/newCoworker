@@ -5263,3 +5263,60 @@ describe("provisionVpsForBusiness ambiguous purchase POST (round 5)", () => {
     expect(fakeLock.events).toContain("released:biz-1");
   });
 });
+
+describe("provisionVpsForBusiness lock-wait budget (restack)", () => {
+  it("subtracts the lock wait from the ready-poll deadline so lock wait plus poll never exceeds the remaining budget", async () => {
+    // Gap 2: the purchase-lock wait runs before the ready poll but was not
+    // counted against readyTimeoutMs, so a 5-minute wait plus a full poll
+    // could blow the caller's remaining budget. The poll deadline is the
+    // ready timeout minus the time actually spent waiting for the lock.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const lockGrantedAtMs = startMs + 3000;
+    const release = vi.fn().mockResolvedValue(undefined);
+    const lock = {
+      acquire: async () => {
+        if (nowMs < lockGrantedAtMs) return null;
+        return { release, heartbeat: async () => true };
+      }
+    };
+    const client = makeClientStub({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValue({ id: 42, state: "installing", ipv4: [] })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 10_000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: dbInsert }
+        }
+      )
+    ).rejects.toThrow(/not running after 7000ms/);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
