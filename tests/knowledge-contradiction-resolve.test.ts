@@ -4671,6 +4671,34 @@ describe("knowledge-contradiction resolve", () => {
     ).toEqual(["hours=9am-5pm"]);
   });
 
+  it("rewrites the weekday hours when the lead uses connector words", async () => {
+    // Round 29 (item 1, Bugbot 69CI73): identity "## Hours\nPool
+    // 8am-8pm, hours are Mon-Fri 9am-5pm. Sat 10am-2pm." against
+    // memory "## Hours\nMon-Fri 6am-7am." used to raise no weekday
+    // conflict at all: the "hours are" lead failed the follow test,
+    // so the Saturday sentence armed the amenity-led walk and the
+    // weekday range was skipped as the pool's. Confirming 6am-7am
+    // must rewrite the weekday range and leave the pool and
+    // Saturday ranges byte-identical.
+    const identityDoc = "## Hours\nPool 8am-8pm, hours are Mon-Fri 9am-5pm. Sat 10am-2pm.";
+    const memoryDoc = "## Hours\nMon-Fri 6am-7am.";
+    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours:weekday");
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Hours\nPool 8am-8pm, hours are Mon-Fri 6am-7am. Sat 10am-2pm."
+    );
+    expect(harness.state.memoryDoc).toBe(memoryDoc);
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Pool 8am-8pm, hours are Mon-Fri 9am-5pm. Sat 10am-2pm.");
+    expect(identityEdit?.after).toBe("Pool 8am-8pm, hours are Mon-Fri 6am-7am. Sat 10am-2pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites only the plain hours occurrence when a skipped range shares the excerpt", async () => {
     // Round 22 (part 1, test a): identity "Open 9am-5pm,
     // holidays 9am-5pm." against memory "Open 6am-7am.": the

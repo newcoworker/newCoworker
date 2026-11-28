@@ -1365,5 +1365,98 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
       { excerpt: "9am-6pm", key: "hours:weekend", ambiguous: false }
     ]
+  },
+  // Round 29 (item 1, Bugbot 69CI73): the open/hours lead may be
+  // followed by a short run of connector words ("are", "is",
+  // "from", "our", "the", "all", "N days" with an optional "a
+  // week") before the time range or day. The three repro rows
+  // dropped their main hours on 8a3fe2287: the Saturday sentence
+  // arms the amenity-led walk, which reached the pool and marked
+  // the business hours skipped.
+  {
+    sentence: "Pool 8am-8pm, hours are Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, open from 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, we are open 7 days 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 29 (keep green): the round 28 loose leads still do not
+  // state main hours ("open late Fri", "hours vary Sat"), the
+  // amenity verbs still bind the amenity ("Pool open", "Gym open
+  // daily"), and "Hours vary." states nothing on its own.
+  {
+    sentence: "Open 9am-5pm. Pool open Mon-Fri 8am-8pm, Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Gym open daily 5am-11pm, Sat 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open daily 9am-5pm. Pool open Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Hours vary. Open Mon-Fri 9am-5pm.",
+    ranges: [{ excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }]
+  },
+  // Round 29 (new phrasings): the connector words keep the main
+  // hours, with the range binding the day or plain hours as the
+  // lead states it.
+  {
+    sentence: "Gym 5am-11pm, hours are 9am-5pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Delivery 11am-9pm, we are open from Mon-Fri 9am-5pm.",
+    ranges: [
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, our hours: Mon-Fri 9am-5pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, open: 9am-5pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false }
+    ]
   }
 ];
