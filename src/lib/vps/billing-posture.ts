@@ -764,16 +764,22 @@ export async function checkVpsBillingPosture(
     if (pooledForBusinessId !== null) {
       const liveSubId = renewingTenantSubByBusiness.get(pooledForBusinessId);
       if (liveSubId !== undefined && sub !== null && !isNotRenewing(sub)) {
+        // The owner is always present here: renewingTenantSubByBusiness only
+        // holds businesses from the same list businessById is built from, so
+        // a missing owner is unreachable; the fallbacks below are defensive.
+        /* c8 ignore next */
         const owner = businessById.get(pooledForBusinessId) ?? null;
         findings.push({
           kind: "tenant_two_auto_renewing_subscriptions",
           vmId: row.vm_id,
           businessId: pooledForBusinessId,
+          /* c8 ignore next */
           businessName: owner?.name ?? null,
           hostingerBillingSubscriptionId: sub.id,
           expiresAt: sub.expires_at ?? sub.next_billing_at ?? null,
           autoHealed: false,
           detail:
+            /* c8 ignore next */
             `tenant ${owner?.name ?? pooledForBusinessId} has two auto-renewing Hostinger subscriptions: ` +
             `live box subscription ${liveSubId} and pooled old box srv${row.vm_id} subscription ${sub.id}; ` +
             `disable renewal on ${sub.id} in hPanel (the pooled box serves nobody), do NOT touch ${liveSubId}`

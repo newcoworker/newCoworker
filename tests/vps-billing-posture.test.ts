@@ -785,6 +785,23 @@ describe("tenant_two_auto_renewing_subscriptions", () => {
       ).toEqual([]);
     }
   });
+
+  it("stays silent when the pool note carries no business uuid at all", async () => {
+    const result = await checkVpsBillingPosture(
+      kypDeps({
+        listInventory: vi.fn().mockResolvedValue([
+          poolRow({
+            vm_id: OLD_VM,
+            hostinger_billing_subscription_id: "hsub-old",
+            notes: "term_renewal; auto-renew off, never_renew"
+          })
+        ])
+      })
+    );
+    expect(
+      result.findings.filter((f) => f.kind === "tenant_two_auto_renewing_subscriptions")
+    ).toEqual([]);
+  });
 });
 
 /**
