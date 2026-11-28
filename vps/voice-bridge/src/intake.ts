@@ -1024,6 +1024,14 @@ export function composeIntakeLeadSms(input: {
    */
   noAnswerSummaryNote?: string;
   /**
+   * Outbound only. How many transcript turns the caller spoke, and the
+   * call duration in whole seconds. Both must be present for a live-answer
+   * Outcome line: a caller that predates these inputs keeps the old
+   * summary, with no Outcome line on a live answer.
+   */
+  callerTurns?: number;
+  callDurationSec?: number;
+  /**
    * Flow-run vars for this call. When present, the summary leads with the
    * standard lead type and address. Omitted leaves older callers unchanged.
    */
@@ -1061,6 +1069,22 @@ export function composeIntakeLeadSms(input: {
             "Outcome: reached voicemail, the scripted message is being left"
           : "Outcome: reached voicemail, no message left";
     lines.push(outcomeWithNoAnswerNote(base, input.noAnswerSummaryNote, outbound));
+  } else if (
+    outbound &&
+    input.callerTurns !== undefined &&
+    input.callDurationSec !== undefined
+  ) {
+    // A live answer has no voicemail verdict, so the Outcome line says
+    // whether the lead actually spoke. Zero caller turns means the line
+    // was answered and nobody said anything; the duration is the whole
+    // call, in seconds. Inbound alerts keep the old shape: the transfer
+    // partner's line is not the lead, and a live-transfer summary never
+    // carried an Outcome line.
+    lines.push(
+      input.callerTurns > 0
+        ? "Outcome: Spoke with the lead."
+        : `Outcome: Answered, nobody spoke (${input.callDurationSec} s).`
+    );
   }
   // What the platform already knew, before anything the conversation added.
   // Labels are distinct from the captured-field labels below on purpose, so a
