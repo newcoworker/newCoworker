@@ -126,11 +126,13 @@ function migrationStateToDetail(state: MigrationState): Record<string, unknown> 
  * The first phase without a successful completion row. A failure row
  * (status `error`) means its phase never completed, so that phase runs
  * again; a waiting row means deploy bought a box that is still building.
- * Returns null when the migration is complete.
+ * Returns null when the migration is complete. It never returns
+ * "complete": a completed migration is the null case, so the driver only
+ * ever sees the four runnable phases.
  */
 export function firstIncompletePhase(
   status: LatestMigrationStatus
-): MigrationPhase | null {
+): Exclude<MigrationPhase, "complete"> | null {
   if (!status) return "deploy";
   const row = status.phase;
   const failed = status.logStatus === "error";

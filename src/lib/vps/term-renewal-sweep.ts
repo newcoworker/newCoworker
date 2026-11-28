@@ -1424,7 +1424,7 @@ async function migrateTenantToFreshBoxBody(
       `2. Stay on the old server: we will leave everything exactly as it is and stop the move.\n\n` +
       `If you do nothing, the move stays paused and your old server keeps serving. ` +
       `Your backup is safe at ${state.backupPath ?? "the recorded backup"}.\n\n` +
-      `New server: ${state.newVmId != null ? `srv${state.newVmId}` : "not yet assigned"}. ` +
+      `New server: srv${state.newVmId!}. ` +
       `Old server: ${oldVmId != null ? `srv${oldVmId}` : "unknown"}.\n`;
     try {
       await send({ businessId, businessName: biz.name, ownerEmail, subject, text });
@@ -2136,9 +2136,11 @@ async function migrateTenantToFreshBoxBody(
   // The phase driver: run each phase in order from the first incomplete
   // one, renewing the lease before each. Chunked mode stops after one
   // completed phase so each invocation stays well under the Vercel cap;
-  // the watchdog's next tick runs the following phase.
-  const ORDER: MigrationPhase[] = ["deploy", "restore", "verify", "cutover"];
-  const runPhase = async (phase: MigrationPhase): Promise<PhaseResult> => {
+  // the watchdog's next tick runs the following phase. The loop only exits
+  // via the cutover break below (a completed migration) or an early return
+  // (a failed phase, a held lock, or a chunked yield).
+  const ORDER: Exclude<MigrationPhase, "complete">[] = ["deploy", "restore", "verify", "cutover"];
+  const runPhase = async (phase: Exclude<MigrationPhase, "complete">): Promise<PhaseResult> => {
     switch (phase) {
       case "deploy":
         return phaseDeploy();
@@ -2148,17 +2150,12 @@ async function migrateTenantToFreshBoxBody(
         return phaseVerify();
       case "cutover":
         return phaseCutover();
-      // "complete" never reaches the driver: firstIncompletePhase never
-      // returns it and ORDER never contains it, so the loop guard excludes
-      // it before runPhase is called.
-      /* c8 ignore next */
-      case "complete":
-        return phaseOk(state, "migration already complete");
     }
   };
 
-  let phase: MigrationPhase | null = startPhase;
-  while (phase !== null && phase !== "complete") {
+  let phase: Exclude<MigrationPhase, "complete"> = startPhase;
+  let lastDetail = "migration already complete";
+  while (true) {
     const lockHeld = await renewLock();
     if (!lockHeld) {
       return {
@@ -2172,9 +2169,8 @@ async function migrateTenantToFreshBoxBody(
     if (!res.ok) {
       return { ok: false, terminal: res.terminal, detail: res.detail };
     }
-    if (phase === "cutover") {
-      return { ok: true, terminal: true, detail: res.detail };
-    }
+    lastDetail = res.detail;
+    if (phase === "cutover") break;
     if (opts.chunked) {
       const next = ORDER[ORDER.indexOf(phase) + 1]!;
       return {
@@ -2184,13 +2180,9 @@ async function migrateTenantToFreshBoxBody(
         phaseCompleted: phase
       };
     }
-    phase = ORDER[ORDER.indexOf(phase) + 1] ?? null;
+    phase = ORDER[ORDER.indexOf(phase) + 1]!;
   }
-  // Unreachable: a null startPhase returns at the top of the body, and every
-  // loop exit is an early return (cutover completes, a phase fails, the lock
-  // is held, or chunked mode yields). The loop can never fall through here.
-  /* c8 ignore next */
-  return { ok: true, terminal: true, detail: "migration already complete" };
+  return { ok: true, terminal: true, detail: lastDetail };
 }
 
 /**
