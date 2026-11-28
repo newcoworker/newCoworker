@@ -5518,3 +5518,137 @@ describe("provisionVpsForBusiness post-purchase poll floor (restack onto main)",
     expect(release).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("provisionVpsForBusiness pending-write purchase lock hold", () => {
+  const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  /** The still-unbuilt box buyer 1's POST created before the pending write failed. */
+  function unbuiltBox() {
+    return {
+      id: 4000001,
+      state: "initial",
+      hostname: "srv4000001.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date().toISOString()
+    };
+  }
+
+  /** A payment_initiated order: the charge landed, Hostinger returned no VM yet. */
+  function paymentInitiatedOrder() {
+    return {
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    };
+  }
+
+  async function runBuyer(
+    businessId: string,
+    client: unknown,
+    fakeLock: ReturnType<typeof makeFakePurchaseLock>,
+    overrides: {
+      sleep?: (ms: number) => Promise<void>;
+      purchaseLockWaitMs?: number;
+      readyTimeoutMs?: number;
+      onProgress?: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"];
+    } = {}
+  ) {
+    const input: Parameters<typeof provisionVpsForBusiness>[0] = {
+      businessId,
+      tier: "starter",
+      pollIntervalMs: 1,
+      readyTimeoutMs: overrides.readyTimeoutMs ?? 10_000
+    };
+    const deps: Parameters<typeof provisionVpsForBusiness>[1] = {
+      client: client as unknown as HostingerClient,
+      generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+      sleep: overrides.sleep ?? vi.fn().mockResolvedValue(undefined),
+      db: {
+        insertVpsSshKey: dbInsertStub(),
+        listVpsInventory: vi.fn().mockResolvedValue([])
+      },
+      purchaseLock: fakeLock.lock as never,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([]),
+      ...(overrides.purchaseLockWaitMs !== undefined
+        ? { purchaseLockWaitMs: overrides.purchaseLockWaitMs }
+        : {}),
+      ...(overrides.onProgress !== undefined ? { onProgress: overrides.onProgress } : {})
+    };
+    return provisionVpsForBusiness(input, deps);
+  }
+
+  it("holds the purchase lock when the purchase_pending write throws, so a second buyer cannot adopt the unbuilt box", async () => {
+    // NCPO probe on main. The POST returned a payment_initiated order, so
+    // a paid, fresh, still-unbuilt box exists, but the pending write threw
+    // and no purchase_pending row exists for listUnresolvedPurchasesAtSize
+    // to see, so the guard cannot trip. Holding the lock is the only thing
+    // stopping the next buyer from matching the box and running /setup on it.
+    const fakeLock = makeFakePurchaseLock();
+    const box = unbuiltBox();
+    const buyer1 = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue(paymentInitiatedOrder())
+    });
+    const onProgress: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"] = (phase) => {
+      if (phase === "purchase_pending") throw new Error("progress store down");
+    };
+    await expect(runBuyer("biz-1", buyer1, fakeLock, { onProgress })).rejects.toThrow(
+      /cannot record the pending Hostinger order/
+    );
+    expect(fakeLock.events).not.toContain("released:biz-1");
+
+    // Buyer 2: the lock is still held, so the claim fails and it yields
+    // before ever listing VMs or running /setup on buyer 1's box.
+    const buyer2Setup = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const buyer2 = makeClientStub({
+      purchaseVirtualMachine: vi.fn(),
+      listVirtualMachines: vi.fn().mockResolvedValue([box]),
+      setupVirtualMachine: buyer2Setup
+    });
+    const caught = await runBuyer("biz-2", buyer2, fakeLock, {
+      sleep: realSleep,
+      purchaseLockWaitMs: 50
+    }).catch((e: unknown) => e);
+    expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+    expect(buyer2.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(buyer2.listVirtualMachines).not.toHaveBeenCalled();
+    expect(buyer2Setup).not.toHaveBeenCalled();
+  });
+
+  it("releases the purchase lock when the purchase_pending write succeeds and the poll times out", async () => {
+    // The write landed, so a purchase_pending row exists and the
+    // reconciler can find the paid box. A later poll timeout is not the
+    // pending-write failure, so the lock releases as before.
+    const fakeLock = makeFakePurchaseLock();
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue(paymentInitiatedOrder()),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    const onProgress: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"] = (phase) => {
+      phases.push(phase);
+    };
+    await expect(
+      runBuyer("biz-1", client, fakeLock, { onProgress, readyTimeoutMs: 50 })
+    ).rejects.toThrow(/still payment_initiated/);
+    expect(phases).toContain("purchase_pending");
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
+});
