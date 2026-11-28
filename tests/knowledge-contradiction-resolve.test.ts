@@ -225,6 +225,51 @@ function flowStaleHarness() {
   return harness;
 }
 
+/** A conflict row built from detection on the test documents, never
+ * hand-built (fail-first rule): the row carries exactly the locations
+ * and excerpts detection found, so a test that passes on a stale row
+ * cannot hide a rewrite that would miss a location. */
+function detectedHoursConflict(
+  identityDoc: string,
+  memoryDoc: string,
+  factKey: string,
+  soulDoc?: string
+): KnowledgeConflictRow {
+  const sources: Parameters<typeof detectConflicts>[0] = [
+    {
+      source: "identity",
+      location: "identity.md",
+      text: identityDoc,
+      ref: { kind: "identity" }
+    },
+    {
+      source: "memory",
+      location: "memory.md",
+      text: memoryDoc,
+      ref: { kind: "memory" }
+    }
+  ];
+  if (soulDoc !== undefined) {
+    sources.push({
+      source: "soul",
+      location: "soul.md",
+      text: soulDoc,
+      ref: { kind: "soul" }
+    });
+  }
+  const detected = detectConflicts(sources).find((conflict) => conflict.factKey === factKey);
+  if (!detected) {
+    throw new Error(`No ${factKey} conflict detected for the test documents.`);
+  }
+  return {
+    ...kypConflict(),
+    fact_key: detected.factKey,
+    fact_label: detected.factLabel,
+    kind: detected.kind,
+    values: detected.values
+  };
+}
+
 describe("knowledge-contradiction resolve", () => {
   it("rewrites identity, memory, and the flow, and skips the sent email", async () => {
     const { state, deps } = makeHarness();
@@ -2416,41 +2461,93 @@ describe("knowledge-contradiction resolve", () => {
     // Round 25 (item 1, lupe 688N3h): main hours stated in the
     // first sentence make the gym range in the next sentence
     // secondary, so confirming 6am-7am for the plain hours must
-    // leave the gym 5am-11pm byte-identical.
-    const conflict: KnowledgeConflictRow = {
-      ...kypConflict(),
-      fact_key: "hours",
-      kind: "hours",
-      values: [
-        {
-          displayValue: "9am-5pm",
-          displayValues: ["9am-5pm"],
-          normalized: "540-1020",
-          locations: [
-            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
-          ]
-        },
-        {
-          displayValue: "6am-7am",
-          displayValues: ["6am-7am"],
-          normalized: "360-420",
-          locations: [
-            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
-          ]
-        }
-      ]
-    };
+    // leave the gym 9am-5pm byte-identical. Round 26 (item 1,
+    // Bugbot 6897gN): the row is built from detection on the test
+    // documents, and the gym range shares the main hours' excerpt
+    // in a second section, so the rewrite must classify it against
+    // the whole document, not one section at a time.
+    const identityDoc = "## Hours\nOpen 9am-5pm.\n\n## Amenities\nGym 9am-5pm.";
+    const memoryDoc = "## Hours\nOpen 6am-7am.";
+    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours");
     const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
-    harness.state.identityDoc = "Open 9am-5pm. Gym 5am-11pm.";
-    harness.state.memoryDoc = "Open 6am-7am. Gym 5am-11pm.";
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
     const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
     expect(result.ok).toBe(true);
-    expect(harness.state.identityDoc).toBe("Open 6am-7am. Gym 5am-11pm.");
-    expect(harness.state.memoryDoc).toBe("Open 6am-7am. Gym 5am-11pm.");
+    expect(harness.state.identityDoc).toBe("## Hours\nOpen 6am-7am.\n\n## Amenities\nGym 9am-5pm.");
+    expect(harness.state.memoryDoc).toBe(memoryDoc);
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("rewritten");
-    expect(identityEdit?.before).toBe("Open 9am-5pm. Gym 5am-11pm.");
-    expect(identityEdit?.after).toBe("Open 6am-7am. Gym 5am-11pm.");
+    expect(identityEdit?.before).toBe("Open 9am-5pm.\n");
+    expect(identityEdit?.after).toBe("Open 6am-7am.\n");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the main hours when the gym section leads the document", async () => {
+    // Round 26 (item 1, Bugbot 6897gN): the amenity section comes
+    // first, so the main hours sit in the later section. Confirming
+    // 6am-7am for the plain hours must still leave the gym 9am-5pm
+    // byte-identical: the rewrite classifies it against the whole
+    // document, not one section at a time.
+    const identityDoc = "## Amenities\nGym 9am-5pm.\n\n## Hours\nOpen 9am-5pm.";
+    const memoryDoc = "## Hours\nOpen 6am-7am.";
+    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours");
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Amenities\nGym 9am-5pm.\n\n## Hours\nOpen 6am-7am.");
+    expect(harness.state.memoryDoc).toBe(memoryDoc);
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Open 9am-5pm.");
+    expect(identityEdit?.after).toBe("Open 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the main hours when the stale hours live in memory.md", async () => {
+    // Round 26 (item 1, Bugbot 6897gN): the same cross-section
+    // shape through the memory.md path, which rebuilds the document
+    // from its split sections. Confirming 6am-7am must leave the
+    // gym 9am-5pm in memory.md's Amenities section byte-identical.
+    const identityDoc = "## Hours\nOpen 6am-7am.";
+    const memoryDoc = "## Hours\nOpen 9am-5pm.\n\n## Amenities\nGym 9am-5pm.";
+    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours");
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(identityDoc);
+    expect(harness.state.memoryDoc).toBe("## Hours\nOpen 6am-7am.\n\n## Amenities\nGym 9am-5pm.");
+    const memoryEdit = result.edits.find((edit) => edit.ref.kind === "memory");
+    expect(memoryEdit?.status).toBe("rewritten");
+    expect(memoryEdit?.before).toBe("Open 9am-5pm.\n");
+    expect(memoryEdit?.after).toBe("Open 6am-7am.\n");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the main hours when the stale hours live in soul.md", async () => {
+    // Round 26 (item 1, Bugbot 6897gN): the same cross-section
+    // shape through the soul.md path. Confirming 6am-7am must leave
+    // the gym 9am-5pm in soul.md's Amenities section byte-identical.
+    const identityDoc = "## Hours\nOpen 6am-7am.";
+    const soulDoc = "## Hours\nOpen 9am-5pm.\n\n## Amenities\nGym 9am-5pm.";
+    const conflict = detectedHoursConflict(identityDoc, "", "hours", soulDoc);
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = "";
+    harness.state.soulDoc = soulDoc;
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(identityDoc);
+    expect(harness.state.memoryDoc).toBe("");
+    expect(harness.state.soulDoc).toBe("## Hours\nOpen 6am-7am.\n\n## Amenities\nGym 9am-5pm.");
+    const soulEdit = result.edits.find((edit) => edit.ref.kind === "soul");
+    expect(soulEdit?.status).toBe("rewritten");
+    expect(soulEdit?.before).toBe("Open 9am-5pm.\n");
+    expect(soulEdit?.after).toBe("Open 6am-7am.\n");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
@@ -2458,41 +2555,25 @@ describe("knowledge-contradiction resolve", () => {
     // Round 25 (item 2): the "open Mon-Fri" segment states main
     // hours, so the delivery range before it is secondary and
     // confirming 6am-7am for the weekday must leave the delivery
-    // 11am-9pm byte-identical.
-    const conflict: KnowledgeConflictRow = {
-      ...kypConflict(),
-      fact_key: "hours:weekday",
-      kind: "hours",
-      values: [
-        {
-          displayValue: "9am-5pm",
-          displayValues: ["9am-5pm"],
-          normalized: "540-1020",
-          locations: [
-            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
-          ]
-        },
-        {
-          displayValue: "6am-7am",
-          displayValues: ["6am-7am"],
-          normalized: "360-420",
-          locations: [
-            { source: "memory", location: "memory.md", excerpt: "6am-7am", ref: { kind: "memory" } }
-          ]
-        }
-      ]
-    };
+    // range byte-identical. Round 26: the row is built from
+    // detection on the test documents, and the delivery range shares
+    // the main hours' excerpt, so the rewrite must pin the sentence
+    // by its day binding instead of replacing every identical
+    // hours string.
+    const identityDoc = "Delivery 9am-5pm, open Mon-Fri 9am-5pm.";
+    const memoryDoc = "Delivery 9am-5pm, open Mon-Fri 6am-7am.";
+    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours:weekday");
     const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
-    harness.state.identityDoc = "Delivery 11am-9pm, open Mon-Fri 9am-5pm.";
-    harness.state.memoryDoc = "Delivery 11am-9pm, open Mon-Fri 6am-7am.";
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
     const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
     expect(result.ok).toBe(true);
-    expect(harness.state.identityDoc).toBe("Delivery 11am-9pm, open Mon-Fri 6am-7am.");
-    expect(harness.state.memoryDoc).toBe("Delivery 11am-9pm, open Mon-Fri 6am-7am.");
+    expect(harness.state.identityDoc).toBe("Delivery 9am-5pm, open Mon-Fri 6am-7am.");
+    expect(harness.state.memoryDoc).toBe(memoryDoc);
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("rewritten");
-    expect(identityEdit?.before).toBe("Delivery 11am-9pm, open Mon-Fri 9am-5pm.");
-    expect(identityEdit?.after).toBe("Delivery 11am-9pm, open Mon-Fri 6am-7am.");
+    expect(identityEdit?.before).toBe("Delivery 9am-5pm, open Mon-Fri 9am-5pm.");
+    expect(identityEdit?.after).toBe("Delivery 9am-5pm, open Mon-Fri 6am-7am.");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 

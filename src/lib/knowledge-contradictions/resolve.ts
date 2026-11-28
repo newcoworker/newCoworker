@@ -214,8 +214,21 @@ function agreedLocationMayBeSkipped(
  * text is returned unchanged and the location fails instead of
  * editing a skipped range.
  */
-function replacePlainHoursExcerpt(text: string, excerpt: string, confirmedValue: string): string {
-  const occurrences = plainHoursOccurrences(text, excerpt);
+/**
+ * The full document and the offset of a section body in it, so a
+ * plain-hours occurrence is classified against the whole document
+ * (round 26 item 1, Bugbot 6897gN): main hours in another section
+ * still make an amenity occurrence secondary.
+ */
+type HoursOccurrenceContext = { fullText: string; offset: number };
+
+function replacePlainHoursExcerpt(
+  text: string,
+  excerpt: string,
+  confirmedValue: string,
+  context?: HoursOccurrenceContext
+): string {
+  const occurrences = plainHoursOccurrences(text, excerpt, context);
   if (occurrences.some((found) => found.days.size > 0)) return text;
   let next = "";
   let cursor = 0;
@@ -347,7 +360,8 @@ function staleSpellingsIn(
   location: ConflictLocation,
   confirmedValue: string,
   claim?: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  context?: HoursOccurrenceContext
 ): string[] {
   const fact = excerptFact(location);
   // A policy location's excerpt is a whole grounded sentence, not a
@@ -379,10 +393,13 @@ function staleSpellingsIn(
   // skipped occurrence is not one either: detection emits no fact
   // for a holidays, lunch, or similar label range, so the rewrite
   // must never touch it, and a location whose excerpt sits only in
-  // skipped ranges has no stale spelling to rewrite.
+  // skipped ranges has no stale spelling to rewrite. Round 26 (item
+  // 1): the occurrence is classified against the full document when
+  // context is given, so main hours in another section still make an
+  // amenity occurrence secondary.
   if (fact.kind === "hours" && !dayQualifier) {
     if (location.excerpt === confirmedValue) return [];
-    return plainHoursOccurrences(text, location.excerpt).some(
+    return plainHoursOccurrences(text, location.excerpt, context).some(
       (found) => found.days.size === 0 && !found.skipped
     )
       ? [location.excerpt]
@@ -438,7 +455,8 @@ function replaceStaleSpellings(
   location: ConflictLocation,
   confirmedValue: string,
   claim?: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  context?: HoursOccurrenceContext
 ): string {
   const fact = excerptFact(location);
   // Same guard as staleSpellingsIn: a policy location never takes the
@@ -473,10 +491,10 @@ function replaceStaleSpellings(
   // text is returned unchanged so the location fails instead of
   // rewriting one day's hours as plain hours.
   if (claim === undefined && fact?.kind === "hours") {
-    return replacePlainHoursExcerpt(text, location.excerpt, confirmedValue);
+    return replacePlainHoursExcerpt(text, location.excerpt, confirmedValue, context);
   }
   let next = text;
-  for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim)) {
+  for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim, undefined, context)) {
     next = replaceAll(next, spelling, confirmedValue);
   }
   return next;
@@ -488,9 +506,10 @@ function hasStaleSpelling(
   location: ConflictLocation,
   confirmedValue: string,
   claim?: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  context?: HoursOccurrenceContext
 ): boolean {
-  return staleSpellingsIn(text, location, confirmedValue, claim, dayQualifier).length > 0;
+  return staleSpellingsIn(text, location, confirmedValue, claim, dayQualifier, context).length > 0;
 }
 
 /**
@@ -608,6 +627,33 @@ function skippedEdit(location: ConflictLocation, reason: string): ConflictEditRe
 }
 
 /**
+ * The full document rebuilt from its sections, with each section
+ * body's offset in it, in the same order as the sections (round 26
+ * item 1, Bugbot 6897gN): a plain-hours occurrence is classified
+ * against the whole document, so main hours in another section still
+ * make an amenity occurrence secondary. The rebuild uses "## "
+ * headings: the heading level is lost in the read (heading text
+ * only), and headings hold no hours ranges, so the classification is
+ * identical either way. Sections join with "\n", matching the
+ * splitter's reassembly.
+ */
+function documentAndBodyOffsets(
+  sections: Array<{ heading: string | null; content: string }>
+): { fullText: string; bodyOffsets: number[] } {
+  const parts: string[] = [];
+  const bodyOffsets: number[] = [];
+  let cursor = 0;
+  for (const section of sections) {
+    const fullContent =
+      section.heading === null ? section.content : `## ${section.heading}\n${section.content}`;
+    bodyOffsets.push(cursor + (fullContent.length - section.content.length));
+    parts.push(fullContent);
+    cursor += fullContent.length + 1;
+  }
+  return { fullText: parts.join("\n"), bodyOffsets };
+}
+
+/**
  * Rewrite every section of identity.md that still states the stale
  * value, in every spelling of it. One record per rewritten section, so
  * an undo can put each section back through the same splice.
@@ -623,9 +669,17 @@ async function rewriteIdentityLocation(
 ): Promise<ConflictEditRecord[]> {
   const read = await deps.readKnowledge(businessId);
   const sections = read.sections;
+  // Round 26 (item 1): classify each section's occurrences against
+  // the whole document, so main hours in another section still make
+  // an amenity occurrence secondary. A section's index is its
+  // position in the read, so bodyOffsets[target.index] is its offset.
+  const { fullText, bodyOffsets } = documentAndBodyOffsets(sections);
   const targets = sections.filter(
-    (section) =>
-      staleSpellingsIn(section.content, location, confirmedValue, claim, dayQualifier).length > 0
+    (section, index) =>
+      staleSpellingsIn(section.content, location, confirmedValue, claim, dayQualifier, {
+        fullText,
+        offset: bodyOffsets[index]
+      }).length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
@@ -651,8 +705,20 @@ async function rewriteIdentityLocation(
   const planned: Array<{ index: number; before: string; after: string }> = [];
   for (const target of targets) {
     const before = target.content;
-    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
-    if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
+    const offset = bodyOffsets[target.index];
+    const context = { fullText, offset };
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier, context);
+    // The post-rewrite stale check classifies the planned text
+    // against the document with this section's planned edit spliced
+    // in, so the offsets stay exact.
+    const afterFullText =
+      fullText.slice(0, offset) + after + fullText.slice(offset + before.length);
+    if (
+      hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier, {
+        fullText: afterFullText,
+        offset
+      })
+    ) {
       return [
         failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
       ];
@@ -714,10 +780,19 @@ async function rewriteDocLocation(
   const config = await deps.readConfig(businessId);
   const doc = config?.[field] ?? "";
   const sections = splitIdentitySections(doc);
+  // Round 26 (item 1): classify each section's occurrences against
+  // the whole document, so main hours in another section still make
+  // an amenity occurrence secondary. The rebuild is classification-
+  // equivalent to the real document (see documentAndBodyOffsets).
+  const { fullText, bodyOffsets } = documentAndBodyOffsets(
+    sections.map((section) => ({ heading: section.heading, content: sectionBody(section) }))
+  );
   const targets = sections.filter(
-    (section) =>
-      staleSpellingsIn(sectionBody(section), location, confirmedValue, claim, dayQualifier)
-        .length > 0
+    (section, index) =>
+      staleSpellingsIn(sectionBody(section), location, confirmedValue, claim, dayQualifier, {
+        fullText,
+        offset: bodyOffsets[index]
+      }).length > 0
   );
   if (targets.length === 0) {
     const already = sections.find((section) => sectionBody(section).includes(confirmedValue));
@@ -746,8 +821,20 @@ async function rewriteDocLocation(
   const planned: Array<{ before: string; after: string }> = [];
   for (const target of targets) {
     const before = sectionBody(target);
-    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier);
-    if (hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier)) {
+    const offset = bodyOffsets[target.index];
+    const context = { fullText, offset };
+    const after = replaceStaleSpellings(before, location, confirmedValue, claim, dayQualifier, context);
+    // The post-rewrite stale check classifies the planned text
+    // against the document with this section's planned edit spliced
+    // in, so the offsets stay exact.
+    const afterFullText =
+      fullText.slice(0, offset) + after + fullText.slice(offset + before.length);
+    if (
+      hasStaleSpelling(after, location, confirmedValue, claim, dayQualifier, {
+        fullText: afterFullText,
+        offset
+      })
+    ) {
       return [
         failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
       ];
