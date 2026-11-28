@@ -15,15 +15,14 @@
  * the resumable flow retries, and no charge was made, so there is nothing
  * to reconcile.
  *
- * The production store needs a migration (a lock table with an atomic
- * claim RPC, modeled on `vps_migration_locks`): `vps_migration_locks` is
- * keyed by business_id, so no account-wide sentinel row can live there,
- * and no other existing table can hold a cross-business lease. Until
- * that migration lands (it needs Brian's own OK), the provisioner runs
- * with the lock dep unwired and relies on the unresolved-purchase guard
- * plus the attribution ceiling alone. This module is the interface, the
- * wait/yield logic, and the tests for it; the store is the only missing
- * piece.
+ * The production store is `src/lib/db/hostinger-purchase-locks.ts`
+ * (migration 20261128065050, a lock table with an atomic claim RPC, modeled
+ * on `vps_migration_locks`): `vps_migration_locks` is keyed by business_id,
+ * so no account-wide sentinel row can live there, and no other existing
+ * table can hold a cross-business lease. Both production call sites wire
+ * it, and the provisioner fails closed when it is absent, so the
+ * warning-only fallback is gone. This module is the interface, the
+ * wait/yield logic, and the tests for it.
  */
 import { logger } from "@/lib/logger";
 
