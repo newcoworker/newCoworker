@@ -1057,4 +1057,33 @@ describe("listUnresolvedPurchasesAtSize", () => {
       "listUnresolvedPurchasesAtSize"
     );
   });
+
+  it("skips rows with a non-string business id", async () => {
+    mockDb(
+      [
+        { business_id: 42, log_payload: { phase: "purchase_pending" }, created_at: "2026-11-27T12:05:00Z" },
+        pendingRow("biz-other", "2026-11-27T12:05:00Z")
+      ],
+      [{ id: "biz-other", tier: "starter", vps_size: null }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([
+      { businessId: "biz-other", purchaseStartedAtMs: Date.parse("2026-11-27T12:05:00Z") }
+    ]);
+  });
+
+  it("falls back to created_at when purchaseStartedAt is unparsable", async () => {
+    mockDb(
+      [
+        {
+          business_id: "biz-other",
+          log_payload: { phase: "purchase_pending", purchaseStartedAt: "not-a-date" },
+          created_at: "2026-11-27T12:05:00Z"
+        }
+      ],
+      [{ id: "biz-other", tier: "starter", vps_size: null }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([
+      { businessId: "biz-other", purchaseStartedAtMs: Date.parse("2026-11-27T12:05:00Z") }
+    ]);
+  });
 });

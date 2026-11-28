@@ -1121,4 +1121,52 @@ describe("reconcileOrphanedPurchases concurrent-purchase guard (round 1)", () =>
     expect(result.map((r) => r.vmId).sort()).toEqual([2206540, 3000001]);
     expect(release).toHaveBeenCalledTimes(2);
   });
+
+  it("does not apply the guard on the general fail-but-charge path", async () => {
+    // The guard is a hostnameOnly (pending-order) rule. The general
+    // fail-but-charge path keeps its own mitigations (awaitVmId,
+    // oldest-match, ceiling) and the lock once wired, so an open
+    // purchase elsewhere does not block pooling a signature-1 orphan
+    // here. Pin: passes on the parent too, the guard dep is ignored.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 1815606, subscription_id: "hsub-other" })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([
+        { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([1815606]);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the guard when hostnameOnly has no expected plan to scope it", async () => {
+    // The guard read is scoped by hardware size; without expectedPlan
+    // there is no size to scope it by, so the guard stays off and a
+    // hostname box pools on its own signature. Pin: passes on the
+    // parent too, the guard dep is ignored.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({
+          id: 2206540,
+          state: "running",
+          hostname: defaultPurchaseHostname("biz-orphan-1"),
+          template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+          subscription_id: "hsub-ours"
+        })
+      ]),
+      release,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([
+        { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+      ])
+    });
+    const result = await reconcileOrphanedPurchases(args);
+    expect(result.map((r) => r.vmId)).toEqual([2206540]);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 });
