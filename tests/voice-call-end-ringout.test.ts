@@ -260,39 +260,46 @@ describe("sendRingoutOwnerSms", () => {
     expect(h.inserts).toHaveLength(1);
   });
 
-  it("releases the claim when the copy send throws, so a retry texts both", async () => {
+  it("keeps the claim when the copy send throws, so a redelivery cannot re-text the owner", async () => {
     const h = harness({ fetchThrowOn: 2 });
     const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
     expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
     expect(h.fetchImpl).toHaveBeenCalledTimes(2);
     expect(h.inserts).toHaveLength(1);
-    expect(h.rpcs).toContain("voice_release_ringout_owner_sms");
-    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
-    expect(retry).toEqual({ sent: true, reason: "sent" });
-    expect(h.fetchImpl).toHaveBeenCalledTimes(4);
-    expect(h.inserts).toHaveLength(3);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
   });
 
-  it("reports sent_copy_failed and releases the claim when the cap refuses the copy send", async () => {
+  it("a redelivery after a copy failure does not text the owner again", async () => {
+    const h = harness({ fetchThrowOn: 2 });
+    const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+  });
+
+  it("reports sent_copy_failed and keeps the claim when the cap refuses the copy send", async () => {
     const h = harness({ reserveCappedOn: 2 });
     const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
     expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
     expect(h.fetchImpl).toHaveBeenCalledTimes(1);
     expect(h.inserts).toHaveLength(1);
-    expect(h.rpcs).toContain("voice_release_ringout_owner_sms");
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
   });
 
-  it("releases the claim when Telnyx rejects the copy send, so a later event can retry", async () => {
+  it("keeps the claim when Telnyx rejects the copy send, so a later event is a duplicate", async () => {
     const h = harness({ fetchStatusOn: 2, fetchStatus: 500, fetchBody: "nope" });
     const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
     expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
     expect(h.fetchImpl).toHaveBeenCalledTimes(2);
     expect(h.inserts).toHaveLength(1);
-    expect(h.rpcs).toContain("voice_release_ringout_owner_sms");
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
     const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
-    expect(retry).toEqual({ sent: true, reason: "sent" });
-    expect(h.fetchImpl).toHaveBeenCalledTimes(4);
-    expect(h.inserts).toHaveLength(3);
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
   });
 
   it("texts once without the trailing clause when the session has no note", async () => {
