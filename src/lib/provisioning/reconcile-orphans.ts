@@ -29,8 +29,8 @@
  *     means the box was deliberately pulled and must stay out).
  *
  * In `hostnameOnly` mode (the pending-order lookups) a third signature
- * applies: an unbuilt box — `initial`, no template, Hostinger's default
- * hostname — created after the order started and matching the expected
+ * applies: an unbuilt box (`initial`, no template, Hostinger's default
+ * hostname), created after the order started and matching the expected
  * plan. KYP, Nov 27 2026: a `payment_initiated` order creates the VM with
  * the default hostname and never runs setup, so the hostname signatures
  * can never see it. The plan + order-start floor is the attribution; more

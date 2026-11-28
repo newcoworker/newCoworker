@@ -1302,10 +1302,10 @@ function assertSafeTier(tier: string): asserts tier is "starter" | "standard" {
  * (`srvNNNNNNN.hstgr.cloud`) and does NOT run the purchase-embedded
  * setup (KYP, Nov 27 2026: VM 2206540 sat unbuilt for 25 minutes while
  * the poll waited for a purchase hostname that could never appear). An
- * unbuilt match needs every discriminator at once — fresh (created
+ * unbuilt match needs every discriminator at once: fresh (created
  * at/after the purchase started), absent from `vps_inventory`, the
  * expected plan, still `initial` with no template and a default (or
- * unset) hostname — and the poll fails closed when the hostname and
+ * unset) hostname, and the poll fails closed when the hostname and
  * unbuilt matches together number anything but exactly one. The caller
  * runs `/setup` on an unbuilt match before waiting for `running`.
  *
@@ -1501,8 +1501,8 @@ async function waitForPendingOrderVm(args: {
     });
     // KYP: a payment_initiated order's VM wears Hostinger's default
     // hostname until /setup runs, so it never matches by hostname. Match
-    // it as unbuilt instead — fresh, right plan, still initial with no
-    // template and a default (or unset) hostname — so the caller can run
+    // it as unbuilt instead: fresh, right plan, still initial with no
+    // template and a default (or unset) hostname, so the caller can run
     // /setup on it immediately instead of burning the poll window.
     const unbuiltCandidates = guardTripped
       ? []
