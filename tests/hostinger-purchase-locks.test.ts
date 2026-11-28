@@ -218,10 +218,12 @@ describe("createHostingerPurchaseLockStore", () => {
     await handle!.release();
     await handle!.release();
     const releaseCalls = db.rpc.mock.calls.filter(
-      ([fn]: [string]) => fn === "release_hostinger_purchase_lock"
+      (call) => call[0] === "release_hostinger_purchase_lock"
     );
     expect(releaseCalls).toHaveLength(1);
-    expect(releaseCalls[0][1]).toEqual({ p_holder_id: "biz-1" });
+    expect(db.rpc).toHaveBeenCalledWith("release_hostinger_purchase_lock", {
+      p_holder_id: "biz-1"
+    });
   });
 
   it("release throws on RPC error", async () => {

@@ -107,10 +107,14 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 
 // The live-SMS durable log (sms_outbound_log) writes through the service
 // client; capture inserts so tests can assert the owner notice is logged.
+// The rpc stub answers the Hostinger purchase lock claim/renew/release:
+// defaultVpsProvisioner wires the real store, and the claim must grant
+// (data true) for the two tests that drive the real provisioner.
 const outboundLogInsert = vi.fn().mockResolvedValue({ error: null });
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn().mockResolvedValue({
-    from: vi.fn(() => ({ insert: outboundLogInsert }))
+    from: vi.fn(() => ({ insert: outboundLogInsert })),
+    rpc: vi.fn().mockResolvedValue({ data: true, error: null })
   })
 }));
 
