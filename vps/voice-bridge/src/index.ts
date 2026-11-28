@@ -995,7 +995,7 @@ async function sendIntakeLeadSms(params: {
           new Date(transcriptRow.ended_at).getTime() -
           new Date(transcriptRow.started_at).getTime();
         if (Number.isFinite(durationMs) && durationMs >= 0) {
-          callDurationSec = Math.floor(durationMs / 1000);
+          callDurationSec = Math.round(durationMs / 1000);
         }
       }
       if (transcriptId) {
@@ -1902,7 +1902,7 @@ async function bootGeminiCall(args: {
            * The end_call plausibility gate refused to confirm the read: the
            * script handover happened too close to hangup for the message to
            * have played. Stamp the refusal so the close handler does not
-           * render the still-held claim as "being left" (Brittnee Smith,
+           * render the still-held claim as "being left" (Sam Rivera,
            * Nov 17 2026). Best-effort like confirmSpoken, and errs toward
            * understating: a missing stamp only re-opens the old "being
            * left" hedge, it never claims a message that was not left.
