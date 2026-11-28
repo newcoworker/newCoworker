@@ -9,19 +9,20 @@
 -- plus a term renewal must both land, not one stall the other).
 --
 -- One sentinel row (lock_key = 'account'): the lock is account-wide, not
--- per-business, so no business_id key can live here. Modeled on
+-- per-business, so the row is keyed by lock_key, not by business.
+-- business_id names the purchasing business that holds the lease. Modeled on
 -- vps_migration_locks (20260731000100): lease semantics, not a plain unique
 -- insert. A holder that dies without cleanup (deploy restart, function
 -- timeout) must self-expire, so try_claim takes over only when
 -- locked_until has passed, the holder heartbeats (renew) while the poll
 -- runs, and release only works for the holder that owns the lease.
--- holder_id is the purchasing businessId (text, not a businesses FK: the
+-- business_id is the purchasing business's id (text, not a businesses FK: the
 -- row is a fleet-wide sentinel, and a tenant deletion must never cascade
 -- it away mid-purchase).
 create table if not exists public.hostinger_purchase_locks (
   lock_key text primary key,
   locked_until timestamptz not null,
-  holder_id text not null,
+  business_id text not null,
   created_at timestamptz not null default now()
 );
 
@@ -39,7 +40,7 @@ grant select, insert, update, delete on table public.hostinger_purchase_locks to
 -- upsert's WHERE clause makes takeover of an expired lease atomic (no
 -- read-then-write race).
 create or replace function public.try_claim_hostinger_purchase_lock(
-  p_holder_id text,
+  p_business_id text,
   p_lease_minutes integer default 30
 )
 returns boolean
@@ -50,11 +51,11 @@ as $$
 declare
   v_count int;
 begin
-  insert into public.hostinger_purchase_locks (lock_key, locked_until, holder_id)
-  values ('account', now() + make_interval(mins => p_lease_minutes), p_holder_id)
+  insert into public.hostinger_purchase_locks (lock_key, locked_until, business_id)
+  values ('account', now() + make_interval(mins => p_lease_minutes), p_business_id)
   on conflict (lock_key) do update
     set locked_until = excluded.locked_until,
-        holder_id = excluded.holder_id,
+        business_id = excluded.business_id,
         created_at = now()
     where hostinger_purchase_locks.locked_until < now();
   get diagnostics v_count = row_count;
@@ -69,7 +70,7 @@ grant execute on function public.try_claim_hostinger_purchase_lock(text, integer
 -- Release the lease. Returns true only when the caller holds it: a
 -- non-holder release is refused (false) and the row survives, so one
 -- purchaser can never free another's lease.
-create or replace function public.release_hostinger_purchase_lock(p_holder_id text)
+create or replace function public.release_hostinger_purchase_lock(p_business_id text)
 returns boolean
 language plpgsql
 security definer
@@ -79,7 +80,7 @@ declare
   v_count int;
 begin
   delete from public.hostinger_purchase_locks
-  where lock_key = 'account' and holder_id = p_holder_id;
+  where lock_key = 'account' and business_id = p_business_id;
   get diagnostics v_count = row_count;
   return v_count > 0;
 end;
@@ -94,7 +95,7 @@ grant execute on function public.release_hostinger_purchase_lock(text) to servic
 -- try_claim_hostinger_purchase_lock, which is the only path that may take
 -- it over.
 create or replace function public.renew_hostinger_purchase_lock(
-  p_holder_id text,
+  p_business_id text,
   p_lease_minutes integer default 30
 )
 returns boolean
@@ -108,7 +109,7 @@ begin
   update public.hostinger_purchase_locks
   set locked_until = now() + make_interval(mins => p_lease_minutes)
   where lock_key = 'account'
-    and holder_id = p_holder_id
+    and business_id = p_business_id
     and locked_until > now();
   get diagnostics v_count = row_count;
   return v_count > 0;

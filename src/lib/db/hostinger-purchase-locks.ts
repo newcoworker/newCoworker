@@ -28,13 +28,13 @@ function leaseMinutesFor(ttlMs: number): number {
 
 /** Returns true when this caller now owns the account-wide purchase lock. */
 export async function tryClaimHostingerPurchaseLock(
-  holderId: string,
+  businessId: string,
   leaseMinutes: number = 30,
   client?: SupabaseClient
 ): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db.rpc("try_claim_hostinger_purchase_lock", {
-    p_holder_id: holderId,
+    p_business_id: businessId,
     p_lease_minutes: leaseMinutes
   });
   if (error) throw new Error(`tryClaimHostingerPurchaseLock: ${error.message}`);
@@ -48,13 +48,13 @@ export async function tryClaimHostingerPurchaseLock(
  * over.
  */
 export async function renewHostingerPurchaseLock(
-  holderId: string,
+  businessId: string,
   leaseMinutes: number = 30,
   client?: SupabaseClient
 ): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db.rpc("renew_hostinger_purchase_lock", {
-    p_holder_id: holderId,
+    p_business_id: businessId,
     p_lease_minutes: leaseMinutes
   });
   if (error) throw new Error(`renewHostingerPurchaseLock: ${error.message}`);
@@ -67,12 +67,12 @@ export async function renewHostingerPurchaseLock(
  * row survives).
  */
 export async function releaseHostingerPurchaseLock(
-  holderId: string,
+  businessId: string,
   client?: SupabaseClient
 ): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db.rpc("release_hostinger_purchase_lock", {
-    p_holder_id: holderId
+    p_business_id: businessId
   });
   if (error) throw new Error(`releaseHostingerPurchaseLock: ${error.message}`);
   return data === true;
