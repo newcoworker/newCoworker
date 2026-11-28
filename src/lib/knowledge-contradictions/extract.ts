@@ -602,20 +602,30 @@ function hasMainHoursInOtherSentence(
 
 /**
  * What may follow an open/hours lead for the lead to state main
- * hours: an optional colon, then directly a time range, a day word
- * or day range, "daily", or "every day". A lead followed by
- * anything else ("open late Fri", "hours vary Sat") is a
- * continuation fragment, not a fresh statement of main hours.
+ * hours: an optional colon, then a short run of connector words
+ * ("are", "is", "from", "our", "the", "all", or "N days" with an
+ * optional "a week", each followed by whitespace), then a time
+ * range, a day word or day range, "daily", or "every day". A lead
+ * followed by anything else ("open late Fri", "hours vary Sat") is
+ * a continuation fragment, not a fresh statement of main hours.
+ * Round 29 (item 1, Bugbot 69CI73): the round 28 follow test
+ * required the range or day directly after the lead, which dropped
+ * ordinary phrasings ("hours are Mon-Fri", "open from 9am-5pm",
+ * "we are open 7 days 9am-5pm"). Do not fall through to
+ * segmentNamesMainHours when the lead fails: it returns false for
+ * a segment holding only filler words, and true for "open late
+ * Fri", which would bring back Bugbot 69BtYH.
  */
 const MAIN_HOURS_LEAD_FOLLOW_RE = new RegExp(
-  `^\\s*:?\\s*(?:${HOURS_RE.source}|${DAY_WORD_RE.source}|daily|every\\s+day)`,
+  `^\\s*:?\\s*(?:(?:are|is|from|our|the|all|\\d+\\s+days(?:\\s+a\\s+week)?)\\s+)*(?:${HOURS_RE.source}|${DAY_WORD_RE.source}|daily|every\\s+day)`,
   "i"
 );
 
 /**
  * Whether a segment states main hours: it is led by "open",
- * "hours", "we're open", or "we are open" followed directly by a
- * time range, a day word or day range, "daily", or "every day", or
+ * "hours", "we're open", or "we are open" followed, after an
+ * optional colon and a short run of connector words, by a time
+ * range, a day word or day range, "daily", or "every day", or
  * it names something other than an amenity after stripping the
  * ranges, day words, amenity words, and filler ("office" in
  * "office 9am-5pm"). Round 28 (item 1, Bugbot 69BtYH): a segment
