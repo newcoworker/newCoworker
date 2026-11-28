@@ -1010,7 +1010,11 @@ serve(async (req: Request) => {
    * bridge straight to `toDst`. Always returns a terminal Response (it answered
    * the leg, so we can't fall through after that).
    */
-  const runBlindTransfer = async (toDst: string, whisper: string): Promise<Response> => {
+  const runBlindTransfer = async (
+    toDst: string,
+    whisper: string,
+    opts?: { callerRule?: boolean }
+  ): Promise<Response> => {
     // A warm transfer bridges an *answered* leg. Answer first and gate the
     // whisper + transfer on it, transferring an unanswered call is rejected by
     // Telnyx and strands the caller on dead air.
@@ -1053,14 +1057,19 @@ serve(async (req: Request) => {
     // (and owner) the warm-transfer outcome on call.bridged / no-answer hangup.
     // Ring timeout + premium AMD: without them a carrier voicemail pickup
     // bridges the caller straight into the greeting and the call-end webhook
-    // reads the bridge as a human answer.
+    // reads the bridge as a human answer. The 20 s cap applies only to the
+    // Clever cue claim transfer; a caller-rule transfer follows the AI
+    // receptionist path, so it omits the cap (the Telnyx default applies) and
+    // marks the leg caller_rule, which tells the edge to leave it up on a
+    // machine verdict so the caller can still leave a voicemail.
     const transferRes = await telnyxTransferCall(apiKey, callControlId, toDst, {
-      timeoutSecs: 20,
+      ...(opts?.callerRule ? {} : { timeoutSecs: 20 }),
       answeringMachineDetection: "premium",
       clientState: encodeWtClientState({
         businessId,
         callerE164: fromE164Informational ?? "",
-        recipientE164: toDst
+        recipientE164: toDst,
+        ...(opts?.callerRule ? { kind: "caller_rule" as const } : {})
       })
     });
     if (!transferRes.ok) {
@@ -1268,7 +1277,13 @@ serve(async (req: Request) => {
           payload: { call_control_id: callControlId, to: rule.to_e164 }
         });
       } else {
-        return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim());
+        // Caller-rule transfers follow the AI receptionist path: no ring
+        // cap (the Telnyx default applies, so the caller can still leave a
+        // voicemail) and a machine verdict leaves the leg up. Only the
+        // Clever cue claim transfer keeps the 20 s cap plus hang-up on
+        // voicemail. The callerRule flag at the call site tells the two
+        // apart; it defaults to false (the Clever cue path).
+        return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim(), { callerRule: true });
       }
     }
   }
@@ -1323,7 +1338,9 @@ serve(async (req: Request) => {
           message: `Expected-call window claimed by ${fromE164Informational || "an unknown caller"}; transferring to ${claimed.to_e164}`,
           payload: { call_control_id: callControlId, from: fromE164Informational, to: claimed.to_e164 }
         });
-        const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim());
+        // Clever cue claim transfer: keeps the 20 s cap plus hang-up on a
+  // machine verdict (callerRule false), unlike caller-rule transfers.
+  const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim(), { callerRule: false });
         // A refused answer/bridge must not burn the one-shot window, the
         // concierge may retry within the armed period, and that retry should
         // still reach a human. Re-open the window on failure (keyed to OUR
