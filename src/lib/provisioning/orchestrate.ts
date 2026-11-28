@@ -6,7 +6,7 @@ import {
   PURCHASE_ATTRIBUTION_CEILING_MS,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
-import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
@@ -1326,7 +1326,7 @@ export async function orchestrateProvisioning(
     // keeps showing the provision in progress (and the watchdog's
     // non-signup path falls through to a full orchestrate on the next
     // tick), then rethrow so the job stays running for the retry.
-    if (err instanceof HostingerPurchaseLockYieldError) {
+    if (isHostingerPurchaseLockYieldError(err)) {
       try {
         await recordProvisioningProgress({
           businessId,
@@ -2379,7 +2379,7 @@ async function acquireVps(args: {
     // A lock yield is not a purchase failure: no purchase POST ran, so
     // no charge was made and there is nothing to reconcile. Rethrow
     // before the fail-but-charge branch so the resumable flow retries.
-    if (err instanceof HostingerPurchaseLockYieldError) throw err;
+    if (isHostingerPurchaseLockYieldError(err)) throw err;
     // Purchase failed. If this was the Hostinger purchase endpoint, the VM
     // may exist anyway (fail-but-charge), reconcile orphans into the pool
     // (with retries for Hostinger's async materialization), then adopt so

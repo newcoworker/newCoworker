@@ -5235,4 +5235,31 @@ describe("provisionVpsForBusiness ambiguous purchase POST (round 5)", () => {
     await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 422 });
     expect(fakeLock.events).toContain("released:biz-1");
   });
+
+  it("holds the purchase lock when the purchase POST throws a 200 with an unparseable reply", async () => {
+    // A 200 carrying no usable VM is the unparseable-reply case: the
+    // charge may have landed, so the lock is held like any other
+    // ambiguous failure even though the status is below 400.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 200, { unexpected: true })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 200 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("releases the purchase lock when the pre-charge preconditions fail before the POST", async () => {
+    // Nothing was bought and the POST never ran, so there is nothing to
+    // protect and the lock releases at once.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      listCatalog: vi.fn().mockResolvedValue([]),
+      purchaseVirtualMachine: vi.fn()
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toThrow(/not in the live VPS catalog/);
+    expect(client.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
 });

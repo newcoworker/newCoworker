@@ -84,6 +84,21 @@ export class HostingerPurchaseLockYieldError extends Error {
 }
 
 /**
+ * True when `err` is a purchase-lock yield, including one thrown across a
+ * module boundary where the class identity differs (route bundles can
+ * load duplicate module instances). Duck-typed on `name`, the same way
+ * the repo already duck-types HostingerApiError, so a missed yield can
+ * never become a failed mark plus a fail-but-charge reconcile plus an
+ * ops alert for a purchase that never posted.
+ */
+export function isHostingerPurchaseLockYieldError(err: unknown): err is HostingerPurchaseLockYieldError {
+  return (
+    err instanceof HostingerPurchaseLockYieldError ||
+    (err instanceof Error && err.name === "HostingerPurchaseLockYieldError")
+  );
+}
+
+/**
  * Retry a non-blocking lock claim until it succeeds or the bounded wait
  * expires. Returns the handle, or null on timeout (the caller yields).
  * `retryMs` is the sleep between attempts; production callers pass the

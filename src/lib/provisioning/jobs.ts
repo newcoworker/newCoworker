@@ -25,7 +25,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
-import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import type { LatestProvisioningStatus } from "@/lib/provisioning/progress";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -437,7 +437,7 @@ export async function runProvisioningJob(
     // watchdog's retry set forever. Rethrow so the caller sees it, and
     // leave the job running so the watchdog re-claims it once its
     // heartbeat is stale (attempts stay bounded by max_attempts).
-    if (err instanceof HostingerPurchaseLockYieldError) throw err;
+    if (isHostingerPurchaseLockYieldError(err)) throw err;
     const message = err instanceof Error ? err.message : String(err);
     await markOutcome(job.business_id, "failed", message).catch((markErr: unknown) => {
       logger.warn("provisioning job markOutcome(failed) failed", {
@@ -603,6 +603,17 @@ export async function retryStalledProvisioningJob(
           error: message
         });
       } catch (err) {
+        // A yield from the resume is not a failure: no purchase was
+        // attempted, so the job stays running for a later tick with no
+        // failed mark and no ops alert, the same as a yield from the
+        // full orchestrate path below.
+        if (isHostingerPurchaseLockYieldError(err)) {
+          return withExhausted({
+            kind: "retry_yielded",
+            businessId: job.business_id,
+            attempts: job.attempts
+          });
+        }
         const message = err instanceof Error ? err.message : String(err);
         await markOutcome(job.business_id, "failed", message).catch(() => undefined);
         return withExhausted({
@@ -639,7 +650,7 @@ export async function retryStalledProvisioningJob(
     // wait, not a failure, and alertFromWatchdogResult sends no ops
     // alert. The job is re-claimed on a later tick once its heartbeat
     // is stale.
-    if (err instanceof HostingerPurchaseLockYieldError) {
+    if (isHostingerPurchaseLockYieldError(err)) {
       return withExhausted({
         kind: "retry_yielded",
         businessId: job.business_id,

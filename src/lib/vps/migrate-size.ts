@@ -53,7 +53,7 @@ import {
   type EnqueueProvisioningJobInput,
   type RunProvisioningJobDeps
 } from "@/lib/provisioning/jobs";
-import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import { getLatestProvisioningStatus } from "@/lib/provisioning/progress";
 import { tryRecoverDeployCompleteNewBox } from "@/lib/vps/migration-cutover-recovery";
 import { sshExec } from "@/lib/hostinger/ssh";
@@ -466,7 +466,7 @@ export async function migrateBusinessVpsSize(
         { businessId, oldVmId, newVpsId: recovered.vpsId, error: errMsg(err) }
       );
       newProv = recovered;
-    } else if (err instanceof HostingerPurchaseLockYieldError) {
+    } else if (isHostingerPurchaseLockYieldError(err)) {
       // A yield is not a failure: another purchase holds the lock, so no
       // purchase was attempted. Skip the ops "failed" email and the failed
       // ledger mark, and return: the job stays running and the watchdog
