@@ -101,6 +101,15 @@ export const DEFAULT_PURCHASE_TERM: HostingerBillingTerm = "1m";
 export const PURCHASE_ATTRIBUTION_CEILING_MS = 10 * 60 * 1000;
 
 /**
+ * Longest the release waits for a fresh box to age past the next buyer's
+ * 5s clock-skew window. The wait is created_at + 5s + 1ms, normally zero,
+ * but a created_at ahead of our clock would sleep inside the lock with
+ * no heartbeat; cap it and release anyway, the guard and the
+ * attribution ceiling still protect attribution.
+ */
+const MAX_SKEW_WAIT_MS = 15_000;
+
+/**
  * Another business's purchase that has started but not yet resolved to a
  * VM: its box could appear as an unbuilt candidate during our poll or
  * reconcile, so unbuilt attribution is skipped while one is open.
@@ -691,6 +700,13 @@ export async function provisionVpsForBusiness(
         deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS
       );
     }
+    // Stamp the claim time the moment the lock is held: the lease starts
+    // at the claim, and the pending-order poll's heartbeat bound anchors
+    // here, not at the poll start. The gap between the claim and the poll
+    // covers the preconditions plus the purchase POST (up to a 180s
+    // timeout), and anchoring at the poll start would let the poll run
+    // past the lease on a 30 min TTL.
+    const purchaseLockClaimedAtMs = now();
     // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
     // both charges and provisions in one call, offers no idempotency key, and
     // has repeatedly errored while still creating the VM, so the only cheap
@@ -805,6 +821,7 @@ export async function provisionVpsForBusiness(
         now,
         lastProgressAtMs: pendingEmittedAtMs,
         purchaseLockHandle,
+        lockClaimedAtMs: purchaseLockClaimedAtMs,
         listUnresolvedPurchases: deps.listUnresolvedPurchases
       });
       polledForPendingVm = true;
@@ -825,8 +842,23 @@ export async function provisionVpsForBusiness(
         if (Number.isFinite(createdAtMs)) {
           const skewWaitMs = createdAtMs + 5_000 + 1 - now();
           if (skewWaitMs > 0) {
+            // Cap the wait: a created_at ahead of our clock would
+            // otherwise sleep inside the lock with no heartbeat. Log when
+            // the cap applies, then release anyway.
+            const cappedSkewWaitMs = Math.min(skewWaitMs, MAX_SKEW_WAIT_MS);
+            if (cappedSkewWaitMs < skewWaitMs) {
+              logger.warn(
+                "provisionVps: skew wait before purchase lock release capped at 15s; releasing anyway",
+                {
+                  businessId: input.businessId,
+                  /* c8 ignore next -- created_at always parsed when the cap applies, so the ?? null fallback here is unreachable; it exists only to satisfy the optional type */
+                  createdAt: identifiedVm.created_at ?? null,
+                  skewWaitMs
+                }
+              );
+            }
             try {
-              await sleep(skewWaitMs);
+              await sleep(cappedSkewWaitMs);
             } catch (waitErr) {
               logger.warn(
                 "provisionVps: skew wait before purchase lock release failed; releasing anyway",
@@ -1347,6 +1379,14 @@ async function waitForPendingOrderVm(args: {
    * fails closed.
    */
   purchaseLockHandle: HostingerPurchaseLockHandle;
+  /**
+   * Wall-clock ms the purchase lock was claimed (stamped by the caller
+   * the moment acquire returned). The heartbeat failure bound anchors
+   * here: the lease starts at the claim, and the preconditions plus the
+   * purchase POST run between the claim and this poll, so anchoring at
+   * the poll start would let the poll run past the lease.
+   */
+  lockClaimedAtMs: number;
   /** Unresolved-purchase guard read; when absent no guard check runs. */
   listUnresolvedPurchases?: ListUnresolvedPurchases;
   pollInterval: number;
@@ -1383,14 +1423,16 @@ async function waitForPendingOrderVm(args: {
   const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
   // Bound on tolerated heartbeat failures. A throwing renew is transient
   // only while the lease is provably still held: track the last
-  // successful claim or renew, and once it is older than the TTL minus 2
-  // min, fail closed with the same "purchase lock lost" error as a false
-  // heartbeat. Initialized at poll start (approximating the claim time;
-  // the 2 min margin absorbs the claim-to-poll gap, and the false-return
-  // path below covers a lease that actually expired). Without the bound,
-  // preconditions plus the 180s purchase timeout plus the 25 min poll
-  // can reach 30 min while the poll keeps trusting a dead lease.
-  let lastHeartbeatSuccessMs = now();
+  // successful claim or renew, and once it is at least the TTL minus 2
+  // min old, fail closed with the same "purchase lock lost" error as a
+  // false heartbeat. Initialized at the claim time the caller stamped
+  // (not the poll start: the preconditions plus the purchase POST run
+  // between the two). The bound is inclusive, so a poll landing exactly
+  // on it fails closed instead of running one tick past the lease. Without
+  // the bound, preconditions plus the 180s purchase timeout plus the
+  // 25 min poll can reach 30 min while the poll keeps trusting a dead
+  // lease.
+  let lastHeartbeatSuccessMs = args.lockClaimedAtMs;
   const purchaseLockLostError = () =>
     new HostingerApiError(
       "/api/vps/v1/virtual-machines",
@@ -1429,7 +1471,7 @@ async function waitForPendingOrderVm(args: {
       held = await args.purchaseLockHandle.heartbeat();
       if (held) lastHeartbeatSuccessMs = now();
     } catch (heartbeatErr) {
-      if (now() - lastHeartbeatSuccessMs > PURCHASE_LOCK_TTL_MS - 2 * 60_000) {
+      if (now() - lastHeartbeatSuccessMs >= PURCHASE_LOCK_TTL_MS - 2 * 60_000) {
         throw purchaseLockLostError();
       }
       logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
