@@ -601,23 +601,47 @@ function hasMainHoursInOtherSentence(
 }
 
 /**
+ * Whether a segment states main hours: it is led by "open",
+ * "hours", "we're open", or "we are open", or it names something
+ * other than an amenity after stripping the ranges, day words,
+ * amenity words, and filler ("office" in "office 9am-5pm").
+ * Round 27 (item 2, Bugbot 69AKVa): such a segment is never an
+ * amenity continuation, so the amenity-led comma-run walk stops
+ * there instead of reaching an earlier amenity segment.
+ */
+function segmentStatesMainHours(segText: string): boolean {
+  const trimmed = segText.trimStart();
+  if (/^(?:we\s+are\s+open|we['\u2019]re\s+open|open|hours)\b/i.test(trimmed)) return true;
+  return segmentNamesMainHours(segText);
+}
+
+/**
  * Whether an earlier segment in this range's comma run names an
  * amenity: the run is amenity-led, so every range in it states the
  * amenity's hours ("Gym 5am-11pm, Sat-Sun 7am-7pm" is the gym's
  * schedule, not the business's). A semicolon or pipe ends the run,
  * so a range past one states hours of its own, and a range before
- * the amenity's segment does too.
+ * the amenity's segment does too. Round 27 (item 2, Bugbot 69AKVa):
+ * a range in a segment stating main hours is the business's own
+ * hours, not an amenity's continuation, and the backward walk stops
+ * at any earlier segment stating main hours, so "Delivery 11am-9pm,
+ * open Mon-Fri 9am-5pm. Sat 10am-2pm." keeps its weekday hours
+ * instead of collapsing to Saturday only.
  */
 function amenityLedCommaRun(
   segments: Array<{ start: number; end: number }>,
   sentence: string,
   ownIndex: number
 ): boolean {
+  const own = segments[ownIndex] as { start: number; end: number };
+  if (segmentStatesMainHours(sentence.slice(own.start, own.end))) return false;
   for (let i = ownIndex - 1; i >= 0; i--) {
     const segment = segments[i] as { start: number; end: number };
     const next = segments[i + 1] as { start: number; end: number };
     if (endsCommaRun(sentence[next.start - 1])) return false;
-    if (AMENITY_LABEL_RE.test(sentence.slice(segment.start, segment.end))) return true;
+    const segText = sentence.slice(segment.start, segment.end);
+    if (segmentStatesMainHours(segText)) return false;
+    if (AMENITY_LABEL_RE.test(segText)) return true;
   }
   return false;
 }
