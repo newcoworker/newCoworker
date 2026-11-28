@@ -25,35 +25,35 @@ import {
  * distinguish it from a prepend.
  */
 
-const LEAD = "+14165550177";
-const DAVE = "+14165550993";
-const GABBY = "+14165550994";
-const AMY = "+14165550995";
-const RITA = "+14165550996";
+const LEAD = "+16025550177";
+const SAM = "+16025550993";
+const PAT = "+16025550994";
+const ALEX = "+16025550995";
+const JORDAN = "+16025550996";
 
 let db: SupabaseClient;
 
-async function seedRoster(biz: string): Promise<{ dave: string; gabby: string; amy: string; rita: string }> {
+async function seedRoster(biz: string): Promise<{ sam: string; pat: string; alex: string; jordan: string }> {
   const { data, error } = await db
     .from("ai_flow_team_members")
     .insert([
-      { business_id: biz, name: "Dave Lane", phone_e164: DAVE, active: true },
-      { business_id: biz, name: "Gabrielle Mota", phone_e164: GABBY, active: true },
-      { business_id: biz, name: "Amy Laidlaw", phone_e164: AMY, active: true },
-      { business_id: biz, name: "Rita Patel", phone_e164: RITA, active: true }
+      { business_id: biz, name: "Sam Rivera", phone_e164: SAM, active: true },
+      { business_id: biz, name: "Pat Example", phone_e164: PAT, active: true },
+      { business_id: biz, name: "Alex Sample", phone_e164: ALEX, active: true },
+      { business_id: biz, name: "Jordan Example", phone_e164: JORDAN, active: true }
     ])
     .select("id, name");
   if (error) throw new Error(`seedRoster: ${error.message}`);
   const byName = new Map((data ?? []).map((r) => [r.name as string, r.id as string]));
   return {
-    dave: byName.get("Dave Lane")!,
-    gabby: byName.get("Gabrielle Mota")!,
-    amy: byName.get("Amy Laidlaw")!,
-    rita: byName.get("Rita Patel")!
+    sam: byName.get("Sam Rivera")!,
+    pat: byName.get("Pat Example")!,
+    alex: byName.get("Alex Sample")!,
+    jordan: byName.get("Jordan Example")!
   };
 }
 
-function ladderFlow(ids: { dave: string; gabby: string; amy: string }): Record<string, unknown> {
+function ladderFlow(ids: { sam: string; pat: string; alex: string }): Record<string, unknown> {
   const ref = (id: string, label: string) => ({ source: "employee", id, label });
   const def = {
     version: 1,
@@ -72,9 +72,9 @@ function ladderFlow(ids: { dave: string; gabby: string; amy: string }): Record<s
         notifyFirstReachTarget: true,
         reachTeammate: {
           refs: [
-            ref(ids.dave, "Dave Lane"),
-            ref(ids.gabby, "Gabrielle Mota"),
-            ref(ids.amy, "Amy Laidlaw")
+            ref(ids.sam, "Sam Rivera"),
+            ref(ids.pat, "Pat Example"),
+            ref(ids.alex, "Alex Sample")
           ],
           rotateFirst: 2,
           ringSeconds: 20,
@@ -112,23 +112,23 @@ describe("reach ladder assigned-agent-first", () => {
   it("stamps the owning employee as ringing first, ahead of the rotation winner", async () => {
     const biz = await seedBusiness(db, "Assigned Agent First Test");
     const ids = await seedRoster(biz);
-    // The lead belongs to Rita, who is NOT on the authored ladder: the
+    // The lead belongs to Jordan, who is NOT on the authored ladder: the
     // prepend must put her first. (An owner already on the ladder keeps
     // their authored position by the dedupe rule, pinned at unit level, so
-    // Gabby-as-owner would not prove the prepend fires.)
-    await seedContact(db, biz, LEAD, { owner_employee_id: ids.rita });
+    // Pat-as-owner would not prove the prepend fires.)
+    await seedContact(db, biz, LEAD, { owner_employee_id: ids.jordan });
 
     const flowId = await createFlow(db, biz, ladderFlow(ids));
     await enqueueRun(db, flowId, biz, TRIGGER);
     await tickWorker();
 
-    // Rita rang first via the prepend, so she holds the cursor stamp;
-    // rotation's authored winner (Dave, first by created_at on equal null
+    // Jordan rang first via the prepend, so she holds the cursor stamp;
+    // rotation's authored winner (Sam, first by created_at on equal null
     // stamps) did not, and nobody past the window does either.
-    expect(await cursorOf(ids.rita)).not.toBeNull();
-    expect(await cursorOf(ids.dave)).toBeNull();
-    expect(await cursorOf(ids.gabby)).toBeNull();
-    expect(await cursorOf(ids.amy)).toBeNull();
+    expect(await cursorOf(ids.jordan)).not.toBeNull();
+    expect(await cursorOf(ids.sam)).toBeNull();
+    expect(await cursorOf(ids.pat)).toBeNull();
+    expect(await cursorOf(ids.alex)).toBeNull();
   }, 120_000);
 
   it("leaves the authored ladder untouched when the contact has no owner", async () => {
@@ -140,10 +140,10 @@ describe("reach ladder assigned-agent-first", () => {
     await enqueueRun(db, flowId, biz, TRIGGER);
     await tickWorker();
 
-    // No owner, no prepend: rotation's authored winner (Dave) rings first.
-    expect(await cursorOf(ids.dave)).not.toBeNull();
-    expect(await cursorOf(ids.gabby)).toBeNull();
-    expect(await cursorOf(ids.amy)).toBeNull();
-    expect(await cursorOf(ids.rita)).toBeNull();
+    // No owner, no prepend: rotation's authored winner (Sam) rings first.
+    expect(await cursorOf(ids.sam)).not.toBeNull();
+    expect(await cursorOf(ids.pat)).toBeNull();
+    expect(await cursorOf(ids.alex)).toBeNull();
+    expect(await cursorOf(ids.jordan)).toBeNull();
   }, 120_000);
 });
