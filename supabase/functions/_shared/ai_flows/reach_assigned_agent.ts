@@ -29,6 +29,28 @@ export type ReachLadderTarget = {
 export type AssignedAgent = Pick<AssignedAgentMember, "memberId" | "name" | "phone">;
 
 /**
+ * Which roster member owns the rotation cursor stamp (`last_reach_first_at`)
+ * after the availability filter: the first AUTHORED rung that rings. The
+ * prepended assigned agent never takes the stamp: the cursor belongs to the
+ * authored rotation winner, so the next lead still rotates among the
+ * authored refs even though the owner rang first on this call. When the
+ * winner was filtered out by availability, the stamp falls to the next
+ * authored rung, which is today's rule for the authored list.
+ *
+ * With no prepended agent this is exactly today's rule (whoever rings
+ * first), including a contact rung yielding no stamp, since a contact has
+ * no roster row to stamp. A contact rung ahead of the authored refs after
+ * a prepend likewise yields no stamp.
+ */
+export function selectReachStampMemberId(
+  rung: readonly { memberId?: string }[],
+  prependedAgentMemberId: string | null | undefined
+): string | undefined {
+  if (!prependedAgentMemberId) return rung[0]?.memberId;
+  return rung.find((t) => t.memberId !== prependedAgentMemberId)?.memberId;
+}
+
+/**
  * Prepend the assigned agent to the resolved ladder, first, unless they are
  * already on it: an employee ref with the same roster id is the same person,
  * and they must never be rung twice on one call. When already listed they

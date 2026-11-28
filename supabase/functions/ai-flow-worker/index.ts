@@ -209,6 +209,7 @@ import {
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import {
   prependAssignedAgentToLadder,
+  selectReachStampMemberId,
   type ReachLadderTarget
 } from "../_shared/ai_flows/reach_assigned_agent.ts";
 import {
@@ -13240,15 +13241,24 @@ async function placeAiCallStep(
     // before, and the prepended target then passes through the same
     // availability filter as every other rung (time off still skips them).
     // A contact with no assigned agent, or an owner already on the ladder,
-    // leaves the authored order untouched.
+    // leaves the authored order untouched. The prepend never takes the
+    // rotation cursor stamp: selectReachStampMemberId below still stamps
+    // the authored rotation winner.
+    let prependedAgentMemberId: string | undefined;
     if (action.reachAssignedAgentFirst === true) {
       const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
-      if (agent) targets = prependAssignedAgentToLadder(targets, agent);
+      if (agent) {
+        const before = targets.length;
+        targets = prependAssignedAgentToLadder(targets, agent);
+        if (targets.length > before) prependedAgentMemberId = agent.memberId;
+      }
     }
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
-    // order. The stamp goes to whoever actually rings first, and only when
+    // order. The stamp goes to the first available AUTHORED rung (the
+    // rotation winner, or the next authored rung when the winner was
+    // filtered out), never to the prepended assigned agent, and only when
     // rotation itself succeeded. An empty ladder still places the call.
     // memberId only for employees. A saved contact's id is a contacts row,
     // which is never on the roster, so passing it would drop the contact
@@ -13265,7 +13275,9 @@ async function placeAiCallStep(
       availability.offIds,
       availability.clock
     );
-    if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
+    if (reachStampRefId) {
+      reachStampRefId = selectReachStampMemberId(rung, prependedAgentMemberId);
+    }
     const kept = new Set<typeof tagged[number]>(rung);
     for (const target of tagged) {
       if (!kept.has(target)) skippedE164.push(target.e164);
