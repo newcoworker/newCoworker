@@ -2177,6 +2177,8 @@ type MigrationRow = {
   percent: number;
   status: "thinking" | "success" | "error";
   detail: Record<string, unknown>;
+  /** Created-at of the seeded row; defaults to NOW, i.e. a recent row. */
+  updatedAt?: string;
 };
 
 function makeMigrationStore() {
@@ -2214,7 +2216,7 @@ function makeMigrationStore() {
     return {
       phase: row.phase,
       percent: row.percent,
-      updatedAt: "2026-07-20T12:00:00.000Z",
+      updatedAt: row.updatedAt ?? "2026-07-20T12:00:00.000Z",
       logStatus: row.status,
       detail: row.detail
     };
@@ -3639,6 +3641,385 @@ describe("resumeMigration", () => {
     expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
       expect.objectContaining({ expiresAt: null })
     );
+  });
+
+  /**
+   * Stale persisted migration state (Bugbot round, Nov 28 2026). A past
+   * migration's newest row must never poison the next one: a complete row
+   * must not no-op a fresh migration, a stale error row must not be
+   * resumed from, and a stale row that already paid for a box must stop
+   * terminally with an ops email instead of silently starting over.
+   */
+  describe("stale migration state", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function freshInput(overrides: {
+    paidThroughAt?: string | null;
+    budgetStartedAtMs?: number;
+  } = {}) {
+    return {
+      businessId: BIZ,
+      vpsSize: "kvm2" as const,
+      fromSize: "kvm2" as const,
+      economicsDetail: "renewal vs first-period savings",
+      purpose: "term_renewal" as const,
+      requestedBy: "term-renewal-sweep",
+      hostingerTerm: "2y" as const,
+      paidThroughAt:
+        overrides.paidThroughAt !== undefined
+          ? overrides.paidThroughAt
+          : "2027-07-21T12:00:00.000Z",
+      budgetStartedAtMs: overrides.budgetStartedAtMs ?? NOW.getTime()
+    };
+  }
+
+  it("a 400-day-old complete row does not no-op a fresh migration", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_complete",
+      percent: 100,
+      status: "success",
+      updatedAt: "2025-06-15T12:00:00.000Z",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(true);
+    expect(result.detail).not.toMatch(/already complete/);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+    expect(deps.restoreBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs-old");
+  });
+
+  it("a 200-day-old restore error row with a paid box is not resumed or restarted", async () => {
+    // Probe B: the stale restore error names a paid new box from months
+    // ago. Adopting it would jump straight to verify on a dead box, and
+    // silently starting over would orphan the paid box and buy a second
+    // one. The run stops terminally and tells ops about both boxes.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_restore",
+      percent: 50,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz",
+        restoreError: "restore boom",
+        restoreFailedAt: "2026-01-01T12:05:00.000Z"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.restoreBusinessData).not.toHaveBeenCalled();
+    expect(deps.backupBusinessData).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1800985")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a stale error row with no paid box is ignored, not resumed", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_restore",
+      percent: 50,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        newVmId: null,
+        newBillingId: null,
+        backupPath: "backups/old.tgz",
+        restoreError: "restore boom",
+        restoreFailedAt: "2026-01-01T12:05:00.000Z"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(true);
+    // A fresh run backs up and buys; a resume to verify would do neither.
+    expect(deps.backupBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ adoptVmId: null })
+    );
+  });
+
+  it("a stale incomplete row with no paid box starts fresh", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({ waitingVmId: null })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(true);
+    expect(deps.backupBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stale incomplete row with a paid box stops terminally and names both boxes", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.backupBusinessData).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1800985")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a stale row with a paid box but no recorded old box names the live box", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        oldVmId: null,
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1800985")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a stale row with a paid box and no old box anywhere names it unknown", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        oldVmId: null,
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      getBusiness: vi.fn(async () => biz({ hostinger_vps_id: null }))
+    });
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srvunknown")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a watchdog resume of a stale row with a paid box stops the same way", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("records the old-box identity before the purchase", async () => {
+    const store = makeMigrationStore();
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(true);
+    const preRow = store.migrationRows[0];
+    expect(preRow?.phase).toBe("migration_deploy_waiting");
+    expect(preRow?.status).toBe("thinking");
+    expect(preRow?.detail.oldVmId).toBe(1800985);
+    expect(preRow?.detail.oldBillingId).toBe("hbs-old");
+    expect(preRow?.detail.waitingVmId).toBeNull();
+    expect(preRow?.detail.migrationId).toBe(`term_renewal:${NOW.getTime()}`);
+    expect(preRow?.detail.paidThroughAt).toBe("2027-07-21T12:00:00.000Z");
+    expect(preRow?.detail.budgetStartedAtMs).toBe(NOW.getTime());
+  });
+
+  it("resume after a kill between purchase and first deploy row adopts the business-row box", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      detail: migrationState({
+        oldVmId: 1800985,
+        oldBillingId: "hbs-old",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const orchestrate = vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    }));
+    const deps = resumeDeps(store, {
+      // acquireVps already repointed the business at the new box before
+      // the kill; no migration_deploy row was ever written.
+      getBusiness: vi.fn(async () => biz({ hostinger_vps_id: "1900001" })),
+      orchestrateProvisioning: orchestrate
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(result.terminal).toBe(true);
+    expect(orchestrate).toHaveBeenCalledTimes(1);
+    expect(orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({ adoptVmId: 1900001 })
+    );
+    expect(deps.restoreBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.hostinger.stopVirtualMachine).toHaveBeenCalledWith(1800985);
+    expect(deps.hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs-old");
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
+      expect.objectContaining({ vmId: 1800985 })
+    );
+  });
+
+  it("a resumed cutover pools with the persisted paid-through stamp", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_verify",
+      percent: 75,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz",
+        paidThroughAt: "2027-07-21T12:00:00.000Z"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
+      expect.objectContaining({ vmId: 1800985, expiresAt: "2027-07-21T12:00:00.000Z" })
+    );
+  });
+
+  it("a cutover resumed from persisted state pools with the stamp even when the caller passes none", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_verify",
+      percent: 75,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz",
+        paidThroughAt: "2027-07-21T12:00:00.000Z"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput({ paidThroughAt: null }), deps);
+    expect(result.ok).toBe(true);
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
+      expect.objectContaining({ vmId: 1800985, expiresAt: "2027-07-21T12:00:00.000Z" })
+    );
+  });
+
+  it("a row written before the stamp still pools with the caller's paid-through", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_verify",
+      percent: 75,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(true);
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
+      expect.objectContaining({ vmId: 1800985, expiresAt: "2027-07-21T12:00:00.000Z" })
+    );
+  });
   });
 });
 
