@@ -4,6 +4,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   createFlow,
   enqueueRun,
+  getRun,
+  getSteps,
   seedBusiness,
   seedContact,
   serviceDb,
@@ -113,8 +115,38 @@ describe("reach ladder assigned-agent-first", () => {
     await seedContact(db, biz, LEAD, { owner_employee_id: ids.gabby });
 
     const flowId = await createFlow(db, biz, ladderFlow(ids));
-    await enqueueRun(db, flowId, biz, TRIGGER);
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER);
     await tickWorker();
+
+    // TEMPORARY d1 diagnosis: what did the run actually do?
+    const run = await getRun(db, runId);
+    const steps = await getSteps(db, runId);
+    const { data: contactRow } = await db
+      .from("contacts")
+      .select("id, owner_employee_id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD)
+      .maybeSingle();
+    const { data: ledger } = await db
+      .from("voice_outbound_dial_log")
+      .select("dedupe_key, status, to_e164")
+      .eq("flow_id", flowId);
+    console.log(
+      "d1-debug test1",
+      JSON.stringify({
+        runStatus: run.status,
+        lastError: run.last_error,
+        vars: (run.context as { vars?: Record<string, unknown> }).vars,
+        steps: steps.map((s) => ({ i: s.step_index, t: s.step_type, s: s.status, r: s.result })),
+        contactRow,
+        ledger,
+        cursors: {
+          gabby: await cursorOf(ids.gabby),
+          dave: await cursorOf(ids.dave),
+          amy: await cursorOf(ids.amy)
+        }
+      })
+    );
 
     // Gabby rang first via the prepend, so she holds the cursor stamp;
     // rotation's authored winner (Dave, first by created_at on equal null
