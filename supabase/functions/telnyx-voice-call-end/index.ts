@@ -22,7 +22,8 @@ import {
   encodeHandoffClientState,
   type HandoffContext,
   parseHandoffClientState,
-  planHandoffAdvance
+  planHandoffAdvance,
+  shouldSendPerStepMiss
 } from "../_shared/voice_handoff.ts";
 import { attachAiStream, resolveBridgeTarget } from "../_shared/voice_ai_attach.ts";
 import { reserveVoiceBudget } from "../_shared/voice_reserve.ts";
@@ -81,11 +82,13 @@ import {
   buildRecipientMessage,
   decideWtHangup,
   formatBusinessTime,
+  HANDOFF_AMD_YANK_WINDOW_MS,
   labelFor,
   MISSED_CALLBACK_MESSAGE,
   MISSED_CALLBACK_WAIT_MS,
   normE164,
   parseWtClientState,
+  planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
   shouldSendDelayedSuccess,
@@ -813,15 +816,19 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
     }
     // This human step rang out (we're advancing to the next one) → notify the
     // recipient (and owner) that they missed the transfer. Per-step dedup key so
-    // each ringed-out step is texted exactly once.
-    await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
-      businessId: sess.business_id,
-      callerE164: sess.from_e164 ?? "",
-      recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
-      outcome: "failed",
-      dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
-      starFrame: ctx.star_alerts === true
-    });
+    // each ringed-out step is texted exactly once. Skipped on a missed_callback
+    // ladder: its terminal broadcast texts every target once, and a per-step
+    // notice on top of it would double-text the ladder for one missed call.
+    if (shouldSendPerStepMiss(ctx)) {
+      await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
+        businessId: sess.business_id,
+        callerE164: sess.from_e164 ?? "",
+        recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
+        outcome: "failed",
+        dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
+        starFrame: ctx.star_alerts === true
+      });
+    }
     // The claim already advanced current_step, so a thrown network error (not
     // just a non-OK status) would otherwise strand the caller: retried hangups
     // hit handoff_stale_step and nothing rings the next target. Wrap the Telnyx
@@ -944,10 +951,24 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
   // No more steps and no AI takeover: the final human step rang out. A
   // voice_transfer ladder with the missed callback armed (the default) tells
   // the caller we will call them right back, then texts EVERY ladder target
-  // the transfer was missed; a ring chain or an opted-out ladder keeps the
-  // old behavior (per-step failed notice for the final step, then hang up).
-  // Per-step failed notices sent during advancement are unaffected either way.
+  // the transfer was missed, plus the owner when they are not a target; a
+  // ring chain or an opted-out ladder keeps the old behavior (per-step failed
+  // notice for the final step, then hang up). Per-step failed notices during
+  // advancement are skipped on a missed_callback ladder (the terminal
+  // broadcast is the only text); ring chains keep them.
   if (ctx.missed_callback === true) {
+    // Claim the terminal step FIRST: a redelivered or concurrent hangup
+    // webhook arriving while we speak would otherwise speak the callback a
+    // second time. Only the winner of the claim speaks, waits, texts, and
+    // hangs up; the loser bails out here.
+    if (!(await claimStep(deps, aLeg, failedStep, { status: "done" }))) {
+      return jsonOk("handoff_already_advanced");
+    }
+    // The caller asked to be called back, so tell them we will, wait for the
+    // message to finish, then text every ladder target the same missed text.
+    // Keep the callback text exactly as written: it is the promise the
+    // caller hears. A speak failure is non-fatal: an A leg that already hung
+    // up must still get the texts.
     try {
       const sp = await telnyxSpeak(apiKey, aLeg, MISSED_CALLBACK_MESSAGE);
       if (!sp.ok) {
@@ -963,33 +984,60 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
       .eq("id", sess.business_id)
       .maybeSingle();
     const timeZone = (biz as { timezone?: string } | null)?.timezone ?? "UTC";
-    const callerLabel = labelFor("", sess.from_e164 ?? "");
+    // Resolve the caller name the same way the warm-transfer notifier does,
+    // so the text reads "Missed live transfer for Partner Line +15550100050
+    // at 6:42 PM MST" instead of the bare number.
+    const callerName = await wtLookupName(deps.supabase, "contacts", {
+      business_id: sess.business_id,
+      customer_e164: sess.from_e164 ?? ""
+    }, "display_name");
+    const callerLabel = labelFor(callerName, sess.from_e164 ?? "");
     const timeLabel = formatBusinessTime(new Date(), timeZone);
-    const steps = ctx.steps ?? [];
-    for (let i = 0; i < steps.length; i++) {
-      const toE164 = steps[i]?.to_e164 ?? "";
-      if (!toE164) continue;
+    const missedText = buildMissedTransferMessage(callerLabel, timeLabel);
+    // The tenant owner gets one copy of the same text when they are not
+    // already a ladder target (the per-step failed notice that used to carry
+    // the owner copy is skipped on missed_callback ladders).
+    let ownerE164 = "";
+    try {
+      const { data: settings } = await deps.supabase
+        .from("business_telnyx_settings")
+        .select("forward_to_e164")
+        .eq("business_id", sess.business_id)
+        .maybeSingle();
+      ownerE164 = normE164((settings as { forward_to_e164?: string | null } | null)?.forward_to_e164);
+    } catch (err) {
+      console.error("handoff: missed callback owner settings load failed", err);
+    }
+    for (const recipient of planMissedCallbackTexts({
+      steps: ctx.steps ?? [],
+      ownerE164,
+      aLeg
+    })) {
       await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
         businessId: sess.business_id,
         callerE164: sess.from_e164 ?? "",
-        recipientE164: toE164,
+        recipientE164: recipient.toE164,
         outcome: "failed",
-        dedupeKey: `hl:missed:${aLeg}:${i}`,
+        dedupeKey: recipient.dedupeKey,
         starFrame: ctx.star_alerts === true,
-        recipientTextOverride: buildMissedTransferMessage(callerLabel, timeLabel),
+        recipientTextOverride: missedText,
         skipOwnerCopy: true
       });
     }
-  } else {
-    await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
-      businessId: sess.business_id,
-      callerE164: sess.from_e164 ?? "",
-      recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
-      outcome: "failed",
-      dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
-      starFrame: ctx.star_alerts === true
-    });
+    // The claim is already won, so the hangup is unconditional: a redelivered
+    // hangup webhook is a no-op (the session is done) and cannot advance the
+    // chain again.
+    await telnyxHangupCall(apiKey, aLeg);
+    return jsonOk("handoff_exhausted");
   }
+  await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
+    businessId: sess.business_id,
+    callerE164: sess.from_e164 ?? "",
+    recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
+    outcome: "failed",
+    dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
+    starFrame: ctx.star_alerts === true
+  });
   if (await claimStep(deps, aLeg, failedStep, { status: "done" })) {
     await telnyxHangupCall(apiKey, aLeg);
   }
@@ -1279,15 +1327,6 @@ async function handleReachAmd(
 }
 
 /**
- * Window inside which a machine verdict may yank a freshly BRIDGED handoff
- * transfer leg. The verdict fires seconds after a voicemail answers, so a
- * fresh bridge into a machine is un-stickable; past this window the far end
- * is far more likely a live human whose call must not be cut (a late or
- * redelivered verdict yanking a real conversation is the worse failure).
- */
-const HANDOFF_AMD_YANK_WINDOW_MS = 15_000;
-
-/**
  * AMD verdict for a warm-handoff transfer leg.
  *
  * A transfer auto-bridges the caller to whoever answers, and a step target
@@ -1300,10 +1339,11 @@ const HANDOFF_AMD_YANK_WINDOW_MS = 15_000;
  *               up; the existing no-answer hangup path advances the chain.
  *   bridged  -> flip the session back to ringing (conditionally) and hang the
  *               B leg up, so the same hangup path advances the chain. Guarded
- *               by bridged_at freshness; a missing or old stamp fails safe to
- *               leaving the call alone. The "teammate connected" SMS already
- *               sent at bridge time cannot be recalled; the failed/next-step
- *               notifications that follow tell the true story.
+ *               by bridged_at freshness (HANDOFF_AMD_YANK_WINDOW_MS, shared
+ *               with the delayed "success" text); a missing or old stamp fails
+ *               safe to leaving the call alone. The "teammate connected" SMS
+ *               already sent at bridge time cannot be recalled; the failed/
+ *               next-step notifications that follow tell the true story.
  */
 async function handleHandoffAmd(
   supabase: SupabaseClient,
@@ -1408,7 +1448,9 @@ async function handleHandoffAmd(
  *   - send the FAILURE notice now, claiming the leg's dedup key, so the
  *     delayed success send (and the hangup success send) both find it taken
  *     and stay silent;
- *   - hang the B leg up, so the caller is not left listening to a greeting.
+ *   - hang the B leg up, so the caller is not left listening to a greeting,
+ *     UNLESS it is a voice-bridge receptionist leg (kind "bridge"): that leg
+ *     stays up so the caller can leave the owner a voicemail.
  * A human or unknown verdict leaves the leg alone (a maybe-person is never
  * cut off), and the delayed success fires on its own schedule. There is no
  * next target on a blind transfer: the ladder lives on the handoff chain,
@@ -1418,7 +1460,7 @@ async function handleWtAmd(
   supabase: SupabaseClient,
   eventType: string,
   payload: Record<string, unknown>,
-  wt: { businessId: string; callerE164: string; recipientE164: string },
+  wt: WtClientState,
   bLegCallControlId: string
 ): Promise<Response> {
   const verdict = classifyWtAmdEvent(eventType, payload["result"]);
@@ -1441,8 +1483,15 @@ async function handleWtAmd(
     outcome: "failed",
     dedupeKey: wtMachineDedupeKey(bLegCallControlId)
   });
-  await telnyxHangupCall(Deno.env.get("TELNYX_API_KEY") ?? "", bLegCallControlId);
-  return jsonOk("amd_wt_machine");
+  // A voice-bridge receptionist leg stays up on a machine verdict: the
+  // failure is recorded (the notice above) but the caller can still leave
+  // the owner a voicemail. Every other blind-transfer leg is hung up so the
+  // caller is not left listening to a greeting.
+  if (wt.kind !== "bridge") {
+    await telnyxHangupCall(Deno.env.get("TELNYX_API_KEY") ?? "", bLegCallControlId);
+    return jsonOk("amd_wt_machine");
+  }
+  return jsonOk("amd_wt_machine_bridge");
 }
 
 /**
