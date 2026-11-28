@@ -1086,4 +1086,78 @@ describe("listUnresolvedPurchasesAtSize", () => {
       { businessId: "biz-other", purchaseStartedAtMs: Date.parse("2026-11-27T12:05:00Z") }
     ]);
   });
+
+  it("returns [] when the logs read returns no rows", async () => {
+    // PostgREST returns data null (not []) when nothing matches: the
+    // nullish fallback must hold, not crash on iterating null.
+    mockDb(null as unknown as unknown[], []);
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([]);
+  });
+
+  it("excludes a row whose payload carries no phase", async () => {
+    // A row with no phase string is not a purchase lifecycle row: the
+    // phase falls back to "" and the window filter drops it.
+    mockDb(
+      [
+        {
+          business_id: "biz-other",
+          log_payload: {},
+          created_at: "2026-11-27T12:05:00Z"
+        }
+      ],
+      [{ id: "biz-other", tier: "starter", vps_size: null }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([]);
+  });
+
+  it("excludes a row with no purchaseStartedAt and no usable created_at", async () => {
+    // Neither timestamp parses, so startedAtMs is NaN and the finite
+    // check drops the row instead of counting a purchase it cannot date.
+    mockDb(
+      [
+        {
+          business_id: "biz-other",
+          log_payload: { phase: "purchase_pending" },
+          created_at: 123
+        }
+      ],
+      [{ id: "biz-other", tier: "starter", vps_size: null }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([]);
+  });
+
+  it("includes the business when the businesses read returns no rows", async () => {
+    // PostgREST returns data null (not []) when nothing matches: the
+    // nullish fallback must hold, and with no size row the business
+    // counts (fail closed) instead of being silently dropped.
+    mockDb(
+      [pendingRow("biz-other", "2026-11-27T12:05:00Z")],
+      null as unknown as unknown[]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([
+      { businessId: "biz-other", purchaseStartedAtMs: Date.parse("2026-11-27T12:05:00Z") }
+    ]);
+  });
+
+  it("skips a business row whose id is not a string (fail closed)", async () => {
+    // A malformed businesses row cannot be mapped to a size, so its
+    // business counts (fail closed) instead of being silently dropped.
+    mockDb(
+      [pendingRow("biz-other", "2026-11-27T12:05:00Z")],
+      [{ id: 42, tier: "starter", vps_size: null }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([
+      { businessId: "biz-other", purchaseStartedAtMs: Date.parse("2026-11-27T12:05:00Z") }
+    ]);
+  });
+
+  it("excludes a business whose pinned size differs", async () => {
+    // vps_size is a string pin: starter pinned to kvm2 resolves to kvm2,
+    // not this window's kvm1, so the business is not unresolved at kvm1.
+    mockDb(
+      [pendingRow("biz-other", "2026-11-27T12:05:00Z")],
+      [{ id: "biz-other", tier: "starter", vps_size: "kvm2" }]
+    );
+    await expect(listUnresolvedPurchasesAtSize(WINDOW)).resolves.toEqual([]);
+  });
 });

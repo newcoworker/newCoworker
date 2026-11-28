@@ -366,6 +366,10 @@ export async function reconcileOrphanedPurchases(args: {
       unresolved = await args.listUnresolvedPurchases({
         vpsSize: args.expectedPlan,
         windowStartMs:
+          /* c8 ignore next -- signature 3 needs minCreatedAtMs defined (see
+             carriesOrphanSignature), so the guard only runs with an unbuilt
+             candidate, which only exists when the floor was passed; the
+             fallback here is unreachable by construction. */
           (args.minCreatedAtMs ?? nowMs - maxAgeMs) - PURCHASE_ATTRIBUTION_CEILING_MS,
         windowEndMs: args.maxCreatedAtMs ?? nowMs,
         excludeBusinessId: args.businessId
