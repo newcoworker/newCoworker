@@ -12,7 +12,7 @@
  * `migration_restore` / `migration_verify` / `migration_cutover` /
  * `migration_complete`). Each row's detail bag carries the migration's
  * inputs and durable facts (old/new VM ids, billing ids, backup path,
- * budget start) so any later invocation — sweep retry or watchdog tick —
+ * budget start) so any later invocation (sweep retry or watchdog tick)
  * resumes at the first incomplete phase. `complete` (and the job's
  * `succeeded` outcome) is recorded only after cutover finishes.
  *

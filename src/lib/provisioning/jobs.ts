@@ -26,7 +26,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
-import type { LatestProvisioningStatus } from "@/lib/provisioning/progress";
+
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -598,11 +598,13 @@ export async function retryStalledProvisioningJob(
           attempts: job.attempts
         });
       } catch (err) {
+
         // A yield from the resume is not a failure: no purchase was
         // attempted, so the job stays running for a later tick with no
         // failed mark and no ops alert, the same as a yield from the
         // full orchestrate path below.
         if (isHostingerPurchaseLockYieldError(err)) {
+
           return withExhausted({
             kind: "retry_yielded",
             businessId: job.business_id,

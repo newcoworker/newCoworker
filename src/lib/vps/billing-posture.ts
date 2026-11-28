@@ -100,7 +100,7 @@ export type BillingPostureFinding = {
     | "pool_box_auto_renew_on"
     /**
      * KYP, Nov 27 2026: one live tenant with TWO auto-renewing Hostinger
-     * subscriptions — the live box (correct) and a pooled old box whose
+     * subscriptions: the live box (correct) and a pooled old box whose
      * renewal was never disabled at cutover. Keyed off a pooled inventory
      * row whose note names the business; the detail names both subscription
      * ids so ops disables the pooled one and never touches the live one.
