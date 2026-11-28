@@ -240,6 +240,49 @@ describe("adoptVpsForBusiness", () => {
     expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
+  it("an inherited key row never unlocks the fresh-purchase skip, even when this attempt ran /setup", async () => {
+    // Round 2 gap 2: nothing pinned the mintedThisAttempt half. The
+    // round-1 repro's box was already running, so ranSetupThisAttempt
+    // alone blocked the skip there. This test puts the inherited key on
+    // the real path: the box is initial, so this attempt runs /setup, and
+    // the probe passes, but the key row belongs to a previous tenant
+    // (reassigned to the new business), so mintedThisAttempt is false and
+    // the wipe must still run. Mutation-verified pin (not fail-first):
+    // dropping mintedThisAttempt from freshPurchaseVerified makes this
+    // test fail.
+    const prevTenantRow = { ...keyRow, business_id: "biz-previous" };
+    const reassignedRow = { ...keyRow, business_id: "biz-new" };
+    const client = makeClient({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce(runningVm)
+        .mockResolvedValueOnce({ state: "recreating", ipv4: [] })
+        .mockResolvedValue(runningVm)
+    });
+    const deps = makeDeps(client, {
+      db: {
+        insertVpsSshKey: vi.fn(),
+        getActiveVpsSshKey: vi.fn().mockResolvedValue(prevTenantRow),
+        reassignVpsSshKeyBusiness: vi.fn().mockResolvedValue(reassignedRow)
+      }
+    });
+    await adoptVpsForBusiness(
+      {
+        businessId: "biz-new",
+        tier: "standard",
+        virtualMachineId: 1800985,
+        freshPurchase: true
+      },
+      deps
+    );
+    expect(client.setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(deps.db!.insertVpsSshKey).not.toHaveBeenCalled();
+    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
+  });
+
   it("clears a stale host-key pin on the reused row after recreate (re-image = new host keys)", async () => {
     const pinnedRow = { ...keyRow, business_id: "biz-previous", host_key_fingerprint: "SHA256:stale" };
     const reassignedRow = { ...pinnedRow, business_id: "biz-new" };
