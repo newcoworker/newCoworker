@@ -1143,6 +1143,87 @@ describe("reconcileOrphanedPurchases concurrent-purchase guard (round 1)", () =>
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("throws when the guard trips and a ceiling was passed (window end)", async () => {
+    // Same race as the first guard test, with maxCreatedAtMs supplied:
+    // the guard window ends at the ceiling, not at now. Covers the
+    // defined side of the windowEndMs fallback.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const disableAutoRenew = vi.fn().mockResolvedValue(undefined);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      maxCreatedAtMs: NOW,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-ours" }),
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      listInventory: vi.fn().mockResolvedValue([{ vm_id: 2206540 }]),
+      release,
+      disableAutoRenew,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([
+        { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+      ])
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(/unresolved purchase/);
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+  });
+
+  it("does not apply the guard (or signature 3) with no floor passed", async () => {
+    // Signature 3 needs both the plan and the order-start floor: without
+    // minCreatedAtMs there is no way to tell this order's unbuilt box from
+    // another business's, so the unbuilt box is not a candidate at all,
+    // the guard has nothing to trip on, and nothing pools. Pin: the
+    // windowStartMs fallback in the guard is unreachable by construction
+    // (see the c8 ignore there), not merely untested.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const disableAutoRenew = vi.fn().mockResolvedValue(undefined);
+    const listUnresolvedPurchases = vi.fn().mockResolvedValue([
+      { businessId: "biz-other", purchaseStartedAtMs: NOW - 60 * 1000 }
+    ]);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 2206540, subscription_id: "hsub-ours" }),
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      listInventory: vi.fn().mockResolvedValue([{ vm_id: 2206540 }]),
+      release,
+      disableAutoRenew,
+      listUnresolvedPurchases
+    });
+    expect(await reconcileOrphanedPurchases(args)).toEqual([]);
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+    expect(listUnresolvedPurchases).not.toHaveBeenCalled();
+  });
+
+  it("stringifies a non-Error guard rejection instead of crashing", async () => {
+    // The guard read can reject with a non-Error (a PostgREST client
+    // throwing a string, a timeout sentinel): the throw must still carry
+    // the rejection text, not crash on .message.
+    const release = vi.fn().mockResolvedValue("pooled" as const);
+    const disableAutoRenew = vi.fn().mockResolvedValue(undefined);
+    const args = makeGuardArgs({
+      hostnameOnly: true,
+      expectedPlan: "kvm2",
+      minCreatedAtMs: NOW - 10 * 60 * 1000,
+      listVirtualMachines: vi.fn().mockResolvedValue([
+        vm({ id: 3000001, subscription_id: "hsub-foreign" })
+      ]),
+      release,
+      disableAutoRenew,
+      listUnresolvedPurchases: vi.fn().mockRejectedValue("guard read down")
+    });
+    await expect(reconcileOrphanedPurchases(args)).rejects.toThrow(
+      /guard read failed.*guard read down/
+    );
+    expect(release).not.toHaveBeenCalled();
+    expect(disableAutoRenew).not.toHaveBeenCalled();
+  });
+
   it("skips the guard when hostnameOnly has no expected plan to scope it", async () => {
     // The guard read is scoped by hardware size; without expectedPlan
     // there is no size to scope it by, so the guard stays off and a

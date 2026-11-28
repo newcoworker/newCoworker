@@ -1462,6 +1462,9 @@ async function waitForPendingOrderVm(args: {
           // actually appears in (17-46s after the POST on all 11 buys;
           // 10 min ceiling).
           if (hasOrderSubscriptionId) return matchesOrderSubscription(vm);
+          /* c8 ignore next -- fresh() above already proved created_at parses
+             (it returns false on an unparseable date), so the ?? "" fallback
+             here is unreachable; it exists only to satisfy the optional type. */
           const createdAtMs = Date.parse(vm.created_at ?? "");
           return (
             Number.isFinite(createdAtMs) &&
