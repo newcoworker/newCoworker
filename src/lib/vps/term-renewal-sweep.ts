@@ -1556,8 +1556,21 @@ async function migrateTenantToFreshBoxBody(
     }
 
     // A box bought on an earlier tick is still building. Adopt that exact
-    // box; the purchase must never run twice for one migration.
-    const adoptTarget = state.waitingVmId ?? adoptVmId;
+    // box; the purchase must never run twice for one migration. The same
+    // applies to the box the business row already points at: acquireVps
+    // repoints it as soon as the box is bought, so a kill between the
+    // purchase and the first deploy row leaves the business row naming a
+    // box this migration bought. Adopt it instead of buying again; the
+    // business row only differs from the persisted old box on a resume,
+    // never on a fresh start (there the old box IS the business row).
+    const businessRowVmId =
+      state.newVmId == null &&
+      oldVmId !== null &&
+      liveOldVmId !== null &&
+      liveOldVmId !== oldVmId
+        ? liveOldVmId
+        : null;
+    const adoptTarget = state.waitingVmId ?? adoptVmId ?? businessRowVmId;
 
     // Where the dead attempt got to, from the orchestrator's own rows.
     // Deploy-complete means the box is already serving the stack; mid-deploy
@@ -1687,6 +1700,21 @@ async function migrateTenantToFreshBoxBody(
       }
       state = { ...state, backupPath };
     }
+
+    // Record the old-box identity BEFORE the purchase: acquireVps
+    // repoints the business at the new box as soon as it is bought, so a
+    // kill between the purchase and the first deploy row would otherwise
+    // leave no migration row naming the old box, and a resume would
+    // mistake the new box for the old one. The waiting row carries the
+    // old ids, the budget start, the migration id and the paid-through
+    // stamp; the deploy guards adopt the already-bought box from the
+    // business row on resume.
+    await recordMigrationPhase(record, {
+      businessId,
+      row: "migration_deploy_waiting",
+      state,
+      message: `deploy starting; old srv${oldVmId} recorded before purchase`
+    });
 
     let jobOut: {
       hostingerBillingSubscriptionId: string | null;

@@ -2341,7 +2341,12 @@ describe("resumeMigration", () => {
     expect(first.terminal).toBe(false);
     expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
     expect(deps.restoreBusinessData).not.toHaveBeenCalled();
-    expect(store.migrationRows.map((r) => r.phase)).toEqual(["migration_deploy"]);
+    // The deploy phase records the old-box identity before the purchase,
+    // then the deploy-complete row.
+    expect(store.migrationRows.map((r) => r.phase)).toEqual([
+      "migration_deploy_waiting",
+      "migration_deploy"
+    ]);
 
     const second = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
     expect(second.ok).toBe(true);
@@ -2396,8 +2401,13 @@ describe("resumeMigration", () => {
     expect(first.detail).toMatch(/still building/);
     expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalled();
     expect(deps.restoreBusinessData).not.toHaveBeenCalled();
-    expect(store.migrationRows.map((r) => r.phase)).toEqual(["migration_deploy_waiting"]);
-    expect(store.migrationRows[0]?.detail.waitingVmId).toBe(2206540);
+    // Two waiting rows: the old-box identity recorded before the purchase,
+    // then the still-building yield naming the bought box.
+    expect(store.migrationRows.map((r) => r.phase)).toEqual([
+      "migration_deploy_waiting",
+      "migration_deploy_waiting"
+    ]);
+    expect(store.migrationRows.at(-1)?.detail.waitingVmId).toBe(2206540);
 
     // The box is still building on the next tick: adopt refuses, still no failure.
     const stillBuilding = vi.fn(async () => {
