@@ -963,6 +963,62 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("a".repeat(201));
   });
 
+  /**
+   * Every outbound AI call summary carries an Outcome line, not just the
+   * voicemail ones: a live answer says whether the lead actually spoke.
+   * The line sits in the same position as the voicemail Outcome line
+   * (lines[1], right after the header, before the Lead lines).
+   */
+  it("states a live-answer outcome when the lead spoke", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2, callDurationSec: 87 });
+    expect(text.split("\n")[1]).toBe("Outcome: Spoke with the lead.");
+    expect(text).toContain("Outcome: Spoke with the lead.");
+  });
+
+  it("states an answered-but-silent outcome with the call duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 42 });
+    expect(text.split("\n")[1]).toBe("Outcome: Answered, nobody spoke (42 s).");
+  });
+
+  it("a voicemail outcome still wins over the live-answer inputs", () => {
+    // A call that reached a recording has no live answer, so the
+    // voicemail wording stands and no live line joins it.
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message.");
+    expect(text).not.toContain("Spoke with the lead");
+    expect(text).not.toContain("nobody spoke");
+  });
+
+  it("an inbound live call renders no Outcome line even with caller turns", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("an outbound live call without caller-turn and duration inputs renders no Outcome line", () => {
+    // Older callers predate these inputs: the summary keeps its old shape.
+    const text = composeIntakeLeadSms(base);
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing duration alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing caller-turn count alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callDurationSec: 42 });
+    expect(text).not.toContain("Outcome:");
+  });
+
   it("a number-only lead still renders when there is no CRM row", () => {
     const text = composeIntakeLeadSms({ ...base, leadE164: "+16025550100" });
     expect(text).toContain("Lead: +16025550100");
