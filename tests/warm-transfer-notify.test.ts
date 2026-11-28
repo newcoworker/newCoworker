@@ -11,6 +11,7 @@ import {
   MISSED_CALLBACK_WAIT_MS,
   parseWtClientState,
   recipientIsOwner,
+  shouldNotifyOwner,
   shouldSendDelayedSuccess,
   WT_SUCCESS_DELAY_MS,
   wtMachineDedupeKey

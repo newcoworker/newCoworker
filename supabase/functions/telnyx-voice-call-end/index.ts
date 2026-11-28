@@ -941,17 +941,55 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
     }
   }
 
-  // No more steps and no AI takeover: the final human step rang out → notify
-  // that recipient (and owner) of the miss (per-step dedup key; ctx.to_e164 is
-  // the business DID, not a person), then hang up cleanly.
-  await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
-    businessId: sess.business_id,
-    callerE164: sess.from_e164 ?? "",
-    recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
-    outcome: "failed",
-    dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
-    starFrame: ctx.star_alerts === true
-  });
+  // No more steps and no AI takeover: the final human step rang out. A
+  // voice_transfer ladder with the missed callback armed (the default) tells
+  // the caller we will call them right back, then texts EVERY ladder target
+  // the transfer was missed; a ring chain or an opted-out ladder keeps the
+  // old behavior (per-step failed notice for the final step, then hang up).
+  // Per-step failed notices sent during advancement are unaffected either way.
+  if (ctx.missed_callback === true) {
+    try {
+      const sp = await telnyxSpeak(apiKey, aLeg, MISSED_CALLBACK_MESSAGE);
+      if (!sp.ok) {
+        console.error("handoff: missed callback speak failed", sp.status, (await sp.text()).slice(0, 300));
+      }
+    } catch (err) {
+      console.error("handoff: missed callback speak threw", err);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, MISSED_CALLBACK_WAIT_MS));
+    const { data: biz } = await deps.supabase
+      .from("businesses")
+      .select("timezone")
+      .eq("id", sess.business_id)
+      .maybeSingle();
+    const timeZone = (biz as { timezone?: string } | null)?.timezone ?? "UTC";
+    const callerLabel = labelFor("", sess.from_e164 ?? "");
+    const timeLabel = formatBusinessTime(new Date(), timeZone);
+    const steps = ctx.steps ?? [];
+    for (let i = 0; i < steps.length; i++) {
+      const toE164 = steps[i]?.to_e164 ?? "";
+      if (!toE164) continue;
+      await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
+        businessId: sess.business_id,
+        callerE164: sess.from_e164 ?? "",
+        recipientE164: toE164,
+        outcome: "failed",
+        dedupeKey: `hl:missed:${aLeg}:${i}`,
+        starFrame: ctx.star_alerts === true,
+        recipientTextOverride: buildMissedTransferMessage(callerLabel, timeLabel),
+        skipOwnerCopy: true
+      });
+    }
+  } else {
+    await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
+      businessId: sess.business_id,
+      callerE164: sess.from_e164 ?? "",
+      recipientE164: ctx.steps?.[failedStep]?.to_e164 ?? "",
+      outcome: "failed",
+      dedupeKey: `hl:failed:${aLeg}:${failedStep}`,
+      starFrame: ctx.star_alerts === true
+    });
+  }
   if (await claimStep(deps, aLeg, failedStep, { status: "done" })) {
     await telnyxHangupCall(apiKey, aLeg);
   }
@@ -2396,6 +2434,15 @@ async function sendWarmTransferNotifications(
      * caller-rule `wt:` notices stay exactly as they were.
      */
     starFrame?: boolean;
+    /**
+     * Replace the recipient's built message (the terminal missed-callback
+     * broadcast writes its own "Missed live transfer ... Please call back."
+     * text). The dedup row still records `outcome`, so the check constraint
+     * on voice_transfer_notifications is untouched.
+     */
+    recipientTextOverride?: string;
+    /** Skip the owner copy (the missed-callback broadcast texts targets only). */
+    skipOwnerCopy?: boolean;
   }
 ): Promise<{ sent: boolean; reason?: string }> {
   const { businessId, callerE164, recipientE164, outcome, dedupeKey } = args;
@@ -2476,7 +2523,7 @@ async function sendWarmTransferNotifications(
     messagingProfileId,
     fromE164: from,
     toE164: recipientE164,
-    text: frame(buildRecipientMessage(outcome, callerLabel))
+    text: frame(args.recipientTextOverride ?? buildRecipientMessage(outcome, callerLabel))
   });
   if (!recip.ok) {
     if (recip.reason === "send_failed" || recip.reason === "reserve_error") {
@@ -2492,7 +2539,7 @@ async function sendWarmTransferNotifications(
     return { sent: false, reason: "monthly_sms_limit" };
   }
 
-  if (shouldNotifyOwner(recipientE164, ownerE164)) {
+  if (!args.skipOwnerCopy && shouldNotifyOwner(recipientE164, ownerE164)) {
     // Owner copy is secondary: a failure here is logged but does NOT roll back
     // the claim (the recipient was already texted, and a retry would double-text
     // them). At-most-once for the recipient wins over the owner copy.
