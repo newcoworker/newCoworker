@@ -24,24 +24,26 @@ export type WtClientState = {
   callerE164: string;
   /** Transfer target's E.164. */
   recipientE164: string;
-  // Present only for AI receptionist transfer_to_owner legs built by the
-  // voice bridge. A machine verdict on a bridge leg records the failure but
-  // leaves the leg up so the caller can leave the owner a voicemail; every
-  // other leg is hung up. Omitted for ladder, ring_handoff, and Clever cue
-  // legs, which the edge builds without a kind.
-  kind?: "bridge";
+  // Present only for AI receptionist transfer legs. A machine verdict on a
+  // bridge leg (voice-bridge transfer_to_owner) or a caller_rule leg
+  // (caller-rule transfer from the inbound edge) records the failure but
+  // leaves the leg up so the caller can leave a voicemail; every other leg
+  // is hung up. Omitted for ladder, ring_handoff, and Clever cue legs,
+  // which the edge builds without a kind.
+  kind?: "bridge" | "caller_rule";
 };
 
 /**
  * Plain-text client_state we attach to a warm-transfer leg:
  * `wt:<businessId>:<callerE164>:<recipientE164>` (plus `:bridge` for a voice
- * bridge receptionist leg). Telnyx requires client_state to be base64; the
- * transfer helpers base64-encode it, so this returns plain text (mirrors
+ * bridge receptionist leg, `:caller_rule` for a caller-rule transfer leg).
+ * Telnyx requires client_state to be base64; the transfer helpers
+ * base64-encode it, so this returns plain text (mirrors
  * `encodeHandoffClientState`).
  */
 export function encodeWtClientState(state: WtClientState): string {
   const base = `${WT_CS_PREFIX}:${state.businessId}:${state.callerE164}:${state.recipientE164}`;
-  return state.kind === "bridge" ? `${base}:bridge` : base;
+  return state.kind ? `${base}:${state.kind}` : base;
 }
 
 /**
@@ -66,12 +68,12 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
   if (parts.length !== 4 && parts.length !== 5) return null;
   const [, businessId, callerE164, recipientE164] = parts;
   if (!businessId || !recipientE164) return null;
-  if (parts.length === 5 && parts[4] !== "bridge") return null;
+  if (parts.length === 5 && parts[4] !== "bridge" && parts[4] !== "caller_rule") return null;
   return {
     businessId,
     callerE164,
     recipientE164,
-    kind: parts.length === 5 ? "bridge" : undefined
+    kind: parts.length === 5 ? (parts[4] as "bridge" | "caller_rule") : undefined
   };
 }
 
@@ -224,6 +226,28 @@ export function planMissedCallbackTexts(args: {
     plan.push({ toE164: owner, dedupeKey: `hl:missed:${args.aLeg}:owner` });
   }
   return plan;
+}
+
+// The mid-ladder missed-callback plan: when the caller hangs up while a
+// missed_callback ladder is still in progress, the terminal missed text goes
+// to the rungs reached so far (steps 0..currentStep) plus the owner, deduped,
+// exactly as a full ring-out would have texted them. Rungs past the current
+// step never rang, so they get no text. Slicing first, then delegating to
+// planMissedCallbackTexts, keeps the step indices (and therefore the dedup
+// keys) identical to the full ring-out plan, so a hangup text and a terminal
+// broadcast for the same step can never both go out: the claim admits only
+// one, and the dedup key is the same either way.
+export function planMidLadderMissedTexts(args: {
+  steps: Array<{ to_e164: string }>;
+  currentStep: number;
+  ownerE164?: string | null;
+  aLeg: string;
+}): MissedCallbackText[] {
+  return planMissedCallbackTexts({
+    steps: args.steps.slice(0, args.currentStep + 1),
+    ownerE164: args.ownerE164,
+    aLeg: args.aLeg
+  });
 }
 
 /**
