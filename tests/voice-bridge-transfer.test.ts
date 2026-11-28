@@ -84,7 +84,7 @@ describe("bridge transfer call sites: Telnyx default timeout + AMD", () => {
     const sites = [...src.matchAll(/telnyxTransferCall\(telnyxApiKey, callControlId, \{/g)];
     expect(sites.length).toBe(2);
     for (const m of sites) {
-      const block = src.slice(m.index!, m.index! + 500);
+      const block = src.slice(m.index!, m.index! + 600);
       expect(block).not.toContain("timeoutSecs:");
     }
   });
@@ -93,7 +93,7 @@ describe("bridge transfer call sites: Telnyx default timeout + AMD", () => {
     const sites = [...src.matchAll(/telnyxTransferCall\(telnyxApiKey, callControlId, \{/g)];
     expect(sites.length).toBe(2);
     for (const m of sites) {
-      const block = src.slice(m.index!, m.index! + 500);
+      const block = src.slice(m.index!, m.index! + 600);
       expect(block).toContain('answeringMachineDetection: "premium"');
       expect(block).toContain(":bridge`");
     }

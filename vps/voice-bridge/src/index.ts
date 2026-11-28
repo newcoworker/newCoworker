@@ -1969,12 +1969,12 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: forwardE164,
           fromE164: fromDid,
-          // Ring timeout + premium AMD: without them a carrier voicemail
-          // pickup bridges the caller into the greeting and reads as a
-          // human answer on the call-end webhook.
-          timeoutSecs: 20,
+          // No ring cap: the Telnyx default applies, so the caller can still
+          // leave the owner a voicemail. Premium AMD lets the edge record a
+          // machine verdict; the :bridge marker tells it to leave the leg up
+          // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}`
+          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge`
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
@@ -2051,12 +2051,12 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: flowTransfer.toE164,
           fromE164: fromDid,
-          // Ring timeout + premium AMD: without them a carrier voicemail
-          // pickup bridges the caller into the greeting and reads as a
-          // human answer on the call-end webhook.
-          timeoutSecs: 20,
+          // No ring cap: the Telnyx default applies, so the caller can still
+          // leave the owner a voicemail. Premium AMD lets the edge record a
+          // machine verdict; the :bridge marker tells it to leave the leg up
+          // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}`
+          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge`
         });
         if (!result.ok) {
           console.error(
