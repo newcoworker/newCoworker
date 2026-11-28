@@ -967,11 +967,281 @@ function replaceCoarseAddressLine(body: string, street: string): string {
 }
 
 /**
+ * The captured fields as rendered lines, in body order: the standard five
+ * first, then any custom capture fields. Shared by the body and the digest
+ * so the two can never disagree about what was captured. An address that
+ * only says the street is unknown ("the area") renders nothing.
+ */
+function renderedCapturedFieldLines(lead: CapturedLead): string[] {
+  const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
+  const rendered = new Set<string>();
+  const out: string[] = [];
+  for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
+    const v = lead[key];
+    if (typeof v === "string" && v.trim()) {
+      if (isAddressKey(key) && isPlaceholderAddress(v)) {
+        rendered.add(key);
+        continue;
+      }
+      out.push(`${fieldLabel(key)}: ${v.trim()}`);
+      rendered.add(key);
+    }
+  }
+  for (const [key, v] of Object.entries(lead)) {
+    if (rendered.has(key)) continue;
+    if (typeof v !== "string" || !v.trim()) continue;
+    if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
+    out.push(`${fieldLabel(key)}: ${v.trim()}`);
+  }
+  return out;
+}
+
+/** One transcript turn: the speaker, its raw lines, and its joined text. */
+type IntakeTranscriptTurn = {
+  who: "AI" | "Client";
+  /** Raw lines, speaker prefix included on the first line. */
+  lines: string[];
+  /** Content with the speaker prefix stripped and lines joined with a space. */
+  text: string;
+};
+
+/** A transcript turn, or the "..." line marking turns the trim dropped. */
+type IntakeTranscriptBlock =
+  | { kind: "turn"; turn: IntakeTranscriptTurn }
+  | { kind: "marker" };
+
+/** A dropped stretch of transcript turns, rendered as one ASCII ellipsis line. */
+const TRANSCRIPT_TRIM_MARKER = "...";
+
+const TRANSCRIPT_TURN_PREFIX = /^(AI|Client):\s?/;
+
+/**
+ * Split transcript lines into turns and trim markers. A line starting with
+ * "AI: " or "Client: " opens a turn; any other line continues the current
+ * one (a turn can span lines); a lone "..." line is a marker left by the
+ * trim. A leading line with no prefix opens a Client turn: the composer
+ * always prefixes its turns, so this only fires on a hand-built transcript,
+ * and a stray line is the caller's side more often than the AI's.
+ */
+function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscriptBlock[] {
+  const blocks: IntakeTranscriptBlock[] = [];
+  let current: IntakeTranscriptTurn | null = null;
+  const flush = (): void => {
+    if (current) blocks.push({ kind: "turn", turn: current });
+    current = null;
+  };
+  for (const line of lines) {
+    if (line === TRANSCRIPT_TRIM_MARKER) {
+      flush();
+      blocks.push({ kind: "marker" });
+      continue;
+    }
+    const match = TRANSCRIPT_TURN_PREFIX.exec(line);
+    if (match) {
+      flush();
+      current = {
+        who: match[1] === "AI" ? "AI" : "Client",
+        lines: [line],
+        text: line.slice(match[0].length).trim()
+      };
+    } else if (current) {
+      current.lines.push(line);
+      const extra = line.trim();
+      if (extra) current.text = current.text ? `${current.text} ${extra}` : extra;
+    } else if (line.trim()) {
+      current = { who: "Client", lines: [line], text: line.trim() };
+    }
+  }
+  flush();
+  return blocks;
+}
+
+/** Words in a turn, for the pleasantry test. Empty text counts zero. */
+function intakeWordCount(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+/**
+ * The turns worth repeating, same rule as pickCallerHighlights in
+ * supabase/functions/_shared/ai_flows/contact_said.ts (the bridge cannot
+ * import that module): drop two-word pleasantries when the call contains
+ * anything longer, keep the LAST turns, because a lead states what they
+ * want at the end of a call. When every turn is short, nothing is dropped.
+ */
+function lastSubstantiveTurns(values: readonly string[], maxTurns: number): string[] {
+  const cleaned = values.map((v) => v.trim()).filter((v) => v.length > 0);
+  if (cleaned.length === 0) return [];
+  const substantive = cleaned.filter((v) => intakeWordCount(v) > 2);
+  const pool = substantive.length > 0 ? substantive : cleaned;
+  return pool.slice(-maxTurns);
+}
+
+/** Collapse whitespace and cut to `max`, marking the cut with ASCII dots. */
+function clipDigestText(text: string, max: number): string {
+  const trimmed = text.trim().replace(/\s+/g, " ");
+  if (trimmed.length <= max) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, max - 3)).trimEnd()}...`;
+}
+
+/** Caller turns kept in the digest. The ask lands at the end of the call. */
+const DIGEST_WANTS_MAX_TURNS = 3;
+/** Caps keep the digest short enough that it never eats the transcript. */
+const DIGEST_WANTS_MAX_CHARS = 300;
+const DIGEST_NEXT_STEP_MAX_CHARS = 200;
+
+/**
+ * The "What was said" digest, built at hangup from the live turns, the run
+ * vars, and the captured fields. It never waits for the 4 to 5 minute
+ * voice_call_transcripts.summary sweep: the turns are already on the
+ * transcript, and the summary is empty exactly when a just-finished call
+ * matters most.
+ *
+ * Wording is provisional until the NCPO findings file lands: lead type,
+ * what they want (the caller's last turns), the captured answers, and the
+ * next step the AI promised (its last substantive turn). Returns null when
+ * there is nothing to digest: no caller turns, no captured fields, and no
+ * promised next step. The lead type alone never carries the block, because
+ * the header above it already prints it.
+ */
+function buildWhatWasSaidDigest(args: {
+  leadType: string;
+  transcript: string;
+  answers: readonly string[];
+}): string[] | null {
+  const blocks = parseIntakeTranscriptBlocks(args.transcript.split("\n"));
+  const turns = blocks.flatMap((block) => (block.kind === "turn" ? [block.turn] : []));
+  const callerTexts = turns.filter((t) => t.who === "Client").map((t) => t.text);
+  const aiTexts = turns.filter((t) => t.who === "AI").map((t) => t.text);
+  const wants = lastSubstantiveTurns(callerTexts, DIGEST_WANTS_MAX_TURNS).join(" ");
+  // A promise is a sentence, not a greeting: a bare "Hi" or "Thanks,
+  // goodbye" is never a next step.
+  const substantiveAi = aiTexts.filter((t) => intakeWordCount(t) > 2);
+  const nextStep = substantiveAi.length > 0 ? substantiveAi[substantiveAi.length - 1] : "";
+  // The address has its own line, with upgrade and dedup rules the digest
+  // must not second-guess: repeating it here would print two Address lines
+  // and could resurrect a coarse address the header already replaced.
+  const answers = args.answers.filter((line) => !/^address\s*:/i.test(line));
+  if (!wants && answers.length === 0 && !nextStep) return null;
+  const lines: string[] = ["What was said:"];
+  if (args.leadType && args.leadType !== "Unknown") lines.push(`Lead type: ${args.leadType}`);
+  if (wants) lines.push(`Wants: ${clipDigestText(wants, DIGEST_WANTS_MAX_CHARS)}`);
+  lines.push(...answers);
+  if (nextStep) lines.push(`Next step: ${clipDigestText(nextStep, DIGEST_NEXT_STEP_MAX_CHARS)}`);
+  return lines;
+}
+
+/** The "Lead type:" value the standard header stamped, or "" when none. */
+function leadTypeLineValue(body: string): string {
+  const match = /^Lead type:\s*(.+)$/m.exec(body);
+  return match ? match[1].trim() : "";
+}
+
+/**
+ * Drop one middle transcript turn, or null when only the anchors remain.
+ * The first AI turn and the last turn never go; the turn nearest the middle
+ * of the transcript goes first. The gap keeps one "..." line, and a turn
+ * next to an existing marker drops without adding another.
+ */
+function dropOneIntakeMiddleTurn(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  if (transcriptIdx < 0) return null;
+  const blocks = parseIntakeTranscriptBlocks(lines.slice(transcriptIdx + 1));
+  const turnIndexes = blocks
+    .map((block, i) => ({ block, i }))
+    .filter(({ block }) => block.kind === "turn")
+    .map(({ i }) => i);
+  if (turnIndexes.length <= 2) return null;
+  const firstAi = blocks.findIndex(
+    (block) => block.kind === "turn" && block.turn.who === "AI"
+  );
+  const firstAiIdx = firstAi >= 0 ? firstAi : turnIndexes[0];
+  const lastIdx = turnIndexes[turnIndexes.length - 1];
+  const droppable = turnIndexes.filter((i) => i !== firstAiIdx && i !== lastIdx);
+  if (droppable.length === 0) return null;
+  const middle = (blocks.length - 1) / 2;
+  let drop = droppable[0];
+  for (const i of droppable) {
+    if (Math.abs(i - middle) < Math.abs(drop - middle)) drop = i;
+  }
+  const before = blocks[drop - 1];
+  const after = blocks[drop + 1];
+  if (before?.kind === "marker" || after?.kind === "marker") {
+    blocks.splice(drop, 1);
+  } else {
+    blocks.splice(drop, 1, { kind: "marker" });
+  }
+  const kept = blocks.flatMap((block) =>
+    block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines
+  );
+  return [...lines.slice(0, transcriptIdx + 1), ...kept].join("\n");
+}
+
+/** Longest a transcript line may stay before its middle is elided. */
+const INTAKE_TRANSCRIPT_LINE_MAX = 160;
+
+/**
+ * Elide the middle of the longest over-long transcript line, or null when
+ * no transcript line is over the cap. Eliding the middle keeps the start
+ * and the end, which is where a closing promise and its address live.
+ */
+function elideLongestIntakeTranscriptLine(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  if (transcriptIdx < 0) return null;
+  let longest = -1;
+  let longestLen = INTAKE_TRANSCRIPT_LINE_MAX;
+  for (let i = transcriptIdx + 1; i < lines.length; i++) {
+    if (lines[i] === TRANSCRIPT_TRIM_MARKER) continue;
+    if (lines[i].length > longestLen) {
+      longest = i;
+      longestLen = lines[i].length;
+    }
+  }
+  if (longest < 0) return null;
+  const line = lines[longest];
+  const keep = INTAKE_TRANSCRIPT_LINE_MAX - TRANSCRIPT_TRIM_MARKER.length;
+  const head = Math.ceil(keep / 2);
+  lines[longest] = `${line.slice(0, head)}${TRANSCRIPT_TRIM_MARKER}${line.slice(
+    line.length - (keep - head)
+  )}`;
+  return lines.join("\n");
+}
+
+/**
+ * Trim the transcript from the middle instead of the tail, so the closing
+ * promise and address survive (Ray Gonzales, Nov 24 2026: the tail trim cut
+ * them). Middle turns go first, then the middle of the longest remaining
+ * turn line. A tail slice is the last resort, for a body with no transcript
+ * at all: the 160-char floor keeps the header, and a 160-char body is at
+ * most 3 segments even in UCS-2, so the loop always terminates with a
+ * sendable text instead of losing the whole SMS.
+ */
+function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => string): string {
+  let current = body;
+  while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+    const next = dropOneIntakeMiddleTurn(current);
+    if (next === null) break;
+    current = next;
+  }
+  while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+    const next = elideLongestIntakeTranscriptLine(current);
+    if (next === null) break;
+    current = next;
+  }
+  while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+    current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
+  }
+  return current;
+}
+
+/**
  * Build the owner-facing SMS body for a completed intake call: a short header,
  * what the platform already knew about the lead, the structured captured
- * fields, the flow's briefing, and the transcript. Truncated to `maxChars`,
- * then trimmed further until it fits Telnyx's 10-segment sendable limit
- * (the carrier rejects longer bodies outright instead of splitting them).
+ * fields, the flow's briefing, a short "What was said" digest, and the
+ * transcript. Truncated to `maxChars`, then trimmed further until it fits
+ * Telnyx's 10-segment sendable limit (the carrier rejects longer bodies
+ * outright instead of splitting them).
  *
  * Direction decides what the remote number MEANS, and the two cases are
  * opposites:
@@ -1113,28 +1383,9 @@ export function composeIntakeLeadSms(input: {
   // Render known fields first in a stable order, then any custom captured
   // fields (capture_lead honors the chain's ai_takeover.capture_fields, so the
   // SMS must surface whatever the AI stored, not just the standard five).
-  // An address that only says the street is unknown ("the area") renders
-  // nothing: the line is left out, and the referral fallback below may
-  // still supply a real street.
-  const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
-  const rendered = new Set<string>();
-  for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
-    const v = input.lead[key];
-    if (typeof v === "string" && v.trim()) {
-      if (isAddressKey(key) && isPlaceholderAddress(v)) {
-        rendered.add(key);
-        continue;
-      }
-      lines.push(`${fieldLabel(key)}: ${v.trim()}`);
-      rendered.add(key);
-    }
-  }
-  for (const [key, v] of Object.entries(input.lead)) {
-    if (rendered.has(key)) continue;
-    if (typeof v !== "string" || !v.trim()) continue;
-    if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
-    lines.push(`${fieldLabel(key)}: ${v.trim()}`);
-  }
+  // The same lines ride the digest below, so the two can never disagree.
+  const capturedLines = renderedCapturedFieldLines(input.lead);
+  lines.push(...capturedLines);
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
   // source site, buy/sell intent, price when known), which is exactly the
@@ -1167,21 +1418,42 @@ export function composeIntakeLeadSms(input: {
     const street = streetAddressInText(input.flowContextNote ?? "");
     if (street) withBriefingAddress = replaceCoarseAddressLine(withBriefingAddress, street);
   }
+  // The "What was said" digest, built at hangup from the live turns. It
+  // sits above the transcript so the owner reads the gist without opening
+  // the dashboard, and it survives the trim below, which only ever drops
+  // transcript turns. The lead type is read off the headed text, where the
+  // standard header already canonicalized it. Without a transcript the
+  // block lands at the end of the body instead.
+  let withDigest = withBriefingAddress;
+  const digest = buildWhatWasSaidDigest({
+    leadType: leadTypeLineValue(withBriefingAddress),
+    transcript: input.transcript,
+    answers: capturedLines
+  });
+  if (digest) {
+    const digestLines = withBriefingAddress.split("\n");
+    const transcriptIdx = digestLines.findIndex((line) => line === "Transcript:");
+    if (transcriptIdx >= 0) {
+      digestLines.splice(transcriptIdx, 0, ...digest, "");
+    } else {
+      digestLines.push("", ...digest);
+    }
+    withDigest = digestLines.join("\n");
+  }
   // A captured field or briefing can still hold a flow reason code. Replace
   // it before the length cap so a sliced token cannot leak through.
-  const guarded = guardOwnerFacingAlertText(withBriefingAddress);
+  const guarded = guardOwnerFacingAlertText(withDigest);
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
-  let body = guarded.length > budget ? guarded.slice(0, budget) : guarded;
-  // The transcript sits last, so trimming the tail eats it first and the
-  // header, outcome, lead, and briefing survive. The floor keeps the header
-  // line: a 160-char body is at most 3 segments even in UCS-2, so the loop
-  // always terminates with a sendable text instead of losing the whole SMS.
+  // Trim the transcript to the segment cap BEFORE the length cap: the
+  // length slice cuts the tail, so slicing first would cut the closing
+  // promise and address the middle trim exists to keep. The transcript
+  // sits last, so trimming eats it first and the header, outcome, lead,
+  // briefing, and digest survive.
   const frame = (text: string): string =>
     input.starFrame ? `${STAR_ROW}\n${text.trim()}\n${STAR_ROW}` : text;
-  while (smsSegmentCount(frame(body)) > INTAKE_SMS_MAX_SEGMENTS && body.length > 160) {
-    body = body.slice(0, Math.max(160, Math.floor(body.length * 0.9)));
-  }
+  const trimmed = trimIntakeTranscriptMiddle(guarded, frame);
+  const body = trimmed.length > budget ? trimmed.slice(0, budget) : trimmed;
   return frame(body);
 }

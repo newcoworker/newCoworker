@@ -23,6 +23,7 @@
  */
 import { inboundSmsBody } from "../telnyx_sms_compliance.ts";
 import { resolveContactNumbers } from "../contact_context.ts";
+import { normalizeIanaTimezone } from "../timezone.ts";
 
 /** How far back the lead's own words still count as context. */
 export const SAID_LOOKBACK_HOURS = 72;
@@ -82,19 +83,25 @@ export function pickCallerHighlights(turns: readonly string[], maxTurns: number)
 }
 
 /** "Aug 7" in the business's eyes; day precision is enough for a teammate. */
-function shortDate(iso: string): string {
+function shortDate(iso: string, timeZone?: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return "";
+  // A 7 PM MST call is the next day in UTC, so the date must read in the
+  // business timezone (Ray Gonzales, Nov 24 2026: the offer showed
+  // "(call, Nov 22)" for a Nov 21 call). Unknown zone, UTC as before.
+  const zone = normalizeIanaTimezone(timeZone) ?? "UTC";
   return new Date(ms).toLocaleDateString("en-US", {
     month: "short",
     day: "numeric",
-    timeZone: "UTC"
+    timeZone: zone
   });
 }
 
 export type FormatSaidOptions = {
   /** Lead's display name, for the heading. Falls back to "this lead". */
   leadLabel?: string;
+  /** IANA zone the date reads in; the business timezone. UTC when unknown. */
+  timezone?: string;
   /** Lines kept (newest). */
   maxItems: number;
   /** Per-line character cap. */
@@ -117,7 +124,7 @@ export function formatContactSaid(
   if (usable.length === 0) return null;
   const who = opts.leadLabel?.trim() || "this lead";
   const lines = usable.map((e) => {
-    const when = shortDate(e.at);
+    const when = shortDate(e.at, opts.timezone);
     const tag = when ? `${e.channel}, ${when}` : e.channel;
     return `- (${tag}) "${clipSaid(e.text, opts.maxLineChars)}"`;
   });
