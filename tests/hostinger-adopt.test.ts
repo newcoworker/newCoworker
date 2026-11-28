@@ -412,17 +412,21 @@ describe("adoptVpsForBusiness", () => {
     expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
-  it("still recreates a fresh purchase when the key does not authenticate", async () => {
-    // The probe is the safety net: if setup did not attach the key, the
-    // recreate must run, exactly like the non-fresh mint path. Round 1:
-    // the freshPurchase gate is now decided by minted-key + ran-setup, not
-    // by probing, so the three failing probes land on the post-recreate
-    // check instead of the old skip gate. The key still not attaching
-    // after the first recreate triggers the documented retry-once, so the
-    // recreate runs twice and the key attaches on the second image.
+  it("verified fresh purchase still recreates once when the probe fails after /setup", async () => {
+    // Round 2 rewrite of "still recreates a fresh purchase when the key
+    // does not authenticate": the old test's box was already running with
+    // no /setup, so freshPurchaseVerified was false and it exercised the
+    // plain non-fresh path (2 recreates, a mock artifact). This rewrite
+    // puts it on the real path: initial, setup once, probe fails 3x,
+    // recreate exactly once, probe passes. It pins the probe safety net:
+    // a verified fresh purchase skips ONLY when the key authenticates.
+    // Mutation-verified pin (not fail-first): if the gate skipped without
+    // probing, this test fails.
     const client = makeClient({
       getVirtualMachine: vi
         .fn()
+        .mockResolvedValueOnce({ state: "initial", ipv4: [] })
+        .mockResolvedValueOnce(runningVm)
         .mockResolvedValueOnce(runningVm)
         .mockResolvedValueOnce(runningVm)
         .mockResolvedValueOnce({ state: "recreating", ipv4: [] })
@@ -445,7 +449,9 @@ describe("adoptVpsForBusiness", () => {
       },
       deps
     );
-    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(2);
+    expect(client.setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(deps.sshAuthProbe).toHaveBeenCalledTimes(4);
+    expect(client.recreateVirtualMachine).toHaveBeenCalledTimes(1);
   });
 
   it("still recreates a fresh purchase on a stopped box even when the key would authenticate", async () => {
