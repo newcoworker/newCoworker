@@ -109,14 +109,19 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 // client; capture inserts so tests can assert the owner notice is logged.
 // The rpc stub answers the Hostinger purchase lock claim/renew/release:
 // defaultVpsProvisioner wires the real store, and the claim must grant
-// (data true) for the two tests that drive the real provisioner. The
-// holder-id change (round 3) updates this stub to return a uuid for the
-// claim, alongside the new store.
+// for the two tests that drive the real provisioner. The claim returns
+// the per-claim holder id (a uuid string); renew and release answer true.
 const outboundLogInsert = vi.fn().mockResolvedValue({ error: null });
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn().mockResolvedValue({
     from: vi.fn(() => ({ insert: outboundLogInsert })),
-    rpc: vi.fn().mockResolvedValue({ data: true, error: null })
+    rpc: vi.fn(async (fn: string) => ({
+      data:
+        fn === "try_claim_hostinger_purchase_lock"
+          ? "11111111-1111-4111-8111-111111111111"
+          : true,
+      error: null
+    }))
   })
 }));
 
