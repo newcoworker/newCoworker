@@ -18,6 +18,7 @@ import {
   DEFAULT_TIER_PRICE_ITEM,
   VPS_SIZE_PRICE_ITEM,
   assertPurchasePreconditions,
+  defaultPurchaseHostname,
   isValidHostingerHostname,
   truncateBusinessId
 } from "@/lib/hostinger/provision";
@@ -4076,5 +4077,206 @@ describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", ()
     }
     expect(setupVirtualMachine).not.toHaveBeenCalled();
     expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", () => {
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("rides out a transient heartbeat failure under the TTL", async () => {
+    // A throwing heartbeat is not a lost lease: the TTL still holds it,
+    // so the poll logs and keeps waiting instead of failing closed.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 3000002,
+          state: "initial",
+          hostname: "srv3000002.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const heartbeat = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("heartbeat down"))
+      .mockResolvedValue(true);
+    const heldLock = {
+      acquire: async () => ({
+        release: async () => {},
+        heartbeat
+      })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    expect(heartbeat).toHaveBeenCalled();
+  });
+
+  it("still succeeds when the lock release fails (TTL reclaims it)", async () => {
+    // A failed release must never mask a successful identification.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockRejectedValue(new Error("release down"));
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat: async () => true })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("still matches a hostname box while the guard trips", async () => {
+    // The guard only blocks unbuilt attribution: a box wearing this
+    // business's own purchase hostname is ours by construction, so a
+    // concurrent purchase elsewhere does not block it. Pin: passes on
+    // the parent too, the guard dep is ignored there.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: defaultPurchaseHostname("biz-1"),
+        template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([
+          { businessId: "biz-other", purchaseStartedAtMs: Date.now() }
+        ])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    // The box wears our hostname, so it already had setup applied: the
+    // poll matched it by hostname, not as unbuilt, so no /setup runs.
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
   });
 });
