@@ -15,6 +15,22 @@ vi.mock("@/lib/logger", () => ({
   }
 }));
 
+const { sendOwnerEmailMock } = vi.hoisted(() => ({
+  sendOwnerEmailMock: vi.fn()
+}));
+
+vi.mock("@/lib/email/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/email/client")>();
+  return {
+    ...actual,
+    sendOwnerEmail: sendOwnerEmailMock
+  };
+});
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn()
+}));
+
 import {
   catalogFirstPeriodCents,
   renewalSavingsRatio,
@@ -29,6 +45,7 @@ import {
   runTermRenewalSweep,
   type TermRenewalSweepDeps
 } from "@/lib/vps/term-renewal-sweep";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type { BusinessRow } from "@/lib/db/businesses";
 import type { SubscriptionRow } from "@/lib/db/subscriptions";
 import type { CatalogItem } from "@/lib/hostinger/client";
@@ -3079,26 +3096,364 @@ describe("resumeMigration", () => {
     });
     // No injected sender: the production default runs, and the test env
     // strips RESEND_API_KEY, so it must skip (warn) rather than send.
+    // Deleted (not stubbed to "") so the ?? "" fallback is exercised too.
+    delete process.env.RESEND_API_KEY;
     const deps = resumeDeps(store, {
       restoreBusinessData: vi.fn(async () => {
         throw new Error("restore boom");
       }),
       sendOwnerDecisionEmail: undefined
     });
-    vi.stubEnv("RESEND_API_KEY", "");
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "term-renewal sweep: owner decision email skipped (no RESEND_API_KEY)",
+      expect.objectContaining({ businessId: BIZ })
+    );
+    // The default sender resolves without throwing, so the attempt is
+    // recorded and the owner is not re-emailed on the next retry.
+    expect(store.migrationRows.at(-1)?.detail.decisionEmailSent).toBe(true);
+  });
+
+  it("without a Resend key the owner decision email actually sends when a key is present", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      restoreBusinessData: vi.fn(async () => {
+        throw new Error("restore boom");
+      }),
+      sendOwnerDecisionEmail: undefined
+    });
+    vi.stubEnv("RESEND_API_KEY", "test-key");
     try {
       const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
       expect(result.ok).toBe(false);
       expect(result.terminal).toBe(false);
-      expect(loggerWarnMock).toHaveBeenCalledWith(
-        "term-renewal sweep: owner decision email skipped (no RESEND_API_KEY)",
-        expect.objectContaining({ businessId: BIZ })
+      expect(sendOwnerEmailMock).toHaveBeenCalledWith(
+        "test-key",
+        "amy@example.com",
+        expect.stringContaining("Action needed"),
+        expect.objectContaining({ text: expect.stringContaining("srv1900001") })
       );
-      // The default sender resolves without throwing, so the attempt is
-      // recorded and the owner is not re-emailed on the next retry.
       expect(store.migrationRows.at(-1)?.detail.decisionEmailSent).toBe(true);
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("uses the production clock and status readers when the caller injects neither", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_complete",
+      percent: 100,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      nowMs: undefined,
+      getLatestMigrationStatus: undefined,
+      getLatestProvisioningStatus: undefined
+    });
+    // The real readers hit the mocked Supabase client, which has no rows.
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      {
+        from: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        not: vi.fn().mockReturnThis(),
+        neq: vi.fn().mockReturnThis(),
+        like: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
+      } as never
+    );
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(result.terminal).toBe(true);
+  });
+
+  it("falls back to the kvm2 default when no size is recorded anywhere", async () => {
+    const store = makeMigrationStore();
+    const deps = resumeDeps(store, {
+      getSubscription: vi.fn(async () => null),
+      getBusiness: vi.fn(async () => biz({ vps_size: null }))
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ vpsSize: "kvm2" })
+    );
+  });
+
+  it("an unrecognised old-box plan falls back to the target size for the pool", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_verify",
+      percent: 75,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      hostinger: {
+        ...makeDeps({}).hostinger,
+        getVirtualMachine: vi.fn(async (id: number) => ({
+          id,
+          state: "running",
+          plan: id === 1800985 ? "Custom Hardware" : "KVM 2",
+          ipv4: [{ id: 1, address: "1.2.3.4" }],
+          subscription_id: id === 1900001 ? "hbs-new" : "hbs-old"
+        }))
+      } as never
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(expect.objectContaining({ plan: "kvm2" }));
+  });
+
+  it("verify with no old VM recorded still probes and fails cleanly", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_restore",
+      percent: 50,
+      status: "success",
+      detail: migrationState({
+        oldVmId: null,
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      getBusiness: vi.fn(async () => biz({ hostinger_vps_id: null }))
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toMatch(/did not confirm serving/);
+    expect(store.migrationRows.at(-1)?.phase).toBe("migration_verify");
+    expect(store.migrationRows.at(-1)?.status).toBe("error");
+  });
+
+  it("a restore failure with no recorded backup names the recorded backup in the email", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new"
+      })
+    });
+    const deps = resumeDeps(store, {
+      restoreBusinessData: vi.fn(async () => {
+        throw new Error("restore boom");
+      })
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(deps.sendOwnerDecisionEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining("the recorded backup") })
+    );
+  });
+
+  it("a restore failure with no old VM recorded names it unknown in the email", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "success",
+      detail: migrationState({
+        oldVmId: null,
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      getBusiness: vi.fn(async () => biz({ hostinger_vps_id: null })),
+      restoreBusinessData: vi.fn(async () => {
+        throw new Error("restore boom");
+      })
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(deps.sendOwnerDecisionEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining("New server: srv1900001")
+      })
+    );
+    expect(deps.sendOwnerDecisionEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining("Old server: unknown") })
+    );
+  });
+
+  it("a deploy_client_complete provisioning row counts the deploy as done", async () => {
+    const store = makeMigrationStore();
+    store.seedProvisioningRow({
+      phase: "deploy_client_complete",
+      percent: 50,
+      status: "thinking"
+    });
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      detail: migrationState({ newVmId: 1900001, newBillingId: "hbs-new" })
+    });
+    const deps = resumeDeps(store);
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("a provisioning row at 100 percent with a thinking status counts the deploy as done", async () => {
+    const store = makeMigrationStore();
+    store.seedProvisioningRow({
+      phase: "remote_deploy_starting",
+      percent: 100,
+      status: "thinking"
+    });
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      detail: migrationState({ newVmId: 1900001, newBillingId: "hbs-new" })
+    });
+    const deps = resumeDeps(store);
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("a recovered deploy with no new-box IP and no recorded backup fails terminally", async () => {
+    const store = makeMigrationStore();
+    store.seedProvisioningRow({
+      phase: "deploy_complete",
+      percent: 100,
+      status: "success"
+    });
+    // newVmId is deliberately null here: a recorded newVmId would take the
+    // deploy shortcut (record success and move on) instead of finishDeploy.
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      detail: migrationState({ newBillingId: "hbs-new" })
+    });
+    const deps = resumeDeps(store, {
+      hostinger: {
+        ...makeDeps({}).hostinger,
+        getVirtualMachine: vi.fn(async (id: number) => {
+          if (id === 1900001) throw new Error("new box unreachable");
+          return {
+            id,
+            state: "running",
+            plan: "KVM 2",
+            ipv4: [{ id: 1, address: "1.2.3.4" }],
+            subscription_id: "hbs-old"
+          };
+        })
+      } as never
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(result.detail).toMatch(/tarball: unknown/);
+    expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.stringContaining("tarball: unknown")
+    );
+  });
+
+  it("a provision that returns no new VM id recovers the deployed box", async () => {
+    const store = makeMigrationStore();
+    const deps = resumeDeps(store, {
+      orchestrateProvisioning: vi.fn(async () => ({
+        vpsId: "",
+        hostingerBillingSubscriptionId: "hbs-new"
+      }))
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalled();
+    expect(deps.restoreBusinessData).toHaveBeenCalled();
+  });
+
+  it("cutover with the old subscription absent from Hostinger pools with no expiry", async () => {
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_verify",
+      percent: 75,
+      status: "success",
+      detail: migrationState({
+        newVmId: 1900001,
+        newBillingId: "hbs-new",
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const deps = resumeDeps(store, {
+      hostinger: {
+        ...makeDeps({}).hostinger,
+        listBillingSubscriptions: vi.fn(async () => [
+          { id: "hbs-new", resource_id: "1900001" }
+        ])
+      } as never
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.releaseVpsToPool).toHaveBeenCalledWith(
+      expect.objectContaining({ expiresAt: null })
+    );
+  });
+});
+
+describe("migrateTenantToFreshBox adopt", () => {
+  it("adopts the already-paid VM instead of purchasing a new one", async () => {
+    const deps = makeDeps();
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "kvm2 renews at a lower first period",
+        purpose: "term_renewal",
+        requestedBy: "term-renewal-sweep",
+        hostingerTerm: null,
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime(),
+        adoptVmId: 1900002
+      },
+      deps
+    );
+    expect(result.ok).toBe(true);
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "started",
+        detail: expect.stringContaining("adopt already-paid vm 1900002")
+      })
+    );
   });
 });
