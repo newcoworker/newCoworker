@@ -1040,6 +1040,7 @@ describe("retryStalledProvisioningJob", () => {
     expect(markOutcome).not.toHaveBeenCalled();
   });
 
+
   it("returns retry_yielded when the yield comes from a duplicate module instance", async () => {
     // Same as above, but the yield carries the name without the class
     // identity (duplicate module instance across a route bundle). An
@@ -1059,11 +1060,14 @@ describe("retryStalledProvisioningJob", () => {
     expect(markOutcome).not.toHaveBeenCalled();
   });
 
-  it("returns retry_yielded when the resume path yields the purchase lock", async () => {
-    // The resume path (resumeMigrationDeploy on a mid-deploy migration)
-    // must treat a yield the same way: no failed mark, no ops alert,
-    // the job stays running for a later tick. A duck-typed yield from a
-    // duplicate module instance must not fall through to retry_failed.
+
+  it("returns retry_yielded without marking failed when the resume yields the purchase lock", async () => {
+    // Item 3 (restack): the resumeMigration path handles a yield the same
+    // way as the full-orchestrate path. The deploy phase inside the resume
+    // yielded the lock, so no purchase ran and nothing failed: no failed
+    // mark, and no ops alert (alertFromWatchdogResult only alerts on
+    // retry_failed).
+
     const markOutcome = vi.fn(async () => undefined);
     const migrationJob: ProvisioningJobRow = {
       ...JOB_ROW,
@@ -1075,14 +1079,10 @@ describe("retryStalledProvisioningJob", () => {
       claim: vi.fn(async () => migrationJob),
       settleExhausted: noExhausted(),
       getBusinessStatus: vi.fn(async () => "offline"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 50,
-        phase: "deploy",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "success" as const
-      })),
-      resumeMigrationDeploy: vi.fn(async () => {
-        throw duckYield();
+
+      resumeMigration: vi.fn(async () => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 1);
+
       }),
       orchestrate: vi.fn(async () => okResult),
       markOutcome

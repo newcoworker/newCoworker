@@ -841,9 +841,15 @@ describe("runTermRenewalSweep", () => {
     // like the readyWaiting sentinel but with no VM id: record a waiting
     // row, return terminal false, no failed notify, no failed job mark,
     // and the next tick retries the deploy phase.
-    const orchestrate = vi.fn(async () => {
-      throw new HostingerPurchaseLockYieldError(BIZ, 300_000);
-    });
+    const orchestrate = vi.fn(
+      async (): Promise<{
+        vpsId: string;
+        hostingerBillingSubscriptionId: string | null;
+        deploySucceeded?: boolean;
+      }> => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 300_000);
+      }
+    );
     const deps = makeDeps({
       orchestrateProvisioning: orchestrate,
       tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
@@ -862,12 +868,10 @@ describe("runTermRenewalSweep", () => {
     // Tick 2: the lock is free, the purchase lands, the migration completes.
     // The recovery probe goes back to the default (deploy-complete box) so
     // the verify phase can confirm the new box is serving.
-    (deps.tryRecoverDeployCompleteNewBox as ReturnType<typeof vi.fn>).mockImplementation(
-      async () => ({
-        vpsId: "1900001",
-        hostingerBillingSubscriptionId: "hbs-new"
-      })
-    );
+    deps.tryRecoverDeployCompleteNewBox = async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    });
     orchestrate.mockImplementationOnce(async () => ({
       vpsId: "1900001",
       hostingerBillingSubscriptionId: "hbs-new"
