@@ -720,6 +720,15 @@ export async function provisionVpsForBusiness(
     // buyer that claims right after this release can never match it as
     // its own unbuilt box.
     let identifiedVm: VirtualMachine | null = null;
+    // True once the purchase POST has started. A throw after this point
+    // may still have created the box, so the finally below holds the
+    // lock when the POST itself threw ambiguously.
+    let purchaseStarted = false;
+    // The error the purchase POST itself threw, if any. Failures from
+    // later steps (a poll timeout, a lost lease) leave this null, so they
+    // release as before: the POST returned, the box is known, and the
+    // reconciler can find it.
+    let purchasePostError: unknown = null;
     // True only when the VM below came from the pending-order poll: a
     // completed purchase's response VM had its embedded setup applied by
     // Hostinger, so it must never get a second /setup even when the
@@ -752,7 +761,16 @@ export async function provisionVpsForBusiness(
       // The client validates the response shape and throws a HostingerApiError
       // carrying the raw body when it cannot find a VM, so there is exactly one
       // place that knows what a purchase reply looks like.
-      order = await client.purchaseVirtualMachine(purchaseReq);
+      purchaseStarted = true;
+      try {
+        order = await client.purchaseVirtualMachine(purchaseReq);
+      } catch (err) {
+        // Stash the POST failure for the finally below, then rethrow: a
+        // throw here may still have created the box, and the finally
+        // decides from it whether the lock may release.
+        purchasePostError = err;
+        throw err;
+      }
       vm = order.virtualMachines[0];
       identifiedVm = vm;
       if (order.status === "payment_initiated") {
@@ -871,18 +889,43 @@ export async function provisionVpsForBusiness(
           }
         }
       }
-      // The VM is identified (or the attempt failed closed): release the
-      // lock so the next purchaser can buy. A failed release must never
-      // mask the outcome; the TTL reclaims a leaked lease. The handle is
-      // always held here: the lock is required, and a failed claim throws
-      // before the try.
-      try {
-        await purchaseLockHandle.release();
-      } catch (releaseErr) {
-        logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
-          businessId: input.businessId,
-          error: errToMessage(releaseErr)
-        });
+      // A purchase POST that threw ambiguously may still have created the
+      // box, and with no identified VM there is nothing else stopping
+      // the next buyer from matching the still-unbuilt box and running
+      // /setup on it. Hold the lock on purpose and let the lease expire
+      // (30 min TTL at most); the orchestrator's fail-but-charge
+      // reconciler still runs unchanged. A plain 4xx rejection created
+      // no box, so it releases at once. Only the POST's own throw holds:
+      // once the POST returned, the box is known (a purchase_pending row
+      // exists when a progress hook is present, and the reconciler can
+      // find it either way), so a later failure such as a poll timeout
+      // or a lost lease releases as before.
+      const holdLockOnAmbiguousPost =
+        purchaseStarted &&
+        purchasePostError !== null &&
+        !isDefiniteNonCreationFailure(purchasePostError);
+      if (holdLockOnAmbiguousPost) {
+        logger.warn(
+          "provisionVps: purchase POST failed ambiguously; holding the purchase lock until the lease expires so no other buyer can adopt a box the POST may have created",
+          {
+            businessId: input.businessId,
+            error: errToMessage(purchasePostError)
+          }
+        );
+      } else {
+        // The VM is identified (or the attempt failed closed): release the
+        // lock so the next purchaser can buy. A failed release must never
+        // mask the outcome; the TTL reclaims a leaked lease. The handle is
+        // always held here: the lock is required, and a failed claim throws
+        // before the try.
+        try {
+          await purchaseLockHandle.release();
+        } catch (releaseErr) {
+          logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
+            businessId: input.businessId,
+            error: errToMessage(releaseErr)
+          });
+        }
       }
     }
     onProgress?.("purchase_completed", {
@@ -1833,6 +1876,20 @@ function errStatus(err: unknown): number | undefined {
     return typeof e.status === "number" ? e.status : undefined;
   }
   return undefined;
+}
+
+/**
+ * True when the error proves Hostinger rejected the purchase outright:
+ * an HTTP 4xx other than 408. A plain rejection created no box, so the
+ * purchase lock can release at once. Anything else after a started POST
+ * is ambiguous (network error, timeout, 5xx, unparseable reply): the box
+ * may exist, so the lock is held instead. Duck-typed on `name` plus the
+ * numeric status, via {@link errStatus}, for the same duplicate-module
+ * reason the yield guard exists.
+ */
+function isDefiniteNonCreationFailure(err: unknown): boolean {
+  const status = errStatus(err);
+  return status !== undefined && status >= 400 && status <= 499 && status !== 408;
 }
 
 /**
