@@ -2148,6 +2148,10 @@ async function migrateTenantToFreshBoxBody(
         return phaseVerify();
       case "cutover":
         return phaseCutover();
+      // "complete" never reaches the driver: firstIncompletePhase never
+      // returns it and ORDER never contains it, so the loop guard excludes
+      // it before runPhase is called.
+      /* c8 ignore next */
       case "complete":
         return phaseOk(state, "migration already complete");
     }
@@ -2182,6 +2186,10 @@ async function migrateTenantToFreshBoxBody(
     }
     phase = ORDER[ORDER.indexOf(phase) + 1] ?? null;
   }
+  // Unreachable: a null startPhase returns at the top of the body, and every
+  // loop exit is an early return (cutover completes, a phase fails, the lock
+  // is held, or chunked mode yields). The loop can never fall through here.
+  /* c8 ignore next */
   return { ok: true, terminal: true, detail: "migration already complete" };
 }
 
