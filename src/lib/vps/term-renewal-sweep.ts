@@ -1186,8 +1186,9 @@ export async function resumeMigration(
         (activeSub?.billing_period
           ? hostingerTermForBillingPeriod(activeSub.billing_period)
           : null),
-      paidThroughAt: null,
+      paidThroughAt: persisted?.paidThroughAt ?? null,
       budgetStartedAtMs: persisted?.budgetStartedAtMs ?? nowMs(),
+      resume: true,
       vmLookupRetryDelaysMs: VM_LOOKUP_RETRY_DELAYS_MS
     },
     deps,
@@ -2164,7 +2165,11 @@ async function migrateTenantToFreshBoxBody(
       // billing-posture cron to backfill it. claimAvailableVps treats a null
       // expiry as "unknown runway" and will hand the box to a new signup, so
       // a box pooled and claimed the same day would skip the 72h runway floor.
-      let expiresAt: string | null = input.paidThroughAt;
+      // The persisted stamp wins: a watchdog cutover resumes long after
+      // the sweep computed the stamp, so it must come from the persisted
+      // state rather than the caller's input. The live billing-list lookup
+      // below stays as the fallback.
+      let expiresAt: string | null = state.paidThroughAt ?? input.paidThroughAt;
       if (!expiresAt && oldBillingId) {
         try {
           const subs = await deps.hostinger.listBillingSubscriptions();
