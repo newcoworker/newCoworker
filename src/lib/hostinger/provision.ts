@@ -48,6 +48,7 @@ import { generateSshKeypair, type SshKeypair } from "./keypair";
 import {
   acquirePurchaseLockWithWait,
   HostingerPurchaseLockYieldError,
+  MIN_POST_PURCHASE_POLL_MS,
   PURCHASE_LOCK_TTL_MS,
   PURCHASE_LOCK_WAIT_MS,
   type HostingerPurchaseLock,
@@ -510,7 +511,12 @@ export async function provisionVpsForBusiness(
   // shape the adopt path uses.
   const hostname = input.hostname ?? defaultPurchaseHostname(input.businessId);
   const pollInterval = input.pollIntervalMs ?? 10_000;
-  const readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
+  let readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
+  // The budget the caller asked for, before the lock wait subtracts from
+  // it below. The poll floor compares the two: it bites only when an
+  // adequate budget was eaten by the wait, not when the caller threaded
+  // a short poll on purpose.
+  const requestedReadyTimeoutMs = readyTimeout;
 
   // 1. Keypair, comment includes the businessId for later audit + rotation.
   const keypair = await generateKeypair(`newcoworker-${input.businessId}`);
@@ -686,6 +692,13 @@ export async function provisionVpsForBusiness(
     // defence, not a replacement. A second purchaser waits a bounded time
     // and then yields (no charge, no reconcile) so the resumable flow
     // retries.
+    //
+    // The lock wait runs before the purchase and the ready poll, so it is
+    // part of the caller's ready budget: a 5-minute wait plus a full poll
+    // would otherwise blow the remaining budget the caller threaded in.
+    // Subtract the time actually spent waiting so lock wait plus poll
+    // never exceeds readyTimeoutMs.
+    const lockWaitStartedAtMs = now();
     const purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
       businessId: input.businessId,
       waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
@@ -707,6 +720,7 @@ export async function provisionVpsForBusiness(
     // timeout), and anchoring at the poll start would let the poll run
     // past the lease on a 30 min TTL.
     const purchaseLockClaimedAtMs = now();
+    readyTimeout = Math.max(0, readyTimeout - (now() - lockWaitStartedAtMs));
     // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
     // both charges and provisions in one call, offers no idempotency key, and
     // has repeatedly errored while still creating the VM, so the only cheap
@@ -736,6 +750,25 @@ export async function provisionVpsForBusiness(
     // can be unbuilt (KYP: created with the default hostname, no setup).
     let polledForPendingVm = false;
     try {
+      // Floor: never start a purchase the poll cannot finish. When the
+      // caller budgeted at least the minimum poll window but the lock
+      // wait ate it, the POST would charge and the poll would time out,
+      // leaving a paid box to the reconciler. Yield instead: the finally
+      // below releases the lock (no POST ran, so nothing holds it), no
+      // charge is made, and the next tick retries with a fresh chunk
+      // budget. The floor applies only when the caller budgeted at least
+      // the minimum: a caller that explicitly threads a shorter poll
+      // opted into it, and no production caller ever threads less than
+      // the 5-minute deploy floor.
+      if (
+        requestedReadyTimeoutMs >= MIN_POST_PURCHASE_POLL_MS &&
+        readyTimeout < MIN_POST_PURCHASE_POLL_MS
+      ) {
+        throw new HostingerPurchaseLockYieldError(
+          input.businessId,
+          now() - lockWaitStartedAtMs
+        );
+      }
       await assertPurchasePreconditions(client, {
         itemId,
         hostname,

@@ -502,6 +502,29 @@ describe("provisioning/orchestrate", () => {
     );
   });
 
+  // KYP, Nov 27 2026: the migration's ready wait is bounded by the remaining
+  // route budget, so the sweep can yield and resume on the next watchdog tick
+  // instead of blocking inside the 1800s route. The bound must reach the
+  // provisioner: a dropped value silently restores the flat ready timeout.
+  it("threads readyTimeoutMs through acquireVps to the provisioner", async () => {
+    const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+    const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+    await orchestrateProvisioning(
+      {
+        businessId: "biz-uuid-1",
+        tier: "standard",
+        ownerEmail: "owner@test.com",
+        readyTimeoutMs: 600_000
+      },
+      { vpsProvisioner, remoteExec, sleep: async () => undefined }
+    );
+
+    expect(vpsProvisioner).toHaveBeenCalledWith(
+      expect.objectContaining({ readyTimeoutMs: 600_000 })
+    );
+  });
+
   // Same path with the real clock, which is what production uses.
   it("falls back to the real clock for the deploy budget when no now is injected", async () => {
     const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("124"));

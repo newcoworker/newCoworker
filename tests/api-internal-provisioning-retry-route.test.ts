@@ -7,11 +7,25 @@ vi.mock("@/lib/provisioning/stuck-alert", () => ({
   alertFromWatchdogResult: vi.fn(),
   scanAndAlertStuckProvisioning: vi.fn()
 }));
-vi.mock("@/lib/provisioning/resume-migration-deploy", () => ({ resumeMigrationDeploy: vi.fn() }));
-vi.mock("@/lib/provisioning/progress", () => ({
-  getLatestProvisioningStatus: vi.fn(),
-  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
+vi.mock("@/lib/vps/term-renewal-sweep", () => ({ resumeMigration: vi.fn() }));
+vi.mock("@/lib/db/vps-ssh-keys", () => ({ getActiveVpsSshKey: vi.fn() }));
+vi.mock("@/lib/db/vps-migration-locks", () => ({
+  tryClaimVpsMigration: vi.fn(),
+  releaseVpsMigrationLock: vi.fn()
 }));
+vi.mock("@/lib/db/vps-inventory", () => ({
+  releaseVpsToPool: vi.fn(),
+  markVpsNeverRenew: vi.fn()
+}));
+vi.mock("@/lib/hostinger/data-migration", () => ({
+  backupBusinessData: vi.fn(),
+  restoreBusinessData: vi.fn()
+}));
+vi.mock("@/lib/hostinger/client", () => ({
+  HostingerClient: vi.fn(),
+  DEFAULT_HOSTINGER_BASE_URL: "https://api.hostinger.com"
+}));
+vi.mock("@/lib/email/ops-notify", () => ({ sendOpsHardwareMigrationEmail: vi.fn() }));
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/db/subscriptions", () => ({ getSubscription: vi.fn(), updateSubscription: vi.fn() }));
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn(async () => ({})) }));

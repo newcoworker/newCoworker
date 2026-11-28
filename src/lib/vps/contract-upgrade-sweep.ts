@@ -88,7 +88,13 @@ export type ContractUpgradeSweepFinding = {
     | "skipped_in_flight"
     | "skipped_cooldown"
     | "migrated"
-    | "migration_failed";
+    | "migration_failed"
+    /**
+     * A resumable pause (new box still building, restore unconfirmed): not
+     * a failure, the lease stays held, and the watchdog resumes the
+     * persisted phases. Never counted in `failures`.
+     */
+    | "migration_pending";
   businessId: string;
   businessName: string;
   vmId: number;
@@ -510,6 +516,10 @@ export async function runContractUpgradeSweep(
       continue;
     }
 
+    // Decided by the outcome: a terminal outcome releases the lease, a
+    // resumable one keeps it held for the watchdog. Defaults to release
+    // so a throw also frees the lease (same convention as the renewal sweep).
+    let releaseLock = true;
     try {
       const outcome = await migrateTenantToFreshBox(
         {
@@ -535,8 +545,9 @@ export async function runContractUpgradeSweep(
         },
         deps
       );
+      releaseLock = outcome.terminal;
       findings.push({
-        kind: outcome.ok ? "migrated" : "migration_failed",
+        kind: outcome.ok ? "migrated" : outcome.terminal ? "migration_failed" : "migration_pending",
         businessId: business.id,
         businessName: business.name,
         vmId,
@@ -547,13 +558,18 @@ export async function runContractUpgradeSweep(
       });
       if (outcome.ok) migrated = 1;
     } finally {
-      try {
-        await deps.releaseVpsMigrationLock(business.id);
-      } catch (releaseErr) {
-        logger.warn("contract-upgrade sweep: migration lock release failed", {
-          businessId: business.id,
-          error: errMsg(releaseErr)
-        });
+      // Terminal only: a resumable migration keeps its lease so the next
+      // sweep cannot start a competing migration while the watchdog is
+      // resuming this one's persisted phases.
+      if (releaseLock) {
+        try {
+          await deps.releaseVpsMigrationLock(business.id);
+        } catch (releaseErr) {
+          logger.warn("contract-upgrade sweep: migration lock release failed", {
+            businessId: business.id,
+            error: errMsg(releaseErr)
+          });
+        }
       }
     }
     // One migration per run, same budget discipline as the renewal sweep.
