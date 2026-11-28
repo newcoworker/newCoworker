@@ -16,14 +16,14 @@ const callEndSrc = readFileSync(
 
 const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const CALL = "v3:ringout-test";
-const OWNER = "+16025245719";
-const COPY = "+16025255719";
+const OWNER = "+16025550101";
+const COPY = "+16025550102";
 const LEAD = "+14805551212";
 const FROM = "+16025550999";
 const PROFILE = "40000000-0000-4000-8000-000000000001";
 
-const WITH_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer, and sent text.`;
-const NO_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer.`;
+const WITH_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer, and sent text.`;
+const NO_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer.`;
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
@@ -124,7 +124,7 @@ function harness(over: {
         },
         async limit(): Promise<QueryResult> {
           if (over.contact === "throw") throw new Error("contacts down");
-          return over.contact ?? { data: [{ display_name: "Thuy Le" }], error: null };
+          return over.contact ?? { data: [{ display_name: "Pat Example" }], error: null };
         },
         async maybeSingle(): Promise<QueryResult> {
           if (over.settings === "throw") throw new Error("settings down");
@@ -401,7 +401,7 @@ describe("sendRingoutOwnerSms", () => {
     const cases: Array<QueryResult | "throw"> = [
       "throw",
       { data: null, error: { message: "contacts db" } },
-      { data: { display_name: "Thuy Le" }, error: null },
+      { data: { display_name: "Pat Example" }, error: null },
       { data: [], error: null },
       { data: [{ display_name: 12 }], error: null },
       { data: [{ display_name: "   " }], error: null }
@@ -422,7 +422,7 @@ describe("sendRingoutOwnerSms", () => {
   });
 
   it("keeps a spaced display name, trimmed", async () => {
-    const h = harness({ contact: { data: [{ display_name: "  Thuy Le  " }], error: null } });
+    const h = harness({ contact: { data: [{ display_name: "  Pat Example  " }], error: null } });
     expect(await send(h, args({ context: sessionContext() }))).toEqual({ sent: true, reason: "sent" });
     expect(sentText(h)).toBe(NO_NOTE);
   });

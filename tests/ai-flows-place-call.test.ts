@@ -22,7 +22,7 @@ import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
  * run-resume writer the voice path uses.
  */
 
-const EMP_REF = { source: "employee" as const, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", label: "Dave Lane" };
+const EMP_REF = { source: "employee" as const, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", label: "Sam Rivera" };
 
 function defWith(step: Record<string, unknown>, extraSteps: Record<string, unknown>[] = []) {
   return {
@@ -56,10 +56,10 @@ describe("schema: place_ai_call", () => {
       defWith(
         {
           toVar: "lead_phone",
-          personaTemplate: "Hi {{vars.lead_name}}, calling with Amy's office: good time?",
-          notifyE164: "+16025245719",
+          personaTemplate: "Hi {{vars.lead_name}}, calling with Pat's office: good time?",
+          notifyE164: "+16025550101",
           transfer: {
-            toE164: "+16025245719",
+            toE164: "+16025550101",
             preSmsTemplate: "LIVE TRANSFER: {{vars.lead_name}} incoming, pick up!"
           },
           captureFields: ["best time to call"],
@@ -94,7 +94,7 @@ describe("schema: place_ai_call", () => {
 
   it("rejects a toVar no earlier step produces", () => {
     const issues = issuesOf(
-      defWith({ toVar: "mystery_phone", personaTemplate: "Hi", notifyE164: "+16025245719" })
+      defWith({ toVar: "mystery_phone", personaTemplate: "Hi", notifyE164: "+16025550101" })
     );
     expect(issues.join("\n")).toContain("calls {{vars.mystery_phone}}");
   });
@@ -108,7 +108,7 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
+          notifyE164: "+16025550101",
           notifyRef: EMP_REF
         })
       ).join("\n")
@@ -129,7 +129,7 @@ describe("schema: place_ai_call", () => {
   });
 
   it("rejects notifyOwner combined with either explicit recipient", () => {
-    for (const extra of [{ notifyE164: "+16025245719" }, { notifyRef: EMP_REF }]) {
+    for (const extra of [{ notifyE164: "+16025550101" }, { notifyRef: EMP_REF }]) {
       expect(
         issuesOf(
           defWith({ toVar: "lead_phone", personaTemplate: "Hi", notifyOwner: true, ...extra })
@@ -163,7 +163,7 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
+          notifyE164: "+16025550101",
           notifyRef: EMP_REF,
           copySummaryToAssignedAgent: true
         })
@@ -176,7 +176,7 @@ describe("schema: place_ai_call", () => {
           defWith({
             toVar: "lead_phone",
             personaTemplate: "Hi",
-            notifyE164: "+16025245719",
+            notifyE164: "+16025550101",
             copySummaryToAssignedAgent: true
           })
         )
@@ -205,7 +205,7 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
+          notifyE164: "+16025550101",
           transfer: {}
         })
       ).join("\n")
@@ -215,8 +215,8 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
-          transfer: { toE164: "+16025245719", toRef: EMP_REF }
+          notifyE164: "+16025550101",
+          transfer: { toE164: "+16025550101", toRef: EMP_REF }
         })
       ).join("\n")
     ).toContain("both transfer.toE164 and transfer.toRef");
@@ -227,8 +227,8 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
-          transfer: { toE164: "+16025245719" },
+          notifyE164: "+16025550101",
+          transfer: { toE164: "+16025550101" },
           reachTeammate: { refs: [EMP_REF] }
         })
       ).join("\n")
@@ -240,7 +240,7 @@ describe("schema: place_ai_call", () => {
         defWith({
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719",
+          notifyE164: "+16025550101",
           notifyFirstReachTarget: true,
           reachTeammate: { refs: [EMP_REF] }
         })
@@ -287,8 +287,8 @@ describe("schema: place_ai_call", () => {
         toVar: "lead_phone",
         personaTemplate: "Hi {{vars.never_extracted}}",
         contextTemplate: "Name: {{vars.ctx_missing}}",
-        notifyE164: "+16025245719",
-        transfer: { toE164: "+16025245719", preSmsTemplate: "Alert {{vars.also_missing}}" }
+        notifyE164: "+16025550101",
+        transfer: { toE164: "+16025550101", preSmsTemplate: "Alert {{vars.also_missing}}" }
       })
     );
     expect(issues.join("\n")).toContain("{{vars.never_extracted}}");
@@ -306,7 +306,7 @@ describe("schema: place_ai_call", () => {
           type: "place_ai_call",
           toVar: "lead_phone",
           personaTemplate: "Hi",
-          notifyE164: "+16025245719"
+          notifyE164: "+16025550101"
         }
       ]
     });
@@ -320,7 +320,7 @@ describe("tree: varsProducedByStep for place_ai_call", () => {
     type: "place_ai_call",
     toVar: "lead_phone",
     personaTemplate: "Hi",
-    notifyE164: "+16025245719"
+    notifyE164: "+16025550101"
   } as unknown as UiFlowStep;
   // The reason/label companions are derived from the outcome var, so a step
   // with a custom saveAs gets its own pair rather than colliding with another
@@ -348,7 +348,7 @@ describe("planStep: place_ai_call", () => {
       type: "place_ai_call",
       toVar: "lead_phone",
       personaTemplate: "Hi {{vars.lead_name}}, is now a good time?",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       ...extra
     }) as FlowStep;
 
@@ -363,18 +363,18 @@ describe("planStep: place_ai_call", () => {
         captureFields: ["best time"],
         saveAs: "attempt_1"
       }),
-      { vars: { lead_phone: "(757) 239-0150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "(602) 555-0106", lead_name: "Pat Example" } }
     );
     expect(plan).toEqual({
       ok: true,
       action: {
         kind: "place_ai_call",
-        to: "+17572390150",
-        persona: "Hi Bryan, is now a good time?",
-        contextNote: "Their name: Bryan.",
-        notifyE164: "+16025245719",
+        to: "+16025550106",
+        persona: "Hi Pat Example, is now a good time?",
+        contextNote: "Their name: Pat Example.",
+        notifyE164: "+16025550101",
         transferToRef: EMP_REF,
-        preSmsBody: "LIVE TRANSFER: Bryan ((757) 239-0150)",
+        preSmsBody: "LIVE TRANSFER: Pat Example ((602) 555-0106)",
         captureFields: ["best time"],
         saveAs: "attempt_1",
         marker: "__called_call1"
@@ -391,19 +391,19 @@ describe("planStep: place_ai_call", () => {
           preSmsTemplate: "Seller on the line NOW: {{vars.lead_name}}. Pick up!"
         }
       }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
       reachRefs: [EMP_REF],
       reachRingSeconds: 15,
-      reachPreSmsBody: "Seller on the line NOW: Bryan. Pick up!"
+      reachPreSmsBody: "Seller on the line NOW: Pat Example. Pick up!"
     });
   });
 
   it("a minimal reach ladder omits the optional keys and renders no pre-alert", () => {
     const plan = planStep(
       step({ reachTeammate: { refs: [EMP_REF] } }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     const action = plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null;
     expect(action).toMatchObject({ reachRefs: [EMP_REF], reachPreSmsBody: "" });
@@ -417,7 +417,7 @@ describe("planStep: place_ai_call", () => {
         notifyFirstReachTarget: true,
         reachTeammate: { refs: [EMP_REF], rotateFirst: 2 }
       }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
       reachRotateFirst: 2,
@@ -428,7 +428,7 @@ describe("planStep: place_ai_call", () => {
   it("omits both new keys when unset", () => {
     const plan = planStep(
       step({ reachTeammate: { refs: [EMP_REF] } }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     const action = plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null;
     expect(action).not.toHaveProperty("reachRotateFirst");
@@ -438,13 +438,13 @@ describe("planStep: place_ai_call", () => {
   it("carries notifyOwner through to the action (the worker resolves the number)", () => {
     const plan = planStep(
       step({ notifyE164: undefined, notifyOwner: true }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
       notifyOwner: true
     });
     // Absence stays absent (no false "owner" default on existing flows).
-    const without = planStep(step(), { vars: { lead_phone: "+17572390150" } });
+    const without = planStep(step(), { vars: { lead_phone: "+16025550106" } });
     expect(
       without.ok && without.action.kind === "place_ai_call" && "notifyOwner" in without.action
     ).toBe(false);
@@ -453,14 +453,14 @@ describe("planStep: place_ai_call", () => {
   it("carries copySummaryToAssignedAgent through to the action (the worker resolves the agent)", () => {
     const plan = planStep(
       step({ notifyE164: undefined, notifyOwner: true, copySummaryToAssignedAgent: true }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
       notifyOwner: true,
       copySummaryToAssignedAgent: true
     });
     // Absence stays absent: existing flows get no copy by default.
-    const without = planStep(step(), { vars: { lead_phone: "+17572390150" } });
+    const without = planStep(step(), { vars: { lead_phone: "+16025550106" } });
     expect(
       without.ok &&
         without.action.kind === "place_ai_call" &&
@@ -470,13 +470,13 @@ describe("planStep: place_ai_call", () => {
 
   it("keeps an already-E.164 callee, defaults saveAs, and carries a hardcoded transfer target", () => {
     const plan = planStep(
-      step({ notifyE164: undefined, notifyRef: EMP_REF, transfer: { toE164: "+16025245719" } }),
-      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+      step({ notifyE164: undefined, notifyRef: EMP_REF, transfer: { toE164: "+16025550101" } }),
+      { vars: { lead_phone: "+16025550106", lead_name: "Pat Example" } }
     );
     expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
-      to: "+17572390150",
+      to: "+16025550106",
       notifyRef: EMP_REF,
-      transferToE164: "+16025245719",
+      transferToE164: "+16025550101",
       contextNote: "",
       preSmsBody: "",
       saveAs: "call_outcome"
@@ -485,7 +485,7 @@ describe("planStep: place_ai_call", () => {
 
   it("re-entry after the marker is stamped is a no-op (never dials twice)", () => {
     const plan = planStep(step(), {
-      vars: { lead_phone: "+17572390150", __called_call1: "1" }
+      vars: { lead_phone: "+16025550106", __called_call1: "1" }
     });
     expect(plan).toEqual({ ok: true, action: { kind: "set_vars", vars: {} } });
   });
@@ -502,7 +502,7 @@ describe("planStep: place_ai_call", () => {
 
   it("fails when the call script renders empty", () => {
     const plan = planStep(step({ personaTemplate: "{{vars.never_set}}" }), {
-      vars: { lead_phone: "+17572390150" }
+      vars: { lead_phone: "+16025550106" }
     });
     expect(plan).toEqual({
       ok: false,
@@ -514,10 +514,10 @@ describe("planStep: place_ai_call", () => {
 describe("test mode: place_ai_call is simulated", () => {
   const baseAction = {
     kind: "place_ai_call" as const,
-    to: "+17572390150",
+    to: "+16025550106",
     persona: "Hi!",
     contextNote: "",
-    notifyE164: "+16025245719",
+    notifyE164: "+16025550101",
     preSmsBody: "",
     saveAs: "call_outcome",
     marker: "__called_call1"
@@ -526,12 +526,12 @@ describe("test mode: place_ai_call is simulated", () => {
   it("a transfer-configured call resolves as transferred (hardcoded target)", () => {
     const scope = { vars: {} as Record<string, unknown> };
     const result = simulateTestAction(
-      { ...baseAction, transferToE164: "+16025245719", preSmsBody: "pick up!" },
+      { ...baseAction, transferToE164: "+16025550101", preSmsBody: "pick up!" },
       scope
     );
     expect(result).toEqual({
       simulated: "place_ai_call",
-      to: "+17572390150",
+      to: "+16025550106",
       persona: "Hi!",
       pre_alert: "pick up!",
       saved: { call_outcome: "transferred" }
@@ -558,10 +558,10 @@ describe("test mode: place_ai_call is simulated", () => {
   it("the simulated result surfaces the rendered known-details note", () => {
     const scope = { vars: {} as Record<string, unknown> };
     const result = simulateTestAction(
-      { ...baseAction, contextNote: "Their name: Bryan." },
+      { ...baseAction, contextNote: "Their name: Pat Example." },
       scope
     );
-    expect(result).toMatchObject({ known_details: "Their name: Bryan." });
+    expect(result).toMatchObject({ known_details: "Their name: Pat Example." });
   });
 
   it("a planner skip mirrors the live not_placed sentinel", () => {
@@ -607,7 +607,7 @@ function parkedRun(overrides: Record<string, unknown> = {}) {
     id: "run-1",
     status: "awaiting_call",
     context: {
-      vars: { lead_phone: "+17572390150" },
+      vars: { lead_phone: "+16025550106" },
       waiting_call: { step_index: 4, save_as: "attempt_1", marker: "__called_c1" }
     },
     revision: 7,
@@ -632,7 +632,7 @@ describe("resumeFlowRunWithCallOutcome", () => {
     };
     expect(ctx.vars.attempt_1).toBe("transferred");
     expect(ctx.vars.__called_c1).toBe("1");
-    expect(ctx.vars.lead_phone).toBe("+17572390150");
+    expect(ctx.vars.lead_phone).toBe("+16025550106");
     expect(ctx.waiting_call.result).toBe("transferred");
     // A call that ends NORMALLY must set the same companion vars a refusal
     // does, or a template reading the label renders empty on the happy path.
@@ -772,7 +772,7 @@ describe("schema: place_ai_call calling window", () => {
     defWith({
       toVar: "lead_phone",
       personaTemplate: "Hi",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       callWindow
     });
 
@@ -829,7 +829,7 @@ describe("schema: place_ai_call waitMinutes", () => {
     defWith({
       toVar: "lead_phone",
       personaTemplate: "Hi",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       ...extra
     });
 
@@ -847,7 +847,7 @@ describe("planStep: place_ai_call passes the window and wait through", () => {
       type: "place_ai_call",
       toVar: "lead_phone",
       personaTemplate: "Hi {{vars.lead_name}}",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       ...extra
     }) as FlowStep;
   const scope = { vars: { lead_phone: "+16025550123", lead_name: "Sarah" } };
@@ -886,7 +886,7 @@ describe("stepOverridesFlowTimeWindow", () => {
       type: "place_ai_call",
       toVar: "lead_phone",
       personaTemplate: "Hi",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       ...extra
     }) as FlowStep;
   const WINDOW = { timezone: "America/Phoenix", start: "08:30", end: "21:00" };
@@ -930,9 +930,9 @@ describe("place_ai_call: voicemailTemplate", () => {
       issuesOf(
         defWith({
           toVar: "lead_phone",
-          personaTemplate: "Hi {{vars.lead_name}}, calling from Amy's office.",
-          voicemailTemplate: "Hi {{vars.lead_name}}, Amy Laidlaw's office calling, we will try again.",
-          notifyE164: "+16025245719"
+          personaTemplate: "Hi {{vars.lead_name}}, calling from Pat's office.",
+          voicemailTemplate: "Hi {{vars.lead_name}}, Pat Example's office calling, we will try again.",
+          notifyE164: "+16025550101"
         })
       )
     ).toEqual([]);
@@ -944,7 +944,7 @@ describe("place_ai_call: voicemailTemplate", () => {
           toVar: "lead_phone",
           personaTemplate: "Hi there.",
           voicemailTemplate: "Calling about {{vars.lead_addres}}.",
-          notifyE164: "+16025245719"
+          notifyE164: "+16025550101"
         })
       ).some((i) => i.includes("{{vars.lead_addres}} before any step produces it"))
     ).toBe(true);
@@ -971,13 +971,13 @@ describe("place_ai_call: voicemailTemplate", () => {
       toVar: "lead_phone",
       personaTemplate: "Hi {{vars.lead_name}}.",
       voicemailTemplate: "{{vars.lead_name}}",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       saveAs: "call_outcome"
     } as unknown as FlowStep;
-    const withName = planStep(step, { vars: { lead_phone: "+14805551212", lead_name: "Marla" } });
+    const withName = planStep(step, { vars: { lead_phone: "+14805551212", lead_name: "Pat" } });
     expect(
       withName.ok && withName.action.kind === "place_ai_call" ? withName.action : null
-    ).toMatchObject({ voicemailScript: "Marla" });
+    ).toMatchObject({ voicemailScript: "Pat" });
     // Nothing to say is not the same as saying nothing: an all-empty render
     // must fall back to hanging up, not speak silence at a recording.
     const empty = planStep(step, { vars: { lead_phone: "+14805551212" } });
@@ -993,7 +993,7 @@ describe("place_ai_call: voicemailTemplate", () => {
         type: "place_ai_call",
         toVar: "lead_phone",
         personaTemplate: "Hi.",
-        notifyE164: "+16025245719",
+        notifyE164: "+16025550101",
         saveAs: "call_outcome"
       } as unknown as FlowStep,
       { vars: { lead_phone: "+14805551212" } }
@@ -1013,7 +1013,7 @@ describe("place_ai_call: noAnswerSummaryNote", () => {
   const base = {
     toVar: "lead_phone",
     personaTemplate: "Hi.",
-    notifyE164: "+16025245719"
+    notifyE164: "+16025550101"
   };
 
   it("accepts a short templated note and keeps a step that omits it valid", () => {
@@ -1054,13 +1054,13 @@ describe("place_ai_call: noAnswerSummaryNote", () => {
       toVar: "lead_phone",
       personaTemplate: "Hi {{vars.lead_name}}.",
       noAnswerSummaryNote: "and sent text to {{vars.lead_name}}",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       saveAs: "call_outcome"
     } as unknown as FlowStep;
-    const withName = planStep(step, { vars: { lead_phone: "+14805551212", lead_name: "Marla" } });
+    const withName = planStep(step, { vars: { lead_phone: "+14805551212", lead_name: "Pat" } });
     expect(
       withName.ok && withName.action.kind === "place_ai_call" ? withName.action : null
-    ).toMatchObject({ noAnswerSummaryNote: "and sent text to Marla" });
+    ).toMatchObject({ noAnswerSummaryNote: "and sent text to Pat" });
 
     const empty = planStep(
       { ...step, noAnswerSummaryNote: "{{vars.lead_name}}" } as unknown as FlowStep,
@@ -1086,7 +1086,7 @@ describe("place_ai_call: noAnswerSummaryNote", () => {
         type: "place_ai_call",
         toVar: "lead_phone",
         personaTemplate: "Hi.",
-        notifyE164: "+16025245719",
+        notifyE164: "+16025550101",
         saveAs: "call_outcome"
       } as unknown as FlowStep,
       { vars: { lead_phone: "+14805551212" } }

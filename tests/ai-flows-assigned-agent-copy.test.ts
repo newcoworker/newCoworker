@@ -15,17 +15,17 @@ import type { RosterAvailability } from "../supabase/functions/_shared/ai_flows/
  */
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
-const LEAD = "+16026160662";
-const DAVE = "+16025245719";
-const OWNER = "+16026951142";
+const LEAD = "+16025550103";
+const SAM = "+16025550101";
+const OWNER = "+16025550104";
 
 /** Monday 2026-11-23 16:00 UTC (verified: a Monday). */
 const CLOCK = localClock(new Date("2026-11-23T16:00:00Z"), "UTC");
 
 const memberRow = (over: Record<string, unknown> = {}) => ({
   id: "m1",
-  name: "Dave Lane",
-  phone_e164: DAVE,
+  name: "Sam Rivera",
+  phone_e164: SAM,
   active: true,
   ...over
 });
@@ -86,7 +86,7 @@ function resolve(
 describe("resolveAssignedAgentCopy", () => {
   it("resolves the assigned agent number from owner_employee_id", async () => {
     const { db, tables, orFilters } = makeDb([{ data: owned }, { data: memberRow() }]);
-    expect(await resolve(db)).toBe(DAVE);
+    expect(await resolve(db)).toBe(SAM);
     expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
     // The contact is found by the callee's primary number or any alias.
     expect(orFilters).toEqual([`customer_e164.eq.${LEAD},alias_e164s.cs.{${LEAD}}`]);
@@ -102,9 +102,9 @@ describe("resolveAssignedAgentCopy", () => {
 
   it("resolves the copy even when the primary notify number is blank", async () => {
     const { db } = makeDb([{ data: owned }, { data: memberRow() }]);
-    expect(await resolve(db, { notifyE164: "" })).toBe(DAVE);
+    expect(await resolve(db, { notifyE164: "" })).toBe(SAM);
     const { db: dbNull } = makeDb([{ data: owned }, { data: memberRow() }]);
-    expect(await resolve(dbNull, { notifyE164: null })).toBe(DAVE);
+    expect(await resolve(dbNull, { notifyE164: null })).toBe(SAM);
   });
 
   it("returns null when the contact lookup fails or throws", async () => {
@@ -148,7 +148,7 @@ describe("resolveAssignedAgentCopy", () => {
     const { db } = makeDb([{ data: owned }, { data: memberRow() }]);
     // The owner is the assigned agent here (solo-owner shape): the summary
     // already goes to them as the primary recipient, so no copy is sent.
-    expect(await resolve(db, { notifyE164: DAVE })).toBeNull();
+    expect(await resolve(db, { notifyE164: SAM })).toBeNull();
   });
 
   it("skips the copy when the agent is on time off", async () => {
@@ -160,7 +160,7 @@ describe("resolveAssignedAgentCopy", () => {
 
   it("skips the copy when the agent is outside their weekly schedule", async () => {
     const { db } = makeDb([{ data: owned }, { data: memberRow() }]);
-    // Monday 16:00 UTC, but Dave only works Monday 09:00-12:00.
+    // Monday 16:00 UTC, but Sam only works Monday 09:00-12:00.
     const offHours = availability({
       roster: [memberRow({ weekly_schedule: { mon: [["09:00", "12:00"]] } })]
     });
@@ -176,7 +176,7 @@ describe("resolveAssignedAgentCopy", () => {
   });
 
   it("normalizes a spaced member phone before comparing and returning it", async () => {
-    const { db } = makeDb([{ data: owned }, { data: memberRow({ phone_e164: `  ${DAVE} ` }) }]);
-    expect(await resolve(db)).toBe(DAVE);
+    const { db } = makeDb([{ data: owned }, { data: memberRow({ phone_e164: `  ${SAM} ` }) }]);
+    expect(await resolve(db)).toBe(SAM);
   });
 });
