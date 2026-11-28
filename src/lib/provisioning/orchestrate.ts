@@ -7,6 +7,7 @@ import {
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
 import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
@@ -737,11 +738,12 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         db: { listVpsInventory },
         // The unresolved-purchase guard: while another business has an
         // open purchase at the same size, the poll skips unbuilt
-        // attribution instead of guessing. The account-wide purchase
-        // lock is NOT wired here yet: its store needs a migration (a
-        // lock table with an atomic claim RPC), which needs Brian's own
-        // OK. Until then the provisioner logs a warning and proceeds
-        // under this guard + the attribution ceiling alone.
+        // attribution instead of guessing. The account-wide purchase lock
+        // is the first line of defence: it serializes purchases so two
+        // concurrent buys can never attribute the same fresh box, and the
+        // provisioner fails closed when it is absent. The guard + the
+        // attribution ceiling are the second line, not a replacement.
+        purchaseLock: createHostingerPurchaseLockStore(),
         listUnresolvedPurchases: listUnresolvedPurchasesAtSize,
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was

@@ -424,15 +424,16 @@ export type ProvisionVpsDeps = {
   /** Override the clock (testing). Defaults to Date.now. */
   now?: () => number;
   /**
-   * Account-wide purchase lock. Acquired before the purchase POST and
-   * held until this purchase's VM is identified, so two concurrent
-   * purchases can never attribute the same fresh box. When absent the
-   * provisioner logs a warning and proceeds under the guard + ceiling
-   * alone: the production store needs a migration (a lock table with an
-   * atomic claim RPC), which needs Brian's own OK, so it is not wired
-   * yet. Tests inject a fake.
+   * Account-wide purchase lock. REQUIRED: acquired before the purchase POST
+   * and held until this purchase's VM is identified, so two concurrent
+   * purchases can never attribute the same fresh box. A call without one
+   * fails closed at entry instead of buying unserialized: there used to be
+   * a warning-only fallback (proceed under the guard + ceiling alone) while
+   * the production store needed a migration; the store now exists
+   * (src/lib/db/hostinger-purchase-locks.ts) and both production call sites
+   * wire it. Tests inject a fake.
    */
-  purchaseLock?: HostingerPurchaseLock;
+  purchaseLock: HostingerPurchaseLock;
   /** Bounded wait for the purchase lock; defaults to PURCHASE_LOCK_WAIT_MS. */
   purchaseLockWaitMs?: number;
   /**
@@ -463,6 +464,16 @@ export async function provisionVpsForBusiness(
   input: ProvisionVpsForBusinessInput,
   deps: ProvisionVpsDeps
 ): Promise<ProvisionVpsForBusinessResult> {
+  // Fail closed before any side effect: without the account-wide purchase
+  // lock there is nothing serializing purchases, so a call that forgot to
+  // wire it must never reach the charge. The type makes the dep required;
+  // this guards the JS callers and the tests that pass undefined.
+  if (!deps.purchaseLock) {
+    throw new Error(
+      "provisionVpsForBusiness: purchaseLock is required; refusing to buy " +
+        "without the account-wide Hostinger purchase lock"
+    );
+  }
   const {
     client,
     /* c8 ignore next -- production default; tests inject a fake keypair */
@@ -667,25 +678,18 @@ export async function provisionVpsForBusiness(
     // and then yields (no charge, no reconcile) so the resumable flow
     // retries.
     let purchaseLockHandle: HostingerPurchaseLockHandle | null = null;
-    if (deps.purchaseLock) {
-      purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
-        businessId: input.businessId,
-        waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
-        retryMs: pollInterval,
-        ttlMs: PURCHASE_LOCK_TTL_MS,
-        sleep,
-        now
-      });
-      if (!purchaseLockHandle) {
-        throw new HostingerPurchaseLockYieldError(
-          input.businessId,
-          deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS
-        );
-      }
-    } else {
-      logger.warn(
-        "provisionVps: no purchase lock configured; proceeding under the unresolved-purchase guard and attribution ceiling alone",
-        { businessId: input.businessId }
+    purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
+      businessId: input.businessId,
+      waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
+      retryMs: pollInterval,
+      ttlMs: PURCHASE_LOCK_TTL_MS,
+      sleep,
+      now
+    });
+    if (!purchaseLockHandle) {
+      throw new HostingerPurchaseLockYieldError(
+        input.businessId,
+        deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS
       );
     }
     // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
