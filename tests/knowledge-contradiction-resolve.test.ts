@@ -2820,6 +2820,154 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites a Monday flow step when the step states the day's hours", async () => {
+    // Round 27 (item 1, Bugbot 6897gN): the day path also runs for
+    // flow locations, where there is no document context: the step
+    // itself is the whole source, so the rewrite pins the one
+    // sentence stating the excerpt for Monday. The row is built from
+    // detection on the test documents, flow source included.
+    const stepBody = "Open Monday 9am-5pm.";
+    const identityDoc = "## Hours\nMonday 6am-7am.";
+    const memoryDoc = "## Hours\nMonday 6am-7am.";
+    const detected = detectConflicts([
+      { source: "identity", location: "identity.md", text: identityDoc, ref: { kind: "identity" } },
+      { source: "memory", location: "memory.md", text: memoryDoc, ref: { kind: "memory" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: stepBody,
+        ref: { kind: "flow", flowId: FLOW_ID, flowName: "KYP Leads", stepId: "send_sms", field: "body" }
+      }
+    ]).find((conflict) => conflict.factKey === "hours:monday");
+    if (!detected) throw new Error("No hours:monday conflict detected for the test documents.");
+    const conflict = {
+      ...kypConflict(),
+      fact_key: detected.factKey,
+      fact_label: detected.factLabel,
+      kind: detected.kind,
+      values: detected.values
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = identityDoc;
+    harness.state.memoryDoc = memoryDoc;
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body = stepBody;
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body).toBe(
+      "Open Monday 6am-7am."
+    );
+    const flowEdit = result.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("rewritten");
+    expect(flowEdit?.before).toBe(stepBody);
+    expect(flowEdit?.after).toBe("Open Monday 6am-7am.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a Monday flow step when the hours sit in a segment naming two days", async () => {
+    // Round 27 (item 1, Bugbot 6897gN): the both-days guard also runs
+    // for flow locations, where there is no document context. The
+    // step states Monday's hours in a segment naming Monday and
+    // Tuesday, so no replacement can touch Monday alone and the
+    // location fails instead of guessing. Detection cannot build
+    // this row (the step keys to Monday plus Tuesday), so the row is
+    // hand-built like the other both-days tests.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:monday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "9am-5pm",
+              ref: { kind: "flow", flowId: FLOW_ID, flowName: "KYP Leads", stepId: "send_sms", field: "body" }
+            }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "6am-7am", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Hours\nMonday 6am-7am.";
+    harness.state.memoryDoc = "## Hours\nMonday 6am-7am.";
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body = "Mon-Tue 9am-5pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body).toBe(
+      "Mon-Tue 9am-5pm."
+    );
+    expect(harness.deps.persistFlow).not.toHaveBeenCalled();
+    const flowEdit = result.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("failed");
+    expect(flowEdit?.reason).toContain("naming two days");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("fails a Monday flow step when the day-less part cannot be pinned down", async () => {
+    // Round 27 (item 1, Bugbot 6897gN): the ambiguous guard also runs
+    // for flow locations, where there is no document context. The
+    // leading "9am-5pm" borrows its day from a later segment with
+    // its own hours, so it is ambiguous for every day and the
+    // location fails with the pinned-down reason instead of guessing.
+    // Detection cannot build this row (the part binds to no day), so
+    // the row is hand-built like the other ambiguous tests.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:monday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "9am-5pm",
+              ref: { kind: "flow", flowId: FLOW_ID, flowName: "KYP Leads", stepId: "send_sms", field: "body" }
+            }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "6am-7am", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Hours\nMonday 6am-7am.";
+    harness.state.memoryDoc = "## Hours\nMonday 6am-7am.";
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
+      "Open 9am-5pm, Mondays 10am-2pm";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body).toBe(
+      "Open 9am-5pm, Mondays 10am-2pm"
+    );
+    expect(harness.deps.persistFlow).not.toHaveBeenCalled();
+    const flowEdit = result.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("failed");
+    expect(flowEdit?.reason).toContain("cannot be pinned down");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
   it("rewrites only the Wed-Thu segment when the list splits across two ranges", async () => {
     // Round 25 (item 3): "Wed, Thu" is one list stating the second
     // range's hours, so confirming 6am-7am for Wednesday plus
