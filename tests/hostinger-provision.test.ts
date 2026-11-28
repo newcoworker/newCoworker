@@ -23,6 +23,7 @@ import {
   truncateBusinessId
 } from "@/lib/hostinger/provision";
 import type { HostingerClient } from "@/lib/hostinger/client";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 
 function makeClientStub<T extends Record<string, unknown> = Record<string, never>>(
   overrides: T = {} as T
@@ -4574,5 +4575,322 @@ describe("provisionVpsForBusiness purchase lock required (round 2)", () => {
     expect(generateKeypair).not.toHaveBeenCalled();
     expect(client.createPublicKey).not.toHaveBeenCalled();
     expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+  });
+});
+
+describe("provisionVpsForBusiness shared-account serialization (round 3)", () => {
+  /**
+   * NCPO repro, Nov 28 2026: three buyers share one Hostinger account
+   * (one VM list for every client). A purchase adds an unbuilt "KVM 1"
+   * box with Hostinger's default hostname, visible 30ms later for the
+   * first order and 200ms later for the second and third; /setup changes
+   * the hostname 100ms after it is accepted. The buyers run in
+   * Promise.all with pollIntervalMs 5 and real sleeps, through the real
+   * createHostingerPurchaseLockStore over an in-memory model of the three
+   * RPCs (same WHERE clauses as migration 20261128065050), with
+   * listUnresolvedPurchases stubbed to an empty list to isolate the lock.
+   *
+   * On 3bcd01b40, biz-b runs /setup on biz-a's box: A releases the lock
+   * right after identification, before /setup takes effect, and B's
+   * unbuilt window (its purchaseStartedAt minus 5s of skew slack) still
+   * covers A's still-unbuilt box. The fix sleeps before the release
+   * until the identified box's created_at + 5s + 1ms, so by the time B
+   * can claim, B's window starts after A's box was created.
+   */
+  type SharedBox = {
+    id: number;
+    state: string;
+    hostname: string;
+    plan: string;
+    created_at: string;
+    visibleAtMs: number;
+  };
+
+  function makeSharedAccount() {
+    const boxes: SharedBox[] = [];
+    const events: string[] = [];
+    const setupCalls: Array<{ businessId: string; vmId: number }> = [];
+    const ownBoxId = new Map<string, number>();
+    let nextId = 3000001;
+    let purchaseCount = 0;
+
+    // In-memory model of the three lock RPCs (same WHERE clauses as the
+    // migration): claim grants only when no unexpired lease is held and
+    // mints a per-claim holder id; renew and release only when the holder
+    // matches and (for renew) the lease is unexpired.
+    let row: { business_id: string; holder_id: string; locked_until: number } | null = null;
+    let holderSeq = 0;
+    const lockDb = {
+      rpc: vi.fn(async (fn: string, params: Record<string, unknown>) => {
+        const nowMs = Date.now();
+        if (fn === "try_claim_hostinger_purchase_lock") {
+          if (!row || row.locked_until <= nowMs) {
+            const holderId = `00000000-0000-4000-8000-${String(++holderSeq).padStart(12, "0")}`;
+            row = {
+              business_id: params.p_business_id as string,
+              holder_id: holderId,
+              locked_until: nowMs + (params.p_lease_minutes as number) * 60_000
+            };
+            events.push(`grant:${params.p_business_id as string}`);
+            return { data: holderId, error: null };
+          }
+          return { data: null, error: null };
+        }
+        if (fn === "renew_hostinger_purchase_lock") {
+          if (
+            row &&
+            row.business_id === params.p_business_id &&
+            row.holder_id === params.p_holder_id &&
+            row.locked_until > nowMs
+          ) {
+            row.locked_until = nowMs + (params.p_lease_minutes as number) * 60_000;
+            return { data: true, error: null };
+          }
+          return { data: false, error: null };
+        }
+        if (fn === "release_hostinger_purchase_lock") {
+          if (
+            row &&
+            row.business_id === params.p_business_id &&
+            row.holder_id === params.p_holder_id
+          ) {
+            events.push(`release:${params.p_business_id as string}`);
+            row = null;
+            return { data: true, error: null };
+          }
+          return { data: false, error: null };
+        }
+        throw new Error(`unexpected lock rpc ${fn}`);
+      })
+    };
+
+    function makeBuyerClient(businessId: string) {
+      const hostname = defaultPurchaseHostname(businessId);
+      return makeClientStub({
+        purchaseVirtualMachine: vi.fn(async () => {
+          events.push(`purchase:${businessId}`);
+          const id = nextId++;
+          const visibleDelayMs = purchaseCount === 0 ? 30 : 200;
+          purchaseCount++;
+          const box: SharedBox = {
+            id,
+            state: "initial",
+            hostname: `srv${id}.hstgr.cloud`,
+            plan: "KVM 1",
+            created_at: new Date().toISOString(),
+            visibleAtMs: Date.now() + visibleDelayMs
+          };
+          boxes.push(box);
+          ownBoxId.set(businessId, id);
+          return {
+            orderId: `o-${businessId}`,
+            virtualMachines: [],
+            status: "payment_initiated",
+            subscriptionId: null
+          };
+        }),
+        listVirtualMachines: vi.fn(async () =>
+          boxes
+            .filter((b) => b.visibleAtMs <= Date.now())
+            .map((b) => ({ ...b }))
+        ),
+        setupVirtualMachine: vi.fn(async (vmId: number) => {
+          setupCalls.push({ businessId, vmId });
+          // /setup changes the hostname 100ms after it is accepted.
+          setTimeout(() => {
+            const box = boxes.find((b) => b.id === vmId);
+            if (box) box.hostname = hostname;
+          }, 100);
+          return { id: 1, name: "a", state: "initiated" };
+        }),
+        getVirtualMachine: vi.fn(async (vmId: number) => {
+          const box = boxes.find((b) => b.id === vmId);
+          return {
+            id: vmId,
+            state: "running",
+            ipv4: [{ id: 1, address: "1.2.3.4" }],
+            hostname: box?.hostname,
+            plan: box?.plan,
+            created_at: box?.created_at
+          };
+        })
+      });
+    }
+
+    async function runBuyer(businessId: string, purchaseLock: unknown) {
+      return provisionVpsForBusiness(
+        { businessId, tier: "starter", pollIntervalMs: 5, readyTimeoutMs: 60_000 },
+        {
+          client: makeBuyerClient(businessId) as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+          db: {
+            insertVpsSshKey: vi.fn().mockResolvedValue({
+              id: "row-uuid",
+              business_id: businessId,
+              hostinger_vps_id: "3000001",
+              hostinger_public_key_id: 9,
+              public_key: fakeKeypair.publicKey,
+              private_key_pem: fakeKeypair.privateKeyPem,
+              fingerprint_sha256: fakeKeypair.fingerprintSha256,
+              ssh_username: "root",
+              created_at: "2026-01-01T00:00:00Z",
+              rotated_at: null
+            }),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: purchaseLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+    }
+
+    return { events, setupCalls, ownBoxId, lockDb, runBuyer };
+  }
+
+  it("serializes three concurrent buyers: every /setup targets the caller's own box", async () => {
+    const shared = makeSharedAccount();
+    const store = createHostingerPurchaseLockStore(shared.lockDb as never);
+    const buyers = ["biz-a", "biz-b", "biz-c"];
+    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, store)));
+    expect(results).toHaveLength(3);
+    for (const [i, result] of results.entries()) {
+      expect(result.virtualMachineId).toBe(shared.ownBoxId.get(buyers[i]!));
+    }
+    // Every /setup targeted the caller's own box.
+    expect(shared.setupCalls).toHaveLength(3);
+    for (const call of shared.setupCalls) {
+      expect(call.vmId).toBe(shared.ownBoxId.get(call.businessId));
+    }
+    // Claim, purchase, release never interleave across buyers: each
+    // buyer's span runs grant, then purchase, then release, with no other
+    // buyer's grant or purchase inside it.
+    let active: string | null = null;
+    for (const event of shared.events) {
+      const [kind, biz] = event.split(":");
+      if (kind === "grant") {
+        expect(active).toBeNull();
+        active = biz;
+      } else if (kind === "purchase") {
+        expect(active).toBe(biz);
+      } else if (kind === "release") {
+        expect(active).toBe(biz);
+        active = null;
+      }
+    }
+    expect(active).toBeNull();
+  }, 60_000);
+
+  it("control: without serialization the harness catches the race (a buyer sets up another's box)", async () => {
+    // Pass-through lock: every claim grants immediately, so the buyers
+    // run unserialized. The harness must catch the race: at least one
+    // buyer runs /setup on another buyer's box. If this test ever goes
+    // green, the serialization test above is vacuous.
+    const shared = makeSharedAccount();
+    const passThroughLock = {
+      acquire: async () => ({
+        release: async () => undefined,
+        heartbeat: async () => true
+      })
+    };
+    const buyers = ["biz-a", "biz-b", "biz-c"];
+    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, passThroughLock)));
+    expect(results).toHaveLength(3);
+    expect(shared.setupCalls.length).toBeGreaterThan(0);
+    const crossSetups = shared.setupCalls.filter(
+      (call) => call.vmId !== shared.ownBoxId.get(call.businessId)
+    );
+    expect(crossSetups.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("fails closed when the heartbeat throws past the lock TTL bound", async () => {
+    // Hardening 3: a throwing renew is tolerated only while the last
+    // successful claim or renew is within PURCHASE_LOCK_TTL_MS minus 2
+    // min. The fake clock advances 10 min per sleep, so the bound
+    // (28 min) trips on the fourth poll tick, before the matching VM
+    // appears: no /setup, a purchase-lock-lost throw, and a release.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const matchingVm = {
+      id: 3000002,
+      state: "initial",
+      hostname: "srv3000002.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date(startMs).toISOString()
+    };
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [matchingVm]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heartbeat = vi.fn(async () => {
+      throw new Error("renew rpc down");
+    });
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 25 * 60_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async () => {
+            nowMs += 10 * 60_000;
+          }),
+          now: () => nowMs,
+          db: {
+            insertVpsSshKey: dbInsert,
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: heldLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/purchase lock lost/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
   });
 });

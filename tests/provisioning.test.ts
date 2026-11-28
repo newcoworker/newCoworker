@@ -109,7 +109,9 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 // client; capture inserts so tests can assert the owner notice is logged.
 // The rpc stub answers the Hostinger purchase lock claim/renew/release:
 // defaultVpsProvisioner wires the real store, and the claim must grant
-// (data true) for the two tests that drive the real provisioner.
+// (data true) for the two tests that drive the real provisioner. The
+// holder-id change (round 3) updates this stub to return a uuid for the
+// claim, alongside the new store.
 const outboundLogInsert = vi.fn().mockResolvedValue({ error: null });
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn().mockResolvedValue({
@@ -7121,6 +7123,39 @@ describe("provisioning/orchestrate", () => {
       // catch block doesn't suppress the upfront recording, only adds
       // a terminal `failed` row after.
       expect(recordMock.mock.calls[0][0].phase).toBe("started");
+    });
+
+    it("records a non-terminal thinking row when vpsProvisioner yields the purchase lock", async () => {
+      // A yield is not a failure: another purchase holds the lock, so
+      // the dashboard must keep showing the provision in progress, not
+      // a terminal failure. The top-level catch writes a thinking row
+      // ("Waiting for another Hostinger purchase to finish; will retry
+      // automatically") and rethrows, so the job stays running and the
+      // watchdog re-claims it on a later tick.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-1", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-1", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
     });
 
     it("includes endpoint, status, and body in the failure message when the error is a HostingerApiError", async () => {

@@ -34,6 +34,7 @@ import {
   PROVISIONING_STALE_AFTER_MS,
   type ProvisioningJobRow
 } from "@/lib/provisioning/jobs";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -409,6 +410,26 @@ describe("runProvisioningJob", () => {
       })
     ).rejects.toThrow("Hostinger 402");
     expect(markOutcome).toHaveBeenCalledWith(BIZ, "failed", "Hostinger 402");
+  });
+
+  it("does not mark the job failed when the orchestrator yields the purchase lock", async () => {
+    // A yield is not a failure: another purchase holds the lock, so the
+    // job must stay running and the watchdog must be able to re-claim it
+    // on a later tick. Marking it failed would take it out of the
+    // claimable set (claim_stalled_provisioning_job only claims queued
+    // or running jobs) and the provision would never retry.
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi.fn(async () => {
+      throw new HostingerPurchaseLockYieldError(BIZ, 1);
+    });
+    await expect(
+      runProvisioningJob(JOB_ROW, {
+        orchestrate,
+        markRunning: vi.fn(async () => undefined),
+        markOutcome
+      })
+    ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    expect(markOutcome).not.toHaveBeenCalled();
   });
 
   it("treats every ledger write as best-effort (marker failures never break the provision)", async () => {
@@ -1070,5 +1091,53 @@ describe("retryStalledProvisioningJob", () => {
       markOutcome: vi.fn(async () => undefined)
     });
     expect(result).toMatchObject({ kind: "retry_failed", error: "plain failure" });
+  });
+
+  it("returns retry_yielded without marking failed when the retry yields the purchase lock", async () => {
+    // The watchdog's runProvisioningJob call rethrows the yield (the job
+    // stays running, no failed mark), so the retry surfaces its own kind:
+    // alertFromWatchdogResult only alerts on retry_failed, so a yield
+    // must not come back as retry_failed or ops gets a failure email for
+    // a purchase that is simply waiting its turn.
+    const markOutcome = vi.fn(async () => undefined);
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => JOB_ROW),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      orchestrate: vi.fn(async () => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 1);
+      }),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+  it("re-claims the still-running job on a later tick after a yield", async () => {
+    // Tick 1: the claimed job yields, stays running, no failed mark.
+    // Tick 2: the watchdog claims the same still-running row again
+    // (claim_stalled_provisioning_job claims queued or running rows
+    // with a stale heartbeat) and the retry succeeds. The job is never
+    // marked failed at any point.
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi
+      .fn()
+      .mockRejectedValueOnce(new HostingerPurchaseLockYieldError(BIZ, 1))
+      .mockResolvedValueOnce(okResult);
+    const deps = {
+      claim: vi.fn(async () => JOB_ROW),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      orchestrate,
+      markOutcome
+    };
+    const first = await retryStalledProvisioningJob(deps);
+    expect(first).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+    const second = await retryStalledProvisioningJob(deps);
+    expect(second).toEqual({ kind: "retried", businessId: BIZ, attempts: 2 });
+    expect(orchestrate).toHaveBeenCalledTimes(2);
+    expect(markOutcome).not.toHaveBeenCalledWith(BIZ, "failed", expect.anything());
+    expect(markOutcome).toHaveBeenCalledWith(BIZ, "succeeded");
   });
 });
