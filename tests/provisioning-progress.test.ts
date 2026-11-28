@@ -1233,4 +1233,31 @@ describe("getLatestMigrationStatus", () => {
     );
     await expect(getLatestMigrationStatus(BIZ)).rejects.toThrow("getLatestMigrationStatus: db fail");
   });
+
+  it("coerces a non-string phase and a non-number percent", async () => {
+    const db = migrationDb({
+      data: {
+        log_payload: {
+          phase: 42,
+          percent: "high",
+          message: "deploy complete",
+          source: "vps",
+          newVmId: 1900001
+        },
+        created_at: "2026-07-20T12:00:00.000Z",
+        status: "thinking"
+      },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const latest = await getLatestMigrationStatus(BIZ);
+    expect(latest).toEqual({
+      phase: "",
+      percent: 0,
+      updatedAt: "2026-07-20T12:00:00.000Z",
+      logStatus: "thinking",
+      detail: { newVmId: 1900001 }
+    });
+  });
 });

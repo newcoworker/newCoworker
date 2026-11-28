@@ -691,6 +691,68 @@ describe("retryStalledProvisioningJob", () => {
     });
   });
 
+  it("passes a kvm8 job row's size to the resume", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm8",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: "kvm8",
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
+  it("passes null for an unrecognised job row size instead of failing the job", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm9",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: null,
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
   it("leaves the job running when the resume advances a phase but is not terminal", async () => {
     const markOutcome = vi.fn(async () => undefined);
     const orchestrate = vi.fn(async () => okResult);
