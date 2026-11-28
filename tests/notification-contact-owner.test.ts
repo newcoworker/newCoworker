@@ -4,6 +4,7 @@ import {
   contactIdentityPhones,
   decideOwnerRedirect,
   filterUnownedBroadcastTeam,
+  resolveAssignedAgentMember,
   resolveContactOwnerTarget,
   resolveRotationLeadTag,
   type OwnerContactRow,
@@ -1022,5 +1023,66 @@ describe("resolveRotationLeadTag", () => {
     ]);
     const out = await resolveRotationLeadTag(db, BIZ, LEAD, "   ", { vars: {} });
     expect(out).toBe("buyer");
+  });
+});
+
+describe("resolveAssignedAgentMember", () => {
+  /**
+   * The dialed contact's assigned agent for reachAssignedAgentFirst: the
+   * owned rung of the contact-owner ladder (contact by alias-aware phone,
+   * then owner_employee_id, then an ACTIVE roster row with a phone), without
+   * the alert fallbacks. Null is a no-op: the worker rings the authored
+   * ladder unchanged, and a lookup failure must never drop the call.
+   */
+  it("resolves the owning employee end to end", async () => {
+    const { db, tables } = makeDb([{ data: owned }, { data: dave() }]);
+    expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toEqual({
+      memberId: "m1",
+      name: "Dave Lane",
+      phone: DAVE
+    });
+    expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
+  });
+
+  it("issues NO query at all without a usable phone", async () => {
+    for (const phone of ["", "   ", null, undefined, "not a phone"]) {
+      const { db, tables } = makeDb([]);
+      expect(await resolveAssignedAgentMember(db, BIZ, phone)).toBeNull();
+      expect(tables).toEqual([]);
+    }
+  });
+
+  it("is a no-op when the contact is unowned or not found", async () => {
+    for (const contact of [{ id: "c1", owner_employee_id: null }, null]) {
+      const { db, tables } = makeDb([{ data: contact }]);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+      expect(tables).toEqual(["contacts"]);
+    }
+  });
+
+  it("is a no-op when the owner row is missing, inactive, or has no phone", async () => {
+    const cases: Array<{ data: unknown; label: string }> = [
+      { data: null, label: "missing" },
+      { data: dave({ active: false }), label: "inactive" },
+      { data: dave({ phone_e164: "   " }), label: "no phone" },
+      { data: dave({ phone_e164: null }), label: "null phone" }
+    ];
+    for (const { data } of cases) {
+      const { db } = makeDb([{ data: owned }, { data }]);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+    }
+  });
+
+  it("is a no-op when either lookup errors or throws", async () => {
+    const scripts: Scripted[][] = [
+      [{ error: { message: "contacts down" } }],
+      [{ data: owned }, { error: { message: "roster down" } }],
+      [{ throws: true }],
+      [{ data: owned }, { throws: true }]
+    ];
+    for (const script of scripts) {
+      const { db } = makeDb(script);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+    }
   });
 });
