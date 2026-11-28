@@ -24,16 +24,24 @@ export type WtClientState = {
   callerE164: string;
   /** Transfer target's E.164. */
   recipientE164: string;
+  // Present only for AI receptionist transfer_to_owner legs built by the
+  // voice bridge. A machine verdict on a bridge leg records the failure but
+  // leaves the leg up so the caller can leave the owner a voicemail; every
+  // other leg is hung up. Omitted for ladder, ring_handoff, and Clever cue
+  // legs, which the edge builds without a kind.
+  kind?: "bridge";
 };
 
 /**
  * Plain-text client_state we attach to a warm-transfer leg:
- * `wt:<businessId>:<callerE164>:<recipientE164>`. Telnyx requires client_state
- * to be base64; the transfer helpers base64-encode it, so this returns plain
- * text (mirrors `encodeHandoffClientState`).
+ * `wt:<businessId>:<callerE164>:<recipientE164>` (plus `:bridge` for a voice
+ * bridge receptionist leg). Telnyx requires client_state to be base64; the
+ * transfer helpers base64-encode it, so this returns plain text (mirrors
+ * `encodeHandoffClientState`).
  */
 export function encodeWtClientState(state: WtClientState): string {
-  return `${WT_CS_PREFIX}:${state.businessId}:${state.callerE164}:${state.recipientE164}`;
+  const base = `${WT_CS_PREFIX}:${state.businessId}:${state.callerE164}:${state.recipientE164}`;
+  return state.kind === "bridge" ? `${base}:bridge` : base;
 }
 
 /**
@@ -53,12 +61,18 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
   }
   if (!text.startsWith(`${WT_CS_PREFIX}:`)) return null;
   // businessId is a uuid and both numbers are E.164, none contain ':', so a
-  // plain split yields exactly 4 segments.
+  // plain split yields 4 segments, or 5 when the leg carries a kind.
   const parts = text.split(":");
-  if (parts.length !== 4) return null;
+  if (parts.length !== 4 && parts.length !== 5) return null;
   const [, businessId, callerE164, recipientE164] = parts;
   if (!businessId || !recipientE164) return null;
-  return { businessId, callerE164, recipientE164 };
+  if (parts.length === 5 && parts[4] !== "bridge") return null;
+  return {
+    businessId,
+    callerE164,
+    recipientE164,
+    kind: parts.length === 5 ? "bridge" : undefined
+  };
 }
 
 /** Trim to a comparable E.164 (nullish → ""). */
@@ -106,16 +120,26 @@ export function buildRecipientMessage(outcome: WtOutcome, callerLabel: string): 
 }
 
 /**
- * Delay before a bridged transfer's success text goes out (10 to 12 seconds).
- * A carrier voicemail pickup bridges the leg, and the AMD verdict lands
- * seconds after the bridge; sending success immediately told the owner the
- * transfer succeeded before the verdict could cancel it. The text now waits
+ * The AMD yank window: how long after a transfer Telnyx's premium AMD can
+ * still yank the leg with a machine verdict. The delayed "success" text must
+ * wait at least this long, or a verdict landing between the success text and
+ * the yank sends "success" then "missed" for the same leg. This constant
+ * used to live as a local in telnyx-voice-call-end; it moved here so the edge
+ * and this module share one value and the two can never drift apart again.
+ */
+export const HANDOFF_AMD_YANK_WINDOW_MS = 15_000;
+
+/**
+ * Delay before a bridged transfer's success text goes out. It waits the full
+ * yank window (see HANDOFF_AMD_YANK_WINDOW_MS): a carrier voicemail pickup
+ * bridges the leg, and the AMD verdict lands seconds after the bridge, so the
+ * text must not go out while a verdict can still cancel it. The text waits
  * this long in a background task, and a machine verdict inside the window
  * claims the leg's dedup key with a failure notice, so the delayed send finds
  * it taken and stays silent. A verdict after the window is the known residual:
  * the text already went out and cannot be recalled.
  */
-export const WT_SUCCESS_DELAY_MS = 11_000;
+export const WT_SUCCESS_DELAY_MS = HANDOFF_AMD_YANK_WINDOW_MS;
 
 /** Should a delayed success text go out? A marked machine cancels it. */
 export function shouldSendDelayedSuccess(machineMarked: boolean): boolean {
@@ -170,6 +194,36 @@ export const MISSED_CALLBACK_WAIT_MS = 5000;
 /** Terminal missed-transfer text to a ladder target: caller + business-local time. */
 export function buildMissedTransferMessage(callerLabel: string, timeLabel: string): string {
   return `Missed live transfer for ${callerLabel} at ${timeLabel}. Please call back.`;
+}
+
+export type MissedCallbackText = {
+  toE164: string;
+  dedupeKey: string;
+};
+
+// The terminal missed-callback broadcast: one text per ladder target, in
+// ladder order, plus one copy to the tenant owner when the owner is not
+// already a target. Each text carries its own dedup key so a redelivered
+// hangup webhook can never re-send one: step targets key by their original
+// step index, the owner copy by the literal "owner".
+export function planMissedCallbackTexts(args: {
+  steps: Array<{ to_e164: string }>;
+  ownerE164?: string | null;
+  aLeg: string;
+}): MissedCallbackText[] {
+  const owner = normE164(args.ownerE164);
+  const seen = new Set<string>();
+  const plan: MissedCallbackText[] = [];
+  args.steps.forEach((step, i) => {
+    const to = normE164(step.to_e164);
+    if (!to || seen.has(to)) return;
+    seen.add(to);
+    plan.push({ toE164: to, dedupeKey: `hl:missed:${args.aLeg}:${i}` });
+  });
+  if (owner && !seen.has(owner)) {
+    plan.push({ toE164: owner, dedupeKey: `hl:missed:${args.aLeg}:owner` });
+  }
+  return plan;
 }
 
 /**

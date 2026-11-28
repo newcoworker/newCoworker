@@ -305,6 +305,16 @@ export function planHandoffAdvance(args: {
   return { kind: "hangup" };
 }
 
+// Whether advanceHandoff sends the per-step failed notice when a step fails.
+// A missed_callback ladder ends in a terminal broadcast that texts every
+// target once, so a per-step notice on top of it would double-text the ladder
+// for one missed call. Every other chain keeps per-step notices: a ring
+// chain has no terminal broadcast, and a ladder that takes the AI takeover
+// never reaches one.
+export function shouldSendPerStepMiss(ctx: HandoffContext): boolean {
+  return ctx.missed_callback !== true;
+}
+
 /**
  * Coerce a step's `ring_secs` to a positive integer, defaulting to 20. JSONB
  * values can arrive as numbers OR numeric strings (e.g. `"45"`), so accept both;
