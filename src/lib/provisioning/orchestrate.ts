@@ -1320,6 +1320,30 @@ export async function orchestrateProvisioning(
       deps
     );
   } catch (err) {
+    // A purchase-lock yield is not a failure: another purchase holds the
+    // lock, so no purchase was attempted and nothing failed. Record a
+    // non-terminal thinking row instead of a failed one, so the dashboard
+    // keeps showing the provision in progress (and the watchdog's
+    // non-signup path falls through to a full orchestrate on the next
+    // tick), then rethrow so the job stays running for the retry.
+    if (err instanceof HostingerPurchaseLockYieldError) {
+      try {
+        await recordProvisioningProgress({
+          businessId,
+          phase: "started",
+          percent: 5,
+          message: "Waiting for another Hostinger purchase to finish; will retry automatically",
+          source: "orchestrator",
+          status: "thinking"
+        });
+      } catch (logErr) {
+        logger.warn("Failed to record provisioning yield row", {
+          businessId,
+          error: logErr instanceof Error ? logErr.message : String(logErr)
+        });
+      }
+      throw err;
+    }
     // Top-level safety net. Several inner steps already record their own
     // `status: "error"` rows AND swallow the error (cloudflare, DID, deploy),
     // but the calls before the cloudflare phase, `vpsProvisioner`,

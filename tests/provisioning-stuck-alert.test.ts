@@ -471,11 +471,7 @@ describe("alertFromWatchdogResult", () => {
     // would cry failure for a purchase that is simply waiting its turn.
     const sendEmail = vi.fn(async () => true);
     await alertFromWatchdogResult(
-      // Regression guard, not a fail-first test: the alert function needs
-      // no change for the new kind (it only alerts on retry_failed and
-      // exhaustedFailed), so this passes before and after. The cast keeps
-      // the literal typeable until jobs.ts gains the retry_yielded kind.
-      { kind: "retry_yielded", businessId: "biz-a", attempts: 1 } as never,
+      { kind: "retry_yielded", businessId: "biz-a", attempts: 1 },
       {
         sendEmail,
         hasPriorAlert: async () => false,
