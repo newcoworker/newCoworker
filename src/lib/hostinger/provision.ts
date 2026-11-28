@@ -698,6 +698,12 @@ export async function provisionVpsForBusiness(
     // post-install-script step already holds: no money moves on a throw here.
     let order: VirtualMachineOrder;
     let vm: VirtualMachine;
+    // The box this purchase identified (response VM on the completed
+    // path, polled VM on the payment_initiated path). The release below
+    // waits until it is older than the next buyer's skew window, so a
+    // buyer that claims right after this release can never match it as
+    // its own unbuilt box.
+    let identifiedVm: VirtualMachine | null = null;
     // True only when the VM below came from the pending-order poll: a
     // completed purchase's response VM had its embedded setup applied by
     // Hostinger, so it must never get a second /setup even when the
@@ -732,6 +738,7 @@ export async function provisionVpsForBusiness(
       // place that knows what a purchase reply looks like.
       order = await client.purchaseVirtualMachine(purchaseReq);
       vm = order.virtualMachines[0];
+      identifiedVm = vm;
       if (order.status === "payment_initiated") {
       // The charge landed but payment has not settled yet, so Hostinger
       // returned an order with no VM. Emit purchase_pending the moment
@@ -801,8 +808,37 @@ export async function provisionVpsForBusiness(
         listUnresolvedPurchases: deps.listUnresolvedPurchases
       });
       polledForPendingVm = true;
+      identifiedVm = vm;
     }
     } finally {
+      // Serialize the release past the 5s clock-skew window. The next
+      // buyer's unbuilt window starts at its own purchaseStartedAt minus
+      // 5s of slack, so if this box was created less than 5s ago, the
+      // next buyer could claim and stamp its start within 5s of this
+      // box's created_at, see this still-unbuilt box as its only
+      // candidate, and run /setup with its own hostname and key on this
+      // box before this purchase's /setup takes effect. Wait until
+      // created_at + 5s + 1ms before releasing: normally zero, since the
+      // box is already older. A wait failure never masks the outcome.
+      if (identifiedVm) {
+        const createdAtMs = Date.parse(identifiedVm.created_at ?? "");
+        if (Number.isFinite(createdAtMs)) {
+          const skewWaitMs = createdAtMs + 5_000 + 1 - now();
+          if (skewWaitMs > 0) {
+            try {
+              await sleep(skewWaitMs);
+            } catch (waitErr) {
+              logger.warn(
+                "provisionVps: skew wait before purchase lock release failed; releasing anyway",
+                {
+                  businessId: input.businessId,
+                  error: errToMessage(waitErr)
+                }
+              );
+            }
+          }
+        }
+      }
       // The VM is identified (or the attempt failed closed): release the
       // lock so the next purchaser can buy. A failed release must never
       // mask the outcome; the TTL reclaims a leaked lease. The handle is
