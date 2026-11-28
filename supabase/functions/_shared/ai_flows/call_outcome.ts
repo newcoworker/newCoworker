@@ -48,7 +48,7 @@ export type PlaceCallOutcomeInput = {
 /**
  * Derive the outcome from the session stamps and the caller-turn read. A
  * connected leg with no caller speech is a no-answer for cadence purposes:
- * the lead never engaged (Joanne Patterson, 15 s, AI greeting only, the
+ * the lead never engaged (Pat Example, 15 s, AI greeting only, the
  * no-answer text skipped because the leg counted as "answered"). Transfer
  * and machine verdicts keep their existing precedence.
  */

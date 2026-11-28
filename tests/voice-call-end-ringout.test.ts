@@ -397,7 +397,7 @@ describe("telnyx-voice-call-end unanswered hangup", () => {
 
 describe("derivePlaceCallOutcome", () => {
   it("scores a silent connected call as no_answer for the cadence", () => {
-    // Joanne Patterson, Nov 25 8:31 AM MST: 15 s, AI greeting only, zero
+    // Pat Example, Nov 25 8:31 AM MST: 15 s, AI greeting only, zero
     // caller turns, no machine verdict. The no-answer text must fire.
     expect(
       derivePlaceCallOutcome({
