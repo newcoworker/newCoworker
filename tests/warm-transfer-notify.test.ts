@@ -442,6 +442,8 @@ describe("planMidLadderMissedTexts", () => {
       aLeg: A_LEG
     });
     const full = planMissedCallbackTexts({ steps, ownerE164: OWNER, aLeg: A_LEG });
-    expect(mid).toEqual(full.slice(0, 3));
+    // The reached steps plus the owner copy: the unreached third rung is
+    // the only entry dropped.
+    expect(mid).toEqual([full[0], full[1], full[3]]);
   });
 });
