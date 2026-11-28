@@ -658,6 +658,39 @@ describe("retryStalledProvisioningJob", () => {
     });
   });
 
+  // narrowVpsSize short-circuits on the first matching size, so kvm1 is the
+  // only size whose true branch the other resume tests never exercise.
+  it("passes a kvm1 job row's size to the resume", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm1",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: "kvm1",
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
   it("leaves the job running when the resume advances a phase but is not terminal", async () => {
     const markOutcome = vi.fn(async () => undefined);
     const orchestrate = vi.fn(async () => okResult);
