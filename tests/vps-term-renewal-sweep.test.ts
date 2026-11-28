@@ -2700,6 +2700,62 @@ describe("resumeMigration", () => {
     );
   });
 
+  it("treats a duck-typed yield as a yield when the deploy throws a same-named Error", async () => {
+    // Route bundles can load duplicate module instances, so a yield
+    // thrown across the boundary carries the name but not the class
+    // identity. The deploy catch must use the duck-typed helper, not
+    // instanceof, or the yield falls through to the failure path: a
+    // failed mark plus an ops alert for a purchase that never posted.
+    // Recovery is stubbed to nothing so a missed yield lands on the
+    // failure path instead of being masked by a recovery.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      detail: migrationState({
+        waitingVmId: null,
+        budgetStartedAtMs: NOW.getTime() - 25 * 60 * 1000
+      })
+    });
+    const err = new Error(
+      `Hostinger purchase lock: ${BIZ} waited 1ms for the account-wide purchase lock and is yielding`
+    );
+    err.name = "HostingerPurchaseLockYieldError";
+    const orchestrate = vi.fn(
+      async (): Promise<{
+        vpsId: string;
+        hostingerBillingSubscriptionId: string | null;
+        deploySucceeded?: boolean;
+      }> => {
+        throw err;
+      }
+    );
+    const deps = resumeDeps(store, {
+      orchestrateProvisioning: orchestrate,
+      tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
+    });
+    const result = await resumeMigration(
+      { businessId: BIZ, purpose: "term_renewal" },
+      deps,
+      { chunked: true }
+    );
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toMatch(/waiting for another Hostinger purchase/);
+    expect(orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        readyTimeoutMs: 5 * 60 * 1000,
+        purchaseLockWaitMs: 2 * 60 * 1000
+      })
+    );
+    expect(store.migrationRows.at(-1)?.phase).toBe("migration_deploy_waiting");
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).not.toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "failed" })
+    );
+  });
+
   it("aborts terminally when the business no longer exists", async () => {
     const store = makeMigrationStore();
     const deps = resumeDeps(store, { getBusiness: vi.fn(async () => null) });

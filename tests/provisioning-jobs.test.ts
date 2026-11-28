@@ -1091,6 +1091,33 @@ describe("retryStalledProvisioningJob", () => {
     expect(markOutcome).not.toHaveBeenCalled();
   });
 
+  it("returns retry_yielded when the resume yield comes from a duplicate module instance", async () => {
+    // Same as above, but the resume yield carries the name without the
+    // class identity (duplicate module instance across a route bundle).
+    // The resume catch must use the duck-typed helper, not instanceof,
+    // or the retry comes back retry_failed with an ops alert for a
+    // purchase that never posted.
+    const markOutcome = vi.fn(async () => undefined);
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      resumeMigration: vi.fn(async () => {
+        throw duckYield();
+      }),
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
   it("re-claims the still-running job on a later tick after a yield", async () => {
     // Tick 1: the claimed job yields, stays running, no failed mark.
     // Tick 2: the watchdog claims the same still-running row again
