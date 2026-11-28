@@ -51,6 +51,7 @@ import {
 import { remainingDeployDeadlineMs } from "@/lib/provisioning/orchestrate";
 import {
   HostingerPurchaseLockYieldError,
+  MIN_POST_PURCHASE_POLL_MS,
   PURCHASE_LOCK_WAIT_MS
 } from "@/lib/hostinger/purchase-lock";
 import { renewVpsMigrationLock } from "@/lib/db/vps-migration-locks";
@@ -1667,13 +1668,17 @@ async function migrateTenantToFreshBoxBody(
             // never burn the sweep function to its cap. The lock wait runs
             // before the poll and is bounded by the same remaining budget,
             // so it cannot eat the whole window before the poll starts.
+            // Reserve the minimum poll window: a wait that spends the
+            // budget leaves the purchase a poll it cannot finish, so the
+            // provisioner's floor would yield anyway. Capping here means
+            // the wait gives up while a useful poll is still possible.
             const remainingBudgetMs = remainingDeployDeadlineMs(
               nowMs() - state.budgetStartedAtMs
             );
             const readyTimeoutMs = remainingBudgetMs;
             const purchaseLockWaitMs = Math.min(
               PURCHASE_LOCK_WAIT_MS,
-              remainingBudgetMs
+              Math.max(0, remainingBudgetMs - MIN_POST_PURCHASE_POLL_MS)
             );
             try {
               const out = await deps.orchestrateProvisioning({

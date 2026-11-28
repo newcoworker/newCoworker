@@ -48,6 +48,7 @@ import { generateSshKeypair, type SshKeypair } from "./keypair";
 import {
   acquirePurchaseLockWithWait,
   HostingerPurchaseLockYieldError,
+  MIN_POST_PURCHASE_POLL_MS,
   PURCHASE_LOCK_TTL_MS,
   PURCHASE_LOCK_WAIT_MS,
   type HostingerPurchaseLock,
@@ -511,6 +512,11 @@ export async function provisionVpsForBusiness(
   const hostname = input.hostname ?? defaultPurchaseHostname(input.businessId);
   const pollInterval = input.pollIntervalMs ?? 10_000;
   let readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
+  // The budget the caller asked for, before the lock wait subtracts from
+  // it below. The poll floor compares the two: it bites only when an
+  // adequate budget was eaten by the wait, not when the caller threaded
+  // a short poll on purpose.
+  const requestedReadyTimeoutMs = readyTimeout;
 
   // 1. Keypair, comment includes the businessId for later audit + rotation.
   const keypair = await generateKeypair(`newcoworker-${input.businessId}`);
@@ -744,6 +750,25 @@ export async function provisionVpsForBusiness(
     // can be unbuilt (KYP: created with the default hostname, no setup).
     let polledForPendingVm = false;
     try {
+      // Floor: never start a purchase the poll cannot finish. When the
+      // caller budgeted at least the minimum poll window but the lock
+      // wait ate it, the POST would charge and the poll would time out,
+      // leaving a paid box to the reconciler. Yield instead: the finally
+      // below releases the lock (no POST ran, so nothing holds it), no
+      // charge is made, and the next tick retries with a fresh chunk
+      // budget. The floor applies only when the caller budgeted at least
+      // the minimum: a caller that explicitly threads a shorter poll
+      // opted into it, and no production caller ever threads less than
+      // the 5-minute deploy floor.
+      if (
+        requestedReadyTimeoutMs >= MIN_POST_PURCHASE_POLL_MS &&
+        readyTimeout < MIN_POST_PURCHASE_POLL_MS
+      ) {
+        throw new HostingerPurchaseLockYieldError(
+          input.businessId,
+          now() - lockWaitStartedAtMs
+        );
+      }
       await assertPurchasePreconditions(client, {
         itemId,
         hostname,
