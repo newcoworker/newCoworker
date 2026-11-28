@@ -1242,5 +1242,128 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours", ambiguous: true },
       { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
     ]
+  },
+  // Round 28 (item 1, Bugbot 69BtYH): the amenity-led comma-run
+  // walk checks the amenity label before any main-hours stop, and
+  // an open/hours lead counts only when followed directly by a
+  // time range, a day word or day range, "daily", or "every day".
+  // A verb after the amenity ("Gym opens", "Pool available",
+  // "Gym staffed", "Spa runs") is still the amenity's hours, and
+  // "open late Fri" / "hours vary Sat" are continuation fragments,
+  // not fresh statements of main hours.
+  {
+    sentence: "Open 9am-5pm. Gym opens 5am-11pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Pool available 8am-8pm, Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm. Pool available Mon-Fri 8am-8pm, Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm. Gym staffed 5am-11pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Spa runs 10am-6pm, Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. The gym is available 5am-11pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Gym 5am-11pm, open late Fri 5am-1am.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "5am-1am", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Gym 5am-11pm, hours vary Sat 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 28 (keep green): the office row names its own days, the
+  // we're-open lead still qualifies, the comma spa row still splits
+  // weekday and Saturday, "Pool open" still reads as the pool's
+  // hours, "open 9am-5pm" after the gym still states plain hours,
+  // and "open weekends" keys the weekend.
+  {
+    sentence: "Gym 5am-11pm, office Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Delivery 11am-9pm, we're open Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Spa 10am-6pm, open Mon-Fri 9am-5pm, Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Pool open 8am-8pm, Sat-Sun 9am-6pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Gym 5am-11pm, open 9am-5pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, open weekends 9am-6pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-6pm", key: "hours:weekend", ambiguous: false }
+    ]
   }
 ];

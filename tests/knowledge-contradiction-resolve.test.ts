@@ -4638,6 +4638,39 @@ describe("knowledge-contradiction resolve", () => {
     ).toEqual(["hours=10am-2pm", "hours:weekday=9am-5pm"]);
   });
 
+  it("raises no hours:friday conflict for a gym continuation led by a loose open", () => {
+    // Round 28 (item 1, Bugbot 69BtYH): identity "Open 9am-5pm.
+    // Gym 5am-11pm, open late Fri 5am-1am." against memory "Friday
+    // 9am-5pm." used to raise a false hours:friday conflict: the
+    // loose "open" lead made the late-Friday range business hours,
+    // and a 9am-5pm confirm rewrote the gym to "open late Fri
+    // 9am-5pm". The range is the gym's continuation, so no Friday
+    // fact is emitted and no conflict is raised at all.
+    const identitySource = {
+      source: "identity" as const,
+      location: "identity.md",
+      text: "## Hours\nOpen 9am-5pm. Gym 5am-11pm, open late Fri 5am-1am.",
+      ref: { kind: "identity" } as const
+    };
+    const memorySource = {
+      source: "memory" as const,
+      location: "memory.md",
+      text: "## Hours\nFriday 9am-5pm.",
+      ref: { kind: "memory" } as const
+    };
+    const conflicts = detectConflicts([identitySource, memorySource]);
+    expect(conflicts.filter((c) => c.factKey === "hours:friday")).toHaveLength(0);
+    expect(conflicts).toHaveLength(0);
+    // The memory side still states its own hours: the Friday fact
+    // is real, it just has nothing to conflict with now.
+    expect(
+      extractFacts(memorySource).map((f) => `${f.factKey}=${f.displayValue}`)
+    ).toEqual(["hours:friday=9am-5pm"]);
+    expect(
+      extractFacts(identitySource).map((f) => `${f.factKey}=${f.displayValue}`)
+    ).toEqual(["hours=9am-5pm"]);
+  });
+
   it("rewrites only the plain hours occurrence when a skipped range shares the excerpt", async () => {
     // Round 22 (part 1, test a): identity "Open 9am-5pm,
     // holidays 9am-5pm." against memory "Open 6am-7am.": the
