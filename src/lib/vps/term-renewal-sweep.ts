@@ -50,7 +50,7 @@ import {
 } from "@/lib/provisioning/progress";
 import { remainingDeployDeadlineMs } from "@/lib/provisioning/orchestrate";
 import {
-  HostingerPurchaseLockYieldError,
+  isHostingerPurchaseLockYieldError,
   MIN_POST_PURCHASE_POLL_MS,
   PURCHASE_LOCK_WAIT_MS
 } from "@/lib/hostinger/purchase-lock";
@@ -1723,7 +1723,10 @@ async function migrateTenantToFreshBoxBody(
       // is nothing to adopt yet. Handle it like the readyWaiting sentinel
       // but with no VM id: record the wait, leave the job running (no
       // failed mark), and let the next tick retry the deploy phase.
-      if (err instanceof HostingerPurchaseLockYieldError) {
+      // Duck-typed, not instanceof: route bundles can load duplicate
+      // module instances, so a yield thrown across the boundary carries
+      // the name but not the class identity.
+      if (isHostingerPurchaseLockYieldError(err)) {
         await recordMigrationPhase(record, {
           businessId,
           row: "migration_deploy_waiting",
