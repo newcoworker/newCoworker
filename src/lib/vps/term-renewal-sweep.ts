@@ -49,6 +49,10 @@ import {
   type LatestMigrationStatus
 } from "@/lib/provisioning/progress";
 import { remainingDeployDeadlineMs } from "@/lib/provisioning/orchestrate";
+import {
+  HostingerPurchaseLockYieldError,
+  PURCHASE_LOCK_WAIT_MS
+} from "@/lib/hostinger/purchase-lock";
 import { renewVpsMigrationLock } from "@/lib/db/vps-migration-locks";
 import { resumeMigrationDeploy } from "@/lib/provisioning/resume-migration-deploy";
 import {
@@ -275,6 +279,13 @@ export type TermRenewalSweepDeps = {
      * sweep function to its cap.
      */
     readyTimeoutMs?: number;
+    /**
+     * Bounded wait for the account-wide purchase lock. Defaults to the
+     * provisioner's 5 minutes; the migration passes the same remaining
+     * budget as the ready timeout, so the lock wait cannot eat the whole
+     * window before the poll starts.
+     */
+    purchaseLockWaitMs?: number;
   }) => Promise<{
     vpsId: string;
     hostingerBillingSubscriptionId: string | null;
@@ -1653,9 +1664,16 @@ async function migrateTenantToFreshBoxBody(
             // provisioner's 25-minute default: the purchase/ready wait is
             // its own persisted phase that yields and resumes on the next
             // tick, so a slow Hostinger build (Scar Fairy: hours) must
-            // never burn the sweep function to its cap.
-            const readyTimeoutMs = remainingDeployDeadlineMs(
+            // never burn the sweep function to its cap. The lock wait runs
+            // before the poll and is bounded by the same remaining budget,
+            // so it cannot eat the whole window before the poll starts.
+            const remainingBudgetMs = remainingDeployDeadlineMs(
               nowMs() - state.budgetStartedAtMs
+            );
+            const readyTimeoutMs = remainingBudgetMs;
+            const purchaseLockWaitMs = Math.min(
+              PURCHASE_LOCK_WAIT_MS,
+              remainingBudgetMs
             );
             try {
               const out = await deps.orchestrateProvisioning({
@@ -1668,7 +1686,8 @@ async function migrateTenantToFreshBoxBody(
                 adoptVmId: adoptTarget,
                 suppressOwnerNotify: true,
                 deployBudgetStartedAtMs: state.budgetStartedAtMs,
-                readyTimeoutMs
+                readyTimeoutMs,
+                purchaseLockWaitMs
               });
               return {
                 hostingerBillingSubscriptionId: out.hostingerBillingSubscriptionId,
@@ -1695,6 +1714,23 @@ async function migrateTenantToFreshBoxBody(
         } satisfies RunProvisioningJobDeps
       );
     } catch (err) {
+      // A purchase-lock yield is not a failure: no purchase ran, so there
+      // is nothing to adopt yet. Handle it like the readyWaiting sentinel
+      // but with no VM id: record the wait, leave the job running (no
+      // failed mark), and let the next tick retry the deploy phase.
+      if (err instanceof HostingerPurchaseLockYieldError) {
+        await recordMigrationPhase(record, {
+          businessId,
+          row: "migration_deploy_waiting",
+          state,
+          message: "waiting for another Hostinger purchase to finish; will retry automatically"
+        });
+        return phaseFailed(
+          state,
+          "waiting for another Hostinger purchase to finish; will retry automatically",
+          false
+        );
+      }
       const recovered = await recoverProbe();
       if (recovered) {
         logger.warn(

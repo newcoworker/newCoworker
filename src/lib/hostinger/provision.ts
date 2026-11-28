@@ -510,7 +510,7 @@ export async function provisionVpsForBusiness(
   // shape the adopt path uses.
   const hostname = input.hostname ?? defaultPurchaseHostname(input.businessId);
   const pollInterval = input.pollIntervalMs ?? 10_000;
-  const readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
+  let readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
 
   // 1. Keypair, comment includes the businessId for later audit + rotation.
   const keypair = await generateKeypair(`newcoworker-${input.businessId}`);
@@ -686,6 +686,13 @@ export async function provisionVpsForBusiness(
     // defence, not a replacement. A second purchaser waits a bounded time
     // and then yields (no charge, no reconcile) so the resumable flow
     // retries.
+    //
+    // The lock wait runs before the purchase and the ready poll, so it is
+    // part of the caller's ready budget: a 5-minute wait plus a full poll
+    // would otherwise blow the remaining budget the caller threaded in.
+    // Subtract the time actually spent waiting so lock wait plus poll
+    // never exceeds readyTimeoutMs.
+    const lockWaitStartedAtMs = now();
     const purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
       businessId: input.businessId,
       waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
@@ -707,6 +714,7 @@ export async function provisionVpsForBusiness(
     // timeout), and anchoring at the poll start would let the poll run
     // past the lease on a 30 min TTL.
     const purchaseLockClaimedAtMs = now();
+    readyTimeout = Math.max(0, readyTimeout - (now() - lockWaitStartedAtMs));
     // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
     // both charges and provisions in one call, offers no idempotency key, and
     // has repeatedly errored while still creating the VM, so the only cheap
