@@ -2619,6 +2619,87 @@ describe("resumeMigration", () => {
     );
   });
 
+  it("caps the purchase-lock wait at the remaining budget minus the 3-minute poll floor", async () => {
+    // Floor case: a 5-minute remaining budget with a 5-minute lock wait
+    // leaves the purchase a poll it cannot finish. The wait is capped at
+    // the remaining budget minus the minimum poll window, so the wait
+    // gives up while a useful poll is still possible and the next tick
+    // retries with a fresh chunk budget.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      detail: migrationState({
+        waitingVmId: null,
+        budgetStartedAtMs: NOW.getTime() - 25 * 60 * 1000
+      })
+    });
+    const orchestrate = vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    }));
+    const deps = resumeDeps(store, { orchestrateProvisioning: orchestrate });
+    const result = await resumeMigration(
+      { businessId: BIZ, purpose: "term_renewal" },
+      deps,
+      { chunked: true }
+    );
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        readyTimeoutMs: 5 * 60 * 1000,
+        purchaseLockWaitMs: 2 * 60 * 1000
+      })
+    );
+  });
+
+  it("records a waiting row with no failed mark and no alert when the deploy yields on a short budget", async () => {
+    // The floor case end to end at the sweep level: a 5-minute remaining
+    // budget, the provisioner yields before the POST (no purchase ran),
+    // and the deploy phase records the wait like any other yield.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      detail: migrationState({
+        waitingVmId: null,
+        budgetStartedAtMs: NOW.getTime() - 25 * 60 * 1000
+      })
+    });
+    const orchestrate = vi.fn(
+      async (): Promise<{
+        vpsId: string;
+        hostingerBillingSubscriptionId: string | null;
+        deploySucceeded?: boolean;
+      }> => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 120_000);
+      }
+    );
+    const deps = resumeDeps(store, { orchestrateProvisioning: orchestrate });
+    const result = await resumeMigration(
+      { businessId: BIZ, purpose: "term_renewal" },
+      deps,
+      { chunked: true }
+    );
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toMatch(/waiting for another Hostinger purchase/);
+    expect(orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        readyTimeoutMs: 5 * 60 * 1000,
+        purchaseLockWaitMs: 2 * 60 * 1000
+      })
+    );
+    expect(store.migrationRows.at(-1)?.phase).toBe("migration_deploy_waiting");
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).not.toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "failed" })
+    );
+  });
+
   it("aborts terminally when the business no longer exists", async () => {
     const store = makeMigrationStore();
     const deps = resumeDeps(store, { getBusiness: vi.fn(async () => null) });

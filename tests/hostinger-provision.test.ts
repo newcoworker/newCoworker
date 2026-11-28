@@ -5320,3 +5320,201 @@ describe("provisionVpsForBusiness lock-wait budget (restack)", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("provisionVpsForBusiness post-purchase poll floor (restack onto main)", () => {
+  // NCPO probe (Nov 28): a 5-minute budget with the lock freeing at 4:59
+  // leaves about 1s of poll time, so the POST charges and the poll times
+  // out on a paid box instead of yielding. The floor refuses to start a
+  // purchase the poll cannot finish: when the ready budget left after the
+  // lock wait is below 3 minutes, yield before the POST (no charge, the
+  // lock releases, the next tick retries with a fresh chunk budget).
+  function makeTimedLock(grantedAtMs: number, now: () => number) {
+    const release = vi.fn().mockResolvedValue(undefined);
+    const lock = {
+      acquire: async () => {
+        if (now() < grantedAtMs) return null;
+        return { release, heartbeat: async () => true };
+      }
+    };
+    return { lock, release };
+  }
+
+  function makeDbInsert() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("yields before the POST when the lock frees with 2 min of ready budget left", async () => {
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 3 * 60 * 1000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({ id: 42, state: "installing", ipv4: [] })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 5 * 60 * 1000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: makeDbInsert() }
+        }
+      )
+    ).rejects.toMatchObject({ name: "HostingerPurchaseLockYieldError" });
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("yields before the POST when the lock frees at 4:59 of a 5-minute budget (NCPO probe)", async () => {
+    // The probe exactly: the POST would run with about 1s of poll time
+    // left and time out ("still payment_initiated after 1000ms") on a
+    // paid box. The floor yields instead, so no charge is made.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 299_000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockResolvedValue([]),
+      getVirtualMachine: vi.fn()
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 5 * 60 * 1000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: makeDbInsert() }
+        }
+      )
+    ).rejects.toMatchObject({ name: "HostingerPurchaseLockYieldError" });
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("buys and polls as today when the ready budget clears the floor", async () => {
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 3000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1000,
+        readyTimeoutMs: 10 * 60 * 1000
+      },
+      {
+        purchaseLock: lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn(async (ms: number) => {
+          nowMs += ms;
+        }),
+        now: () => nowMs,
+        db: { insertVpsSshKey: makeDbInsert() }
+      }
+    );
+    expect(result).toMatchObject({ virtualMachineId: 42, publicIp: "1.2.3.4" });
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("buys when the ready budget is exactly the 3-minute floor", async () => {
+    // The floor is strict: readyTimeout below the minimum yields, exactly
+    // at it buys.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 2 * 60 * 1000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1000,
+        readyTimeoutMs: 5 * 60 * 1000
+      },
+      {
+        purchaseLock: lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn(async (ms: number) => {
+          nowMs += ms;
+        }),
+        now: () => nowMs,
+        db: { insertVpsSshKey: makeDbInsert() }
+      }
+    );
+    expect(result).toMatchObject({ virtualMachineId: 42, publicIp: "1.2.3.4" });
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
