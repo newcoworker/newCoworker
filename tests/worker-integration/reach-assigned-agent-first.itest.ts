@@ -4,8 +4,6 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   createFlow,
   enqueueRun,
-  getRun,
-  getSteps,
   seedBusiness,
   seedContact,
   serviceDb,
@@ -31,16 +29,18 @@ const LEAD = "+14165550177";
 const DAVE = "+14165550993";
 const GABBY = "+14165550994";
 const AMY = "+14165550995";
+const RITA = "+14165550996";
 
 let db: SupabaseClient;
 
-async function seedRoster(biz: string): Promise<{ dave: string; gabby: string; amy: string }> {
+async function seedRoster(biz: string): Promise<{ dave: string; gabby: string; amy: string; rita: string }> {
   const { data, error } = await db
     .from("ai_flow_team_members")
     .insert([
       { business_id: biz, name: "Dave Lane", phone_e164: DAVE, active: true },
       { business_id: biz, name: "Gabrielle Mota", phone_e164: GABBY, active: true },
-      { business_id: biz, name: "Amy Laidlaw", phone_e164: AMY, active: true }
+      { business_id: biz, name: "Amy Laidlaw", phone_e164: AMY, active: true },
+      { business_id: biz, name: "Rita Patel", phone_e164: RITA, active: true }
     ])
     .select("id, name");
   if (error) throw new Error(`seedRoster: ${error.message}`);
@@ -48,7 +48,8 @@ async function seedRoster(biz: string): Promise<{ dave: string; gabby: string; a
   return {
     dave: byName.get("Dave Lane")!,
     gabby: byName.get("Gabrielle Mota")!,
-    amy: byName.get("Amy Laidlaw")!
+    amy: byName.get("Amy Laidlaw")!,
+    rita: byName.get("Rita Patel")!
   };
 }
 
@@ -111,48 +112,22 @@ describe("reach ladder assigned-agent-first", () => {
   it("stamps the owning employee as ringing first, ahead of the rotation winner", async () => {
     const biz = await seedBusiness(db, "Assigned Agent First Test");
     const ids = await seedRoster(biz);
-    // The lead belongs to Gabby, who sits second in the authored ladder.
-    await seedContact(db, biz, LEAD, { owner_employee_id: ids.gabby });
+    // The lead belongs to Rita, who is NOT on the authored ladder: the
+    // prepend must put her first. (An owner already on the ladder keeps
+    // their authored position by the dedupe rule, pinned at unit level, so
+    // Gabby-as-owner would not prove the prepend fires.)
+    await seedContact(db, biz, LEAD, { owner_employee_id: ids.rita });
 
     const flowId = await createFlow(db, biz, ladderFlow(ids));
-    const runId = await enqueueRun(db, flowId, biz, TRIGGER);
+    await enqueueRun(db, flowId, biz, TRIGGER);
     await tickWorker();
 
-    // TEMPORARY d1 diagnosis: what did the run actually do?
-    const run = await getRun(db, runId);
-    const steps = await getSteps(db, runId);
-    const { data: contactRow } = await db
-      .from("contacts")
-      .select("id, owner_employee_id")
-      .eq("business_id", biz)
-      .eq("customer_e164", LEAD)
-      .maybeSingle();
-    const { data: ledger } = await db
-      .from("voice_outbound_dial_log")
-      .select("dedupe_key, status, to_e164")
-      .eq("flow_id", flowId);
-    console.log(
-      "d1-debug test1",
-      JSON.stringify({
-        runStatus: run.status,
-        lastError: run.last_error,
-        vars: (run.context as { vars?: Record<string, unknown> }).vars,
-        steps: steps.map((s) => ({ i: s.step_index, t: s.step_type, s: s.status, r: s.result })),
-        contactRow,
-        ledger,
-        cursors: {
-          gabby: await cursorOf(ids.gabby),
-          dave: await cursorOf(ids.dave),
-          amy: await cursorOf(ids.amy)
-        }
-      })
-    );
-
-    // Gabby rang first via the prepend, so she holds the cursor stamp;
+    // Rita rang first via the prepend, so she holds the cursor stamp;
     // rotation's authored winner (Dave, first by created_at on equal null
-    // stamps) did not, and Amy past the window never does.
-    expect(await cursorOf(ids.gabby)).not.toBeNull();
+    // stamps) did not, and nobody past the window does either.
+    expect(await cursorOf(ids.rita)).not.toBeNull();
     expect(await cursorOf(ids.dave)).toBeNull();
+    expect(await cursorOf(ids.gabby)).toBeNull();
     expect(await cursorOf(ids.amy)).toBeNull();
   }, 120_000);
 
@@ -169,5 +144,6 @@ describe("reach ladder assigned-agent-first", () => {
     expect(await cursorOf(ids.dave)).not.toBeNull();
     expect(await cursorOf(ids.gabby)).toBeNull();
     expect(await cursorOf(ids.amy)).toBeNull();
+    expect(await cursorOf(ids.rita)).toBeNull();
   }, 120_000);
 });

@@ -13243,11 +13243,6 @@ async function placeAiCallStep(
     // leaves the authored order untouched.
     if (action.reachAssignedAgentFirst === true) {
       const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
-      // TEMPORARY d1 diagnosis: trace the flag, callee, and resolved agent.
-      console.error(
-        "d1-debug reachAssignedAgentFirst",
-        JSON.stringify({ to: action.to, agent, before: targets.map((t) => t.refId) })
-      );
       if (agent) targets = prependAssignedAgentToLadder(targets, agent);
     }
     // Rotate the full authored list first, then drop anyone not on the
