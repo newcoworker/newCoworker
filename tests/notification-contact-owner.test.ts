@@ -1044,6 +1044,15 @@ describe("resolveAssignedAgentMember", () => {
     expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
   });
 
+  it("falls back to an empty name when the roster row has none", async () => {
+    const { db } = makeDb([{ data: owned }, { data: dave({ name: null }) }]);
+    expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toEqual({
+      memberId: "m1",
+      name: "",
+      phone: DAVE
+    });
+  });
+
   it("issues NO query at all without a usable phone", async () => {
     for (const phone of ["", "   ", null, undefined, "not a phone"]) {
       const { db, tables } = makeDb([]);
