@@ -254,9 +254,10 @@ function replacePlainHoursExcerpt(
 function daySegmentExcerptOffsets(
   sentence: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: HoursOccurrenceContext
 ): number[] {
-  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).counts;
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier, context).counts;
 }
 
 /**
@@ -269,9 +270,10 @@ function daySegmentExcerptOffsets(
 function daySegmentBothDaysOffsets(
   sentence: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: HoursOccurrenceContext
 ): number[] {
-  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).bothDays;
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier, context).bothDays;
 }
 
 /**
@@ -284,9 +286,10 @@ function daySegmentBothDaysOffsets(
 function daySegmentAmbiguousOffsets(
   sentence: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: HoursOccurrenceContext
 ): number[] {
-  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier).ambiguous;
+  return daySegmentOccurrenceKinds(sentence, excerpt, dayQualifier, context).ambiguous;
 }
 
 /**
@@ -297,31 +300,54 @@ function daySegmentAmbiguousOffsets(
  * day), or when an occurrence sits in a segment naming both the day
  * and another day, the text is returned unchanged so the stale-copy
  * check fails the location instead of guessing which day to rewrite.
+ * Round 27 (item 1, Bugbot 6897gN): when `context` is given, the
+ * occurrences are classified against the full document, so an
+ * amenity occurrence in another section is not stale for that day,
+ * and the whole-document one-span rule applies: when the excerpt is
+ * stated for the day in more than one non-skipped span across the
+ * document, the text is returned unchanged instead of guessing
+ * which occurrence the stored location refers to.
  */
 function replaceExcerptInDaySentence(
   text: string,
   excerpt: string,
   dayQualifier: string,
-  confirmedValue: string
+  confirmedValue: string,
+  context?: HoursOccurrenceContext
 ): string {
-  const spans = daySentenceSpans(text, excerpt, dayQualifier);
+  const spans = daySentenceSpans(text, excerpt, dayQualifier, context);
   if (spans.length !== 1) return text;
+  if (context !== undefined) {
+    // The scanned text is the whole document here, so the context
+    // carries offset 0: without it the occurrences would classify
+    // against their sentence alone and an amenity occurrence in
+    // another section would count as a second span.
+    const allSpans = daySentenceSpans(context.fullText, excerpt, dayQualifier, {
+      fullText: context.fullText,
+      offset: 0
+    });
+    if (allSpans.length !== 1) return text;
+  }
   const span = spans[0] as { start: number; end: number };
   const sentence = text.slice(span.start, span.end);
+  const sentenceContext =
+    context === undefined
+      ? undefined
+      : { fullText: context.fullText, offset: context.offset + span.start };
   // An occurrence in a segment naming both the day in question and
   // another day cannot be pinned to either: replacing there would
   // rewrite the other day too, so the whole location fails instead.
-  if (daySegmentBothDaysOffsets(sentence, excerpt, dayQualifier).length > 0) {
+  if (daySegmentBothDaysOffsets(sentence, excerpt, dayQualifier, sentenceContext).length > 0) {
     return text;
   }
   // An occurrence in a day-less part whose day cannot be pinned down
   // cannot be pinned to the day in question either: replacing there
   // might rewrite another day's hours, so the whole location fails
   // instead.
-  if (daySegmentAmbiguousOffsets(sentence, excerpt, dayQualifier).length > 0) {
+  if (daySegmentAmbiguousOffsets(sentence, excerpt, dayQualifier, sentenceContext).length > 0) {
     return text;
   }
-  const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier);
+  const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier, sentenceContext);
   let replaced = "";
   let cursor = 0;
   for (const offset of offsets) {
@@ -373,7 +399,7 @@ function staleSpellingsIn(
   // spelling, and only when it is still present verbatim. No re-scan:
   // a loose word-overlap match would rewrite unrelated sentences.
   if (!fact || claim !== undefined) {
-    return literalStaleSpellings(text, location, confirmedValue, dayQualifier);
+    return literalStaleSpellings(text, location, confirmedValue, dayQualifier, context);
   }
   if (fact.kind === "price" && typeof fact.normalized === "number") {
     return moneySpellings(
@@ -405,7 +431,7 @@ function staleSpellingsIn(
       ? [location.excerpt]
       : [];
   }
-  return literalStaleSpellings(text, location, confirmedValue, dayQualifier);
+  return literalStaleSpellings(text, location, confirmedValue, dayQualifier, context);
 }
 
 /**
@@ -417,7 +443,8 @@ function literalStaleSpellings(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  context?: HoursOccurrenceContext
 ): string[] {
   if (location.excerpt === confirmedValue) return [];
   if (dayQualifier) {
@@ -428,12 +455,23 @@ function literalStaleSpellings(
     // a segment naming both this day and another day IS a stale
     // spelling, so the section is a target: the both-days guard in
     // the rewrite then fails the location instead of guessing.
-    return daySentenceSpans(text, location.excerpt, dayQualifier).some((span) => {
+    // Round 27 (item 1, Bugbot 6897gN): when `context` is given,
+    // the occurrences are classified against the full document, so
+    // an amenity occurrence in another section is not stale for
+    // that day and the section is not a target.
+    return daySentenceSpans(text, location.excerpt, dayQualifier, context).some((span) => {
       const sentence = text.slice(span.start, span.end);
+      const sentenceContext =
+        context === undefined
+          ? undefined
+          : { fullText: context.fullText, offset: context.offset + span.start };
       return (
-        daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier).length > 0 ||
-        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier).length > 0 ||
-        daySegmentAmbiguousOffsets(sentence, location.excerpt, dayQualifier).length > 0
+        daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
+          .length > 0 ||
+        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
+          .length > 0 ||
+        daySegmentAmbiguousOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
+          .length > 0
       );
     })
       ? [location.excerpt]
@@ -484,7 +522,13 @@ function replaceStaleSpellings(
   // down the text is returned unchanged, so the stale-copy check fails
   // the location instead of guessing which day to rewrite.
   if (dayQualifier) {
-    return replaceExcerptInDaySentence(text, location.excerpt, dayQualifier, confirmedValue);
+    return replaceExcerptInDaySentence(
+      text,
+      location.excerpt,
+      dayQualifier,
+      confirmedValue,
+      context
+    );
   }
   // Round 10 (n80x): a plain hours conflict rewrites only occurrences
   // in segments naming no day; when any occurrence names a day the
@@ -572,9 +616,21 @@ function failedEdit(location: ConflictLocation, reason: string): ConflictEditRec
  * naming both that day and another day: the stale hours are there,
  * but no replacement can touch one day without rewriting the other.
  */
-function excerptSitsInBothDaysSegment(text: string, excerpt: string, dayQualifier: string): boolean {
-  return daySentenceSpans(text, excerpt, dayQualifier).some((span) =>
-    daySegmentBothDaysOffsets(text.slice(span.start, span.end), excerpt, dayQualifier).length > 0
+function excerptSitsInBothDaysSegment(
+  text: string,
+  excerpt: string,
+  dayQualifier: string,
+  context?: HoursOccurrenceContext
+): boolean {
+  return daySentenceSpans(text, excerpt, dayQualifier, context).some((span) =>
+    daySegmentBothDaysOffsets(
+      text.slice(span.start, span.end),
+      excerpt,
+      dayQualifier,
+      context === undefined
+        ? undefined
+        : { fullText: context.fullText, offset: context.offset + span.start }
+    ).length > 0
   );
 }
 
@@ -587,10 +643,18 @@ function excerptSitsInBothDaysSegment(text: string, excerpt: string, dayQualifie
 function excerptSitsInAmbiguousSegment(
   text: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: HoursOccurrenceContext
 ): boolean {
-  return daySentenceSpans(text, excerpt, dayQualifier).some((span) =>
-    daySegmentAmbiguousOffsets(text.slice(span.start, span.end), excerpt, dayQualifier).length > 0
+  return daySentenceSpans(text, excerpt, dayQualifier, context).some((span) =>
+    daySegmentAmbiguousOffsets(
+      text.slice(span.start, span.end),
+      excerpt,
+      dayQualifier,
+      context === undefined
+        ? undefined
+        : { fullText: context.fullText, offset: context.offset + span.start }
+    ).length > 0
   );
 }
 
@@ -603,12 +667,19 @@ function excerptSitsInAmbiguousSegment(
 function staleCopyFailureReason(
   before: string,
   location: ConflictLocation,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  context?: HoursOccurrenceContext
 ): string {
-  if (dayQualifier && excerptSitsInBothDaysSegment(before, location.excerpt, dayQualifier)) {
+  if (
+    dayQualifier &&
+    excerptSitsInBothDaysSegment(before, location.excerpt, dayQualifier, context)
+  ) {
     return "The hours sit in a segment naming two days, so the spot cannot be rewritten for one day alone and was left unchanged.";
   }
-  if (dayQualifier && excerptSitsInAmbiguousSegment(before, location.excerpt, dayQualifier)) {
+  if (
+    dayQualifier &&
+    excerptSitsInAmbiguousSegment(before, location.excerpt, dayQualifier, context)
+  ) {
     return "The hours sit in a part whose day cannot be pinned down, so the spot cannot be rewritten for one day alone and was left unchanged.";
   }
   return "A stale copy of the old value remains, so this spot was left unchanged.";
@@ -720,7 +791,10 @@ async function rewriteIdentityLocation(
       })
     ) {
       return [
-        failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
+        failedEdit(
+          location,
+          staleCopyFailureReason(before, location, dayQualifier, { fullText, offset })
+        )
       ];
     }
     planned.push({ index: target.index, before, after });
@@ -836,7 +910,10 @@ async function rewriteDocLocation(
       })
     ) {
       return [
-        failedEdit(location, staleCopyFailureReason(before, location, dayQualifier))
+        failedEdit(
+          location,
+          staleCopyFailureReason(before, location, dayQualifier, { fullText, offset })
+        )
       ];
     }
     const spliced = replaceIdentitySection(next, { index: target.index }, after);

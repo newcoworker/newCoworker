@@ -2752,12 +2752,16 @@ describe("knowledge-contradiction resolve", () => {
     // sentence and leaves the gym 9am-5pm byte-identical. The
     // no-wrong-edit property is preserved; only the fail-closed
     // outcome changes, because the two occurrences are now
-    // distinguishable.
-    const identityDoc = "## Hours\nMonday 9am-5pm. Gym Monday 9am-5pm.";
+    // distinguishable. Detection's one-span guard drops a freshly
+    // scanned same-section document, so the row is built from
+    // detection on document A, then the stored document is set to
+    // B, which the owner edited between the sweep and the confirm.
+    const identityDocA = "## Hours\nMonday 9am-5pm.";
+    const identityDocB = "## Hours\nMonday 9am-5pm. Gym Monday 9am-5pm.";
     const memoryDoc = "## Hours\nMonday 6am-7am.";
-    const conflict = detectedHoursConflict(identityDoc, memoryDoc, "hours:monday");
+    const conflict = detectedHoursConflict(identityDocA, memoryDoc, "hours:monday");
     const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
-    harness.state.identityDoc = identityDoc;
+    harness.state.identityDoc = identityDocB;
     harness.state.memoryDoc = memoryDoc;
     const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
     expect(result.ok).toBe(true);

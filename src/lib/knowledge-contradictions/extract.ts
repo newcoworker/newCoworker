@@ -1138,7 +1138,8 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
 export function daySentenceSpans(
   text: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: { fullText: string; offset: number }
 ): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
   let from = 0;
@@ -1148,7 +1149,22 @@ export function daySentenceSpans(
     const span = sentenceSpan(text, index, index + excerpt.length);
     const sentence = text.slice(span.start, span.end);
     const offset = index - span.start;
-    const { bucket, days } = classifyDayOccurrence(sentence, offset, excerpt, dayQualifier);
+    // Round 27 (item 1, Bugbot 6897gN): `context` carries the full
+    // source document and this text's offset in it, so an occurrence
+    // is classified against the whole document, like the plain-hours
+    // path since round 26: main hours in another section still make
+    // an amenity occurrence secondary, even though the rewrite only
+    // splices one section. Without it, a gym range in a later
+    // section reads as the day's hours and gets rewritten with them.
+    const { bucket, days } = classifyDayOccurrence(
+      sentence,
+      offset,
+      excerpt,
+      dayQualifier,
+      context === undefined
+        ? undefined
+        : { fullText: context.fullText, offset: context.offset + span.start }
+    );
     if ((bucket === "counts" && days.size > 0) || bucket === "bothDays" || bucket === "ambiguous") {
       if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
         spans.push(span);
@@ -1455,10 +1471,23 @@ function classifyDayOccurrence(
   sentence: string,
   index: number,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: { fullText: string; offset: number }
 ): { bucket: "counts" | "bothDays" | "ambiguous" | "none"; days: Set<string> } {
   const target = daySetForQualifier(dayQualifier);
-  const { days, ambiguous, skipped } = bindRangeDays(sentence, index, index + excerpt.length);
+  // Round 27 (item 1, Bugbot 6897gN): when `context` is given, the
+  // range is bound against the full document at its absolute offset,
+  // so main hours in another section still make an amenity
+  // occurrence secondary. Without it, the sentence alone is the
+  // source, exactly as before.
+  const { days, ambiguous, skipped } =
+    context === undefined
+      ? bindRangeDays(sentence, index, index + excerpt.length)
+      : bindRangeDays(
+          context.fullText,
+          context.offset + index,
+          context.offset + index + excerpt.length
+        );
   if (skipped) {
     // Detection skips a range in a segment naming something other
     // than a day, so the rewrite skips it too: both use the same
@@ -1515,7 +1544,8 @@ function classifyDayOccurrence(
 export function daySegmentOccurrenceKinds(
   sentence: string,
   excerpt: string,
-  dayQualifier: string
+  dayQualifier: string,
+  context?: { fullText: string; offset: number }
 ): { counts: number[]; bothDays: number[]; ambiguous: number[] } {
   const counts: number[] = [];
   const bothDays: number[] = [];
@@ -1524,7 +1554,7 @@ export function daySegmentOccurrenceKinds(
   while (true) {
     const index = sentence.indexOf(excerpt, from);
     if (index === -1) break;
-    const { bucket } = classifyDayOccurrence(sentence, index, excerpt, dayQualifier);
+    const { bucket } = classifyDayOccurrence(sentence, index, excerpt, dayQualifier, context);
     if (bucket === "counts") counts.push(index);
     else if (bucket === "bothDays") bothDays.push(index);
     else if (bucket === "ambiguous") ambiguous.push(index);
