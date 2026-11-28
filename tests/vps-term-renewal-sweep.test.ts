@@ -3018,7 +3018,7 @@ describe("resumeMigration", () => {
       })
     });
     const deps = resumeDeps(store, {
-      getBusiness: vi.fn(async () => biz({ owner_email: null })),
+      getBusiness: vi.fn(async () => biz({ owner_email: undefined })),
       restoreBusinessData: vi.fn(async () => {
         throw new Error("restore boom");
       })
