@@ -246,8 +246,11 @@ export async function sendRingoutOwnerSms(
 
   // The assigned-agent copy: a ring-out never opens the media stream, so
   // the bridge's copy never runs either. Same text, its own idempotency
-  // key, its own history row. The claim is released on any copy failure so
-  // a redelivery retries it; the owner resend is deduped by its own key.
+  // key, its own history row. The copy is best-effort: a copy failure
+  // keeps the owner claim held, so a redelivery is a duplicate and never
+  // re-texts the owner, writes a second owner history row, or reserves
+  // quota again. A copy that needs a retry wants its own claim; that
+  // retry is not built here.
   if (!read.copyE164) return { sent: true, reason: "sent" };
   let copySend: { ok: boolean; body: string; capped: boolean };
   try {
@@ -267,12 +270,10 @@ export async function sendRingoutOwnerSms(
     );
   } catch (err) {
     console.error("ring-out owner SMS: copy send threw", err);
-    await releaseClaim(supabase, args.callControlId);
     return { sent: true, reason: "sent_copy_failed" };
   }
   if (copySend.capped || !copySend.ok) {
     console.error("ring-out owner SMS: copy send failed", copySend.body.slice(0, 200));
-    await releaseClaim(supabase, args.callControlId);
     return { sent: true, reason: "sent_copy_failed" };
   }
 
