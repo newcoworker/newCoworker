@@ -4,6 +4,8 @@ import { recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { heartbeatProvisioningJob } from "@/lib/provisioning/jobs";
 import type { CoworkerLog } from "@/lib/db/schema";
+import { resolveVpsSize, type VpsSize } from "@/lib/vps/size";
+import type { UnresolvedPurchase } from "@/lib/hostinger/provision";
 
 export type ProvisioningLogRowStatus = CoworkerLog["status"];
 
@@ -188,6 +190,95 @@ export async function getLatestPurchaseStatus(
         ? startedAt
         : (data.created_at as string)
   };
+}
+
+/**
+ * Other businesses with a purchase that started in the window and has
+ * not resolved to a completed purchase. Their box could appear as an
+ * unbuilt candidate during our poll or reconcile, so while one is open
+ * the callers skip unbuilt attribution (poll) or throw before any side
+ * effect (reconcile).
+ *
+ * Latest purchase-lifecycle row per business decides "unresolved": a
+ * business whose newest row is `purchase_pending` is still settling; a
+ * `purchase_completed` after it means the order landed. The start is
+ * the row's `purchaseStartedAt` (the order's first pending time), with
+ * created_at as the fallback for rows written before that field
+ * existed.
+ *
+ * The created_at bound is safe: a row whose purchaseStartedAt is in
+ * the window has created_at >= purchaseStartedAt >= windowStart, and
+ * the pending poll re-emits every minute, so a still-pending order's
+ * latest row is always recent. Size comes from the business row (tier
+ * + vps_size pin); a business whose size cannot be resolved is
+ * INCLUDED (fail closed: its box cannot be ruled out as a different
+ * size). A failed read throws: callers fail closed on it, never guess
+ * attribution is safe.
+ */
+export async function listUnresolvedPurchasesAtSize(opts: {
+  vpsSize: VpsSize;
+  windowStartMs: number;
+  windowEndMs: number;
+  excludeBusinessId: string;
+}): Promise<UnresolvedPurchase[]> {
+  const db = await createSupabaseServiceClient();
+  const { data, error } = await db
+    .from("coworker_logs")
+    .select("business_id, log_payload, created_at")
+    .eq("task_type", "provisioning")
+    .in("log_payload->>phase", ["purchase_pending", "purchase_completed"])
+    .gte("created_at", new Date(opts.windowStartMs).toISOString())
+    .order("created_at", { ascending: false })
+    .limit(500);
+  if (error) throw new Error(`listUnresolvedPurchasesAtSize: ${error.message}`);
+  const latestByBusiness = new Map<string, { phase: string; startedAtMs: number }>();
+  for (const row of (data ?? []) as Array<Record<string, unknown>>) {
+    const businessId = row.business_id;
+    if (typeof businessId !== "string" || latestByBusiness.has(businessId)) continue;
+    const payload = row.log_payload as ProvisioningLogPayload | null;
+    const phase = typeof payload?.phase === "string" ? payload.phase : "";
+    const startedRaw =
+      typeof payload?.purchaseStartedAt === "string" ? payload.purchaseStartedAt : null;
+    const startedAtMs =
+      startedRaw && Number.isFinite(Date.parse(startedRaw))
+        ? Date.parse(startedRaw)
+        : Date.parse(typeof row.created_at === "string" ? row.created_at : "");
+    latestByBusiness.set(businessId, { phase, startedAtMs });
+  }
+  const candidates = [...latestByBusiness.entries()].filter(
+    ([businessId, { phase, startedAtMs }]) =>
+      businessId !== opts.excludeBusinessId &&
+      phase === "purchase_pending" &&
+      Number.isFinite(startedAtMs) &&
+      startedAtMs >= opts.windowStartMs &&
+      startedAtMs <= opts.windowEndMs
+  );
+  if (candidates.length === 0) return [];
+  const { data: businesses, error: bizError } = await db
+    .from("businesses")
+    .select("id, tier, vps_size")
+    .in(
+      "id",
+      candidates.map(([businessId]) => businessId)
+    );
+  if (bizError) throw new Error(`listUnresolvedPurchasesAtSize: ${bizError.message}`);
+  const sizeById = new Map<string, { tier?: unknown; vps_size?: unknown }>();
+  for (const row of (businesses ?? []) as Array<Record<string, unknown>>) {
+    if (typeof row.id === "string") sizeById.set(row.id, row);
+  }
+  return candidates
+    .filter(([businessId]) => {
+      const row = sizeById.get(businessId);
+      // No business row, or a tier we cannot map: fail closed.
+      if (!row) return true;
+      const tier = row.tier;
+      if (tier !== "starter" && tier !== "standard" && tier !== "enterprise") return true;
+      return (
+        resolveVpsSize(tier, typeof row.vps_size === "string" ? row.vps_size : null) ===
+        opts.vpsSize
+      );
+    })
+    .map(([businessId, { startedAtMs }]) => ({ businessId, purchaseStartedAtMs: startedAtMs }));
 }
 
 export async function getLatestProvisioningStatus(
