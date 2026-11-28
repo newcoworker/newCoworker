@@ -1679,10 +1679,11 @@ const nonBranchStepMembers = [
         rotateFirst: z.number().int().min(2).max(3).optional(),
         /**
          * Ring the dialed contact's assigned agent FIRST, then the authored
-         * refs: at dial time the worker prepends the contact's owning
+         * refs: at dial time the worker rings the assigned agent first; if
+         * they are already in refs they move to the front (dropping the
+         * later copy), otherwise the worker prepends the contact's owning
          * employee (contacts.owner_employee_id, ACTIVE roster row with a
-         * phone) to the ladder, skipping the prepend when that employee is
-         * already in refs. With the flag on the ladder can be up to 4 rungs
+         * phone) to the ladder. With the flag on the ladder can be up to 4 rungs
          * (the assigned agent plus up to 3 authored refs), and the total
          * wait is rungs times ringSeconds, since each rung rings for
          * ringSeconds before the next one starts. Only the literal `true`

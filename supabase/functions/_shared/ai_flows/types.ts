@@ -1661,10 +1661,11 @@ export type FlowStep =
         rotateFirst?: number;
         /**
          * Ring the dialed contact's assigned agent first: at dial time the
-         * worker prepends the contact's owning employee
+         * worker rings the assigned agent first; if they are already in
+         * refs they move to the front (dropping the later copy), otherwise
+         * the worker prepends the contact's owning employee
          * (contacts.owner_employee_id, ACTIVE roster row with a phone) to
-         * the ladder, skipping the prepend when that employee is already in
-         * refs. Absence IS the off state; a contact with no assigned agent
+         * the ladder. Absence IS the off state; a contact with no assigned agent
          * leaves the ladder unchanged.
          */
         reachAssignedAgentFirst?: true;

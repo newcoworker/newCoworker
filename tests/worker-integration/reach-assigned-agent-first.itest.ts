@@ -19,11 +19,11 @@ import {
  * The prepend happens BEFORE the originate POST by design (the chosen order
  * IS what gets dialed), so the rotation cursor is the observable: with the
  * option on, the assigned agent rings first, but the cursor still stamps the
- * authored rotation winner, never the prepended agent, so the next lead
- * still rotates among the authored refs; without an owner the authored
- * winner is stamped instead. The once-only dedupe is pinned at the unit
- * level (tests/reach-assigned-agent.test.ts); the stamp cannot distinguish
- * it from a prepend.
+ * authored rotation winner, never a rung only because it moved to the front,
+ * so the next lead still rotates among the authored refs; without an owner
+ * the authored winner is stamped instead. The move itself is pinned at the
+ * unit level (tests/reach-assigned-agent.test.ts); the stamp cannot tell a
+ * move from a prepend, only that the winner keeps the cursor.
  */
 
 const LEAD = "+16025550177";
@@ -114,9 +114,9 @@ describe("reach ladder assigned-agent-first", () => {
     const biz = await seedBusiness(db, "Assigned Agent First Test");
     const ids = await seedRoster(biz);
     // The lead belongs to Jordan, who is NOT on the authored ladder: the
-    // prepend must put her first. (An owner already on the ladder keeps
-    // their authored position by the dedupe rule, pinned at unit level, so
-    // Pat-as-owner would not prove the prepend fires.)
+    // prepend must put her first. (An owner already on the ladder moves to
+    // the front instead, pinned at unit level, so Pat-as-owner would prove
+    // the move fires; Jordan here proves the prepend fires.)
     await seedContact(db, biz, LEAD, { owner_employee_id: ids.jordan });
 
     const flowId = await createFlow(db, biz, ladderFlow(ids));
@@ -131,6 +131,25 @@ describe("reach ladder assigned-agent-first", () => {
     expect(await cursorOf(ids.jordan)).toBeNull();
     expect(await cursorOf(ids.pat)).toBeNull();
     expect(await cursorOf(ids.alex)).toBeNull();
+  }, 120_000);
+
+  it("stamps the authored winner when the owner moved to the front", async () => {
+    const biz = await seedBusiness(db, "Assigned Agent First Moved Owner Test");
+    const ids = await seedRoster(biz);
+    // The lead belongs to Pat, who IS on the authored ladder (second): the
+    // move must put her first on the ring, but the rotation cursor still
+    // belongs to the authored rotation winner (Sam, first by created_at on
+    // equal null stamps). A moved rung never takes the stamp for moving.
+    await seedContact(db, biz, LEAD, { owner_employee_id: ids.pat });
+
+    const flowId = await createFlow(db, biz, ladderFlow(ids));
+    await enqueueRun(db, flowId, biz, TRIGGER);
+    await tickWorker();
+
+    expect(await cursorOf(ids.sam)).not.toBeNull();
+    expect(await cursorOf(ids.pat)).toBeNull();
+    expect(await cursorOf(ids.alex)).toBeNull();
+    expect(await cursorOf(ids.jordan)).toBeNull();
   }, 120_000);
 
   it("leaves the authored ladder untouched when the contact has no owner", async () => {
