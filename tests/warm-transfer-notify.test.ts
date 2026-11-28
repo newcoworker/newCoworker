@@ -11,6 +11,7 @@ import {
   MISSED_CALLBACK_MESSAGE,
   MISSED_CALLBACK_WAIT_MS,
   parseWtClientState,
+  planMidLadderMissedTexts,
   planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
@@ -80,6 +81,33 @@ describe("warm_transfer_notify client_state", () => {
       callerE164: "+16026866672",
       recipientE164: "+16025245719",
       kind: "bridge"
+    });
+  });
+
+  it("round-trips a caller-rule leg (fifth :caller_rule segment)", () => {
+    // Round 3: caller-rule transfers follow the AI receptionist path, so
+    // their wt: leg carries the caller_rule kind and a machine verdict
+    // leaves it up (like a bridge leg) instead of hanging it up.
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "caller_rule"
+    });
+    expect(cs).toBe(`wt:${BIZ}:+16025550101:+16025550102:caller_rule`);
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "caller_rule"
+    });
+    // Base64 form, as Telnyx echoes it.
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "caller_rule"
     });
   });
 
@@ -348,5 +376,72 @@ describe("planMissedCallbackTexts", () => {
         aLeg: A_LEG
       })
     ).toEqual([{ toE164: TEAM, dedupeKey: `hl:missed:${A_LEG}:0` }]);
+  });
+});
+
+describe("planMidLadderMissedTexts", () => {
+  const A_LEG = "cc-def";
+  const RUNG_A = "+16025550111";
+  const RUNG_B = "+16025550112";
+  const RUNG_C = "+16025550113";
+  const OWNER = "+16025550119";
+
+  it("texts only the rung ringing when the caller hangs up during step 0, plus the owner", () => {
+    expect(
+      planMidLadderMissedTexts({
+        steps: [{ to_e164: RUNG_A }, { to_e164: RUNG_B }, { to_e164: RUNG_C }],
+        currentStep: 0,
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: RUNG_A, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:owner` }
+    ]);
+  });
+
+  it("texts the rungs reached so far after step 0 rang out, plus the owner", () => {
+    // The caller hung up while step 1 was ringing: steps 0 and 1 were
+    // reached, step 2 never rang, so it gets no text.
+    expect(
+      planMidLadderMissedTexts({
+        steps: [{ to_e164: RUNG_A }, { to_e164: RUNG_B }, { to_e164: RUNG_C }],
+        currentStep: 1,
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: RUNG_A, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: RUNG_B, dedupeKey: `hl:missed:${A_LEG}:1` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:owner` }
+    ]);
+  });
+
+  it("texts every rung when the caller hangs up on the last step, with no duplicate owner copy", () => {
+    expect(
+      planMidLadderMissedTexts({
+        steps: [{ to_e164: RUNG_A }, { to_e164: OWNER }],
+        currentStep: 1,
+        ownerE164: OWNER,
+        aLeg: A_LEG
+      })
+    ).toEqual([
+      { toE164: RUNG_A, dedupeKey: `hl:missed:${A_LEG}:0` },
+      { toE164: OWNER, dedupeKey: `hl:missed:${A_LEG}:1` }
+    ]);
+  });
+
+  it("uses the same dedup keys as the full ring-out plan for the same steps", () => {
+    // A hangup text and a terminal broadcast for the same step can never
+    // both go out: the keys are identical, and the claim admits only one.
+    const steps = [{ to_e164: RUNG_A }, { to_e164: RUNG_B }, { to_e164: RUNG_C }];
+    const mid = planMidLadderMissedTexts({
+      steps,
+      currentStep: 1,
+      ownerE164: OWNER,
+      aLeg: A_LEG
+    });
+    const full = planMissedCallbackTexts({ steps, ownerE164: OWNER, aLeg: A_LEG });
+    expect(mid).toEqual(full.slice(0, 3));
   });
 });

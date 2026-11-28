@@ -17,9 +17,11 @@ const callEnd = readFileSync("supabase/functions/telnyx-voice-call-end/index.ts"
 
 describe("runBlindTransfer: ring timeout + AMD", () => {
   it("passes a ring timeout and premium AMD on the blind transfer", () => {
-    // The remaining blind transfers (legacy caller rules, expected-transfer
-    // windows) used to bridge with neither, so a voicemail pickup bridged
-    // the caller straight into the greeting and the chain never advanced.
+    // The remaining blind transfers used to bridge with neither, so a
+    // voicemail pickup bridged the caller straight into the greeting and
+    // the chain never advanced. Round 3: the 20 s cap now applies only to
+    // the Clever cue claim transfer; caller-rule transfers follow the
+    // receptionist path (Telnyx default, leg left up on a machine verdict).
     const start = inbound.indexOf("const runBlindTransfer");
     expect(start).toBeGreaterThan(-1);
     const block = inbound.slice(start, start + 4000);
@@ -198,5 +200,85 @@ describe("round 1: receptionist legs stay up on a machine verdict", () => {
     const blk = block(callEnd, "async function handleWtAmd");
     expect(blk).toContain('wt.kind !== "bridge"');
     expect(blk).toContain("telnyxHangupCall");
+  });
+});
+
+describe("round 3: caller-rule transfers follow the receptionist path", () => {
+  it("flags the two runBlindTransfer callers explicitly", () => {
+    // The caller-rule transfer (rule.to_e164) follows the AI receptionist
+    // path; only the Clever cue claim transfer keeps the 20 s cap plus
+    // hang-up on voicemail. One flag at the call site tells them apart.
+    const ruleCall = inbound.indexOf("runBlindTransfer(rule.to_e164");
+    expect(ruleCall, "caller-rule call site missing").toBeGreaterThan(-1);
+    expect(inbound.slice(ruleCall, ruleCall + 200)).toContain("callerRule: true");
+    const cueCall = inbound.indexOf("runBlindTransfer(claimed.to_e164");
+    expect(cueCall, "Clever cue call site missing").toBeGreaterThan(-1);
+    expect(inbound.slice(cueCall, cueCall + 200)).toContain("callerRule: false");
+  });
+
+  it("omits the 20 s cap and marks the leg caller_rule on the caller-rule path", () => {
+    // No ring cap means the Telnyx default applies, so the caller can
+    // still leave a voicemail; the :caller_rule marker tells the edge to
+    // leave the leg up on a machine verdict, like a bridge leg.
+    const start = inbound.indexOf("const runBlindTransfer");
+    expect(start).toBeGreaterThan(-1);
+    const blk = inbound.slice(start, start + 4500);
+    expect(blk).toContain("callerRule ? {} : { timeoutSecs: 20 }");
+    expect(blk).toContain('kind: "caller_rule"');
+    expect(blk).toContain('answeringMachineDetection: "premium"');
+  });
+
+  it("leaves a caller_rule leg up on a machine verdict", () => {
+    // A machine verdict on a caller-rule leg records the failure but does
+    // not hang the leg up; the caller can still leave a voicemail. The
+    // Clever cue leg is hung up as before.
+    const blk = block(callEnd, "async function handleWtAmd");
+    expect(blk).toContain('wt.kind !== "caller_rule"');
+    expect(blk).toContain("telnyxHangupCall");
+  });
+});
+
+describe("round 3: caller hangs up mid-ladder", () => {
+  // Slice of handleHandoffLifecycle covering the inbound A-leg hangup
+  // (no client_state), from its comment to the next top-level function.
+  function aLegHangupBlock(): string {
+    const start = callEnd.indexOf("No client_state: the inbound A-leg may be hanging up");
+    expect(start, "A-leg hangup branch missing").toBeGreaterThan(-1);
+    const end = callEnd.indexOf("\nasync function wtLookupName", start);
+    expect(end, "end of handleHandoffLifecycle missing").toBeGreaterThan(-1);
+    return callEnd.slice(start, end);
+  }
+
+  it("claims the terminal step before texting on a ringing missed_callback ladder", () => {
+    // The caller hung up while the ladder was still ringing: the terminal
+    // missed text goes out once, and the same claim stops a later step-end
+    // or a redelivery from sending anything more.
+    const blk = aLegHangupBlock();
+    expect(blk).toContain("missed_callback === true");
+    expect(blk).toContain('priorStatus === "ringing"');
+    const claim = blk.indexOf("claimStep(deps, callControlId,");
+    expect(claim, "terminal claim missing from the hangup branch").toBeGreaterThan(-1);
+    expect(blk).toContain('{ status: "done" }');
+    const plan = blk.indexOf("planMidLadderMissedTexts");
+    expect(plan, "mid-ladder plan missing from the hangup branch").toBeGreaterThan(-1);
+    expect(claim).toBeLessThan(plan);
+  });
+
+  it("texts the rungs reached so far, plus the owner, with the terminal text", () => {
+    // Same body and recipients as a full ring-out, but only for the rungs
+    // that actually rang; later rungs never rang, so they get no text.
+    const blk = aLegHangupBlock();
+    expect(blk).toContain("planMidLadderMissedTexts");
+    expect(blk).toContain("buildMissedTransferMessage");
+    expect(blk).toContain("forward_to_e164");
+  });
+
+  it("does not speak to a caller who already hung up", () => {
+    // The callback message is only for a caller still on the line (the
+    // terminal branch in advanceHandoff). A hung-up caller gets the texts
+    // and nothing spoken.
+    const blk = aLegHangupBlock();
+    expect(blk).not.toContain("telnyxSpeak");
+    expect(blk).not.toContain("MISSED_CALLBACK_MESSAGE");
   });
 });
