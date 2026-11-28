@@ -1052,6 +1052,44 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "3pm-4pm", key: "hours:sunday", ambiguous: false }
     ]
   },
+  // Round 26 (item 4): a bare list before a segment holding two
+  // ranges belongs to that segment's first range, not to the range
+  // before it: Friday stays with 11am-1pm, so 10am-2pm keeps
+  // Wednesday plus Thursday. Both ranges in the last segment bind
+  // Friday with different values, so the sentence is suppressed and
+  // emits no hours fact at all.
+  {
+    sentence: "Mon, Tue 9am-5pm, Wed, Thu, 10am-2pm, Fri, 11am-1pm 2pm-3pm.",
+    suppressed: true,
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:wednesday+thursday", ambiguous: false },
+      { excerpt: "11am-1pm", key: "hours:friday", ambiguous: false },
+      { excerpt: "2pm-3pm", key: "hours:friday", ambiguous: false }
+    ]
+  },
+  // Round 26 (item 4): the mirror image: the first range in the
+  // last segment already names Saturday, so it does not need the
+  // Friday list and the list falls back to 10am-2pm. Its earlier
+  // days (Wednesday, Thursday) and its later day (Friday) differ,
+  // so the binding is ambiguous and detection skips it. Both ranges
+  // in the last segment bind Saturday with different values, so the
+  // sentence is suppressed and emits no hours fact at all.
+  {
+    sentence: "Mon, Tue 9am-5pm, Wed, Thu, 10am-2pm, Fri, 11am-1pm Sat 2pm-3pm.",
+    suppressed: true,
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday", ambiguous: false },
+      {
+        excerpt: "10am-2pm",
+        key: "hours:wednesday+thursday+friday",
+        ambiguous: true,
+        skipped: true
+      },
+      { excerpt: "11am-1pm", key: "hours:saturday", ambiguous: false },
+      { excerpt: "2pm-3pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
   // Round 26 (item 2): an amenity-labeled range counts as business
   // hours only when the source states no other hours range outside
   // its own bare continuations. Two amenity sentences with no main
