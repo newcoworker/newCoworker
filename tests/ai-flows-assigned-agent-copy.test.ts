@@ -26,6 +26,7 @@ const memberRow = (over: Record<string, unknown> = {}) => ({
   id: "m1",
   name: "Dave Lane",
   phone_e164: DAVE,
+  active: true,
   ...over
 });
 
@@ -69,11 +70,15 @@ const owned = { id: "c1", owner_employee_id: "m1" };
 
 function resolve(
   db: { from: (table: string) => unknown },
-  input: { calleeE164?: string; notifyE164?: string; availability?: RosterAvailability } = {}
+  input: {
+    calleeE164?: string | null;
+    notifyE164?: string | null;
+    availability?: RosterAvailability;
+  } = {}
 ) {
   return resolveAssignedAgentCopy(db, BIZ, {
-    calleeE164: input.calleeE164 ?? LEAD,
-    notifyE164: input.notifyE164 ?? OWNER,
+    calleeE164: "calleeE164" in input ? (input.calleeE164 ?? null) : LEAD,
+    notifyE164: "notifyE164" in input ? (input.notifyE164 ?? null) : OWNER,
     availability: input.availability ?? availability()
   });
 }
@@ -88,11 +93,18 @@ describe("resolveAssignedAgentCopy", () => {
   });
 
   it("issues no query at all without a usable callee phone", async () => {
-    for (const calleeE164 of ["", "   ", "not a phone"]) {
+    for (const calleeE164 of ["", "   ", "not a phone", null, undefined]) {
       const { db, tables } = makeDb([]);
       expect(await resolve(db, { calleeE164 })).toBeNull();
       expect(tables).toEqual([]);
     }
+  });
+
+  it("resolves the copy even when the primary notify number is blank", async () => {
+    const { db } = makeDb([{ data: owned }, { data: memberRow() }]);
+    expect(await resolve(db, { notifyE164: "" })).toBe(DAVE);
+    const { db: dbNull } = makeDb([{ data: owned }, { data: memberRow() }]);
+    expect(await resolve(dbNull, { notifyE164: null })).toBe(DAVE);
   });
 
   it("returns null when the contact lookup fails or throws", async () => {

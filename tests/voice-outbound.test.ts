@@ -786,9 +786,9 @@ describe("readRingoutOwnerContext", () => {
       notifyE164: RING_OWNER,
       persona: null,
       captureFields: null,
-      copyNotifyE164: "+16025245719"
+      copyNotifyE164: "+16025255719"
     });
-    expect(readRingoutOwnerContext(ctx).copyE164).toBe("+16025245719");
+    expect(readRingoutOwnerContext(ctx).copyE164).toBe("+16025255719");
     // The copy is the same number as the primary recipient: one text, not two.
     const same = outboundSessionContext({
       toE164: RING_LEAD,

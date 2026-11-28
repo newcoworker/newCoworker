@@ -243,5 +243,45 @@ export async function sendRingoutOwnerSms(
     body: text,
     telnyxMessageId: telnyxMessageId(send.body)
   });
+
+  // The assigned-agent copy: a ring-out never opens the media stream, so
+  // the bridge's copy never runs either. Same text, its own idempotency
+  // key, its own history row. The claim is released on any copy failure so
+  // a redelivery retries it; the owner resend is deduped by its own key.
+  if (!read.copyE164) return { sent: true, reason: "sent" };
+  let copySend: { ok: boolean; body: string; capped: boolean };
+  try {
+    copySend = await sendQuotaReservedSms(
+      supabase,
+      args.businessId,
+      {
+        apiKey: deps.apiKey,
+        messagingProfileId: profile,
+        fromE164,
+        toE164: read.copyE164,
+        text,
+        idempotencyKey: `ringout-copy:${args.callControlId}`,
+        fetchImpl: deps.fetchImpl
+      },
+      { surface: "ringout_owner_sms" }
+    );
+  } catch (err) {
+    console.error("ring-out owner SMS: copy send threw", err);
+    await releaseClaim(supabase, args.callControlId);
+    return { sent: true, reason: "sent_copy_failed" };
+  }
+  if (copySend.capped || !copySend.ok) {
+    console.error("ring-out owner SMS: copy send failed", copySend.body.slice(0, 200));
+    await releaseClaim(supabase, args.callControlId);
+    return { sent: true, reason: "sent_copy_failed" };
+  }
+
+  await recordRingoutOwnerSms(supabase, {
+    businessId: args.businessId,
+    toE164: read.copyE164,
+    fromE164,
+    body: text,
+    telnyxMessageId: telnyxMessageId(copySend.body)
+  });
   return { sent: true, reason: "sent" };
 }

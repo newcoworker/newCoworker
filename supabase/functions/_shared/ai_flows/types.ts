@@ -1636,6 +1636,13 @@ export type FlowStep =
       notifyOwner?: true;
       /** Summary goes to the resolved FIRST reach-ladder target of this call. */
       notifyFirstReachTarget?: true;
+      /**
+       * Copy the post-call summary to the contact's assigned agent
+       * (contacts.owner_employee_id). A copy, not a fifth notify source:
+       * the exactly-one rule ignores it, and the owner still always gets
+       * the summary. The worker resolves the number at plan time.
+       */
+      copySummaryToAssignedAgent?: true;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
