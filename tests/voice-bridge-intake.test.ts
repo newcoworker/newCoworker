@@ -620,8 +620,11 @@ describe("composeIntakeLeadSms", () => {
   });
 
   it("adds a 'What was said' digest above the transcript at hangup", () => {
-    // Provisional wording, pinned here until the NCPO findings file lands:
-    // lead type, what they want, captured answers, next step promised.
+    // Round-2 wording: the digest quotes the caller ("They said:") and the
+    // promised next step, and nothing else. The lead type, the captured
+    // answers, and the address stay in the body where they already are and
+    // are never repeated in the digest. The next step is left out here: it
+    // is the AI's last turn, printed anyway as the transcript's last line.
     const transcript = [
       "AI: Hi, this is Acme's office, thanks for calling.",
       "Client: Hi, I want to sell my house.",
@@ -631,7 +634,7 @@ describe("composeIntakeLeadSms", () => {
     ].join("\n");
     const text = composeIntakeLeadSms({
       businessName: "Acme",
-      lead: { name: "Ray Gonzales", phone: "+14805550100", timeframe: "within 2 weeks" },
+      lead: { name: "Pat Example", phone: "+16025550100", timeframe: "within 2 weeks" },
       transcript,
       maxChars: 3000,
       runVars: { lead_type: "seller", lead_address: "12 Elm Street, Mesa AZ 85209" }
@@ -639,16 +642,19 @@ describe("composeIntakeLeadSms", () => {
     expect(text.indexOf("What was said:")).toBeGreaterThan(-1);
     expect(text.indexOf("What was said:")).toBeLessThan(text.indexOf("Transcript:"));
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
-    expect(digest).toContain("Lead type: Seller");
     expect(digest).toContain(
-      "Wants: Hi, I want to sell my house. Within 2 weeks if we can, and please email me the comparables."
+      "They said: Hi, I want to sell my house. Within 2 weeks if we can, and please email me the comparables."
     );
-    expect(digest).toContain("Name: Ray Gonzales");
-    expect(digest).toContain("Callback: +14805550100");
-    expect(digest).toContain("Timeframe: within 2 weeks");
-    expect(digest).toContain(
-      "Next step: I will email you the comparables and call you Monday to talk through them."
-    );
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).not.toContain("Name:");
+    expect(digest).not.toContain("Callback:");
+    expect(digest).not.toContain("Timeframe:");
+    expect(digest).not.toContain("Next step:");
+    // The body still carries them, once each.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Name: Pat Example");
+    expect(text).toContain("Callback: +16025550100");
+    expect(text).toContain("Timeframe: within 2 weeks");
   });
 
   it("omits the digest when there is nothing to digest", () => {
@@ -673,7 +679,7 @@ describe("composeIntakeLeadSms", () => {
     expect(text).not.toContain("What was said:");
   });
 
-  it("builds 'Wants' from the last caller turns, dropping two-word pleasantries", () => {
+  it("builds 'They said' from the last caller turns, dropping pleasantries and questions back to the AI", () => {
     const transcript = [
       "AI: Hi, this is Acme's office.",
       "Client: Not really.",
@@ -688,11 +694,13 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000
     });
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
-    expect(digest).toContain(
-      "Wants: What are we going to talk about? Shoot me an email then we can talk on Monday."
-    );
+    expect(digest).toContain("They said: Shoot me an email then we can talk on Monday.");
+    expect(digest).not.toContain("What are we going to talk about?");
     expect(digest).not.toContain("Thank you.");
     expect(digest).not.toContain("Not really.");
+    // The only AI turn comes before the caller said anything, so it
+    // promises no next step.
+    expect(digest).not.toContain("Next step:");
   });
 
   it("takes the next step from the last substantive AI turn, not a closing pleasantry", () => {
@@ -709,6 +717,7 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000
     });
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
     expect(digest).toContain("Next step: I will send the comps tonight and call you Monday.");
     expect(digest).not.toContain("Thanks, goodbye.");
   });
@@ -724,18 +733,21 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Lead type: Unknown");
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
     expect(digest).not.toContain("Lead type:");
-    expect(digest).toContain("Wants: I want to sell my house.");
+    expect(digest).toContain("They said: I want to sell my house.");
   });
 
-  it("still digests captured answers when there is no transcript to sit above", () => {
+  it("keeps captured answers in the body, not the digest, when there is no transcript", () => {
+    // No caller turns and no promised next step means no digest at all:
+    // captured answers alone never carry the block.
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: { name: "Sam", timeframe: "soon" },
       transcript: "",
       maxChars: 3000
     });
-    expect(text).toContain("What was said:");
-    expect(text.endsWith("What was said:\nName: Sam\nTimeframe: soon")).toBe(true);
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Name: Sam");
+    expect(text).toContain("Timeframe: soon");
   });
 
   it("trims the transcript from the middle, keeping the first AI turn and the closing promise", () => {
@@ -835,8 +847,10 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000
     });
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
-    expect(digest).toContain("Wants: I want to sell my house.");
-    expect(digest).toContain("Next step: I will email you the comparables tonight.");
+    expect(digest).toContain("They said: I want to sell my house.");
+    // The promise is the transcript's last turn, printed anyway below, so
+    // it is not repeated as the next step.
+    expect(digest).not.toContain("Next step:");
     // The continuation line joins the greeting; it is not a turn of its own.
     // The blank line between them joins nothing and stays blank.
     expect(text).toContain("AI: Hi, this is Acme's office.\n\nWe help sellers in Mesa.");
@@ -850,10 +864,163 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000
     });
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
-    expect(digest).toContain("Name: Sam");
+    expect(digest).toContain("They said: I want to sell my house.");
+    expect(digest).not.toContain("Name: Sam");
     expect(digest).not.toContain("Empty Field:");
     expect(digest).not.toContain("Extra Address:");
+    expect(text).toContain("Name: Sam");
     expect(text).not.toContain("Extra Address:");
+  });
+
+  it("omits the digest when the caller never spoke (S1 silent connect)", () => {
+    // Outbound place_ai_call, one AI turn, zero caller turns, 14.9 s span.
+    // The greeting alone is not a conversation, so there is nothing to
+    // digest, even though the AI turn is substantive enough to look like a
+    // next step on its own.
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript:
+        "AI: Hi Pat, Example Realty calling about your home search. Is now a good moment?",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Hi Pat, Example Realty calling about your home search.");
+  });
+
+  it("omits the digest when voicemail was detected (S2)", () => {
+    // The "caller" turn is the mailbox greeting, not a live conversation,
+    // and the AI turn is the scripted voicemail message. Neither is
+    // digestible, even though both turns are substantive on their own.
+    const transcript = [
+      "Client: I can't take your call, leave a message.",
+      "AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message");
+    expect(text).toContain("I can't take your call, leave a message.");
+  });
+
+  it("leaves the next step out when it is the transcript's last line", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: I want to sell my house.",
+      "AI: I will email you the comparables tonight and call you Monday."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
+    expect(digest).not.toContain("Next step:");
+    // The promise is still in the body, once, as the transcript's last line.
+    expect(text).toContain("I will email you the comparables tonight and call you Monday.");
+  });
+
+  it("keeps caller questions when they are all the caller said", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: What time is it?",
+      "Client: Can you call me back later tonight?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: What time is it? Can you call me back later tonight?");
+  });
+
+  it("digests a live seller call without repeating the captured answers (S3)", () => {
+    // 19 alternating turns. The caller's last turn gives the address and
+    // the AI's last turn is the closing promise, so the digest is at most
+    // "What was said:" plus "They said:"; the next step would only repeat
+    // the last transcript line. The captured answers stay in the body.
+    const transcript = [
+      "AI: Hi Pat, this is Example Realty calling about your home search. Is now a good moment to talk?",
+      "Client: Hi, yes, now is fine. I have a few minutes before I head back into work.",
+      "AI: Great, are you thinking of selling your place, or are you looking to buy?",
+      "Client: Selling. We want to list with you if the numbers make sense for us.",
+      "AI: Wonderful, I can help with that. What is the address of the home?",
+      "Client: Do you cover Phoenix?",
+      "AI: Yes, we cover all of Phoenix and the Valley, so you are in good hands.",
+      "Client: Good, because we need to move fast once we decide to list it.",
+      "AI: What timeframe are you thinking for getting the home on the market?",
+      "Client: Right now, as soon as possible. We are ready to move on it.",
+      "AI: Understood. Is the home vacant right now, or are you still living there?",
+      "Client: We still live there for now, but we can show it with some notice.",
+      "AI: Got it. And what condition is it in? Anything that needs work first?",
+      "Client: It needs a little work but it shows well, and the kitchen is updated.",
+      "AI: Thanks, that helps a lot. Anything else I should pass along to the team?",
+      "Client: Just that we want to sell right away, so please do not drag this out.",
+      "AI: Perfect, I have what I need. What is the street address of the home?",
+      "Client: 100 Example Street, Phoenix, Arizona",
+      "AI: Got it, 100 Example Street in Phoenix. I'll have the team reach out shortly. Goodbye."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: {
+        name: "Pat Example",
+        "wants to list with us": "yes",
+        timeline: "right now",
+        notes: "Wants to sell right away."
+      },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      runVars: { lead_type: "seller" }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The digest is at most two lines: no lead type, no captured answers,
+    // no next step (it would repeat the closing promise below).
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest.trim().split("\n")).toEqual([
+      "What was said:",
+      "They said: It needs a little work but it shows well, and the kitchen is updated. Just that we want to sell right away, so please do not drag this out. 100 Example Street, Phoenix, Arizona"
+    ]);
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).not.toContain("Wants To List With Us:");
+    expect(digest).not.toContain("Timeline:");
+    expect(digest).not.toContain("Notes:");
+    expect(digest).not.toContain("Next step:");
+    // The captured answers and the lead type stay in the body, once each.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Wants To List With Us: yes");
+    expect(text).toContain("Timeline: right now");
+    expect(text).toContain("Notes: Wants to sell right away.");
+    // The head and the tail survive; the middle does not. Scoped to the
+    // transcript section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi Pat, this is Example Realty calling about your home search."
+    );
+    expect(transcriptSection).toContain("100 Example Street, Phoenix, Arizona");
+    expect(transcriptSection).toContain("I'll have the team reach out shortly. Goodbye.");
+    // The duplicates are gone, so the trim keeps more turns than before:
+    // count the turns the transcript section kept.
+    const keptTurns = transcriptSection
+      .split("\n")
+      .filter((line) => line.startsWith("AI: ") || line.startsWith("Client: ")).length;
+    expect(keptTurns).toBe(19);
   });
 
   it("trims a caller-only transcript from the middle too", () => {
