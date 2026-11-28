@@ -104,6 +104,32 @@ describe("compileVoiceFlow", () => {
     expect(empty).toBeNull();
   });
 
+  it("drops a target with no number at all (a ref that never resolved)", () => {
+    // A target whose toE164 is not a string (a stale toRef the resolver left
+    // in place) maps to an undefined number and is dropped like a blank one.
+    const plan = compileVoiceFlow(
+      def([
+        {
+          id: "t",
+          type: "voice_transfer",
+          targets: [
+            { ringSeconds: 30 } as never,
+            { toE164: "+16026951142", ringSeconds: 30 }
+          ]
+        }
+      ]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 30 }]);
+
+    const allNumberless = compileVoiceFlow(
+      def([{ id: "t", type: "voice_transfer", targets: [{ ringSeconds: 30 } as never] }]),
+      TO
+    );
+    expect(allNumberless).toBeNull();
+  });
+
   it("compiles ring_handoff steps + voice_ai_intake into a handoff context", () => {
     const plan = compileVoiceFlow(
       def([
