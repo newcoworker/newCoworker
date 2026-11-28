@@ -87,7 +87,7 @@ function shortDate(iso: string, timeZone?: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return "";
   // A 7 PM MST call is the next day in UTC, so the date must read in the
-  // business timezone (Ray Gonzales, Nov 24 2026: the offer showed
+  // business timezone (Pat Example, Nov 24 2026: the offer showed
   // "(call, Nov 22)" for a Nov 21 call). Unknown zone, UTC as before.
   const zone = normalizeIanaTimezone(timeZone) ?? "UTC";
   return new Date(ms).toLocaleDateString("en-US", {

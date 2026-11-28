@@ -532,7 +532,7 @@ export function intakeSystemInstruction(
       "Once you have it, tell them someone from the team will be in touch shortly, and use the rest of the call to be useful: answer their questions about selling as best you can, and be honest that a person will handle the specifics you cannot.",
       // The partner bridges this call ONWARD to the client's own line after
       // the accept keypress, and that leg can reach a switched-off phone. On
-      // 2026-08-16 (Thomas L.) the bridge landed in a carrier voicemail: the
+      // 2026-08-16 (Pat Example) the bridge landed in a carrier voicemail: the
       // AI heard "592030 is not available.", asked it whether it was trying
       // to give a phone number, chatted with the mailbox's time-limit menu,
       // and Thomas's voicemail recorded four minutes of one-sided intake.
@@ -1213,7 +1213,7 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
 
 /**
  * Trim the transcript from the middle instead of the tail, so the closing
- * promise and address survive (Ray Gonzales, Nov 24 2026: the tail trim cut
+ * promise and address survive (Pat Example, Nov 24 2026: the tail trim cut
  * them). Middle turns go first, then the middle of the longest remaining
  * turn line. A tail slice is the last resort, for a body with no transcript
  * at all: the 160-char floor keeps the header, and a 160-char body is at

@@ -153,7 +153,7 @@ describe("formatContactSaid", () => {
   });
 
   it("dates a call in the business timezone, not UTC", () => {
-    // Ray Gonzales, Nov 24 2026: a 7 PM MST call is Nov 22 02:00 UTC.
+    // Pat Example, Nov 24 2026: a 7 PM MST call is Nov 22 02:00 UTC.
     const block = formatContactSaid(
       [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
       { maxItems: 2, maxLineChars: 100, timezone: "America/Phoenix" }
@@ -184,7 +184,7 @@ describe("formatContactSaid", () => {
 // ---------------------------------------------------------------------------
 
 const BIZ = "b1";
-const LEAD = "+14802949456";
+const LEAD = "+16025550105";
 
 type Scripted = { data?: unknown; error?: unknown };
 
