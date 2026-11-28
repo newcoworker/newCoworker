@@ -479,6 +479,11 @@ function isBareContinuation(
   // amenity's hours.
   if (/^(?:we['\u2019]re\s+open|open|hours)\b/i.test(otherSegText.trimStart())) return false;
   if (segmentNamesMainHours(otherSegText)) return false;
+  // Round 26 (item 2): a segment naming an amenity states that
+  // amenity's hours, not this amenity's restated hours, so "Gym
+  // 5am-11pm, Spa 10am-6pm" states two amenities' hours and the spa
+  // range is not the gym range's bare continuation.
+  if (AMENITY_LABEL_RE.test(otherSegText)) return false;
   // Round 25 (item 2): a day-less amenity range followed by a range
   // that names days is not a continuation either: the later range
   // states its own hours for those days, so the amenity range fails

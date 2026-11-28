@@ -1071,6 +1071,17 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true }
     ]
   },
+  // Round 26 (item 2): the same two amenities in one sentence state
+  // two amenities' hours, not one amenity's restated hours, so the
+  // spa range is not the gym range's bare continuation and neither
+  // emits a fact.
+  {
+    sentence: "Gym 5am-11pm, Spa 10am-6pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
   // Round 26 (item 3): when main hours are stated elsewhere, every
   // range in an amenity-led sentence or comma run is secondary,
   // including its continuations, so only the main fact emits.
