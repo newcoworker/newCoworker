@@ -5098,3 +5098,141 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
     expect(sleepMs).toContain(15_000);
   });
 });
+
+describe("provisionVpsForBusiness ambiguous purchase POST (round 5)", () => {
+  const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  /** The still-unbuilt box buyer 1's POST created before it threw. */
+  function unbuiltBox() {
+    return {
+      id: 3000001,
+      state: "initial",
+      hostname: "srv3000001.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date().toISOString()
+    };
+  }
+
+  async function runBuyer(
+    businessId: string,
+    client: unknown,
+    fakeLock: ReturnType<typeof makeFakePurchaseLock>,
+    overrides: {
+      sleep?: (ms: number) => Promise<void>;
+      purchaseLockWaitMs?: number;
+    } = {}
+  ) {
+    const input: Parameters<typeof provisionVpsForBusiness>[0] = {
+      businessId,
+      tier: "starter",
+      pollIntervalMs: 1,
+      readyTimeoutMs: 10_000
+    };
+    const deps: Parameters<typeof provisionVpsForBusiness>[1] = {
+      client: client as unknown as HostingerClient,
+      generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+      sleep: overrides.sleep ?? vi.fn().mockResolvedValue(undefined),
+      db: {
+        insertVpsSshKey: dbInsertStub(),
+        listVpsInventory: vi.fn().mockResolvedValue([])
+      },
+      purchaseLock: fakeLock.lock as never,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([]),
+      ...(overrides.purchaseLockWaitMs !== undefined
+        ? { purchaseLockWaitMs: overrides.purchaseLockWaitMs }
+        : {})
+    };
+    return provisionVpsForBusiness(input, deps);
+  }
+
+  it("holds the purchase lock when the purchase POST throws a network error, so a second buyer cannot adopt the unbuilt box", async () => {
+    // Bugbot thread on provision.ts:886 (round 5). The POST may have
+    // created the box (network error after Hostinger charged), but
+    // identifiedVm is unset and no purchase_pending row exists, so the
+    // guard cannot trip. Holding the lock is the only thing stopping the
+    // next buyer from matching the still-unbuilt box and running /setup
+    // on it.
+    const fakeLock = makeFakePurchaseLock();
+    const box = unbuiltBox();
+    const buyer1 = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("socket hang up"))
+    });
+    await expect(runBuyer("biz-1", buyer1, fakeLock)).rejects.toThrow("socket hang up");
+    expect(fakeLock.events).not.toContain("released:biz-1");
+
+    // Buyer 2: the lock is still held, so the claim fails and it yields
+    // before ever listing VMs or running /setup on buyer 1's box.
+    const buyer2Setup = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const buyer2 = makeClientStub({
+      purchaseVirtualMachine: vi.fn(),
+      listVirtualMachines: vi.fn().mockResolvedValue([box]),
+      setupVirtualMachine: buyer2Setup
+    });
+    const caught = await runBuyer("biz-2", buyer2, fakeLock, {
+      sleep: realSleep,
+      purchaseLockWaitMs: 50
+    }).catch((e: unknown) => e);
+    expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+    expect(buyer2.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(buyer2.listVirtualMachines).not.toHaveBeenCalled();
+    expect(buyer2Setup).not.toHaveBeenCalled();
+  });
+
+  it("holds the purchase lock when the purchase POST throws a 408", async () => {
+    // A 408 is a timeout: Hostinger may have created the box, so it is
+    // ambiguous and the lock must be held, unlike a plain 4xx rejection.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 408, { error: "timeout" })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 408 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("holds the purchase lock when the purchase POST throws a 5xx", async () => {
+    // A 5xx may have created the box (Hostinger errors while still
+    // provisioning), so it is ambiguous and the lock must be held.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 500, { error: "boom" })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 500 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("releases the purchase lock when the purchase POST throws a plain 4xx rejection", async () => {
+    // A 422 means Hostinger rejected the request: no box was created, so
+    // there is nothing to protect and the lock releases at once.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 422, {
+          errors: { hostname: ["taken"] }
+        })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 422 });
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
+});
