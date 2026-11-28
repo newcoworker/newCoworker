@@ -596,6 +596,78 @@ function hasMainHoursInOtherSentence(
 }
 
 /**
+ * Whether an earlier segment in this range's comma run names an
+ * amenity: the run is amenity-led, so every range in it states the
+ * amenity's hours ("Gym 5am-11pm, Sat-Sun 7am-7pm" is the gym's
+ * schedule, not the business's). A semicolon or pipe ends the run,
+ * so a range past one states hours of its own, and a range before
+ * the amenity's segment does too.
+ */
+function amenityLedCommaRun(
+  segments: Array<{ start: number; end: number }>,
+  sentence: string,
+  ownIndex: number
+): boolean {
+  for (let i = ownIndex - 1; i >= 0; i--) {
+    const segment = segments[i] as { start: number; end: number };
+    const next = segments[i + 1] as { start: number; end: number };
+    if (endsCommaRun(sentence[next.start - 1])) return false;
+    if (AMENITY_LABEL_RE.test(sentence.slice(segment.start, segment.end))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the source states an hours range other than this one,
+ * outside this range's own bare continuations: a range in another
+ * sentence, a range before this one in the same sentence, or a range
+ * after it that is not its bare continuation ("Our gym hours are
+ * Mon-Fri 5am-10pm, Sat-Sun 7am-7pm" keeps the second range as the
+ * first's continuation, while "Gym 5am-11pm, Mon-Fri 9am-5pm"
+ * does not: the later range names days after a day-less amenity
+ * range, so it states hours of its own).
+ */
+function hasOtherRangeOutsideContinuations(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number
+): boolean {
+  const ownSpan = sentenceSpan(text, rangeStart, rangeEnd);
+  const sentence = text.slice(ownSpan.start, ownSpan.end);
+  const segments = sentenceSegments(sentence);
+  const ownIndex = segments.findIndex(
+    (segment) =>
+      rangeStart - ownSpan.start >= segment.start && rangeStart - ownSpan.start < segment.end
+  );
+  for (const match of text.matchAll(HOURS_RE)) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const matchStart = match.index ?? 0;
+    const matchEnd = matchStart + match[0].length;
+    if (matchStart === rangeStart && matchEnd === rangeEnd) continue;
+    const span = sentenceSpan(text, matchStart, matchEnd);
+    if (span.start !== ownSpan.start || span.end !== ownSpan.end) return true;
+    const segIndex = segments.findIndex(
+      (segment) =>
+        matchStart - ownSpan.start >= segment.start && matchStart - ownSpan.start < segment.end
+    );
+    const segment = segments[segIndex] as { start: number; end: number };
+    if (
+      isBareContinuation(
+        segments,
+        sentence,
+        ownIndex,
+        segIndex,
+        sentence.slice(segment.start, segment.end)
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Whether a non-day label in `segText` qualifies the range at
  * [segRangeStart, segRangeEnd): a label before the range names
  * what the range states ("holidays 9am-5pm" is holiday hours),
@@ -810,6 +882,38 @@ function bindRangeDays(
       boundInOwnSegment: false
     };
   }
+  // Round 26 (item 3): when the source states main hours elsewhere,
+  // every range in an amenity-led comma run is secondary, including
+  // a continuation whose own segment names no amenity ("Open
+  // 9am-5pm. Gym 5am-11pm, Sat-Sun 7am-7pm."): the run states the
+  // amenity's hours, not the main business hours.
+  if (otherMainHours && amenityLedCommaRun(segments, sentence, ownIndex)) {
+    return {
+      days: new Set<string>(),
+      ambiguous: false,
+      skipped: true,
+      boundInOwnSegment: false
+    };
+  }
+  // Round 26 (item 2): an amenity-labeled range counts as business
+  // hours only when the source states no other hours range outside
+  // its own bare continuations. Two amenity sentences with no main
+  // hours never state the business hours ("Gym 5am-11pm. Spa
+  // 10am-6pm."), so neither emits a fact. A lone amenity sentence
+  // still states them ("Gym open 5am-11pm daily."). The label check
+  // runs with main hours assumed, so a non-amenity label never
+  // reaches this branch: the earlier check already skipped it.
+  if (
+    nonDayLabelQualifiesRange(segText, segRangeStart, segRangeEnd, nextRangeStart, true) &&
+    hasOtherRangeOutsideContinuations(text, start, end)
+  ) {
+    return {
+      days: new Set<string>(),
+      ambiguous: false,
+      skipped: true,
+      boundInOwnSegment: false
+    };
+  }
   const beforeDays = hasEarlierRange
     ? new Set<string>()
     : daySetIn(segText.slice(0, segRangeStart));
@@ -839,8 +943,10 @@ function bindRangeDays(
   if (afterDays.size > 0) {
     // The same list continues after the range: "Open 9am-5pm
     // Monday, Wednesday, and Friday" names all three days, not just
-    // the Monday beside the range.
-    for (const day of adjacentListDays(segments, sentence, ownIndex, 1)) {
+    // the Monday beside the range. Round 26 (item 4): the day after
+    // the range heads the list, so the list is this range's own and
+    // the next range never owns it: the walk takes the list whole.
+    for (const day of adjacentListDays(segments, sentence, ownIndex, 1, true)) {
       afterDays.add(day);
     }
     return { days: afterDays, ambiguous: false, skipped: false, boundInOwnSegment: true };
@@ -865,12 +971,26 @@ function bindRangeDays(
   );
   if (ownDays.size > 0)
     return { days: ownDays, ambiguous: false, skipped: false, boundInOwnSegment: true };
-  const earlierDays = segmentEarlierDays(
+  const earlier = segmentEarlierDays(
     segments,
     sentence,
     ownIndex,
     normalizeHoursRange(sentence.slice(rangeStart, rangeEnd))
   );
+  // Round 26 (item 4): the bare list this range would borrow is
+  // headed by an earlier range in the same comma run ("Open 9am-5pm
+  // Monday, Wednesday, Friday, 10am-2pm"): the earlier range keys
+  // the whole list, so this range binds to no day and is ambiguous
+  // instead of taking the list's tail.
+  if (earlier.headed) {
+    return {
+      days: new Set<string>(),
+      ambiguous: true,
+      skipped: false,
+      boundInOwnSegment: false
+    };
+  }
+  const earlierDays = earlier.days;
   const laterDays = segmentLaterDays(segments, sentence, ownIndex, earlierDays.size > 0);
   if (earlierDays.size > 0 && laterDays.size > 0) {
     return setsEqual(earlierDays, laterDays)
@@ -1101,7 +1221,7 @@ function segmentEarlierDays(
   sentence: string,
   segmentIndex: number,
   rangeValue: string | null
-): Set<string> {
+): { days: Set<string>; headed: boolean } {
   for (let i = segmentIndex - 1; i >= 0; i--) {
     const prior = segments[i] as { start: number; end: number };
     const text = sentence.slice(prior.start, prior.end);
@@ -1110,7 +1230,7 @@ function segmentEarlierDays(
     /* c8 ignore next -- the range is always an hours range, so its
        value always normalizes; the null case is a seatbelt for a
        non-hours excerpt, which inherits as before. */
-    if (rangeValue === null) return days;
+    if (rangeValue === null) return { days, headed: false };
     let statesOtherValue = false;
     for (const range of text.matchAll(HOURS_RE)) {
       if (normalizeHoursRange(range[0]) !== rangeValue) {
@@ -1118,25 +1238,54 @@ function segmentEarlierDays(
         break;
       }
     }
-    if (statesOtherValue) return new Set<string>();
-    if (!isBareDayList(text)) return days;
+    if (statesOtherValue) return { days: new Set<string>(), headed: false };
+    if (!isBareDayList(text)) return { days, headed: false };
     // Round 25 (item 3): the nearest day-naming segment is a bare
     // list, so collect the whole list: walk back through bare lists
     // and fillers in the same comma run, stopping at any segment
     // stating hours, or at a comma-run boundary.
     const collected = new Set<string>(days);
+    let headed = false;
     for (let k = i - 1; k >= 0; k--) {
       const earlier = segments[k] as { start: number; end: number };
       const next = segments[k + 1] as { start: number; end: number };
       if (endsCommaRun(sentence[next.start - 1])) break;
       const earlierText = sentence.slice(earlier.start, earlier.end);
       if (isListFiller(earlierText)) continue;
-      if (!isBareDayList(earlierText)) break;
+      if (!isBareDayList(earlierText)) {
+        // Round 26 (item 4): the list runs back into a segment
+        // stating its own hours. When that segment's last range is
+        // followed by a day in its own segment, the list is headed
+        // by that range ("Open 9am-5pm Monday, Wednesday, Friday,
+        // 10am-2pm"): the earlier range keys the whole list, so
+        // this range takes none of it and is ambiguous instead of
+        // taking the list's tail.
+        headed = listHeadedByRange(earlierText);
+        break;
+      }
       for (const day of daySetIn(earlierText)) collected.add(day);
     }
-    return collected;
+    return { days: collected, headed };
   }
-  return new Set<string>();
+  return { days: new Set<string>(), headed: false };
+}
+
+/**
+ * Whether the day list running after this segment is headed by a
+ * range in it: the segment's last hours range is followed by a day
+ * in its own segment ("Open 9am-5pm Monday" heads the Monday,
+ * Wednesday, Friday list), so the list belongs to that range and a
+ * day-less range after the list takes none of it. A range with no
+ * day after its hours ("Tue 9am-5pm") heads nothing: the list after
+ * it is free for the range on the other side.
+ */
+function listHeadedByRange(segmentText: string): boolean {
+  const ranges = [...segmentText.matchAll(HOURS_RE)];
+  if (ranges.length === 0) return false;
+  const last = ranges[ranges.length - 1] as RegExpMatchArray;
+  /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+  const rangeEnd = (last.index ?? 0) + last[0].length;
+  return daySetIn(segmentText.slice(rangeEnd)).size > 0;
 }
 
 /**
@@ -1208,13 +1357,18 @@ function runOwnedByNextRange(
  * a list past a range belongs to that range only when the range
  * still needs a day (no day before its hours in its segment); a
  * range that already names its own day leaves the list free for
- * the range on the other side.
+ * the range on the other side. Round 26 (item 4): when the range
+ * headed the list itself, with a day after its hours in its own
+ * segment ("Open 9am-5pm Monday, Wednesday, Friday"), the list is
+ * its own and the next range never owns it, so the walk takes the
+ * list whole instead of stopping at the day-less range after it.
  */
 function adjacentListDays(
   segments: Array<{ start: number; end: number }>,
   sentence: string,
   segmentIndex: number,
-  direction: -1 | 1
+  direction: -1 | 1,
+  headedByOwnRange = false
 ): Set<string> {
   const days = new Set<string>();
   for (let j = segmentIndex + direction; j >= 0 && j < segments.length; j += direction) {
@@ -1240,7 +1394,7 @@ function adjacentListDays(
     // to the second range, while "Open 9am-5pm, Mon-Fri, Sat
     // 10am-2pm" keeps Mon-Fri with the first range and Saturday
     // alone.
-    if (runOwnedByNextRange(segments, sentence, j, direction)) break;
+    if (!headedByOwnRange && runOwnedByNextRange(segments, sentence, j, direction)) break;
     for (const day of daySetIn(text)) {
       days.add(day);
     }
@@ -1359,17 +1513,31 @@ export function daySegmentOccurrenceKinds(
  * whether detection skipped it (a holidays, lunch, or similar label
  * range), so the plain-hours rewrite can leave it exactly as
  * written instead of replacing it along with the plain hours.
+ * Round 26 (item 1, Bugbot 6897gN): `context` carries the full
+ * source document and this text's offset in it, so the amenity
+ * skip is computed on the same text detection used: main hours in
+ * another section still make the range secondary, even though the
+ * rewrite only splices one section. Without it, a gym range in a
+ * later section reads as plain hours and gets rewritten with them.
  */
 export function plainHoursOccurrences(
   text: string,
-  excerpt: string
+  excerpt: string,
+  context?: { fullText: string; offset: number }
 ): Array<{ index: number; days: Set<string>; skipped: boolean }> {
   const found: Array<{ index: number; days: Set<string>; skipped: boolean }> = [];
   let from = 0;
   while (true) {
     const index = text.indexOf(excerpt, from);
     if (index === -1) break;
-    const { days, skipped } = bindRangeDays(text, index, index + excerpt.length);
+    const { days, skipped } =
+      context === undefined
+        ? bindRangeDays(text, index, index + excerpt.length)
+        : bindRangeDays(
+            context.fullText,
+            context.offset + index,
+            context.offset + index + excerpt.length
+          );
     found.push({ index, days, skipped });
     from = index + excerpt.length;
   }

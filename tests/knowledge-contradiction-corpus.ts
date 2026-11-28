@@ -1051,5 +1051,96 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false },
       { excerpt: "3pm-4pm", key: "hours:sunday", ambiguous: false }
     ]
+  },
+  // Round 26 (item 2): an amenity-labeled range counts as business
+  // hours only when the source states no other hours range outside
+  // its own bare continuations. Two amenity sentences with no main
+  // hours never state the business hours, so neither emits a fact
+  // and the source never conflicts with itself.
+  {
+    sentence: "Gym 5am-11pm.\nSpa 10am-6pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Our gym is open 5am-11pm. Our spa is open 10am-6pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 26 (item 3): when main hours are stated elsewhere, every
+  // range in an amenity-led sentence or comma run is secondary,
+  // including its continuations, so only the main fact emits.
+  {
+    sentence: "Open 9am-5pm. Our gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-10pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm; our gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-10pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm. Gym 5am-11pm, Sat-Sun 7am-7pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "7am-7pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  {
+    sentence: "Mon-Fri 9am-5pm. Pool Mon-Fri 8am-8pm, Sat 9am-1pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-1pm", key: "hours", ambiguous: false, skipped: true }
+    ]
+  },
+  // Round 26 (item 4): a list headed by an earlier range's hours
+  // belongs to that range whole, and a day-less range after the
+  // list is ambiguous instead of taking the list's tail. Never a
+  // partial list: a Monday confirm fails at the whole-list range
+  // instead of rewriting the list's head alone.
+  {
+    sentence: "Open 9am-5pm Monday, Wednesday, Friday, 10am-2pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+wednesday+friday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours", ambiguous: true }
+    ]
+  },
+  {
+    sentence: "Open 9am-5pm Mon, Tue, Wed, 10am-2pm.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday+wednesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours", ambiguous: true }
+    ]
+  },
+  // Round 26 (item 4): the backward list walk still takes the whole
+  // list when the segment before it states no hours at all, so the
+  // headed-list rule only fires where a range heads the list.
+  {
+    sentence: "call first, Mon, Tue, Wed, 10am-2pm.",
+    ranges: [
+      { excerpt: "10am-2pm", key: "hours:monday+tuesday+wednesday", ambiguous: false }
+    ]
+  },
+  // Round 26 (item 4, keep as is): a list split by a range that
+  // names its own day keeps both bindings.
+  {
+    sentence: "9am-5pm Mon, Tue, Wed, 10am-2pm Thu, Fri.",
+    ranges: [
+      { excerpt: "9am-5pm", key: "hours:monday+tuesday+wednesday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:thursday+friday", ambiguous: false }
+    ]
   }
 ];
