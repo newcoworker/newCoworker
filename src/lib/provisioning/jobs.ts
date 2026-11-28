@@ -25,6 +25,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import type { LatestProvisioningStatus } from "@/lib/provisioning/progress";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -429,6 +430,14 @@ export async function runProvisioningJob(
     }
     return result;
   } catch (err) {
+    // A purchase-lock yield is not a failure: another purchase holds the
+    // lock, so no purchase was attempted and nothing failed. Do not mark
+    // the job failed: claim_stalled_provisioning_job only claims queued
+    // or running jobs, so a failed mark would take this job out of the
+    // watchdog's retry set forever. Rethrow so the caller sees it, and
+    // leave the job running so the watchdog re-claims it once its
+    // heartbeat is stale (attempts stay bounded by max_attempts).
+    if (isHostingerPurchaseLockYieldError(err)) throw err;
     const message = err instanceof Error ? err.message : String(err);
     await markOutcome(job.business_id, "failed", message).catch((markErr: unknown) => {
       logger.warn("provisioning job markOutcome(failed) failed", {
@@ -466,6 +475,14 @@ export type RetryStalledProvisioningResult = (
   | { kind: "already_online"; businessId: string }
   | { kind: "retried"; businessId: string; attempts: number }
   | { kind: "retry_failed"; businessId: string; attempts: number; error: string }
+  /**
+   * The retry yielded the account-wide purchase lock: another purchase
+   * holds it, so no purchase was attempted and nothing failed. The job
+   * stays running and the watchdog re-claims it on a later tick. Distinct
+   * from retry_failed so no ops failure alert fires for a purchase that
+   * is simply waiting its turn.
+   */
+  | { kind: "retry_yielded"; businessId: string; attempts: number }
 ) & {
   /** Business ids whose exhausted jobs this tick flipped to 'failed'. */
   exhaustedFailed?: string[];
@@ -586,6 +603,17 @@ export async function retryStalledProvisioningJob(
           error: message
         });
       } catch (err) {
+        // A yield from the resume is not a failure: no purchase was
+        // attempted, so the job stays running for a later tick with no
+        // failed mark and no ops alert, the same as a yield from the
+        // full orchestrate path below.
+        if (isHostingerPurchaseLockYieldError(err)) {
+          return withExhausted({
+            kind: "retry_yielded",
+            businessId: job.business_id,
+            attempts: job.attempts
+          });
+        }
         const message = err instanceof Error ? err.message : String(err);
         await markOutcome(job.business_id, "failed", message).catch(() => undefined);
         return withExhausted({
@@ -617,6 +645,18 @@ export async function retryStalledProvisioningJob(
     );
     return withExhausted({ kind: "retried", businessId: job.business_id, attempts: job.attempts });
   } catch (err) {
+    // A yield from runProvisioningJob means the job stayed running (no
+    // failed mark): surface its own kind so the watchdog route logs a
+    // wait, not a failure, and alertFromWatchdogResult sends no ops
+    // alert. The job is re-claimed on a later tick once its heartbeat
+    // is stale.
+    if (isHostingerPurchaseLockYieldError(err)) {
+      return withExhausted({
+        kind: "retry_yielded",
+        businessId: job.business_id,
+        attempts: job.attempts
+      });
+    }
     const message = err instanceof Error ? err.message : String(err);
     return withExhausted({
       kind: "retry_failed",

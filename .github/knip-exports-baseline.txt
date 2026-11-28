@@ -867,6 +867,9 @@ src/lib/db/fleet-activity.ts :: FleetSmsInboundRow
 src/lib/db/fleet-activity.ts :: FleetSmsOutboundRow
 src/lib/db/fleet-activity.ts :: FleetSmsReplyRow
 src/lib/db/fleet-activity.ts :: buildFleetActivityFeed
+src/lib/db/hostinger-purchase-locks.ts :: releaseHostingerPurchaseLock
+src/lib/db/hostinger-purchase-locks.ts :: renewHostingerPurchaseLock
+src/lib/db/hostinger-purchase-locks.ts :: tryClaimHostingerPurchaseLock
 src/lib/db/integrations.ts :: IntegrationAuthType
 src/lib/db/integrations.ts :: IntegrationRow
 src/lib/db/integrations.ts :: IntegrationStatus
