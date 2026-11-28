@@ -1311,17 +1311,33 @@ async function migrateTenantToFreshBoxBody(
 
   // A stale incomplete row that already paid for a box must never be
   // silently started over: the paid box would be orphaned and a second
-  // box bought. Tell ops which two boxes are involved and stop.
+  // box bought. Tell ops which two boxes are involved and stop. A box
+  // counts as paid when the row names it as the new box, as the box the
+  // deploy is still waiting on (a still-building box lives only in
+  // waitingVmId; newVmId is set only after deploy completes), or when
+  // the business row was repointed away from the migration's old box:
+  // acquireVps repoints it as soon as the box is bought, before any row
+  // names the new box, so a pre-purchase row plus a repointed business
+  // row proves a purchase happened.
+  const paidVmId =
+    rawPersisted?.newVmId ??
+    rawPersisted?.waitingVmId ??
+    (rawPersisted?.oldVmId != null &&
+    liveOldVmId != null &&
+    liveOldVmId !== rawPersisted.oldVmId
+      ? liveOldVmId
+      : null);
   if (
     status &&
+    rawPersisted != null &&
     !resumable &&
     status.phase !== "migration_complete" &&
-    rawPersisted?.newVmId != null
+    paidVmId != null
   ) {
     const staleOldVmId = rawPersisted.oldVmId ?? liveOldVmId;
     const detail =
       `stale migration ${rawPersisted.migrationId} already paid for a box: ` +
-      `old srv${staleOldVmId ?? "unknown"}, new srv${rawPersisted.newVmId} ` +
+      `old srv${staleOldVmId ?? "unknown"}, new srv${paidVmId} ` +
       `(last row ${status.updatedAt}); not starting over, ` +
       "old box left running + renewing";
     await deps.sendOpsEmail({
