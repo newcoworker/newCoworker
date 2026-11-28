@@ -4803,6 +4803,64 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
     expect(crossSetups.length).toBeGreaterThan(0);
   }, 60_000);
 
+  it("releases anyway when the skew wait sleep throws", async () => {
+    // The skew wait's failure must never mask the outcome: the release
+    // still runs and the provision completes. A sleep that throws on
+    // long waits (the skew wait is ~5s; the poll interval is 5ms) drives
+    // the catch on the completed path, whose response VM carries a fresh
+    // created_at.
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o1",
+        virtualMachines: [
+          { id: 42, state: "initial", created_at: new Date().toISOString() }
+        ],
+        status: "completed",
+        subscriptionId: null
+      }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat: async () => true })
+    };
+    const sleep = vi.fn(async (ms: number) => {
+      if (ms > 1000) throw new Error("sleep down");
+    });
+    const out = await provisionVpsForBusiness(
+      { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep,
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({
+            id: "row-uuid",
+            business_id: "biz-1",
+            hostinger_vps_id: "42",
+            hostinger_public_key_id: 9,
+            public_key: fakeKeypair.publicKey,
+            private_key_pem: fakeKeypair.privateKeyPem,
+            fingerprint_sha256: fakeKeypair.fingerprintSha256,
+            ssh_username: "root",
+            created_at: "2026-01-01T00:00:00Z",
+            rotated_at: null
+          }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(out.virtualMachineId).toBe(42);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(expect.any(Number));
+  });
+
   it("fails closed when the heartbeat throws past the lock TTL bound", async () => {
     // Hardening 3: a throwing renew is tolerated only while the last
     // successful claim or renew is within PURCHASE_LOCK_TTL_MS minus 2
