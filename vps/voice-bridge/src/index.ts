@@ -1969,6 +1969,11 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: forwardE164,
           fromE164: fromDid,
+          // Ring timeout + premium AMD: without them a carrier voicemail
+          // pickup bridges the caller into the greeting and reads as a
+          // human answer on the call-end webhook.
+          timeoutSecs: 20,
+          answeringMachineDetection: "premium",
           clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}`
         });
         if (!result.ok) {
@@ -2046,6 +2051,11 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: flowTransfer.toE164,
           fromE164: fromDid,
+          // Ring timeout + premium AMD: without them a carrier voicemail
+          // pickup bridges the caller into the greeting and reads as a
+          // human answer on the call-end webhook.
+          timeoutSecs: 20,
+          answeringMachineDetection: "premium",
           clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}`
         });
         if (!result.ok) {

@@ -1051,7 +1051,12 @@ serve(async (req: Request) => {
     }
     // Tag the transfer's B leg so telnyx-voice-call-end can text the recipient
     // (and owner) the warm-transfer outcome on call.bridged / no-answer hangup.
+    // Ring timeout + premium AMD: without them a carrier voicemail pickup
+    // bridges the caller straight into the greeting and the call-end webhook
+    // reads the bridge as a human answer.
     const transferRes = await telnyxTransferCall(apiKey, callControlId, toDst, {
+      timeoutSecs: 20,
+      answeringMachineDetection: "premium",
       clientState: encodeWtClientState({
         businessId,
         callerE164: fromE164Informational ?? "",
