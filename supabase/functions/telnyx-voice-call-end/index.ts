@@ -88,6 +88,7 @@ import {
   MISSED_CALLBACK_WAIT_MS,
   normE164,
   parseWtClientState,
+  planMidLadderMissedTexts,
   planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
@@ -1449,8 +1450,9 @@ async function handleHandoffAmd(
  *     delayed success send (and the hangup success send) both find it taken
  *     and stay silent;
  *   - hang the B leg up, so the caller is not left listening to a greeting,
- *     UNLESS it is a voice-bridge receptionist leg (kind "bridge"): that leg
- *     stays up so the caller can leave the owner a voicemail.
+ *     UNLESS it is an AI receptionist leg: a voice-bridge receptionist leg
+ *     (kind "bridge") or a caller-rule transfer leg (kind "caller_rule")
+ *     stays up so the caller can leave a voicemail.
  * A human or unknown verdict leaves the leg alone (a maybe-person is never
  * cut off), and the delayed success fires on its own schedule. There is no
  * next target on a blind transfer: the ladder lives on the handoff chain,
@@ -1483,15 +1485,17 @@ async function handleWtAmd(
     outcome: "failed",
     dedupeKey: wtMachineDedupeKey(bLegCallControlId)
   });
-  // A voice-bridge receptionist leg stays up on a machine verdict: the
-  // failure is recorded (the notice above) but the caller can still leave
-  // the owner a voicemail. Every other blind-transfer leg is hung up so the
-  // caller is not left listening to a greeting.
-  if (wt.kind !== "bridge") {
+  // An AI receptionist leg stays up on a machine verdict: the failure is
+  // recorded (the notice above) but the caller can still leave a voicemail.
+  // That covers the voice-bridge receptionist leg (kind "bridge") and the
+  // caller-rule transfer leg (kind "caller_rule"), which follows the same
+  // receptionist path. Every other blind-transfer leg (the Clever cue claim
+  // transfer) is hung up so the caller is not left listening to a greeting.
+  if (wt.kind !== "bridge" && wt.kind !== "caller_rule") {
     await telnyxHangupCall(Deno.env.get("TELNYX_API_KEY") ?? "", bLegCallControlId);
     return jsonOk("amd_wt_machine");
   }
-  return jsonOk("amd_wt_machine_bridge");
+  return jsonOk(wt.kind === "caller_rule" ? "amd_wt_machine_caller_rule" : "amd_wt_machine_bridge");
 }
 
 /**
@@ -2296,7 +2300,7 @@ async function handleHandoffLifecycle(
   if (!callControlId) return { handled: false, response: jsonOk("ignored_hangup") };
   const { data: sessRow } = await supabase
     .from("voice_handoff_sessions")
-    .select("call_control_id, status, business_id, from_e164, context")
+    .select("call_control_id, status, business_id, from_e164, context, current_step")
     .eq("call_control_id", callControlId)
     .maybeSingle();
   if (!sessRow) return { handled: false, response: jsonOk("ignored_hangup") };
@@ -2305,8 +2309,73 @@ async function handleHandoffLifecycle(
     business_id?: string;
     from_e164?: string;
     context?: { flow_run?: FlowRunLink | null } | null;
+    current_step?: number;
   };
   const priorStatus = String(sessEnd.status ?? "");
+  // The caller hung up while a missed_callback ladder was still in
+  // progress: send the terminal missed text once, to the rungs reached so
+  // far plus the owner, with the same body as a full ring-out. Claim the
+  // terminal step FIRST (the same claim the terminal branch in
+  // advanceHandoff uses), so a later step-end webhook or a redelivery
+  // finds the session done and sends nothing more. A bridged session is
+  // excluded automatically: the claim requires the session to still be
+  // ringing, and a successful bridge already flipped it. Nothing is spoken:
+  // the caller already hung up, so there is nobody left to play the
+  // callback message to.
+  const sessCtx = (sessEnd.context ?? {}) as HandoffContext;
+  if (
+    priorStatus === "ringing" &&
+    sessCtx.missed_callback === true &&
+    typeof sessEnd.current_step === "number"
+  ) {
+    try {
+      if (await claimStep(deps, callControlId, sessEnd.current_step, { status: "done" })) {
+        const { data: bizRow } = await supabase
+          .from("businesses")
+          .select("timezone")
+          .eq("id", sessEnd.business_id ?? "")
+          .maybeSingle();
+        const timeZone = (bizRow as { timezone?: string } | null)?.timezone ?? "UTC";
+        const callerName = await wtLookupName(supabase, "contacts", {
+          business_id: sessEnd.business_id ?? "",
+          customer_e164: sessEnd.from_e164 ?? ""
+        }, "display_name");
+        const callerLabel = labelFor(callerName, sessEnd.from_e164 ?? "");
+        const timeLabel = formatBusinessTime(new Date(), timeZone);
+        const missedText = buildMissedTransferMessage(callerLabel, timeLabel);
+        let ownerE164 = "";
+        try {
+          const { data: settingsRow } = await supabase
+            .from("business_telnyx_settings")
+            .select("forward_to_e164")
+            .eq("business_id", sessEnd.business_id ?? "")
+            .maybeSingle();
+          ownerE164 = normE164((settingsRow as { forward_to_e164?: string | null } | null)?.forward_to_e164);
+        } catch (err) {
+          console.error("handoff: mid-ladder missed owner settings load failed", err);
+        }
+        for (const recipient of planMidLadderMissedTexts({
+          steps: sessCtx.steps ?? [],
+          currentStep: sessEnd.current_step,
+          ownerE164,
+          aLeg: callControlId
+        })) {
+          await sendWarmTransferNotifications(supabase, deps.apiKey, {
+            businessId: sessEnd.business_id ?? "",
+            callerE164: sessEnd.from_e164 ?? "",
+            recipientE164: recipient.toE164,
+            outcome: "failed",
+            dedupeKey: recipient.dedupeKey,
+            starFrame: sessCtx.star_alerts === true,
+            recipientTextOverride: missedText,
+            skipOwnerCopy: true
+          });
+        }
+      }
+    } catch (err) {
+      console.error("handoff: mid-ladder missed texts failed", err);
+    }
+  }
   await supabase
     .from("voice_handoff_sessions")
     .update({ status: "done" })
