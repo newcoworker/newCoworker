@@ -1157,16 +1157,19 @@ function dropOneIntakeMiddleTurn(body: string): string | null {
   );
   const firstAiIdx = firstAi >= 0 ? firstAi : turnIndexes[0];
   const lastIdx = turnIndexes[turnIndexes.length - 1];
+  // At least three turns, so at least one turn is neither the first AI turn
+  // nor the last: there is always a middle turn to drop.
   const droppable = turnIndexes.filter((i) => i !== firstAiIdx && i !== lastIdx);
-  if (droppable.length === 0) return null;
   const middle = (blocks.length - 1) / 2;
   let drop = droppable[0];
   for (const i of droppable) {
     if (Math.abs(i - middle) < Math.abs(drop - middle)) drop = i;
   }
   const before = blocks[drop - 1];
+  // `after` always exists: the dropped turn is never the last turn, so a
+  // block follows it. `before` may not (a dropped opening turn).
   const after = blocks[drop + 1];
-  if (before?.kind === "marker" || after?.kind === "marker") {
+  if (before?.kind === "marker" || after.kind === "marker") {
     blocks.splice(drop, 1);
   } else {
     blocks.splice(drop, 1, { kind: "marker" });

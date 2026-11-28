@@ -817,6 +817,83 @@ describe("composeIntakeLeadSms", () => {
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
   });
+
+  it("joins a turn that spans lines, and ignores a lone ellipsis line", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "",
+      "We help sellers in Mesa.",
+      "Client: I want to sell my house.",
+      "...",
+      "AI:",
+      "I will email you the comparables tonight."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("Wants: I want to sell my house.");
+    expect(digest).toContain("Next step: I will email you the comparables tonight.");
+    // The continuation line joins the greeting; it is not a turn of its own.
+    // The blank line between them joins nothing and stays blank.
+    expect(text).toContain("AI: Hi, this is Acme's office.\n\nWe help sellers in Mesa.");
+  });
+
+  it("skips a blank custom field and a placeholder custom address in the digest", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", empty_field: "   ", extra_address: "the area" },
+      transcript: "AI: Hi\nClient: I want to sell my house.",
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("Name: Sam");
+    expect(digest).not.toContain("Empty Field:");
+    expect(digest).not.toContain("Extra Address:");
+    expect(text).not.toContain("Extra Address:");
+  });
+
+  it("trims a caller-only transcript from the middle too", () => {
+    const turns: string[] = [];
+    for (let i = 1; i <= 10; i++) {
+      turns.push(
+        `Client: Caller-only filler turn number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: The house is at 321 Birch Lane in Mesa, that is the address you asked for.");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: turns.join("\n"),
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("Caller-only filler turn number 1");
+    expect(transcriptSection).toContain("321 Birch Lane in Mesa");
+    expect(transcriptSection).not.toContain("Caller-only filler turn number 5");
+  });
+
+  it("trims a three-turn transcript from the opening turn when the middle is the opener", () => {
+    const transcript = [
+      `Client: ${"opening ".repeat(120)}`,
+      `AI: ${"middle ".repeat(120)}`,
+      `Client: ${"closing ".repeat(120)}The house is at 654 Cedar Street in Mesa.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("654 Cedar Street in Mesa.");
+    expect(transcriptSection).toContain("middle");
+  });
 });
 
 /**
