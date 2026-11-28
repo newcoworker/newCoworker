@@ -268,6 +268,72 @@ export async function resolveContactOwnerTarget(
   return verdict;
 }
 
+export type AssignedAgentMember = {
+  /** ai_flow_team_members.id of the contact's owning employee. */
+  memberId: string;
+  name: string;
+  phone: string;
+};
+
+/**
+ * The dialed contact's assigned agent for `reachTeammate.
+ * reachAssignedAgentFirst`: the owned rung of the contact-owner ladder
+ * (contact by alias-aware phone, then `owner_employee_id`, then an ACTIVE
+ * roster row with a phone), WITHOUT the alert fallbacks. Null when there is
+ * no contact row, no owner, the owner left the roster, or the owner has no
+ * phone: a reach ladder with no owner simply rings the authored refs.
+ *
+ * Never throws: a lookup failure is a no-op, never a dropped call. The
+ * caller (the place_ai_call worker step) treats null as "ladder unchanged".
+ */
+export async function resolveAssignedAgentMember(
+  supabase: AnyClient,
+  businessId: string,
+  contactE164: string | null | undefined
+): Promise<AssignedAgentMember | null> {
+  const phone = normalizeE164((contactE164 ?? "").trim() || undefined);
+  if (!phone) return null;
+  try {
+    const { data: contactData, error: contactErr } = await supabase
+      .from("contacts")
+      .select("id, owner_employee_id")
+      .eq("business_id", businessId)
+      .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+      .maybeSingle();
+    if (contactErr) {
+      console.error("contact_owner_target: assigned agent contact lookup", contactErr);
+      return null;
+    }
+    const ownerId = (
+      contactData as { owner_employee_id?: string | null } | null
+    )?.owner_employee_id;
+    if (!ownerId) return null;
+    const { data: memberData, error: memberErr } = await supabase
+      .from("ai_flow_team_members")
+      .select("id, name, phone_e164, active")
+      .eq("business_id", businessId)
+      .eq("id", ownerId)
+      .maybeSingle();
+    if (memberErr) {
+      console.error("contact_owner_target: assigned agent member lookup", memberErr);
+      return null;
+    }
+    const member = memberData as {
+      id?: string;
+      name?: string | null;
+      phone_e164?: string | null;
+      active?: boolean;
+    } | null;
+    if (!member?.id || member.active !== true) return null;
+    const memberPhone = (member.phone_e164 ?? "").trim();
+    if (!memberPhone) return null;
+    return { memberId: member.id, name: (member.name ?? "").trim(), phone: memberPhone };
+  } catch (e) {
+    console.error("contact_owner_target: assigned agent lookup", e);
+    return null;
+  }
+}
+
 /**
  * The ACTIVE roster behind the unowned branch: the solo-owner rung counts
  * it, and `selectBroadcastTeam` narrows it by lead type at the call site.

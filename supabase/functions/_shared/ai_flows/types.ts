@@ -1659,6 +1659,15 @@ export type FlowStep =
         preSmsTemplate?: string;
         /** Round-robin the first N refs by last_reach_first_at (see schema). */
         rotateFirst?: number;
+        /**
+         * Ring the dialed contact's assigned agent first: at dial time the
+         * worker prepends the contact's owning employee
+         * (contacts.owner_employee_id, ACTIVE roster row with a phone) to
+         * the ladder, skipping the prepend when that employee is already in
+         * refs. Absence IS the off state; a contact with no assigned agent
+         * leaves the ladder unchanged.
+         */
+        reachAssignedAgentFirst?: true;
       };
       /** Optional lead fields the AI captures during the call. */
       captureFields?: string[];

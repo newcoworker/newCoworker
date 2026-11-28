@@ -1676,7 +1676,17 @@ const nonBranchStepMembers = [
          * position (the last resort stays last). Rotated refs must be
          * employees, since the cursor lives on the roster row.
          */
-        rotateFirst: z.number().int().min(2).max(3).optional()
+        rotateFirst: z.number().int().min(2).max(3).optional(),
+        /**
+         * Ring the dialed contact's assigned agent FIRST, then the authored
+         * refs: at dial time the worker prepends the contact's owning
+         * employee (contacts.owner_employee_id, ACTIVE roster row with a
+         * phone) to the ladder, skipping the prepend when that employee is
+         * already in refs. Only the literal `true` is accepted: absence IS
+         * the off state, and a contact with no assigned agent leaves the
+         * ladder unchanged.
+         */
+        reachAssignedAgentFirst: z.literal(true).optional()
       })
       .optional(),
     /** Optional lead fields the AI captures during the call. */

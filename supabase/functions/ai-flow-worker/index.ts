@@ -108,7 +108,7 @@ import {
   type BroadcastMember,
   type BroadcastMemberRow
 } from "../_shared/team_broadcast.ts";
-import { resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
+import { resolveAssignedAgentMember, resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
 import {
   sendOwnerNotifyFallback,
   type OwnerNotifyFallbackReason,
@@ -207,6 +207,10 @@ import {
   originateAttemptRetryable
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
+import {
+  prependAssignedAgentToLadder,
+  type ReachLadderTarget
+} from "../_shared/ai_flows/reach_assigned_agent.ts";
 import {
   availableHandoffTargets,
   availableSummaryRecipients,
@@ -13175,12 +13179,7 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: {
-      name: string;
-      e164: string;
-      refId: string;
-      source: "employee" | "contact";
-    }[] = [];
+    let targets: ReachLadderTarget[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -13233,6 +13232,18 @@ async function placeAiCallStep(
           err instanceof Error ? err.message : err
         );
       }
+    }
+    // reachAssignedAgentFirst: the dialed contact's owning employee rings
+    // BEFORE the authored ladder, so the teammate who already owns the lead
+    // gets the first chance at the live transfer. Prepended AFTER rotation
+    // on purpose: rotateFirst still orders the authored refs exactly as
+    // before, and the prepended target then passes through the same
+    // availability filter as every other rung (time off still skips them).
+    // A contact with no assigned agent, or an owner already on the ladder,
+    // leaves the authored order untouched.
+    if (action.reachAssignedAgentFirst === true) {
+      const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
+      if (agent) targets = prependAssignedAgentToLadder(targets, agent);
     }
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
