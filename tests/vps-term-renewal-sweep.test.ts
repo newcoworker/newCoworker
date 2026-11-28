@@ -3916,6 +3916,111 @@ describe("resumeMigration", () => {
     );
   });
 
+  it("a stale waiting row with only a waitingVmId stops terminally and names both boxes", async () => {
+    // Round 2: a box bought but still building lives only in
+    // waitingVmId (newVmId is set only after deploy completes), so the
+    // round-1 guard missed it and the next sweep bought a second box.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        waitingVmId: 1900001,
+        newVmId: null,
+        backupPath: "backups/old.tgz"
+      })
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.backupBusinessData).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1800985")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a stale pre-purchase row whose business row was repointed stops terminally", async () => {
+    // Round 2: the pre-purchase waiting row holds only the old-box ids,
+    // and acquireVps repoints the business row as soon as the box is
+    // bought. A kill in between leaves no row naming the new box, so a
+    // fresh start would read the repointed business row as the old box
+    // and back up the still-building new box instead of the tenant's.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      updatedAt: "2026-01-01T12:00:00.000Z",
+      detail: migrationState({
+        waitingVmId: null,
+        newVmId: null,
+        backupPath: null
+      })
+    });
+    const deps = resumeDeps(store, {
+      getBusiness: vi.fn(async () => biz({ hostinger_vps_id: "1900001" }))
+    });
+    const result = await migrateTenantToFreshBox(freshInput(), deps);
+    expect(result.ok).toBe(false);
+    expect(result.terminal).toBe(true);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.backupBusinessData).not.toHaveBeenCalled();
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1800985")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "failed",
+        detail: expect.stringContaining("srv1900001")
+      })
+    );
+  });
+
+  it("a fresh waiting row is still adopted by the resume path", async () => {
+    // Round 2 pin: a waiting row inside the 6-hour horizon is resumed,
+    // not stopped; the deploy adopts the waiting box instead of buying.
+    const store = makeMigrationStore();
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      detail: migrationState({
+        waitingVmId: 1900001,
+        newVmId: null,
+        backupPath: "backups/biz.tgz"
+      })
+    });
+    const orchestrate = vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    }));
+    const deps = resumeDeps(store, { orchestrateProvisioning: orchestrate });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(result.ok).toBe(true);
+    expect(result.terminal).toBe(true);
+    expect(orchestrate).toHaveBeenCalledTimes(1);
+    expect(orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({ adoptVmId: 1900001 })
+    );
+    expect(deps.restoreBusinessData).toHaveBeenCalledTimes(1);
+  });
+
   it("records the old-box identity before the purchase", async () => {
     const store = makeMigrationStore();
     const deps = resumeDeps(store);
