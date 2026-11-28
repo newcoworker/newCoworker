@@ -1191,5 +1191,56 @@ export const DAY_BINDING_CORPUS: Array<CorpusRow> = [
       { excerpt: "9am-5pm", key: "hours:monday+tuesday+wednesday", ambiguous: false },
       { excerpt: "10am-2pm", key: "hours:thursday+friday", ambiguous: false }
     ]
+  },
+  // Round 27 (item 2, Bugbot 69AKVa): a segment stating main hours
+  // is never an amenity continuation, so the amenity-led comma-run
+  // walk stops there: the main-hours range after the amenity range
+  // binds its own days, and the Saturday range after it binds
+  // Saturday, instead of the whole run collapsing to Saturday only.
+  {
+    sentence: "Delivery 11am-9pm, open Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Delivery 11am-9pm, we are open Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "11am-9pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  {
+    sentence: "Pool 8am-8pm, hours 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "8am-8pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 27 (item 2, keep green): a semicolon already ends the run,
+  // so the spa range is not the open range's continuation either.
+  {
+    sentence: "Spa 10am-6pm; open Mon-Fri 9am-5pm. Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "10am-6pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours:weekday", ambiguous: false },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
+  },
+  // Round 27 (item 2): a segment naming something other than an
+  // amenity ("office") states main hours too, so the walk stops
+  // there as well: the office range is bare hours, ambiguous for
+  // Saturday, and the Saturday range after it binds Saturday.
+  {
+    sentence: "Gym 5am-11pm, office 9am-5pm, Sat 10am-2pm.",
+    ranges: [
+      { excerpt: "5am-11pm", key: "hours", ambiguous: false, skipped: true },
+      { excerpt: "9am-5pm", key: "hours", ambiguous: true },
+      { excerpt: "10am-2pm", key: "hours:saturday", ambiguous: false }
+    ]
   }
 ];
