@@ -13235,22 +13235,25 @@ async function placeAiCallStep(
       }
     }
     // reachAssignedAgentFirst: the dialed contact's owning employee rings
-    // BEFORE the authored ladder, so the teammate who already owns the lead
-    // gets the first chance at the live transfer. Prepended AFTER rotation
-    // on purpose: rotateFirst still orders the authored refs exactly as
-    // before, and the prepended target then passes through the same
+    // FIRST, ahead of the authored ladder, so the teammate who already owns
+    // the lead gets the first chance at the live transfer. Moved AFTER
+    // rotation on purpose: rotateFirst still orders the authored refs
+    // exactly as before, and the moved target then passes through the same
     // availability filter as every other rung (time off still skips them).
-    // A contact with no assigned agent, or an owner already on the ladder,
-    // leaves the authored order untouched. The prepend never takes the
-    // rotation cursor stamp: selectReachStampMemberId below still stamps
-    // the authored rotation winner.
-    let prependedAgentMemberId: string | undefined;
+    // When the owner is already an employee ref they move to the front
+    // (dropping the later copy) instead of keeping their position, so they
+    // ring exactly once and first. A contact with no assigned agent leaves
+    // the authored order untouched. The move never takes the rotation cursor
+    // stamp: selectReachStampMemberId below still stamps the authored
+    // rotation winner, from the authored order captured before the move.
+    const authoredOrder = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164
+    }));
     if (action.reachAssignedAgentFirst === true) {
       const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
       if (agent) {
-        const before = targets.length;
         targets = prependAssignedAgentToLadder(targets, agent);
-        if (targets.length > before) prependedAgentMemberId = agent.memberId;
       }
     }
     // Rotate the full authored list first, then drop anyone not on the
@@ -13258,8 +13261,9 @@ async function placeAiCallStep(
     // into the rotation window. Preferred windows do not reshuffle this
     // order. The stamp goes to the first available AUTHORED rung (the
     // rotation winner, or the next authored rung when the winner was
-    // filtered out), never to the prepended assigned agent, and only when
-    // rotation itself succeeded. An empty ladder still places the call.
+    // filtered out), never to a rung only because it moved to the front,
+    // and only when rotation itself succeeded. An empty ladder still places
+    // the call.
     // memberId only for employees. A saved contact's id is a contacts row,
     // which is never on the roster, so passing it would drop the contact
     // every time. Contacts are matched by phone: no roster match means keep
@@ -13276,7 +13280,7 @@ async function placeAiCallStep(
       availability.clock
     );
     if (reachStampRefId) {
-      reachStampRefId = selectReachStampMemberId(rung, prependedAgentMemberId);
+      reachStampRefId = selectReachStampMemberId(rung, authoredOrder);
     }
     const kept = new Set<typeof tagged[number]>(rung);
     for (const target of tagged) {
