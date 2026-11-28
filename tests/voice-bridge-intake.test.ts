@@ -894,6 +894,36 @@ describe("composeIntakeLeadSms", () => {
     expect(transcriptSection).toContain("654 Cedar Street in Mesa.");
     expect(transcriptSection).toContain("middle");
   });
+
+  it("inserts the briefing street after the header when the run has no lead type line", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: "Ray Gonzales, 72 Farnsworth Drive, Mesa AZ 85209"
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // No run vars, so no Lead type line: the address lands right after the header.
+    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+  });
+
+  it("inserts the briefing street after the lead type line when the run has one", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: "Ray Gonzales, 72 Farnsworth Drive, Mesa AZ 85209",
+      runVars: { lead_type: "seller" }
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // The standard header stamps "Lead type: Seller" at the top, so the
+    // inserted address lands right after it.
+    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+  });
 });
 
 /**
@@ -1057,6 +1087,14 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("4821 E calle Ventura, Phoenix, AZ 85018.")).toBe(
       "4821 E calle Ventura, Phoenix, AZ 85018"
     );
+    // Two streets sort by position: the earliest one wins. One matches the
+    // prefix regex (Via), the other the suffix regex (Drive), so both match
+    // arms fire and the sort actually runs.
+    expect(
+      streetAddressInText(
+        "First 123 Via Del Sol, Phoenix, AZ 85004 then 72 Farnsworth Drive, Mesa AZ 85209"
+      )
+    ).toBe("123 Via Del Sol, Phoenix, AZ 85004");
   });
 
   it("does not let a phone-number run before the street become the house number", () => {
