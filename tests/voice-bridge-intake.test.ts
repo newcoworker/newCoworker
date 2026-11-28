@@ -618,6 +618,205 @@ describe("composeIntakeLeadSms", () => {
     expect(text.startsWith(`${STAR_ROW}\nLead type: Both\nAddress: Mesa, AZ 85209\n`)).toBe(true);
     expect(text.endsWith(`\n${STAR_ROW}`)).toBe(true);
   });
+
+  it("adds a 'What was said' digest above the transcript at hangup", () => {
+    // Provisional wording, pinned here until the NCPO findings file lands:
+    // lead type, what they want, captured answers, next step promised.
+    const transcript = [
+      "AI: Hi, this is Acme's office, thanks for calling.",
+      "Client: Hi, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?",
+      "Client: Within 2 weeks if we can, and please email me the comparables.",
+      "AI: I will email you the comparables and call you Monday to talk through them."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Ray Gonzales", phone: "+14805550100", timeframe: "within 2 weeks" },
+      transcript,
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "12 Elm Street, Mesa AZ 85209" }
+    });
+    expect(text.indexOf("What was said:")).toBeGreaterThan(-1);
+    expect(text.indexOf("What was said:")).toBeLessThan(text.indexOf("Transcript:"));
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("Lead type: Seller");
+    expect(digest).toContain(
+      "Wants: Hi, I want to sell my house. Within 2 weeks if we can, and please email me the comparables."
+    );
+    expect(digest).toContain("Name: Ray Gonzales");
+    expect(digest).toContain("Callback: +14805550100");
+    expect(digest).toContain("Timeframe: within 2 weeks");
+    expect(digest).toContain(
+      "Next step: I will email you the comparables and call you Monday to talk through them."
+    );
+  });
+
+  it("omits the digest when there is nothing to digest", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller" }
+    });
+    expect(text).not.toContain("What was said:");
+  });
+
+  it("omits the digest on a greeting-only call with no captured fields", () => {
+    // A bare "Hi" from the AI is not a promised next step.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "AI: Hi",
+      maxChars: 3000
+    });
+    expect(text).not.toContain("What was said:");
+  });
+
+  it("builds 'Wants' from the last caller turns, dropping two-word pleasantries", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: Not really.",
+      "Client: What are we going to talk about?",
+      "Client: Shoot me an email then we can talk on Monday.",
+      "Client: Thank you."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain(
+      "Wants: What are we going to talk about? Shoot me an email then we can talk on Monday."
+    );
+    expect(digest).not.toContain("Thank you.");
+    expect(digest).not.toContain("Not really.");
+  });
+
+  it("takes the next step from the last substantive AI turn, not a closing pleasantry", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: I want to sell my house.",
+      "AI: I will send the comps tonight and call you Monday.",
+      "AI: Thanks, goodbye."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("Next step: I will send the comps tonight and call you Monday.");
+    expect(digest).not.toContain("Thanks, goodbye.");
+  });
+
+  it("leaves the lead type out of the digest when the run does not know it", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam" },
+      transcript: "AI: Hi\nClient: I want to sell my house.",
+      maxChars: 3000,
+      runVars: {}
+    });
+    expect(text).toContain("Lead type: Unknown");
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).toContain("Wants: I want to sell my house.");
+  });
+
+  it("still digests captured answers when there is no transcript to sit above", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", timeframe: "soon" },
+      transcript: "",
+      maxChars: 3000
+    });
+    expect(text).toContain("What was said:");
+    expect(text.endsWith("What was said:\nName: Sam\nTimeframe: soon")).toBe(true);
+  });
+
+  it("trims the transcript from the middle, keeping the first AI turn and the closing promise", () => {
+    const turns: string[] = [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home."
+    ];
+    for (let i = 1; i <= 14; i++) {
+      turns.push(
+        `AI: Filler question number ${i} about the house and the neighborhood and the timeline you have in mind for moving.`
+      );
+      turns.push(
+        `Client: Filler answer number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: The house is at 456 Oak Avenue in Mesa, that is the address you asked for.");
+    turns.push(
+      "AI: I will email you the comparables tonight and call you Monday morning to talk through them."
+    );
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Ray Gonzales", phone: "+14805550100" },
+      transcript: turns.join("\n"),
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "456 Oak Avenue, Mesa AZ 85209" },
+      callDirection: "outbound",
+      flowContextNote:
+        "Call briefing: Ray Gonzales via RealEstateAgents.com, seller, 456 Oak Avenue."
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The head and the tail survive; the middle does not. Scoped to the
+    // transcript section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain("456 Oak Avenue in Mesa");
+    expect(transcriptSection).toContain(
+      "I will email you the comparables tonight and call you Monday morning"
+    );
+    expect(transcriptSection.split("\n").some((line) => line === "...")).toBe(true);
+    expect(transcriptSection).not.toContain("Filler answer number 7");
+    expect(transcriptSection).not.toContain("Filler answer number 8");
+    // The header, lead, and briefing survive the trim intact.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Address: 456 Oak Avenue, Mesa AZ 85209");
+    expect(text).toContain("Call briefing:");
+  });
+
+  it("elides the middle of a long turn instead of cutting the closing address", () => {
+    const transcript = [
+      `AI: ${"greeting ".repeat(66)}`,
+      `Client: ${"detail ".repeat(180)}The house is at 789 Pine Road in Mesa.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The address sits at the end of the closing turn, so eliding the
+    // middle of that turn keeps it. Scoped to the transcript section so the
+    // digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("789 Pine Road in Mesa.");
+    expect(transcriptSection).toContain("greeting");
+  });
+
+  it("still fits ten segments when a long briefing leaves no transcript to trim", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: `Briefing: ${"word ".repeat(600)}`,
+      runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+  });
 });
 
 /**
@@ -2591,7 +2790,7 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
   });
 
-  it("keeps the header, outcome, lead, and briefing while trimming the transcript tail", () => {
+  it("keeps the header, outcome, lead, and briefing while trimming the transcript middle", () => {
     const text = composeIntakeLeadSms(karenLike);
     expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
     expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
@@ -2599,8 +2798,13 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
     expect(text).toContain("Transcript:");
     expect(text).toContain("Hi Karen, this is Quinn");
-    // The tail of the transcript is what gives way, not the briefing.
-    expect(text).not.toContain("have a great day.");
+    // The middle of the transcript is what gives way, not the briefing and
+    // not the closing promise (Ray Gonzales, Nov 24 2026: the tail trim cut
+    // closing promises and addresses). Scoped to the transcript section so
+    // the digest above it cannot stand in for the tail.
+    const transcript = text.slice(text.indexOf("Transcript:"));
+    expect(transcript).toContain("have a great day.");
+    expect(transcript).not.toContain("nothing really stuck for more than a couple of weeks");
   });
 
   it("fits a UCS-2 transcript in 10 segments too", () => {

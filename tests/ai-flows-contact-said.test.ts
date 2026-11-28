@@ -151,6 +151,32 @@ describe("formatContactSaid", () => {
   it("keeps the copy free of em dashes", () => {
     expect(formatContactSaid(events, { maxItems: 2, maxLineChars: 100 })).not.toMatch(/—/);
   });
+
+  it("dates a call in the business timezone, not UTC", () => {
+    // Ray Gonzales, Nov 24 2026: a 7 PM MST call is Nov 22 02:00 UTC.
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "America/Phoenix" }
+    );
+    expect(block).toContain("(call, Nov 21)");
+    expect(block).not.toContain("Nov 22");
+  });
+
+  it("keeps UTC when no business timezone is known", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100 }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
+
+  it("falls back to UTC on an unknown timezone name", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "Not/AZone" }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
 });
 
 // ---------------------------------------------------------------------------
