@@ -743,6 +743,13 @@ export async function provisionVpsForBusiness(
     // release as before: the POST returned, the box is known, and the
     // reconciler can find it.
     let purchasePostError: unknown = null;
+    // True when the purchase_pending write threw after a payment_initiated
+    // order: the charge landed and a fresh, still-unbuilt box exists, but
+    // no pending row was recorded, so the guard cannot trip. The finally
+    // below holds the lock, same as the ambiguous POST hold.
+    let pendingWriteFailed = false;
+    // The error the purchase_pending write threw, for the hold warning.
+    let pendingWriteError: unknown = null;
     // True only when the VM below came from the pending-order poll: a
     // completed purchase's response VM had its embedded setup applied by
     // Hostinger, so it must never get a second /setup even when the
@@ -828,6 +835,11 @@ export async function provisionVpsForBusiness(
           purchaseStartedAt: new Date(purchaseStartedAtMs).toISOString()
         });
       } catch (err) {
+        // Flag the failure before throwing: the charge landed and a fresh,
+        // still-unbuilt box exists, but no pending row was recorded, so
+        // the finally below holds the lock instead of releasing it.
+        pendingWriteFailed = true;
+        pendingWriteError = err;
         throw new Error(
           `cannot record the pending Hostinger order for ${input.businessId}: ` +
             `purchase_pending write failed (${errToMessage(err)}); refusing to poll without the 24 hour block`
@@ -937,12 +949,23 @@ export async function provisionVpsForBusiness(
         purchaseStarted &&
         purchasePostError !== null &&
         !isDefiniteNonCreationFailure(purchasePostError);
-      if (holdLockOnAmbiguousPost) {
+      // A failed pending write leaves a paid, fresh, still-unbuilt box
+      // with no purchase_pending row behind, so the guard cannot trip
+      // and the next buyer could match it and run /setup on it. Hold
+      // the lock on purpose, same as the ambiguous POST hold. Poll
+      // timeouts and lost leases still release: by then the box is older
+      // than 5s, so another buyer's freshness check already excludes it.
+      const holdLockOnPendingWriteFailure = pendingWriteFailed;
+      if (holdLockOnAmbiguousPost || holdLockOnPendingWriteFailure) {
         logger.warn(
-          "provisionVps: purchase POST failed ambiguously; holding the purchase lock until the lease expires so no other buyer can adopt a box the POST may have created",
+          holdLockOnPendingWriteFailure
+            ? "provisionVps: purchase_pending write failed after a payment_initiated order; holding the purchase lock until the lease expires so no other buyer can adopt the still-unbuilt box"
+            : "provisionVps: purchase POST failed ambiguously; holding the purchase lock until the lease expires so no other buyer can adopt a box the POST may have created",
           {
             businessId: input.businessId,
-            error: errToMessage(purchasePostError)
+            error: errToMessage(
+              holdLockOnPendingWriteFailure ? pendingWriteError : purchasePostError
+            )
           }
         );
       } else {
