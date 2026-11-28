@@ -601,17 +601,41 @@ function hasMainHoursInOtherSentence(
 }
 
 /**
+ * What may follow an open/hours lead for the lead to state main
+ * hours: an optional colon, then directly a time range, a day word
+ * or day range, "daily", or "every day". A lead followed by
+ * anything else ("open late Fri", "hours vary Sat") is a
+ * continuation fragment, not a fresh statement of main hours.
+ */
+const MAIN_HOURS_LEAD_FOLLOW_RE = new RegExp(
+  `^\\s*:?\\s*(?:${HOURS_RE.source}|${DAY_WORD_RE.source}|daily|every\\s+day)`,
+  "i"
+);
+
+/**
  * Whether a segment states main hours: it is led by "open",
- * "hours", "we're open", or "we are open", or it names something
- * other than an amenity after stripping the ranges, day words,
- * amenity words, and filler ("office" in "office 9am-5pm").
+ * "hours", "we're open", or "we are open" followed directly by a
+ * time range, a day word or day range, "daily", or "every day", or
+ * it names something other than an amenity after stripping the
+ * ranges, day words, amenity words, and filler ("office" in
+ * "office 9am-5pm"). Round 28 (item 1, Bugbot 69BtYH): a segment
+ * naming an amenity never states main hours, even when another
+ * word in it would look like one ("Gym opens 5am-11pm" is the
+ * gym's hours, not the business's), so the amenity label is
+ * checked first; and a loose lead ("open late Fri", "hours vary
+ * Sat") does not state main hours either, so a lead-led segment
+ * whose lead fails the follow test is not main hours at all.
  * Round 27 (item 2, Bugbot 69AKVa): such a segment is never an
  * amenity continuation, so the amenity-led comma-run walk stops
  * there instead of reaching an earlier amenity segment.
  */
 function segmentStatesMainHours(segText: string): boolean {
   const trimmed = segText.trimStart();
-  if (/^(?:we\s+are\s+open|we['\u2019]re\s+open|open|hours)\b/i.test(trimmed)) return true;
+  if (AMENITY_LABEL_RE.test(trimmed)) return false;
+  const leadMatch = /^(?:we\s+are\s+open|we['\u2019]re\s+open|open|hours)\b/i.exec(trimmed);
+  if (leadMatch !== null) {
+    return MAIN_HOURS_LEAD_FOLLOW_RE.test(trimmed.slice(leadMatch[0].length));
+  }
   return segmentNamesMainHours(segText);
 }
 
