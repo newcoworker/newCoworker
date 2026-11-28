@@ -16,13 +16,14 @@ import {
  * ahead of the authored refs, with rotation still ordering the authored refs
  * exactly as before.
  *
- * The prepend + stamp happen BEFORE the originate POST by design (the chosen
- * order IS what gets dialed), so the rotation cursor is the observable: with
- * the option on, the assigned agent is stamped as having rung first even
- * though rotation put an authored teammate first; without an owner the
- * authored winner is stamped instead. The once-only dedupe is pinned at the
- * unit level (tests/reach-assigned-agent.test.ts); the stamp cannot
- * distinguish it from a prepend.
+ * The prepend happens BEFORE the originate POST by design (the chosen order
+ * IS what gets dialed), so the rotation cursor is the observable: with the
+ * option on, the assigned agent rings first, but the cursor still stamps the
+ * authored rotation winner, never the prepended agent, so the next lead
+ * still rotates among the authored refs; without an owner the authored
+ * winner is stamped instead. The once-only dedupe is pinned at the unit
+ * level (tests/reach-assigned-agent.test.ts); the stamp cannot distinguish
+ * it from a prepend.
  */
 
 const LEAD = "+16025550177";
@@ -109,7 +110,7 @@ beforeAll(() => {
 });
 
 describe("reach ladder assigned-agent-first", () => {
-  it("stamps the owning employee as ringing first, ahead of the rotation winner", async () => {
+  it("rings the owning employee first but stamps the authored rotation winner", async () => {
     const biz = await seedBusiness(db, "Assigned Agent First Test");
     const ids = await seedRoster(biz);
     // The lead belongs to Jordan, who is NOT on the authored ladder: the
@@ -122,11 +123,12 @@ describe("reach ladder assigned-agent-first", () => {
     await enqueueRun(db, flowId, biz, TRIGGER);
     await tickWorker();
 
-    // Jordan rang first via the prepend, so she holds the cursor stamp;
-    // rotation's authored winner (Sam, first by created_at on equal null
-    // stamps) did not, and nobody past the window does either.
-    expect(await cursorOf(ids.jordan)).not.toBeNull();
-    expect(await cursorOf(ids.sam)).toBeNull();
+    // Jordan rang first via the prepend, but the rotation cursor belongs to
+    // the authored rotation winner (Sam, first by created_at on equal null
+    // stamps): the prepended agent never takes the stamp, so the next lead
+    // still rotates among the authored refs. Nobody past the window does either.
+    expect(await cursorOf(ids.sam)).not.toBeNull();
+    expect(await cursorOf(ids.jordan)).toBeNull();
     expect(await cursorOf(ids.pat)).toBeNull();
     expect(await cursorOf(ids.alex)).toBeNull();
   }, 120_000);

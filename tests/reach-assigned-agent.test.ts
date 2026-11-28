@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   prependAssignedAgentToLadder,
+  selectReachStampMemberId,
   type AssignedAgent,
   type ReachLadderTarget
 } from "../supabase/functions/_shared/ai_flows/reach_assigned_agent";
@@ -80,5 +81,48 @@ describe("prependAssignedAgentToLadder", () => {
     const out = prependAssignedAgentToLadder(ladder, patAgent);
     expect(ladder).toEqual([sam, alex]);
     expect(out).not.toBe(ladder);
+  });
+});
+
+describe("selectReachStampMemberId", () => {
+  // rotateFirst 2 on refs [sam, pat, alex] with sam the rotation winner and
+  // the contact owned by jordan (off the authored ladder): ring order is
+  // jordan, sam, pat, alex, and only sam gets last_reach_first_at stamped.
+  const JORDAN_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const rung = (ids: (string | undefined)[]) => ids.map((memberId) => ({ memberId }));
+
+  it("stamps the authored rotation winner, never the prepended assigned agent", () => {
+    expect(
+      selectReachStampMemberId(rung([JORDAN_ID, SAM_ID, PAT_ID, ALEX_ID]), JORDAN_ID)
+    ).toBe(SAM_ID);
+  });
+
+  it("stamps the next authored rung when the rotation winner is filtered out", () => {
+    // Sam is on time off, so the availability filter dropped him: the stamp
+    // falls to the next authored rung, still never to the prepended agent.
+    expect(selectReachStampMemberId(rung([JORDAN_ID, PAT_ID, ALEX_ID]), JORDAN_ID)).toBe(
+      PAT_ID
+    );
+  });
+
+  it("stamps nobody when only the prepended agent remains", () => {
+    expect(selectReachStampMemberId(rung([JORDAN_ID]), JORDAN_ID)).toBeUndefined();
+  });
+
+  it("keeps today's rule when nobody was prepended", () => {
+    expect(selectReachStampMemberId(rung([SAM_ID, PAT_ID, ALEX_ID]), null)).toBe(SAM_ID);
+    expect(selectReachStampMemberId(rung([SAM_ID, PAT_ID, ALEX_ID]), undefined)).toBe(
+      SAM_ID
+    );
+  });
+
+  it("keeps today's rule when the owner was already on the ladder", () => {
+    // No prepend happened (dedupe), so the first rung owns the stamp even
+    // when it is the owner: she is an authored rung here, not a prepend.
+    expect(selectReachStampMemberId(rung([PAT_ID, SAM_ID, ALEX_ID]), null)).toBe(PAT_ID);
+  });
+
+  it("stamps nobody when the first rung is a contact with no roster id", () => {
+    expect(selectReachStampMemberId(rung([undefined, SAM_ID]), null)).toBeUndefined();
   });
 });
