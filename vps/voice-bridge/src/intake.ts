@@ -1391,6 +1391,49 @@ function clipLongestCapturedFieldLine(body: string): string | null {
   return lines.join("\n");
 }
 
+/** Chars of a captured-field value the deep clip keeps: label plus this plus the marker. */
+const INTAKE_CAPTURED_FIELD_DEEP_VALUE_CHARS = 40;
+
+/**
+ * Clip the longest captured-field line further, or null when no such line
+ * is left above its deep floor. The shallow clip above only touches
+ * lines over 160 chars, so with nine 131-char fields the final guard
+ * fell through to the whole-body slice and the whole Transcript section
+ * was lost, because no captured-field line could ever give. This clip
+ * takes lines down to label plus 40 chars plus the marker, so the
+ * transcript, and the last turn's 60-char tail, survive. A captured
+ * Address line can be clipped too when nothing else can give; the
+ * transcript's address turn is what is protected, not a captured-field
+ * address value. Runs after the shallow clip and before the last-turn
+ * clip, so fields give way before the last turn's opening.
+ */
+function clipLongestCapturedFieldLineDeep(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
+  let longest = -1;
+  let longestLen = 0;
+  for (let i = 1; i < aboveEnd; i++) {
+    const line = lines[i];
+    if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
+    if (line.length > longestLen) {
+      longest = i;
+      longestLen = line.length;
+    }
+  }
+  if (longest < 0) return null;
+  const line = lines[longest];
+  const labelEnd = line.indexOf(": ");
+  const floor =
+    (labelEnd >= 0 ? labelEnd + 2 : 0) +
+    INTAKE_CAPTURED_FIELD_DEEP_VALUE_CHARS +
+    TRANSCRIPT_TRIM_MARKER.length;
+  if (line.length <= floor) return null;
+  const newLen = Math.max(floor, Math.floor(line.length * 0.9));
+  lines[longest] = `${line.slice(0, newLen - TRANSCRIPT_TRIM_MARKER.length)}${TRANSCRIPT_TRIM_MARKER}`;
+  return lines.join("\n");
+}
+
 /** Words a period after does not end a sentence ("meet you on Main St. to sign"). */
 const INTAKE_SENTENCE_ABBREVIATIONS = new Set([
   "st", "ave", "av", "blvd", "dr", "mr", "mrs", "ms", "rd", "ln", "ct",
@@ -1493,13 +1536,17 @@ const INTAKE_KEPT_SPAN_MIN_TAIL = 60;
  * Clip a kept span from its middle, or null when it is already at its
  * floor. Keeps the opening words and the ending (the tail of the last
  * substantive sentence, which is where the address lives, plus any
- * trailing sign-off), with the trim marker in between. Cuts at word
- * boundaries so neither end is cut mid-word, and never cuts into the
- * first `minHead` chars, so a speaker prefix survives. `floor` is the
- * shortest the span may become: the speaker prefix, the marker, and
- * enough tail to hold an address plus a sign-off. Exported only so the
- * round-5 floor test can call it directly; it is not part of the
- * production API.
+ * trailing sign-off), with the trim marker in between. The tail is
+ * reserved first: it is at least INTAKE_KEPT_SPAN_MIN_TAIL chars,
+ * snapped forward to a word start only when that still leaves at least
+ * that many, otherwise snapped backward to the previous word start so
+ * the tail grows, never shrinks. The head gets what is left of the
+ * budget. Cuts at word boundaries so neither end is cut mid-word, and
+ * never cuts into the first `minHead` chars, so a speaker prefix
+ * survives. `floor` is the shortest the span may become: the speaker
+ * prefix, the marker, and enough tail to hold an address plus a
+ * sign-off. Exported only so the round-5 floor test can call it
+ * directly; it is not part of the production API.
  */
 export function clipIntakeKeptSpanMiddle(
   text: string,
@@ -1511,15 +1558,32 @@ export function clipIntakeKeptSpanMiddle(
   const newLen = Math.max(floor, targetLen);
   if (newLen >= text.length) return null;
   const contentLen = newLen - TRANSCRIPT_TRIM_MARKER.length;
-  const headLen = Math.ceil(contentLen / 2);
-  const tailLen = contentLen - headLen;
+  // Reserve the tail first: at least INTAKE_KEPT_SPAN_MIN_TAIL chars, so
+  // the constant means what it says even at the floor, where a half
+  // split would leave only about 30 chars. The head gets what is left,
+  // never less than the speaker prefix.
+  let tailLen = Math.max(
+    INTAKE_KEPT_SPAN_MIN_TAIL,
+    contentLen - Math.ceil(contentLen / 2)
+  );
+  tailLen = Math.min(tailLen, contentLen - minHead);
+  let tailStart = text.length - tailLen;
+  const forwardSpace = text.indexOf(" ", tailStart);
+  if (forwardSpace >= 0 && text.length - (forwardSpace + 1) >= INTAKE_KEPT_SPAN_MIN_TAIL) {
+    tailStart = forwardSpace + 1;
+  } else {
+    // Snap backward to the previous word start, so the tail grows,
+    // never shrinks. Only when the head keeps at least the speaker
+    // prefix plus the marker, so the result stays strictly shorter
+    // than the input and the loops that call this always terminate.
+    const backSpace = text.lastIndexOf(" ", tailStart - 1);
+    if (backSpace >= minHead + TRANSCRIPT_TRIM_MARKER.length) tailStart = backSpace + 1;
+  }
+  const tail = text.slice(tailStart);
+  const headLen = Math.max(minHead, contentLen - tail.length);
   let head = text.slice(0, headLen);
   const headSpace = head.lastIndexOf(" ");
   if (headSpace > minHead) head = head.slice(0, headSpace);
-  const tailStart = text.length - tailLen;
-  const tailSpace = text.indexOf(" ", tailStart);
-  let tail = tailSpace >= 0 ? text.slice(tailSpace + 1) : text.slice(tailStart);
-  if (tail === "") tail = text.slice(tailStart);
   return `${head}${TRANSCRIPT_TRIM_MARKER}${tail}`;
 }
 
@@ -1696,15 +1760,19 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
   // Final guard: the loops above never touch captured-field lines or the
   // last turn, and captured values have no length cap, so a long captured
   // field or a long last turn can still leave the body over the cap. Clip
-  // the longest captured-field line first, then the last turn from its
-  // middle keeping its kept span (or, when the kept span is the whole
-  // last turn, clip the kept span itself from its middle), and only as a
+  // the longest captured-field line first (over 160 chars, then further
+  // down to label plus 40 chars plus the marker, so short fields give
+  // way before the transcript does), then the last turn from its middle
+  // keeping its kept span (or, when the kept span is the whole last
+  // turn, clip the kept span itself from its middle), and only as a
   // very last resort tail-slice the whole body. Every step shortens the
   // body, so the guard always ends within the cap (a 160-char body is at
   // most 3 segments even in UCS-2).
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next =
-      clipLongestCapturedFieldLine(current) ?? clipLastIntakeTurnMiddle(current);
+      clipLongestCapturedFieldLine(current) ??
+      clipLongestCapturedFieldLineDeep(current) ??
+      clipLastIntakeTurnMiddle(current);
     if (next !== null) {
       current = next;
       continue;

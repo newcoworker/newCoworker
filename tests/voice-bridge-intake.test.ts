@@ -3594,19 +3594,46 @@ describe("composeIntakeLeadSms: kept-span tail is really 60 chars at its floor",
   });
 
   it("does the same in UCS-2", () => {
+    // The emoji rides the last turn's opening, right after the promise
+    // verb, so it survives even the guard's second clip and the body
+    // stays UCS-2 (67 chars per segment) throughout. The tighter UCS-2
+    // budget clips the turn twice, and the second clip takes the "and"
+    // with the middle, so this variant pins the "at least" ending: the
+    // street itself survives, which is the point. The field keys are
+    // short ("f1", not "field1") and the lead carries no separate phone
+    // capture (the number is still in the Lead line via leadE164):
+    // the UCS-2 budget is 670 chars, and the full "field1" fixture
+    // cannot fit in it with the opening and the emoji intact. The
+    // field values and the last turn are identical to the GSM test.
     const ucs2LastTurn =
-      "AI: Amy will call you tomorrow at 9 AM to go over \u{1F44B} " +
+      "AI: Amy will call you \u{1F44B} tomorrow at 9 AM to go over " +
       "the pricing, the upgrades, the timing, ".repeat(8) +
       "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
     const text = composeIntakeLeadSms({
-      ...floorBase,
-      transcript: [firstTurn, ucs2LastTurn].join("\n")
+      businessName: "Acme",
+      lead: {
+        name: "Pat Example",
+        f1: "v".repeat(130) + "1",
+        f2: "v".repeat(130) + "2",
+        f3: "v".repeat(130) + "3",
+        f4: "v".repeat(130) + "4",
+        f5: "v".repeat(130) + "5",
+        f6: "v".repeat(130) + "6",
+        f7: "v".repeat(130) + "7",
+        f8: "v".repeat(130) + "8",
+        f9: "v".repeat(130) + "9"
+      },
+      transcript: [firstTurn, ucs2LastTurn].join("\n"),
+      maxChars: 3000,
+      callDirection: "outbound" as const,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" }
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text).toContain("\u{1F44B}");
     const lastLine = text.split("\n").at(-1) ?? "";
     expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
-    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+    expect(text.endsWith("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
   });
 
   it("keeps the Transcript section when the fields are under the 160 line cap", () => {
