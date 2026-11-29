@@ -1959,6 +1959,58 @@ function collapseIntakeBlankLines(text: string): string {
 }
 
 /**
+ * The section headings the composer writes. The list is complete by
+ * construction: the composer writes no other section heading, and every
+ * other line carries its value on the same line ("They said: ok"), so
+ * only one of these bare headings can ever be orphaned.
+ */
+const INTAKE_SECTION_HEADINGS = ["What was said:", "Transcript:"] as const;
+
+/** Whether a section heading has no content line under it. */
+function isOrphanIntakeHeading(lines: readonly string[], idx: number): boolean {
+  if (!(INTAKE_SECTION_HEADINGS as readonly string[]).includes(lines[idx])) return false;
+  for (let j = idx + 1; j < lines.length; j++) {
+    const line = lines[j];
+    if (line.trim() === "") continue;
+    // Content under the heading, unless the next line is itself a heading.
+    return (INTAKE_SECTION_HEADINGS as readonly string[]).includes(line);
+  }
+  return true;
+}
+
+/**
+ * Final cleanup after any trimming, always run (never gated on the cap).
+ * Each guard pass takes one step and the loop stops as soon as the cap
+ * is met, so whatever a step leaves behind is never cleaned: a digest
+ * heading whose lines were just dropped, or an earlier transcript turn
+ * ground to its speaker initial plus the marker ("A..."). Drop those,
+ * then collapse blank runs. Cleanup only removes text, so the cap still
+ * holds. It does not re-drop label-only lines: the guard already drops
+ * the zero-information lines whenever it runs, and the round-5 digest
+ * floors ("They said:...", "Next step:...") and the round-7 label-only
+ * field line are pinned to survive in fixtures where the guard exits
+ * early, so re-dropping them here would break those tests.
+ */
+function cleanupIntakeTrimmedBody(body: string): string {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (isOrphanIntakeHeading(lines, i)) continue;
+    // A transcript remnant: an earlier turn ground to its speaker
+    // initial plus the marker. A real turn always carries its speaker
+    // prefix with ": ", so a bare initial plus the marker is never
+    // content.
+    if (transcriptIdx >= 0 && i > transcriptIdx && /^[A-Za-z]{1,3}\.\.\.$/.test(line)) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return collapseIntakeBlankLines(kept.join("\n"));
+}
+
+/**
  * Trim the transcript from the middle instead of the tail, so the closing
  * promise and address survive (Pat Example, Nov 24 2026: the tail trim cut
  * them). Middle turns go first, then the middle of the longest remaining
@@ -1984,7 +2036,10 @@ function collapseIntakeBlankLines(text: string): string {
  * the end of the last turn. A tail slice is the last resort, for a body
  * with no transcript at all: the 160-char floor keeps the header, and a
  * 160-char body is at most 3 segments even in UCS-2, so every loop
- * terminates with a sendable text instead of losing the whole SMS.
+ * terminates with a sendable text instead of losing the whole SMS. After
+ * every return, a final cleanup drops orphan section headings and
+ * speaker-initial remnants left behind when a loop stops the moment the
+ * cap is met, and collapses blank runs.
  */
 function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => string): string {
   let current = body;
@@ -2003,7 +2058,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
       current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
     }
-    return collapseIntakeBlankLines(current);
+    return cleanupIntakeTrimmedBody(current);
   }
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next = clipShrinkableIntakeLine(current);
@@ -2047,7 +2102,10 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     }
     current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
   }
-  return collapseIntakeBlankLines(current);
+  // One final cleanup, always run (never gated on the cap): the guard
+  // above can stop the moment the cap is met, leaving an orphan heading
+  // or a speaker-initial remnant behind.
+  return cleanupIntakeTrimmedBody(current);
 }
 
 /**
