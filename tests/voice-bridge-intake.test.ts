@@ -3809,6 +3809,111 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
   });
 });
 
+/**
+ * Round 6: in UCS-2, the Transcript section and the last turn's address
+ * and sign-off must never disappear while anything above them can still
+ * give. On 86dd22c6a the whole-body slice cut the emoji (dropping the
+ * body to GSM and throwing away half the budget) and ate the whole
+ * Transcript section, while deep-clipped field lines, the empty briefing
+ * line and the digest all survived. The fix is a priority rule: before
+ * any whole-body slice, deep-clipped field values go down to label plus
+ * marker, then the empty briefing line and the digest section are
+ * dropped, then earlier transcript turns are dropped entirely; only then
+ * does the whole-body cut take from the middle of the header block,
+ * never from the end, so "Transcript:" plus the last turn's opening and
+ * 60-char tail survive.
+ */
+describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const ucs2Base = (n: number, L: number) => ({
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: "Short."
+  });
+  const gsmBase = (n: number, L: number) => ({
+    ...ucs2Base(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", gsmLastTurn].join("\n")
+  });
+  const assertSurvives = (text: string, ending: string) => {
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ending)).toBe(true);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+  };
+  const ucs2Ending = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmEnding = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+
+  it("keeps the Transcript section with 8 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(8, 130)), ucs2Ending);
+  });
+
+  it("keeps the Transcript section with 9 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(9, 130)), ucs2Ending);
+  });
+
+  it("keeps the label on every surviving field line with 9 long fields", () => {
+    const text = composeIntakeLeadSms(ucs2Base(9, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const above = text.slice(0, text.indexOf("Transcript:"));
+    const fieldLines = above.split("\n").filter((line) => line.startsWith("Field"));
+    expect(fieldLines).toHaveLength(9);
+    for (const line of fieldLines) {
+      expect(line.startsWith("Field ")).toBe(true);
+      expect(line).toContain(": ");
+    }
+  });
+
+  it("keeps the Transcript section with 20 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(20, 130)), ucs2Ending);
+  });
+
+  it("keeps the Transcript section with 8, 9 and 20 long fields in GSM", () => {
+    assertSurvives(composeIntakeLeadSms(gsmBase(8, 130)), gsmEnding);
+    assertSurvives(composeIntakeLeadSms(gsmBase(9, 130)), gsmEnding);
+    assertSurvives(composeIntakeLeadSms(gsmBase(20, 130)), gsmEnding);
+  });
+
+  it("drops the briefing, digest and earlier turns before the last turn with 40 long fields in UCS-2", () => {
+    // Extreme case: the field values, briefing, digest and earlier turns
+    // all give way before the last turn is touched, and the header-block
+    // cut drops whole field lines (never the end of the body) if more is
+    // still needed. The last turn keeps its speaker prefix and its
+    // 60-char tail with the address and sign-off.
+    const text = composeIntakeLeadSms(ucs2Base(40, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ucs2Ending)).toBe(true);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: ")).toBe(true);
+    expect(text).not.toContain("Call briefing:");
+    expect(text).not.toContain("What was said:");
+    const above = text.slice(0, text.indexOf("Transcript:"));
+    const fieldLines = above.split("\n").filter((line) => line.startsWith("Field"));
+    expect(fieldLines.length).toBeGreaterThan(0);
+    for (const line of fieldLines) {
+      expect(line.startsWith("Field ")).toBe(true);
+      expect(line).toContain(": ");
+    }
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
