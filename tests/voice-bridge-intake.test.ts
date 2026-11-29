@@ -3892,10 +3892,12 @@ describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
 
   it("drops the briefing, digest and earlier turns before the last turn with 40 long fields in UCS-2", () => {
     // Extreme case: the field values, briefing, digest and earlier turns
-    // all give way before the last turn is touched, and the header-block
-    // cut drops whole field lines (never the end of the body) if more is
-    // still needed. The last turn keeps its speaker prefix and its
-    // 60-char tail with the address and sign-off.
+    // all give way, and the header-block cut drops whole field lines
+    // (never the end of the body) if more is still needed. The last turn
+    // is clipped to its floor first (it is the step that shrinks a long
+    // last turn), so it keeps its speaker prefix and its 60-char tail
+    // with the address and sign-off, while the Transcript section and
+    // the field labels survive.
     const text = composeIntakeLeadSms(ucs2Base(40, 130));
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text).toContain("Transcript:");
