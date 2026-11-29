@@ -3274,10 +3274,15 @@ describe("composeIntakeLeadSms: final guard always ends within 10 segments", () 
     // the transcript section.
     const transcriptSection = text.slice(text.indexOf("Transcript:"));
     expect(transcriptSection).toContain(closingPromise);
-    // The middle of the last turn is what gave way, not the tail: the
-    // sentence just before the final sentence is gone, cut from the end
-    // of the turn's prefix while its opening lines survive.
-    expect(transcriptSection).not.toContain("Most of all, I want you to feel good about the process");
+    // The middle of the last turn is what gave way, not the tail: a
+    // middle sentence is gone, cut from the middle of the turn's prefix,
+    // while its opening lines and the sentence just before the final
+    // sentence survive (round 3: the cut comes from the middle of the
+    // prefix, never from the end right next to the kept span).
+    expect(transcriptSection).not.toContain(
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up."
+    );
+    expect(transcriptSection).toContain("Most of all, I want you to feel good about the process");
     expect(transcriptSection).toContain("The inspection is the part most sellers worry about");
   });
 
