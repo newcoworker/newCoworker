@@ -14524,7 +14524,10 @@ async function contactSaidBlock(
   return formatContactSaid(events, {
     leadLabel: leadLabelFromVars(scope.vars),
     maxItems: audience === "claim" ? SAID_CLAIM_MAX_ITEMS : SAID_OFFER_MAX_ITEMS,
-    maxLineChars: audience === "claim" ? SAID_CLAIM_MAX_LINE_CHARS : SAID_OFFER_MAX_LINE_CHARS
+    maxLineChars: audience === "claim" ? SAID_CLAIM_MAX_LINE_CHARS : SAID_OFFER_MAX_LINE_CHARS,
+    // The date reads in the business timezone, read from the businesses row
+    // with the now-scope at run start; unknown stays UTC inside the formatter.
+    timezone: scope.businessTimezone
   });
 }
 
