@@ -1959,51 +1959,88 @@ function collapseIntakeBlankLines(text: string): string {
 }
 
 /**
- * The section headings the composer writes. The list is complete by
- * construction: the composer writes no other section heading, and every
- * other line carries its value on the same line ("They said: ok"), so
- * only one of these bare headings can ever be orphaned.
+ * Whether a section heading has no content line under it. Only the
+ * composer's own headings count: the digest heading ("What was said:")
+ * above the transcript, and the composer's "Transcript:" heading itself,
+ * found by the composer's structure (the first line equal to
+ * "Transcript:" opens the transcript section). A line inside the
+ * transcript text that reads like a heading is real content, never a
+ * heading: the digest heading's content is a digest line before the
+ * transcript starts, and the "Transcript:" heading's content is any
+ * transcript line under it, whatever it reads like.
  */
-const INTAKE_SECTION_HEADINGS = ["What was said:", "Transcript:"] as const;
-
-/** Whether a section heading has no content line under it. */
-function isOrphanIntakeHeading(lines: readonly string[], idx: number): boolean {
-  if (!(INTAKE_SECTION_HEADINGS as readonly string[]).includes(lines[idx])) return false;
-  for (let j = idx + 1; j < lines.length; j++) {
-    const line = lines[j];
-    if (line.trim() === "") continue;
-    // Content under the heading, unless the next line is itself a heading.
-    return (INTAKE_SECTION_HEADINGS as readonly string[]).includes(line);
+function isOrphanIntakeHeading(
+  lines: readonly string[],
+  idx: number,
+  transcriptIdx: number
+): boolean {
+  const line = lines[idx];
+  if (line === "What was said:" && (transcriptIdx < 0 || idx < transcriptIdx)) {
+    const end = transcriptIdx >= 0 ? transcriptIdx : lines.length;
+    for (let j = idx + 1; j < end; j++) {
+      if (lines[j].trim() === "") continue;
+      return false;
+    }
+    return true;
   }
-  return true;
+  if (line === "Transcript:" && idx === transcriptIdx) {
+    for (let j = idx + 1; j < lines.length; j++) {
+      if (lines[j].trim() === "") continue;
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
- * Final cleanup after any trimming, always run (never gated on the cap).
- * Each guard pass takes one step and the loop stops as soon as the cap
- * is met, so whatever a step leaves behind is never cleaned: a digest
- * heading whose lines were just dropped, or an earlier transcript turn
- * ground to its speaker initial plus the marker ("A..."). Drop those,
- * then collapse blank runs. Cleanup only removes text, so the cap still
- * holds. It does not re-drop label-only lines: the guard already drops
- * the zero-information lines whenever it runs, and the round-5 digest
- * floors ("They said:...", "Next step:...") and the round-7 label-only
- * field line are pinned to survive in fixtures where the guard exits
- * early, so re-dropping them here would break those tests.
+ * Count how many times each line occurs, for telling trimmer-produced
+ * lines apart from lines the caller actually said.
  */
-function cleanupIntakeTrimmedBody(body: string): string {
+function intakeLineCounts(lines: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return counts;
+}
+
+/**
+ * Final cleanup after trimming. It only removes artifacts the trimmer
+ * itself produced, tracked explicitly, never by pattern alone: a
+ * speaker-initial remnant is dropped only when the trimmed transcript
+ * holds more copies of that line than the original transcript did, so a
+ * continuation line the caller actually said ("Um...", "Ok...") survives
+ * even though it looks exactly like a remnant, and an orphan-heading
+ * check applies only to the composer's own headings. Blank runs are
+ * collapsed. Cleanup only removes text, so the cap still holds. It does
+ * not re-drop label-only lines: the guard already drops the
+ * zero-information lines whenever it runs, and the round-5 digest floors
+ * ("They said:...", "Next step:...") and the round-7 label-only field
+ * line are pinned to survive in fixtures where the guard exits early,
+ * so re-dropping them here would break those tests.
+ */
+function cleanupIntakeTrimmedBody(body: string, original: string): string {
   const lines = body.split("\n");
   const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const originalLines = original.split("\n");
+  const originalTranscriptIdx = originalLines.findIndex((line) => line === "Transcript:");
+  const originalCounts = intakeLineCounts(
+    originalTranscriptIdx >= 0 ? originalLines.slice(originalTranscriptIdx + 1) : []
+  );
+  const keptCounts = new Map<string, number>();
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (isOrphanIntakeHeading(lines, i)) continue;
+    if (isOrphanIntakeHeading(lines, i, transcriptIdx)) continue;
     // A transcript remnant: an earlier turn ground to its speaker
     // initial plus the marker. A real turn always carries its speaker
-    // prefix with ": ", so a bare initial plus the marker is never
-    // content.
+    // prefix with ": ", but so does a real continuation line ("Um...",
+    // "Ok..."), so the pattern alone cannot tell them apart: only an
+    // excess copy, one the original transcript never held, is a
+    // remnant the trimmer produced.
     if (transcriptIdx >= 0 && i > transcriptIdx && /^[A-Za-z]{1,3}\.\.\.$/.test(line)) {
-      continue;
+      const keptSoFar = keptCounts.get(line) ?? 0;
+      if (keptSoFar >= (originalCounts.get(line) ?? 0)) continue;
+      keptCounts.set(line, keptSoFar + 1);
     }
     kept.push(line);
   }
@@ -2037,9 +2074,12 @@ function cleanupIntakeTrimmedBody(body: string): string {
  * with no transcript at all: the 160-char floor keeps the header, and a
  * 160-char body is at most 3 segments even in UCS-2, so every loop
  * terminates with a sendable text instead of losing the whole SMS. After
- * every return, a final cleanup drops orphan section headings and
- * speaker-initial remnants left behind when a loop stops the moment the
- * cap is met, and collapses blank runs.
+ * trimming, a final cleanup drops orphan section headings and
+ * speaker-initial remnants the trimmer itself produced, and collapses
+ * blank runs. Every trimming step strictly shortens the body, so when
+ * the body comes back unchanged nothing was trimmed and the cleanup
+ * does not run at all: an untrimmed transcript reaches the owner byte
+ * for byte, continuation lines and heading-like lines included.
  */
 function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => string): string {
   let current = body;
@@ -2058,7 +2098,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
       current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
     }
-    return cleanupIntakeTrimmedBody(current);
+    return current === body ? current : cleanupIntakeTrimmedBody(current, body);
   }
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next = clipShrinkableIntakeLine(current);
@@ -2102,10 +2142,11 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     }
     current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
   }
-  // One final cleanup, always run (never gated on the cap): the guard
-  // above can stop the moment the cap is met, leaving an orphan heading
-  // or a speaker-initial remnant behind.
-  return cleanupIntakeTrimmedBody(current);
+  // One final cleanup, after trimming only: the guard above can stop
+  // the moment the cap is met, leaving an orphan heading or a
+  // speaker-initial remnant behind. When nothing was trimmed the body
+  // is unchanged and the cleanup does not run at all.
+  return current === body ? current : cleanupIntakeTrimmedBody(current, body);
 }
 
 /**
