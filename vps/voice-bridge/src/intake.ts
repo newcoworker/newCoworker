@@ -1229,12 +1229,33 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
 /** Lines above the transcript that may give way, in clip order. */
 const INTAKE_SHRINKABLE_LINE_LABELS = ["Call briefing: ", "They said: ", "Next step: "] as const;
 
+/** Lines above the transcript that structure the body and are never clipped. */
+const INTAKE_STRUCTURAL_LINE_LABELS = [
+  "Outcome: ",
+  "Lead: ",
+  "Lead email: ",
+  "Lead source: ",
+  "Call briefing: ",
+  "Transferred via: ",
+  "What was said: ",
+  "They said: ",
+  "Next step: "
+] as const;
+
+/** Whether a line opens a labeled section of the body (never a continuation). */
+function isStructuralIntakeLine(line: string): boolean {
+  return INTAKE_STRUCTURAL_LINE_LABELS.some((label) => line.startsWith(label));
+}
+
 /**
- * Clip one shrinkable line above the transcript, or null when every such
- * line is already at its floor. The briefing goes first, then the digest
+ * Clip one shrinkable block above the transcript, or null when every such
+ * block is already at its floor. The briefing goes first, then the digest
  * lines; each clip keeps the label and marks the cut with a trailing
- * ellipsis, down to the label plus "...". The header, Outcome, Lead, and
- * captured-field lines are never touched.
+ * ellipsis, down to the label plus "...". A briefing from a multi-line
+ * contextTemplate continues on unlabeled lines, so the block is the label
+ * line plus its continuation lines, up to the next labeled line or blank
+ * line, and the block is clipped as a whole. The header, Outcome, Lead,
+ * and captured-field lines are never touched.
  */
 function clipShrinkableIntakeLine(body: string): string | null {
   const lines = body.split("\n");
@@ -1243,14 +1264,131 @@ function clipShrinkableIntakeLine(body: string): string | null {
   for (const label of INTAKE_SHRINKABLE_LINE_LABELS) {
     const idx = lines.findIndex((line, i) => i < aboveEnd && line.startsWith(label));
     if (idx < 0) continue;
+    let end = idx + 1;
+    while (
+      end < aboveEnd &&
+      lines[end].trim() !== "" &&
+      !isStructuralIntakeLine(lines[end])
+    ) {
+      end++;
+    }
+    const blockText = lines.slice(idx, end).join("\n");
     const floor = label.length + TRANSCRIPT_TRIM_MARKER.length;
-    const line = lines[idx];
-    if (line.length <= floor) continue;
-    const newLen = Math.max(floor, Math.floor(line.length * 0.9));
-    lines[idx] = `${line.slice(0, newLen - TRANSCRIPT_TRIM_MARKER.length)}${TRANSCRIPT_TRIM_MARKER}`;
+    if (blockText.length <= floor) continue;
+    const newLen = Math.max(floor, Math.floor(blockText.length * 0.9));
+    const clipped = `${blockText
+      .slice(0, newLen - TRANSCRIPT_TRIM_MARKER.length)
+      .trimEnd()}${TRANSCRIPT_TRIM_MARKER}`;
+    lines.splice(idx, end - idx, ...clipped.split("\n"));
     return lines.join("\n");
   }
   return null;
+}
+
+/**
+ * Clip the longest captured-field line above the transcript, or null when
+ * no such line is left above its floor. A captured-field line is a
+ * non-blank line above the transcript that is not the header and does not
+ * open a labeled section (a captured value can span lines, so its
+ * continuation lines count too). Only lines over 160 chars are clipped:
+ * a short line is never the reason the body is over the cap, and grinding
+ * it would destroy the address or callback number for nothing. The clip
+ * keeps the label and marks the cut with a trailing ellipsis, down to the
+ * label plus "...".
+ */
+function clipLongestCapturedFieldLine(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
+  let longest = -1;
+  let longestLen = 0;
+  for (let i = 1; i < aboveEnd; i++) {
+    const line = lines[i];
+    if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
+    if (line.length > longestLen) {
+      longest = i;
+      longestLen = line.length;
+    }
+  }
+  if (longest < 0 || longestLen <= INTAKE_TRANSCRIPT_LINE_MAX) return null;
+  const line = lines[longest];
+  const labelEnd = line.indexOf(": ");
+  const floor = (labelEnd >= 0 ? labelEnd + 2 : 0) + TRANSCRIPT_TRIM_MARKER.length;
+  if (line.length <= floor) return null;
+  const newLen = Math.max(floor, Math.floor(line.length * 0.9));
+  lines[longest] = `${line.slice(0, newLen - TRANSCRIPT_TRIM_MARKER.length)}${TRANSCRIPT_TRIM_MARKER}`;
+  return lines.join("\n");
+}
+
+/** Words a period after does not end a sentence ("meet you on Main St. to sign"). */
+const INTAKE_SENTENCE_ABBREVIATIONS = new Set([
+  "st", "ave", "av", "blvd", "dr", "mr", "mrs", "ms", "rd", "ln", "ct",
+  "cir", "pl", "ter", "apt", "ste", "fl", "dept", "no", "jr", "sr", "vs"
+]);
+
+/**
+ * Index where the final sentence of a turn starts, or -1 when the turn is
+ * a single sentence. A period after a street abbreviation does not end a
+ * sentence, so "meet you on Main St. to sign" stays one sentence.
+ */
+function lastIntakeSentenceStart(text: string): number {
+  const boundary = /[.!?]\s+/g;
+  let start = -1;
+  let match: RegExpExecArray | null;
+  while ((match = boundary.exec(text)) !== null) {
+    const before = text.slice(0, match.index);
+    const word = before.match(/([A-Za-z]+)$/)?.[1] ?? "";
+    if (INTAKE_SENTENCE_ABBREVIATIONS.has(word.toLowerCase())) continue;
+    start = match.index + match[0].length;
+  }
+  return start;
+}
+
+/**
+ * Clip the last transcript turn from its middle, or null when the turn is
+ * already just its final sentence (nothing to clip while keeping it). The
+ * final sentence always survives verbatim, so the closing promise can
+ * never be the part that gives way; the cut takes 10% from the text
+ * before it, marked with the trim marker.
+ */
+function clipLastIntakeTurnMiddle(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  if (transcriptIdx < 0) return null;
+  const blocks = parseIntakeTranscriptBlocks(lines.slice(transcriptIdx + 1));
+  const turnIndexes = blocks
+    .map((block, i) => ({ block, i }))
+    .filter(({ block }) => block.kind === "turn")
+    .map(({ i }) => i);
+  if (turnIndexes.length === 0) return null;
+  const lastIdx = turnIndexes[turnIndexes.length - 1];
+  const lastBlock = blocks[lastIdx];
+  if (lastBlock.kind !== "turn") return null;
+  const turnText = lastBlock.turn.lines.join("\n");
+  const finalStart = lastIntakeSentenceStart(turnText);
+  if (finalStart <= 0) return null;
+  const prefix = turnText.slice(0, finalStart);
+  const finalSentence = turnText.slice(finalStart);
+  const firstLinePrefix = TRANSCRIPT_TURN_PREFIX.exec(lastBlock.turn.lines[0]);
+  const minPrefix = firstLinePrefix ? firstLinePrefix[0].length : 0;
+  const floorLen = minPrefix + TRANSCRIPT_TRIM_MARKER.length + finalSentence.length;
+  if (turnText.length <= floorLen) return null;
+  const newLen = Math.max(floorLen, Math.floor(turnText.length * 0.9));
+  if (newLen >= turnText.length) return null;
+  const newPrefixLen = newLen - TRANSCRIPT_TRIM_MARKER.length - finalSentence.length;
+  const newTurnText = `${prefix.slice(0, newPrefixLen).trimEnd()}${TRANSCRIPT_TRIM_MARKER}${finalSentence}`;
+  const beforeLines = blocks
+    .slice(0, lastIdx)
+    .flatMap((block) => (block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines));
+  const afterLines = blocks
+    .slice(lastIdx + 1)
+    .flatMap((block) => (block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines));
+  return [
+    ...lines.slice(0, transcriptIdx + 1),
+    ...beforeLines,
+    ...newTurnText.split("\n"),
+    ...afterLines
+  ].join("\n");
 }
 
 /**
@@ -1302,13 +1440,18 @@ function cutIntakeTranscriptMiddle(body: string): string | null {
  * them). Middle turns go first, then the middle of the longest remaining
  * turn line. When a transcript section is present and the body is still
  * over the cap, the shrink comes from above the transcript instead: the
- * call briefing first, then the digest lines, each clipped with a trailing
- * ellipsis. Only when that is exhausted does the transcript itself give
- * way again, cut from its middle so the last turn always survives. A tail
- * slice is the last resort, for a body with no transcript at all: the
- * 160-char floor keeps the header, and a 160-char body is at most 3
- * segments even in UCS-2, so every loop terminates with a sendable text
- * instead of losing the whole SMS.
+ * call briefing first, then the digest lines, each clipped as a block
+ * with a trailing ellipsis. Only when that is exhausted does the
+ * transcript itself give way again, cut from its middle so the last turn
+ * always survives. The loops above never touch captured-field lines or
+ * the last turn, and captured values have no length cap, so a final
+ * guard follows: clip the longest captured-field line first, then the
+ * last turn from its middle keeping its final sentence, and only as a
+ * very last resort tail-slice the whole body. A tail slice is the last
+ * resort, for a body with no transcript at all: the 160-char floor keeps
+ * the header, and a 160-char body is at most 3 segments even in UCS-2,
+ * so every loop terminates with a sendable text instead of losing the
+ * whole SMS.
  */
 function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => string): string {
   let current = body;
@@ -1338,6 +1481,23 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     const next = cutIntakeTranscriptMiddle(current);
     if (next === null) break;
     current = next;
+  }
+  // Final guard: the loops above never touch captured-field lines or the
+  // last turn, and captured values have no length cap, so a long captured
+  // field or a long last turn can still leave the body over the cap. Clip
+  // the longest captured-field line first, then the last turn from its
+  // middle keeping its final sentence, and only as a very last resort
+  // tail-slice the whole body. Every step shortens the body, so the guard
+  // always ends within the cap (a 160-char body is at most 3 segments
+  // even in UCS-2).
+  while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+    const next =
+      clipLongestCapturedFieldLine(current) ?? clipLastIntakeTurnMiddle(current);
+    if (next !== null) {
+      current = next;
+      continue;
+    }
+    current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
   }
   return current;
 }
