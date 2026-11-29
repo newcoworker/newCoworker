@@ -3122,6 +3122,74 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
  * final by alert time, so a held claim without a delivered stamp is a cut
  * read, and the honest line is "no message left".
  */
+/**
+ * The tail slice in trimIntakeTranscriptMiddle used to cut the whole body
+ * from the end whenever it was still over the cap after the middle-turn
+ * drop and the longest-line elision, even when a transcript section was
+ * present. A large digest plus call briefing kept the body over the cap
+ * with only the anchor turns left, so the slice cut the closing promise
+ * and the address, which is exactly what this PR exists to keep. The
+ * shrink now comes from above the transcript instead: the briefing first,
+ * then the digest lines, each clipped with a trailing ellipsis.
+ */
+describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above the transcript", () => {
+  const overCap = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+      "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+      "AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    ].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`,
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("keeps the first AI turn, the address turn and the closing promise while the briefing gives way", () => {
+    const text = composeIntakeLeadSms(overCap);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The anchors survive verbatim, scoped to the transcript section so
+    // the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain("123 Example St, Mesa");
+    expect(transcriptSection).toContain(
+      "I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    );
+    // The briefing is what gave way, clipped with a trailing ellipsis.
+    const briefingLine = text.split("\n").find((line) => line.startsWith("Call briefing: "));
+    expect(briefingLine).toBeDefined();
+    expect(briefingLine?.endsWith("...")).toBe(true);
+    // The header, outcome and lead survive the trim intact.
+    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    expect(text).toContain("Outcome: spoke with the lead.");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
+  });
+
+  it("still tail-slices a body with no transcript, as before", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    // The tail slice cut the end of the briefing, which is the last line.
+    expect(text).not.toContain("ENDMARKER");
+    expect(text).toContain("Call briefing: Briefing: word word");
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
