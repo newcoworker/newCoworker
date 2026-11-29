@@ -3355,6 +3355,114 @@ describe("composeIntakeLeadSms: final guard always ends within 10 segments", () 
   });
 });
 
+/**
+ * The final guard used to treat the last [.!?] chunk of the last turn as
+ * the closing promise, so a last turn ending with a short sign-off after
+ * the promise kept the sign-off and clipped the promise and address out
+ * of the prefix. The kept span now starts at the last substantive
+ * sentence, so the promise plus its sign-off survive together, and the
+ * same kept-span rule applies where the last turn is elided.
+ */
+describe("composeIntakeLeadSms: last-turn clip keeps the promise plus its sign-off", () => {
+  const promiseSentence = "Amy will call you tomorrow at 9 AM about 123 Example St, Mesa.";
+  const fillerLines = [
+    "Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+    "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+    "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+    "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+    "Once I have those, I will put together a short summary and send it over for you to review at home.",
+    "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+    "The next step is a quick call to go over the numbers together and agree on a listing price that works.",
+    "I will also bring the paperwork we need so we can move fast once you are ready to list the home.",
+    "Please keep my number handy, and feel free to text me any time if something else comes to mind.",
+    "We can also talk about the repairs you mentioned, and whether fixing them first is worth the cost.",
+    "The inspection is the part most sellers worry about, so I will walk you through what to expect.",
+    "Most of all, I want you to feel good about the process, so please tell me if anything feels off."
+  ];
+  const signOffBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+
+  it("keeps the promise plus a 'Thanks so much, goodbye.' sign-off", () => {
+    const lastTurn = [
+      "AI: " + fillerLines[0],
+      ...fillerLines.slice(1),
+      `${promiseSentence} Thanks so much, goodbye.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The full two-sentence span survives verbatim, scoped to the
+    // transcript section so the digest above it cannot stand in for it.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Thanks so much, goodbye.`);
+  });
+
+  it("keeps the promise plus a 'Have a great day!' sign-off", () => {
+    const lastTurn = [
+      "AI: " + fillerLines[0],
+      ...fillerLines.slice(1),
+      `${promiseSentence} Have a great day!`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Have a great day!`);
+  });
+
+  it("keeps a promise with no sign-off", () => {
+    const lastTurn = ["AI: " + fillerLines[0], ...fillerLines.slice(1), promiseSentence].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(promiseSentence);
+  });
+
+  it("keeps a last turn that is only 'Thanks, bye.'", () => {
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, "AI: Thanks, bye."].join("\n"),
+      flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("Thanks, bye.");
+  });
+
+  it("keeps the promise when a long single-line last turn is elided", () => {
+    // A long single-line last turn: the elision used to keep the head and
+    // the tail of the line, cutting the promise mid-sentence ("Amy will"
+    // went with the elided middle). The kept span now survives verbatim.
+    const singleLine = `AI: ${fillerLines.join(" ")} ${promiseSentence} Thanks so much, goodbye.`;
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, singleLine].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Thanks so much, goodbye.`);
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
