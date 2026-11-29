@@ -4,6 +4,7 @@ import {
   composeIntakeLeadSms,
   coordinatorGreetingCue,
   coordinatorPostAcceptCue,
+  clipIntakeKeptSpanMiddle,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
   gatekeeperLine,
@@ -3542,6 +3543,242 @@ describe("composeIntakeLeadSms: last turn cannot shrink when kept", () => {
     const transcriptSection = text.slice(text.indexOf("Transcript:"));
     expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
     expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+});
+
+/**
+ * Round 5: the kept-span floor passed to clipIntakeKeptSpanMiddle is
+ * minHead + marker + 60, but the function split the budget half head /
+ * half tail, so at the floor only about 30 chars of tail survived, then
+ * the word-boundary snap dropped more. The constant says 60 chars of
+ * tail; it must mean that. A second gap in the same fixture: with 9
+ * captured fields of 131 chars (each under the 160 line cap), the final
+ * guard fell through to the whole-body slice and the whole Transcript
+ * section was lost, because captured-field lines of 160 or less were
+ * never clipped.
+ */
+describe("composeIntakeLeadSms: kept-span tail is really 60 chars at its floor", () => {
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const nineLongFields = {
+    field1: "v".repeat(130) + "1",
+    field2: "v".repeat(130) + "2",
+    field3: "v".repeat(130) + "3",
+    field4: "v".repeat(130) + "4",
+    field5: "v".repeat(130) + "5",
+    field6: "v".repeat(130) + "6",
+    field7: "v".repeat(130) + "7",
+    field8: "v".repeat(130) + "8",
+    field9: "v".repeat(130) + "9"
+  };
+  const floorBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+    transcript: [firstTurn, reproLastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" }
+  };
+
+  it("keeps the address and the opening with 9 long captured fields", () => {
+    const text = composeIntakeLeadSms(floorBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+
+  it("does the same in UCS-2", () => {
+    const ucs2LastTurn =
+      "AI: Amy will call you tomorrow at 9 AM to go over \u{1F44B} " +
+      "the pricing, the upgrades, the timing, ".repeat(8) +
+      "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...floorBase,
+      transcript: [firstTurn, ucs2LastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F44B}");
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+
+  it("keeps the Transcript section when the fields are under the 160 line cap", () => {
+    // Every field is under the 160 line cap, so the old guard never
+    // clipped one and fell through to the whole-body slice, which ate
+    // the whole Transcript section.
+    const text = composeIntakeLeadSms(floorBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+    // The fields gave way instead, but never below their deep floor
+    // (label + 40 chars + marker).
+    for (let i = 1; i <= 9; i++) {
+      const line = text.split("\n").find((l) => l.startsWith(`Field${i}: `));
+      expect(line).toBeDefined();
+      expect(line!.length).toBeGreaterThanOrEqual("Field1: ".length + 40 + "...".length);
+    }
+  });
+
+  it("keeps a 60-char tail when a kept span is clipped at its floor", () => {
+    const floor = "AI: ".length + "...".length + 60;
+    const clipped = clipIntakeKeptSpanMiddle(reproLastTurn, 10, floor, "AI: ".length);
+    expect(clipped).not.toBeNull();
+    expect(clipped!.length).toBeGreaterThanOrEqual(floor);
+    expect(clipped!.startsWith("AI: ")).toBe(true);
+    const markerAt = clipped!.indexOf("...");
+    expect(markerAt).toBeGreaterThan(0);
+    const tail = clipped!.slice(markerAt + "...".length);
+    expect(tail.length).toBeGreaterThanOrEqual(60);
+    expect(clipped!.endsWith("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+});
+
+/**
+ * Round 5 self-check: every documented minimum, floor or "always
+ * survives" promise in intake.ts trimming, proven at its floor, not
+ * just in the normal case. The list is in the PR reply.
+ */
+describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  // Nine long fields keep the body over the cap while a briefing or a
+  // digest grinds to its floor, so the floor is what the test reaches.
+  const nineLongFields = {
+    field1: "v".repeat(130) + "1",
+    field2: "v".repeat(130) + "2",
+    field3: "v".repeat(130) + "3",
+    field4: "v".repeat(130) + "4",
+    field5: "v".repeat(130) + "5",
+    field6: "v".repeat(130) + "6",
+    field7: "v".repeat(130) + "7",
+    field8: "v".repeat(130) + "8",
+    field9: "v".repeat(130) + "9"
+  };
+  const checkBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("ends a kitchen-sink body within 10 segments", () => {
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: {
+        name: "Pat Example",
+        phone: "+16025550100",
+        field1: "v".repeat(130) + "1",
+        field2: "v".repeat(130) + "2",
+        field3: "v".repeat(130) + "3",
+        field4: "v".repeat(130) + "4",
+        field5: "v".repeat(130) + "5",
+        field6: "v".repeat(130) + "6",
+        field7: "v".repeat(130) + "7",
+        field8: "v".repeat(130) + "8",
+        field9: "v".repeat(130) + "9"
+      },
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n"),
+      flowContextNote: "Seller lead. " + "Briefing detail about the seller and the listing. ".repeat(40)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+  });
+
+  it("never grinds a body with no transcript below 160 chars", () => {
+    const noTranscriptBase = {
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", notes: "N".repeat(2000) }
+    };
+    const gsm = composeIntakeLeadSms({
+      ...noTranscriptBase,
+      flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(gsm)).toBeLessThanOrEqual(10);
+    expect(gsm.length).toBeGreaterThanOrEqual(160);
+    expect(gsm).toContain("Acme: AI follow-up call summary (AI intake).");
+    expect(gsm).not.toContain("ENDMARKER");
+    const ucs2 = composeIntakeLeadSms({
+      ...noTranscriptBase,
+      flowContextNote: `Briefing: \u{1F44B} ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(ucs2)).toBeLessThanOrEqual(10);
+    expect(ucs2.length).toBeGreaterThanOrEqual(160);
+  });
+
+  it("elides a transcript line over 160 chars down to 160", () => {
+    const longFirstLine =
+      "AI: The seller wants to list within two weeks and has already spoken with another agent about pricing, the repairs, and the timing. " +
+      "The seller also asked for the comparables before the weekend and wants to know what the home could sell for. ";
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      transcript: [
+        longFirstLine,
+        "Client: We want to sell.",
+        "AI: I will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye."
+      ].join("\n"),
+      flowContextNote: "Seller lead. " + "Briefing detail about the seller and the listing. ".repeat(40)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    const firstLine = transcriptSection.split("\n")[1];
+    expect(firstLine.length).toBe(160);
+    expect(firstLine).toContain("...");
+  });
+
+  it("clips a briefing to its floor without losing its label", () => {
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n"),
+      flowContextNote: "B".repeat(3000)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const briefingLine = text.split("\n").find((line) => line.startsWith("Call briefing:"));
+    expect(briefingLine).toBe("Call briefing:...");
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: ")).toBe(true);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+  });
+
+  it("clips digest lines to their floors without losing their labels", () => {
+    const longClientTurn =
+      "Client: " +
+      "We have been thinking about selling for a while now, and the timing finally feels right for our family. ".repeat(6);
+    const longNextStepTurn =
+      "AI: " +
+      "I will pull the comparables, check the recent sales on your street, and send you a short summary to review at home tonight. ".repeat(4);
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+      transcript: [firstTurn, longClientTurn, longNextStepTurn, "Client: Sounds good, thanks."].join("\n"),
+      flowContextNote: "B".repeat(3000)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const theySaid = text.split("\n").find((line) => line.startsWith("They said:"));
+    const nextStep = text.split("\n").find((line) => line.startsWith("Next step:"));
+    expect(theySaid).toBe("They said:...");
+    expect(nextStep).toBe("Next step:...");
   });
 });
 

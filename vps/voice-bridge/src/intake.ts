@@ -1497,9 +1497,11 @@ const INTAKE_KEPT_SPAN_MIN_TAIL = 60;
  * boundaries so neither end is cut mid-word, and never cuts into the
  * first `minHead` chars, so a speaker prefix survives. `floor` is the
  * shortest the span may become: the speaker prefix, the marker, and
- * enough tail to hold an address plus a sign-off.
+ * enough tail to hold an address plus a sign-off. Exported only so the
+ * round-5 floor test can call it directly; it is not part of the
+ * production API.
  */
-function clipIntakeKeptSpanMiddle(
+export function clipIntakeKeptSpanMiddle(
   text: string,
   targetLen: number,
   floor: number,
