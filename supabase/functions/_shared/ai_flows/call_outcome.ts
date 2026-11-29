@@ -62,44 +62,102 @@ export function derivePlaceCallOutcome(input: PlaceCallOutcomeInput): PlaceCallO
 /**
  * Did the caller say anything on this leg? Reads the transcript row for
  * the call_control_id, then its caller turns. Returns null when the row is
- * missing or either read fails: unknown, never silence. The bridge writes
- * turns live, turn by turn, so a present row with zero non-empty caller
- * turns means the caller never spoke. The 1000 cap only bounds the read;
- * no follow-up call has that many caller turns.
+ * missing or either read fails: unknown, never silence. Only a row with
+ * status "completed" and zero non-empty caller turns is silence. A row
+ * with status "errored" is unknown. A row still "in_progress" may not
+ * have the caller's words saved yet (the bridge writes a turn only on
+ * turnComplete and finalizes the row when the media stream stops, so a
+ * hangup webhook can win that race), so it is re-read a few times with a
+ * short pause: if it turns completed, the caller turns are read then and
+ * decide; if it is still in_progress after the last read, unknown. Any
+ * caller turn with non-empty content returns true right away, whatever
+ * the status. The 1000 cap only bounds the read; no follow-up call has
+ * that many caller turns.
+ *
+ * `opts.sleep` overrides the settle pause; tests pass an instant no-op so
+ * the settle reads stay fast, production uses the real 1 s pause.
  */
 export async function callerSpokeOnCall(
   supabase: AnyClient,
-  callControlId: string
+  callControlId: string,
+  opts: { sleep?: (ms: number) => Promise<void> } = {}
 ): Promise<boolean | null> {
+  const sleep =
+    opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   try {
-    const { data: transcript, error: transcriptErr } = await supabase
-      .from("voice_call_transcripts")
-      .select("id")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    if (transcriptErr) {
-      console.error("call_outcome: transcript lookup", transcriptErr);
-      return null;
+    const transcript = await readTranscriptRow(supabase, callControlId);
+    if (!transcript) return null;
+    const turns = await readCallerTurns(supabase, transcript.id);
+    if (turns === null) return null;
+    if (hasCallerSpeech(turns)) return true;
+    if (transcript.status === "completed") return false;
+    if (transcript.status === "errored") return null;
+    if (transcript.status !== "in_progress") return null;
+    for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_READS; attempt++) {
+      await sleep(TRANSCRIPT_SETTLE_DELAY_MS);
+      const settled = await readTranscriptRow(supabase, callControlId);
+      if (!settled) return null;
+      if (settled.status === "completed") {
+        const settledTurns = await readCallerTurns(supabase, settled.id);
+        if (settledTurns === null) return null;
+        return hasCallerSpeech(settledTurns);
+      }
+      if (settled.status === "errored") return null;
     }
-    const transcriptId = (transcript as { id?: string } | null)?.id;
-    if (!transcriptId) return null;
-    const { data: turns, error: turnsErr } = await supabase
-      .from("voice_call_transcript_turns")
-      .select("content")
-      .eq("transcript_id", transcriptId)
-      .eq("role", "caller")
-      .limit(1000);
-    if (turnsErr) {
-      console.error("call_outcome: caller turns lookup", turnsErr);
-      return null;
-    }
-    return ((turns ?? []) as Array<{ content?: string | null }>).some(
-      (t) => (t.content ?? "").trim().length > 0
-    );
+    return null;
   } catch (e) {
     console.error("call_outcome: caller spoke check threw", e);
     return null;
   }
+}
+
+/** How many times to re-read an in_progress transcript row before giving up. */
+const TRANSCRIPT_SETTLE_READS = 3;
+/** Pause between re-reads of an in_progress transcript row (ms). */
+const TRANSCRIPT_SETTLE_DELAY_MS = 1000;
+
+type TranscriptRow = { id: string; status: string | null };
+
+/** Read the transcript row for a call, with its finalize status. Null when the row is missing or the read fails. */
+async function readTranscriptRow(
+  supabase: AnyClient,
+  callControlId: string
+): Promise<TranscriptRow | null> {
+  const { data: transcript, error: transcriptErr } = await supabase
+    .from("voice_call_transcripts")
+    .select("id, status")
+    .eq("call_control_id", callControlId)
+    .maybeSingle();
+  if (transcriptErr) {
+    console.error("call_outcome: transcript lookup", transcriptErr);
+    return null;
+  }
+  const row = transcript as { id?: string; status?: string | null } | null;
+  if (!row?.id) return null;
+  return { id: row.id, status: row.status ?? null };
+}
+
+/** Read the caller turns for a transcript. Null when the read fails. */
+async function readCallerTurns(
+  supabase: AnyClient,
+  transcriptId: string
+): Promise<Array<{ content?: string | null }> | null> {
+  const { data: turns, error: turnsErr } = await supabase
+    .from("voice_call_transcript_turns")
+    .select("content")
+    .eq("transcript_id", transcriptId)
+    .eq("role", "caller")
+    .limit(1000);
+  if (turnsErr) {
+    console.error("call_outcome: caller turns lookup", turnsErr);
+    return null;
+  }
+  return (turns ?? []) as Array<{ content?: string | null }>;
+}
+
+/** True when at least one caller turn has non-empty content. */
+function hasCallerSpeech(turns: Array<{ content?: string | null }>): boolean {
+  return turns.some((t) => (t.content ?? "").trim().length > 0);
 }
 
 // Minimal structural client (matches the _shared convention).
