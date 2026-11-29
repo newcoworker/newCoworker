@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import {
   composeIntakeLeadSms,
@@ -366,7 +367,7 @@ describe("composeIntakeLeadSms", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw",
       lead: { name: "Javier", phone: "+15551112222", address: "123 Main St", timeframe: "3 months" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "AI: Hi\nClient: I want to sell",
       maxChars: 3000
     });
@@ -378,7 +379,7 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Address: 123 Main St");
     expect(text).toContain("Timeframe: 3 months");
     // The transfer partner's line is labeled as such, never as the callback.
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).toContain("Transcript:");
     expect(text).toContain("Client: I want to sell");
   });
@@ -387,13 +388,13 @@ describe("composeIntakeLeadSms", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: {},
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "",
       maxChars: 3000
     });
     // No captured phone and no fabricated callback from the transfer line.
     expect(text).not.toContain("Callback:");
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).not.toContain("Transcript:");
   });
 
@@ -624,7 +625,7 @@ describe("composeIntakeLeadSms", () => {
  * inbound-shaped message was wrong twice over there (Amy Laidlaw's Aug 23
  * 2026 complaint, both examples verified live): the header claimed a missed
  * warm handoff on a call the platform placed, and the dialed lead's own
- * number (+16232622189 was Isiah Perez himself) rendered as "Transferred
+ * number (+16025550100 was Pat Example himself) rendered as "Transferred
  * via". The outbound shape names the lead from the CRM row and the flow's
  * briefing, so the alert carries what the flow knew: name, number, email,
  * source, buy/sell intent, price when the flow had one.
@@ -633,7 +634,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   const base = {
     businessName: "Amy Laidlaw Real Estate",
     lead: {} as Record<string, string>,
-    transcript: "AI: Hi Isiah, this is Amy Laidlaw's office.",
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
     maxChars: 3000,
     callDirection: "outbound" as const
   };
@@ -648,10 +649,10 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("labels the dialed number as the lead, never as Transferred via", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
-      known: { name: "Isiah Perez" }
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" }
     });
-    expect(text).toContain("Lead: Isiah Perez (+16232622189)");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
     expect(text).not.toContain("Transferred via");
   });
 
@@ -659,7 +660,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     const note = "They inquired about selling in Mesa (source: ReferralExchange).";
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
+      leadE164: "+16025550100",
       known: { name: "Pat Example", leadSource: "ReferralExchange" },
       flowContextNote: note
     });
@@ -671,21 +672,21 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("renders the CRM identity lines the owner asked for", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
+      leadE164: "+16025550100",
       known: {
-        name: "Isiah Perez",
-        email: "isiahperez55@yahoo.com",
+        name: "Pat Example",
+        email: "patexample@example.com",
         leadSource: "Clever"
       }
     });
-    expect(text).toContain("Lead: Isiah Perez (+16232622189)");
-    expect(text).toContain("Lead email: isiahperez55@yahoo.com");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
+    expect(text).toContain("Lead email: patexample@example.com");
     expect(text).toContain("Lead source: Clever");
   });
 
   it("renders the flow briefing verbatim, so the flow's knowledge reaches the owner", () => {
     const note =
-      "Their name: Isiah Perez. They inquired through listwithclever.com about selling in Phoenix.";
+      "Their name: Pat Example. They inquired through listwithclever.com about selling in Phoenix.";
     const text = composeIntakeLeadSms({ ...base, flowContextNote: note });
     expect(text).toContain(`Call briefing: ${note}`);
   });
@@ -963,6 +964,99 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("a".repeat(201));
   });
 
+  /**
+   * Every outbound AI call summary carries an Outcome line, not just the
+   * voicemail ones: a live answer says whether the lead actually spoke.
+   * The line sits in the same position as the voicemail Outcome line
+   * (lines[1], right after the header, before the Lead lines).
+   */
+  it("states a live-answer outcome when the lead spoke", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2, callDurationSec: 87 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+    expect(text).toContain("Outcome: spoke with the lead.");
+  });
+
+  it("states an answered-but-silent outcome with the call duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 42 });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (42 s).");
+  });
+
+  /**
+   * Round 2 (S1): the silent-connect Outcome line carries the flow's
+   * no-answer note the same way the voicemail line does. One AI turn,
+   * zero caller turns, a 14.9 s transcript span that rounds to 15 s.
+   */
+  it("the silent-connect outcome carries the flow's no-answer note (S1)", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      known: { name: "Pat Example" },
+      leadE164: "+16025550100",
+      transcript:
+        "AI: Hi Pat, Example Realty calling about your home search. Is now a good moment?",
+      callerTurns: 0,
+      callDurationSec: 14.9,
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s), and sent text.");
+  });
+
+  it("rounds the silent duration to the nearest second, not down", () => {
+    const up = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 14.9 });
+    expect(up.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s).");
+    const down = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 14.4 });
+    expect(down.split("\n")[1]).toBe("Outcome: answered, nobody spoke (14 s).");
+  });
+
+  it("the no-answer note does not attach when the lead spoke", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      callerTurns: 2,
+      callDurationSec: 87,
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+    expect(text).not.toContain("and sent text");
+  });
+
+  it("a voicemail outcome still wins over the live-answer inputs", () => {
+    // A call that reached a recording has no live answer, so the
+    // voicemail wording stands and no live line joins it.
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message.");
+    expect(text).not.toContain("spoke with the lead");
+    expect(text).not.toContain("nobody spoke");
+  });
+
+  it("an inbound live call renders no Outcome line even with caller turns", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("an outbound live call without caller-turn and duration inputs renders no Outcome line", () => {
+    // Older callers predate these inputs: the summary keeps its old shape.
+    const text = composeIntakeLeadSms(base);
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing duration alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing caller-turn count alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callDurationSec: 42 });
+    expect(text).not.toContain("Outcome:");
+  });
+
   it("a number-only lead still renders when there is no CRM row", () => {
     const text = composeIntakeLeadSms({ ...base, leadE164: "+16025550100" });
     expect(text).toContain("Lead: +16025550100");
@@ -984,7 +1078,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   const inboundTransfer = {
     businessName: "Acme",
     lead: { name: "Javier" },
-    transferFromE164: "+14159851909",
+    transferFromE164: "+14155550109",
     transcript: "AI: Hi",
     maxChars: 3000
   };
@@ -992,7 +1086,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("the ordinary inbound shape is untouched: no Outcome line, Transferred via kept", () => {
     const text = composeIntakeLeadSms(inboundTransfer);
     expect(text).toContain("New live-transfer lead (AI intake)");
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).not.toContain("Outcome:");
   });
 
@@ -1019,7 +1113,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // The claim that replaced it must be gone, not merely joined.
     expect(text).not.toContain("I captured this on the call");
     // Still the partner's line, still never presented as the seller's number.
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
   });
 
   it("distinguishes a message left from one the transfer could not leave", () => {
@@ -1050,7 +1144,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: { name: "Javier" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "AI: Hi",
       maxChars: 3000,
       flowContextNote: note
@@ -1062,9 +1156,9 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("carries no em dash anywhere in the enriched body", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
-      known: { name: "Isiah Perez", email: "isiahperez55@yahoo.com", leadSource: "Clever" },
-      flowContextNote: "Their name: Isiah Perez.",
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", email: "patexample@example.com", leadSource: "Clever" },
+      flowContextNote: "Their name: Pat Example.",
       voicemail: { detected: true, messageLeft: true }
     });
     expect(text).not.toMatch(/—/);
@@ -1077,10 +1171,10 @@ describe("extractIntakeAlertContext", () => {
       outbound: true,
       machine_detected: true,
       voicemail_spoken: true,
-      ai_takeover: { notify_e164: "+16026951142", context_note: "  Their name: Isiah.  " }
+      ai_takeover: { notify_e164: "+16025550142", context_note: "  Their name: Pat.  " }
     });
     expect(ctx).toEqual({
-      contextNote: "Their name: Isiah.",
+      contextNote: "Their name: Pat.",
       machineDetected: true,
       voicemailSpoken: true,
       voicemailBeingLeft: false,
@@ -1126,7 +1220,7 @@ describe("extractIntakeAlertContext", () => {
   });
 
   it("reads a cut-short stamp: the claim stays held, the verdict is recorded", () => {
-    // Brittnee Smith, Nov 17 2026: the model won the speak claim, the
+    // Sam Rivera, Nov 17 2026: the model won the speak claim, the
     // end_call plausibility gate refused to confirm, and no stamp recorded
     // the refusal, so the alert said "being left" for a message that was
     // never left. The raw claim state is unchanged (still held, not
@@ -1242,17 +1336,17 @@ describe("intakeSystemInstruction: home-value and comps questions", () => {
     const sms = composeIntakeLeadSms({
       businessName: "Amy Laidlaw",
       lead: {
-        name: "Susan Nelson",
-        address: "859 W Desert Seasons Dr",
+        name: "Sam Rivera",
+        address: "123 Example St",
         notes: "Valuation request: asked what the home would sell for, wants comps"
       },
       transcript: "",
       maxChars: 1600,
       callDirection: "outbound",
-      leadE164: "+12088695815"
+      leadE164: "+12025550100"
     });
     expect(sms).toContain("Valuation request: asked what the home would sell for");
-    expect(sms).toContain("859 W Desert Seasons Dr");
+    expect(sms).toContain("123 Example St");
   });
 });
 
@@ -2314,7 +2408,7 @@ describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself
  * invented THIRTEEN distinct numbers, one per voicemail, all plausible live
  * Phoenix numbers, so strangers were fielding her leads' callbacks. On Tami's
  * call it then read the real script too, leaving a mailbox with the wrong
- * number first and the right one second; on Isiah Perez's (2026-08-23) the
+ * number first and the right one second; on Pat Example's (2026-08-23) the
  * ad-lib was the only message left.
  *
  * The scripts were never wrong. Two instruction defects combined: the model
@@ -2547,7 +2641,7 @@ describe("voicemailMessageBeingLeft", () => {
     expect(voicemailMessageBeingLeft(held, true)).toBe(true);
   });
 
-  it("is false when the end_call gate refused the read (Brittnee)", () => {
+  it("is false when the end_call gate refused the read (Sam)", () => {
     expect(voicemailMessageBeingLeft(cutShort, true)).toBe(false);
     expect(voicemailMessageBeingLeft(cutShort, false)).toBe(false);
   });
@@ -2593,7 +2687,7 @@ describe("resolveVoicemailOutcome", () => {
   });
 
   it("is not_left for a cut-short read and for a bare detection", () => {
-    // Brittnee: the model held the claim, the end_call gate refused, and
+    // Sam: the model held the claim, the end_call gate refused, and
     // the close handler resolved being-left to false before composing.
     expect(resolveVoicemailOutcome({ detected: true, messageBeingLeft: false })).toBe(
       "voicemail_not_left"
@@ -2611,10 +2705,10 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
     maxChars: 3000,
     callDirection: "outbound" as const,
     leadE164: "+17193138743",
-    known: { name: "Brittnee Smith" }
+    known: { name: "Sam Rivera" }
   };
 
-  it("renders 'no message left' for a cut-short read (Brittnee)", () => {
+  it("renders 'no message left' for a cut-short read (Sam)", () => {
     const text = composeIntakeLeadSms({
       ...base,
       voicemail: { detected: true, messageLeft: false, messageBeingLeft: false }
@@ -2738,5 +2832,78 @@ describe("intakeSystemInstruction: #2296 round 10 gatekeeper exception only wher
     const line = gatekeeperLine("BA Fitness", true);
     expect(line).not.toContain("as if the call just began");
     expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
+  });
+});
+
+/**
+ * #2350 round 4 (Loupe thread PRRT_kwDOOKLE_c69JivS): a failed turns read
+ * must not render a guessed silent Outcome line. The intake summary
+ * transcript read in vps/voice-bridge/src/index.ts used to drop the turns
+ * query error, so turns was null, callerTurns became 0, and the summary
+ * claimed "answered, nobody spoke" on a call where the turns simply could
+ * not be read. The fix leaves callerTurns undefined on a turns read error,
+ * and composeIntakeLeadSms renders no live Outcome line without it.
+ */
+describe("composeIntakeLeadSms: unreadable transcript leaves the Outcome line off", () => {
+  const base = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" }
+  };
+
+  it("leaves the Outcome line off when the turns read failed (callerTurns undefined)", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: undefined, callDurationSec: 15 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("still renders the silent line on an empty successful read with a known duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s).");
+  });
+
+  it("still renders the spoke line on a successful read with one caller turn", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 1, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+  });
+});
+
+/**
+ * Source pin for the same fix: the bridge runtime is not importable by
+ * the unit suite (index.ts starts a server on import), so this guards
+ * the wiring in sendIntakeLeadSms the way
+ * tests/voice-bridge-owner-summary-pins.test.ts does.
+ */
+describe("sendIntakeLeadSms: turns read error never guesses a silent Outcome", () => {
+  const index = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
+  const fnStart = index.indexOf("async function sendIntakeLeadSms");
+  const fnEnd = index.indexOf("\nasync function ", fnStart + 1);
+  const fn = index.slice(fnStart, fnEnd);
+
+  it("destructures the turns query error instead of dropping it", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fn).toContain("const { data: turns, error: turnsError } = await supabase");
+  });
+
+  it("only sets callerTurns and the transcript text when the turns read succeeded", () => {
+    const errAt = fn.indexOf("if (turnsError) {");
+    expect(errAt).toBeGreaterThan(-1);
+    const elseAt = fn.indexOf("} else {", errAt);
+    expect(elseAt).toBeGreaterThan(errAt);
+    const turnsAt = fn.indexOf("callerTurns = (turns ?? [])", elseAt);
+    expect(turnsAt).toBeGreaterThan(elseAt);
+    const transcriptAt = fn.indexOf("transcript = (turns ?? [])", elseAt);
+    expect(transcriptAt).toBeGreaterThan(elseAt);
+    const composeAt = fn.indexOf("composeIntakeLeadSms({");
+    expect(composeAt).toBeGreaterThan(turnsAt);
+  });
+
+  it("warns like the existing non-fatal read warning when the turns read fails", () => {
+    expect(fn).toContain(
+      'console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);'
+    );
   });
 });

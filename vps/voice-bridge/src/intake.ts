@@ -809,7 +809,7 @@ export interface IntakeAlertContext {
   /**
    * The end_call plausibility gate refused to confirm the read: the script
    * handover happened too close to hangup for the message to have played
-   * (Brittnee Smith, Nov 17 2026: the claim was held, the gate refused, and
+   * (Sam Rivera, Nov 17 2026: the claim was held, the gate refused, and
    * the alert still said "being left"). A stamped refusal is a final
    * verdict, not a race: see voicemailMessageBeingLeft.
    */
@@ -1018,11 +1018,22 @@ export function composeIntakeLeadSms(input: {
   voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
   /**
    * Outbound only. Appended to the voicemail outcome line when nobody live
-   * answered. The summary is sent at hangup, before the flow texts the lead,
-   * so the clause assumes that text follows. Ignored on a live answer and on
-   * an inbound alert.
+   * answered, and to the silent live-answer outcome line (answered, nobody
+   * spoke). The summary is sent at hangup, before the flow texts the lead,
+   * so the clause assumes that text follows. Ignored when the lead spoke
+   * (a no-answer note has nothing to say about a conversation) and on an
+   * inbound alert.
    */
   noAnswerSummaryNote?: string;
+  /**
+   * Outbound only. How many transcript turns the caller spoke, and the
+   * call duration in seconds, rounded to the nearest whole second when
+   * rendered. Both must be present for a live-answer Outcome line: a
+   * caller that predates these inputs keeps the old summary, with no
+   * Outcome line on a live answer.
+   */
+  callerTurns?: number;
+  callDurationSec?: number;
   /**
    * Flow-run vars for this call. When present, the summary leads with the
    * standard lead type and address. Omitted leaves older callers unchanged.
@@ -1048,9 +1059,10 @@ export function composeIntakeLeadSms(input: {
     // flow has one, has not been sent yet (this SMS goes out at hangup). The
     // clause is the author's way to say that text follows, on every voicemail
     // wording, including "no message left" and "being left". A live answer
-    // has no outcome line, so the clause cannot attach and the summary stays
-    // as it was. Inbound alerts ignore the clause: it is a place_ai_call
-    // field, and a partner transfer is not that step.
+    // that spoke gets no clause: the note is a no-answer note, so it only
+    // attaches to the silent live line below. Inbound alerts ignore the
+    // clause: it is a place_ai_call field, and a partner transfer is not
+    // that step.
     const outcome = resolveVoicemailOutcome(input.voicemail);
     const base =
       outcome === "voicemail_left"
@@ -1061,6 +1073,28 @@ export function composeIntakeLeadSms(input: {
             "Outcome: reached voicemail, the scripted message is being left"
           : "Outcome: reached voicemail, no message left";
     lines.push(outcomeWithNoAnswerNote(base, input.noAnswerSummaryNote, outbound));
+  } else if (
+    outbound &&
+    input.callerTurns !== undefined &&
+    input.callDurationSec !== undefined
+  ) {
+    // A live answer has no voicemail verdict, so the Outcome line says
+    // whether the lead actually spoke. Zero caller turns means the line
+    // was answered and nobody said anything; the duration is the whole
+    // call, rounded to the nearest second, and the flow's no-answer note
+    // rides the silent line the same way it rides the voicemail line. A
+    // lead that spoke gets no note. Inbound alerts keep the old shape:
+    // the transfer partner's line is not the lead, and a live-transfer
+    // summary never carried an Outcome line.
+    lines.push(
+      input.callerTurns > 0
+        ? "Outcome: spoke with the lead."
+        : outcomeWithNoAnswerNote(
+            `Outcome: answered, nobody spoke (${Math.round(input.callDurationSec)} s)`,
+            input.noAnswerSummaryNote,
+            outbound
+          )
+    );
   }
   // What the platform already knew, before anything the conversation added.
   // Labels are distinct from the captured-field labels below on purpose, so a
