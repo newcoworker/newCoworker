@@ -3190,6 +3190,171 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
   });
 });
 
+/**
+ * The loops in trimIntakeTranscriptMiddle never touch captured-field lines
+ * or the last turn, and captured values have no length cap, so a long
+ * captured field or a long last turn can leave the body over 10 segments
+ * and Telnyx rejects it outright. A final guard clips the longest
+ * captured-field line first, then the last turn from its middle keeping
+ * its final sentence, and only as a last resort tail-slices. A briefing
+ * from a multi-line contextTemplate continues on unlabeled lines, so the
+ * shrink now treats the briefing as a block instead of one line.
+ */
+describe("composeIntakeLeadSms: final guard always ends within 10 segments", () => {
+  const closingPromise =
+    "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa, then meet you on Main St. to sign.";
+  const threeTurnTranscript = [
+    "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+    `AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them.`
+  ].join("\n");
+  const guardBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: threeTurnTranscript,
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("clips a 2,000-char captured field and keeps the closing promise", () => {
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      lead: { name: "Pat Example", phone: "+16025550100", notes: "N".repeat(2000) }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The closing promise survives verbatim, scoped to the transcript
+    // section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    );
+    // The notes line is what gave way, clipped with a trailing ellipsis.
+    const notesLine = text.split("\n").find((line) => line.startsWith("Notes: "));
+    expect(notesLine).toBeDefined();
+    expect(notesLine?.endsWith("...")).toBe(true);
+    expect(notesLine!.length).toBeLessThan(2000);
+  });
+
+  it("clips a long last turn from its middle and keeps its final sentence", () => {
+    // A long last turn, sized (about 1,350 chars) so the final guard must
+    // clip it: the rest of the body at its floors is about 280 chars, so a
+    // 1,200-char turn on its own would still fit once everything else is
+    // clipped. Every line stays under the 160-char elision cap, so only
+    // the final guard can shrink it. The final sentence holds the address,
+    // written with "St." so the sentence split must not cut it short.
+    const longLastTurn = [
+      "AI: Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+      "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+      "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+      "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+      "Once I have those, I will put together a short summary and send it over for you to review at home.",
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+      "The next step is a quick call to go over the numbers together and agree on a listing price that works.",
+      "I will also bring the paperwork we need so we can move fast once you are ready to list the home.",
+      "Please keep my number handy, and feel free to text me any time if something else comes to mind.",
+      "We can also talk about the repairs you mentioned, and whether fixing them first is worth the cost.",
+      "The inspection is the part most sellers worry about, so I will walk you through what to expect.",
+      "Most of all, I want you to feel good about the process, so please tell me if anything feels off.",
+      "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa, then meet you on Main St. to sign."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family.",
+        longLastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The final sentence survives verbatim, address and all, scoped to
+    // the transcript section.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(closingPromise);
+    // The middle of the last turn is what gave way, not the tail: the
+    // sentence just before the final sentence is gone, cut from the end
+    // of the turn's prefix while its opening lines survive.
+    expect(transcriptSection).not.toContain("Most of all, I want you to feel good about the process");
+    expect(transcriptSection).toContain("The inspection is the part most sellers worry about");
+  });
+
+  it("ends a UCS-2 body within 10 segments", () => {
+    // The emoji rides the final sentence, the one part no loop ever
+    // clips, so the body stays UCS-2 (67 chars per segment) throughout.
+    const ucs2LastTurn = [
+      "AI: Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+      "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+      "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+      "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+      "Once I have those, I will put together a short summary and send it over for you to review at home.",
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+      `I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa \u{1F389}`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family.",
+        ucs2LastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F389}");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa"
+    );
+  });
+
+  it("clips a 3-line briefing as a block before any transcript turn is cut", () => {
+    // A 3-line briefing of about 600 chars: the first line is short, so
+    // the bulk rides on unlabeled continuation lines that the old
+    // single-line clip never matched. The transcript has only the two
+    // anchor turns, so no middle turn can drop first.
+    const briefing =
+      "Seller lead from the website.\n" +
+      "The seller wants to list within two weeks and has already spoken with another agent about pricing, the repairs, and the timing. ".repeat(
+        3
+      ) +
+      "\n" +
+      "They asked for the comparables before the weekend and want to know what the home could sell for in this market. ".repeat(
+        3
+      ) +
+      "ENDOFBRIEFING";
+    const longFirstTurn = [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+      "I have your file open here, and I can see the notes from the last time we spoke about the listing.",
+      "The market in Mesa has been moving quickly, and homes like yours have been selling within weeks.",
+      "I want to make sure we price it right, so I will pull the recent sales on your street today.",
+      "Once I have those numbers, I will send you a short summary so you can review it at home tonight.",
+      "I will also bring the listing paperwork, so we are ready to move the moment you say the word."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        longFirstTurn,
+        "Client: We want to sell our home at 123 Example St, Mesa, and we would like to list it within the next two weeks if the price is right."
+      ].join("\n"),
+      flowContextNote: briefing
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // Both anchor turns survive verbatim: the briefing gave way instead.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain(
+      "I want to make sure we price it right, so I will pull the recent sales on your street today."
+    );
+    expect(transcriptSection).toContain("123 Example St, Mesa");
+    // The briefing is what gave way: its tail marker is gone.
+    expect(text).not.toContain("ENDOFBRIEFING");
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
