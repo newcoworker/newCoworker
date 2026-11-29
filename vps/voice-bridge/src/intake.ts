@@ -1226,14 +1226,89 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
   return lines.join("\n");
 }
 
+/** Lines above the transcript that may give way, in clip order. */
+const INTAKE_SHRINKABLE_LINE_LABELS = ["Call briefing: ", "They said: ", "Next step: "] as const;
+
+/**
+ * Clip one shrinkable line above the transcript, or null when every such
+ * line is already at its floor. The briefing goes first, then the digest
+ * lines; each clip keeps the label and marks the cut with a trailing
+ * ellipsis, down to the label plus "...". The header, Outcome, Lead, and
+ * captured-field lines are never touched.
+ */
+function clipShrinkableIntakeLine(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
+  for (const label of INTAKE_SHRINKABLE_LINE_LABELS) {
+    const idx = lines.findIndex((line, i) => i < aboveEnd && line.startsWith(label));
+    if (idx < 0) continue;
+    const floor = label.length + TRANSCRIPT_TRIM_MARKER.length;
+    const line = lines[idx];
+    if (line.length <= floor) continue;
+    const newLen = Math.max(floor, Math.floor(line.length * 0.9));
+    lines[idx] = `${line.slice(0, newLen - TRANSCRIPT_TRIM_MARKER.length)}${TRANSCRIPT_TRIM_MARKER}`;
+    return lines.join("\n");
+  }
+  return null;
+}
+
+/**
+ * Cut the transcript from its middle, or null when nothing before the last
+ * turn is left to cut. The last turn always survives verbatim, so the
+ * closing promise and its address can never be the part that gives way.
+ * The cut takes 10% from the middle of the pre-last-turn text, keeping its
+ * head and tail, and marks the cut with the trim marker.
+ */
+function cutIntakeTranscriptMiddle(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  if (transcriptIdx < 0) return null;
+  const blocks = parseIntakeTranscriptBlocks(lines.slice(transcriptIdx + 1));
+  const turnIndexes = blocks
+    .map((block, i) => ({ block, i }))
+    .filter(({ block }) => block.kind === "turn")
+    .map(({ i }) => i);
+  if (turnIndexes.length === 0) return null;
+  const lastIdx = turnIndexes[turnIndexes.length - 1];
+  const beforeLines = blocks
+    .slice(0, lastIdx)
+    .flatMap((block) => (block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines));
+  const beforeText = beforeLines.join("\n");
+  if (beforeText.length <= TRANSCRIPT_TRIM_MARKER.length) return null;
+  const newLen = Math.max(
+    TRANSCRIPT_TRIM_MARKER.length + 1,
+    Math.floor(beforeText.length * 0.9)
+  );
+  if (newLen >= beforeText.length) return null;
+  const headLen = Math.ceil((newLen - TRANSCRIPT_TRIM_MARKER.length) / 2);
+  const tailLen = newLen - TRANSCRIPT_TRIM_MARKER.length - headLen;
+  const cutText = `${beforeText.slice(0, headLen)}${TRANSCRIPT_TRIM_MARKER}${beforeText.slice(
+    beforeText.length - tailLen
+  )}`;
+  const lastTurnLines = blocks
+    .slice(lastIdx)
+    .flatMap((block) => (block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines));
+  return [
+    ...lines.slice(0, transcriptIdx + 1),
+    ...cutText.split("\n"),
+    ...lastTurnLines
+  ].join("\n");
+}
+
 /**
  * Trim the transcript from the middle instead of the tail, so the closing
  * promise and address survive (Pat Example, Nov 24 2026: the tail trim cut
  * them). Middle turns go first, then the middle of the longest remaining
- * turn line. A tail slice is the last resort, for a body with no transcript
- * at all: the 160-char floor keeps the header, and a 160-char body is at
- * most 3 segments even in UCS-2, so the loop always terminates with a
- * sendable text instead of losing the whole SMS.
+ * turn line. When a transcript section is present and the body is still
+ * over the cap, the shrink comes from above the transcript instead: the
+ * call briefing first, then the digest lines, each clipped with a trailing
+ * ellipsis. Only when that is exhausted does the transcript itself give
+ * way again, cut from its middle so the last turn always survives. A tail
+ * slice is the last resort, for a body with no transcript at all: the
+ * 160-char floor keeps the header, and a 160-char body is at most 3
+ * segments even in UCS-2, so every loop terminates with a sendable text
+ * instead of losing the whole SMS.
  */
 function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => string): string {
   let current = body;
@@ -1247,8 +1322,22 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     if (next === null) break;
     current = next;
   }
+  const hasTranscript = current.split("\n").some((line) => line === "Transcript:");
+  if (!hasTranscript) {
+    while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+      current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
+    }
+    return current;
+  }
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
-    current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
+    const next = clipShrinkableIntakeLine(current);
+    if (next === null) break;
+    current = next;
+  }
+  while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
+    const next = cutIntakeTranscriptMiddle(current);
+    if (next === null) break;
+    current = next;
   }
   return current;
 }
