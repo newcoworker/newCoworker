@@ -942,11 +942,17 @@ export function streetAddressInText(text: string): string {
   return matches.length > 0 ? matches[0][0].trim() : "";
 }
 
-/** Insert an Address line after the Lead type line, or after the first line when there is none. */
+/** Insert an Address line after the Lead type line, or after the business header line when there is none. */
 function insertAddressLine(body: string, street: string): string {
   const lines = body.split("\n");
   const typeIdx = lines.findIndex((line) => /^lead type\s*:/i.test(line.trim()));
-  lines.splice(typeIdx >= 0 ? typeIdx + 1 : 1, 0, `Address: ${street}`);
+  // After the Lead type line when there is one; otherwise after the
+  // business header line, found by its wording, not its position: the
+  // runVars lines can sit above it, so "after the first line" would
+  // land the Address line in the wrong place.
+  const headerIdx = lines.findIndex(isIntakeBusinessHeaderLine);
+  const afterIdx = typeIdx >= 0 ? typeIdx : headerIdx;
+  lines.splice(afterIdx >= 0 ? afterIdx + 1 : 1, 0, `Address: ${street}`);
   return lines.join("\n");
 }
 
@@ -1267,8 +1273,11 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
       // The kept span starts inside this line: keep it verbatim and take
       // the cut from the text before it.
       const keptLen = line.length - keptPos.offset;
-      const minHead =
-        turnLineIdx === 0 ? (TRANSCRIPT_TURN_PREFIX.exec(line)?.[0].length ?? 0) : 0;
+      // The speaker prefix is the line's own identity, not its position
+      // in the turn: a continuation line never carries one, by
+      // construction of the transcript parser, so asking the line itself
+      // gives the same answer as asking whether it is the first line.
+      const minHead = TRANSCRIPT_TURN_PREFIX.exec(line)?.[0].length ?? 0;
       const headLen = INTAKE_TRANSCRIPT_LINE_MAX - TRANSCRIPT_TRIM_MARKER.length - keptLen;
       if (headLen >= minHead && headLen < keptPos.offset) {
         elided = `${line.slice(0, headLen)}${TRANSCRIPT_TRIM_MARKER}${line.slice(
@@ -1280,8 +1289,7 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
         // of leaving the line for the final guard, which could only
         // tail-slice the whole body. The opening words and the ending,
         // the address and sign-off, survive.
-        const floor =
-          minHead + TRANSCRIPT_TRIM_MARKER.length + INTAKE_KEPT_SPAN_MIN_TAIL;
+        const floor = intakeKeptSpanFloor(minHead);
         elided = clipIntakeKeptSpanMiddle(line, INTAKE_TRANSCRIPT_LINE_MAX, floor, minHead);
       }
       // Otherwise the head would overlap the kept span, which cannot
@@ -1306,6 +1314,8 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
   "Lead: ",
   "Lead email: ",
   "Lead source: ",
+  "Lead type: ",
+  "Address: ",
   "Call briefing: ",
   "Transferred via: ",
   "What was said: ",
@@ -1313,9 +1323,36 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
   "Next step: "
 ] as const;
 
+/**
+ * The known business-header wordings, after "BusinessName: ". The composer
+ * writes exactly one of these three, so the header line is recognizable
+ * by what it says, wherever the runVars lines stamped it.
+ */
+const INTAKE_BUSINESS_HEADER_WORDINGS = [
+  "AI follow-up call summary (AI intake).",
+  "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.",
+  "Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
+] as const;
+
+/**
+ * Whether a line is the business header: the business name plus one of
+ * the known header wordings. The name itself can be anything (it can
+ * even contain ": "), so the wording at the end is the identity, not
+ * the line's position.
+ */
+function isIntakeBusinessHeaderLine(line: string): boolean {
+  return (
+    line.includes(": ") &&
+    INTAKE_BUSINESS_HEADER_WORDINGS.some((wording) => line.endsWith(wording))
+  );
+}
+
 /** Whether a line opens a labeled section of the body (never a continuation). */
 function isStructuralIntakeLine(line: string): boolean {
-  return INTAKE_STRUCTURAL_LINE_LABELS.some((label) => line.startsWith(label));
+  return (
+    isIntakeBusinessHeaderLine(line) ||
+    INTAKE_STRUCTURAL_LINE_LABELS.some((label) => line.startsWith(label))
+  );
 }
 
 /**
@@ -1373,7 +1410,10 @@ function clipLongestCapturedFieldLine(body: string): string | null {
   const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
   let longest = -1;
   let longestLen = 0;
-  for (let i = 1; i < aboveEnd; i++) {
+  // Every line above the transcript is a candidate: the business header
+  // is skipped because it is structural by its wording, not because it
+  // sits at index 0 (the runVars lines can sit above it).
+  for (let i = 0; i < aboveEnd; i++) {
     const line = lines[i];
     if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
     if (line.length > longestLen) {
@@ -1413,7 +1453,9 @@ function clipLongestCapturedFieldLineDeep(body: string): string | null {
   const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
   let longest = -1;
   let longestLen = 0;
-  for (let i = 1; i < aboveEnd; i++) {
+  // As above: every line is a candidate, and the header lines are
+  // skipped by identity, not by position.
+  for (let i = 0; i < aboveEnd; i++) {
     const line = lines[i];
     if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
     if (line.length > longestLen) {
@@ -1532,6 +1574,22 @@ function lastIntakeKeptSpanLinePosition(
 /** Shortest tail a clipped kept span keeps: an address plus a sign-off. */
 const INTAKE_KEPT_SPAN_MIN_TAIL = 60;
 
+/** Shortest head a clipped kept span keeps: the promise opening. */
+const INTAKE_KEPT_SPAN_MIN_HEAD = 30;
+
+/**
+ * Shortest a clipped kept span may become: a head opening, the marker,
+ * and a 60-char tail. The head floor covers the speaker prefix, so a
+ * short prefix never shrinks it.
+ */
+function intakeKeptSpanFloor(minHead: number): number {
+  return (
+    Math.max(minHead, INTAKE_KEPT_SPAN_MIN_HEAD) +
+    TRANSCRIPT_TRIM_MARKER.length +
+    INTAKE_KEPT_SPAN_MIN_TAIL
+  );
+}
+
 /**
  * Clip a kept span from its middle, or null when it is already at its
  * floor. Keeps the opening words and the ending (the tail of the last
@@ -1540,11 +1598,13 @@ const INTAKE_KEPT_SPAN_MIN_TAIL = 60;
  * reserved first: it is at least INTAKE_KEPT_SPAN_MIN_TAIL chars,
  * snapped forward to a word start only when that still leaves at least
  * that many, otherwise snapped backward to the previous word start so
- * the tail grows, never shrinks. The head gets what is left of the
- * budget. Cuts at word boundaries so neither end is cut mid-word, and
- * never cuts into the first `minHead` chars, so a speaker prefix
- * survives. `floor` is the shortest the span may become: the speaker
- * prefix, the marker, and enough tail to hold an address plus a
+ * the tail grows, never shrinks. The head is reserved next: it is at
+ * least INTAKE_KEPT_SPAN_MIN_HEAD chars, so the floor keeps a promise
+ * opening ("AI: Amy will call you") as well as the tail, and it is
+ * snapped back to a word start, so neither end is cut mid-word. The
+ * head never cuts into the first `minHead` chars, so a speaker prefix
+ * survives. `floor` is the shortest the span may become: the head
+ * opening, the marker, and enough tail to hold an address plus a
  * sign-off. Exported only so the round-5 floor test can call it
  * directly; it is not part of the production API.
  */
@@ -1554,37 +1614,43 @@ export function clipIntakeKeptSpanMiddle(
   floor: number,
   minHead: number
 ): string | null {
-  if (text.length <= floor) return null;
-  const newLen = Math.max(floor, targetLen);
+  const headMin = Math.max(minHead, INTAKE_KEPT_SPAN_MIN_HEAD);
+  const effectiveFloor = Math.max(floor, intakeKeptSpanFloor(minHead));
+  if (text.length <= effectiveFloor) return null;
+  const newLen = Math.max(effectiveFloor, targetLen);
   if (newLen >= text.length) return null;
   const contentLen = newLen - TRANSCRIPT_TRIM_MARKER.length;
   // Reserve the tail first: at least INTAKE_KEPT_SPAN_MIN_TAIL chars, so
   // the constant means what it says even at the floor, where a half
-  // split would leave only about 30 chars. The head gets what is left,
-  // never less than the speaker prefix.
+  // split would leave only about 30 chars. The tail leaves room for a
+  // head of at least headMin, so the head floor holds too.
   let tailLen = Math.max(
     INTAKE_KEPT_SPAN_MIN_TAIL,
     contentLen - Math.ceil(contentLen / 2)
   );
-  tailLen = Math.min(tailLen, contentLen - minHead);
+  tailLen = Math.min(tailLen, contentLen - headMin);
   let tailStart = text.length - tailLen;
   const forwardSpace = text.indexOf(" ", tailStart);
   if (forwardSpace >= 0 && text.length - (forwardSpace + 1) >= INTAKE_KEPT_SPAN_MIN_TAIL) {
     tailStart = forwardSpace + 1;
   } else {
     // Snap backward to the previous word start, so the tail grows,
-    // never shrinks. Only when the head keeps at least the speaker
-    // prefix plus the marker, so the result stays strictly shorter
-    // than the input and the loops that call this always terminate.
+    // never shrinks. The guard stays at the speaker prefix: the tail
+    // may take all but the prefix, and the length check below is what
+    // keeps the result strictly shorter than the input.
     const backSpace = text.lastIndexOf(" ", tailStart - 1);
     if (backSpace >= minHead + TRANSCRIPT_TRIM_MARKER.length) tailStart = backSpace + 1;
   }
   const tail = text.slice(tailStart);
-  const headLen = Math.max(minHead, contentLen - tail.length);
+  const headLen = Math.max(headMin, contentLen - tail.length);
   let head = text.slice(0, headLen);
   const headSpace = head.lastIndexOf(" ");
   if (headSpace > minHead) head = head.slice(0, headSpace);
-  return `${head}${TRANSCRIPT_TRIM_MARKER}${tail}`;
+  const result = `${head}${TRANSCRIPT_TRIM_MARKER}${tail}`;
+  // The head floor can leave the result no shorter than the input when
+  // the tail snaps backward; never return a longer string, so the loops
+  // that call this always terminate.
+  return result.length < text.length ? result : null;
 }
 
 /**
@@ -1615,14 +1681,22 @@ function clipLastIntakeTurnMiddle(body: string): string | null {
   if (lastBlock.kind !== "turn") return null;
   const turnText = lastBlock.turn.lines.join("\n");
   const keptStart = lastIntakeKeptSpanStart(turnText);
-  const firstLinePrefix = TRANSCRIPT_TURN_PREFIX.exec(lastBlock.turn.lines[0]);
-  const minPrefix = firstLinePrefix ? firstLinePrefix[0].length : 0;
+  // The speaker prefix rides the turn's first line by construction, but
+  // find it by what it is, not where it sits.
+  let minPrefix = 0;
+  for (const line of lastBlock.turn.lines) {
+    const prefixMatch = TRANSCRIPT_TURN_PREFIX.exec(line);
+    if (prefixMatch) {
+      minPrefix = prefixMatch[0].length;
+      break;
+    }
+  }
   let newTurnText: string | null = null;
   if (keptStart <= 0) {
     // The kept span is the whole turn: clip it from its middle, keeping
     // its opening words and its ending, so the address and sign-off
     // survive instead of the whole body being tail-sliced.
-    const floor = minPrefix + TRANSCRIPT_TRIM_MARKER.length + INTAKE_KEPT_SPAN_MIN_TAIL;
+    const floor = intakeKeptSpanFloor(minPrefix);
     newTurnText = clipIntakeKeptSpanMiddle(
       turnText,
       Math.floor(turnText.length * 0.9),
@@ -1713,7 +1787,9 @@ function cutIntakeTranscriptMiddle(body: string): string | null {
  * ground: they are already below that floor. Every field line that
  * survives keeps its label. Runs after the deep clip, so a long field
  * gives its value away in stages (160, then label plus 40, then label
- * alone) before anything else above the transcript is dropped.
+ * alone); a line that reaches label alone is dropped by the
+ * zero-information pass on the next round, before anything further is
+ * clipped.
  */
 function clipLongestCapturedFieldLineToLabel(body: string): string | null {
   const lines = body.split("\n");
@@ -1721,7 +1797,9 @@ function clipLongestCapturedFieldLineToLabel(body: string): string | null {
   const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
   let longest = -1;
   let longestLen = 0;
-  for (let i = 1; i < aboveEnd; i++) {
+  // As above: every line is a candidate, and the header lines are
+  // skipped by identity, not by position.
+  for (let i = 0; i < aboveEnd; i++) {
     const line = lines[i];
     if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
     if (line.length > longestLen) {
@@ -1738,6 +1816,46 @@ function clipLongestCapturedFieldLineToLabel(body: string): string | null {
   if (line.length < deepFloor) return null;
   lines[longest] = `${label}${TRANSCRIPT_TRIM_MARKER}`;
   return lines.join("\n");
+}
+
+/**
+ * Drop zero-information lines, or null when there are none. A line that
+ * carries nothing but its label (a briefing or digest line clipped to
+ * its floor, a captured-field line clipped to label plus the marker)
+ * costs segments and says nothing, so it gives way before any line that
+ * still carries content. A transcript fragment is not dropped here: it
+ * belongs to an earlier turn, and dropping earlier turns whole (below)
+ * removes it before any field line is clipped. A field line that
+ * becomes label-only is dropped on the next pass, before any further
+ * clipping, so a label-only field line never outlives a briefing or a
+ * fragment. Protected header lines are never mistaken for field lines:
+ * they are structural by identity.
+ */
+function dropZeroInformationIntakeLines(body: string): string | null {
+  const lines = body.split("\n");
+  const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
+  const aboveEnd = transcriptIdx >= 0 ? transcriptIdx : lines.length;
+  let dropped = false;
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i < aboveEnd) {
+      if (
+        line === `Call briefing:${TRANSCRIPT_TRIM_MARKER}` ||
+        line === `They said:${TRANSCRIPT_TRIM_MARKER}` ||
+        line === `Next step:${TRANSCRIPT_TRIM_MARKER}`
+      ) {
+        dropped = true;
+        continue;
+      }
+      if (!isStructuralIntakeLine(line) && /^[^:]+: \.\.\.$/.test(line)) {
+        dropped = true;
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  return dropped ? kept.join("\n") : null;
 }
 
 /**
@@ -1806,8 +1924,9 @@ function dropIntakeEarlierTranscriptTurn(body: string): string | null {
 /**
  * Drop one whole line from the middle of the header block, or null when
  * no droppable line is left. The header block is everything above
- * "Transcript:" after the first line (the business header, which always
- * stays); only non-structural, non-blank lines may go, so every
+ * "Transcript:" except the protected lines (the business header, Outcome,
+ * Lead, Lead type, Address, and the other labeled sections, all skipped
+ * by identity); only non-structural, non-blank lines may go, so every
  * surviving field line keeps its label and no labeled section is ever
  * half-dropped. The middle line goes first, so the Lead line and the
  * first fields survive longest. This is the whole-body cut for a body
@@ -1820,7 +1939,7 @@ function cutIntakeHeaderBlockMiddle(body: string): string | null {
   const transcriptIdx = lines.findIndex((line) => line === "Transcript:");
   if (transcriptIdx < 0) return null;
   const droppable: number[] = [];
-  for (let i = 1; i < transcriptIdx; i++) {
+  for (let i = 0; i < transcriptIdx; i++) {
     const line = lines[i];
     if (line.trim() === "" || isStructuralIntakeLine(line)) continue;
     droppable.push(i);
@@ -1828,6 +1947,15 @@ function cutIntakeHeaderBlockMiddle(body: string): string | null {
   if (droppable.length === 0) return null;
   lines.splice(droppable[Math.floor(droppable.length / 2)], 1);
   return lines.join("\n");
+}
+
+/**
+ * Collapse runs of blank lines to one: dropping a section can leave two
+ * blank lines in a row (the blank before the digest and the blank after
+ * it), and a blank line is a segment spent on nothing.
+ */
+function collapseIntakeBlankLines(text: string): string {
+  return text.replace(/\n{3,}/g, "\n\n");
 }
 
 /**
@@ -1841,17 +1969,17 @@ function cutIntakeHeaderBlockMiddle(body: string): string | null {
  * transcript itself give way again, cut from its middle so the last turn
  * always survives. The loops above never touch captured-field lines or
  * the last turn, and captured values have no length cap, so a final
- * guard follows, in priority order: clip the longest captured-field line
- * (over 160 chars, then further down to label plus 40 chars plus the
- * marker, then down to label plus the marker, so short fields give way
- * before the transcript does), then clip the last turn from its middle
- * keeping its kept span (or, when the kept span is the whole last turn,
- * clip the kept span itself from its middle). Only when the last turn is
- * already short but the header is still over the cap does everything
- * above the transcript give way: the empty briefing line and the digest
- * section are dropped, then earlier transcript turns entirely, then whole
- * lines from the middle of the header block. Only as a very last resort,
- * for a body with no shrinkable part left, does the whole body get
+ * guard follows, in one order from least to most valuable: first the
+ * zero-information lines (a briefing or digest line clipped to its
+ * floor, a field line clipped to label plus the marker, and, on the
+ * next pass, any field line that just became label-only), then the
+ * digest section and the earlier transcript turns, then the captured
+ * field values in stages (over 160 chars, then down to label plus 40
+ * chars plus the marker, then down to label plus the marker), and only
+ * then the last turn, clipped from its middle to a floor that keeps a
+ * 30-char opening plus the 60-char tail. Whole lines go from the
+ * middle of the header block last. Only as a very last resort, for a
+ * body with no shrinkable part left, does the whole body get
  * tail-sliced; with a transcript present, the tail slice never removes
  * the end of the last turn. A tail slice is the last resort, for a body
  * with no transcript at all: the 160-char floor keeps the header, and a
@@ -1875,7 +2003,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
       current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
     }
-    return current;
+    return collapseIntakeBlankLines(current);
   }
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next = clipShrinkableIntakeLine(current);
@@ -1890,28 +2018,28 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
   // Final guard: the loops above never touch captured-field lines or the
   // last turn, and captured values have no length cap, so a long captured
   // field or a long last turn can still leave the body over the cap.
-  // The longest captured-field line gives way first (over 160 chars,
-  // then further down to label plus 40 chars plus the marker, then down
-  // to label plus the marker, so short fields give way before the
-  // transcript does), then the last turn is clipped from its middle
-  // keeping its kept span: it is the step that shrinks a long last turn
-  // (round 2), and a long last turn is the one part the header steps
-  // cannot shrink. Only when the last turn is already short but the
-  // header is still over the cap does everything above the transcript
-  // give way: the empty briefing line and the digest section are
-  // dropped, then earlier transcript turns entirely, then whole lines
-  // from the middle of the header block. Only as a very last resort is
-  // the whole body tail-sliced. Every step shortens the body, so the
-  // guard always ends within the cap (a 160-char body is at most 3
-  // segments even in UCS-2).
+  // One order, least to most valuable: zero-information lines first
+  // (a floored briefing or digest line, a field line at label plus the
+  // marker, and any field line that just became label-only), then the
+  // digest section and the earlier transcript turns, then the captured
+  // field values in stages (over 160 chars, then down to label plus 40
+  // chars plus the marker, then down to label plus the marker), and
+  // only then the last turn, clipped from its middle keeping its kept
+  // span: it is the step that shrinks a long last turn (round 2), and a
+  // long last turn is the one part the header steps cannot shrink.
+  // Whole lines go from the middle of the header block last. Only as a
+  // very last resort is the whole body tail-sliced. Every step shortens
+  // the body, so the guard always ends within the cap (a 160-char body
+  // is at most 3 segments even in UCS-2).
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next =
+      dropZeroInformationIntakeLines(current) ??
+      dropIntakeBriefingAndDigest(current) ??
+      dropIntakeEarlierTranscriptTurn(current) ??
       clipLongestCapturedFieldLine(current) ??
       clipLongestCapturedFieldLineDeep(current) ??
       clipLongestCapturedFieldLineToLabel(current) ??
       clipLastIntakeTurnMiddle(current) ??
-      dropIntakeBriefingAndDigest(current) ??
-      dropIntakeEarlierTranscriptTurn(current) ??
       cutIntakeHeaderBlockMiddle(current);
     if (next !== null) {
       current = next;
@@ -1919,7 +2047,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
     }
     current = current.slice(0, Math.max(160, Math.floor(current.length * 0.9)));
   }
-  return current;
+  return collapseIntakeBlankLines(current);
 }
 
 /**
