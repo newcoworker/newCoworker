@@ -4029,6 +4029,100 @@ describe("composeIntakeLeadSms: header lines protected by identity and the value
   });
 });
 
+/**
+ * Round 8: after any trimming, one final cleanup runs that is not gated
+ * on the cap. On 432a57d5a each guard pass takes one step and the loop
+ * stops as soon as the cap is met, so whatever a step leaves behind is
+ * never cleaned: with 8 long fields the owner SMS keeps "What was said:"
+ * with nothing under it and the earlier turn survives as "A...". A grid
+ * sweep (0 to 12 fields, lengths 20 to 158, client turn 40/200/600
+ * chars, GSM and emoji) hits the orphan heading in 63 of 3666 cases.
+ * The cleanup drops orphan headings and speaker-initial remnants and
+ * collapses blank runs; it only removes text, so the cap still holds.
+ * It does not re-drop label-only lines: the guard already drops the
+ * zero-information lines whenever it runs, and the round-5 digest floors
+ * ("They said:...", "Next step:...") and the round-7 label-only field
+ * line are pinned to survive in fixtures where the guard exits early,
+ * so re-dropping them here would break those tests.
+ */
+describe("composeIntakeLeadSms: final cleanup after trimming", () => {
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const gsmLastTurn = "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.";
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye \u{1F44B}";
+  const reproBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(8, 149),
+    transcript: [
+      "AI: Hi Pat.",
+      "Client: we want to sell the house on Elm in the ",
+      gsmLastTurn
+    ].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 60,
+    flowContextNote: "Short."
+  };
+  const isSectionHeading = (line: string) =>
+    line === "What was said:" || line === "Transcript:";
+  const hasOrphanHeading = (text: string): boolean => {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (!isSectionHeading(lines[i])) continue;
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === "") j++;
+      if (j >= lines.length || isSectionHeading(lines[j])) return true;
+    }
+    return false;
+  };
+
+  it("drops the orphan digest heading and the earlier-turn remnant", () => {
+    const text = composeIntakeLeadSms(reproBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(hasOrphanHeading(text)).toBe(false);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(text.endsWith(`\n${gsmLastTurn}`)).toBe(true);
+  });
+
+  it("holds the cleanup properties across the grid sweep", () => {
+    // Same axes as the Bugbot sweep (0 to 12 fields, lengths 20 to 158,
+    // client turn 40/200/600 chars, GSM and emoji), with the lengths
+    // thinned to keep the suite fast.
+    const clientTurn = (chars: number) => `Client: ${"c".repeat(Math.max(0, chars - 8))}`;
+    for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+      for (const L of [20, 40, 60, 80, 100, 120, 140, 158]) {
+        for (const clientChars of [40, 200, 600]) {
+          for (const emoji of [false, true]) {
+            const text = composeIntakeLeadSms({
+              ...reproBase,
+              lead: fields(n, L),
+              transcript: [
+                "AI: Hi Pat.",
+                clientTurn(clientChars),
+                emoji ? ucs2LastTurn : gsmLastTurn
+              ].join("\n")
+            });
+            expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+            expect(hasOrphanHeading(text)).toBe(false);
+            const lines = text.split("\n");
+            expect(lines.some((line) => /^[A-Za-z]{1,3}\.\.\.$/.test(line))).toBe(false);
+            expect(text).not.toContain("\n\n\n");
+            expect(text).toContain("Transcript:");
+            expect((lines.at(-1) ?? "").startsWith("AI: Amy will call you")).toBe(true);
+          }
+        }
+      }
+    }
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
