@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import {
   composeIntakeLeadSms,
@@ -2831,5 +2832,78 @@ describe("intakeSystemInstruction: #2296 round 10 gatekeeper exception only wher
     const line = gatekeeperLine("BA Fitness", true);
     expect(line).not.toContain("as if the call just began");
     expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
+  });
+});
+
+/**
+ * #2350 round 4 (Loupe thread PRRT_kwDOOKLE_c69JivS): a failed turns read
+ * must not render a guessed silent Outcome line. The intake summary
+ * transcript read in vps/voice-bridge/src/index.ts used to drop the turns
+ * query error, so turns was null, callerTurns became 0, and the summary
+ * claimed "answered, nobody spoke" on a call where the turns simply could
+ * not be read. The fix leaves callerTurns undefined on a turns read error,
+ * and composeIntakeLeadSms renders no live Outcome line without it.
+ */
+describe("composeIntakeLeadSms: unreadable transcript leaves the Outcome line off", () => {
+  const base = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" }
+  };
+
+  it("leaves the Outcome line off when the turns read failed (callerTurns undefined)", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: undefined, callDurationSec: 15 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("still renders the silent line on an empty successful read with a known duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s).");
+  });
+
+  it("still renders the spoke line on a successful read with one caller turn", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 1, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+  });
+});
+
+/**
+ * Source pin for the same fix: the bridge runtime is not importable by
+ * the unit suite (index.ts starts a server on import), so this guards
+ * the wiring in sendIntakeLeadSms the way
+ * tests/voice-bridge-owner-summary-pins.test.ts does.
+ */
+describe("sendIntakeLeadSms: turns read error never guesses a silent Outcome", () => {
+  const index = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
+  const fnStart = index.indexOf("async function sendIntakeLeadSms");
+  const fnEnd = index.indexOf("\nasync function ", fnStart + 1);
+  const fn = index.slice(fnStart, fnEnd);
+
+  it("destructures the turns query error instead of dropping it", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fn).toContain("const { data: turns, error: turnsError } = await supabase");
+  });
+
+  it("only sets callerTurns and the transcript text when the turns read succeeded", () => {
+    const errAt = fn.indexOf("if (turnsError) {");
+    expect(errAt).toBeGreaterThan(-1);
+    const elseAt = fn.indexOf("} else {", errAt);
+    expect(elseAt).toBeGreaterThan(errAt);
+    const turnsAt = fn.indexOf("callerTurns = (turns ?? [])", elseAt);
+    expect(turnsAt).toBeGreaterThan(elseAt);
+    const transcriptAt = fn.indexOf("transcript = (turns ?? [])", elseAt);
+    expect(transcriptAt).toBeGreaterThan(elseAt);
+    const composeAt = fn.indexOf("composeIntakeLeadSms({");
+    expect(composeAt).toBeGreaterThan(turnsAt);
+  });
+
+  it("warns like the existing non-fatal read warning when the turns read fails", () => {
+    expect(fn).toContain(
+      'console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);'
+    );
   });
 });
