@@ -3468,6 +3468,83 @@ describe("composeIntakeLeadSms: last-turn clip keeps the promise plus its sign-o
   });
 });
 
+/**
+ * When the last turn's kept span starts at the beginning of the turn (a
+ * single-sentence last turn), the line elision used to skip every line of
+ * that turn and the final guard's last-turn clip returned null, so the
+ * body only shrank through the whole-body tail slice, which cut the
+ * address and the sign-off. The kept span itself is now clipped from its
+ * middle, keeping its opening words and its ending, so the address and
+ * sign-off survive in both the elision and the final guard.
+ */
+describe("composeIntakeLeadSms: last turn cannot shrink when kept", () => {
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(45) +
+    "and everything about 123 Example St, Mesa. Goodbye.";
+  const keptBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+
+  it("clips a single-sentence last turn from its middle and keeps its ending", () => {
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+
+  it("does the same in UCS-2", () => {
+    // The emoji rides the last turn's opening, the part no loop ever
+    // clips, so the body stays UCS-2 (67 chars per segment) throughout.
+    const ucs2LastTurn =
+      "AI: Amy will call you tomorrow at 9 AM to go over \u{1F44B} " +
+      "the pricing, the upgrades, the timing, ".repeat(45) +
+      "and everything about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, ucs2LastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F44B}");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+
+  it("clips a multi-line single-sentence last turn in the final guard", () => {
+    // Every line stays under the 160-char elision cap, so only the final
+    // guard can shrink it: the kept span is the whole turn, and the
+    // guard used to return null for it and tail-slice the body instead.
+    const multiLineLastTurn =
+      "AI: Amy will call you tomorrow at 9 AM to go over " +
+      "the pricing, the upgrades, the timing,\n".repeat(40) +
+      "and everything about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, multiLineLastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
