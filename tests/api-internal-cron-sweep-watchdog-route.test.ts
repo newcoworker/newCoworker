@@ -17,6 +17,7 @@ import { POST } from "@/app/api/internal/cron-sweep-watchdog/route";
 import { assertCronAuth } from "@/lib/cron-auth";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { sendOpsCronSweepHealthEmail } from "@/lib/email/ops-notify";
+import { SWEEP_RUN_STARTED_MESSAGE } from "@/lib/cron/sweep-run";
 import { SWEEP_EXPECTATIONS } from "@/lib/cron/sweep-watchdog";
 import { OWNER_FALLBACK_ROW_CAP } from "@/lib/cron/owner-operator-fallback";
 
@@ -47,10 +48,11 @@ function mockSupabase(opts: {
     opts.prevSummary ?? { data: [], error: null },
     opts.fallbacks ?? { data: [], error: null }
   ];
-  let call = 0;
+  let readCall = 0;
+  /** Rows the finish write updated (the start-row insert is on `insert`). */
+  const updates: Array<{ table: string; row: unknown }> = [];
 
   function chain(table: string): Record<string, unknown> {
-    const result = results[Math.min(call++, results.length - 1)];
     const self: Record<string, unknown> = {};
     for (const m of ["select", "order", "limit", "eq"]) {
       self[m] = vi.fn((...args: unknown[]) => {
@@ -67,14 +69,31 @@ function mockSupabase(opts: {
       neq(...args);
       return self;
     });
-    self.then = (resolve: (v: QueryResult) => unknown) => Promise.resolve(result).then(resolve);
-    // recordSweepRun writes to the SAME table the watchdog reads, so the
-    // chain has to serve the insert too.
+    // Reads resolve lazily, in await order: withSweepRun's entry insert
+    // (and its finish update) also go through from(), and an eager
+    // counter would hand the oldest-row probe the grace-memory row.
+    self.then = (resolve: (v: QueryResult) => unknown) =>
+      Promise.resolve(results[Math.min(readCall++, results.length - 1)]).then(resolve);
+    // recordSweepRunStart inserts the run's start row and reads its id
+    // back; the finish then UPDATES that row rather than inserting a
+    // second one. Neither leg may consume a read slot.
     self.insert = insert;
+    self.update = (row: unknown) => {
+      updates.push({ table, row });
+      return { eq: async () => ({ error: null }) };
+    };
+    self.delete = () => ({ eq: async () => ({ error: null }) });
     return self;
   }
 
-  const insert = vi.fn().mockResolvedValue(opts.insert ?? { error: null });
+  const insert = vi.fn(() => ({
+    select: () => ({
+      single: async () => {
+        if (opts.insert?.error) return { data: null, error: opts.insert.error };
+        return { data: { id: 101 }, error: null };
+      }
+    })
+  }));
   // The run window is served by the bounded evidence RPC, never a table
   // select: PostgREST caps an unlimited select at 1,000 rows, and the fleet
   // writes ~8,800 cron rows per lookback day, so a windowed select silently
@@ -90,7 +109,7 @@ function mockSupabase(opts: {
     from: vi.fn((table: string) => chain(table)),
     rpc
   } as unknown as Awaited<ReturnType<typeof createSupabaseServiceClient>>);
-  return { neq, gte, insert, rpc, calls };
+  return { neq, gte, insert, rpc, calls, updates };
 }
 
 function makeRequest(): Request {
@@ -310,6 +329,40 @@ describe("api/internal/cron-sweep-watchdog route", () => {
     const body = await res.json();
     expect(body.data.byKind.missing).toBe(1);
     expect(body.data.emailed).toBe(true);
+  });
+
+  it("reads yesterday's memory past this run's own start row", async () => {
+    // withSweepRun inserts this run's start row at entry, so the latest
+    // watchdog row during the run is the placeholder (empty summary), not
+    // yesterday's finish row. The grace memory must skip past it: yesterday
+    // cleared this absentee, so tonight is a first-night grace, not a page.
+    // (Without the skip, yesterday reads as "unreadable" and the absentee
+    // pages on its first night.)
+    mockSupabase({
+      runs: { data: healthyRows().filter((r) => r.sweep !== "subscription-grace-sweep"), error: null },
+      oldest: { data: [{ finished_at: new Date(Date.now() - 86_400_000 * 30).toISOString() }], error: null },
+      prevSummary: {
+        data: [
+          {
+            summary: {},
+            errors: [SWEEP_RUN_STARTED_MESSAGE],
+            finished_at: new Date().toISOString()
+          },
+          {
+            summary: { missing: [] },
+            errors: [],
+            finished_at: new Date(Date.now() - 86_400_000).toISOString()
+          }
+        ],
+        error: null
+      }
+    });
+    const res = await POST(makeRequest());
+    const body = await res.json();
+    expect(body.data.findings).toBe(0);
+    expect(body.data.graced).toEqual(["subscription-grace-sweep"]);
+    expect(body.data.emailed).toBe(false);
+    expect(sendOpsCronSweepHealthEmail).not.toHaveBeenCalled();
   });
 
   it("counts only cron-sourced rows, so webhook kicks cannot stand in for a dead cron", async () => {

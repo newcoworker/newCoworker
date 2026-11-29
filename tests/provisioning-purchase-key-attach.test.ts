@@ -136,6 +136,32 @@ describe("production purchase wiring", () => {
     expect(recordProvisioningProgress.mock.calls[0][0].message).toContain("item-x");
   });
 
+  it("carries the real account-wide purchase lock", async () => {
+    // Round 2: the production provisioner wires the Hostinger purchase
+    // lock store, so two concurrent purchases serialize instead of
+    // attributing the same fresh box. The mocked provisioner never calls
+    // it; assert the wiring carries a real lock-shaped dep.
+    provisionVpsForBusiness.mockResolvedValue({
+      virtualMachineId: 42,
+      publicIp: "1.2.3.4",
+      sshUsername: "root",
+      sshKey: {},
+      publicKeyId: 9,
+      postInstallScriptId: 555,
+      hostingerBillingSubscriptionId: "sub_1"
+    });
+    await defaultVpsProvisioner({} as unknown as HostingerClient)({
+      businessId: "biz-1",
+      tier: "standard",
+      vpsSize: "kvm2"
+    });
+    const deps = provisionVpsForBusiness.mock.calls[0][1] as {
+      purchaseLock?: { acquire: (opts: { businessId: string; ttlMs?: number }) => Promise<unknown> };
+    };
+    expect(deps.purchaseLock).toBeDefined();
+    expect(typeof deps.purchaseLock?.acquire).toBe("function");
+  });
+
   it("records a purchase_pending breadcrumb while a pending order settles", async () => {
     provisionVpsForBusiness.mockResolvedValue({
       virtualMachineId: 42,

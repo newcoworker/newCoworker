@@ -3,8 +3,11 @@ import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
   chargedVirtualMachineId,
+  PURCHASE_ATTRIBUTION_CEILING_MS,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
@@ -93,6 +96,7 @@ import {
   hasPriorOpsNewSignupAlert,
   getLatestProvisioningStatus,
   getLatestPurchaseStatus,
+  listUnresolvedPurchasesAtSize,
   type LatestProvisioningStatus,
   type LatestPurchaseStatus
 } from "@/lib/provisioning/progress";
@@ -175,6 +179,21 @@ type ProvisioningInput = {
    * Omitted for signup, which gets {@link DEPLOY_CLIENT_DEADLINE_DEFAULT_MS}.
    */
   deployBudgetStartedAtMs?: number;
+  /**
+   * Total budget for the purchase/ready wait. Defaults to the
+   * provisioner's 25 minutes; migrations pass the remaining route budget
+   * (see {@link remainingDeployDeadlineMs}) so a slow Hostinger build
+   * yields to the next watchdog tick instead of burning the sweep
+   * function to its cap. Omitted for signup.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock. Defaults to the
+   * provisioner's 5 minutes; migrations pass the same remaining route
+   * budget as the ready timeout, so the lock wait cannot eat the whole
+   * window before the poll starts. Omitted for signup.
+   */
+  purchaseLockWaitMs?: number;
   /** When true, send the ops "[ops] New signup live" alert after first successful deploy. */
   notifyOpsNewSignup?: boolean;
 };
@@ -604,6 +623,10 @@ export type VpsProvisioner = (input: {
    * and the contract-upgrade sweep can buy exactly the shortfall term.
    */
   hostingerTerm?: HostingerBillingTerm | null;
+  /** Total budget for the purchase/ready wait (default 25 min). */
+  readyTimeoutMs?: number;
+  /** Bounded wait for the account-wide purchase lock (default 5 min). */
+  purchaseLockWaitMs?: number;
 }) => Promise<ProvisionVpsForBusinessResult>;
 
 /**
@@ -702,7 +725,7 @@ function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
  * minted key in the post-install script".
  */
 export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
-  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm }) =>
+  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm, readyTimeoutMs, purchaseLockWaitMs }) =>
     provisionVpsForBusiness(
       {
         businessId,
@@ -710,6 +733,7 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         vpsSize,
         billingPeriod: billingPeriod ?? null,
         hostingerTerm: hostingerTerm ?? null,
+        readyTimeoutMs,
         // Attempt to attach the bootstrap as Hostinger's first-boot
         // post-install script. provisionVpsForBusiness gracefully degrades
         // on the 403 chicken-and-egg ("account doesn't yet own a VPS") so
@@ -732,6 +756,16 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         // never mistakes the tenant's live box (or a prior attempt's box)
         // for this order's VM; see provisionVpsForBusiness.
         db: { listVpsInventory },
+        // The unresolved-purchase guard: while another business has an
+        // open purchase at the same size, the poll skips unbuilt
+        // attribution instead of guessing. The account-wide purchase lock
+        // is the first line of defence: it serializes purchases so two
+        // concurrent buys can never attribute the same fresh box, and the
+        // provisioner fails closed when it is absent. The guard + the
+        // attribution ceiling are the second line, not a replacement.
+        purchaseLock: createHostingerPurchaseLockStore(),
+        purchaseLockWaitMs,
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize,
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was
         // never passed here, so a fail-but-charge left no durable trace of the
@@ -1232,7 +1266,7 @@ export async function orchestrateProvisioning(
      * calls it with no args.
      */
     orphanReconciler?:
-      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
       | null;
     /**
      * Hostinger paid-through lookup used to stamp `vps_inventory.expires_at`
@@ -1302,11 +1336,44 @@ export async function orchestrateProvisioning(
         // Route-budget start. Same rebuild: leaving this off makes
         // deployDeadlineForBudget see undefined, and the poll keeps the
         // flat 28-minute signup deadline instead of the time still left.
-        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs
+        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs,
+        // Ready-wait bound. Same rebuild: leaving this off makes the
+        // provisioner keep its flat 25-minute ready timeout, so a slow
+        // Hostinger build burns the sweep function to its cap instead of
+        // yielding to the next watchdog tick (KYP, Nov 27 2026).
+        readyTimeoutMs: input.readyTimeoutMs,
+        // Lock-wait bound. Same rebuild: leaving this off makes the
+        // provisioner wait its flat 5-minute default for the lock, which
+        // runs before the poll and would otherwise eat the ready budget.
+        purchaseLockWaitMs: input.purchaseLockWaitMs
       },
       deps
     );
   } catch (err) {
+    // A purchase-lock yield is not a failure: another purchase holds the
+    // lock, so no purchase was attempted and nothing failed. Record a
+    // non-terminal thinking row instead of a failed one, so the dashboard
+    // keeps showing the provision in progress (and the watchdog's
+    // non-signup path falls through to a full orchestrate on the next
+    // tick), then rethrow so the job stays running for the retry.
+    if (isHostingerPurchaseLockYieldError(err)) {
+      try {
+        await recordProvisioningProgress({
+          businessId,
+          phase: "started",
+          percent: 5,
+          message: "Waiting for another Hostinger purchase to finish; will retry automatically",
+          source: "orchestrator",
+          status: "thinking"
+        });
+      } catch (logErr) {
+        logger.warn("Failed to record provisioning yield row", {
+          businessId,
+          error: logErr instanceof Error ? logErr.message : String(logErr)
+        });
+      }
+      throw err;
+    }
     // Top-level safety net. Several inner steps already record their own
     // `status: "error"` rows AND swallow the error (cloudflare, DID, deploy),
     // but the calls before the cloudflare phase, `vpsProvisioner`,
@@ -1941,6 +2008,16 @@ async function acquireVps(args: {
   hostingerTerm: HostingerBillingTerm | null;
   skipPoolAdopt: boolean;
   /**
+   * Total budget for the purchase/ready wait, threaded to the provisioner.
+   * Omitted keeps the provisioner's 25-minute default.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock, threaded to the
+   * provisioner. Omitted keeps the provisioner's 5-minute default.
+   */
+  purchaseLockWaitMs?: number;
+  /**
    * When set, adopt this VM and return. Do not purchase, and do not retire
    * the box if adopt fails.
    */
@@ -1957,7 +2034,7 @@ async function acquireVps(args: {
   vpsProvisioner: VpsProvisioner;
   /** Orphan reconciler for fail-but-charge purchases. Null disables. */
   reconcileOrphans:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null;
   /**
    * Hostinger paid-through lookup for the box we just bought, stamped onto
@@ -2156,7 +2233,14 @@ async function acquireVps(args: {
           try {
             freshOrphans = await args.reconcileOrphans({
               maxAgeMs: now() - updatedAtMs + 60_000,
-              hostnameOnly: true
+              hostnameOnly: true,
+              // KYP: attribute an unbuilt default-hostname box to this
+              // order by plan + order-start floor, or it stays invisible.
+              expectedPlan: vpsSize,
+              minCreatedAtMs: updatedAtMs - 5_000,
+              // Ceiling: a box created more than 10 min after the order
+              // started belongs to a later purchase, not this one.
+              maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
             });
           } catch (err) {
             console.warn(
@@ -2166,7 +2250,12 @@ async function acquireVps(args: {
           }
           const freshMatch = freshOrphans
             .filter((orphan) =>
-              orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+              orphanMatchesPurchaseAttempt(
+                orphan,
+                vpsSize,
+                updatedAtMs - 5_000,
+                updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+              )
             )
             .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
           if (freshMatch) {
@@ -2209,7 +2298,14 @@ async function acquireVps(args: {
         try {
           staleOrphans = await args.reconcileOrphans({
             maxAgeMs: now() - updatedAtMs + 60_000,
-            hostnameOnly: true
+            hostnameOnly: true,
+            // KYP: attribute an unbuilt default-hostname box to this
+            // order by plan + order-start floor, or it stays invisible.
+            expectedPlan: vpsSize,
+            minCreatedAtMs: updatedAtMs - 5_000,
+            // Ceiling: a box created more than 10 min after the order
+            // started belongs to a later purchase, not this one.
+            maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
           });
         } catch (err) {
           throw new Error(
@@ -2219,7 +2315,12 @@ async function acquireVps(args: {
         }
         const staleMatch = staleOrphans
           .filter((orphan) =>
-            orphanMatchesPurchaseAttempt(orphan, vpsSize, updatedAtMs - 5_000)
+            orphanMatchesPurchaseAttempt(
+              orphan,
+              vpsSize,
+              updatedAtMs - 5_000,
+              updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+            )
           )
           .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
         if (staleMatch) {
@@ -2313,8 +2414,20 @@ async function acquireVps(args: {
 
   let purchased: ProvisionVpsForBusinessResult;
   try {
-    purchased = await vpsProvisioner({ businessId, tier, vpsSize, billingPeriod, hostingerTerm });
+    purchased = await vpsProvisioner({
+      businessId,
+      tier,
+      vpsSize,
+      billingPeriod,
+      hostingerTerm,
+      readyTimeoutMs: args.readyTimeoutMs,
+      purchaseLockWaitMs: args.purchaseLockWaitMs
+    });
   } catch (err) {
+    // A lock yield is not a purchase failure: no purchase POST ran, so
+    // no charge was made and there is nothing to reconcile. Rethrow
+    // before the fail-but-charge branch so the resumable flow retries.
+    if (isHostingerPurchaseLockYieldError(err)) throw err;
     // Purchase failed. If this was the Hostinger purchase endpoint, the VM
     // may exist anyway (fail-but-charge), reconcile orphans into the pool
     // (with retries for Hostinger's async materialization), then adopt so
@@ -2573,7 +2686,7 @@ async function runOrchestrator(
   // same Hostinger client; only ever invoked when the purchase endpoint
   // throws, so the default costs nothing on the happy path.
   let orphanReconciler:
-    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean }) => Promise<ReconciledOrphan[]>)
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
     | null = null;
   if (deps?.orphanReconciler !== undefined) {
     orphanReconciler = deps.orphanReconciler;
@@ -2588,7 +2701,11 @@ async function runOrchestrator(
         disableAutoRenew: (id) => hostinger.disableBillingAutoRenewal(id),
         release: releaseVpsToPool,
         maxAgeMs: opts?.maxAgeMs,
-        hostnameOnly: opts?.hostnameOnly
+        hostnameOnly: opts?.hostnameOnly,
+        expectedPlan: opts?.expectedPlan,
+        minCreatedAtMs: opts?.minCreatedAtMs,
+        maxCreatedAtMs: opts?.maxCreatedAtMs,
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize
       });
     /* c8 ignore stop */
   }
@@ -2613,6 +2730,8 @@ async function runOrchestrator(
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
     adoptVmId: input.adoptVmId ?? null,
+    readyTimeoutMs: input.readyTimeoutMs,
+    purchaseLockWaitMs: input.purchaseLockWaitMs,
     // The tenant's live box, so the kept-box check never adopts it by
     // mistake. Null on the signup path (no live box yet).
     currentVirtualMachineId:
