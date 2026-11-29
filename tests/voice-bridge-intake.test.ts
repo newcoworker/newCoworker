@@ -4123,6 +4123,103 @@ describe("composeIntakeLeadSms: final cleanup after trimming", () => {
   });
 });
 
+/**
+ * Round 9: the round-8 cleanup strips real transcript content even when
+ * nothing was trimmed. A continuation line ("Um...", "Ok...", "Bye...",
+ * "Hi...") matches the remnant pattern, and a transcript line that reads
+ * like a heading ("What was said:") matches the orphan-heading check, so
+ * on 36a8536be all five repros below come through with lines removed,
+ * while on 432a57d5a they come through unchanged. The fix: the cleanup
+ * only removes artifacts the trimmer itself produced. If nothing was
+ * trimmed it does not run at all; the orphan-heading check applies only
+ * to the composer's own headings, found by the composer's structure; and
+ * a remnant line is dropped only when the trimmed transcript holds more
+ * copies of it than the original did. The label-only digest floors stay
+ * as they are (product call, brief #12).
+ */
+describe("composeIntakeLeadSms: cleanup never strips real transcript lines", () => {
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const shortBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {},
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 60,
+    flowContextNote: "Short."
+  };
+  // The text after the composer's "\nTranscript:\n" heading: the
+  // transcript is last in the body, so this is the whole transcript
+  // section, and it must equal the input byte for byte when nothing
+  // was trimmed.
+  const transcriptSection = (text: string): string =>
+    text.slice(text.indexOf("\nTranscript:\n") + "\nTranscript:\n".length);
+  const repros = [
+    "AI: Hi Pat.\nClient: I was going to say\nUm...\nAI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.",
+    "AI: Hi Pat.\nClient: Sure, that works.\nOk...\nAI: Amy will call you tomorrow. Bye...",
+    "AI: Hi Pat.\nClient: ok\nAI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa.\nBye...",
+    "AI: Hi Pat.\nClient: 👋 hello\nHi...\nAI: Amy will call you tomorrow. Goodbye 👋",
+    "AI: Hi Pat.\nClient: you asked me\nWhat was said:\nAI: Amy will call you tomorrow.\nClient: Thanks\nWhat was said:"
+  ];
+
+  it("keeps each short untrimmed transcript byte for byte", () => {
+    for (const transcript of repros) {
+      const text = composeIntakeLeadSms({ ...shortBase, transcript });
+      expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+      expect(transcriptSection(text)).toBe(transcript);
+    }
+  });
+
+  it("keeps a grid of short untrimmed transcripts byte for byte", () => {
+    const continuations = ["Um...", "No...", "Hi...", "Ok...", "Bye..."];
+    const headingLike = ["What was said:", "Transcript:"];
+    for (const cont of continuations) {
+      for (const heading of headingLike) {
+        for (const emoji of [false, true]) {
+          const transcript = [
+            "AI: Hi Pat.",
+            `Client: I was going to say\n${cont}`,
+            heading,
+            emoji
+              ? "AI: Amy will call you tomorrow. Goodbye 👋"
+              : "AI: Amy will call you tomorrow. Goodbye."
+          ].join("\n");
+          const text = composeIntakeLeadSms({ ...shortBase, transcript });
+          expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+          expect(transcriptSection(text)).toBe(transcript);
+        }
+      }
+    }
+  });
+
+  it("still drops the round-8 orphan heading and remnant when trimming happens", () => {
+    // The orphan repro from brief #11 (8 fields of "v" x149 plus i, short
+    // client turn): trimming does happen here, so the cleanup runs and
+    // must still drop the orphan digest heading and the "A..." remnant.
+    const gsmLastTurn =
+      "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...shortBase,
+      lead: fields(8, 149),
+      transcript: [
+        "AI: Hi Pat.",
+        "Client: we want to sell the house on Elm in the ",
+        gsmLastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "What was said:")).toBe(false);
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(text.endsWith(`\n${gsmLastTurn}`)).toBe(true);
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
