@@ -3772,7 +3772,13 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
     expect(firstLine).toContain("...");
   });
 
-  it("clips a briefing to its floor without losing its label", () => {
+  it("drops a briefing once it is label-only, instead of keeping its floor", () => {
+    // Round 7 supersedes the round-5 briefing floor: a briefing clipped
+    // to label plus marker carries no information, so the value order
+    // drops it before any line that still carries content is clipped.
+    // The briefing floor still exists as a pre-guard state (the shrink
+    // loop clips the 3,000-char briefing down to it), but it no longer
+    // survives a guard run.
     const text = composeIntakeLeadSms({
       ...checkBase,
       lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
@@ -3781,7 +3787,7 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     const briefingLine = text.split("\n").find((line) => line.startsWith("Call briefing:"));
-    expect(briefingLine).toBe("Call briefing:...");
+    expect(briefingLine).toBeUndefined();
     const lastLine = text.split("\n").at(-1) ?? "";
     expect(lastLine.startsWith("AI: ")).toBe(true);
     const transcriptSection = text.slice(text.indexOf("Transcript:"));
@@ -3869,11 +3875,16 @@ describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
   });
 
   it("keeps the label on every surviving field line with 9 long fields", () => {
+    // Round 7 value order: Field 1, the longest line, is clipped to
+    // label-only first and dropped on the next pass; Field 2 reaches
+    // label-only and survives because the body fits right after, and
+    // Fields 3 to 9 stay at the deep floor. Eight of the nine lines
+    // survive, and every surviving line keeps its label.
     const text = composeIntakeLeadSms(ucs2Base(9, 130));
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     const above = text.slice(0, text.indexOf("Transcript:"));
     const fieldLines = above.split("\n").filter((line) => line.startsWith("Field"));
-    expect(fieldLines).toHaveLength(9);
+    expect(fieldLines).toHaveLength(8);
     for (const line of fieldLines) {
       expect(line.startsWith("Field ")).toBe(true);
       expect(line).toContain(": ");
@@ -3894,16 +3905,15 @@ describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
     // Extreme case: the field values, briefing, digest and earlier turns
     // all give way, and the header-block cut drops whole field lines
     // (never the end of the body) if more is still needed. The last turn
-    // is clipped to its floor first (it is the step that shrinks a long
-    // last turn), so it keeps its speaker prefix and its 60-char tail
-    // with the address and sign-off, while the Transcript section and
-    // the field labels survive.
+    // is clipped to its floor, which keeps a 30-char opening as well as
+    // its 60-char tail with the address and sign-off, while the
+    // Transcript section and the field labels survive.
     const text = composeIntakeLeadSms(ucs2Base(40, 130));
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text).toContain("Transcript:");
     expect(text.endsWith(ucs2Ending)).toBe(true);
     const lastLine = text.split("\n").at(-1) ?? "";
-    expect(lastLine.startsWith("AI: ")).toBe(true);
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
     expect(text).not.toContain("Call briefing:");
     expect(text).not.toContain("What was said:");
     const above = text.slice(0, text.indexOf("Transcript:"));
@@ -3912,6 +3922,109 @@ describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
     for (const line of fieldLines) {
       expect(line.startsWith("Field ")).toBe(true);
       expect(line).toContain(": ");
+    }
+  });
+});
+
+/**
+ * Round 7: header lines are protected by identity, not position, and the
+ * final guard follows one order from least to most valuable. On c97433b46
+ * an inbound alert lost its business header and its runVars Address line
+ * (both wiped to label plus marker, because the field clips assumed the
+ * header sits at index 0 and started scanning at index 1), and
+ * zero-information lines outlived real content (a 40-field UCS-2 body
+ * ground its last turn to "AI: ...bout ..." while label-only field lines
+ * survived). The fix protects the business header, Outcome, Lead, Lead
+ * type and Address lines by what they are, drops zero-information lines
+ * first, then the digest section and earlier turns, then clips field
+ * values in stages (dropping a field line once it is label-only), and
+ * only then clips the last turn to a floor that keeps a 30-char head
+ * plus the 60-char tail.
+ */
+describe("composeIntakeLeadSms: header lines protected by identity and the value order", () => {
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const ucs2Base = (n: number, L: number) => ({
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: "Short."
+  });
+  const gsmBase = (n: number, L: number) => ({
+    ...ucs2Base(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", gsmLastTurn].join("\n")
+  });
+  const inboundBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(9, 130),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    runVars: { lead_type: "seller", address: "4567 West Example Boulevard, Mesa, AZ 85201" }
+  };
+  const ucs2Ending = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmEnding = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+
+  it("keeps the inbound business header, Lead type and Address lines", () => {
+    const text = composeIntakeLeadSms(inboundBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain(
+      "Amy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Address: 4567 West Example Boulevard, Mesa, AZ 85201");
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ucs2Ending)).toBe(true);
+  });
+
+  it("keeps the last turn opening with 40 long fields in UCS-2", () => {
+    const text = composeIntakeLeadSms(ucs2Base(40, 60));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(lastLine.endsWith(ucs2Ending)).toBe(true);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+    expect(text).not.toContain("\n\n\n");
+  });
+
+  it("drops zero-information lines before any field line goes label-only", () => {
+    const text = composeIntakeLeadSms(ucs2Base(9, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    // The fixture must actually push a field line to label-only, or the
+    // ordering claim is vacuous.
+    expect(lines.some((line) => /^Field \d+: \.\.\.$/.test(line))).toBe(true);
+    expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+    expect(lines.some((line) => line === "A...")).toBe(false);
+  });
+
+  it("keeps the last turn opening with 40 and 9 long fields in GSM", () => {
+    for (const text of [composeIntakeLeadSms(gsmBase(40, 60)), composeIntakeLeadSms(gsmBase(9, 130))]) {
+      expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+      const lastLine = text.split("\n").at(-1) ?? "";
+      expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+      expect(lastLine.endsWith(gsmEnding)).toBe(true);
+      const lines = text.split("\n");
+      expect(lines.some((line) => line === "A...")).toBe(false);
+      expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+      expect(text).not.toContain("\n\n\n");
     }
   });
 });
