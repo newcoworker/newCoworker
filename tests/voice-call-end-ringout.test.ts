@@ -674,6 +674,61 @@ describe("callerSpokeOnCall", () => {
     ]);
     expect(await callerSpokeOnCall(db, CALL)).toBeNull();
   });
+
+  it("returns null for a row with no status: unknown, never silence", async () => {
+    // A status-less row takes the unknown path, not the completed path.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+  });
+
+  it("returns null when the row is gone on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the settle turns read errors", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: null, error: { message: "turns db" } }
+    ]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL, { sleep }))).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the row errors on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "errored" }, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("uses the real 1 s pause per settle read when no sleep is injected", async () => {
+    // Production path: no opts, so the default setTimeout sleep runs. One
+    // real second; the row completes on the second read.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
 });
 
 describe("telnyx-voice-call-end silent connected call", () => {
