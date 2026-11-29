@@ -28,6 +28,14 @@
  *   - is not already tracked in `vps_inventory` (any state, a `retired` row
  *     means the box was deliberately pulled and must stay out).
  *
+ * In `hostnameOnly` mode (the pending-order lookups) a third signature
+ * applies: an unbuilt box (`initial`, no template, Hostinger's default
+ * hostname), created after the order started and matching the expected
+ * plan. KYP, Nov 27 2026: a `payment_initiated` order creates the VM with
+ * the default hostname and never runs setup, so the hostname signatures
+ * can never see it. The plan + order-start floor is the attribution; more
+ * than one attributable candidate fails closed before any pooling.
+ *
  * The caller can then re-run the adopt-first claim (or, for term purchases
  * with `skipPoolAdopt`, adopt the SPECIFIC reconciled orphan) so the paid
  * box is used instead of purchasing again, turning the fail-but-charge trap
@@ -41,7 +49,13 @@ import { logger } from "@/lib/logger";
 import type { BillingSubscription, VirtualMachine } from "@/lib/hostinger/client";
 import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import type { releaseVpsToPool } from "@/lib/db/vps-inventory";
-import { defaultPurchaseHostname } from "@/lib/hostinger/provision";
+import {
+  defaultPurchaseHostname,
+  isUnbuiltHostingerVm,
+  PURCHASE_ATTRIBUTION_CEILING_MS,
+  type ListUnresolvedPurchases,
+  type UnresolvedPurchase
+} from "@/lib/hostinger/provision";
 import type { VpsSize } from "@/lib/vps/size";
 
 /** A box that was found orphaned upstream and returned to the adopt pool. */
@@ -110,7 +124,7 @@ const LIVE_PURCHASE_STATES: ReadonlySet<string> = new Set(["initial", "installin
 /**
  * True when an untracked VM is safe to pool as this purchase's stranded box.
  *
- * Two signatures qualify, and they cover the two ways Hostinger takes our
+ * Three signatures qualify, and they cover the three ways Hostinger takes our
  * money without us recording a box.
  *
  * 1. Never set up: `initial` with no template. The purchase call errored
@@ -121,6 +135,16 @@ const LIVE_PURCHASE_STATES: ReadonlySet<string> = new Set(["initial", "installin
  *    a template and signature 1 refuses it. That is what stranded VM 1936826
  *    on 2026-08-28: paid for, correctly built for KIN Integrated Child
  *    Health, and invisible to a reconciler that only knew signature 1.
+ * 3. Unbuilt under Hostinger's DEFAULT hostname (`hostnameOnly` mode only,
+ *    with `attribution` provided). A `payment_initiated` order creates the
+ *    VM immediately with the default hostname and never runs setup (KYP,
+ *    Nov 27 2026: VM 2206540 sat unbuilt for 25 minutes while every
+ *    hostname lookup waited for a name that could never appear), so neither
+ *    signature 1's shape (which `hostnameOnly` excludes) nor signature 2
+ *    can see it. The attribution is the plan plus the order-start floor:
+ *    created at/after `minCreatedAtMs` and normalizing to `expectedPlan`.
+ *    Without both, the box stays invisible rather than risk adopting
+ *    another business's concurrent purchase.
  *
  * The hostname is the safety property, not a heuristic: it is derived from
  * the business id, so only this business's own purchase asks for it. Combined
@@ -130,17 +154,44 @@ const LIVE_PURCHASE_STATES: ReadonlySet<string> = new Set(["initial", "installin
  * here.
  */
 function carriesOrphanSignature(
-  vm: Pick<VirtualMachine, "state" | "template" | "hostname">,
+  vm: Pick<VirtualMachine, "state" | "template" | "hostname" | "created_at" | "plan">,
   ourPurchaseHostname: string,
   /**
    * When true, only signature 2 qualifies: the box must wear our purchase
    * hostname. The stale pending-order lookup uses this so an unrelated
    * never-set-up box (signature 1) is never adopted as this order's box.
+   * Signature 3 (unbuilt, default hostname) additionally qualifies when
+   * `attribution` is provided.
    */
-  hostnameOnly?: boolean
+  hostnameOnly?: boolean,
+  /**
+   * Attribution for the signature-3 (unbuilt) match. Both fields are
+   * required: without the expected plan and the order-start floor there
+   * is no way to tell this order's unbuilt box from another business's
+   * concurrent purchase, so the match stays off. `maxCreatedAtMs` is the
+   * ceiling: an unbuilt box created after it belongs to a later purchase
+   * (Hostinger VMs appear 17-46s after the POST; 10 min is generous),
+   * so it never matches even when the plan and floor agree.
+   */
+  attribution?: { expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }
 ): boolean {
   if (hostnameOnly) {
-    return vm.hostname === ourPurchaseHostname && LIVE_PURCHASE_STATES.has(vm.state);
+    if (vm.hostname === ourPurchaseHostname && LIVE_PURCHASE_STATES.has(vm.state)) return true;
+    if (
+      attribution?.expectedPlan !== undefined &&
+      attribution?.minCreatedAtMs !== undefined &&
+      isUnbuiltHostingerVm(vm)
+    ) {
+      const createdAtMs = Date.parse(vm.created_at ?? "");
+      if (!Number.isFinite(createdAtMs) || createdAtMs < attribution.minCreatedAtMs) {
+        return false;
+      }
+      if (attribution.maxCreatedAtMs !== undefined && createdAtMs > attribution.maxCreatedAtMs) {
+        return false;
+      }
+      return normalizeHostingerPlan(vm.plan) === attribution.expectedPlan;
+    }
+    return false;
   }
   if (vm.state === "initial" && !vm.template) return true;
   return vm.hostname === ourPurchaseHostname && LIVE_PURCHASE_STATES.has(vm.state);
@@ -203,6 +254,40 @@ export async function reconcileOrphanedPurchases(args: {
    * unrelated never-set-up box must never be adopted as this order's box.
    */
   hostnameOnly?: boolean;
+  /**
+   * Hardware size the pending order bought. Together with
+   * `minCreatedAtMs` this attributes the signature-3 (unbuilt,
+   * default-hostname) match in `hostnameOnly` mode: only a box of this
+   * size created at/after the order started can be this order's box.
+   * Without both, the unbuilt match stays off.
+   */
+  expectedPlan?: VpsSize;
+  /**
+   * Floor for the signature-3 match (typically the order's first pending
+   * time, minus a small clock-skew slack). Also bounds the ambiguity
+   * check: only candidates created at/after this stamp can be this
+   * order's box, so an earlier leftover never forces a fail-closed.
+   */
+  minCreatedAtMs?: number;
+  /**
+   * Ceiling for the signature-3 match and the ambiguity check (typically
+   * the order's first pending time plus the 10-minute attribution
+   * ceiling). An unbuilt box created after it belongs to a later
+   * purchase, not this order. Hostname matches are exempt: the hostname
+   * is derived from the business id, so it is ours whenever it appears.
+   */
+  maxCreatedAtMs?: number;
+  /**
+   * Read of other businesses' unresolved purchases at the same size.
+   * In `hostnameOnly` mode, while one is open AND an unbuilt candidate
+   * is present, the reconciler throws before any side effect: the
+   * unbuilt box cannot be proven ours. Hostname candidates still pool
+   * (the hostname is ours by construction). A failed read fails closed.
+   * The general fail-but-charge path does not use this guard: its
+   * mitigations are awaitVmId, oldest-match, and the ceiling, and the
+   * purchase lock covers it once wired.
+   */
+  listUnresolvedPurchases?: ListUnresolvedPurchases;
 }): Promise<ReconciledOrphan[]> {
   const nowMs = args.now?.() ?? Date.now();
   const maxAgeMs = args.maxAgeMs ?? ORPHAN_MAX_AGE_MS;
@@ -210,11 +295,21 @@ export async function reconcileOrphanedPurchases(args: {
   const [vms, inventory] = await Promise.all([args.listVirtualMachines(), args.listInventory()]);
   const knownVmIds = new Set(inventory.map((row) => row.vm_id));
 
+  const attribution = {
+    expectedPlan: args.expectedPlan,
+    minCreatedAtMs: args.minCreatedAtMs,
+    maxCreatedAtMs: args.maxCreatedAtMs
+  };
   let billingSubs: Array<Pick<BillingSubscription, "id" | "resource_id">> | null = null;
   const needBillingLookup = vms.some(
     (vm) =>
       !knownVmIds.has(vm.id) &&
-      carriesOrphanSignature(vm, defaultPurchaseHostname(args.businessId), args.hostnameOnly) &&
+      carriesOrphanSignature(
+        vm,
+        defaultPurchaseHostname(args.businessId),
+        args.hostnameOnly,
+        attribution
+      ) &&
       !(typeof vm.subscription_id === "string" && vm.subscription_id.length > 0)
   );
   if (needBillingLookup && args.listBillingSubscriptions) {
@@ -230,15 +325,101 @@ export async function reconcileOrphanedPurchases(args: {
 
   const ourPurchaseHostname = defaultPurchaseHostname(args.businessId);
 
-  const reconciled: ReconciledOrphan[] = [];
+  // First pass: every VM that would be pooled, computed BEFORE any side
+  // effect. The hostnameOnly ambiguity check below needs the whole set at
+  // once: pooling one candidate and then discovering a second would
+  // already have disabled auto-renew and written a pool row for the
+  // wrong business's new box.
+  const candidates: Array<{ vm: VirtualMachine; plan: VpsSize; createdAtMs: number }> = [];
   for (const vm of vms) {
     if (knownVmIds.has(vm.id)) continue;
-    if (!carriesOrphanSignature(vm, ourPurchaseHostname, args.hostnameOnly)) continue;
+    if (!carriesOrphanSignature(vm, ourPurchaseHostname, args.hostnameOnly, attribution)) {
+      continue;
+    }
     const createdAtMs = vm.created_at ? Date.parse(vm.created_at) : NaN;
     if (!Number.isFinite(createdAtMs) || nowMs - createdAtMs > maxAgeMs) continue;
     const plan = normalizeHostingerPlan(vm.plan);
     if (!plan) continue;
+    candidates.push({ vm, plan, createdAtMs });
+  }
 
+  // Concurrent-purchase guard (hostnameOnly pending-order lookups
+  // only): while another business has an unresolved purchase at the same
+  // size, an unbuilt box cannot be proven ours, so throw before any side
+  // effect. Hostname candidates are exempt (ours by construction) and
+  // still pool below, which is why the guard only fires when an unbuilt
+  // candidate is present. The throw is load-bearing in the stale path:
+  // an empty result there would let the caller buy a second box. A
+  // failed guard read fails closed for the same reason. The window is
+  // the collision window: a foreign box created inside this order's
+  // [floor, ceiling] attribution window belongs to a purchase started
+  // no earlier than the floor minus the ceiling (late materialization)
+  // and no later than the ceiling.
+  if (
+    args.hostnameOnly &&
+    args.expectedPlan !== undefined &&
+    args.listUnresolvedPurchases &&
+    candidates.some((c) => isUnbuiltHostingerVm(c.vm))
+  ) {
+    let unresolved: UnresolvedPurchase[];
+    try {
+      unresolved = await args.listUnresolvedPurchases({
+        vpsSize: args.expectedPlan,
+        windowStartMs:
+          /* c8 ignore next -- signature 3 needs minCreatedAtMs defined (see
+             carriesOrphanSignature), so the guard only runs with an unbuilt
+             candidate, which only exists when the floor was passed; the
+             fallback here is unreachable by construction. */
+          (args.minCreatedAtMs ?? nowMs - maxAgeMs) - PURCHASE_ATTRIBUTION_CEILING_MS,
+        windowEndMs: args.maxCreatedAtMs ?? nowMs,
+        excludeBusinessId: args.businessId
+      });
+    } catch (guardErr) {
+      throw new Error(
+        `unresolved-purchase guard read failed for ${args.businessId}: ` +
+          `${guardErr instanceof Error ? guardErr.message : String(guardErr)}; refusing to guess which VM this order created`
+      );
+    }
+    if (unresolved.length > 0) {
+      throw new Error(
+        `refusing to reconcile pending-order orphans for ${args.businessId}: ` +
+          `another business (${unresolved.map((u) => u.businessId).join(", ")}) has an unresolved purchase ` +
+          "at the same size in the window. Reconcile before retrying."
+      );
+    }
+  }
+
+  // KYP fail-closed: in hostnameOnly mode the caller adopts the earliest
+  // candidate matching the expected plan and created after the order
+  // started. More than one such candidate means two plausible boxes for
+  // one order (a concurrent same-plan purchase for another business, or
+  // a second box from this order), so throw BEFORE pooling anything.
+  // The callers treat a scan throw as "cannot rule a paid box out" and
+  // buy nothing, and a later tick retries once the other box is set up
+  // or inventoried by its own flow.
+  if (
+    args.hostnameOnly &&
+    args.expectedPlan !== undefined &&
+    args.minCreatedAtMs !== undefined
+  ) {
+    const attributable = candidates.filter(
+      (c) =>
+        c.plan === args.expectedPlan &&
+        c.createdAtMs >= (args.minCreatedAtMs as number) &&
+        (args.maxCreatedAtMs === undefined || c.createdAtMs <= args.maxCreatedAtMs)
+    );
+    if (attributable.length > 1) {
+      throw new Error(
+        `refusing to guess which VM the pending Hostinger order created for ${args.businessId}: ` +
+          `${attributable.length} fresh VMs match (ids ${attributable
+            .map((c) => c.vm.id)
+            .join(", ")}). Reconcile before retrying.`
+      );
+    }
+  }
+
+  const reconciled: ReconciledOrphan[] = [];
+  for (const { vm, plan, createdAtMs } of candidates) {
     const hostingerBillingSubscriptionId = resolveOrphanBillingSubscriptionId(vm, billingSubs);
 
     // Auto-renew off FIRST (same order and reasoning as the orphan sweep):

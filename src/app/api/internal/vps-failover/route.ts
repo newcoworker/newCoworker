@@ -36,6 +36,7 @@ import {
   type CatalogItem
 } from "@/lib/hostinger/client";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 import {
   bootstrapFreshBox,
   bootstrapTargetFromProvision,
@@ -569,7 +570,7 @@ async function purchaseTemp(
             buildPostInstallScript: (authorizedSshPublicKey) =>
               buildDefaultPostInstallScript({ tier, vpsSize: plan, authorizedSshPublicKey })
           },
-          { client }
+          { client, purchaseLock: createHostingerPurchaseLockStore() }
         ),
       afterPrepare: async (box) => {
         const vmNum = Number(box.virtualMachineId);
