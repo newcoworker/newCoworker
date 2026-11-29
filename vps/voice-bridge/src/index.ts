@@ -999,23 +999,31 @@ async function sendIntakeLeadSms(params: {
         }
       }
       if (transcriptId) {
-        const { data: turns } = await supabase
+        const { data: turns, error: turnsError } = await supabase
           .from("voice_call_transcript_turns")
           .select("role, content, turn_index")
           .eq("transcript_id", transcriptId)
           .order("turn_index", { ascending: true });
-        // Caller turns are the same rows the transcript renders as "Client":
-        // every turn that is not the assistant.
-        callerTurns = (turns ?? []).filter(
-          (r) => (r as { role?: string }).role !== "assistant"
-        ).length;
-        transcript = (turns ?? [])
-          .map((r) => {
-            const row = r as { role?: string; content?: string };
-            const who = row.role === "assistant" ? "AI" : "Client";
-            return `${who}: ${row.content ?? ""}`;
-          })
-          .join("\n");
+        if (turnsError) {
+          // A failed turns read must not guess at zero caller turns: that
+          // would render a silent "answered, nobody spoke" Outcome line on
+          // a call where the turns simply could not be read. Leave
+          // callerTurns undefined so the live Outcome line stays off.
+          console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);
+        } else {
+          // Caller turns are the same rows the transcript renders as "Client":
+          // every turn that is not the assistant.
+          callerTurns = (turns ?? []).filter(
+            (r) => (r as { role?: string }).role !== "assistant"
+          ).length;
+          transcript = (turns ?? [])
+            .map((r) => {
+              const row = r as { role?: string; content?: string };
+              const who = row.role === "assistant" ? "AI" : "Client";
+              return `${who}: ${row.content ?? ""}`;
+            })
+            .join("\n");
+        }
       }
     } catch (err) {
       console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
