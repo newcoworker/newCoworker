@@ -1205,8 +1205,10 @@ const INTAKE_TRANSCRIPT_LINE_MAX = 160;
  * When the longest line is part of the last turn, the kept span (the last
  * substantive sentence through the end of the turn) is never cut
  * mid-sentence: the elision keeps the kept span verbatim and takes the
- * cut from the text before it. A line entirely inside the kept span is
- * left alone for the final guard to clip instead.
+ * cut from the text before it. When the kept span itself fills the line,
+ * it is clipped from its middle instead, keeping its opening words and
+ * its ending, so a single-sentence last turn still shrinks instead of
+ * leaving the body to the whole-body tail slice.
  */
 function elideLongestIntakeTranscriptLine(body: string): string | null {
   const lines = body.split("\n");
@@ -1272,9 +1274,19 @@ function elideLongestIntakeTranscriptLine(body: string): string | null {
         elided = `${line.slice(0, headLen)}${TRANSCRIPT_TRIM_MARKER}${line.slice(
           keptPos.offset
         )}`;
+      } else if (headLen < minHead) {
+        // The kept span alone fills the line (a single-sentence last
+        // turn, for example): clip the kept span from its middle instead
+        // of leaving the line for the final guard, which could only
+        // tail-slice the whole body. The opening words and the ending,
+        // the address and sign-off, survive.
+        const floor =
+          minHead + TRANSCRIPT_TRIM_MARKER.length + INTAKE_KEPT_SPAN_MIN_TAIL;
+        elided = clipIntakeKeptSpanMiddle(line, INTAKE_TRANSCRIPT_LINE_MAX, floor, minHead);
       }
-      // Otherwise the kept span alone fills the line: leave it for the
-      // final guard, which clips the last turn instead.
+      // Otherwise the head would overlap the kept span, which cannot
+      // happen for an over-long line: leave it for the final guard,
+      // which clips the last turn.
     }
     // A line after the kept span starts is inside the kept span: skip it.
     if (elided !== null) {
@@ -1474,14 +1486,53 @@ function lastIntakeKeptSpanLinePosition(
   return { line: last, offset: turnLines[last].length };
 }
 
+/** Shortest tail a clipped kept span keeps: an address plus a sign-off. */
+const INTAKE_KEPT_SPAN_MIN_TAIL = 60;
+
+/**
+ * Clip a kept span from its middle, or null when it is already at its
+ * floor. Keeps the opening words and the ending (the tail of the last
+ * substantive sentence, which is where the address lives, plus any
+ * trailing sign-off), with the trim marker in between. Cuts at word
+ * boundaries so neither end is cut mid-word, and never cuts into the
+ * first `minHead` chars, so a speaker prefix survives. `floor` is the
+ * shortest the span may become: the speaker prefix, the marker, and
+ * enough tail to hold an address plus a sign-off.
+ */
+function clipIntakeKeptSpanMiddle(
+  text: string,
+  targetLen: number,
+  floor: number,
+  minHead: number
+): string | null {
+  if (text.length <= floor) return null;
+  const newLen = Math.max(floor, targetLen);
+  if (newLen >= text.length) return null;
+  const contentLen = newLen - TRANSCRIPT_TRIM_MARKER.length;
+  const headLen = Math.ceil(contentLen / 2);
+  const tailLen = contentLen - headLen;
+  let head = text.slice(0, headLen);
+  const headSpace = head.lastIndexOf(" ");
+  if (headSpace > minHead) head = head.slice(0, headSpace);
+  const tailStart = text.length - tailLen;
+  const tailSpace = text.indexOf(" ", tailStart);
+  let tail = tailSpace >= 0 ? text.slice(tailSpace + 1) : text.slice(tailStart);
+  if (tail === "") tail = text.slice(tailStart);
+  return `${head}${TRANSCRIPT_TRIM_MARKER}${tail}`;
+}
+
 /**
  * Clip the last transcript turn from its middle, or null when the turn is
- * already just its kept span (nothing to clip while keeping it). The kept
+ * already at its floor (nothing left to clip while keeping it). The kept
  * span runs from the last substantive sentence through the end of the
  * turn, so a closing promise plus its sign-off survive together; the cut
  * comes from the middle of the text before the kept span, never from the
  * end right next to it, so the kept span always starts at a sentence
- * boundary and the sentence just before it survives intact.
+ * boundary and the sentence just before it survives intact. When the
+ * kept span is the whole turn (a single-sentence last turn), the kept
+ * span itself is clipped from its middle instead, keeping its opening
+ * words and its ending, so a long last turn still shrinks instead of
+ * leaving the body to the whole-body tail slice.
  */
 function clipLastIntakeTurnMiddle(body: string): string | null {
   const lines = body.split("\n");
@@ -1498,23 +1549,37 @@ function clipLastIntakeTurnMiddle(body: string): string | null {
   if (lastBlock.kind !== "turn") return null;
   const turnText = lastBlock.turn.lines.join("\n");
   const keptStart = lastIntakeKeptSpanStart(turnText);
-  if (keptStart <= 0) return null;
-  const prefix = turnText.slice(0, keptStart);
-  const keptSpan = turnText.slice(keptStart);
   const firstLinePrefix = TRANSCRIPT_TURN_PREFIX.exec(lastBlock.turn.lines[0]);
   const minPrefix = firstLinePrefix ? firstLinePrefix[0].length : 0;
-  const floorLen = minPrefix + TRANSCRIPT_TRIM_MARKER.length + keptSpan.length;
-  if (turnText.length <= floorLen) return null;
-  const newLen = Math.max(floorLen, Math.floor(turnText.length * 0.9));
-  if (newLen >= turnText.length) return null;
-  const contentLen = newLen - TRANSCRIPT_TRIM_MARKER.length - keptSpan.length;
-  const headLen = Math.max(minPrefix, Math.ceil(contentLen / 2));
-  const tailLen = contentLen - headLen;
-  const newPrefix =
-    prefix.slice(0, headLen) +
-    TRANSCRIPT_TRIM_MARKER +
-    (tailLen > 0 ? prefix.slice(prefix.length - tailLen) : "");
-  const newTurnText = newPrefix + keptSpan;
+  let newTurnText: string | null = null;
+  if (keptStart <= 0) {
+    // The kept span is the whole turn: clip it from its middle, keeping
+    // its opening words and its ending, so the address and sign-off
+    // survive instead of the whole body being tail-sliced.
+    const floor = minPrefix + TRANSCRIPT_TRIM_MARKER.length + INTAKE_KEPT_SPAN_MIN_TAIL;
+    newTurnText = clipIntakeKeptSpanMiddle(
+      turnText,
+      Math.floor(turnText.length * 0.9),
+      floor,
+      minPrefix
+    );
+  } else {
+    const prefix = turnText.slice(0, keptStart);
+    const keptSpan = turnText.slice(keptStart);
+    const floorLen = minPrefix + TRANSCRIPT_TRIM_MARKER.length + keptSpan.length;
+    if (turnText.length <= floorLen) return null;
+    const newLen = Math.max(floorLen, Math.floor(turnText.length * 0.9));
+    if (newLen >= turnText.length) return null;
+    const contentLen = newLen - TRANSCRIPT_TRIM_MARKER.length - keptSpan.length;
+    const headLen = Math.max(minPrefix, Math.ceil(contentLen / 2));
+    const tailLen = contentLen - headLen;
+    const newPrefix =
+      prefix.slice(0, headLen) +
+      TRANSCRIPT_TRIM_MARKER +
+      (tailLen > 0 ? prefix.slice(prefix.length - tailLen) : "");
+    newTurnText = newPrefix + keptSpan;
+  }
+  if (newTurnText === null) return null;
   const beforeLines = blocks
     .slice(0, lastIdx)
     .flatMap((block) => (block.kind === "marker" ? [TRANSCRIPT_TRIM_MARKER] : block.turn.lines));
@@ -1586,8 +1651,13 @@ function cutIntakeTranscriptMiddle(body: string): string | null {
  * guard follows: clip the longest captured-field line first, then the
  * last turn from its middle keeping its kept span (the last substantive
  * sentence through the end of the turn, so a promise plus its sign-off
- * survive together), and only as a very last resort tail-slice the whole
- * body. A tail slice is the last resort, for a body with no transcript
+ * survive together). When the kept span is the whole last turn (a
+ * single-sentence last turn), the kept span itself is clipped from its
+ * middle, keeping its opening words and its ending, so the address and
+ * sign-off survive. Only as a very last resort, for a body with no
+ * shrinkable part left, does the whole body get tail-sliced; with a
+ * transcript present, the tail slice never removes the end of the last
+ * turn. A tail slice is the last resort, for a body with no transcript
  * at all: the 160-char floor keeps the header, and a 160-char body is at
  * most 3 segments even in UCS-2, so every loop terminates with a sendable
  * text instead of losing the whole SMS.
@@ -1625,10 +1695,11 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
   // last turn, and captured values have no length cap, so a long captured
   // field or a long last turn can still leave the body over the cap. Clip
   // the longest captured-field line first, then the last turn from its
-  // middle keeping its kept span, and only as a very last resort
-  // tail-slice the whole body. Every step shortens the body, so the guard
-  // always ends within the cap (a 160-char body is at most 3 segments
-  // even in UCS-2).
+  // middle keeping its kept span (or, when the kept span is the whole
+  // last turn, clip the kept span itself from its middle), and only as a
+  // very last resort tail-slice the whole body. Every step shortens the
+  // body, so the guard always ends within the cap (a 160-char body is at
+  // most 3 segments even in UCS-2).
   while (smsSegmentCount(frame(current)) > INTAKE_SMS_MAX_SEGMENTS && current.length > 160) {
     const next =
       clipLongestCapturedFieldLine(current) ?? clipLastIntakeTurnMiddle(current);
