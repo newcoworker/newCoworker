@@ -218,6 +218,64 @@ describe("resolveVoiceContactRefs", () => {
     expect((def.steps[0] as { toE164?: string }).toE164).toBeUndefined();
   });
 
+  it("resolves toRef inside voice_transfer targets, in order", async () => {
+    const { db } = stubDb({
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
+    });
+    const def = voiceDef([
+      {
+        id: "t",
+        type: "voice_transfer",
+        targets: [
+          { toRef: empRef, ringSeconds: 25 },
+          { toE164: "+16025559999" },
+          { toRef: conRef }
+        ]
+      }
+    ]);
+    const out = await resolveVoiceContactRefs(db, "biz", def);
+    expect(out).not.toBe(def);
+    expect(out.steps[0]).toEqual({
+      id: "t",
+      type: "voice_transfer",
+      targets: [
+        { toRef: empRef, ringSeconds: 25, toE164: "+16025551234" },
+        { toE164: "+16025559999" },
+        { toRef: conRef, toE164: "+16025550000" }
+      ]
+    });
+    // An unresolvable target keeps its ref so compile drops it, like a
+    // single-target step whose ref went stale.
+    expect((def.steps[0] as { targets?: Array<{ toE164?: string }> }).targets?.[0]?.toE164).toBeUndefined();
+  });
+
+  it("keeps an unresolvable target's ref, and leaves a fully-numbered ladder untouched", async () => {
+    // The employee row is gone, so that target keeps its ref (compile drops
+    // it) while the contact target still resolves.
+    const { db } = stubDb({
+      ai_flow_team_members: { data: null, error: null },
+      contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
+    });
+    const def = voiceDef([
+      { id: "t", type: "voice_transfer", targets: [{ toRef: empRef }, { toRef: conRef }] }
+    ]);
+    const out = await resolveVoiceContactRefs(db, "biz", def);
+    expect(out).not.toBe(def);
+    expect(out.steps[0]).toEqual({
+      id: "t",
+      type: "voice_transfer",
+      targets: [{ toRef: empRef }, { toRef: conRef, toE164: "+16025550000" }]
+    });
+
+    // Fully numbered: nothing to resolve, so the definition passes through
+    // untouched (same identity, no new object).
+    const numbered = voiceDef([
+      { id: "t", type: "voice_transfer", targets: [{ toE164: "+16025551234" }] }
+    ]);
+    expect(await resolveVoiceContactRefs(db, "biz", numbered)).toBe(numbered);
+  });
+
   it("memoizes repeated refs to one query", async () => {
     const { db, calls } = stubDb({
       ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }

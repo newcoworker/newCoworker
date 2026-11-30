@@ -7452,6 +7452,21 @@ function StepFields({
           onChange={(v) => patchStep(index, { whisper: v.trim() ? v : undefined })}
           help="A short message played to the caller before they're connected, e.g. 'Connecting you now.'"
         />
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.missedCallback !== false}
+            onChange={(ev) =>
+              patchStep(index, { missedCallback: ev.target.checked ? undefined : false })
+            }
+          />
+          Call the caller back when nobody answers
+        </label>
+        <p className="text-[11px] text-parchment/40">
+          When no one on the ladder picks up, the caller hears that you will call them right
+          back, and every number on the ladder gets a missed-transfer text. Uncheck to just
+          hang up instead.
+        </p>
       </div>
     );
   }
