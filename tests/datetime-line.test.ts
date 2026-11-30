@@ -27,15 +27,20 @@ describe("currentDateTimeLine", () => {
     expect(currentDateTimeLineVoice(at)).toContain("(Sunday, UTC)");
   });
 
-  it("renders business-local time when a timezone is provided", () => {
+  it("renders neutral local time when a timezone is provided", () => {
     // 2026-06-11 23:30 UTC = 2026-06-11 16:30 in Phoenix (UTC-7, no DST).
     const line = currentDateTimeLine(new Date("2026-06-11T23:30:00.000Z"), "America/Phoenix");
-    expect(line).toContain("Current date/time for this business:");
+    expect(line).toContain("Current date/time: ");
     expect(line).toContain("Thursday, June 11, 2026");
     expect(line).toContain("4:30");
     expect(line).toContain("timezone: America/Phoenix");
     expect(line).toContain("The UTC instant is 2026-06-11T23:30:00.000Z");
     expect(line).toContain("pass ISO 8601 times and the America/Phoenix timezone");
+    expect(line).toContain("against the local time above");
+    // The zone may be the texter's or caller's, not the business's: the line
+    // must never claim it is the business clock.
+    expect(line).not.toContain("for this business");
+    expect(line).not.toContain("business-local");
   });
 
   it("crosses the date line correctly for late-UTC instants", () => {

@@ -7,11 +7,12 @@
  * timestamps the calendar tools require, the model either guessed a year
  * or refused.
  *
- * When the business has a timezone set (IANA name on `businesses.timezone`),
- * the line leads with business-local time so the model resolves "tomorrow"
- * against the owner's/customers' actual day, with the UTC instant included
- * for unambiguous ISO conversion. Without one (or with an invalid name) it
- * falls back to the original UTC-pinned wording.
+ * When a timezone is set, the line leads with the local time in that zone
+ * so the model resolves "tomorrow" against the person's actual day, with
+ * the UTC instant included for unambiguous ISO conversion. The zone may be
+ * the texter's, the caller's, or the business's, so the line never calls it
+ * the business clock. Without one (or with an invalid name) it falls back
+ * to the original UTC-pinned wording.
  */
 
 const WEEKDAYS = [
@@ -52,10 +53,10 @@ export function currentDateTimeLine(now: Date = new Date(), timeZone?: string | 
         timeZoneName: "short"
       }).format(now);
       return (
-        `Current date/time for this business: ${local} (timezone: ${tz}). ` +
+        `Current date/time: ${local} (timezone: ${tz}). ` +
         `The UTC instant is ${now.toISOString()}. ` +
-        `Resolve relative dates like "today", "tomorrow", or "next Tuesday" against the ` +
-        `business-local time above, and speak to people in their local time. When calling ` +
+        `Resolve relative dates like today, tomorrow, or next Tuesday against the ` +
+        `local time above, and speak to people in their local time. When calling ` +
         `calendar or scheduling tools, pass ISO 8601 times and the ${tz} timezone unless ` +
         `another timezone is explicitly requested.`
       );
