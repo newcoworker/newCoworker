@@ -297,6 +297,14 @@ async function callOwnerOperatorTurn(args: {
   ownerE164: string;
   ownerName: string | null;
   text: string;
+  /**
+   * The texter's already-resolved zone (the owner's roster zone when they
+   * are on ai_flow_team_members, else the business zone). The route uses
+   * it for the operator turn's date line, so the engine that writes the
+   * reply and the guard below check it on the same clock. Null when no
+   * zone resolved anywhere.
+   */
+  knownZone: string | null;
 }): Promise<OwnerOperatorTurnResult> {
   const fellBack = async (
     reason: OwnerOperatorFallbackReason,
@@ -325,7 +333,8 @@ async function callOwnerOperatorTurn(args: {
         ownerE164: args.ownerE164,
         ownerName: args.ownerName,
         text: args.text,
-        jobId: args.jobId
+        jobId: args.jobId,
+        knownZone: args.knownZone
       }),
       signal: controller.signal
     });
@@ -2936,7 +2945,8 @@ serve(async (req: Request) => {
             jobId: job.id,
             ownerE164: fromE164,
             ownerName: job.staff_name?.trim() || null,
-            text: userText
+            text: userText,
+            knownZone
           });
           if (operator.kind === "accepted") {
             // The platform still owns the job. The next claim sends the
