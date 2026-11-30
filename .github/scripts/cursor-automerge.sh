@@ -88,6 +88,17 @@ LEGACY_GATE_TEXT="e2e gate: [0-9]+ unresolved review thread"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+# The squash commit must be authored by github-actions[bot], not the human
+# PR author, or Vercel's private-repo author check blocks about one in five
+# production deploys. gh pr merge --author-email maps to GraphQL
+# mergePullRequest.authorEmail, and the address must be verified on the
+# merging actor. The workflow merges as github-actions[bot], so this is
+# the official Actions noreply address. If GitHub rejects it, the job
+# fails loudly; it never silently falls back to a human-authored squash.
+MERGE_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+# Budgets for the post-merge waits (seconds). Tests set 0 for a single read.
+MAIN_SHA_WAIT_SECONDS="${MAIN_SHA_WAIT_SECONDS:-60}"
+CI_RUN_WAIT_SECONDS="${CI_RUN_WAIT_SECONDS:-60}"
 
 # True when the pull request is already merged. A GITHUB_TOKEN merge does
 # not emit a push, so the caller must still dispatch CI on main.
@@ -159,6 +170,12 @@ poll_async_merge() {
 # open pull request below the one you name, and those never passed this
 # gate, so this is only used when the pull request is based on main.
 # Squash, direct, and only this PR's current head.
+# Residual: the merge-async endpoint has no author parameter, and the
+# GraphQL mergePullRequest authorEmail cannot be used here because the
+# synchronous GraphQL merge is exactly what rejects a stacked PR. So a
+# merge that goes through this async path may still be human-authored;
+# the common `gh pr merge` path above is the one that sets the bot author,
+# and that is how almost all Cloud Agent merges land.
 stack_merge() {
   local pr="$1"
   local meta sha base body uuid status
@@ -209,6 +226,18 @@ stack_merge() {
   poll_async_merge "$pr" "$uuid"
 }
 
+# True when a merge failure is a gateway error (502/503/504): the request
+# may have reached GitHub and landed even though the response was lost, so
+# a MERGED re-read after one means this run's attempt landed the merge.
+merge_error_is_gateway() {
+  case "$1" in
+    *"non-200 OK status code: 502"*|*"non-200 OK status code: 503"*|*"non-200 OK status code: 504"*|*"Gateway Timeout"*|*"Bad Gateway"*|*"Service Unavailable"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 merge_with_retry() {
   local pr="$1"
   local attempt=1
@@ -217,7 +246,7 @@ merge_with_retry() {
   MERGE_DONE_BY_US=0
 
   while [ "$attempt" -le "$max" ]; do
-    if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch 2>&1); then
+    if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --author-email "$MERGE_AUTHOR_EMAIL" 2>&1); then
       echo "Merged PR #$pr (attempt $attempt/$max)."
       MERGE_DONE_BY_US=1
       return 0
@@ -226,23 +255,36 @@ merge_with_retry() {
     echo "Merge attempt $attempt/$max for PR #$pr failed: $out"
 
     case "$out" in
-      *"Base branch was modified"*|*"try the merge again"*|*"not mergeable"*)
-        : # retryable race
-        ;;
       *"part of a stack"*|*"asynchronous merge REST API"*)
         stack_merge "$pr"
         return $?
         ;;
-      *)
-        echo "Non-retryable merge error; leaving PR #$pr for a human."
+      *"authorEmail"*|*"author email"*|*"verified email"*)
+        echo "GitHub rejected the bot author email $MERGE_AUTHOR_EMAIL for PR #$pr; refusing to fall back to a human-authored squash."
         return 1
         ;;
     esac
 
+    # The merge may have landed even though the call failed: a gateway
+    # timeout loses the response after GitHub records the merge, and
+    # another run may have merged while we backed off. Re-read PR state
+    # after every failed attempt, including errors that stay
+    # non-retryable. A gateway error that landed is this run's merge
+    # (MERGE_DONE_BY_US=1, so CodeQL is dispatched once); a rejected
+    # attempt on a PR another run merged is not (MERGE_DONE_BY_US stays 0).
     state=$(gh pr view "$pr" --repo "$REPO" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
     case "$state" in
-      MERGED|CLOSED)
-        echo "PR #$pr is now $state; nothing left to retry."
+      MERGED)
+        if merge_error_is_gateway "$out"; then
+          echo "PR #$pr is now MERGED (merge landed despite the gateway error)."
+          MERGE_DONE_BY_US=1
+        else
+          echo "PR #$pr is now MERGED; nothing left to retry."
+        fi
+        return 0
+        ;;
+      CLOSED)
+        echo "PR #$pr is now CLOSED; nothing left to retry."
         return 0
         ;;
       OPEN)
@@ -253,6 +295,20 @@ merge_with_retry() {
         ;;
     esac
 
+    if merge_error_is_gateway "$out"; then
+      : # retryable gateway error: the merge may not have landed
+    else
+      case "$out" in
+        *"Base branch was modified"*|*"try the merge again"*|*"not mergeable"*)
+          : # retryable race
+          ;;
+        *)
+          echo "Non-retryable merge error; leaving PR #$pr for a human."
+          return 1
+          ;;
+      esac
+    fi
+
     sleep "${MERGE_RETRY_SLEEP:-$(( attempt * 5 ))}"
     attempt=$(( attempt + 1 ))
   done
@@ -261,11 +317,94 @@ merge_with_retry() {
   return 1
 }
 
+# Echo the merge commit SHA for a merged pull request, or nothing when it
+# cannot be read. The post-merge waits are skipped when it is unknown, so
+# a failed read degrades to the old dispatch, never to a skipped deploy.
+merge_commit_sha() {
+  local pr="$1"
+  local sha
+  sha=$(gh pr view "$pr" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid' 2>/dev/null || echo "")
+  if [ "$sha" = "null" ]; then
+    sha=""
+  fi
+  printf '%s' "$sha"
+}
+
+# Wait until the default branch is at the merge commit, so the CI dispatch
+# below runs on the merged code and not on the pre-merge main. A zero
+# budget takes a single read. Fails when the budget elapses without the
+# branch reaching the merge commit.
+wait_for_main_sha() {
+  local merge_sha="$1"
+  local budget="${MAIN_SHA_WAIT_SECONDS:-60}"
+  local elapsed=0
+  local sha
+  while :; do
+    sha=$(gh api "repos/$REPO/branches/$DEFAULT_BRANCH" --jq '.commit.sha' 2>/dev/null || echo "")
+    if [ "$sha" = "$merge_sha" ]; then
+      return 0
+    fi
+    if [ "$elapsed" -ge "$budget" ]; then
+      echo "Main is not at the merge commit $merge_sha after ${budget}s (main is at ${sha:-<unknown>})."
+      return 1
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+  done
+}
+
+# Wait until a CI run appears for the merge commit. A zero budget takes a
+# single read. Fails when the budget elapses with no CI run, so a missed
+# production deploy is visible instead of silent.
+wait_for_ci_run() {
+  local merge_sha="$1"
+  local budget="${CI_RUN_WAIT_SECONDS:-60}"
+  local elapsed=0
+  local found
+  while :; do
+    found=$(gh api "repos/$REPO/actions/runs?head_sha=$merge_sha&per_page=10" --jq '[.workflow_runs[]? | select(.name == "CI")] | length' 2>/dev/null || echo "0")
+    if [ "${found:-0}" -gt 0 ] 2>/dev/null; then
+      return 0
+    fi
+    if [ "$elapsed" -ge "$budget" ]; then
+      echo "No CI run appeared for $merge_sha after ${budget}s."
+      return 1
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+  done
+}
+
 # GITHUB_TOKEN squash-merges do not emit a push event, so CI on main never
-# starts on its own. workflow_dispatch is the documented exception.
+# starts on its own. workflow_dispatch is the documented exception. After
+# a successful merge, wait until the default branch is at the merge
+# commit, dispatch CI, and verify a CI run appears for that SHA. Fails the
+# job when the branch never reaches the merge commit or no CI run appears,
+# so a missed production deploy is visible. When the merge commit cannot
+# be read, the waits are skipped and CI is dispatched as before.
 dispatch_main_ci() {
+  local pr="$1"
+  local merge_sha
+  merge_sha=$(merge_commit_sha "$pr")
+  if [ -n "$merge_sha" ]; then
+    if ! wait_for_main_sha "$merge_sha"; then
+      echo "CI dispatch on main failed: main never reached the merge commit $merge_sha for PR #$pr."
+      return 1
+    fi
+  else
+    echo "Could not determine the merge commit for PR #$pr; dispatching CI without waiting for main."
+  fi
   echo "Dispatching CI on main (GITHUB_TOKEN merge created no push run)."
-  gh workflow run CI --repo "$REPO" --ref main
+  if ! gh workflow run CI --repo "$REPO" --ref main; then
+    return 1
+  fi
+  if [ -n "$merge_sha" ]; then
+    if ! wait_for_ci_run "$merge_sha"; then
+      echo "CI dispatch on main failed: no CI run appeared for $merge_sha."
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # Set to 1 when this run performed the merge itself. A second sweep that
@@ -756,7 +895,7 @@ evaluate_pr() {
   # starts and main-failure-watch sees no run to retry. The CodeQL
   # dispatch stays logged and non-fatal by design, and still runs once
   # for a merge this run performed.
-  dispatch_main_ci
+  dispatch_main_ci "$pr"
   ci_status=$?
   if [ "$MERGE_DONE_BY_US" = "1" ]; then
     dispatch_main_codeql
