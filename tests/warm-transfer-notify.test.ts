@@ -127,8 +127,9 @@ describe("warm_transfer_notify client_state", () => {
   it("round-trips a Clever cue leg (sixth :cue + A-leg segment)", () => {
     // Round 4: the Clever cue claim transfer tags its B leg with kind "cue"
     // and the inbound A-leg id, so the hangup path can end the A-leg when
-    // the leg ends with no human answer.
-    const aLeg = "aaaaaaaa-1111-4222-8333-444444444444";
+    // the leg ends with no human answer. Round 5: the A-leg id is a real
+    // Telnyx call_control_id, which starts with "v3:" and contains ':'.
+    const aLeg = "v3:AbC123xyz";
     const cs = encodeWtClientState({
       businessId: BIZ,
       callerE164: "+16025550101",
@@ -174,14 +175,14 @@ describe("warm_transfer_notify client_state", () => {
       businessId: BIZ,
       callerE164: "+16025550101",
       recipientE164: "+16025550102",
-      aLegCallControlId: "aaaaaaaa-1111-4222-8333-444444444444"
+      aLegCallControlId: "v3:AbC123xyz"
     });
     expect(cs).toBe(`wt:${BIZ}:+16025550101:+16025550102`);
   });
 
   it("returns null for a six-segment state with an unknown kind", () => {
     expect(
-      parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery:aaaaaaaa-1111-4222-8333-444444444444`)
+      parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery:v3:AbC123xyz`)
     ).toBeNull();
   });
 
@@ -222,7 +223,7 @@ describe("wt: machine verdict marker", () => {
 });
 
 describe("cue A-leg hangup target", () => {
-  const aLeg = "aaaaaaaa-1111-4222-8333-444444444444";
+  const aLeg = "v3:AbC123xyz";
   const cue = {
     businessId: BIZ,
     callerE164: "+16025550101",
@@ -249,6 +250,111 @@ describe("cue A-leg hangup target", () => {
     expect(cueALegHangupTarget(noKind, "missed")).toBeNull();
     const { aLegCallControlId: _aLeg, ...noALeg } = cue;
     expect(cueALegHangupTarget(noALeg, "missed")).toBeNull();
+  });
+});
+
+describe("round 5: cue legs with Telnyx v3: call_control_ids", () => {
+  // Brief #15: real Telnyx call_control_ids start with "v3:", so a cue
+  // leg's A-leg id contains ':' and the old split-count parse returned
+  // null for every live cue leg, switching all of round 4 off in
+  // production. Hand-written expected values from the brief.
+  const R5_BIZ = "00000000-0000-0000-0000-000000000001";
+  const A_LEG = "v3:AbC123xyz";
+
+  it("round-trips a cue leg with a v3: A-leg id, plain and base64", () => {
+    const cs = encodeWtClientState({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: A_LEG
+    });
+    expect(cs).toBe(`wt:${R5_BIZ}:+16025550100:+16025550101:cue:${A_LEG}`);
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: A_LEG
+    });
+    // Base64 form, as Telnyx echoes it.
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)).toEqual({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: A_LEG
+    });
+  });
+
+  it("round-trips an A-leg id with two colons", () => {
+    const cs = encodeWtClientState({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: "v3:ab:cd"
+    });
+    expect(cs).toBe(`wt:${R5_BIZ}:+16025550100:+16025550101:cue:v3:ab:cd`);
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: "v3:ab:cd"
+    });
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)).toEqual({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: "v3:ab:cd"
+    });
+  });
+
+  it("end to end through the call-end handlers with v3: ids for both legs", () => {
+    // The B leg is the cue transfer leg; the A leg is the already-answered
+    // inbound leg. The parse is the only step that touches client_state;
+    // the rest of the chain (marker/dedupe keys, hangup target, hangup
+    // decision, delayed-success gate) is exercised here, and the wt-a-leg
+    // dedup claim that makes a redelivered hangup issue no second hangup
+    // is pinned by the source test in
+    // tests/clever-live-transfer-false-success.test.ts.
+    const bLeg = "v3:BbC456def";
+    const cs = encodeWtClientState({
+      businessId: R5_BIZ,
+      callerE164: "+16025550100",
+      recipientE164: "+16025550101",
+      kind: "cue",
+      aLegCallControlId: A_LEG
+    });
+    const wt = parseWtClientState(cs);
+    expect(wt).not.toBeNull();
+    // The B leg's machine marker and dedupe keys carry its v3: id verbatim.
+    expect(wtMachineMarkerKey(bLeg)).toBe("wt-machine:v3:BbC456def");
+    expect(wtMachineDedupeKey(bLeg)).toBe("wt:v3:BbC456def");
+    // A cue leg timeout hangup issues exactly one hangup to the A-leg id.
+    expect(cueALegHangupTarget(wt!, "missed")).toBe(A_LEG);
+    // A human-answered cue leg issues no A-leg hangup.
+    expect(cueALegHangupTarget(wt!, "answered")).toBeNull();
+    // The AMD machine path records missed with no success text: the
+    // machine verdict claims "failed", so the hangup decides missed and
+    // never meters, and the delayed success send stays silent.
+    expect(
+      decideWtHangup({ notifiedOutcome: "failed", hangupCause: "normal_clearing" })
+    ).toEqual({ notifyOutcome: "failed", recordOutcome: "missed", meter: false });
+    expect(shouldSendDelayedSuccess(true)).toBe(false);
+  });
+
+  it("still returns null for bridge and caller_rule legs with an extra segment", () => {
+    expect(
+      parseWtClientState(`wt:${R5_BIZ}:+16025550100:+16025550101:bridge:extra`)
+    ).toBeNull();
+    expect(
+      parseWtClientState(`wt:${R5_BIZ}:+16025550100:+16025550101:caller_rule:extra`)
+    ).toBeNull();
   });
 });
 

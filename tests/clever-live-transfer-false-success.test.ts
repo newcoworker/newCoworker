@@ -366,6 +366,25 @@ describe("round 4: machine verdict survives a missing SMS claim (fix 2)", () => 
   });
 });
 
+describe("round 5: a redelivered cue hangup never hangs the A-leg up twice", () => {
+  it("claims the A-leg hangup first and skips the hangup on a duplicate claim", () => {
+    // The claim admits only the first writer, so a redelivered hangup
+    // webhook cannot hang the A-leg up twice. The hangup call sits inside
+    // the not-already-hung-up branch; any other claim error still hangs
+    // up (the caller must not be stranded on a transient ledger failure).
+    const blk = block(callEnd, "async function handleWarmTransferLifecycle", 9000);
+    const claim = blk.indexOf("wt-a-leg:");
+    expect(claim).toBeGreaterThan(-1);
+    expect(blk).toContain("aLegAlreadyHungUp");
+    expect(blk).toContain('code === "23505"');
+    const hangup = blk.indexOf("telnyxHangupCall(deps.apiKey, aLegTarget)");
+    expect(hangup).toBeGreaterThan(claim);
+    const guard = blk.indexOf("if (!aLegAlreadyHungUp)");
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(hangup);
+  });
+});
+
 describe("round 4: mid-ladder hangup never skips the missed texts (fix 3)", () => {
   function transferBranch(): string {
     const blk = block(callEnd, "async function advanceHandoff", 12000);
