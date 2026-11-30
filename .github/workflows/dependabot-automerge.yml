@@ -45,21 +45,25 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  # check-runs is the Checks API. The legacy commit-status call is the
-  # Statuses API. An explicit permissions block denies every scope not
-  # listed, so without these two reads both calls 403.
-  checks: read
-  statuses: read
-  # gh workflow run needs actions: write to dispatch CodeQL on main after
-  # a merge. Without it the dispatch 403s and no scan ever starts.
-  actions: write
+# Permissions live on the auto-merge job, not here: a job added later must
+# start with no write scopes. An explicit empty block denies everything
+# the job does not grant itself.
+permissions: {}
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      # check-runs is the Checks API. The legacy commit-status call is the
+      # Statuses API. An explicit permissions block denies every scope not
+      # listed, so without these two reads both calls 403.
+      checks: read
+      statuses: read
+      # gh workflow run needs actions: write to dispatch CodeQL on main after
+      # a merge. Without it the dispatch 403s and no scan ever starts.
+      actions: write
     # For status events we can't filter on branch here: the payload's
     # `branches` array is often empty (e.g. commits pushed to an existing
     # branch), so the job runs for every successful status and the script's
