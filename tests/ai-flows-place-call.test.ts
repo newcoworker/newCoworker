@@ -281,6 +281,35 @@ describe("schema: place_ai_call", () => {
     ).toContain("not a roster employee");
   });
 
+  it("accepts reachAssignedAgentFirst only as the literal true", () => {
+    // The flag rings the dialed contact's assigned agent before the authored
+    // ladder; absence IS the off state, and anything but true is a config
+    // bug, not a falsy off.
+    const def = parseAiFlowDefinition(
+      defWith({
+        toVar: "lead_phone",
+        personaTemplate: "Hi",
+        notifyOwner: true,
+        reachTeammate: { refs: [EMP_REF], reachAssignedAgentFirst: true }
+      })
+    );
+    expect(def.steps[1]).toMatchObject({
+      reachTeammate: { reachAssignedAgentFirst: true }
+    });
+    for (const bad of [false, "yes", 1]) {
+      expect(
+        issuesOf(
+          defWith({
+            toVar: "lead_phone",
+            personaTemplate: "Hi",
+            notifyOwner: true,
+            reachTeammate: { refs: [EMP_REF], reachAssignedAgentFirst: bad }
+          })
+        ).join("\n")
+      ).toContain("reachAssignedAgentFirst");
+    }
+  });
+
   it("scope-checks the persona, known-details, and pre-alert templates", () => {
     const issues = issuesOf(
       defWith({
@@ -423,6 +452,26 @@ describe("planStep: place_ai_call", () => {
       reachRotateFirst: 2,
       notifyFirstReachTarget: true
     });
+  });
+
+  it("carries reachAssignedAgentFirst through to the action, and omits it when absent", () => {
+    const plan = planStep(
+      step({
+        reachTeammate: { refs: [EMP_REF], reachAssignedAgentFirst: true }
+      }),
+      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+    );
+    expect(plan.ok && plan.action.kind === "place_ai_call" ? plan.action : null).toMatchObject({
+      reachRefs: [EMP_REF],
+      reachAssignedAgentFirst: true
+    });
+    // Absence IS the off state: the worker rings the authored ladder only.
+    const without = planStep(
+      step({ reachTeammate: { refs: [EMP_REF] } }),
+      { vars: { lead_phone: "+17572390150", lead_name: "Bryan" } }
+    );
+    const action = without.ok && without.action.kind === "place_ai_call" ? without.action : null;
+    expect(action).not.toHaveProperty("reachAssignedAgentFirst");
   });
 
   it("omits both new keys when unset", () => {
