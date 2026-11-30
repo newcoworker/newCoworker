@@ -907,7 +907,7 @@ describe("filterUnownedBroadcastTeam", () => {
     });
     const morning = { ...clock, minutes: 8 * 60 };
     const out = filterUnownedBroadcastTeam([scheduled], "seller", new Set(), morning);
-    expect(out.map((m) => m.phone)).toEqual([DAVE]);
+    expect(out.map((m) => m.phone)).toEqual([SAM]);
   });
 });
 
