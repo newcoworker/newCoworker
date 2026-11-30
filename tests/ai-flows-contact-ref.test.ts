@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import {
+  branchChoiceVar,
+  flattenSteps
+} from "../supabase/functions/_shared/ai_flows/branching";
 import {
   contactRefKey,
+  findActiveContactRefStep,
   matchVoiceFlowByCaller,
   resolveContactRef,
   resolveFromMatchesRefValues,
@@ -11,6 +17,7 @@ import {
 import type {
   AiFlowDefinition,
   ContactRef,
+  FlowStep,
   TriggerCondition
 } from "../supabase/functions/_shared/ai_flows/types";
 
@@ -569,5 +576,170 @@ describe("resolveContactRef timezone", () => {
     });
     const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
     expect(hit).toEqual({ name: "Pat Lee", phone: "+16025550000" });
+  });
+});
+
+// Synthetic contact ids for the fallback-selection fixtures. The zones are
+// hand-written expectations: the Chicago contact lives only in the untaken
+// arm, the New York contact only on the taken path.
+const CHICAGO_CONTACT_ID = "33333333-3333-4333-8333-333333333333";
+const NY_CONTACT_ID = "44444444-4444-4444-8444-444444444444";
+
+/**
+ * A flow whose branch step forks on is_vip. The "vip" arm holds a send_sms
+ * to the Chicago contact; the "std" arm holds the step the caller passes in.
+ * Flat order: greet, br, vip-sms, std-sms, done.
+ */
+function branchFlow(stdArmSms: FlowStep): FlowStep[] {
+  return [
+    { id: "greet", type: "send_sms", to: "+16025550100", body: "hi" },
+    {
+      id: "br",
+      type: "branch",
+      question: "VIP?",
+      branches: [
+        {
+          id: "vip",
+          label: "VIP",
+          condition: { var: "is_vip", equals: "yes" },
+          steps: [
+            {
+              id: "vip-sms",
+              type: "send_sms",
+              toRef: { source: "contact", id: CHICAGO_CONTACT_ID },
+              body: "vip"
+            }
+          ]
+        },
+        {
+          id: "std",
+          label: "Standard",
+          condition: { var: "is_vip", equals: "no" },
+          steps: [stdArmSms]
+        }
+      ],
+      else: []
+    },
+    { id: "done", type: "notify_owner", message: "Done" }
+  ] as unknown as FlowStep[];
+}
+
+describe("findActiveContactRefStep", () => {
+  it("ignores a contact ref in an untaken branch arm", () => {
+    // The run took the "std" arm; the only contact ref sits in the untaken
+    // "vip" arm, so there is no ref on the active path after resume and the
+    // recipient clock must stay unset, not America/Chicago.
+    const flat = flattenSteps(
+      branchFlow({ id: "std-sms", type: "send_sms", to: "+16025550101", body: "std" })
+    );
+    const vars = { [branchChoiceVar("br")]: "std" };
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "br");
+    expect(findActiveContactRefStep(flat, resolvedIndex, vars)).toBeUndefined();
+  });
+
+  it("returns the active-path contact ref, never the untaken arm's", () => {
+    // Same setup, but the taken "std" arm points at the New York contact:
+    // the fallback must return that ref, not the Chicago one in the
+    // untaken arm.
+    const flat = flattenSteps(
+      branchFlow({
+        id: "std-sms",
+        type: "send_sms",
+        toRef: { source: "contact", id: NY_CONTACT_ID },
+        body: "std"
+      })
+    );
+    const vars = { [branchChoiceVar("br")]: "std" };
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "br");
+    expect(findActiveContactRefStep(flat, resolvedIndex, vars)).toEqual({
+      source: "contact",
+      id: NY_CONTACT_ID
+    });
+  });
+
+  it("skips a contact ref before the resume index", () => {
+    // The greeting already sent to the Chicago contact; the run resumes at
+    // the branch step, so that earlier ref cannot name the recipient of the
+    // sends still to come.
+    const steps: FlowStep[] = [
+      {
+        id: "greet",
+        type: "send_sms",
+        toRef: { source: "contact", id: CHICAGO_CONTACT_ID },
+        body: "hi"
+      },
+      { id: "done", type: "notify_owner", message: "Done" }
+    ];
+    const flat = flattenSteps(steps);
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "done");
+    expect(findActiveContactRefStep(flat, resolvedIndex, {})).toBeUndefined();
+  });
+
+  it("returns a trunk contact ref at or after the resume index", () => {
+    const steps: FlowStep[] = [
+      {
+        id: "greet",
+        type: "send_sms",
+        toRef: { source: "contact", id: NY_CONTACT_ID },
+        body: "hi"
+      },
+      { id: "done", type: "notify_owner", message: "Done" }
+    ];
+    const flat = flattenSteps(steps);
+    expect(findActiveContactRefStep(flat, 0, {})).toEqual({
+      source: "contact",
+      id: NY_CONTACT_ID
+    });
+  });
+
+  it("skips employee refs and non-sms steps", () => {
+    const steps: FlowStep[] = [
+      {
+        id: "to-emp",
+        type: "send_sms",
+        toRef: { source: "employee", id: EMP_ID },
+        body: "hi"
+      },
+      {
+        id: "ring",
+        type: "ring_handoff",
+        toRef: { source: "contact", id: NY_CONTACT_ID }
+      }
+    ] as unknown as FlowStep[];
+    const flat = flattenSteps(steps);
+    // The fallback is contact-only and send_sms-only: neither step qualifies.
+    expect(findActiveContactRefStep(flat, 0, {})).toBeUndefined();
+  });
+});
+
+describe("executeRun contact-ref fallback: only the resume-gated lookup remains", () => {
+  // The worker is Deno-side and outside the vitest coverage gate, so these
+  // pins are the CI guard for the structural claim Bugbot reviewed: the
+  // early scan (before resolveResumeIndex, over every flattened step
+  // including untaken arms) is gone, and the only contact-ref timezone
+  // fallback left is the resume-gated one.
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  it("has no contact-ref scan before the resume index is resolved", () => {
+    const flatAt = worker.indexOf("const flat = flattenSteps(def.steps);");
+    const resumeAt = worker.indexOf("const resolvedIndex = resolveResumeIndex(");
+    expect(flatAt).toBeGreaterThan(-1);
+    expect(resumeAt).toBeGreaterThan(flatAt);
+    const before = worker.slice(flatAt, resumeAt);
+    expect(before).not.toContain("resolveContactRef");
+    expect(before).not.toContain("flat.find");
+  });
+
+  it("the only contact-ref timezone fallback runs through findActiveContactRefStep", () => {
+    const resumeAt = worker.indexOf("const resolvedIndex = resolveResumeIndex(");
+    const loopAt = worker.indexOf("let index = resolvedIndex;");
+    expect(resumeAt).toBeGreaterThan(-1);
+    expect(loopAt).toBeGreaterThan(resumeAt);
+    const setup = worker.slice(resumeAt, loopAt);
+    expect(setup).toContain("findActiveContactRefStep(flat, resolvedIndex, scope.vars)");
+    // Exactly one resolveContactRef call in the setup region: the
+    // fallback's own, after the resume index is known.
+    const calls = setup.match(/resolveContactRef\(/g) ?? [];
+    expect(calls).toHaveLength(1);
   });
 });
