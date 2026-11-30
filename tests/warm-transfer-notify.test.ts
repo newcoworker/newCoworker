@@ -3,6 +3,7 @@ import {
   buildMissedTransferMessage,
   buildOwnerMessage,
   buildRecipientMessage,
+  cueALegHangupTarget,
   decideWtHangup,
   encodeWtClientState,
   formatBusinessTime,
@@ -17,7 +18,8 @@ import {
   shouldNotifyOwner,
   shouldSendDelayedSuccess,
   WT_SUCCESS_DELAY_MS,
-  wtMachineDedupeKey
+  wtMachineDedupeKey,
+  wtMachineMarkerKey
 } from "../supabase/functions/_shared/warm_transfer_notify";
 
 const BIZ = "11111111-2222-3333-4444-555555555555";
@@ -122,6 +124,71 @@ describe("warm_transfer_notify client_state", () => {
     });
   });
 
+  it("round-trips a Clever cue leg (sixth :cue + A-leg segment)", () => {
+    // Round 4: the Clever cue claim transfer tags its B leg with kind "cue"
+    // and the inbound A-leg id, so the hangup path can end the A-leg when
+    // the leg ends with no human answer.
+    const aLeg = "aaaaaaaa-1111-4222-8333-444444444444";
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "cue",
+      aLegCallControlId: aLeg
+    });
+    expect(cs).toBe(`wt:${BIZ}:+16025550101:+16025550102:cue:${aLeg}`);
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "cue",
+      aLegCallControlId: aLeg
+    });
+    // Base64 form, as Telnyx echoes it.
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "cue",
+      aLegCallControlId: aLeg
+    });
+  });
+
+  it("parses a cue leg without an A-leg id (five segments)", () => {
+    expect(
+      parseWtClientState(`wt:${BIZ}:+16025550101:+16025550102:cue`)
+    ).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "cue",
+      aLegCallControlId: undefined
+    });
+  });
+
+  it("encodes a kind-less state without the A-leg id", () => {
+    // The A-leg id travels only alongside a kind: a bare fifth segment
+    // would be ambiguous with the kind, so it is not encoded.
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      aLegCallControlId: "aaaaaaaa-1111-4222-8333-444444444444"
+    });
+    expect(cs).toBe(`wt:${BIZ}:+16025550101:+16025550102`);
+  });
+
+  it("returns null for a six-segment state with an unknown kind", () => {
+    expect(
+      parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery:aaaaaaaa-1111-4222-8333-444444444444`)
+    ).toBeNull();
+  });
+
+  it("returns null for a six-segment state with an empty A-leg id", () => {
+    expect(parseWtClientState(`wt:${BIZ}:+1602:+1603:cue:`)).toBeNull();
+  });
+
   it("returns null for an unknown fifth segment", () => {
     expect(parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery`)).toBeNull();
   });
@@ -141,6 +208,47 @@ describe("warm_transfer_notify client_state", () => {
     expect(parseWtClientState("wt::+1602:+1603")).toBeNull();
     // Missing recipient.
     expect(parseWtClientState(`wt:${BIZ}:+1602:`)).toBeNull();
+  });
+});
+
+describe("wt: machine verdict marker", () => {
+  it("keys the marker by the B-leg id, apart from the SMS claim key", () => {
+    // Round 4: the machine verdict is persisted on its own dedup row so
+    // the SMS path's delete-on-send-failure can never remove it. The key
+    // differs from wtMachineDedupeKey's wt:<leg> claim key.
+    expect(wtMachineMarkerKey("b-leg-0001")).toBe("wt-machine:b-leg-0001");
+    expect(wtMachineMarkerKey("b-leg-0001")).not.toBe(wtMachineDedupeKey("b-leg-0001"));
+  });
+});
+
+describe("cue A-leg hangup target", () => {
+  const aLeg = "aaaaaaaa-1111-4222-8333-444444444444";
+  const cue = {
+    businessId: BIZ,
+    callerE164: "+16025550101",
+    recipientE164: "+16025550102",
+    kind: "cue" as const,
+    aLegCallControlId: aLeg
+  };
+
+  it("returns the A-leg id for a cue leg that ended with no human answer", () => {
+    expect(cueALegHangupTarget(cue, "missed")).toBe(aLeg);
+  });
+
+  it("returns null for a human-answered cue leg", () => {
+    expect(cueALegHangupTarget(cue, "answered")).toBeNull();
+  });
+
+  it("returns null for bridge and caller_rule legs", () => {
+    expect(cueALegHangupTarget({ ...cue, kind: "bridge" }, "missed")).toBeNull();
+    expect(cueALegHangupTarget({ ...cue, kind: "caller_rule" }, "missed")).toBeNull();
+  });
+
+  it("returns null for a kind-less leg and for a cue leg with no A-leg id", () => {
+    const { kind: _kind, ...noKind } = cue;
+    expect(cueALegHangupTarget(noKind, "missed")).toBeNull();
+    const { aLegCallControlId: _aLeg, ...noALeg } = cue;
+    expect(cueALegHangupTarget(noALeg, "missed")).toBeNull();
   });
 });
 

@@ -252,25 +252,32 @@ describe("round 3: caller hangs up mid-ladder", () => {
   it("claims the terminal step before texting on a ringing missed_callback ladder", () => {
     // The caller hung up while the ladder was still ringing: the terminal
     // missed text goes out once, and the same claim stops a later step-end
-    // or a redelivery from sending anything more.
+    // or a redelivery from sending anything more. Round 4 moved the text
+    // sending into sendMidLadderMissedTexts (shared with the advance path);
+    // the claim still comes first and the loser bails out.
     const blk = aLegHangupBlock();
     expect(blk).toContain("missed_callback === true");
     expect(blk).toContain('priorStatus === "ringing"');
     const claim = blk.indexOf("claimStep(deps, callControlId,");
     expect(claim, "terminal claim missing from the hangup branch").toBeGreaterThan(-1);
     expect(blk).toContain('{ status: "done" }');
-    const plan = blk.indexOf("planMidLadderMissedTexts");
-    expect(plan, "mid-ladder plan missing from the hangup branch").toBeGreaterThan(-1);
+    const plan = blk.indexOf("sendMidLadderMissedTexts");
+    expect(plan, "mid-ladder send missing from the hangup branch").toBeGreaterThan(-1);
     expect(claim).toBeLessThan(plan);
   });
 
   it("texts the rungs reached so far, plus the owner, with the terminal text", () => {
     // Same body and recipients as a full ring-out, but only for the rungs
     // that actually rang; later rungs never rang, so they get no text.
+    // Round 4 moved the send into sendMidLadderMissedTexts (shared with
+    // the advance path); the helper holds the plan, the message, and the
+    // owner lookup.
     const blk = aLegHangupBlock();
-    expect(blk).toContain("planMidLadderMissedTexts");
-    expect(blk).toContain("buildMissedTransferMessage");
-    expect(blk).toContain("forward_to_e164");
+    expect(blk).toContain("sendMidLadderMissedTexts");
+    const helper = block(callEnd, "async function sendMidLadderMissedTexts", 4000);
+    expect(helper).toContain("planMidLadderMissedTexts");
+    expect(helper).toContain("buildMissedTransferMessage");
+    expect(helper).toContain("forward_to_e164");
   });
 
   it("does not speak to a caller who already hung up", () => {
@@ -280,5 +287,117 @@ describe("round 3: caller hangs up mid-ladder", () => {
     const blk = aLegHangupBlock();
     expect(blk).not.toContain("telnyxSpeak");
     expect(blk).not.toContain("MISSED_CALLBACK_MESSAGE");
+  });
+});
+
+describe("round 4: Clever cue dead air (fix 1)", () => {
+  it("tags the Clever cue leg with kind cue and the A-leg id", () => {
+    // The B-leg hangup can only end the A-leg when the A-leg id travels in
+    // the wt: client_state. The caller-rule leg keeps its own kind and no
+    // A-leg id: it stays up for voicemail and never gets the A-leg hangup.
+    const start = inbound.indexOf("const runBlindTransfer");
+    expect(start).toBeGreaterThan(-1);
+    const blk = inbound.slice(start, start + 4500);
+    expect(blk).toContain('{ kind: "caller_rule" as const }');
+    expect(blk).toContain('{ kind: "cue" as const, aLegCallControlId: callControlId }');
+  });
+
+  it("hangs the A-leg up once when a cue leg ends with no human answer", () => {
+    // The claim admits only the first writer, so a redelivered hangup
+    // webhook cannot hang the A-leg up twice.
+    const blk = block(callEnd, "async function handleWarmTransferLifecycle", 9000);
+    expect(blk).toContain("cueALegHangupTarget(wt, decision.recordOutcome)");
+    expect(blk).toContain("wt-a-leg:");
+    expect(blk).toContain("telnyxHangupCall(deps.apiKey, aLegTarget)");
+  });
+
+  it("never hangs the A-leg up from any other wt: leg", () => {
+    // The A-leg hangup is gated on the cue helper: bridge and caller_rule
+    // legs never produce a target, and a human-answered cue leg returns
+    // null. No other A-leg hangup call lives in the wt: hangup branch.
+    const blk = block(callEnd, "async function handleWarmTransferLifecycle", 9000);
+    const hangups = blk.match(/telnyxHangupCall\(deps\.apiKey, aLegTarget\)/g) ?? [];
+    expect(hangups).toHaveLength(1);
+    expect(blk).not.toContain("telnyxHangupCall(deps.apiKey, wt.aLegCallControlId)");
+  });
+});
+
+describe("round 4: machine verdict survives a missing SMS claim (fix 2)", () => {
+  it("stamps the machine marker before any SMS work in handleWtAmd", () => {
+    // The failure notice's claim is written only when SMS can send, so in
+    // the four no-claim cases the hangup would otherwise read the leg as a
+    // human answer. The marker is its own dedup row, so the SMS path's
+    // delete-on-send-failure can never remove it.
+    const blk = block(callEnd, "async function handleWtAmd");
+    const marker = blk.indexOf("wtMachineMarkerKey(bLegCallControlId)");
+    expect(marker).toBeGreaterThan(-1);
+    const notify = blk.indexOf("sendWarmTransferNotifications");
+    expect(notify).toBeGreaterThan(-1);
+    expect(marker).toBeLessThan(notify);
+    expect(blk).toContain("voice_transfer_notifications");
+  });
+
+  it("leaves the leg alone when the marker stamp fails", () => {
+    // Hanging up without the marker would manufacture the exact false
+    // success this exists to prevent (the handoff path's amd_machine_steps
+    // rule). A duplicate stamp (a redelivered AMD event) proceeds.
+    const blk = block(callEnd, "async function handleWtAmd");
+    expect(blk).toContain("amd_wt_machine_mark_failed");
+    expect(blk).toContain('"23505"');
+  });
+
+  it("reads the marker before deciding the hangup outcome", () => {
+    const blk = block(callEnd, "async function handleWarmTransferLifecycle", 9000);
+    const marker = blk.indexOf("wtMachineMarkerKey(legId)");
+    expect(marker).toBeGreaterThan(-1);
+    const decide = blk.indexOf("decideWtHangup");
+    expect(decide).toBeGreaterThan(-1);
+    expect(marker).toBeLessThan(decide);
+  });
+
+  it("suppresses the delayed success text when the marker is stamped", () => {
+    // A machine verdict inside the delay window stamps the marker even when
+    // the failure SMS could not claim the dedup key; without this check the
+    // delayed send would text success for a machine leg.
+    const blk = block(callEnd, "function scheduleDelayedWtSuccess", 3000);
+    expect(blk).toContain("wtMachineMarkerKey(legId)");
+  });
+});
+
+describe("round 4: mid-ladder hangup never skips the missed texts (fix 3)", () => {
+  function transferBranch(): string {
+    const blk = block(callEnd, "async function advanceHandoff", 12000);
+    const start = blk.indexOf('if (plan.kind === "transfer")');
+    expect(start).toBeGreaterThan(-1);
+    const end = blk.indexOf('if (plan.kind === "ai_takeover"', start);
+    expect(end).toBeGreaterThan(-1);
+    return blk.slice(start, end);
+  }
+
+  it("texts the rungs reached so far when the advance transfer fails", () => {
+    // The B-leg hangup can arrive first, advance, and fail the transfer on
+    // the dead A-leg; the session ends there, so the terminal missed texts
+    // must go out from the advance path, not only from the A-leg hangup.
+    // Only the rungs that actually rang (0..failedStep) are texted; the
+    // rung that could not be dialled never rang.
+    const blk = transferBranch();
+    expect(blk).toContain("sendMidLadderMissedTexts");
+    expect(blk).toContain("currentStep: failedStep");
+  });
+
+  it("sends the advance-failure texts only on a missed_callback ladder", () => {
+    const blk = transferBranch();
+    expect(blk).toContain("ctx.missed_callback === true");
+  });
+
+  it("shares one helper between the advance path and the A-leg hangup", () => {
+    // Both paths use the same dedupe keys, so whichever ends the session
+    // first texts once and the other finds the keys taken.
+    const blk = block(callEnd, "async function sendMidLadderMissedTexts", 4000);
+    expect(blk).toContain("planMidLadderMissedTexts");
+    expect(blk).toContain("buildMissedTransferMessage");
+    expect(blk).toContain("forward_to_e164");
+    const aLeg = callEnd.indexOf("No client_state: the inbound A-leg may be hanging up");
+    expect(callEnd.slice(aLeg, aLeg + 6000)).toContain("sendMidLadderMissedTexts");
   });
 });
