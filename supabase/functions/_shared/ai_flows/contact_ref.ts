@@ -15,6 +15,8 @@
  *     stay dependency-free and unit-testable).
  */
 import type { AiFlowDefinition, ContactRef, FlowStep, TriggerCondition } from "./types.ts";
+import { isOnActivePath } from "./branching.ts";
+import type { FlatStepEntry } from "./branching.ts";
 import { isDialableContactKey } from "../contact_key.ts";
 
 // Minimal structural client type so this module works with the esm.sh
@@ -91,6 +93,34 @@ export async function resolveContactRef(
 /** Stable memo/map key for a ref. */
 export function contactRefKey(ref: Pick<ContactRef, "source" | "id">): string {
   return `${ref.source}:${ref.id}`;
+}
+
+/**
+ * Pick the send_sms step whose saved contact names the recipient of the
+ * sends still to come: the first contact ref at or after the resume index,
+ * on the active branch path. Never an earlier step, and never a step in an
+ * untaken branch arm, which cannot name the recipient of a send that has
+ * not happened yet. Returns the ref, or undefined when no such step exists
+ * (the caller leaves the zone unset and the location, then the business
+ * clock decides). Employee refs are not picked up here: the fallback is
+ * contact-only, a teammate ref never identifies the lead.
+ *
+ * This is the worker's only contact-ref timezone fallback: executeRun calls
+ * it once, after resolveResumeIndex, when no phone key names the contact.
+ */
+export function findActiveContactRefStep(
+  flat: FlatStepEntry[],
+  resolvedIndex: number,
+  vars: Record<string, unknown>
+): ContactRef | undefined {
+  const entry = flat.find(
+    (e, i) =>
+      i >= resolvedIndex &&
+      e.step.type === "send_sms" &&
+      e.step.toRef?.source === "contact" &&
+      isOnActivePath(e.branchPath, vars)
+  );
+  return entry?.step.type === "send_sms" ? entry.step.toRef : undefined;
 }
 
 /**
