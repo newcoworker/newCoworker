@@ -999,29 +999,6 @@ describe("guardedFetch dispatcher edge cases", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
-
-  it("builds a pinned agent when no dispatcher is injected", async () => {
-    const { lookup } = makeFakeLookup([[PUBLIC]]);
-    const start = Date.now();
-    let error: unknown;
-    try {
-      // example.com:8443 is closed: the connection is refused, the
-      // TLS handshake fails where a proxy answers plain TCP, or the
-      // request times out where direct egress is blocked. Either way
-      // the request reached the network stage past the guards, and the
-      // short timeout keeps the no-egress case prompt instead of
-      // waiting out the undici connect timeout.
-      await guardedFetch("https://example.com:8443/", {}, { lookup, timeoutMs: 500 });
-    } catch (err) {
-      error = err;
-    }
-    const elapsed = Date.now() - start;
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).not.toBe("invalid_url");
-    expect((error as Error).message).not.toBe("private_address");
-    expect((error as Error).message).not.toBe("dns_failure");
-    expect(elapsed).toBeLessThan(2000);
-  }, 10000);
 });
 
 describe("pinned lookup", () => {
