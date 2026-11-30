@@ -502,34 +502,49 @@ jobs:
           npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" > /tmp/vercel-deploy-stdout.txt 2> /tmp/vercel-deploy-stderr.txt || RC=$?
           URL=$(tail -1 /tmp/vercel-deploy-stdout.txt)
           echo "Deployed: $URL (exit ${RC:-0})"
+          # Report a failed deploy ($1 names the failure): dump the CLI
+          # output to the summary, then fail the step for production or
+          # warn for preview. It never writes the url output, so the
+          # comment step is skipped instead of posting a bad preview link.
+          report_failed_deploy() {
+            {
+              echo "### Vercel deployment failed"
+              echo "Deploy exit code: ${RC:-0}"
+              echo "$1"
+              echo "CLI stdout:"
+              echo '```'
+              cat /tmp/vercel-deploy-stdout.txt
+              echo '```'
+              echo "CLI stderr:"
+              echo '```'
+              cat /tmp/vercel-deploy-stderr.txt
+              echo '```'
+              echo "Known cause: Vercel blocking the build with \"the commit author doesn't have access to this team\". See https://vercel.com/docs/deployments/troubleshoot-project-collaboration#team-configuration."
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "${{ env.MAIN_DEPLOY }}" = "true" ]; then
+              echo "::error::Vercel production deploy failed; see the step summary for the CLI output."
+              exit 1
+            fi
+            echo "::warning::Vercel preview deploy failed; skipping the preview comment."
+          }
           case "$URL" in
             https://*)
-              # Only a validated https URL is ever posted as the preview
-              # URL: on the failure branch no url output is written, so the
-              # comment step is skipped instead of posting an error line.
-              echo "url=$URL" >> "$GITHUB_OUTPUT"
-              echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
-              echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+              # Success needs BOTH a zero exit and a validated https URL:
+              # a failed build can still print its deployment URL before
+              # erroring, so the exit code must agree with the last line.
+              if [ "${RC:-0}" -ne 0 ]; then
+                report_failed_deploy "The deploy failed after printing a URL."
+              else
+                # Only a validated https URL is ever posted as the preview
+                # URL: on the failure branch no url output is written, so the
+                # comment step is skipped instead of posting an error line.
+                echo "url=$URL" >> "$GITHUB_OUTPUT"
+                echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
+                echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+              fi
               ;;
             *)
-              {
-                echo "### Vercel deployment failed"
-                echo "Deploy exit code: ${RC:-0}"
-                echo "The deploy produced no URL. CLI stdout:"
-                echo '```'
-                cat /tmp/vercel-deploy-stdout.txt
-                echo '```'
-                echo "CLI stderr:"
-                echo '```'
-                cat /tmp/vercel-deploy-stderr.txt
-                echo '```'
-                echo "Known cause: Vercel blocking the build with \"the commit author doesn't have access to this team\". See https://vercel.com/docs/deployments/troubleshoot-project-collaboration#team-configuration."
-              } >> "$GITHUB_STEP_SUMMARY"
-              if [ "${{ env.MAIN_DEPLOY }}" = "true" ]; then
-                echo "::error::Vercel production deploy produced no URL; see the step summary for the CLI output."
-                exit 1
-              fi
-              echo "::warning::Vercel preview deploy produced no URL; skipping the preview comment."
+              report_failed_deploy "The deploy produced no URL."
               ;;
           esac
 
