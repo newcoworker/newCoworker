@@ -19,6 +19,7 @@ import {
   WHATSAPP_MAX_TEXT_LENGTH,
   exchangeEmbeddedSignupCode,
   fetchWhatsAppTemplateStatuses,
+  graphPathId,
   registerWhatsAppTemplates,
   WHATSAPP_STOCK_TEMPLATES,
   WHATSAPP_TEMPLATE_LANGUAGE_ES,
@@ -322,7 +323,7 @@ describe("listManagedPages", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, {
         data: [
-          { id: "p1", name: "Page One", access_token: "pt1" },
+          { id: "1202310049632520", name: "Page One", access_token: "pt1" },
           { id: "p2", access_token: "pt2" },
           { id: "p3", name: "No Token" },
           { name: "No Id", access_token: "x" },
@@ -332,7 +333,7 @@ describe("listManagedPages", () => {
     );
     const pages = await listManagedPages("user-tok");
     expect(pages).toEqual([
-      { id: "p1", name: "Page One", accessToken: "pt1" },
+      { id: "1202310049632520", name: "Page One", accessToken: "pt1" },
       { id: "p2", name: "p2", accessToken: "pt2" }
     ]);
   });
@@ -346,11 +347,11 @@ describe("listManagedPages", () => {
 describe("subscribePageToLeadgen", () => {
   it("POSTs the full subscribed field set and requires success:true", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    await subscribePageToLeadgen("p1", "page-tok");
+    await subscribePageToLeadgen("1202310049632520", "page-tok");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("POST");
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/p1/subscribed_apps");
+    expect(parsed.pathname).toBe("/v25.0/1202310049632520/subscribed_apps");
     // Asserted against the CONSTANT, not a literal: a field added to
     // META_PAGE_SUBSCRIBED_FIELDS but not actually sent would otherwise pass
     // here while Meta silently kept delivering the old set.
@@ -362,7 +363,7 @@ describe("subscribePageToLeadgen", () => {
     expect(META_PAGE_SUBSCRIBED_FIELDS).toContain("feed");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: false }));
-    await expect(subscribePageToLeadgen("p1", "page-tok")).rejects.toThrow(
+    await expect(subscribePageToLeadgen("1202310049632520", "page-tok")).rejects.toThrow(
       /not confirmed/
     );
   });
@@ -370,18 +371,18 @@ describe("subscribePageToLeadgen", () => {
 
 describe("Instagram content publishing", () => {
   it("creates a media container and returns its id", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "container-1" }));
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "17841400000000001" }));
     const id = await createInstagramMediaContainer(
-      "ig-1",
+      "17841400000000000",
       "page-tok",
       "https://cdn.test/photo.jpg",
       "Spring special!"
     );
-    expect(id).toBe("container-1");
+    expect(id).toBe("17841400000000001");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("POST");
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/ig-1/media");
+    expect(parsed.pathname).toBe("/v25.0/17841400000000000/media");
     expect(parsed.searchParams.get("image_url")).toBe("https://cdn.test/photo.jpg");
     expect(parsed.searchParams.get("caption")).toBe("Spring special!");
     expect(parsed.searchParams.get("access_token")).toBe("page-tok");
@@ -390,86 +391,86 @@ describe("Instagram content publishing", () => {
   it("rejects a container response without an id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
     await expect(
-      createInstagramMediaContainer("ig-1", "page-tok", "https://x.test/a.jpg", "")
+      createInstagramMediaContainer("17841400000000000", "page-tok", "https://x.test/a.jpg", "")
     ).rejects.toThrow(/no id/);
   });
 
   it("publishes a container and returns the media id", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "media-9" }));
-    const id = await publishInstagramMedia("ig-1", "page-tok", "container-1");
-    expect(id).toBe("media-9");
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "17900000000000000" }));
+    const id = await publishInstagramMedia("17841400000000000", "page-tok", "17841400000000001");
+    expect(id).toBe("17900000000000000");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("POST");
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/ig-1/media_publish");
-    expect(parsed.searchParams.get("creation_id")).toBe("container-1");
+    expect(parsed.pathname).toBe("/v25.0/17841400000000000/media_publish");
+    expect(parsed.searchParams.get("creation_id")).toBe("17841400000000001");
   });
 
   it("rejects a publish response without an id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "" }));
-    await expect(publishInstagramMedia("ig-1", "page-tok", "c1")).rejects.toThrow(/no id/);
+    await expect(publishInstagramMedia("17841400000000000", "page-tok", "17841400000000002")).rejects.toThrow(/no id/);
   });
 
   it("reads a container's status_code, tolerating absent values", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { status_code: "PUBLISHED" }));
-    expect(await getInstagramContainerStatus("c1", "page-tok")).toBe("PUBLISHED");
+    expect(await getInstagramContainerStatus("17841400000000002", "page-tok")).toBe("PUBLISHED");
     const [url] = fetchMock.mock.calls[0] as [string];
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/c1");
+    expect(parsed.pathname).toBe("/v25.0/17841400000000002");
     expect(parsed.searchParams.get("fields")).toBe("status_code");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await getInstagramContainerStatus("c1", "page-tok")).toBe("");
+    expect(await getInstagramContainerStatus("17841400000000002", "page-tok")).toBe("");
   });
 
   it("reads a published media's permalink", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, { permalink: "https://www.instagram.com/p/ABC/" })
     );
-    expect(await getInstagramMediaPermalink("media-9", "page-tok")).toBe(
+    expect(await getInstagramMediaPermalink("17900000000000000", "page-tok")).toBe(
       "https://www.instagram.com/p/ABC/"
     );
     const [url] = fetchMock.mock.calls[0] as [string];
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/media-9");
+    expect(parsed.pathname).toBe("/v25.0/17900000000000000");
     expect(parsed.searchParams.get("fields")).toBe("permalink");
   });
 
   it("permalink lookups return null on absent, malformed, or failing responses", async () => {
     // Absent field.
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await getInstagramMediaPermalink("media-9", "page-tok")).toBeNull();
+    expect(await getInstagramMediaPermalink("17900000000000000", "page-tok")).toBeNull();
     // Not an https URL.
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { permalink: "javascript:alert(1)" }));
-    expect(await getInstagramMediaPermalink("media-9", "page-tok")).toBeNull();
+    expect(await getInstagramMediaPermalink("17900000000000000", "page-tok")).toBeNull();
     // Graph error, swallowed, never thrown past a successful publish.
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "boom" } }));
-    expect(await getInstagramMediaPermalink("media-9", "page-tok")).toBeNull();
+    expect(await getInstagramMediaPermalink("17900000000000000", "page-tok")).toBeNull();
   });
 });
 
 describe("unsubscribePage", () => {
   it("DELETEs the subscription and swallows failures", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    await unsubscribePage("p1", "page-tok");
+    await unsubscribePage("1202310049632520", "page-tok");
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("DELETE");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: "boom" }));
-    await expect(unsubscribePage("p1", "page-tok")).resolves.toBeUndefined();
+    await expect(unsubscribePage("1202310049632520", "page-tok")).resolves.toBeUndefined();
   });
 });
 
 describe("sendMessengerMessage", () => {
   it("POSTs the Send API payload and returns the message id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { message_id: "mid-1" }));
-    const result = await sendMessengerMessage("p1", "page-tok", "psid-1", "Hello!");
+    const result = await sendMessengerMessage("1202310049632520", "page-tok", "1234567890123456", "Hello!");
     expect(result).toEqual({ messageId: "mid-1" });
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("POST");
     const parsed = new URL(url);
-    expect(parsed.pathname).toBe("/v25.0/p1/messages");
-    expect(parsed.searchParams.get("recipient")).toBe('{"id":"psid-1"}');
+    expect(parsed.pathname).toBe("/v25.0/1202310049632520/messages");
+    expect(parsed.searchParams.get("recipient")).toBe('{"id":"1234567890123456"}');
     expect(parsed.searchParams.get("messaging_type")).toBe("RESPONSE");
     expect(JSON.parse(parsed.searchParams.get("message") ?? "{}")).toEqual({
       text: "Hello!"
@@ -479,7 +480,7 @@ describe("sendMessengerMessage", () => {
   it("truncates over-limit text and tolerates a missing message id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
     const long = "x".repeat(MESSENGER_MAX_TEXT_LENGTH + 50);
-    const result = await sendMessengerMessage("p1", "page-tok", "psid-1", long);
+    const result = await sendMessengerMessage("1202310049632520", "page-tok", "1234567890123456", long);
     expect(result).toEqual({ messageId: null });
     const [url] = fetchMock.mock.calls[0] as [string];
     const message = JSON.parse(
@@ -495,14 +496,14 @@ describe("getMessengerProfile", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, { first_name: "Jane", last_name: "Doe" })
     );
-    expect(await getMessengerProfile("tok", "psid-1", "messenger")).toEqual({
+    expect(await getMessengerProfile("tok", "1234567890123456", "messenger")).toEqual({
       name: "Jane Doe"
     });
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(new URL(url).searchParams.get("fields")).toBe("first_name,last_name");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { username: "janedoe" }));
-    expect(await getMessengerProfile("tok", "igsid-1", "instagram")).toEqual({
+    expect(await getMessengerProfile("tok", "1234567890123457", "instagram")).toEqual({
       name: "janedoe"
     });
     const [url2] = fetchMock.mock.calls[1] as [string];
@@ -511,25 +512,25 @@ describe("getMessengerProfile", () => {
 
   it("prefers a full name field and swallows lookup failures", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { name: "Jane D", username: "jd" }));
-    expect(await getMessengerProfile("tok", "igsid-1", "instagram")).toEqual({
+    expect(await getMessengerProfile("tok", "1234567890123457", "instagram")).toEqual({
       name: "Jane D"
     });
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await getMessengerProfile("tok", "psid-1", "messenger")).toEqual({ name: null });
+    expect(await getMessengerProfile("tok", "1234567890123456", "messenger")).toEqual({ name: null });
 
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: "nope" }));
-    expect(await getMessengerProfile("tok", "psid-1", "messenger")).toEqual({ name: null });
+    expect(await getMessengerProfile("tok", "1234567890123456", "messenger")).toEqual({ name: null });
   });
 });
 
 describe("getLinkedInstagramAccount", () => {
   it("returns the linked IG account, null username tolerated", async () => {
     fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { instagram_business_account: { id: "ig-1", username: "biz" } })
+      jsonResponse(200, { instagram_business_account: { id: "17841400000000000", username: "biz" } })
     );
-    expect(await getLinkedInstagramAccount("tok", "p1")).toEqual({
-      id: "ig-1",
+    expect(await getLinkedInstagramAccount("tok", "1202310049632520")).toEqual({
+      id: "17841400000000000",
       username: "biz"
     });
     const [url] = fetchMock.mock.calls[0] as [string];
@@ -540,7 +541,7 @@ describe("getLinkedInstagramAccount", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, { instagram_business_account: { id: "ig-2" } })
     );
-    expect(await getLinkedInstagramAccount("tok", "p1")).toEqual({
+    expect(await getLinkedInstagramAccount("tok", "1202310049632520")).toEqual({
       id: "ig-2",
       username: null
     });
@@ -548,25 +549,25 @@ describe("getLinkedInstagramAccount", () => {
 
   it("returns null when no account is linked or the lookup fails", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await getLinkedInstagramAccount("tok", "p1")).toBeNull();
+    expect(await getLinkedInstagramAccount("tok", "1202310049632520")).toBeNull();
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, { instagram_business_account: { username: "no-id" } })
     );
-    expect(await getLinkedInstagramAccount("tok", "p1")).toBeNull();
+    expect(await getLinkedInstagramAccount("tok", "1202310049632520")).toBeNull();
 
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: "boom" }));
-    expect(await getLinkedInstagramAccount("tok", "p1")).toBeNull();
+    expect(await getLinkedInstagramAccount("tok", "1202310049632520")).toBeNull();
   });
 });
 
 describe("sendWhatsAppMessage", () => {
   it("POSTs the Cloud API JSON body with a bearer token and returns the wamid", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { messages: [{ id: "wamid-1" }] }));
-    const result = await sendWhatsAppMessage("pn-9", "biz-tok", "15551234567", "Hello!");
+    const result = await sendWhatsAppMessage("1267081729812869", "biz-tok", "15551234567", "Hello!");
     expect(result).toEqual({ messageId: "wamid-1" });
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(new URL(url).pathname).toBe("/v25.0/pn-9/messages");
+    expect(new URL(url).pathname).toBe("/v25.0/1267081729812869/messages");
     expect(init.method).toBe("POST");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer biz-tok");
     expect(JSON.parse(init.body as string)).toEqual({
@@ -581,7 +582,7 @@ describe("sendWhatsAppMessage", () => {
   it("truncates over-limit text and tolerates a missing message id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
     const long = "x".repeat(WHATSAPP_MAX_TEXT_LENGTH + 50);
-    const result = await sendWhatsAppMessage("pn-9", "biz-tok", "15551234567", long);
+    const result = await sendWhatsAppMessage("1267081729812869", "biz-tok", "15551234567", long);
     expect(result).toEqual({ messageId: null });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string) as { text: { body: string } };
@@ -593,7 +594,7 @@ describe("sendWhatsAppMessage", () => {
 describe("sendWhatsAppTemplate", () => {
   it("POSTs the template payload with sanitized positional params", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { messages: [{ id: "wamid-t" }] }));
-    const result = await sendWhatsAppTemplate("pn-9", "biz-tok", "15551234567", {
+    const result = await sendWhatsAppTemplate("1267081729812869", "biz-tok", "15551234567", {
       name: "nc_owner_alert",
       language: "en_US",
       bodyParams: ["Acme", "line one\nline two  spaced"]
@@ -620,7 +621,7 @@ describe("sendWhatsAppTemplate", () => {
     // Missing message id tolerated.
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { messages: [] }));
     expect(
-      await sendWhatsAppTemplate("pn-9", "biz-tok", "1", {
+      await sendWhatsAppTemplate("1267081729812869", "biz-tok", "1", {
         name: "n",
         language: "en_US",
         bodyParams: []
@@ -646,23 +647,23 @@ describe("exchangeEmbeddedSignupCode", () => {
 describe("WABA subscription", () => {
   it("subscribeWabaToApp requires success:true", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    await subscribeWabaToApp("waba-9", "biz-tok");
+    await subscribeWabaToApp("1267081729812870", "biz-tok");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(new URL(url).pathname).toBe("/v25.0/waba-9/subscribed_apps");
+    expect(new URL(url).pathname).toBe("/v25.0/1267081729812870/subscribed_apps");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer biz-tok");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: false }));
-    await expect(subscribeWabaToApp("waba-9", "biz-tok")).rejects.toThrow(/not confirmed/);
+    await expect(subscribeWabaToApp("1267081729812870", "biz-tok")).rejects.toThrow(/not confirmed/);
   });
 
   it("unsubscribeWabaFromApp swallows failures", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    await unsubscribeWabaFromApp("waba-9", "biz-tok");
+    await unsubscribeWabaFromApp("1267081729812870", "biz-tok");
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("DELETE");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: "boom" }));
-    await expect(unsubscribeWabaFromApp("waba-9", "biz-tok")).resolves.toBeUndefined();
+    await expect(unsubscribeWabaFromApp("1267081729812870", "biz-tok")).resolves.toBeUndefined();
   });
 });
 
@@ -690,10 +691,10 @@ describe("WhatsApp phone registration", () => {
 
   it("registerWhatsAppPhoneNumber POSTs the register payload and requires success:true", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    await registerWhatsAppPhoneNumber("phone-9", "biz-tok", "123456");
+    await registerWhatsAppPhoneNumber("1267081729812869", "biz-tok", "123456");
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(init.method).toBe("POST");
-    expect(new URL(url).pathname).toBe("/v25.0/phone-9/register");
+    expect(new URL(url).pathname).toBe("/v25.0/1267081729812869/register");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer biz-tok");
     expect(JSON.parse(init.body as string)).toEqual({
       messaging_product: "whatsapp",
@@ -701,7 +702,7 @@ describe("WhatsApp phone registration", () => {
     });
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: false }));
-    await expect(registerWhatsAppPhoneNumber("phone-9", "biz-tok", "123456")).rejects.toThrow(
+    await expect(registerWhatsAppPhoneNumber("1267081729812869", "biz-tok", "123456")).rejects.toThrow(
       /not confirmed/
     );
   });
@@ -714,7 +715,7 @@ describe("registerWhatsAppTemplates", () => {
       .mockResolvedValueOnce(jsonResponse(200, { status: "PENDING" }))
       .mockResolvedValueOnce(jsonResponse(200, {}))
       .mockResolvedValueOnce(jsonResponse(200, {}));
-    const results = await registerWhatsAppTemplates("waba-9", "biz-tok");
+    const results = await registerWhatsAppTemplates("1267081729812870", "biz-tok");
     expect(results).toEqual([
       { name: "nc_owner_alert", language: "en_US", status: "PENDING" },
       { name: "nc_owner_alert", language: "es", status: "PENDING" },
@@ -742,7 +743,7 @@ describe("registerWhatsAppTemplates", () => {
       .mockResolvedValueOnce(jsonResponse(400, { error: "name already exists" }))
       .mockResolvedValueOnce(jsonResponse(500, { error: "boom" }))
       .mockResolvedValueOnce(jsonResponse(500, { error: "boom" }));
-    const results = await registerWhatsAppTemplates("waba-9", "biz-tok");
+    const results = await registerWhatsAppTemplates("1267081729812870", "biz-tok");
     expect(results.map((r) => r.status)).toEqual(["FAILED", "FAILED", "FAILED", "FAILED"]);
   });
 
@@ -755,7 +756,7 @@ describe("registerWhatsAppTemplates", () => {
       .mockResolvedValueOnce(jsonResponse(400, { error: "unsupported language" }))
       .mockResolvedValueOnce(jsonResponse(200, { status: "PENDING" }))
       .mockResolvedValueOnce(jsonResponse(200, { status: "PENDING" }));
-    const results = await registerWhatsAppTemplates("waba-10", "biz-tok");
+    const results = await registerWhatsAppTemplates("1267081729812871", "biz-tok");
     const failed = results.find((r) => r.status === "FAILED");
     expect(failed?.error).toBeTruthy();
     expect(failed?.error?.length).toBeLessThanOrEqual(300);
@@ -888,13 +889,13 @@ describe("fetchWhatsAppTemplateStatuses", () => {
         ]
       })
     );
-    expect(await fetchWhatsAppTemplateStatuses("waba-9", "biz-tok")).toEqual([
+    expect(await fetchWhatsAppTemplateStatuses("1267081729812870", "biz-tok")).toEqual([
       { name: "nc_owner_alert", language: "en_US", status: "APPROVED" },
       { name: "nc_contact_followup", language: "en_US", status: "PENDING" }
     ]);
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await fetchWhatsAppTemplateStatuses("waba-9", "biz-tok")).toEqual([]);
+    expect(await fetchWhatsAppTemplateStatuses("1267081729812870", "biz-tok")).toEqual([]);
   });
 });
 
@@ -922,7 +923,7 @@ describe("fetchLead", () => {
   it("returns the typed lead with flattened fields", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, {
-        id: "lead-1",
+        id: "1234567890123456",
         created_time: "2026-07-14T00:00:00+0000",
         form_id: "form-1",
         ad_id: "ad-1",
@@ -930,13 +931,13 @@ describe("fetchLead", () => {
         platform: "ig"
       })
     );
-    const lead = await fetchLead("lead-1", "page-tok");
+    const lead = await fetchLead("1234567890123456", "page-tok");
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(new URL(url).searchParams.get("fields")).toBe(
       "id,created_time,field_data,form_id,ad_id,platform"
     );
     expect(lead).toEqual({
-      id: "lead-1",
+      id: "1234567890123456",
       createdTime: "2026-07-14T00:00:00+0000",
       formId: "form-1",
       adId: "ad-1",
@@ -947,9 +948,9 @@ describe("fetchLead", () => {
 
   it("falls back to the requested id and nulls for missing fields", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    const lead = await fetchLead("lead-2", "page-tok");
+    const lead = await fetchLead("1234567890123457", "page-tok");
     expect(lead).toEqual({
-      id: "lead-2",
+      id: "1234567890123457",
       createdTime: null,
       formId: null,
       adId: null,
@@ -959,10 +960,10 @@ describe("fetchLead", () => {
   });
 
   it("drops a blank or non-string platform", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "lead-3", platform: "" }));
-    expect((await fetchLead("lead-3", "page-tok")).platform).toBeNull();
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "lead-4", platform: 2 }));
-    expect((await fetchLead("lead-4", "page-tok")).platform).toBeNull();
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "1234567890123458", platform: "" }));
+    expect((await fetchLead("1234567890123458", "page-tok")).platform).toBeNull();
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "1234567890123459", platform: 2 }));
+    expect((await fetchLead("1234567890123459", "page-tok")).platform).toBeNull();
   });
 });
 
@@ -983,15 +984,15 @@ describe("verifyMetaWebhookSignature", () => {
 
 describe("getInstagramMediaState", () => {
   it("reports a live media as existing", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "media-9" }));
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("exists");
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "17900000000000000" }));
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("exists");
   });
 
   it("reports missing ONLY on Meta's unknown-object code", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(400, { error: { message: "Unsupported get request.", code: 100 } })
     );
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("missing");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("missing");
   });
 
   it("reports unknown for a bad token, a 5xx, and a timeout", async () => {
@@ -1001,34 +1002,34 @@ describe("getInstagramMediaState", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(400, { error: { message: "Session expired", code: 190 } })
     );
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("unknown");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("unknown");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "oops" } }));
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("unknown");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("unknown");
 
     const abort = new Error("aborted");
     abort.name = "AbortError";
     fetchMock.mockRejectedValueOnce(abort);
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("unknown");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("unknown");
   });
 
   it("reports unknown when a 200 comes back without a usable id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("unknown");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("unknown");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "" }));
-    await expect(getInstagramMediaState("media-9", "page-tok")).resolves.toBe("unknown");
+    await expect(getInstagramMediaState("17900000000000000", "page-tok")).resolves.toBe("unknown");
   });
 });
 
 describe("Instagram comment replies", () => {
   it("posts a public reply on the comment's own replies edge", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "reply-1" }));
-    const res = await replyToInstagramComment("comment-9", "page-tok", "Thanks!");
+    const res = await replyToInstagramComment("17841400000000000_12345678901234567", "page-tok", "Thanks!");
     expect(res).toEqual({ commentId: "reply-1" });
 
     const url = new URL(fetchMock.mock.calls[0][0] as string);
-    expect(url.pathname.endsWith("/comment-9/replies")).toBe(true);
+    expect(url.pathname.endsWith("/17841400000000000_12345678901234567/replies")).toBe(true);
     expect(url.searchParams.get("message")).toBe("Thanks!");
     expect(url.searchParams.get("access_token")).toBe("page-tok");
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe("POST");
@@ -1037,24 +1038,24 @@ describe("Instagram comment replies", () => {
   it("posts a FACEBOOK public reply on the /comments edge", async () => {
     // Same idea, different noun: Instagram is /{comment_id}/replies.
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "fb-reply-1" }));
-    const res = await replyToFacebookComment("fb-c-9", "page-tok", "Thanks!");
+    const res = await replyToFacebookComment("17841400000000000_12345678901234568", "page-tok", "Thanks!");
     expect(res).toEqual({ commentId: "fb-reply-1" });
 
     const url = new URL(fetchMock.mock.calls[0][0] as string);
-    expect(url.pathname.endsWith("/fb-c-9/comments")).toBe(true);
+    expect(url.pathname.endsWith("/17841400000000000_12345678901234568/comments")).toBe(true);
     expect(url.searchParams.get("message")).toBe("Thanks!");
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe("POST");
   });
 
   it("trims a Facebook reply and tolerates a missing id", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "x" }));
-    await replyToFacebookComment("c", "t", "z".repeat(INSTAGRAM_COMMENT_MAX_LENGTH + 10));
+    await replyToFacebookComment("17841400000000000_12345678901234567", "t", "z".repeat(INSTAGRAM_COMMENT_MAX_LENGTH + 10));
     const msg = new URL(fetchMock.mock.calls[0][0] as string).searchParams.get("message") ?? "";
     expect(msg.length).toBe(INSTAGRAM_COMMENT_MAX_LENGTH);
     expect(msg.endsWith("…")).toBe(true);
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await replyToFacebookComment("c", "t", "hi")).toEqual({ commentId: null });
+    expect(await replyToFacebookComment("17841400000000000_12345678901234567", "t", "hi")).toEqual({ commentId: null });
   });
 
   it("addresses a private reply by comment_id on the PAGE node", async () => {
@@ -1062,26 +1063,26 @@ describe("Instagram comment replies", () => {
     // docs is the Instagram Login variant and would 400 here. What makes this
     // a private reply rather than an ordinary DM is recipient.comment_id.
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { message_id: "m-1" }));
-    const res = await sendInstagramPrivateReply("page-7", "page-tok", "comment-9", "Hi there");
+    const res = await sendInstagramPrivateReply("1202310049632520", "page-tok", "17841400000000000_12345678901234567", "Hi there");
     expect(res).toEqual({ messageId: "m-1" });
 
     const url = new URL(fetchMock.mock.calls[0][0] as string);
-    expect(url.pathname.endsWith("/page-7/messages")).toBe(true);
+    expect(url.pathname.endsWith("/1202310049632520/messages")).toBe(true);
     expect(JSON.parse(url.searchParams.get("recipient") ?? "{}")).toEqual({
-      comment_id: "comment-9"
+      comment_id: "17841400000000000_12345678901234567"
     });
     expect(JSON.parse(url.searchParams.get("message") ?? "{}")).toEqual({ text: "Hi there" });
   });
 
   it("trims to each surface's ceiling rather than letting Meta reject the call", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "reply-1" }));
-    await replyToInstagramComment("c", "t", "x".repeat(INSTAGRAM_COMMENT_MAX_LENGTH + 50));
+    await replyToInstagramComment("17841400000000000_12345678901234567", "t", "x".repeat(INSTAGRAM_COMMENT_MAX_LENGTH + 50));
     const comment = new URL(fetchMock.mock.calls[0][0] as string).searchParams.get("message") ?? "";
     expect(comment.length).toBe(INSTAGRAM_COMMENT_MAX_LENGTH);
     expect(comment.endsWith("…")).toBe(true);
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { message_id: "m-1" }));
-    await sendInstagramPrivateReply("p", "t", "c", "y".repeat(MESSENGER_MAX_TEXT_LENGTH + 50));
+    await sendInstagramPrivateReply("1202310049632520", "t", "17841400000000000_12345678901234567", "y".repeat(MESSENGER_MAX_TEXT_LENGTH + 50));
     const dm = JSON.parse(
       new URL(fetchMock.mock.calls[1][0] as string).searchParams.get("message") ?? "{}"
     ) as { text: string };
@@ -1091,16 +1092,16 @@ describe("Instagram comment replies", () => {
 
   it("returns a null id when Meta answers without one", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await replyToInstagramComment("c", "t", "hi")).toEqual({ commentId: null });
+    expect(await replyToInstagramComment("17841400000000000_12345678901234567", "t", "hi")).toEqual({ commentId: null });
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
-    expect(await sendInstagramPrivateReply("p", "t", "c", "hi")).toEqual({ messageId: null });
+    expect(await sendInstagramPrivateReply("1202310049632520", "t", "17841400000000000_12345678901234567", "hi")).toEqual({ messageId: null });
   });
 
   it("propagates Meta's refusal, codes intact, for the caller to classify", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(400, { error: { message: "outside window", code: 10, error_subcode: 2534022 } })
     );
-    const err = await sendInstagramPrivateReply("p", "t", "c", "hi").catch(
+    const err = await sendInstagramPrivateReply("1202310049632520", "t", "17841400000000000_12345678901234567", "hi").catch(
       (e) => e as MetaApiError
     );
     expect(err).toBeInstanceOf(MetaApiError);
@@ -1181,12 +1182,12 @@ describe("publishFacebookPagePhoto", () => {
 
   it("falls back to the photo id when post_id is missing or blank", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "ph-2" }));
-    await expect(publishFacebookPagePhoto("p", "t", "https://cdn.example/a.png", "c")).resolves.toEqual({
+    await expect(publishFacebookPagePhoto("1202310049632520", "t", "https://cdn.example/a.png", "c")).resolves.toEqual({
       photoId: "ph-2",
       postId: "ph-2"
     });
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "ph-3", post_id: "" }));
-    await expect(publishFacebookPagePhoto("p", "t", "https://cdn.example/a.png", "c")).resolves.toEqual({
+    await expect(publishFacebookPagePhoto("1202310049632520", "t", "https://cdn.example/a.png", "c")).resolves.toEqual({
       photoId: "ph-3",
       postId: "ph-3"
     });
@@ -1195,10 +1196,37 @@ describe("publishFacebookPagePhoto", () => {
   it("throws when the photo id is missing", async () => {
     for (const body of [{ id: "" }, { id: 1 }, {}, null]) {
       fetchMock.mockResolvedValueOnce(jsonResponse(200, body));
-      await expect(publishFacebookPagePhoto("p", "t", "https://cdn.example/a.png", "c")).rejects.toThrow(
+      await expect(publishFacebookPagePhoto("1202310049632520", "t", "https://cdn.example/a.png", "c")).rejects.toThrow(
         /no id/
       );
     }
+  });
+});
+
+describe("graphPathId", () => {
+  it("passes real-shaped Graph ids through unchanged", () => {
+    expect(graphPathId("17841400000000000")).toBe("17841400000000000");
+    expect(graphPathId("123_456")).toBe("123_456");
+  });
+
+  it("rejects path traversal, separators, queries and empty ids", () => {
+    for (const bad of ["../me", "1/2", "1?x=1", "", "me/accounts", "123..456", "_123", "123_"]) {
+      expect(() => graphPathId(bad)).toThrow(MetaApiError);
+    }
+  });
+
+  it("rejects a traversal comment id before any fetch happens", async () => {
+    await expect(
+      replyToInstagramComment("../me/accounts", "page-tok", "hi")
+    ).rejects.toBeInstanceOf(MetaApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a traversal phone number id before any fetch happens", async () => {
+    await expect(
+      sendWhatsAppMessage("../me/accounts", "biz-tok", "15551234567", "hi")
+    ).rejects.toBeInstanceOf(MetaApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
