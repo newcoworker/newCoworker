@@ -1,0 +1,29 @@
+# Data-flow models for the shared outbound URL guard
+# (supabase/functions/_shared/net/outbound_url.ts and
+# src/lib/net/outbound-fetch.ts, added in this PR).
+#
+# These tell CodeQL that a URL that has passed parsePublicUrl, or that
+# guardedFetch validates itself before fetching, is safe for the
+# request-forgery (SSRF) query, and that a hostname which
+# isBlockedAddress / isBlockedHostname has rejected is safe past that
+# check. JavaScript model packs are still preview, so the PR's CodeQL
+# run may or may not honor this pack; see the PR body.
+extensions:
+  - addsTo:
+      pack: codeql/javascript-all
+      extensible: barrierModel
+    data:
+      # The URL parsePublicUrl returns has been validated: https only,
+      # no userinfo, no blocked hostname, no bare IP host.
+      - ["file:supabase/functions/_shared/net/outbound_url.ts", "Member[parsePublicUrl].ReturnValue", "request-forgery"]
+      # guardedFetch validates its URL argument itself (parse, resolve
+      # once, vet every answer, pin the connection) before fetching it.
+      - ["file:src/lib/net/outbound-fetch.ts", "Member[guardedFetch].Argument[0]", "request-forgery"]
+  - addsTo:
+      pack: codeql/javascript-all
+      extensible: barrierGuardModel
+    data:
+      # After `isBlockedAddress(x)` returns false, x is safe to connect to.
+      - ["file:supabase/functions/_shared/net/outbound_url.ts", "Member[isBlockedAddress].Argument[0]", "false", "request-forgery"]
+      # After `isBlockedHostname(h)` returns false, h is safe to fetch.
+      - ["file:supabase/functions/_shared/net/outbound_url.ts", "Member[isBlockedHostname].Argument[0]", "false", "request-forgery"]

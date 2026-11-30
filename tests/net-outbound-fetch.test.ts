@@ -427,17 +427,407 @@ describe("guardedFetch redirects", () => {
   });
 });
 
+describe("pinned lookup edge cases", () => {
+  const V6 = { address: "2606:4700::1111", family: 6 };
+
+  function callPinned(
+    pinned: ReturnType<typeof createPinnedLookup>,
+    hostname: string,
+    options: unknown,
+  ): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      (pinned as (...a: unknown[]) => void)(
+        hostname,
+        options,
+        (err: unknown, addresses: unknown) =>
+          err ? reject(err) : resolve(addresses),
+      );
+    });
+  }
+
+  it("answers a two-argument call, where the callback is the second argument", async () => {
+    const pinned = createPinnedLookup([PUBLIC, V6]);
+    // A two-argument call carries no options, so it is the
+    // single-address form: the first vetted address, not the array.
+    const answer = await new Promise<string>((resolve, reject) => {
+      (pinned as (...a: unknown[]) => void)("example.com", (err: unknown, address: unknown) =>
+        err ? reject(err) : resolve(address as string),
+      );
+    });
+    expect(answer).toBe("93.184.216.34");
+  });
+
+  it("throws when called with no callback at all", () => {
+    const pinned = createPinnedLookup([PUBLIC]);
+    expect(() =>
+      (pinned as (...a: unknown[]) => void)("example.com", { all: true }),
+    ).toThrow("pinned lookup requires a callback");
+  });
+
+  it("filters by family when one is requested", async () => {
+    const pinned = createPinnedLookup([PUBLIC, V6]);
+    const v4 = (await callPinned(pinned, "example.com", { all: true, family: 4 })) as LookupAnswer[];
+    expect(v4).toEqual([PUBLIC]);
+    const v6 = (await callPinned(pinned, "example.com", { all: true, family: 6 })) as LookupAnswer[];
+    expect(v6).toEqual([V6]);
+  });
+
+  it("answers the single-address form and reports ENOTFOUND on an empty list", async () => {
+    const pinned = createPinnedLookup([PUBLIC, V6]);
+    const single = (await callPinned(pinned, "example.com", {})) as string;
+    expect(single).toBe("93.184.216.34");
+    const empty = createPinnedLookup([]);
+    await expect(
+      callPinned(empty, "example.com", { all: true }),
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
+    await expect(
+      callPinned(empty, "example.com", {}),
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
+  });
+
+  it("tolerates a null options object", async () => {
+    const pinned = createPinnedLookup([PUBLIC]);
+    // A null options object means "no options": the single-address form.
+    const answer = (await callPinned(pinned, "example.com", null)) as string;
+    expect(answer).toBe("93.184.216.34");
+  });
+});
+
+describe("guardedFetch dispatcher edge cases", () => {
+  function makeErrorDispatcher(error: unknown) {
+    const dispatcher = {
+      dispatch(
+        _options: Dispatcher.DispatchOptions,
+        handler: Dispatcher.DispatchHandler,
+      ): boolean {
+        const controller = { abort: (_reason?: unknown) => undefined };
+        handler.onRequestStart?.(
+          controller as unknown as Dispatcher.DispatchController,
+          null,
+        );
+        handler.onResponseError?.(
+          controller as unknown as Dispatcher.DispatchController,
+          error as Error,
+        );
+        return true;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    };
+    return dispatcher as unknown as Dispatcher;
+  }
+
+  function makeThrowingDispatcher(thrown: unknown) {
+    const dispatcher = {
+      dispatch(): boolean {
+        throw thrown;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    };
+    return dispatcher as unknown as Dispatcher;
+  }
+
+  function makeRawChunkDispatcher(chunk: Uint8Array, headers: unknown) {
+    const dispatcher = {
+      dispatch(
+        _options: Dispatcher.DispatchOptions,
+        handler: Dispatcher.DispatchHandler,
+      ): boolean {
+        const controller = { abort: (_reason?: unknown) => undefined };
+        handler.onRequestStart?.(
+          controller as unknown as Dispatcher.DispatchController,
+          null,
+        );
+        handler.onResponseStart?.(
+          controller as unknown as Dispatcher.DispatchController,
+          200,
+          headers as never,
+          "OK",
+        );
+        handler.onResponseData?.(
+          controller as unknown as Dispatcher.DispatchController,
+          // The chunk is genuinely a Uint8Array at runtime here (the
+          // non-Buffer path under test); the handler type says Buffer.
+          chunk as unknown as Buffer,
+        );
+        // A duplicate end is a no-op: the first end already resolved.
+        handler.onResponseEnd?.(
+          controller as unknown as Dispatcher.DispatchController,
+          {},
+        );
+        handler.onResponseEnd?.(
+          controller as unknown as Dispatcher.DispatchController,
+          {},
+        );
+        return true;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    };
+    return dispatcher as unknown as Dispatcher;
+  }
+
+  it("rejects when the dispatcher reports a response error", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    await expect(
+      guardedFetch(
+        "https://example.com/ok",
+        {},
+        { lookup, dispatcher: makeErrorDispatcher(new Error("boom")) },
+      ),
+    ).rejects.toThrow("boom");
+  });
+
+  it("ignores a response error that arrives after the response already ended", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const dispatcher = {
+      dispatch(
+        _options: Dispatcher.DispatchOptions,
+        handler: Dispatcher.DispatchHandler,
+      ): boolean {
+        const controller = { abort: (_reason?: unknown) => undefined };
+        handler.onRequestStart?.(
+          controller as unknown as Dispatcher.DispatchController,
+          null,
+        );
+        handler.onResponseStart?.(
+          controller as unknown as Dispatcher.DispatchController,
+          200,
+          {},
+          "OK",
+        );
+        handler.onResponseData?.(
+          controller as unknown as Dispatcher.DispatchController,
+          Buffer.from("hi"),
+        );
+        handler.onResponseEnd?.(
+          controller as unknown as Dispatcher.DispatchController,
+          {},
+        );
+        // A late error after the end is a no-op: the response won.
+        handler.onResponseError?.(
+          controller as unknown as Dispatcher.DispatchController,
+          new Error("too late"),
+        );
+        return true;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    } as unknown as Dispatcher;
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("hi");
+  });
+
+  it("treats null response headers as no headers", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      {
+        lookup,
+        dispatcher: makeRawChunkDispatcher(new Uint8Array([104, 105]), null),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("hi");
+    // No dispatcher headers were sent (the Response itself adds a
+    // default content-type for the string body, which is not ours).
+    expect(response.headers.get("x-never-sent")).toBeNull();
+  });
+
+  it("rejects with a plain Error when dispatch throws a non-Error", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    await expect(
+      guardedFetch(
+        "https://example.com/ok",
+        {},
+        { lookup, dispatcher: makeThrowingDispatcher("kaboom") },
+      ),
+    ).rejects.toThrow("kaboom");
+  });
+
+  it("buffers a non-Buffer Uint8Array chunk and ignores a duplicate end", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      {
+        lookup,
+        dispatcher: makeRawChunkDispatcher(new Uint8Array([104, 105]), {}),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("hi");
+  });
+
+  it("reads headers given as a flat array and as multi-value or undefined entries", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const arrayHeaders = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      {
+        lookup,
+        dispatcher: makeRawChunkDispatcher(
+          new Uint8Array([]),
+          ["content-type", "text/plain", "x-a", "b"],
+        ),
+      },
+    );
+    expect(arrayHeaders.headers.get("content-type")).toBe("text/plain");
+    expect(arrayHeaders.headers.get("x-a")).toBe("b");
+    const objectHeaders = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      {
+        lookup,
+        dispatcher: makeRawChunkDispatcher(new Uint8Array([]), {
+          "x-multi": ["a", "b"],
+          "x-undef": undefined,
+        }),
+      },
+    );
+    expect(objectHeaders.headers.get("x-multi")).toBe("a, b");
+    expect(objectHeaders.headers.get("x-undef")).toBeNull();
+  });
+
+  it("returns a 200 with a Location header as-is instead of following it", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 200, headers: { location: "/elsewhere" }, body: "here" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("here");
+    expect(fake.calls()).toBe(1);
+  });
+
+  it("rejects a redirect Location the URL parser cannot parse", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 302, headers: { location: "http://[::1" } },
+      { status: 200, body: "never" },
+    ]);
+    await expect(
+      guardedFetch(
+        "https://example.com/start",
+        {},
+        { lookup, dispatcher: fake.dispatcher },
+      ),
+    ).rejects.toThrow("invalid_url");
+    expect(fake.calls()).toBe(1);
+  });
+
+  it("aborts when the signal fires during the lookup, before any dispatch", async () => {
+    const controller = new AbortController();
+    const lookup = async (): Promise<LookupAnswer[]> => {
+      controller.abort();
+      return [PUBLIC];
+    };
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    await expect(
+      guardedFetch(
+        "https://example.com/ok",
+        { signal: controller.signal },
+        { lookup, dispatcher: fake.dispatcher },
+      ),
+    ).rejects.toThrowError(expect.objectContaining({ name: "AbortError" }));
+    expect(fake.calls()).toBe(0);
+  });
+
+  it("aborts mid-flight when the external signal fires, even before onRequestStart", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const silent = {
+      dispatch(): boolean {
+        return true;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    } as unknown as Dispatcher;
+    const controller = new AbortController();
+    const pending = guardedFetch(
+      "https://example.com/ok",
+      { signal: controller.signal },
+      { lookup, dispatcher: silent, timeoutMs: 5000 },
+    );
+    setTimeout(() => controller.abort(), 10);
+    await expect(pending).rejects.toThrowError(
+      expect.objectContaining({ name: "AbortError" }),
+    );
+  });
+
+  it("falls back to the real DNS lookup when none is injected", async () => {
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    let response: Response | undefined;
+    let error: unknown;
+    try {
+      response = await guardedFetch(
+        "https://example.com/ok",
+        {},
+        { dispatcher: fake.dispatcher },
+      );
+    } catch (err) {
+      error = err;
+    }
+    if (response) {
+      // Real DNS: example.com resolves to public addresses, so the
+      // fake dispatcher answers.
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("ok");
+    } else {
+      // This sandbox's resolver answers 198.18.x.x (benchmarking
+      // range) for every name, so the vetting refuses; an environment
+      // without DNS fails the lookup instead. Either way the default
+      // lookup ran.
+      expect((error as Error).message).toMatch(/^(private_address|dns_failure)$/);
+    }
+  });
+
+  it("builds a pinned agent when no dispatcher is injected", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    let error: unknown;
+    try {
+      // example.com:8443 is closed: the connection is refused, the
+      // TLS handshake fails where a proxy answers plain TCP, or the
+      // request times out where direct egress is blocked. Either way
+      // the request reached the network stage past the guards.
+      await guardedFetch("https://example.com:8443/", {}, { lookup, timeoutMs: 5000 });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toBe("invalid_url");
+    expect((error as Error).message).not.toBe("private_address");
+    expect((error as Error).message).not.toBe("dns_failure");
+  }, 10000);
+});
+
 describe("pinned lookup", () => {
   it("returns the same vetted addresses on repeated calls and never re-consults", async () => {
     const pinned = createPinnedLookup([PUBLIC, { address: "2606:4700::1111", family: 6 }]);
     const first = await new Promise<LookupAnswer[]>((resolve, reject) => {
-      pinned("example.com", { all: true, hints: 0 } as never, (err, addresses) =>
-        err ? reject(err) : resolve(addresses as LookupAnswer[]),
+      pinned(
+        "example.com",
+        { all: true, hints: 0 } as never,
+        (err: NodeJS.ErrnoException | null, addresses: LookupAnswer[]) =>
+          err ? reject(err) : resolve(addresses as LookupAnswer[]),
       );
     });
     const second = await new Promise<LookupAnswer[]>((resolve, reject) => {
-      pinned("other.example.com", { all: true, hints: 0 } as never, (err, addresses) =>
-        err ? reject(err) : resolve(addresses as LookupAnswer[]),
+      pinned(
+        "other.example.com",
+        { all: true, hints: 0 } as never,
+        (err: NodeJS.ErrnoException | null, addresses: LookupAnswer[]) =>
+          err ? reject(err) : resolve(addresses as LookupAnswer[]),
       );
     });
     expect(first).toEqual([PUBLIC, { address: "2606:4700::1111", family: 6 }]);

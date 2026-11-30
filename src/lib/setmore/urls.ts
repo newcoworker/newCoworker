@@ -7,6 +7,7 @@
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { verificationTokenMatches } from "@/lib/integrations/webhook-token";
+import { isBlockedAddress } from "../../../supabase/functions/_shared/net/outbound_url";
 
 const SETMORE_URL_MAX = 500;
 
@@ -24,52 +25,15 @@ export class SetmoreSettingsError extends Error {
   }
 }
 
-/** IPv4-mapped IPv6 (`::ffff:127.0.0.1` and `::ffff:7f00:1`) back to a dotted quad. */
-function mappedIpv4(ip: string): { kind: "no" } | { kind: "bad" } | { kind: "v4"; address: string } {
-  const prefix = /^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/.exec(ip);
-  if (!prefix) return { kind: "no" };
-  const rest = prefix[1];
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(rest)) return { kind: "v4", address: rest };
-  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
-  if (!hex) return { kind: "bad" };
-  const hi = Number.parseInt(hex[1], 16);
-  const lo = Number.parseInt(hex[2], 16);
-  return {
-    kind: "v4",
-    address: `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
-  };
-}
-
-function isBlockedIpv4(ip: string): boolean {
-  const parts = ip.split(".");
-  if (parts.length !== 4) return true;
-  const nums = parts.map((part) => Number(part));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = nums;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function isBlockedIpv6(ip: string): boolean {
-  if (ip === "::1" || ip === "::") return true;
-  // fe80::/10 link-local (fe80-febf) and fec0::/10 site-local (fec0-feff).
-  if (/^fe[8-9a-f]/.test(ip)) return true;
-  if (ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("ff")) return true;
-  return false;
-}
-
+/**
+ * True when `address` is a private, loopback, link-local, multicast,
+ * reserved, or documentation IP (or unparseable). Delegates to the
+ * shared classifier so the ranges match every other check in the
+ * repo. Brackets, surrounding whitespace, and uppercase hex are
+ * tolerated.
+ */
 export function isBlockedIp(address: string): boolean {
-  const ip = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip.length === 0) return true;
-  const mapped = mappedIpv4(ip);
-  if (mapped.kind === "bad") return true;
-  if (mapped.kind === "v4") return isBlockedIpv4(mapped.address);
-  if (ip.includes(":")) return isBlockedIpv6(ip);
-  return isBlockedIpv4(ip);
+  return isBlockedAddress(address);
 }
 
 function isBlockedHostname(hostname: string): boolean {
