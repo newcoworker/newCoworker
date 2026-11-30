@@ -1693,6 +1693,21 @@ describe("pickRosterAgent", () => {
   it("returns null for an empty roster", () => {
     expect(pickRosterAgent([], [])).toBeNull();
   });
+
+  it("carries the picked member's stored zone, and omits it when the row has none", () => {
+    const zoned = [
+      { name: "Jason", phone: "+14807039575", timezone: "America/Phoenix" },
+      { name: "Gabby", phone: "+14807202013" }
+    ];
+    expect(pickRosterAgent(zoned, [])).toEqual({
+      index: 0,
+      agent: { name: "Jason", phone: "+14807039575", timezone: "America/Phoenix" }
+    });
+    expect(pickRosterAgent(zoned, ["+14807039575"])).toEqual({
+      index: 1,
+      agent: { name: "Gabby", phone: "+14807202013" }
+    });
+  });
 });
 
 describe("parseHmToMinutes", () => {
