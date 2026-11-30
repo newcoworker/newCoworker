@@ -1,8 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import {
   composeIntakeLeadSms,
   coordinatorGreetingCue,
   coordinatorPostAcceptCue,
+  clipIntakeKeptSpanMiddle,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   extractIntakeAlertContext,
   gatekeeperLine,
@@ -366,7 +368,7 @@ describe("composeIntakeLeadSms", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw",
       lead: { name: "Javier", phone: "+15551112222", address: "123 Main St", timeframe: "3 months" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "AI: Hi\nClient: I want to sell",
       maxChars: 3000
     });
@@ -378,7 +380,7 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Address: 123 Main St");
     expect(text).toContain("Timeframe: 3 months");
     // The transfer partner's line is labeled as such, never as the callback.
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).toContain("Transcript:");
     expect(text).toContain("Client: I want to sell");
   });
@@ -387,13 +389,13 @@ describe("composeIntakeLeadSms", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: {},
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "",
       maxChars: 3000
     });
     // No captured phone and no fabricated callback from the transfer line.
     expect(text).not.toContain("Callback:");
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).not.toContain("Transcript:");
   });
 
@@ -617,6 +619,480 @@ describe("composeIntakeLeadSms", () => {
     expect(text.startsWith(`${STAR_ROW}\nLead type: Both\nAddress: Mesa, AZ 85209\n`)).toBe(true);
     expect(text.endsWith(`\n${STAR_ROW}`)).toBe(true);
   });
+
+  it("adds a 'What was said' digest above the transcript at hangup", () => {
+    // Round-2 wording: the digest quotes the caller ("They said:") and the
+    // promised next step, and nothing else. The lead type, the captured
+    // answers, and the address stay in the body where they already are and
+    // are never repeated in the digest. The next step is left out here: it
+    // is the AI's last turn, printed anyway as the transcript's last line.
+    const transcript = [
+      "AI: Hi, this is Acme's office, thanks for calling.",
+      "Client: Hi, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?",
+      "Client: Within 2 weeks if we can, and please email me the comparables.",
+      "AI: I will email you the comparables and call you Monday to talk through them."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Pat Example", phone: "+16025550100", timeframe: "within 2 weeks" },
+      transcript,
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "12 Elm Street, Mesa AZ 85209" }
+    });
+    expect(text.indexOf("What was said:")).toBeGreaterThan(-1);
+    expect(text.indexOf("What was said:")).toBeLessThan(text.indexOf("Transcript:"));
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain(
+      "They said: Hi, I want to sell my house. Within 2 weeks if we can, and please email me the comparables."
+    );
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).not.toContain("Name:");
+    expect(digest).not.toContain("Callback:");
+    expect(digest).not.toContain("Timeframe:");
+    expect(digest).not.toContain("Next step:");
+    // The body still carries them, once each.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Name: Pat Example");
+    expect(text).toContain("Callback: +16025550100");
+    expect(text).toContain("Timeframe: within 2 weeks");
+  });
+
+  it("omits the digest when there is nothing to digest", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller" }
+    });
+    expect(text).not.toContain("What was said:");
+  });
+
+  it("omits the digest on a greeting-only call with no captured fields", () => {
+    // A bare "Hi" from the AI is not a promised next step.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "AI: Hi",
+      maxChars: 3000
+    });
+    expect(text).not.toContain("What was said:");
+  });
+
+  it("builds 'They said' from the last caller turns, dropping pleasantries and questions back to the AI", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: Not really.",
+      "Client: What are we going to talk about?",
+      "Client: Shoot me an email then we can talk on Monday.",
+      "Client: Thank you."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: Shoot me an email then we can talk on Monday.");
+    expect(digest).not.toContain("What are we going to talk about?");
+    expect(digest).not.toContain("Thank you.");
+    expect(digest).not.toContain("Not really.");
+    // The only AI turn comes before the caller said anything, so it
+    // promises no next step.
+    expect(digest).not.toContain("Next step:");
+  });
+
+  it("takes the next step from the last substantive AI turn, not a closing pleasantry", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: I want to sell my house.",
+      "AI: I will send the comps tonight and call you Monday.",
+      "AI: Thanks, goodbye."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
+    expect(digest).toContain("Next step: I will send the comps tonight and call you Monday.");
+    expect(digest).not.toContain("Thanks, goodbye.");
+  });
+
+  it("leaves the lead type out of the digest when the run does not know it", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam" },
+      transcript: "AI: Hi\nClient: I want to sell my house.",
+      maxChars: 3000,
+      runVars: {}
+    });
+    expect(text).toContain("Lead type: Unknown");
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).toContain("They said: I want to sell my house.");
+  });
+
+  it("keeps captured answers in the body, not the digest, when there is no transcript", () => {
+    // No caller turns and no promised next step means no digest at all:
+    // captured answers alone never carry the block.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", timeframe: "soon" },
+      transcript: "",
+      maxChars: 3000
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Name: Sam");
+    expect(text).toContain("Timeframe: soon");
+  });
+
+  it("trims the transcript from the middle, keeping the first AI turn and the closing promise", () => {
+    const turns: string[] = [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home."
+    ];
+    for (let i = 1; i <= 14; i++) {
+      turns.push(
+        `AI: Filler question number ${i} about the house and the neighborhood and the timeline you have in mind for moving.`
+      );
+      turns.push(
+        `Client: Filler answer number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: The house is at 456 Oak Avenue in Mesa, that is the address you asked for.");
+    turns.push(
+      "AI: I will email you the comparables tonight and call you Monday morning to talk through them."
+    );
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Pat Example", phone: "+16025550100" },
+      transcript: turns.join("\n"),
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "456 Oak Avenue, Mesa AZ 85209" },
+      callDirection: "outbound",
+      flowContextNote:
+        "Call briefing: Pat Example via RealEstateAgents.com, seller, 456 Oak Avenue."
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The head and the tail survive; the middle does not. Scoped to the
+    // transcript section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain("456 Oak Avenue in Mesa");
+    expect(transcriptSection).toContain(
+      "I will email you the comparables tonight and call you Monday morning"
+    );
+    expect(transcriptSection.split("\n").some((line) => line === "...")).toBe(true);
+    expect(transcriptSection).not.toContain("Filler answer number 7");
+    expect(transcriptSection).not.toContain("Filler answer number 8");
+    // The header, lead, and briefing survive the trim intact.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Address: 456 Oak Avenue, Mesa AZ 85209");
+    expect(text).toContain("Call briefing:");
+  });
+
+  it("elides the middle of a long turn instead of cutting the closing address", () => {
+    const transcript = [
+      `AI: ${"greeting ".repeat(66)}`,
+      `Client: ${"detail ".repeat(180)}The house is at 789 Pine Road in Mesa.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The address sits at the end of the closing turn, so eliding the
+    // middle of that turn keeps it. Scoped to the transcript section so the
+    // digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("789 Pine Road in Mesa.");
+    expect(transcriptSection).toContain("greeting");
+  });
+
+  it("still fits ten segments when a long briefing leaves no transcript to trim", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: `Briefing: ${"word ".repeat(600)}`,
+      runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+  });
+
+  it("joins a turn that spans lines, and ignores a lone ellipsis line", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "",
+      "We help sellers in Mesa.",
+      "Client: I want to sell my house.",
+      "...",
+      "AI:",
+      "I will email you the comparables tonight."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
+    // The promise is the transcript's last turn, printed anyway below, so
+    // it is not repeated as the next step.
+    expect(digest).not.toContain("Next step:");
+    // The continuation line joins the greeting; it is not a turn of its own.
+    // The blank line between them joins nothing and stays blank.
+    expect(text).toContain("AI: Hi, this is Acme's office.\n\nWe help sellers in Mesa.");
+  });
+
+  it("skips a blank custom field and a placeholder custom address in the digest", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", empty_field: "   ", extra_address: "the area" },
+      transcript: "AI: Hi\nClient: I want to sell my house.",
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
+    expect(digest).not.toContain("Name: Sam");
+    expect(digest).not.toContain("Empty Field:");
+    expect(digest).not.toContain("Extra Address:");
+    expect(text).toContain("Name: Sam");
+    expect(text).not.toContain("Extra Address:");
+  });
+
+  it("omits the digest when the caller never spoke (S1 silent connect)", () => {
+    // Outbound place_ai_call, one AI turn, zero caller turns, 14.9 s span.
+    // The greeting alone is not a conversation, so there is nothing to
+    // digest, even though the AI turn is substantive enough to look like a
+    // next step on its own.
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript:
+        "AI: Hi Pat, Example Realty calling about your home search. Is now a good moment?",
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Hi Pat, Example Realty calling about your home search.");
+  });
+
+  it("omits the digest when voicemail was detected (S2)", () => {
+    // The "caller" turn is the mailbox greeting, not a live conversation,
+    // and the AI turn is the scripted voicemail message. Neither is
+    // digestible, even though both turns are substantive on their own.
+    const transcript = [
+      "Client: I can't take your call, leave a message.",
+      "AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message");
+    expect(text).toContain("I can't take your call, leave a message.");
+  });
+
+  it("leaves the next step out when it is the transcript's last line", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: I want to sell my house.",
+      "AI: I will email you the comparables tonight and call you Monday."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: I want to sell my house.");
+    expect(digest).not.toContain("Next step:");
+    // The promise is still in the body, once, as the transcript's last line.
+    expect(text).toContain("I will email you the comparables tonight and call you Monday.");
+  });
+
+  it("keeps caller questions when they are all the caller said", () => {
+    const transcript = [
+      "AI: Hi, this is Acme's office.",
+      "Client: What time is it?",
+      "Client: Can you call me back later tonight?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: What time is it? Can you call me back later tonight?");
+  });
+
+  it("digests a live seller call without repeating the captured answers (S3)", () => {
+    // 19 alternating turns. The caller's last turn gives the address and
+    // the AI's last turn is the closing promise, so the digest is at most
+    // "What was said:" plus "They said:"; the next step would only repeat
+    // the last transcript line. The captured answers stay in the body.
+    const transcript = [
+      "AI: Hi Pat, this is Example Realty calling about your home search. Is now a good moment to talk?",
+      "Client: Hi, yes, now is fine. I have a few minutes before I head back into work.",
+      "AI: Great, are you thinking of selling your place, or are you looking to buy?",
+      "Client: Selling. We want to list with you if the numbers make sense for us.",
+      "AI: Wonderful, I can help with that. What is the address of the home?",
+      "Client: Do you cover Phoenix?",
+      "AI: Yes, we cover all of Phoenix and the Valley, so you are in good hands.",
+      "Client: Good, because we need to move fast once we decide to list it.",
+      "AI: What timeframe are you thinking for getting the home on the market?",
+      "Client: Right now, as soon as possible. We are ready to move on it.",
+      "AI: Understood. Is the home vacant right now, or are you still living there?",
+      "Client: We still live there for now, but we can show it with some notice.",
+      "AI: Got it. And what condition is it in? Anything that needs work first?",
+      "Client: It needs a little work but it shows well, and the kitchen is updated.",
+      "AI: Thanks, that helps a lot. Anything else I should pass along to the team?",
+      "Client: Just that we want to sell right away, so please do not drag this out.",
+      "AI: Perfect, I have what I need. What is the street address of the home?",
+      "Client: 100 Example Street, Phoenix, Arizona",
+      "AI: Got it, 100 Example Street in Phoenix. I'll have the team reach out shortly. Goodbye."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: {
+        name: "Pat Example",
+        "wants to list with us": "yes",
+        timeline: "right now",
+        notes: "Wants to sell right away."
+      },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      runVars: { lead_type: "seller" }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The digest is at most two lines: no lead type, no captured answers,
+    // no next step (it would repeat the closing promise below).
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest.trim().split("\n")).toEqual([
+      "What was said:",
+      "They said: It needs a little work but it shows well, and the kitchen is updated. Just that we want to sell right away, so please do not drag this out. 100 Example Street, Phoenix, Arizona"
+    ]);
+    expect(digest).not.toContain("Lead type:");
+    expect(digest).not.toContain("Wants To List With Us:");
+    expect(digest).not.toContain("Timeline:");
+    expect(digest).not.toContain("Notes:");
+    expect(digest).not.toContain("Next step:");
+    // The captured answers and the lead type stay in the body, once each.
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Wants To List With Us: yes");
+    expect(text).toContain("Timeline: right now");
+    expect(text).toContain("Notes: Wants to sell right away.");
+    // The head and the tail survive; the middle does not. Scoped to the
+    // transcript section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi Pat, this is Example Realty calling about your home search."
+    );
+    expect(transcriptSection).toContain("100 Example Street, Phoenix, Arizona");
+    expect(transcriptSection).toContain("I'll have the team reach out shortly. Goodbye.");
+    // The duplicates are gone, so the trim keeps more turns than before:
+    // 15 of the 19 survive here, up from 12 with the old digest repeating
+    // the lead type, the captured answers, and the closing promise.
+    const keptTurns = transcriptSection
+      .split("\n")
+      .filter((line) => line.startsWith("AI: ") || line.startsWith("Client: ")).length;
+    expect(keptTurns).toBe(15);
+  });
+
+  it("trims a caller-only transcript from the middle too", () => {
+    const turns: string[] = [];
+    for (let i = 1; i <= 10; i++) {
+      turns.push(
+        `Client: Caller-only filler turn number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: The house is at 321 Birch Lane in Mesa, that is the address you asked for.");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: turns.join("\n"),
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("Caller-only filler turn number 1");
+    expect(transcriptSection).toContain("321 Birch Lane in Mesa");
+    expect(transcriptSection).not.toContain("Caller-only filler turn number 5");
+  });
+
+  it("trims a three-turn transcript from the opening turn when the middle is the opener", () => {
+    const transcript = [
+      `Client: ${"opening ".repeat(120)}`,
+      `AI: ${"middle ".repeat(120)}`,
+      `Client: ${"closing ".repeat(120)}The house is at 654 Cedar Street in Mesa.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript,
+      maxChars: 3000
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("654 Cedar Street in Mesa.");
+    expect(transcriptSection).toContain("middle");
+  });
+
+  it("inserts the briefing street after the header when the run has no lead type line", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: "Pat Example, 72 Farnsworth Drive, Mesa AZ 85209"
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // No run vars, so no Lead type line: the address lands right after the header.
+    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+  });
+
+  it("inserts the briefing street after the lead type line when the run has one", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: "Pat Example, 72 Farnsworth Drive, Mesa AZ 85209",
+      runVars: { lead_type: "seller" }
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // The standard header stamps "Lead type: Seller" at the top, so the
+    // inserted address lands right after it.
+    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+  });
 });
 
 /**
@@ -624,7 +1100,7 @@ describe("composeIntakeLeadSms", () => {
  * inbound-shaped message was wrong twice over there (Amy Laidlaw's Aug 23
  * 2026 complaint, both examples verified live): the header claimed a missed
  * warm handoff on a call the platform placed, and the dialed lead's own
- * number (+16232622189 was Isiah Perez himself) rendered as "Transferred
+ * number (+16025550100 was Pat Example himself) rendered as "Transferred
  * via". The outbound shape names the lead from the CRM row and the flow's
  * briefing, so the alert carries what the flow knew: name, number, email,
  * source, buy/sell intent, price when the flow had one.
@@ -633,7 +1109,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   const base = {
     businessName: "Amy Laidlaw Real Estate",
     lead: {} as Record<string, string>,
-    transcript: "AI: Hi Isiah, this is Amy Laidlaw's office.",
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
     maxChars: 3000,
     callDirection: "outbound" as const
   };
@@ -648,10 +1124,10 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("labels the dialed number as the lead, never as Transferred via", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
-      known: { name: "Isiah Perez" }
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" }
     });
-    expect(text).toContain("Lead: Isiah Perez (+16232622189)");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
     expect(text).not.toContain("Transferred via");
   });
 
@@ -659,7 +1135,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     const note = "They inquired about selling in Mesa (source: ReferralExchange).";
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
+      leadE164: "+16025550100",
       known: { name: "Pat Example", leadSource: "ReferralExchange" },
       flowContextNote: note
     });
@@ -671,21 +1147,21 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("renders the CRM identity lines the owner asked for", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
+      leadE164: "+16025550100",
       known: {
-        name: "Isiah Perez",
-        email: "isiahperez55@yahoo.com",
+        name: "Pat Example",
+        email: "patexample@example.com",
         leadSource: "Clever"
       }
     });
-    expect(text).toContain("Lead: Isiah Perez (+16232622189)");
-    expect(text).toContain("Lead email: isiahperez55@yahoo.com");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
+    expect(text).toContain("Lead email: patexample@example.com");
     expect(text).toContain("Lead source: Clever");
   });
 
   it("renders the flow briefing verbatim, so the flow's knowledge reaches the owner", () => {
     const note =
-      "Their name: Isiah Perez. They inquired through listwithclever.com about selling in Phoenix.";
+      "Their name: Pat Example. They inquired through listwithclever.com about selling in Phoenix.";
     const text = composeIntakeLeadSms({ ...base, flowContextNote: note });
     expect(text).toContain(`Call briefing: ${note}`);
   });
@@ -780,6 +1256,14 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("4821 E calle Ventura, Phoenix, AZ 85018.")).toBe(
       "4821 E calle Ventura, Phoenix, AZ 85018"
     );
+    // Two streets sort by position: the earliest one wins. One matches the
+    // prefix regex (Via), the other the suffix regex (Drive), so both match
+    // arms fire and the sort actually runs.
+    expect(
+      streetAddressInText(
+        "First 123 Via Del Sol, Phoenix, AZ 85004 then 72 Farnsworth Drive, Mesa AZ 85209"
+      )
+    ).toBe("123 Via Del Sol, Phoenix, AZ 85004");
   });
 
   it("does not let a phone-number run before the street become the house number", () => {
@@ -963,6 +1447,99 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("a".repeat(201));
   });
 
+  /**
+   * Every outbound AI call summary carries an Outcome line, not just the
+   * voicemail ones: a live answer says whether the lead actually spoke.
+   * The line sits in the same position as the voicemail Outcome line
+   * (lines[1], right after the header, before the Lead lines).
+   */
+  it("states a live-answer outcome when the lead spoke", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2, callDurationSec: 87 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+    expect(text).toContain("Outcome: spoke with the lead.");
+  });
+
+  it("states an answered-but-silent outcome with the call duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 42 });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (42 s).");
+  });
+
+  /**
+   * Round 2 (S1): the silent-connect Outcome line carries the flow's
+   * no-answer note the same way the voicemail line does. One AI turn,
+   * zero caller turns, a 14.9 s transcript span that rounds to 15 s.
+   */
+  it("the silent-connect outcome carries the flow's no-answer note (S1)", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      known: { name: "Pat Example" },
+      leadE164: "+16025550100",
+      transcript:
+        "AI: Hi Pat, Example Realty calling about your home search. Is now a good moment?",
+      callerTurns: 0,
+      callDurationSec: 14.9,
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s), and sent text.");
+  });
+
+  it("rounds the silent duration to the nearest second, not down", () => {
+    const up = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 14.9 });
+    expect(up.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s).");
+    const down = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 14.4 });
+    expect(down.split("\n")[1]).toBe("Outcome: answered, nobody spoke (14 s).");
+  });
+
+  it("the no-answer note does not attach when the lead spoke", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      callerTurns: 2,
+      callDurationSec: 87,
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+    expect(text).not.toContain("and sent text");
+  });
+
+  it("a voicemail outcome still wins over the live-answer inputs", () => {
+    // A call that reached a recording has no live answer, so the
+    // voicemail wording stands and no live line joins it.
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message.");
+    expect(text).not.toContain("spoke with the lead");
+    expect(text).not.toContain("nobody spoke");
+  });
+
+  it("an inbound live call renders no Outcome line even with caller turns", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      callerTurns: 2,
+      callDurationSec: 87
+    });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("an outbound live call without caller-turn and duration inputs renders no Outcome line", () => {
+    // Older callers predate these inputs: the summary keeps its old shape.
+    const text = composeIntakeLeadSms(base);
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing duration alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("a missing caller-turn count alone renders no live Outcome line", () => {
+    const text = composeIntakeLeadSms({ ...base, callDurationSec: 42 });
+    expect(text).not.toContain("Outcome:");
+  });
+
   it("a number-only lead still renders when there is no CRM row", () => {
     const text = composeIntakeLeadSms({ ...base, leadE164: "+16025550100" });
     expect(text).toContain("Lead: +16025550100");
@@ -984,7 +1561,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   const inboundTransfer = {
     businessName: "Acme",
     lead: { name: "Javier" },
-    transferFromE164: "+14159851909",
+    transferFromE164: "+14155550109",
     transcript: "AI: Hi",
     maxChars: 3000
   };
@@ -992,7 +1569,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("the ordinary inbound shape is untouched: no Outcome line, Transferred via kept", () => {
     const text = composeIntakeLeadSms(inboundTransfer);
     expect(text).toContain("New live-transfer lead (AI intake)");
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
     expect(text).not.toContain("Outcome:");
   });
 
@@ -1019,7 +1596,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // The claim that replaced it must be gone, not merely joined.
     expect(text).not.toContain("I captured this on the call");
     // Still the partner's line, still never presented as the seller's number.
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550109");
   });
 
   it("distinguishes a message left from one the transfer could not leave", () => {
@@ -1050,7 +1627,7 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: { name: "Javier" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550109",
       transcript: "AI: Hi",
       maxChars: 3000,
       flowContextNote: note
@@ -1062,9 +1639,9 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("carries no em dash anywhere in the enriched body", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      leadE164: "+16232622189",
-      known: { name: "Isiah Perez", email: "isiahperez55@yahoo.com", leadSource: "Clever" },
-      flowContextNote: "Their name: Isiah Perez.",
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", email: "patexample@example.com", leadSource: "Clever" },
+      flowContextNote: "Their name: Pat Example.",
       voicemail: { detected: true, messageLeft: true }
     });
     expect(text).not.toMatch(/—/);
@@ -1077,10 +1654,10 @@ describe("extractIntakeAlertContext", () => {
       outbound: true,
       machine_detected: true,
       voicemail_spoken: true,
-      ai_takeover: { notify_e164: "+16026951142", context_note: "  Their name: Isiah.  " }
+      ai_takeover: { notify_e164: "+16025550142", context_note: "  Their name: Pat.  " }
     });
     expect(ctx).toEqual({
-      contextNote: "Their name: Isiah.",
+      contextNote: "Their name: Pat.",
       machineDetected: true,
       voicemailSpoken: true,
       voicemailBeingLeft: false,
@@ -1126,7 +1703,7 @@ describe("extractIntakeAlertContext", () => {
   });
 
   it("reads a cut-short stamp: the claim stays held, the verdict is recorded", () => {
-    // Brittnee Smith, Nov 17 2026: the model won the speak claim, the
+    // Sam Rivera, Nov 17 2026: the model won the speak claim, the
     // end_call plausibility gate refused to confirm, and no stamp recorded
     // the refusal, so the alert said "being left" for a message that was
     // never left. The raw claim state is unchanged (still held, not
@@ -1242,17 +1819,17 @@ describe("intakeSystemInstruction: home-value and comps questions", () => {
     const sms = composeIntakeLeadSms({
       businessName: "Amy Laidlaw",
       lead: {
-        name: "Susan Nelson",
-        address: "859 W Desert Seasons Dr",
+        name: "Sam Rivera",
+        address: "123 Example St",
         notes: "Valuation request: asked what the home would sell for, wants comps"
       },
       transcript: "",
       maxChars: 1600,
       callDirection: "outbound",
-      leadE164: "+12088695815"
+      leadE164: "+12025550100"
     });
     expect(sms).toContain("Valuation request: asked what the home would sell for");
-    expect(sms).toContain("859 W Desert Seasons Dr");
+    expect(sms).toContain("123 Example St");
   });
 });
 
@@ -2314,7 +2891,7 @@ describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself
  * invented THIRTEEN distinct numbers, one per voicemail, all plausible live
  * Phoenix numbers, so strangers were fielding her leads' callbacks. On Tami's
  * call it then read the real script too, leaving a mailbox with the wrong
- * number first and the right one second; on Isiah Perez's (2026-08-23) the
+ * number first and the right one second; on Pat Example's (2026-08-23) the
  * ad-lib was the only message left.
  *
  * The scripts were never wrong. Two instruction defects combined: the model
@@ -2452,8 +3029,8 @@ describe("voice personas never invent a money figure", () => {
 });
 
 /**
- * Telnyx hard-rejects any SMS over 10 segments (error 40302). Karen Vigil's
- * and Billy Riddle's Nov 17 2026 owner summaries composed to ~1575 chars
+ * Telnyx hard-rejects any SMS over 10 segments (error 40302). Pat Example's
+ * and Sam Rivera's Nov 17 2026 owner summaries composed to ~1575 chars
  * (11 GSM segments) and never arrived: the bridge capped the text at 3000
  * chars and sent it raw, so Telnyx refused the whole message and the owner
  * got nothing. The composer must fit the Telnyx-sendable limit, trimming
@@ -2484,10 +3061,10 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     ].join("\n"),
     maxChars: 3000,
     callDirection: "outbound" as const,
-    leadE164: "+17193138743",
-    known: { name: "Karen Vigil" },
+    leadE164: "+16025550102",
+    known: { name: "Pat Example" },
     flowContextNote:
-      "Patient name: Karen Vigil. Clinic: Weight Loss Champion. Number dialed: +17193138743. Booking page: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching",
+      "Patient name: Pat Example. Clinic: Weight Loss Champion. Number dialed: +16025550102. Booking page: https://cal.com/coachbrett/intro-to-10-day-wellness-coaching",
     voicemail: { detected: true, messageLeft: true },
     noAnswerSummaryNote: "and sent text"
   };
@@ -2497,16 +3074,25 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
   });
 
-  it("keeps the header, outcome, lead, and briefing while trimming the transcript tail", () => {
+  it("keeps the header, outcome, lead, and briefing while trimming the transcript middle", () => {
     const text = composeIntakeLeadSms(karenLike);
     expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
     expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
-    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
-    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+    expect(text).toContain("Lead: Pat Example (+16025550102)");
+    expect(text).toContain("Call briefing: Patient name: Pat Example.");
     expect(text).toContain("Transcript:");
     expect(text).toContain("Hi Karen, this is Quinn");
-    // The tail of the transcript is what gives way, not the briefing.
-    expect(text).not.toContain("have a great day.");
+    // The middle of the transcript is what gives way, not the briefing and
+    // not the closing promise (Pat Example, Nov 24 2026: the tail trim cut
+    // closing promises and addresses). Scoped to the transcript section so
+    // the digest above it cannot stand in for the tail. A voicemail carries
+    // no digest at all, so the trim drops less than it used to: the turn
+    // about the diets now survives, and only the booking turn gives way.
+    const transcript = text.slice(text.indexOf("Transcript:"));
+    expect(transcript).toContain("have a great day.");
+    expect(transcript).toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).not.toContain("Noted. I will have Brett reach out to book your intro call");
+    expect(transcript.split("\n").some((line) => line === "...")).toBe(true);
   });
 
   it("fits a UCS-2 transcript in 10 segments too", () => {
@@ -2516,17 +3102,17 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
     expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
-    expect(text).toContain("Lead: Karen Vigil (+17193138743)");
+    expect(text).toContain("Lead: Pat Example (+16025550102)");
   });
 
   it("leaves a short summary untouched", () => {
     const text = composeIntakeLeadSms({
       ...karenLike,
       transcript: "AI: Hi Karen, this is Quinn.",
-      flowContextNote: "Patient name: Karen Vigil."
+      flowContextNote: "Patient name: Pat Example."
     });
     expect(text).toContain("AI: Hi Karen, this is Quinn.");
-    expect(text).toContain("Call briefing: Patient name: Karen Vigil.");
+    expect(text).toContain("Call briefing: Patient name: Pat Example.");
   });
 });
 
@@ -2537,6 +3123,1103 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
  * final by alert time, so a held claim without a delivered stamp is a cut
  * read, and the honest line is "no message left".
  */
+/**
+ * The tail slice in trimIntakeTranscriptMiddle used to cut the whole body
+ * from the end whenever it was still over the cap after the middle-turn
+ * drop and the longest-line elision, even when a transcript section was
+ * present. A large digest plus call briefing kept the body over the cap
+ * with only the anchor turns left, so the slice cut the closing promise
+ * and the address, which is exactly what this PR exists to keep. The
+ * shrink now comes from above the transcript instead: the briefing first,
+ * then the digest lines, each clipped with a trailing ellipsis.
+ */
+describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above the transcript", () => {
+  const overCap = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+      "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+      "AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    ].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`,
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("keeps the first AI turn, the address turn and the closing promise while the briefing gives way", () => {
+    const text = composeIntakeLeadSms(overCap);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The anchors survive verbatim, scoped to the transcript section so
+    // the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain("123 Example St, Mesa");
+    expect(transcriptSection).toContain(
+      "I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    );
+    // The briefing is what gave way, clipped with a trailing ellipsis.
+    const briefingLine = text.split("\n").find((line) => line.startsWith("Call briefing: "));
+    expect(briefingLine).toBeDefined();
+    expect(briefingLine?.endsWith("...")).toBe(true);
+    // The header, outcome and lead survive the trim intact.
+    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    expect(text).toContain("Outcome: spoke with the lead.");
+    expect(text).toContain("Lead: Pat Example (+16025550100)");
+  });
+
+  it("still tail-slices a body with no transcript, as before", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    // The tail slice cut the end of the briefing, which is the last line.
+    expect(text).not.toContain("ENDMARKER");
+    expect(text).toContain("Call briefing: Briefing: word word");
+  });
+});
+
+/**
+ * The loops in trimIntakeTranscriptMiddle never touch captured-field lines
+ * or the last turn, and captured values have no length cap, so a long
+ * captured field or a long last turn can leave the body over 10 segments
+ * and Telnyx rejects it outright. A final guard clips the longest
+ * captured-field line first, then the last turn from its middle keeping
+ * its final sentence, and only as a last resort tail-slices. A briefing
+ * from a multi-line contextTemplate continues on unlabeled lines, so the
+ * shrink now treats the briefing as a block instead of one line.
+ */
+describe("composeIntakeLeadSms: final guard always ends within 10 segments", () => {
+  const closingPromise =
+    "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa, then meet you on Main St. to sign.";
+  const threeTurnTranscript = [
+    "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+    `AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them.`
+  ].join("\n");
+  const guardBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: threeTurnTranscript,
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("clips a 2,000-char captured field and keeps the closing promise", () => {
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      lead: { name: "Pat Example", phone: "+16025550100", notes: "N".repeat(2000) }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The closing promise survives verbatim, scoped to the transcript
+    // section so the digest above it cannot stand in for the tail.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+    );
+    // The notes line is what gave way, clipped with a trailing ellipsis.
+    const notesLine = text.split("\n").find((line) => line.startsWith("Notes: "));
+    expect(notesLine).toBeDefined();
+    expect(notesLine?.endsWith("...")).toBe(true);
+    expect(notesLine!.length).toBeLessThan(2000);
+  });
+
+  it("clips a long last turn from its middle and keeps its final sentence", () => {
+    // A long last turn, sized (about 1,350 chars) so the final guard must
+    // clip it: the rest of the body at its floors is about 280 chars, so a
+    // 1,200-char turn on its own would still fit once everything else is
+    // clipped. Every line stays under the 160-char elision cap, so only
+    // the final guard can shrink it. The final sentence holds the address,
+    // written with "St." so the sentence split must not cut it short.
+    const longLastTurn = [
+      "AI: Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+      "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+      "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+      "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+      "Once I have those, I will put together a short summary and send it over for you to review at home.",
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+      "The next step is a quick call to go over the numbers together and agree on a listing price that works.",
+      "I will also bring the paperwork we need so we can move fast once you are ready to list the home.",
+      "Please keep my number handy, and feel free to text me any time if something else comes to mind.",
+      "We can also talk about the repairs you mentioned, and whether fixing them first is worth the cost.",
+      "The inspection is the part most sellers worry about, so I will walk you through what to expect.",
+      "Most of all, I want you to feel good about the process, so please tell me if anything feels off.",
+      "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa, then meet you on Main St. to sign."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family.",
+        longLastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The final sentence survives verbatim, address and all, scoped to
+    // the transcript section.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(closingPromise);
+    // The middle of the last turn is what gave way, not the tail: a
+    // middle sentence is gone, cut from the middle of the turn's prefix,
+    // while its opening lines and the sentence just before the final
+    // sentence survive (round 3: the cut comes from the middle of the
+    // prefix, never from the end right next to the kept span).
+    expect(transcriptSection).not.toContain(
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up."
+    );
+    expect(transcriptSection).toContain("Most of all, I want you to feel good about the process");
+    expect(transcriptSection).toContain("The inspection is the part most sellers worry about");
+  });
+
+  it("ends a UCS-2 body within 10 segments", () => {
+    // The emoji rides the final sentence, the one part no loop ever
+    // clips, so the body stays UCS-2 (67 chars per segment) throughout.
+    const ucs2LastTurn = [
+      "AI: Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+      "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+      "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+      "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+      "Once I have those, I will put together a short summary and send it over for you to review at home.",
+      "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+      `I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa \u{1F389}`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family.",
+        ucs2LastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F389}");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "I will call you back tomorrow at 3 PM to confirm the showing at 123 Example St, Mesa"
+    );
+  });
+
+  it("clips a 3-line briefing as a block before any transcript turn is cut", () => {
+    // A 3-line briefing of about 600 chars: the first line is short, so
+    // the bulk rides on unlabeled continuation lines that the old
+    // single-line clip never matched. The transcript has only the two
+    // anchor turns, so no middle turn can drop first.
+    const briefing =
+      "Seller lead from the website.\n" +
+      "The seller wants to list within two weeks and has already spoken with another agent about pricing, the repairs, and the timing. ".repeat(
+        3
+      ) +
+      "\n" +
+      "They asked for the comparables before the weekend and want to know what the home could sell for in this market. ".repeat(
+        3
+      ) +
+      "ENDOFBRIEFING";
+    const longFirstTurn = [
+      "AI: Hi, this is Acme's office, thanks for calling about selling your home.",
+      "I have your file open here, and I can see the notes from the last time we spoke about the listing.",
+      "The market in Mesa has been moving quickly, and homes like yours have been selling within weeks.",
+      "I want to make sure we price it right, so I will pull the recent sales on your street today.",
+      "Once I have those numbers, I will send you a short summary so you can review it at home tonight.",
+      "I will also bring the listing paperwork, so we are ready to move the moment you say the word."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...guardBase,
+      transcript: [
+        longFirstTurn,
+        "Client: We want to sell our home at 123 Example St, Mesa, and we would like to list it within the next two weeks if the price is right."
+      ].join("\n"),
+      flowContextNote: briefing
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // Both anchor turns survive verbatim: the briefing gave way instead.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(
+      "Hi, this is Acme's office, thanks for calling about selling your home."
+    );
+    expect(transcriptSection).toContain(
+      "I want to make sure we price it right, so I will pull the recent sales on your street today."
+    );
+    expect(transcriptSection).toContain("123 Example St, Mesa");
+    // The briefing is what gave way: its tail marker is gone.
+    expect(text).not.toContain("ENDOFBRIEFING");
+  });
+});
+
+/**
+ * The final guard used to treat the last [.!?] chunk of the last turn as
+ * the closing promise, so a last turn ending with a short sign-off after
+ * the promise kept the sign-off and clipped the promise and address out
+ * of the prefix. The kept span now starts at the last substantive
+ * sentence, so the promise plus its sign-off survive together, and the
+ * same kept-span rule applies where the last turn is elided.
+ */
+describe("composeIntakeLeadSms: last-turn clip keeps the promise plus its sign-off", () => {
+  const promiseSentence = "Amy will call you tomorrow at 9 AM about 123 Example St, Mesa.";
+  const fillerLines = [
+    "Thanks for sharing all of that, Pat, it really helps me understand what you need from the sale.",
+    "I have noted the timeline and the price range, and I will pull the comparables for homes like yours in Mesa.",
+    "The market here has been strong for sellers, and homes in your neighborhood have been moving quickly.",
+    "I will also check the recent sales on your street so the pricing we discuss is grounded in real numbers.",
+    "Once I have those, I will put together a short summary and send it over for you to review at home.",
+    "There is no rush to decide anything today, and I am happy to answer any questions as they come up.",
+    "The next step is a quick call to go over the numbers together and agree on a listing price that works.",
+    "I will also bring the paperwork we need so we can move fast once you are ready to list the home.",
+    "Please keep my number handy, and feel free to text me any time if something else comes to mind.",
+    "We can also talk about the repairs you mentioned, and whether fixing them first is worth the cost.",
+    "The inspection is the part most sellers worry about, so I will walk you through what to expect.",
+    "Most of all, I want you to feel good about the process, so please tell me if anything feels off."
+  ];
+  const signOffBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+
+  it("keeps the promise plus a 'Thanks so much, goodbye.' sign-off", () => {
+    const lastTurn = [
+      "AI: " + fillerLines[0],
+      ...fillerLines.slice(1),
+      `${promiseSentence} Thanks so much, goodbye.`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // The full two-sentence span survives verbatim, scoped to the
+    // transcript section so the digest above it cannot stand in for it.
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Thanks so much, goodbye.`);
+  });
+
+  it("keeps the promise plus a 'Have a great day!' sign-off", () => {
+    const lastTurn = [
+      "AI: " + fillerLines[0],
+      ...fillerLines.slice(1),
+      `${promiseSentence} Have a great day!`
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Have a great day!`);
+  });
+
+  it("keeps a promise with no sign-off", () => {
+    const lastTurn = ["AI: " + fillerLines[0], ...fillerLines.slice(1), promiseSentence].join("\n");
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, lastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(promiseSentence);
+  });
+
+  it("keeps a last turn that is only 'Thanks, bye.'", () => {
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, "AI: Thanks, bye."].join("\n"),
+      flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("Thanks, bye.");
+  });
+
+  it("keeps the promise when a long single-line last turn is elided", () => {
+    // A long single-line last turn: the elision used to keep the head and
+    // the tail of the line, cutting the promise mid-sentence ("Amy will"
+    // went with the elided middle). The kept span now survives verbatim.
+    const singleLine = `AI: ${fillerLines.join(" ")} ${promiseSentence} Thanks so much, goodbye.`;
+    const text = composeIntakeLeadSms({
+      ...signOffBase,
+      transcript: [firstTurn, clientTurn, singleLine].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain(`${promiseSentence} Thanks so much, goodbye.`);
+  });
+});
+
+/**
+ * When the last turn's kept span starts at the beginning of the turn (a
+ * single-sentence last turn), the line elision used to skip every line of
+ * that turn and the final guard's last-turn clip returned null, so the
+ * body only shrank through the whole-body tail slice, which cut the
+ * address and the sign-off. The kept span itself is now clipped from its
+ * middle, keeping its opening words and its ending, so the address and
+ * sign-off survive in both the elision and the final guard.
+ */
+describe("composeIntakeLeadSms: last turn cannot shrink when kept", () => {
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(45) +
+    "and everything about 123 Example St, Mesa. Goodbye.";
+  const keptBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example", email: "pat@example.com", leadSource: "RealEstateAgents.com" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+
+  it("clips a single-sentence last turn from its middle and keeps its ending", () => {
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+
+  it("does the same in UCS-2", () => {
+    // The emoji rides the last turn's opening, the part no loop ever
+    // clips, so the body stays UCS-2 (67 chars per segment) throughout.
+    const ucs2LastTurn =
+      "AI: Amy will call you tomorrow at 9 AM to go over \u{1F44B} " +
+      "the pricing, the upgrades, the timing, ".repeat(45) +
+      "and everything about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, ucs2LastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F44B}");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+
+  it("clips a multi-line single-sentence last turn in the final guard", () => {
+    // Every line stays under the 160-char elision cap, so only the final
+    // guard can shrink it: the kept span is the whole turn, and the
+    // guard used to return null for it and tail-slice the body instead.
+    const multiLineLastTurn =
+      "AI: Amy will call you tomorrow at 9 AM to go over " +
+      "the pricing, the upgrades, the timing,\n".repeat(40) +
+      "and everything about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...keptBase,
+      transcript: [firstTurn, clientTurn, multiLineLastTurn].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("AI: Amy will call you tomorrow at 9 AM to go over");
+    expect(text.endsWith("and everything about 123 Example St, Mesa. Goodbye.")).toBe(true);
+  });
+});
+
+/**
+ * Round 5: the kept-span floor passed to clipIntakeKeptSpanMiddle is
+ * minHead + marker + 60, but the function split the budget half head /
+ * half tail, so at the floor only about 30 chars of tail survived, then
+ * the word-boundary snap dropped more. The constant says 60 chars of
+ * tail; it must mean that. A second gap in the same fixture: with 9
+ * captured fields of 131 chars (each under the 160 line cap), the final
+ * guard fell through to the whole-body slice and the whole Transcript
+ * section was lost, because captured-field lines of 160 or less were
+ * never clipped.
+ */
+describe("composeIntakeLeadSms: kept-span tail is really 60 chars at its floor", () => {
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const nineLongFields = {
+    field1: "v".repeat(130) + "1",
+    field2: "v".repeat(130) + "2",
+    field3: "v".repeat(130) + "3",
+    field4: "v".repeat(130) + "4",
+    field5: "v".repeat(130) + "5",
+    field6: "v".repeat(130) + "6",
+    field7: "v".repeat(130) + "7",
+    field8: "v".repeat(130) + "8",
+    field9: "v".repeat(130) + "9"
+  };
+  const floorBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+    transcript: [firstTurn, reproLastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" }
+  };
+
+  it("keeps the address and the opening with 9 long captured fields", () => {
+    const text = composeIntakeLeadSms(floorBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+
+  it("does the same in UCS-2", () => {
+    // The emoji rides the last turn's opening, right after the promise
+    // verb, so it survives even the guard's second clip and the body
+    // stays UCS-2 (67 chars per segment) throughout. The tighter UCS-2
+    // budget clips the turn twice, and the second clip takes the "and"
+    // with the middle, so this variant pins the "at least" ending: the
+    // street itself survives, which is the point. The field keys are
+    // short ("f1", not "field1") and the lead carries no separate phone
+    // capture (the number is still in the Lead line via leadE164):
+    // the UCS-2 budget is 670 chars, and the full "field1" fixture
+    // cannot fit in it with the opening and the emoji intact. The
+    // field values and the last turn are identical to the GSM test.
+    const ucs2LastTurn =
+      "AI: Amy will call you \u{1F44B} tomorrow at 9 AM to go over " +
+      "the pricing, the upgrades, the timing, ".repeat(8) +
+      "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {
+        name: "Pat Example",
+        f1: "v".repeat(130) + "1",
+        f2: "v".repeat(130) + "2",
+        f3: "v".repeat(130) + "3",
+        f4: "v".repeat(130) + "4",
+        f5: "v".repeat(130) + "5",
+        f6: "v".repeat(130) + "6",
+        f7: "v".repeat(130) + "7",
+        f8: "v".repeat(130) + "8",
+        f9: "v".repeat(130) + "9"
+      },
+      transcript: [firstTurn, ucs2LastTurn].join("\n"),
+      maxChars: 3000,
+      callDirection: "outbound" as const,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" }
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("\u{1F44B}");
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(text.endsWith("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+
+  it("keeps the Transcript section when the fields are under the 160 line cap", () => {
+    // Every field is under the 160 line cap, so the old guard never
+    // clipped one and fell through to the whole-body slice, which ate
+    // the whole Transcript section.
+    const text = composeIntakeLeadSms(floorBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+    expect(text.endsWith("and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+    // The fields gave way instead, but never below their deep floor
+    // (label + 40 chars + marker).
+    for (let i = 1; i <= 9; i++) {
+      const line = text.split("\n").find((l) => l.startsWith(`Field${i}: `));
+      expect(line).toBeDefined();
+      expect(line!.length).toBeGreaterThanOrEqual("Field1: ".length + 40 + "...".length);
+    }
+  });
+
+  it("keeps a 60-char tail when a kept span is clipped at its floor", () => {
+    const floor = "AI: ".length + "...".length + 60;
+    const clipped = clipIntakeKeptSpanMiddle(reproLastTurn, 10, floor, "AI: ".length);
+    expect(clipped).not.toBeNull();
+    expect(clipped!.length).toBeGreaterThanOrEqual(floor);
+    expect(clipped!.startsWith("AI: ")).toBe(true);
+    const markerAt = clipped!.indexOf("...");
+    expect(markerAt).toBeGreaterThan(0);
+    const tail = clipped!.slice(markerAt + "...".length);
+    expect(tail.length).toBeGreaterThanOrEqual(60);
+    expect(clipped!.endsWith("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.")).toBe(true);
+  });
+});
+
+/**
+ * Round 5 self-check: every documented minimum, floor or "always
+ * survives" promise in intake.ts trimming, proven at its floor, not
+ * just in the normal case. The list is in the PR reply.
+ */
+describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
+  const firstTurn = "AI: Hi, this is Acme's office, thanks for calling about selling your home.";
+  const clientTurn =
+    "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.";
+  const reproLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  // Nine long fields keep the body over the cap while a briefing or a
+  // digest grinds to its floor, so the floor is what the test reaches.
+  const nineLongFields = {
+    field1: "v".repeat(130) + "1",
+    field2: "v".repeat(130) + "2",
+    field3: "v".repeat(130) + "3",
+    field4: "v".repeat(130) + "4",
+    field5: "v".repeat(130) + "5",
+    field6: "v".repeat(130) + "6",
+    field7: "v".repeat(130) + "7",
+    field8: "v".repeat(130) + "8",
+    field9: "v".repeat(130) + "9"
+  };
+  const checkBase = {
+    businessName: "Acme",
+    lead: { name: "Pat Example", phone: "+16025550100" },
+    transcript: "",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 180
+  };
+
+  it("ends a kitchen-sink body within 10 segments", () => {
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: {
+        name: "Pat Example",
+        phone: "+16025550100",
+        field1: "v".repeat(130) + "1",
+        field2: "v".repeat(130) + "2",
+        field3: "v".repeat(130) + "3",
+        field4: "v".repeat(130) + "4",
+        field5: "v".repeat(130) + "5",
+        field6: "v".repeat(130) + "6",
+        field7: "v".repeat(130) + "7",
+        field8: "v".repeat(130) + "8",
+        field9: "v".repeat(130) + "9"
+      },
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n"),
+      flowContextNote: "Seller lead. " + "Briefing detail about the seller and the listing. ".repeat(40)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+  });
+
+  it("never grinds a body with no transcript below 160 chars", () => {
+    const noTranscriptBase = {
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", notes: "N".repeat(2000) }
+    };
+    const gsm = composeIntakeLeadSms({
+      ...noTranscriptBase,
+      flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(gsm)).toBeLessThanOrEqual(10);
+    expect(gsm.length).toBeGreaterThanOrEqual(160);
+    expect(gsm).toContain("Acme: AI follow-up call summary (AI intake).");
+    expect(gsm).not.toContain("ENDMARKER");
+    const ucs2 = composeIntakeLeadSms({
+      ...noTranscriptBase,
+      flowContextNote: `Briefing: \u{1F44B} ${"word ".repeat(600)}ENDMARKER`
+    });
+    expect(smsSegmentCount(ucs2)).toBeLessThanOrEqual(10);
+    expect(ucs2.length).toBeGreaterThanOrEqual(160);
+  });
+
+  it("elides a transcript line over 160 chars down to 160", () => {
+    const longFirstLine =
+      "AI: The seller wants to list within two weeks and has already spoken with another agent about pricing, the repairs, and the timing. " +
+      "The seller also asked for the comparables before the weekend and wants to know what the home could sell for. ";
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      transcript: [
+        longFirstLine,
+        "Client: We want to sell.",
+        "AI: I will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye."
+      ].join("\n"),
+      flowContextNote: "Seller lead. " + "Briefing detail about the seller and the listing. ".repeat(40)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    const firstLine = transcriptSection.split("\n")[1];
+    expect(firstLine.length).toBe(160);
+    expect(firstLine).toContain("...");
+  });
+
+  it("drops a briefing once it is label-only, instead of keeping its floor", () => {
+    // Round 7 supersedes the round-5 briefing floor: a briefing clipped
+    // to label plus marker carries no information, so the value order
+    // drops it before any line that still carries content is clipped.
+    // The briefing floor still exists as a pre-guard state (the shrink
+    // loop clips the 3,000-char briefing down to it), but it no longer
+    // survives a guard run.
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+      transcript: [firstTurn, clientTurn, reproLastTurn].join("\n"),
+      flowContextNote: "B".repeat(3000)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const briefingLine = text.split("\n").find((line) => line.startsWith("Call briefing:"));
+    expect(briefingLine).toBeUndefined();
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: ")).toBe(true);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection).toContain("4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.");
+  });
+
+  it("clips digest lines to their floors without losing their labels", () => {
+    const longClientTurn =
+      "Client: " +
+      "We have been thinking about selling for a while now, and the timing finally feels right for our family. ".repeat(6);
+    const longNextStepTurn =
+      "AI: " +
+      "I will pull the comparables, check the recent sales on your street, and send you a short summary to review at home tonight. ".repeat(4);
+    const text = composeIntakeLeadSms({
+      ...checkBase,
+      lead: { name: "Pat Example", phone: "+16025550100", ...nineLongFields },
+      transcript: [firstTurn, longClientTurn, longNextStepTurn, "Client: Sounds good, thanks."].join("\n"),
+      flowContextNote: "B".repeat(3000)
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const theySaid = text.split("\n").find((line) => line.startsWith("They said:"));
+    const nextStep = text.split("\n").find((line) => line.startsWith("Next step:"));
+    expect(theySaid).toBe("They said:...");
+    expect(nextStep).toBe("Next step:...");
+  });
+});
+
+/**
+ * Round 6: in UCS-2, the Transcript section and the last turn's address
+ * and sign-off must never disappear while anything above them can still
+ * give. On 86dd22c6a the whole-body slice cut the emoji (dropping the
+ * body to GSM and throwing away half the budget) and ate the whole
+ * Transcript section, while deep-clipped field lines, the empty briefing
+ * line and the digest all survived. The fix is a priority rule: before
+ * any whole-body slice, deep-clipped field values go down to label plus
+ * marker, then the empty briefing line and the digest section are
+ * dropped, then earlier transcript turns are dropped entirely; only then
+ * does the whole-body cut take from the middle of the header block,
+ * never from the end, so "Transcript:" plus the last turn's opening and
+ * 60-char tail survive.
+ */
+describe("composeIntakeLeadSms: Transcript section survives in UCS-2", () => {
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const ucs2Base = (n: number, L: number) => ({
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: "Short."
+  });
+  const gsmBase = (n: number, L: number) => ({
+    ...ucs2Base(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", gsmLastTurn].join("\n")
+  });
+  const assertSurvives = (text: string, ending: string) => {
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ending)).toBe(true);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+  };
+  const ucs2Ending = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmEnding = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+
+  it("keeps the Transcript section with 8 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(8, 130)), ucs2Ending);
+  });
+
+  it("keeps the Transcript section with 9 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(9, 130)), ucs2Ending);
+  });
+
+  it("keeps the label on every surviving field line with 9 long fields", () => {
+    // Round 7 value order: Field 1, the longest line, is clipped to
+    // label-only first and dropped on the next pass; Field 2 reaches
+    // label-only and survives because the body fits right after, and
+    // Fields 3 to 9 stay at the deep floor. Eight of the nine lines
+    // survive, and every surviving line keeps its label.
+    const text = composeIntakeLeadSms(ucs2Base(9, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const above = text.slice(0, text.indexOf("Transcript:"));
+    const fieldLines = above.split("\n").filter((line) => line.startsWith("Field"));
+    expect(fieldLines).toHaveLength(8);
+    for (const line of fieldLines) {
+      expect(line.startsWith("Field ")).toBe(true);
+      expect(line).toContain(": ");
+    }
+  });
+
+  it("keeps the Transcript section with 20 long fields in UCS-2", () => {
+    assertSurvives(composeIntakeLeadSms(ucs2Base(20, 130)), ucs2Ending);
+  });
+
+  it("keeps the Transcript section with 8, 9 and 20 long fields in GSM", () => {
+    assertSurvives(composeIntakeLeadSms(gsmBase(8, 130)), gsmEnding);
+    assertSurvives(composeIntakeLeadSms(gsmBase(9, 130)), gsmEnding);
+    assertSurvives(composeIntakeLeadSms(gsmBase(20, 130)), gsmEnding);
+  });
+
+  it("drops the briefing, digest and earlier turns before the last turn with 40 long fields in UCS-2", () => {
+    // Extreme case: the field values, briefing, digest and earlier turns
+    // all give way, and the header-block cut drops whole field lines
+    // (never the end of the body) if more is still needed. The last turn
+    // is clipped to its floor, which keeps a 30-char opening as well as
+    // its 60-char tail with the address and sign-off, while the
+    // Transcript section and the field labels survive.
+    const text = composeIntakeLeadSms(ucs2Base(40, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ucs2Ending)).toBe(true);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(text).not.toContain("Call briefing:");
+    expect(text).not.toContain("What was said:");
+    const above = text.slice(0, text.indexOf("Transcript:"));
+    const fieldLines = above.split("\n").filter((line) => line.startsWith("Field"));
+    expect(fieldLines.length).toBeGreaterThan(0);
+    for (const line of fieldLines) {
+      expect(line.startsWith("Field ")).toBe(true);
+      expect(line).toContain(": ");
+    }
+  });
+});
+
+/**
+ * Round 7: header lines are protected by identity, not position, and the
+ * final guard follows one order from least to most valuable. On c97433b46
+ * an inbound alert lost its business header and its runVars Address line
+ * (both wiped to label plus marker, because the field clips assumed the
+ * header sits at index 0 and started scanning at index 1), and
+ * zero-information lines outlived real content (a 40-field UCS-2 body
+ * ground its last turn to "AI: ...bout ..." while label-only field lines
+ * survived). The fix protects the business header, Outcome, Lead, Lead
+ * type and Address lines by what they are, drops zero-information lines
+ * first, then the digest section and earlier turns, then clips field
+ * values in stages (dropping a field line once it is label-only), and
+ * only then clips the last turn to a floor that keeps a 30-char head
+ * plus the 60-char tail.
+ */
+describe("composeIntakeLeadSms: header lines protected by identity and the value order", () => {
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmLastTurn =
+    "AI: Amy will call you tomorrow at 9 AM to go over " +
+    "the pricing, the upgrades, the timing, ".repeat(8) +
+    "and everything about 4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const ucs2Base = (n: number, L: number) => ({
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    flowContextNote: "Short."
+  });
+  const gsmBase = (n: number, L: number) => ({
+    ...ucs2Base(n, L),
+    transcript: ["AI: Hi Pat.", "Client: ok", gsmLastTurn].join("\n")
+  });
+  const inboundBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(9, 130),
+    transcript: ["AI: Hi Pat.", "Client: ok", ucs2LastTurn].join("\n"),
+    maxChars: 3000,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    runVars: { lead_type: "seller", address: "4567 West Example Boulevard, Mesa, AZ 85201" }
+  };
+  const ucs2Ending = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye \u{1F44B}";
+  const gsmEnding = "4567 West Example Boulevard, Mesa, AZ 85201. Goodbye.";
+
+  it("keeps the inbound business header, Lead type and Address lines", () => {
+    const text = composeIntakeLeadSms(inboundBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(text).toContain(
+      "Amy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain("Address: 4567 West Example Boulevard, Mesa, AZ 85201");
+    expect(text).toContain("Transcript:");
+    expect(text.endsWith(ucs2Ending)).toBe(true);
+  });
+
+  it("keeps the last turn opening with 40 long fields in UCS-2", () => {
+    const text = composeIntakeLeadSms(ucs2Base(40, 60));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lastLine = text.split("\n").at(-1) ?? "";
+    expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+    expect(lastLine.endsWith(ucs2Ending)).toBe(true);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+    expect(text).not.toContain("\n\n\n");
+  });
+
+  it("drops zero-information lines before any field line goes label-only", () => {
+    const text = composeIntakeLeadSms(ucs2Base(9, 130));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    // The fixture must actually push a field line to label-only, or the
+    // ordering claim is vacuous.
+    expect(lines.some((line) => /^Field \d+: \.\.\.$/.test(line))).toBe(true);
+    expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+    expect(lines.some((line) => line === "A...")).toBe(false);
+  });
+
+  it("keeps the last turn opening with 40 and 9 long fields in GSM", () => {
+    for (const text of [composeIntakeLeadSms(gsmBase(40, 60)), composeIntakeLeadSms(gsmBase(9, 130))]) {
+      expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+      const lastLine = text.split("\n").at(-1) ?? "";
+      expect(lastLine.startsWith("AI: Amy will call you")).toBe(true);
+      expect(lastLine.endsWith(gsmEnding)).toBe(true);
+      const lines = text.split("\n");
+      expect(lines.some((line) => line === "A...")).toBe(false);
+      expect(lines.some((line) => line === "Call briefing:...")).toBe(false);
+      expect(text).not.toContain("\n\n\n");
+    }
+  });
+});
+
+/**
+ * Round 8: after any trimming, one final cleanup runs that is not gated
+ * on the cap. On 432a57d5a each guard pass takes one step and the loop
+ * stops as soon as the cap is met, so whatever a step leaves behind is
+ * never cleaned: with 8 long fields the owner SMS keeps "What was said:"
+ * with nothing under it and the earlier turn survives as "A...". A grid
+ * sweep (0 to 12 fields, lengths 20 to 158, client turn 40/200/600
+ * chars, GSM and emoji) hits the orphan heading in 63 of 3666 cases.
+ * The cleanup drops orphan headings and speaker-initial remnants and
+ * collapses blank runs; it only removes text, so the cap still holds.
+ * It does not re-drop label-only lines: the guard already drops the
+ * zero-information lines whenever it runs, and the round-5 digest floors
+ * ("They said:...", "Next step:...") and the round-7 label-only field
+ * line are pinned to survive in fixtures where the guard exits early,
+ * so re-dropping them here would break those tests.
+ */
+describe("composeIntakeLeadSms: final cleanup after trimming", () => {
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const gsmLastTurn = "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.";
+  const ucs2LastTurn =
+    "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye \u{1F44B}";
+  const reproBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: fields(8, 149),
+    transcript: [
+      "AI: Hi Pat.",
+      "Client: we want to sell the house on Elm in the ",
+      gsmLastTurn
+    ].join("\n"),
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 60,
+    flowContextNote: "Short."
+  };
+  const isSectionHeading = (line: string) =>
+    line === "What was said:" || line === "Transcript:";
+  const hasOrphanHeading = (text: string): boolean => {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (!isSectionHeading(lines[i])) continue;
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === "") j++;
+      if (j >= lines.length || isSectionHeading(lines[j])) return true;
+    }
+    return false;
+  };
+
+  it("drops the orphan digest heading and the earlier-turn remnant", () => {
+    const text = composeIntakeLeadSms(reproBase);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    expect(hasOrphanHeading(text)).toBe(false);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(text.endsWith(`\n${gsmLastTurn}`)).toBe(true);
+  });
+
+  it("holds the cleanup properties across the grid sweep", () => {
+    // Same axes as the Bugbot sweep (0 to 12 fields, lengths 20 to 158,
+    // client turn 40/200/600 chars, GSM and emoji), with the lengths
+    // thinned to keep the suite fast.
+    const clientTurn = (chars: number) => `Client: ${"c".repeat(Math.max(0, chars - 8))}`;
+    for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+      for (const L of [20, 40, 60, 80, 100, 120, 140, 158]) {
+        for (const clientChars of [40, 200, 600]) {
+          for (const emoji of [false, true]) {
+            const text = composeIntakeLeadSms({
+              ...reproBase,
+              lead: fields(n, L),
+              transcript: [
+                "AI: Hi Pat.",
+                clientTurn(clientChars),
+                emoji ? ucs2LastTurn : gsmLastTurn
+              ].join("\n")
+            });
+            expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+            expect(hasOrphanHeading(text)).toBe(false);
+            const lines = text.split("\n");
+            expect(lines.some((line) => /^[A-Za-z]{1,3}\.\.\.$/.test(line))).toBe(false);
+            expect(text).not.toContain("\n\n\n");
+            expect(text).toContain("Transcript:");
+            expect((lines.at(-1) ?? "").startsWith("AI: Amy will call you")).toBe(true);
+          }
+        }
+      }
+    }
+  });
+});
+
+/**
+ * Round 9: the round-8 cleanup strips real transcript content even when
+ * nothing was trimmed. A continuation line ("Um...", "Ok...", "Bye...",
+ * "Hi...") matches the remnant pattern, and a transcript line that reads
+ * like a heading ("What was said:") matches the orphan-heading check, so
+ * on 36a8536be all five repros below come through with lines removed,
+ * while on 432a57d5a they come through unchanged. The fix: the cleanup
+ * only removes artifacts the trimmer itself produced. If nothing was
+ * trimmed it does not run at all; the orphan-heading check applies only
+ * to the composer's own headings, found by the composer's structure; and
+ * a remnant line is dropped only when the trimmed transcript holds more
+ * copies of it than the original did. The label-only digest floors stay
+ * as they are (product call, brief #12).
+ */
+describe("composeIntakeLeadSms: cleanup never strips real transcript lines", () => {
+  const fields = (n: number, L: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`field_${i + 1}`, "v".repeat(L) + String(i + 1)])
+    );
+  const shortBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {},
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" },
+    callerTurns: 1,
+    callDurationSec: 60,
+    flowContextNote: "Short."
+  };
+  // The text after the composer's "\nTranscript:\n" heading: the
+  // transcript is last in the body, so this is the whole transcript
+  // section, and it must equal the input byte for byte when nothing
+  // was trimmed.
+  const transcriptSection = (text: string): string =>
+    text.slice(text.indexOf("\nTranscript:\n") + "\nTranscript:\n".length);
+  const repros = [
+    "AI: Hi Pat.\nClient: I was going to say\nUm...\nAI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.",
+    "AI: Hi Pat.\nClient: Sure, that works.\nOk...\nAI: Amy will call you tomorrow. Bye...",
+    "AI: Hi Pat.\nClient: ok\nAI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa.\nBye...",
+    "AI: Hi Pat.\nClient: 👋 hello\nHi...\nAI: Amy will call you tomorrow. Goodbye 👋",
+    "AI: Hi Pat.\nClient: you asked me\nWhat was said:\nAI: Amy will call you tomorrow.\nClient: Thanks\nWhat was said:"
+  ];
+
+  it("keeps each short untrimmed transcript byte for byte", () => {
+    for (const transcript of repros) {
+      const text = composeIntakeLeadSms({ ...shortBase, transcript });
+      expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+      expect(transcriptSection(text)).toBe(transcript);
+    }
+  });
+
+  it("keeps a grid of short untrimmed transcripts byte for byte", () => {
+    const continuations = ["Um...", "No...", "Hi...", "Ok...", "Bye..."];
+    const headingLike = ["What was said:", "Transcript:"];
+    for (const cont of continuations) {
+      for (const heading of headingLike) {
+        for (const emoji of [false, true]) {
+          const transcript = [
+            "AI: Hi Pat.",
+            `Client: I was going to say\n${cont}`,
+            heading,
+            emoji
+              ? "AI: Amy will call you tomorrow. Goodbye 👋"
+              : "AI: Amy will call you tomorrow. Goodbye."
+          ].join("\n");
+          const text = composeIntakeLeadSms({ ...shortBase, transcript });
+          expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+          expect(transcriptSection(text)).toBe(transcript);
+        }
+      }
+    }
+  });
+
+  it("still drops the round-8 orphan heading and remnant when trimming happens", () => {
+    // The orphan repro from brief #11 (8 fields of "v" x149 plus i, short
+    // client turn): trimming does happen here, so the cleanup runs and
+    // must still drop the orphan digest heading and the "A..." remnant.
+    const gsmLastTurn =
+      "AI: Amy will call you tomorrow at 9 AM about 123 Example St, Mesa. Goodbye.";
+    const text = composeIntakeLeadSms({
+      ...shortBase,
+      lead: fields(8, 149),
+      transcript: [
+        "AI: Hi Pat.",
+        "Client: we want to sell the house on Elm in the ",
+        gsmLastTurn
+      ].join("\n")
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    expect(lines.some((line) => line === "What was said:")).toBe(false);
+    expect(lines.some((line) => line === "A...")).toBe(false);
+    expect(text.endsWith(`\n${gsmLastTurn}`)).toBe(true);
+  });
+});
+
 describe("voicemailMessageBeingLeft", () => {
   const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
   const cutShort = { ...held, voicemailCutShort: true };
@@ -2547,7 +4230,7 @@ describe("voicemailMessageBeingLeft", () => {
     expect(voicemailMessageBeingLeft(held, true)).toBe(true);
   });
 
-  it("is false when the end_call gate refused the read (Brittnee)", () => {
+  it("is false when the end_call gate refused the read (Sam)", () => {
     expect(voicemailMessageBeingLeft(cutShort, true)).toBe(false);
     expect(voicemailMessageBeingLeft(cutShort, false)).toBe(false);
   });
@@ -2593,7 +4276,7 @@ describe("resolveVoicemailOutcome", () => {
   });
 
   it("is not_left for a cut-short read and for a bare detection", () => {
-    // Brittnee: the model held the claim, the end_call gate refused, and
+    // Sam: the model held the claim, the end_call gate refused, and
     // the close handler resolved being-left to false before composing.
     expect(resolveVoicemailOutcome({ detected: true, messageBeingLeft: false })).toBe(
       "voicemail_not_left"
@@ -2610,7 +4293,7 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
     transcript: "",
     maxChars: 3000,
     callDirection: "outbound" as const,
-    leadE164: "+17193138743",
+    leadE164: "+16025550102",
     known: { name: "Brittnee Smith" }
   };
 
@@ -2738,5 +4421,78 @@ describe("intakeSystemInstruction: #2296 round 10 gatekeeper exception only wher
     const line = gatekeeperLine("BA Fitness", true);
     expect(line).not.toContain("as if the call just began");
     expect(line).toContain("introduce yourself to the lead once in a short line (who is calling and why)");
+  });
+});
+
+/**
+ * #2350 round 4 (Loupe thread PRRT_kwDOOKLE_c69JivS): a failed turns read
+ * must not render a guessed silent Outcome line. The intake summary
+ * transcript read in vps/voice-bridge/src/index.ts used to drop the turns
+ * query error, so turns was null, callerTurns became 0, and the summary
+ * claimed "answered, nobody spoke" on a call where the turns simply could
+ * not be read. The fix leaves callerTurns undefined on a turns read error,
+ * and composeIntakeLeadSms renders no live Outcome line without it.
+ */
+describe("composeIntakeLeadSms: unreadable transcript leaves the Outcome line off", () => {
+  const base = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const,
+    leadE164: "+16025550100",
+    known: { name: "Pat Example" }
+  };
+
+  it("leaves the Outcome line off when the turns read failed (callerTurns undefined)", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: undefined, callDurationSec: 15 });
+    expect(text).not.toContain("Outcome:");
+  });
+
+  it("still renders the silent line on an empty successful read with a known duration", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 0, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (15 s).");
+  });
+
+  it("still renders the spoke line on a successful read with one caller turn", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 1, callDurationSec: 15 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+  });
+});
+
+/**
+ * Source pin for the same fix: the bridge runtime is not importable by
+ * the unit suite (index.ts starts a server on import), so this guards
+ * the wiring in sendIntakeLeadSms the way
+ * tests/voice-bridge-owner-summary-pins.test.ts does.
+ */
+describe("sendIntakeLeadSms: turns read error never guesses a silent Outcome", () => {
+  const index = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
+  const fnStart = index.indexOf("async function sendIntakeLeadSms");
+  const fnEnd = index.indexOf("\nasync function ", fnStart + 1);
+  const fn = index.slice(fnStart, fnEnd);
+
+  it("destructures the turns query error instead of dropping it", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fn).toContain("const { data: turns, error: turnsError } = await supabase");
+  });
+
+  it("only sets callerTurns and the transcript text when the turns read succeeded", () => {
+    const errAt = fn.indexOf("if (turnsError) {");
+    expect(errAt).toBeGreaterThan(-1);
+    const elseAt = fn.indexOf("} else {", errAt);
+    expect(elseAt).toBeGreaterThan(errAt);
+    const turnsAt = fn.indexOf("callerTurns = (turns ?? [])", elseAt);
+    expect(turnsAt).toBeGreaterThan(elseAt);
+    const transcriptAt = fn.indexOf("transcript = (turns ?? [])", elseAt);
+    expect(transcriptAt).toBeGreaterThan(elseAt);
+    const composeAt = fn.indexOf("composeIntakeLeadSms({");
+    expect(composeAt).toBeGreaterThan(turnsAt);
+  });
+
+  it("warns like the existing non-fatal read warning when the turns read fails", () => {
+    expect(fn).toContain(
+      'console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);'
+    );
   });
 });

@@ -367,6 +367,7 @@ const EXEMPT: Record<string, string> = {
   voice_transfer_notifications: "dedupe key + outcome only",
   vps_gateway_tokens: "infrastructure",
   vps_migration_locks: "infrastructure",
+  hostinger_purchase_locks: "infrastructure",
   vps_posture_reports: "infrastructure",
   vps_box_events:
     "Redacted per-box telemetry: metrics, journals, docker, and Hostinger actions. Not person content. Cascades with the business. Service-role only. Kept 30 days.",

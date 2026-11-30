@@ -7,6 +7,10 @@ import {
   sendRingoutOwnerSms,
   type RingoutOwnerSmsDb
 } from "../supabase/functions/_shared/voice_ringout_owner_sms";
+import {
+  callerSpokeOnCall,
+  derivePlaceCallOutcome
+} from "../supabase/functions/_shared/ai_flows/call_outcome";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const callEndSrc = readFileSync(
@@ -492,5 +496,361 @@ describe("telnyx-voice-call-end unanswered hangup", () => {
     expect(branch).toContain("voice_release_reservation_on_answer_fail");
     expect(callEndSrc.slice(end)).not.toContain("sendRingoutOwnerSms");
     expect(callEndSrc.match(/sendRingoutOwnerSms/g)).toHaveLength(2);
+  });
+});
+
+describe("derivePlaceCallOutcome", () => {
+  it("scores a silent connected call as no_answer for the cadence", () => {
+    // Pat Example, Nov 25 8:31 AM MST: 15 s, AI greeting only, zero
+    // caller turns, no machine verdict. The no-answer text must fire.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: false
+      })
+    ).toBe("no_answer");
+  });
+
+  it("keeps answered when the caller spoke at least once", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: true
+      })
+    ).toBe("answered");
+  });
+
+  it("keeps answered when caller speech is unknown (missing transcript row)", () => {
+    // A missing row means the hangup raced the bridge finalize. Unknown is
+    // not silence: never downgrade on missing data.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: null
+      })
+    ).toBe("answered");
+  });
+
+  it("a machine verdict still rides no_answer even when the caller spoke", () => {
+    // The machine greeting itself is recorded as a caller turn, so caller
+    // speech must not override the AMD stamp.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: true,
+        answered: true,
+        callerSpoke: true
+      })
+    ).toBe("no_answer");
+  });
+
+  it("a transfer still wins over silence and a machine verdict", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: true,
+        machine: true,
+        answered: true,
+        callerSpoke: false
+      })
+    ).toBe("transferred");
+  });
+
+  it("an unanswered leg stays no_answer", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: false,
+        callerSpoke: null
+      })
+    ).toBe("no_answer");
+  });
+});
+
+type ScriptedResult = { data?: unknown; error?: { message: string } | null };
+
+/** Chainable fake supabase for the transcript reads: one scripted result per terminal await. */
+function transcriptDb(results: ScriptedResult[], over: { throwOnFrom?: boolean } = {}) {
+  let idx = 0;
+  const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
+  const next = (): ScriptedResult => results[idx++] ?? { data: null, error: null };
+  const from = (table: string) => {
+    if (over.throwOnFrom) throw new Error("db down");
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "eq"]) {
+      builder[m] = (...args: unknown[]) => {
+        calls.push({ table, name: m, args });
+        return builder;
+      };
+    }
+    builder["maybeSingle"] = async () => {
+      calls.push({ table, name: "maybeSingle", args: [] });
+      return next();
+    };
+    builder["limit"] = async (...args: unknown[]) => {
+      calls.push({ table, name: "limit", args });
+      return next();
+    };
+    return builder;
+  };
+  return { db: { from }, calls };
+}
+
+async function muted<T>(fn: () => Promise<T>): Promise<T> {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    return await fn();
+  } finally {
+    err.mockRestore();
+  }
+}
+
+describe("callerSpokeOnCall", () => {
+  const TRANSCRIPT = { id: "tr-1", status: "completed" };
+
+  /** Instant sleep that records every pause, so settle timing stays a pin. */
+  function instantSleep() {
+    const sleeps: number[] = [];
+    return {
+      sleeps,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+      }
+    };
+  }
+
+  it("returns true when at least one caller turn has non-empty content", async () => {
+    const { db, calls } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      {
+        data: [{ content: "   " }, { content: null }, { content: "Hello?" }],
+        error: null
+      }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(true);
+    expect(calls).toContainEqual({
+      table: "voice_call_transcripts",
+      name: "eq",
+      args: ["call_control_id", CALL]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "eq",
+      args: ["transcript_id", "tr-1"]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "eq",
+      args: ["role", "caller"]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "limit",
+      args: [1000]
+    });
+  });
+
+  it("returns false for the silent call: transcript present, zero non-empty caller turns", async () => {
+    const { db } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: [{ content: "   " }, { content: "" }, { content: null }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+
+  it("returns false when the transcript has no caller turns at all", async () => {
+    const empty = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(empty.db, CALL)).toBe(false);
+    const nullData = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await callerSpokeOnCall(nullData.db, CALL)).toBe(false);
+  });
+
+  it("returns null when the transcript row is missing (hangup raced the finalize)", async () => {
+    const { db, calls } = transcriptDb([{ data: null, error: null }]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+    expect(calls.filter((c) => c.table === "voice_call_transcript_turns")).toEqual([]);
+    const noId = transcriptDb([{ data: {}, error: null }]);
+    expect(await callerSpokeOnCall(noId.db, CALL)).toBeNull();
+  });
+
+  it("returns null on a transcript lookup error, without reading turns", async () => {
+    const { db, calls } = transcriptDb([{ data: null, error: { message: "transcripts db" } }]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+    expect(calls.filter((c) => c.table === "voice_call_transcript_turns")).toEqual([]);
+  });
+
+  it("returns null on a turns lookup error", async () => {
+    const { db } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: null, error: { message: "turns db" } }
+    ]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+  });
+
+  it("returns null when the client throws", async () => {
+    const { db } = transcriptDb([], { throwOnFrom: true });
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+  });
+
+  it("selects the transcript status along with the id", async () => {
+    const { db, calls } = transcriptDb([
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+    expect(calls).toContainEqual({
+      table: "voice_call_transcripts",
+      name: "select",
+      args: ["id, status"]
+    });
+  });
+
+  it("returns false for a completed row with zero non-empty caller turns", async () => {
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [{ content: "   " }, { content: null }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+
+  it("returns null while the row stays in_progress, and the call stays answered", async () => {
+    // The hangup webhook raced the bridge finalize: the caller's only words
+    // may not be saved yet, so unknown must never score as silence.
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null }
+    ]);
+    const spoke = await callerSpokeOnCall(db, CALL, { sleep });
+    expect(spoke).toBeNull();
+    expect(sleeps).toEqual([1000, 1000, 1000]);
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: spoke
+      })
+    ).toBe("answered");
+  });
+
+  it("returns false when the row completes on the second read with zero caller turns", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBe(false);
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns true right away when an in_progress row already has a caller turn", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [{ content: "Hello?" }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBe(true);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("returns null for an errored row", async () => {
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "errored" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+  });
+
+  it("returns null for a row with no status: unknown, never silence", async () => {
+    // A status-less row takes the unknown path, not the completed path.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+  });
+
+  it("returns null when the row is gone on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the settle turns read errors", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: null, error: { message: "turns db" } }
+    ]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL, { sleep }))).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the row errors on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "errored" }, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("uses the real 1 s pause per settle read when no sleep is injected", async () => {
+    // Production path: no opts, so the default setTimeout sleep runs. One
+    // real second; the row completes on the second read.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+});
+
+describe("telnyx-voice-call-end silent connected call", () => {
+  it("derives the cadence outcome from caller turns in the flow_run branch only", () => {
+    const start = callEndSrc.indexOf("} else if (obCtx.flow_run) {");
+    const end = callEndSrc.indexOf("if (!answered) {", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const branch = callEndSrc.slice(start, end);
+    expect(branch).toContain("callerSpokeOnCall");
+    expect(branch).toContain("derivePlaceCallOutcome");
+    expect(branch).toContain("resumeFlowRunWithCallOutcome");
+    // The warm-call path decides on its own flags and never consults turns.
+    const warmStart = callEndSrc.indexOf("if (warmHangup) {");
+    const warmEnd = callEndSrc.indexOf("} else if (obCtx.flow_run) {", warmStart);
+    expect(warmStart).toBeGreaterThan(0);
+    expect(warmEnd).toBeGreaterThan(warmStart);
+    expect(callEndSrc.slice(warmStart, warmEnd)).not.toContain("callerSpokeOnCall");
+    expect(callEndSrc.slice(warmStart, warmEnd)).not.toContain("derivePlaceCallOutcome");
   });
 });

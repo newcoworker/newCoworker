@@ -5,7 +5,9 @@
  * Writers (status-guarded, so only the FIRST outcome lands):
  *   - telnyx-voice-call-end on the outbound leg's hangup ("transferred" /
  *     "answered" / "no_answer", derived from the session's transfer_initiated
- *     stamp and the reservation's answer_issued_at);
+ *     stamp, the reservation's answer_issued_at, and the caller-turn read:
+ *     an answered leg with no caller speech scores "no_answer", while a
+ *     missing transcript row is unknown and keeps "answered");
  *   - telnyx-voice-call-end on an inbound AI-intake hangup when a
  *     `wait_for_call` step stamped `flow_run` ("answered"). The bridge also
  *     writes this, after captured fields; hangup is the timely backstop when
@@ -29,6 +31,134 @@ import { callOutcomeCompanionVars, callOutcomeLabel } from "./call_outcome_meta.
 
 /** Outcomes a voice-path resume can deliver (sweep adds "no_answer" on timeout). */
 export type PlaceCallOutcome = "transferred" | "answered" | "no_answer";
+
+/**
+ * Inputs for deriving the outcome a place_ai_call hangup resumes with.
+ * `callerSpoke` is null when the transcript row is missing or unreadable:
+ * the hangup raced the bridge finalize, so caller speech is UNKNOWN, not
+ * silence, and the derivation must keep the current "answered".
+ */
+export type PlaceCallOutcomeInput = {
+  transferInitiated: boolean;
+  machine: boolean;
+  answered: boolean;
+  callerSpoke: boolean | null;
+};
+
+/**
+ * Derive the outcome from the session stamps and the caller-turn read. A
+ * connected leg with no caller speech is a no-answer for cadence purposes:
+ * the lead never engaged (Pat Example, 15 s, AI greeting only, the
+ * no-answer text skipped because the leg counted as "answered"). Transfer
+ * and machine verdicts keep their existing precedence.
+ */
+export function derivePlaceCallOutcome(input: PlaceCallOutcomeInput): PlaceCallOutcome {
+  if (input.transferInitiated) return "transferred";
+  if (input.machine) return "no_answer";
+  if (input.answered && input.callerSpoke === false) return "no_answer";
+  return input.answered ? "answered" : "no_answer";
+}
+
+/**
+ * Did the caller say anything on this leg? Reads the transcript row for
+ * the call_control_id, then its caller turns. Returns null when the row is
+ * missing or either read fails: unknown, never silence. Only a row with
+ * status "completed" and zero non-empty caller turns is silence. A row
+ * with status "errored" is unknown. A row still "in_progress" may not
+ * have the caller's words saved yet (the bridge writes a turn only on
+ * turnComplete and finalizes the row when the media stream stops, so a
+ * hangup webhook can win that race), so it is re-read a few times with a
+ * short pause: if it turns completed, the caller turns are read then and
+ * decide; if it is still in_progress after the last read, unknown. Any
+ * caller turn with non-empty content returns true right away, whatever
+ * the status. The 1000 cap only bounds the read; no follow-up call has
+ * that many caller turns.
+ *
+ * `opts.sleep` overrides the settle pause; tests pass an instant no-op so
+ * the settle reads stay fast, production uses the real 1 s pause.
+ */
+export async function callerSpokeOnCall(
+  supabase: AnyClient,
+  callControlId: string,
+  opts: { sleep?: (ms: number) => Promise<void> } = {}
+): Promise<boolean | null> {
+  const sleep =
+    opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  try {
+    const transcript = await readTranscriptRow(supabase, callControlId);
+    if (!transcript) return null;
+    const turns = await readCallerTurns(supabase, transcript.id);
+    if (turns === null) return null;
+    if (hasCallerSpeech(turns)) return true;
+    if (transcript.status === "completed") return false;
+    if (transcript.status === "errored") return null;
+    if (transcript.status !== "in_progress") return null;
+    for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_READS; attempt++) {
+      await sleep(TRANSCRIPT_SETTLE_DELAY_MS);
+      const settled = await readTranscriptRow(supabase, callControlId);
+      if (!settled) return null;
+      if (settled.status === "completed") {
+        const settledTurns = await readCallerTurns(supabase, settled.id);
+        if (settledTurns === null) return null;
+        return hasCallerSpeech(settledTurns);
+      }
+      if (settled.status === "errored") return null;
+    }
+    return null;
+  } catch (e) {
+    console.error("call_outcome: caller spoke check threw", e);
+    return null;
+  }
+}
+
+/** How many times to re-read an in_progress transcript row before giving up. */
+const TRANSCRIPT_SETTLE_READS = 3;
+/** Pause between re-reads of an in_progress transcript row (ms). */
+const TRANSCRIPT_SETTLE_DELAY_MS = 1000;
+
+type TranscriptRow = { id: string; status: string | null };
+
+/** Read the transcript row for a call, with its finalize status. Null when the row is missing or the read fails. */
+async function readTranscriptRow(
+  supabase: AnyClient,
+  callControlId: string
+): Promise<TranscriptRow | null> {
+  const { data: transcript, error: transcriptErr } = await supabase
+    .from("voice_call_transcripts")
+    .select("id, status")
+    .eq("call_control_id", callControlId)
+    .maybeSingle();
+  if (transcriptErr) {
+    console.error("call_outcome: transcript lookup", transcriptErr);
+    return null;
+  }
+  const row = transcript as { id?: string; status?: string | null } | null;
+  if (!row?.id) return null;
+  return { id: row.id, status: row.status ?? null };
+}
+
+/** Read the caller turns for a transcript. Null when the read fails. */
+async function readCallerTurns(
+  supabase: AnyClient,
+  transcriptId: string
+): Promise<Array<{ content?: string | null }> | null> {
+  const { data: turns, error: turnsErr } = await supabase
+    .from("voice_call_transcript_turns")
+    .select("content")
+    .eq("transcript_id", transcriptId)
+    .eq("role", "caller")
+    .limit(1000);
+  if (turnsErr) {
+    console.error("call_outcome: caller turns lookup", turnsErr);
+    return null;
+  }
+  return (turns ?? []) as Array<{ content?: string | null }>;
+}
+
+/** True when at least one caller turn has non-empty content. */
+function hasCallerSpeech(turns: Array<{ content?: string | null }>): boolean {
+  return turns.some((t) => (t.content ?? "").trim().length > 0);
+}
 
 // Minimal structural client (matches the _shared convention).
 // deno-lint-ignore no-explicit-any

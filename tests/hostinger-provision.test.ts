@@ -18,10 +18,12 @@ import {
   DEFAULT_TIER_PRICE_ITEM,
   VPS_SIZE_PRICE_ITEM,
   assertPurchasePreconditions,
+  defaultPurchaseHostname,
   isValidHostingerHostname,
   truncateBusinessId
 } from "@/lib/hostinger/provision";
 import type { HostingerClient } from "@/lib/hostinger/client";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 
 function makeClientStub<T extends Record<string, unknown> = Record<string, never>>(
   overrides: T = {} as T
@@ -40,6 +42,11 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
       orderId: "o1",
       virtualMachines: [{ id: 42, state: "initial" }]
     }),
+    // Standalone /setup for a payment_initiated VM Hostinger created
+    // without running the purchase-embedded setup (KYP, Nov 27 2026).
+    setupVirtualMachine: vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
     deletePublicKey: vi.fn().mockResolvedValue(undefined),
     getVirtualMachine: vi.fn(),
     installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
@@ -52,6 +59,7 @@ function makeClientStub<T extends Record<string, unknown> = Record<string, never
     createPublicKey: ReturnType<typeof vi.fn>;
     createPostInstallScript: ReturnType<typeof vi.fn>;
     purchaseVirtualMachine: ReturnType<typeof vi.fn>;
+    setupVirtualMachine: ReturnType<typeof vi.fn>;
     deletePublicKey: ReturnType<typeof vi.fn>;
     getVirtualMachine: ReturnType<typeof vi.fn>;
     installMonarx: ReturnType<typeof vi.fn>;
@@ -118,6 +126,34 @@ const fakeKeypair = {
   fingerprintSha256: "SHA256:abcdef"
 };
 
+/**
+ * In-memory purchase lock: single non-blocking claim, JS-atomic
+ * check-and-set. Module scope so every provisionVpsForBusiness call site
+ * can inject a fresh one: the lock dep is required since round 2, and a
+ * call without it fails closed instead of buying unserialized.
+ */
+function makeFakePurchaseLock() {
+  let heldBy: string | null = null;
+  const events: string[] = [];
+  return {
+    events,
+    lock: {
+      acquire: async ({ businessId }: { businessId: string }) => {
+        if (heldBy !== null) return null;
+        heldBy = businessId;
+        events.push(`acquired:${businessId}`);
+        return {
+          release: async () => {
+            heldBy = null;
+            events.push(`released:${businessId}`);
+          },
+          heartbeat: async () => true
+        };
+      }
+    }
+  };
+}
+
 describe("provisionVpsForBusiness", () => {
   it("runs the full happy path: keypair → upload → purchase → poll → monarx → persist (no Hostinger post-install hook)", async () => {
     const client = makeClientStub({
@@ -154,6 +190,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -256,6 +293,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -319,6 +357,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -348,6 +387,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -408,6 +448,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -468,6 +509,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -514,6 +556,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -564,6 +607,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -581,6 +625,613 @@ describe("provisionVpsForBusiness", () => {
       );
       expect((e as Error).message).toMatch(/refusing to guess which VM/);
     }
+  });
+
+  it("matches a payment_initiated VM by its default hostname and runs setup immediately (KYP replay)", async () => {
+    // KYP, Nov 27 2026: Hostinger created VM 2206540 at 4:01:04 AM MST with
+    // its default hostname (srv2206540.hstgr.cloud) and never ran the
+    // purchase-embedded setup, so the hostname-only poll burned the full
+    // 25 minutes waiting for a VM wearing nc-<biz>.newcoworker.com that
+    // could never appear. The poll must match the unbuilt box (fresh,
+    // right plan, default hostname, no template) within one poll and run
+    // /setup with the purchase payload immediately, instead of waiting
+    // for the hostname to change on its own.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 2206540,
+          state: "initial",
+          hostname: "srv2206540.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 2206540,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "2206540",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    const phases: string[] = [];
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsert,
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        onProgress: (p) => { phases.push(p); }
+      }
+    );
+
+    expect(result.virtualMachineId).toBe(2206540);
+    expect(result.publicIp).toBe("1.2.3.4");
+    // Found within one poll after the empty first list, not after a
+    // 25-minute wait for the purchase hostname.
+    expect(listVirtualMachines).toHaveBeenCalledTimes(2);
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(setupVirtualMachine).toHaveBeenCalledTimes(1);
+    const [setupVmId, setupPayload] = setupVirtualMachine.mock.calls[0];
+    expect(setupVmId).toBe(2206540);
+    expect(setupPayload.hostname).toBe(
+      purchaseVirtualMachine.mock.calls[0][0].setup.hostname
+    );
+    expect(setupPayload.template_id).toBe(DEFAULT_TEMPLATE_ID);
+    expect(phases).toEqual([
+      "keypair_generated",
+      "public_key_uploaded",
+      "purchase_initiated",
+      "purchase_pending",
+      "purchase_completed",
+      "vps_running",
+      "monarx_installed",
+      "ssh_key_persisted"
+    ]);
+  });
+
+  it("matches a payment_initiated VM with no hostname yet and runs setup immediately (KYP)", async () => {
+    // Hostinger may create the payment_initiated box with no hostname at
+    // all (not even the default srvNNNNNNN.hstgr.cloud): an unset hostname
+    // is the same "setup never ran" tell as the default one, so the poll
+    // must match it and run /setup immediately. This also covers the
+    // logger's `vm.hostname ?? null` fallback on the setup path.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 2206540,
+          state: "initial",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 2206540,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "2206540",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsert,
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        }
+      }
+    );
+
+    expect(result.virtualMachineId).toBe(2206540);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(setupVirtualMachine.mock.calls[0][0]).toBe(2206540);
+  });
+
+  it("does not run setup for a pending-order VM that already wears the purchase hostname", async () => {
+    // A hostname match means Hostinger applied the purchase-embedded
+    // setup; calling /setup again would re-provision a box that is
+    // already building. Only the default-hostname (unbuilt) match runs it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockImplementation(async () => {
+      const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+      return [
+        {
+          id: 42,
+          state: "initial",
+          hostname: purchaseArg.setup.hostname,
+          created_at: new Date().toISOString()
+        }
+      ];
+    });
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValueOnce({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(42);
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+
+  it("throws instead of guessing when two fresh unbuilt VMs share the default-hostname shape", async () => {
+    // Two concurrent purchases (another business, same plan, same
+    // seconds) both leave unbuilt default-hostname boxes. With two
+    // candidates there is no safe attribution, so fail closed like the
+    // hostname multiple-match does and never run setup on either.
+    const freshCreatedAt = new Date().toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      { id: 2206540, state: "initial", hostname: "srv2206540.hstgr.cloud", plan: "KVM 1", created_at: freshCreatedAt },
+      { id: 2206541, state: "initial", hostname: "srv2206541.hstgr.cloud", plan: "KVM 1", created_at: freshCreatedAt }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/refusing to guess which VM/);
+      expect((e as Error).message).toMatch(/2 fresh VMs match/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM whose plan does not match the purchase", async () => {
+    // A default-hostname box of the wrong size is another business's
+    // order (or another attempt's), not this one. The poll must keep
+    // waiting instead of adopting it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 4",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM with no plan label", async () => {
+    // A plan the API did not report cannot be attributed to this order:
+    // normalizeHostingerPlanSlug returns null, so the box is not a
+    // candidate and the poll keeps waiting instead of adopting it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM with an unknown plan label", async () => {
+    // "KVM 16" normalizes to no known size, so the plan check fails and
+    // the box is not a candidate. The unknown slug also exercises the
+    // final `kvm8` comparison and the null arm of the plan normalizer.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 16",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores a stale unbuilt VM created before the purchase", async () => {
+    // A default-hostname box that predates this order is a leftover from
+    // an earlier attempt or another business, not this order's VM.
+    const staleCreatedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: staleCreatedAt
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores an unbuilt VM already recorded in vps_inventory", async () => {
+    // An inventory row means the box belongs to a previous order, even
+    // when it still wears a default hostname and looks fresh.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn()
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: vi.fn(),
+            listVpsInventory: vi.fn().mockResolvedValue([
+              { vm_id: 2206540, assigned_business_id: "biz-0", state: "available" }
+            ])
+          }
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+      expect(setupVirtualMachine).not.toHaveBeenCalled();
+    }
+  });
+
+  it("waits out a slow setup instead of abandoning the paid box (Scar Fairy)", async () => {
+    // Scar Fairy: Hostinger setup can take hours. Once the unbuilt box
+    // is matched and /setup runs, a long installing phase must be waited
+    // out on the same VM id, never treated as a failure, never retired,
+    // and never re-purchased.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 2206540,
+        state: "initial",
+        hostname: "srv2206540.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const getVirtualMachine = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+      .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+      .mockResolvedValueOnce({ id: 2206540, state: "installing", ipv4: [] })
+      .mockResolvedValueOnce({
+        id: 2206540,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({ id: "row-uuid" }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        }
+      }
+    );
+    expect(result.virtualMachineId).toBe(2206540);
+    expect(result.publicIp).toBe("1.2.3.4");
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(getVirtualMachine).toHaveBeenCalledTimes(4);
   });
 
   it("emits purchase_pending before the inventory read, so a failing read still leaves a pending row", async () => {
@@ -607,6 +1258,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -656,6 +1308,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -672,34 +1325,38 @@ describe("provisionVpsForBusiness", () => {
     // over a minute must re-emit (carrying the same purchaseStartedAt) so
     // the stuck-job checker never claims the job mid-settle.
     const T0 = Date.now();
-    let nowCalls = 0;
-    const now = vi.fn(() => {
-      nowCalls += 1;
-      return nowCalls <= 3 ? T0 : T0 + 61_000;
-    });
-    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
     const purchaseVirtualMachine = vi.fn().mockResolvedValue({
       orderId: "o-pending",
       virtualMachines: [],
       status: "payment_initiated",
       subscriptionId: null
     });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => {
+        const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
+        return [
+          {
+            id: 42,
+            state: "initial",
+            hostname: purchaseArg.setup.hostname,
+            created_at: new Date(T0 + 30_000).toISOString()
+          }
+        ];
+      });
+    // The fake clock jumps 61s once the poll starts ticking (first
+    // list-VMs call): the up-front stamps stay at T0, and the poll's
+    // first iteration sees T0 + 61s, so its beat re-emits with a positive
+    // elapsedMs. Keyed on the list call, not on a now() call count, so
+    // the lock wait's own deadline call does not shift the jump.
+    const now = vi.fn(() =>
+      listVirtualMachines.mock.calls.length === 0 ? T0 : T0 + 61_000
+    );
+    const progress: Array<{ phase: string; detail: Record<string, unknown> }> = [];
     const client = makeClientStub({
       purchaseVirtualMachine,
-      listVirtualMachines: vi
-        .fn()
-        .mockResolvedValueOnce([])
-        .mockImplementation(async () => {
-          const purchaseArg = purchaseVirtualMachine.mock.calls[0][0];
-          return [
-            {
-              id: 42,
-              state: "initial",
-              hostname: purchaseArg.setup.hostname,
-              created_at: new Date(T0 + 30_000).toISOString()
-            }
-          ];
-        }),
+      listVirtualMachines,
       getVirtualMachine: vi.fn().mockResolvedValue({
         id: 42,
         state: "running",
@@ -716,6 +1373,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 300_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -770,6 +1428,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -827,6 +1486,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 50
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -867,6 +1527,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 50
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -924,6 +1585,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -969,6 +1631,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 10_000
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -1014,6 +1677,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 25 * 60 * 1000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep,
@@ -1065,6 +1729,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1107,6 +1772,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1152,6 +1818,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1198,6 +1865,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1246,6 +1914,7 @@ describe("provisionVpsForBusiness", () => {
         readyTimeoutMs: 10_000
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1285,6 +1954,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1331,6 +2001,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1367,6 +2038,7 @@ describe("provisionVpsForBusiness", () => {
     await provisionVpsForBusiness(
       { businessId: "biz-term", tier: "starter", pollIntervalMs: 1, ...input },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1412,6 +2084,7 @@ describe("provisionVpsForBusiness", () => {
     await provisionVpsForBusiness(
       { businessId: "biz-term-m", tier: "starter", billingPeriod: "monthly", pollIntervalMs: 1 },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -1457,6 +2130,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1518,6 +2192,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1576,6 +2251,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1636,6 +2312,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1687,6 +2364,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1723,6 +2401,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn(),
@@ -1775,6 +2454,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -1801,6 +2481,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -1843,6 +2524,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1891,6 +2573,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -1917,6 +2600,7 @@ describe("provisionVpsForBusiness", () => {
         await provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn(),
@@ -1972,6 +2656,7 @@ describe("provisionVpsForBusiness", () => {
         await provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn()
@@ -2027,6 +2712,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2052,6 +2738,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2074,6 +2761,7 @@ describe("provisionVpsForBusiness", () => {
       await provisionVpsForBusiness(
         { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined),
@@ -2105,6 +2793,7 @@ describe("provisionVpsForBusiness", () => {
         provisionVpsForBusiness(
           { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep: vi.fn().mockResolvedValue(undefined),
@@ -2131,6 +2820,7 @@ describe("provisionVpsForBusiness", () => {
           pollIntervalMs: 1
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn()
@@ -2165,6 +2855,7 @@ describe("provisionVpsForBusiness", () => {
             readyTimeoutMs: 15 * 60 * 1000
           },
           {
+            purchaseLock: makeFakePurchaseLock().lock as never,
             client: client as unknown as HostingerClient,
             generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
             sleep
@@ -2191,6 +2882,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined)
@@ -2217,6 +2909,7 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
+          purchaseLock: makeFakePurchaseLock().lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
           sleep: vi.fn().mockResolvedValue(undefined)
@@ -2255,6 +2948,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2317,6 +3011,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2361,6 +3056,7 @@ describe("provisionVpsForBusiness", () => {
         tier: "starter",
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn().mockResolvedValue(undefined),
@@ -2397,6 +3093,7 @@ describe("provisionVpsForBusiness", () => {
         pollIntervalMs: 1
       },
       {
+        purchaseLock: makeFakePurchaseLock().lock as never,
         client: client as unknown as HostingerClient,
         generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
         sleep: vi.fn(),
@@ -2915,5 +3612,2043 @@ describe("truncateBusinessId", () => {
     expect(truncateBusinessId("ab--")).toBe("ab");
     expect(truncateBusinessId("---")).toBe("unknown");
     expect(truncateBusinessId("!!!")).toBe("unknown");
+  });
+});
+
+describe("provisionVpsForBusiness concurrent-purchase attribution (round 1)", () => {
+  const PURCHASE_START = Date.parse("2026-11-27T12:00:00Z");
+  const CEILING_MS = 10 * 60 * 1000;
+
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  function runningVmStub(id: number) {
+    return vi.fn().mockResolvedValue({
+      id,
+      state: "running",
+      ipv4: [{ id: 1, address: "1.2.3.4" }]
+    });
+  }
+
+  it("never sets up another business's box when a concurrent purchase is unresolved (repro)", async () => {
+    // NCPO repro, Nov 27 2026: two concurrent same-plan purchases. Check 1
+    // lists only the foreign box (3000001, initial, default hostname, KVM 1,
+    // created now); check 2 lists it beside ours (3000002, same shape).
+    // Today the poll matches 3000001 on check 1 and runs /setup on it.
+    // Expected: 3000001 is never set up. The guard read reports another
+    // business's unresolved purchase at the same size, so unbuilt
+    // attribution is skipped and the poll keeps waiting instead of guessing.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          id: 3000001,
+          state: "initial",
+          hostname: "srv3000001.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ])
+      .mockImplementation(async () => [
+        {
+          id: 3000001,
+          state: "initial",
+          hostname: "srv3000001.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        },
+        {
+          id: 3000002,
+          state: "initial",
+          hostname: "srv3000002.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: fakeLock.lock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([
+            { businessId: "biz-other", purchaseStartedAtMs: Date.now() }
+          ])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
+
+  it("ignores an unbuilt box created after the 10-minute attribution ceiling", async () => {
+    // Hostinger history: the VM appeared 17 to 46s after the POST on all 11
+    // buys. A same-plan unbuilt box created at purchaseStartedAt + 11 min
+    // belongs to a later purchase, not this one, so the poll must not match
+    // it and times out instead of running /setup on it.
+    let nowMs = PURCHASE_START;
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date(PURCHASE_START + 11 * 60 * 1000).toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: async (ms: number) => {
+            nowMs += ms;
+          },
+          now: () => nowMs,
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(PURCHASE_START + CEILING_MS).toBe(PURCHASE_START + 10 * 60 * 1000);
+  });
+
+  it("fails closed when the unresolved-purchase guard read fails", async () => {
+    // The guard read is the only thing standing between the poll and a
+    // foreign box: when it errors, the poll must throw instead of guessing
+    // attribution is safe.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          listUnresolvedPurchases: vi.fn().mockRejectedValue(new Error("guard read down"))
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error & { endpoint?: unknown }).endpoint).toBe(
+        "/api/vps/v1/virtual-machines"
+      );
+      expect((e as Error).message).toMatch(/guard read failed/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+
+  it("matches by subscription id first when the order response carries one", async () => {
+    // Identifier first: when the purchase response carries a subscription
+    // id, only a VM carrying that same id can be this order's box. The
+    // foreign box (sub-foreign) and ours (sub-ours) are otherwise identical,
+    // so without the identifier the poll would fail closed on ambiguity.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: "sub-ours"
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000001,
+        state: "initial",
+        hostname: "srv3000001.hstgr.cloud",
+        plan: "KVM 1",
+        subscription_id: "sub-foreign",
+        created_at: new Date().toISOString()
+      },
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1",
+        subscription_id: "sub-ours",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    expect(setupVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(setupVirtualMachine.mock.calls[0][0]).toBe(3000002);
+  });
+
+  it("matches nothing when the order carries a subscription id no VM has", async () => {
+    // The identifier is present but no listed VM carries it: neither the
+    // foreign box nor an unlabelled box can be proven ours, so the poll
+    // times out instead of guessing.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: "sub-ours"
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000001,
+        state: "initial",
+        hostname: "srv3000001.hstgr.cloud",
+        plan: "KVM 1",
+        subscription_id: "sub-foreign",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000001)
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+
+  it("second purchaser waits for the lock then succeeds, each business gets its own VM", async () => {
+    // Serialization: two concurrent purchases share one account-wide lock.
+    // The second waits (bounded) for the first to identify its VM, then
+    // buys and identifies its own box. Neither runs /setup on the other's VM.
+    const fakeLock = makeFakePurchaseLock();
+    const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    async function runOne(businessId: string, vmId: number) {
+      const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+        orderId: `o-${businessId}`,
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      });
+      const listVirtualMachines = vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => [
+          {
+            id: vmId,
+            state: "initial",
+            hostname: `srv${vmId}.hstgr.cloud`,
+            plan: "KVM 1",
+            created_at: new Date().toISOString()
+          }
+        ]);
+      const setupVirtualMachine = vi
+        .fn()
+        .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+      const client = makeClientStub({
+        purchaseVirtualMachine,
+        listVirtualMachines,
+        setupVirtualMachine,
+        getVirtualMachine: runningVmStub(vmId)
+      });
+      const result = await provisionVpsForBusiness(
+        {
+          businessId,
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: realSleep,
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: fakeLock.lock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      return { result, setupVirtualMachine, purchaseVirtualMachine };
+    }
+    const [first, second] = await Promise.all([
+      runOne("biz-a", 3000002),
+      runOne("biz-b", 3000003)
+    ]);
+    expect(first.result.virtualMachineId).toBe(3000002);
+    expect(second.result.virtualMachineId).toBe(3000003);
+    expect(first.setupVirtualMachine.mock.calls[0][0]).toBe(3000002);
+    expect(second.setupVirtualMachine.mock.calls[0][0]).toBe(3000003);
+    // Serialized: the second purchase POST happened only after the first
+    // released the lock, so the two purchases never overlapped.
+    expect(fakeLock.events).toEqual([
+      "acquired:biz-a",
+      "released:biz-a",
+      "acquired:biz-b",
+      "released:biz-b"
+    ]);
+  });
+
+  it("yields instead of failing the tenant when the lock wait times out", async () => {
+    // A second purchaser that cannot get the lock within the bounded wait
+    // yields: no purchase POST (no charge), the uploaded key is revoked,
+    // and the error is a yield, not a purchase failure, so the resumable
+    // flow retries instead of reconciling a box that was never bought.
+    const neverFreeLock = {
+      acquire: async () => null,
+      // Not a lock handle: acquire never resolves one, so release/heartbeat
+      // are never called. The shape is only here to satisfy the dep type.
+      release: async () => {},
+      heartbeat: async () => true
+    };
+    const purchaseVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    const deletePublicKey = client.deletePublicKey;
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: neverFreeLock as never,
+          purchaseLockWaitMs: 50,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerPurchaseLockYieldError");
+      expect((e as Error).message).toMatch(/purchase lock/);
+    }
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(deletePublicKey).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed when the purchase lock heartbeat reports the lease lost", async () => {
+    // The lock is held into the poll, but the lease is lost mid-poll
+    // (heartbeat false): identification is no longer serialized, so the
+    // poll throws instead of attributing a box it can no longer claim.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 3000002,
+          state: "initial",
+          hostname: "srv3000002.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heartbeat = vi
+      .fn()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValue(false);
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: runningVmStub(3000002)
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: heldLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/purchase lock lost/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provisionVpsForBusiness lock/guard edge branches (round 1 coverage)", () => {
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("rides out a transient heartbeat failure under the TTL", async () => {
+    // A throwing heartbeat is not a lost lease: the TTL still holds it,
+    // so the poll logs and keeps waiting instead of failing closed.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [
+        {
+          id: 3000002,
+          state: "initial",
+          hostname: "srv3000002.hstgr.cloud",
+          plan: "KVM 1",
+          created_at: new Date().toISOString()
+        }
+      ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const heartbeat = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("heartbeat down"))
+      .mockResolvedValue(true);
+    const heldLock = {
+      acquire: async () => ({
+        release: async () => {},
+        heartbeat
+      })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    expect(heartbeat).toHaveBeenCalled();
+  });
+
+  it("still succeeds when the lock release fails (TTL reclaims it)", async () => {
+    // A failed release must never mask a successful identification.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockRejectedValue(new Error("release down"));
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat: async () => true })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("still matches a hostname box while the guard trips", async () => {
+    // The guard only blocks unbuilt attribution: a box wearing this
+    // business's own purchase hostname is ours by construction, so a
+    // concurrent purchase elsewhere does not block it. Pin: passes on
+    // the parent too, the guard dep is ignored there.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: defaultPurchaseHostname("biz-1"),
+        template: { id: 1121, name: "Ubuntu 24.04 with Docker" },
+        plan: "KVM 1",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([
+          { businessId: "biz-other", purchaseStartedAtMs: Date.now() }
+        ])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    // The box wears our hostname, so it already had setup applied: the
+    // poll matched it by hostname, not as unbuilt, so no /setup runs.
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+
+  it("rejects a hostname box whose subscription id does not match the order", async () => {
+    // Identifier first, on the hostname path too: both boxes wear our
+    // purchase hostname, but only 3000002 carries this order's subscription
+    // id. 3000001 (another order's id) must never be attributed, even
+    // though it matches by hostname and is fresh; without the identifier
+    // check both would match and the poll would refuse on ambiguity.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: "sub-ours"
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000001,
+        state: "initial",
+        hostname: defaultPurchaseHostname("biz-1"),
+        plan: "KVM 1",
+        subscription_id: "sub-foreign",
+        created_at: new Date().toISOString()
+      },
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: defaultPurchaseHostname("biz-1"),
+        plan: "KVM 1",
+        subscription_id: "sub-ours",
+        created_at: new Date().toISOString()
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1,
+        readyTimeoutMs: 10_000
+      },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        db: {
+          insertVpsSshKey: dbInsertStub(),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(result.virtualMachineId).toBe(3000002);
+    // 3000002 wears our hostname (not Hostinger's default), so it is not
+    // unbuilt and gets no /setup; 3000001 is never attributed at all.
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+
+  it("yields with the default 5-minute wait when no wait is configured", async () => {
+    // Covers the PURCHASE_LOCK_WAIT_MS fallback in the yield error: the
+    // only other yield test passes an explicit wait, so without this the
+    // default branch is never taken. Fake clock: each lock retry sleeps
+    // pollIntervalMs and advances the clock by the same amount.
+    let nowMs = Date.parse("2026-11-27T12:00:00Z");
+    const neverFreeLock = {
+      acquire: async () => null,
+      release: async () => {},
+      heartbeat: async () => true
+    };
+    const purchaseVirtualMachine = vi.fn();
+    const client = makeClientStub({
+      purchaseVirtualMachine
+    });
+    const deletePublicKey = client.deletePublicKey;
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: async (ms: number) => {
+            nowMs += ms;
+          },
+          now: () => nowMs,
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: neverFreeLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerPurchaseLockYieldError");
+      expect((e as Error).message).toMatch(/waited 300000ms/);
+    }
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(deletePublicKey).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores an unbuilt box with no created_at (freshness unprovable)", async () => {
+    // A VM with no usable created_at cannot be proven fresh, so it never
+    // matches: the poll times out instead of running /setup on it.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const listVirtualMachines = vi.fn().mockResolvedValue([
+      {
+        id: 3000002,
+        state: "initial",
+        hostname: "srv3000002.hstgr.cloud",
+        plan: "KVM 1"
+      }
+    ]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 50
+        },
+        {
+          purchaseLock: makeFakePurchaseLock().lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/still payment_initiated/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+  });
+});
+
+describe("provisionVpsForBusiness purchase lock required (round 2)", () => {
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("fails closed without buying when no purchase lock is configured", async () => {
+    // The warning-only fallback is gone: without the account-wide lock
+    // there is nothing serializing purchases, so the provision refuses
+    // before minting a keypair, uploading a key, or charging anything.
+    const generateKeypair = vi.fn().mockResolvedValue(fakeKeypair);
+    const purchaseVirtualMachine = vi.fn();
+    const client = makeClientStub({ purchaseVirtualMachine });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 10_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair,
+          sleep: vi.fn().mockResolvedValue(undefined),
+          db: {
+            insertVpsSshKey: dbInsertStub(),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: undefined as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).message).toMatch(/purchaseLock is required/);
+    }
+    expect(generateKeypair).not.toHaveBeenCalled();
+    expect(client.createPublicKey).not.toHaveBeenCalled();
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+  });
+});
+
+describe("provisionVpsForBusiness shared-account serialization (round 3)", () => {
+  /**
+   * NCPO repro, Nov 28 2026: three buyers share one Hostinger account
+   * (one VM list for every client). A purchase adds an unbuilt "KVM 1"
+   * box with Hostinger's default hostname, visible 30ms later for the
+   * first order and 200ms later for the second and third; /setup changes
+   * the hostname 100ms after it is accepted. The buyers run in
+   * Promise.all with pollIntervalMs 5 and real sleeps, through the real
+   * createHostingerPurchaseLockStore over an in-memory model of the three
+   * RPCs (same WHERE clauses as migration 20261128065050), with
+   * listUnresolvedPurchases stubbed to an empty list to isolate the lock.
+   *
+   * On 3bcd01b40, biz-b runs /setup on biz-a's box: A releases the lock
+   * right after identification, before /setup takes effect, and B's
+   * unbuilt window (its purchaseStartedAt minus 5s of skew slack) still
+   * covers A's still-unbuilt box. The fix sleeps before the release
+   * until the identified box's created_at + 5s + 1ms, so by the time B
+   * can claim, B's window starts after A's box was created.
+   */
+  type SharedBox = {
+    id: number;
+    state: string;
+    hostname: string;
+    plan: string;
+    created_at: string;
+    visibleAtMs: number;
+  };
+
+  function makeSharedAccount() {
+    const boxes: SharedBox[] = [];
+    const events: string[] = [];
+    const setupCalls: Array<{ businessId: string; vmId: number }> = [];
+    const ownBoxId = new Map<string, number>();
+    let nextId = 3000001;
+    let purchaseCount = 0;
+
+    // In-memory model of the three lock RPCs (same WHERE clauses as the
+    // migration): claim grants only when no unexpired lease is held and
+    // mints a per-claim holder id; renew and release only when the holder
+    // matches and (for renew) the lease is unexpired.
+    let row: { business_id: string; holder_id: string; locked_until: number } | null = null;
+    let holderSeq = 0;
+    const lockDb = {
+      rpc: vi.fn(async (fn: string, params: Record<string, unknown>) => {
+        const nowMs = Date.now();
+        if (fn === "try_claim_hostinger_purchase_lock") {
+          if (!row || row.locked_until <= nowMs) {
+            const holderId = `00000000-0000-4000-8000-${String(++holderSeq).padStart(12, "0")}`;
+            row = {
+              business_id: params.p_business_id as string,
+              holder_id: holderId,
+              locked_until: nowMs + (params.p_lease_minutes as number) * 60_000
+            };
+            events.push(`grant:${params.p_business_id as string}`);
+            return { data: holderId, error: null };
+          }
+          return { data: null, error: null };
+        }
+        if (fn === "renew_hostinger_purchase_lock") {
+          if (
+            row &&
+            row.business_id === params.p_business_id &&
+            row.holder_id === params.p_holder_id &&
+            row.locked_until > nowMs
+          ) {
+            row.locked_until = nowMs + (params.p_lease_minutes as number) * 60_000;
+            return { data: true, error: null };
+          }
+          return { data: false, error: null };
+        }
+        if (fn === "release_hostinger_purchase_lock") {
+          if (
+            row &&
+            row.business_id === params.p_business_id &&
+            row.holder_id === params.p_holder_id
+          ) {
+            events.push(`release:${params.p_business_id as string}`);
+            row = null;
+            return { data: true, error: null };
+          }
+          return { data: false, error: null };
+        }
+        throw new Error(`unexpected lock rpc ${fn}`);
+      })
+    };
+
+    function makeBuyerClient(businessId: string) {
+      const hostname = defaultPurchaseHostname(businessId);
+      return makeClientStub({
+        purchaseVirtualMachine: vi.fn(async () => {
+          events.push(`purchase:${businessId}`);
+          const id = nextId++;
+          const visibleDelayMs = purchaseCount === 0 ? 30 : 200;
+          purchaseCount++;
+          const box: SharedBox = {
+            id,
+            state: "initial",
+            hostname: `srv${id}.hstgr.cloud`,
+            plan: "KVM 1",
+            created_at: new Date().toISOString(),
+            visibleAtMs: Date.now() + visibleDelayMs
+          };
+          boxes.push(box);
+          ownBoxId.set(businessId, id);
+          return {
+            orderId: `o-${businessId}`,
+            virtualMachines: [],
+            status: "payment_initiated",
+            subscriptionId: null
+          };
+        }),
+        listVirtualMachines: vi.fn(async () =>
+          boxes
+            .filter((b) => b.visibleAtMs <= Date.now())
+            .map((b) => ({ ...b }))
+        ),
+        setupVirtualMachine: vi.fn(async (vmId: number) => {
+          setupCalls.push({ businessId, vmId });
+          // /setup changes the hostname 100ms after it is accepted.
+          setTimeout(() => {
+            const box = boxes.find((b) => b.id === vmId);
+            if (box) box.hostname = hostname;
+          }, 100);
+          return { id: 1, name: "a", state: "initiated" };
+        }),
+        getVirtualMachine: vi.fn(async (vmId: number) => {
+          const box = boxes.find((b) => b.id === vmId);
+          return {
+            id: vmId,
+            state: "running",
+            ipv4: [{ id: 1, address: "1.2.3.4" }],
+            hostname: box?.hostname,
+            plan: box?.plan,
+            created_at: box?.created_at
+          };
+        })
+      });
+    }
+
+    async function runBuyer(businessId: string, purchaseLock: unknown) {
+      return provisionVpsForBusiness(
+        { businessId, tier: "starter", pollIntervalMs: 5, readyTimeoutMs: 60_000 },
+        {
+          client: makeBuyerClient(businessId) as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+          db: {
+            insertVpsSshKey: vi.fn().mockResolvedValue({
+              id: "row-uuid",
+              business_id: businessId,
+              hostinger_vps_id: "3000001",
+              hostinger_public_key_id: 9,
+              public_key: fakeKeypair.publicKey,
+              private_key_pem: fakeKeypair.privateKeyPem,
+              fingerprint_sha256: fakeKeypair.fingerprintSha256,
+              ssh_username: "root",
+              created_at: "2026-01-01T00:00:00Z",
+              rotated_at: null
+            }),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: purchaseLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+    }
+
+    return { events, setupCalls, ownBoxId, lockDb, runBuyer };
+  }
+
+  it("serializes three concurrent buyers: every /setup targets the caller's own box", async () => {
+    const shared = makeSharedAccount();
+    const store = createHostingerPurchaseLockStore(shared.lockDb as never);
+    const buyers = ["biz-a", "biz-b", "biz-c"];
+    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, store)));
+    expect(results).toHaveLength(3);
+    for (const [i, result] of results.entries()) {
+      expect(result.virtualMachineId).toBe(shared.ownBoxId.get(buyers[i]!));
+    }
+    // Every /setup targeted the caller's own box.
+    expect(shared.setupCalls).toHaveLength(3);
+    for (const call of shared.setupCalls) {
+      expect(call.vmId).toBe(shared.ownBoxId.get(call.businessId));
+    }
+    // Claim, purchase, release never interleave across buyers: each
+    // buyer's span runs grant, then purchase, then release, with no other
+    // buyer's grant or purchase inside it.
+    let active: string | null = null;
+    for (const event of shared.events) {
+      const [kind, biz] = event.split(":");
+      if (kind === "grant") {
+        expect(active).toBeNull();
+        active = biz;
+      } else if (kind === "purchase") {
+        expect(active).toBe(biz);
+      } else if (kind === "release") {
+        expect(active).toBe(biz);
+        active = null;
+      }
+    }
+    expect(active).toBeNull();
+  }, 60_000);
+
+  it("control: without serialization the harness catches the race (a buyer sets up another's box)", async () => {
+    // Pass-through lock: every claim grants immediately, so the buyers
+    // run unserialized. The harness must catch the race: at least one
+    // buyer runs /setup on another buyer's box. If this test ever goes
+    // green, the serialization test above is vacuous.
+    const shared = makeSharedAccount();
+    const passThroughLock = {
+      acquire: async () => ({
+        release: async () => undefined,
+        heartbeat: async () => true
+      })
+    };
+    const buyers = ["biz-a", "biz-b", "biz-c"];
+    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, passThroughLock)));
+    expect(results).toHaveLength(3);
+    expect(shared.setupCalls.length).toBeGreaterThan(0);
+    const crossSetups = shared.setupCalls.filter(
+      (call) => call.vmId !== shared.ownBoxId.get(call.businessId)
+    );
+    expect(crossSetups.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("releases anyway when the skew wait sleep throws", async () => {
+    // The skew wait's failure must never mask the outcome: the release
+    // still runs and the provision completes. A sleep that throws on
+    // long waits (the skew wait is ~5s; the poll interval is 5ms) drives
+    // the catch on the completed path, whose response VM carries a fresh
+    // created_at.
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o1",
+        virtualMachines: [
+          { id: 42, state: "initial", created_at: new Date().toISOString() }
+        ],
+        status: "completed",
+        subscriptionId: null
+      }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat: async () => true })
+    };
+    const sleep = vi.fn(async (ms: number) => {
+      if (ms > 1000) throw new Error("sleep down");
+    });
+    const out = await provisionVpsForBusiness(
+      { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep,
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({
+            id: "row-uuid",
+            business_id: "biz-1",
+            hostinger_vps_id: "42",
+            hostinger_public_key_id: 9,
+            public_key: fakeKeypair.publicKey,
+            private_key_pem: fakeKeypair.privateKeyPem,
+            fingerprint_sha256: fakeKeypair.fingerprintSha256,
+            ssh_username: "root",
+            created_at: "2026-01-01T00:00:00Z",
+            rotated_at: null
+          }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(out.virtualMachineId).toBe(42);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(expect.any(Number));
+  });
+
+  it("fails closed when the heartbeat throws past the lock TTL bound", async () => {
+    // Hardening 3: a throwing renew is tolerated only while the last
+    // successful claim or renew is within PURCHASE_LOCK_TTL_MS minus 2
+    // min. The fake clock advances 10 min per sleep, so the bound
+    // (28 min) trips on the fourth poll tick, before the matching VM
+    // appears: no /setup, a purchase-lock-lost throw, and a release.
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const matchingVm = {
+      id: 3000002,
+      state: "initial",
+      hostname: "srv3000002.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date(startMs).toISOString()
+    };
+    const listVirtualMachines = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockImplementation(async () => [matchingVm]);
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heartbeat = vi.fn(async () => {
+      throw new Error("renew rpc down");
+    });
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines,
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "3000002",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 25 * 60_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async () => {
+            nowMs += 10 * 60_000;
+          }),
+          now: () => nowMs,
+          db: {
+            insertVpsSshKey: dbInsert,
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: heldLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/purchase lock lost/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed at the claim-anchored heartbeat bound when the purchase POST takes 3 min", async () => {
+    // Hardening A (round 4): the heartbeat failure bound anchors at the
+    // claim, not the poll start. The purchase POST takes 3 min here, so
+    // the poll starts 3 min after the claim; with the bound anchored at
+    // the poll start the poll would run to claim + 31 min on a 30 min
+    // lease. The fake clock advances 1 min per sleep, so the bound
+    // (TTL minus 2 min, 28 min) trips on the tick at claim + 28 min:
+    // purchase-lock-lost, no /setup, and a release.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const purchaseVirtualMachine = vi.fn().mockImplementation(async () => {
+      nowMs += 3 * 60_000;
+      return {
+        orderId: "o-pending",
+        virtualMachines: [],
+        status: "payment_initiated",
+        subscriptionId: null
+      };
+    });
+    const setupVirtualMachine = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heartbeat = vi.fn(async () => {
+      throw new Error("renew rpc down");
+    });
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat })
+    };
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockResolvedValue([]),
+      setupVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 3000002,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    try {
+      await provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1,
+          readyTimeoutMs: 25 * 60_000
+        },
+        {
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async () => {
+            nowMs += 60_000;
+          }),
+          now: () => nowMs,
+          db: {
+            insertVpsSshKey: vi.fn().mockResolvedValue({
+              id: "row-uuid",
+              business_id: "biz-1",
+              hostinger_vps_id: "3000002",
+              hostinger_public_key_id: 9,
+              public_key: fakeKeypair.publicKey,
+              private_key_pem: fakeKeypair.privateKeyPem,
+              fingerprint_sha256: fakeKeypair.fingerprintSha256,
+              ssh_username: "root",
+              created_at: "2026-01-01T00:00:00Z",
+              rotated_at: null
+            }),
+            listVpsInventory: vi.fn().mockResolvedValue([])
+          },
+          purchaseLock: heldLock as never,
+          listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+        }
+      );
+      throw new Error("should have thrown");
+    } catch (e) {
+      expect((e as Error).name).toBe("HostingerApiError");
+      expect((e as Error).message).toMatch(/purchase lock lost/);
+    }
+    expect(setupVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(nowMs - startMs).toBeLessThanOrEqual(28 * 60_000);
+  });
+
+  it("caps the skew wait at 15s when created_at is an hour ahead", async () => {
+    // Hardening B (round 4): the wait before release is created_at + 5s
+    // + 1ms with no cap, so a created_at ahead of our clock would sleep
+    // inside the lock with no heartbeat. A response VM created an hour
+    // ahead must sleep at most 15000ms once, and the lock is still
+    // released and the provision completes.
+    const sleep = vi.fn(async (_ms: number) => {});
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue({
+        orderId: "o1",
+        virtualMachines: [
+          {
+            id: 42,
+            state: "initial",
+            created_at: new Date(Date.now() + 60 * 60_000).toISOString()
+          }
+        ],
+        status: "completed",
+        subscriptionId: null
+      }),
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      })
+    });
+    const release = vi.fn().mockResolvedValue(undefined);
+    const heldLock = {
+      acquire: async () => ({ release, heartbeat: async () => true })
+    };
+    const out = await provisionVpsForBusiness(
+      { businessId: "biz-1", tier: "starter", pollIntervalMs: 1, readyTimeoutMs: 10_000 },
+      {
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep,
+        db: {
+          insertVpsSshKey: vi.fn().mockResolvedValue({
+            id: "row-uuid",
+            business_id: "biz-1",
+            hostinger_vps_id: "42",
+            hostinger_public_key_id: 9,
+            public_key: fakeKeypair.publicKey,
+            private_key_pem: fakeKeypair.privateKeyPem,
+            fingerprint_sha256: fakeKeypair.fingerprintSha256,
+            ssh_username: "root",
+            created_at: "2026-01-01T00:00:00Z",
+            rotated_at: null
+          }),
+          listVpsInventory: vi.fn().mockResolvedValue([])
+        },
+        purchaseLock: heldLock as never,
+        listUnresolvedPurchases: vi.fn().mockResolvedValue([])
+      }
+    );
+    expect(out.virtualMachineId).toBe(42);
+    expect(release).toHaveBeenCalledTimes(1);
+    const sleepMs = sleep.mock.calls.map((call) => call[0] as number);
+    expect(sleepMs.length).toBeGreaterThan(0);
+    expect(Math.max(...sleepMs)).toBeLessThanOrEqual(15_000);
+    expect(sleepMs).toContain(15_000);
+  });
+});
+
+describe("provisionVpsForBusiness ambiguous purchase POST (round 5)", () => {
+  const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  /** The still-unbuilt box buyer 1's POST created before it threw. */
+  function unbuiltBox() {
+    return {
+      id: 3000001,
+      state: "initial",
+      hostname: "srv3000001.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date().toISOString()
+    };
+  }
+
+  async function runBuyer(
+    businessId: string,
+    client: unknown,
+    fakeLock: ReturnType<typeof makeFakePurchaseLock>,
+    overrides: {
+      sleep?: (ms: number) => Promise<void>;
+      purchaseLockWaitMs?: number;
+    } = {}
+  ) {
+    const input: Parameters<typeof provisionVpsForBusiness>[0] = {
+      businessId,
+      tier: "starter",
+      pollIntervalMs: 1,
+      readyTimeoutMs: 10_000
+    };
+    const deps: Parameters<typeof provisionVpsForBusiness>[1] = {
+      client: client as unknown as HostingerClient,
+      generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+      sleep: overrides.sleep ?? vi.fn().mockResolvedValue(undefined),
+      db: {
+        insertVpsSshKey: dbInsertStub(),
+        listVpsInventory: vi.fn().mockResolvedValue([])
+      },
+      purchaseLock: fakeLock.lock as never,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([]),
+      ...(overrides.purchaseLockWaitMs !== undefined
+        ? { purchaseLockWaitMs: overrides.purchaseLockWaitMs }
+        : {})
+    };
+    return provisionVpsForBusiness(input, deps);
+  }
+
+  it("holds the purchase lock when the purchase POST throws a network error, so a second buyer cannot adopt the unbuilt box", async () => {
+    // Bugbot thread on provision.ts:886 (round 5). The POST may have
+    // created the box (network error after Hostinger charged), but
+    // identifiedVm is unset and no purchase_pending row exists, so the
+    // guard cannot trip. Holding the lock is the only thing stopping the
+    // next buyer from matching the still-unbuilt box and running /setup
+    // on it.
+    const fakeLock = makeFakePurchaseLock();
+    const box = unbuiltBox();
+    const buyer1 = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(new Error("socket hang up"))
+    });
+    await expect(runBuyer("biz-1", buyer1, fakeLock)).rejects.toThrow("socket hang up");
+    expect(fakeLock.events).not.toContain("released:biz-1");
+
+    // Buyer 2: the lock is still held, so the claim fails and it yields
+    // before ever listing VMs or running /setup on buyer 1's box.
+    const buyer2Setup = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const buyer2 = makeClientStub({
+      purchaseVirtualMachine: vi.fn(),
+      listVirtualMachines: vi.fn().mockResolvedValue([box]),
+      setupVirtualMachine: buyer2Setup
+    });
+    const caught = await runBuyer("biz-2", buyer2, fakeLock, {
+      sleep: realSleep,
+      purchaseLockWaitMs: 50
+    }).catch((e: unknown) => e);
+    expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+    expect(buyer2.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(buyer2.listVirtualMachines).not.toHaveBeenCalled();
+    expect(buyer2Setup).not.toHaveBeenCalled();
+  });
+
+  it("holds the purchase lock when the purchase POST throws a 408", async () => {
+    // A 408 is a timeout: Hostinger may have created the box, so it is
+    // ambiguous and the lock must be held, unlike a plain 4xx rejection.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 408, { error: "timeout" })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 408 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("holds the purchase lock when the purchase POST throws a 5xx", async () => {
+    // A 5xx may have created the box (Hostinger errors while still
+    // provisioning), so it is ambiguous and the lock must be held.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 500, { error: "boom" })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 500 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("releases the purchase lock when the purchase POST throws a plain 4xx rejection", async () => {
+    // A 422 means Hostinger rejected the request: no box was created, so
+    // there is nothing to protect and the lock releases at once.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 422, {
+          errors: { hostname: ["taken"] }
+        })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 422 });
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
+
+  it("holds the purchase lock when the purchase POST throws a 200 with an unparseable reply", async () => {
+    // A 200 carrying no usable VM is the unparseable-reply case: the
+    // charge may have landed, so the lock is held like any other
+    // ambiguous failure even though the status is below 400.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockRejectedValue(
+        new FakeHostingerApiError("/api/vps/v1/virtual-machines", 200, { unexpected: true })
+      )
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toMatchObject({ status: 200 });
+    expect(fakeLock.events).not.toContain("released:biz-1");
+  });
+
+  it("releases the purchase lock when the pre-charge preconditions fail before the POST", async () => {
+    // Nothing was bought and the POST never ran, so there is nothing to
+    // protect and the lock releases at once.
+    const fakeLock = makeFakePurchaseLock();
+    const client = makeClientStub({
+      listCatalog: vi.fn().mockResolvedValue([]),
+      purchaseVirtualMachine: vi.fn()
+    });
+    await expect(runBuyer("biz-1", client, fakeLock)).rejects.toThrow(/not in the live VPS catalog/);
+    expect(client.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(fakeLock.events).toContain("released:biz-1");
+  });
+});
+
+describe("provisionVpsForBusiness lock-wait budget (restack)", () => {
+  it("subtracts the lock wait from the ready-poll deadline so lock wait plus poll never exceeds the remaining budget", async () => {
+    // Gap 2: the purchase-lock wait runs before the ready poll but was not
+    // counted against readyTimeoutMs, so a 5-minute wait plus a full poll
+    // could blow the caller's remaining budget. The poll deadline is the
+    // ready timeout minus the time actually spent waiting for the lock.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const lockGrantedAtMs = startMs + 3000;
+    const release = vi.fn().mockResolvedValue(undefined);
+    const lock = {
+      acquire: async () => {
+        if (nowMs < lockGrantedAtMs) return null;
+        return { release, heartbeat: async () => true };
+      }
+    };
+    const client = makeClientStub({
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValue({ id: 42, state: "installing", ipv4: [] })
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 10_000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: dbInsert }
+        }
+      )
+    ).rejects.toThrow(/not running after 7000ms/);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provisionVpsForBusiness post-purchase poll floor (restack onto main)", () => {
+  // NCPO probe (Nov 28): a 5-minute budget with the lock freeing at 4:59
+  // leaves about 1s of poll time, so the POST charges and the poll times
+  // out on a paid box instead of yielding. The floor refuses to start a
+  // purchase the poll cannot finish: when the ready budget left after the
+  // lock wait is below 3 minutes, yield before the POST (no charge, the
+  // lock releases, the next tick retries with a fresh chunk budget).
+  function makeTimedLock(grantedAtMs: number, now: () => number) {
+    const release = vi.fn().mockResolvedValue(undefined);
+    const lock = {
+      acquire: async () => {
+        if (now() < grantedAtMs) return null;
+        return { release, heartbeat: async () => true };
+      }
+    };
+    return { lock, release };
+  }
+
+  function makeDbInsert() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  it("yields before the POST when the lock frees with 2 min of ready budget left", async () => {
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 3 * 60 * 1000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi.fn().mockResolvedValue({ id: 42, state: "installing", ipv4: [] })
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 5 * 60 * 1000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: makeDbInsert() }
+        }
+      )
+    ).rejects.toMatchObject({ name: "HostingerPurchaseLockYieldError" });
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("yields before the POST when the lock frees at 4:59 of a 5-minute budget (NCPO probe)", async () => {
+    // The probe exactly: the POST would run with about 1s of poll time
+    // left and time out ("still payment_initiated after 1000ms") on a
+    // paid box. The floor yields instead, so no charge is made.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 299_000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      listVirtualMachines: vi.fn().mockResolvedValue([]),
+      getVirtualMachine: vi.fn()
+    });
+    await expect(
+      provisionVpsForBusiness(
+        {
+          businessId: "biz-1",
+          tier: "starter",
+          pollIntervalMs: 1000,
+          readyTimeoutMs: 5 * 60 * 1000
+        },
+        {
+          purchaseLock: lock as never,
+          client: client as unknown as HostingerClient,
+          generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+          sleep: vi.fn(async (ms: number) => {
+            nowMs += ms;
+          }),
+          now: () => nowMs,
+          db: { insertVpsSshKey: makeDbInsert() }
+        }
+      )
+    ).rejects.toMatchObject({ name: "HostingerPurchaseLockYieldError" });
+    expect(purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("buys and polls as today when the ready budget clears the floor", async () => {
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 3000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1000,
+        readyTimeoutMs: 10 * 60 * 1000
+      },
+      {
+        purchaseLock: lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn(async (ms: number) => {
+          nowMs += ms;
+        }),
+        now: () => nowMs,
+        db: { insertVpsSshKey: makeDbInsert() }
+      }
+    );
+    expect(result).toMatchObject({ virtualMachineId: 42, publicIp: "1.2.3.4" });
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("buys when the ready budget is exactly the 3-minute floor", async () => {
+    // The floor is strict: readyTimeout below the minimum yields, exactly
+    // at it buys.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    const { lock, release } = makeTimedLock(startMs + 2 * 60 * 1000, () => nowMs);
+    const purchaseVirtualMachine = vi.fn().mockResolvedValue({
+      orderId: "o1",
+      virtualMachines: [{ id: 42, state: "initial" }]
+    });
+    const client = makeClientStub({
+      purchaseVirtualMachine,
+      getVirtualMachine: vi
+        .fn()
+        .mockResolvedValueOnce({ id: 42, state: "installing", ipv4: [] })
+        .mockResolvedValueOnce({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        })
+    });
+    const result = await provisionVpsForBusiness(
+      {
+        businessId: "biz-1",
+        tier: "starter",
+        pollIntervalMs: 1000,
+        readyTimeoutMs: 5 * 60 * 1000
+      },
+      {
+        purchaseLock: lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep: vi.fn(async (ms: number) => {
+          nowMs += ms;
+        }),
+        now: () => nowMs,
+        db: { insertVpsSshKey: makeDbInsert() }
+      }
+    );
+    expect(result).toMatchObject({ virtualMachineId: 42, publicIp: "1.2.3.4" });
+    expect(purchaseVirtualMachine).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provisionVpsForBusiness pending-write purchase lock hold", () => {
+  const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  function dbInsertStub() {
+    return vi.fn().mockResolvedValue({
+      id: "row-uuid",
+      business_id: "biz-1",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: fakeKeypair.publicKey,
+      private_key_pem: fakeKeypair.privateKeyPem,
+      fingerprint_sha256: fakeKeypair.fingerprintSha256,
+      ssh_username: "root",
+      created_at: "2026-01-01T00:00:00Z",
+      rotated_at: null
+    });
+  }
+
+  /** The still-unbuilt box buyer 1's POST created before the pending write failed. */
+  function unbuiltBox() {
+    return {
+      id: 4000001,
+      state: "initial",
+      hostname: "srv4000001.hstgr.cloud",
+      plan: "KVM 1",
+      created_at: new Date().toISOString()
+    };
+  }
+
+  /** A payment_initiated order: the charge landed, Hostinger returned no VM yet. */
+  function paymentInitiatedOrder() {
+    return {
+      orderId: "o-pending",
+      virtualMachines: [],
+      status: "payment_initiated",
+      subscriptionId: null
+    };
+  }
+
+  async function runBuyer(
+    businessId: string,
+    client: unknown,
+    fakeLock: ReturnType<typeof makeFakePurchaseLock>,
+    overrides: {
+      sleep?: (ms: number) => Promise<void>;
+      purchaseLockWaitMs?: number;
+      readyTimeoutMs?: number;
+      onProgress?: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"];
+    } = {}
+  ) {
+    const input: Parameters<typeof provisionVpsForBusiness>[0] = {
+      businessId,
+      tier: "starter",
+      pollIntervalMs: 1,
+      readyTimeoutMs: overrides.readyTimeoutMs ?? 10_000
+    };
+    const deps: Parameters<typeof provisionVpsForBusiness>[1] = {
+      client: client as unknown as HostingerClient,
+      generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+      sleep: overrides.sleep ?? vi.fn().mockResolvedValue(undefined),
+      db: {
+        insertVpsSshKey: dbInsertStub(),
+        listVpsInventory: vi.fn().mockResolvedValue([])
+      },
+      purchaseLock: fakeLock.lock as never,
+      listUnresolvedPurchases: vi.fn().mockResolvedValue([]),
+      ...(overrides.purchaseLockWaitMs !== undefined
+        ? { purchaseLockWaitMs: overrides.purchaseLockWaitMs }
+        : {}),
+      ...(overrides.onProgress !== undefined ? { onProgress: overrides.onProgress } : {})
+    };
+    return provisionVpsForBusiness(input, deps);
+  }
+
+  it("holds the purchase lock when the purchase_pending write throws, so a second buyer cannot adopt the unbuilt box", async () => {
+    // NCPO probe on main. The POST returned a payment_initiated order, so
+    // a paid, fresh, still-unbuilt box exists, but the pending write threw
+    // and no purchase_pending row exists for listUnresolvedPurchasesAtSize
+    // to see, so the guard cannot trip. Holding the lock is the only thing
+    // stopping the next buyer from matching the box and running /setup on it.
+    const fakeLock = makeFakePurchaseLock();
+    const box = unbuiltBox();
+    const buyer1 = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue(paymentInitiatedOrder())
+    });
+    const onProgress: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"] = (phase) => {
+      if (phase === "purchase_pending") throw new Error("progress store down");
+    };
+    await expect(runBuyer("biz-1", buyer1, fakeLock, { onProgress })).rejects.toThrow(
+      /cannot record the pending Hostinger order/
+    );
+    expect(fakeLock.events).not.toContain("released:biz-1");
+
+    // Buyer 2: the lock is still held, so the claim fails and it yields
+    // before ever listing VMs or running /setup on buyer 1's box.
+    const buyer2Setup = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const buyer2 = makeClientStub({
+      purchaseVirtualMachine: vi.fn(),
+      listVirtualMachines: vi.fn().mockResolvedValue([box]),
+      setupVirtualMachine: buyer2Setup
+    });
+    const caught = await runBuyer("biz-2", buyer2, fakeLock, {
+      sleep: realSleep,
+      purchaseLockWaitMs: 50
+    }).catch((e: unknown) => e);
+    expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+    expect(buyer2.purchaseVirtualMachine).not.toHaveBeenCalled();
+    expect(buyer2.listVirtualMachines).not.toHaveBeenCalled();
+    expect(buyer2Setup).not.toHaveBeenCalled();
+  });
+
+  it("releases the purchase lock when the purchase_pending write succeeds and the poll times out", async () => {
+    // The write landed, so a purchase_pending row exists and the
+    // reconciler can find the paid box. A later poll timeout is not the
+    // pending-write failure, so the lock releases as before.
+    const fakeLock = makeFakePurchaseLock();
+    const phases: string[] = [];
+    const client = makeClientStub({
+      purchaseVirtualMachine: vi.fn().mockResolvedValue(paymentInitiatedOrder()),
+      listVirtualMachines: vi.fn().mockResolvedValue([])
+    });
+    const onProgress: Parameters<typeof provisionVpsForBusiness>[1]["onProgress"] = (phase) => {
+      phases.push(phase);
+    };
+    await expect(
+      runBuyer("biz-1", client, fakeLock, { onProgress, readyTimeoutMs: 50 })
+    ).rejects.toThrow(/still payment_initiated/);
+    expect(phases).toContain("purchase_pending");
+    expect(fakeLock.events).toContain("released:biz-1");
   });
 });

@@ -13,13 +13,13 @@ import {
 
 /**
  * What the lead themselves has said, rendered for a teammate. The fixture is
- * Daniel Villanueva's real Aug 7 call: the ask he made ("shoot me an email
+ * Sam Rivera's Aug 7 call: the ask he made ("shoot me an email
  * then we can talk on Monday") is the third of four turns, followed by a
  * two-word pleasantry, which is exactly the shape the highlight rules exist
  * to handle.
  */
 
-const DANIEL_TURNS = [
+const SAM_TURNS = [
   "Not really. Nope. I mean",
   "What are we going to talk about?",
   "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday.",
@@ -28,7 +28,7 @@ const DANIEL_TURNS = [
 
 describe("pickCallerHighlights", () => {
   it("keeps the ask and drops the trailing pleasantry", () => {
-    const picked = pickCallerHighlights(DANIEL_TURNS, 3);
+    const picked = pickCallerHighlights(SAM_TURNS, 3);
     expect(picked).toContain(
       "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday."
     );
@@ -36,7 +36,7 @@ describe("pickCallerHighlights", () => {
   });
 
   it("keeps the LAST turns, where a lead states what they want", () => {
-    const picked = pickCallerHighlights(DANIEL_TURNS, 2);
+    const picked = pickCallerHighlights(SAM_TURNS, 2);
     expect(picked).toEqual([
       "What are we going to talk about?",
       "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday."
@@ -73,11 +73,11 @@ describe("formatContactSaid", () => {
 
   it("names the lead and quotes only their words, oldest first", () => {
     const block = formatContactSaid(events, {
-      leadLabel: "Daniel Villanueva",
+      leadLabel: "Sam Rivera",
       maxItems: SAID_CLAIM_MAX_ITEMS,
       maxLineChars: SAID_CLAIM_MAX_LINE_CHARS
     });
-    expect(block).toContain("What Daniel Villanueva has said so far:");
+    expect(block).toContain("What Sam Rivera has said so far:");
     // Conversation order, ending on the most recent thing they said.
     const lines = (block ?? "").split("\n");
     expect(lines[1]).toContain("shoot me an email");
@@ -151,6 +151,32 @@ describe("formatContactSaid", () => {
   it("keeps the copy free of em dashes", () => {
     expect(formatContactSaid(events, { maxItems: 2, maxLineChars: 100 })).not.toMatch(/—/);
   });
+
+  it("dates a call in the business timezone, not UTC", () => {
+    // Pat Example, Nov 24 2026: a 7 PM MST call is Nov 22 02:00 UTC.
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "America/Phoenix" }
+    );
+    expect(block).toContain("(call, Nov 21)");
+    expect(block).not.toContain("Nov 22");
+  });
+
+  it("keeps UTC when no business timezone is known", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100 }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
+
+  it("falls back to UTC on an unknown timezone name", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "Not/AZone" }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -158,7 +184,7 @@ describe("formatContactSaid", () => {
 // ---------------------------------------------------------------------------
 
 const BIZ = "b1";
-const LEAD = "+14802949456";
+const LEAD = "+16025550105";
 
 type Scripted = { data?: unknown; error?: unknown };
 
@@ -218,7 +244,7 @@ describe("loadContactSaid", () => {
       { data: [inboundJob("Still waiting on those comps", "2026-08-08T15:00:00Z")] },
       { data: [{ id: "call-1", started_at: "2026-08-07T22:57:00Z" }] },
       {
-        data: DANIEL_TURNS.map((content, i) => ({ content, turn_index: i }))
+        data: SAM_TURNS.map((content, i) => ({ content, turn_index: i }))
       }
     ]);
     const events = await loadContactSaid(db, BIZ, LEAD);
