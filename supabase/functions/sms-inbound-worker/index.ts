@@ -58,7 +58,8 @@ import {
 } from "../_shared/knowledge_precedence.ts";
 import {
   applyLeadFacingSourceNames,
-  leadSourceSpeechInstruction
+  leadSourceSpeechInstruction,
+  readLeadSourceDisplayNames
 } from "../_shared/leads/public_lead_source.ts";
 import { loadRecentSmsTranscript } from "../_shared/sms_transcript.ts";
 import {
@@ -2658,7 +2659,9 @@ serve(async (req: Request) => {
         flowDetail.recentMessages[flowDetail.recentMessages.length - 1] ?? "";
       // The anchor quotes a text the lead already got. Rewrite the vendor
       // name here too: a message sent before this mapping still says it.
-      const lastFlowSpoken = applyLeadFacingSourceNames(lastFlowRaw);
+      // A business with a display-name override sees its own spelling.
+      const leadSourceOverrides = await readLeadSourceDisplayNames(supabase, job.business_id);
+      const lastFlowSpoken = applyLeadFacingSourceNames(lastFlowRaw, leadSourceOverrides);
       const lastFlowMessage = lastFlowSpoken.text;
       const freshThread = !thread?.rowboat_conversation_id?.trim();
       // A reaction we let through rides next to the user turn for the same
@@ -2715,7 +2718,7 @@ serve(async (req: Request) => {
       // the lead (flow vars, memory, timeline). Staff chat above keeps the
       // internal vendor name. The never-say line is appended after the
       // rewrite so the instruction itself is not rewritten.
-      const preambleSpoken = applyLeadFacingSourceNames(customerPreamble);
+      const preambleSpoken = applyLeadFacingSourceNames(customerPreamble, leadSourceOverrides);
       const sourceInstruction = leadSourceSpeechInstruction([
         ...preambleSpoken.mentions,
         ...lastFlowSpoken.mentions
