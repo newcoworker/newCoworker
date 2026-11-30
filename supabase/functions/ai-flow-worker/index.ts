@@ -448,7 +448,13 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
-import { textForLead } from "../_shared/leads/public_lead_source.ts";
+import {
+  canonicalizeExtractedSourceField,
+  LEAD_SOURCE_DISPLAY_NAMES_VAR,
+  overridesFromVars,
+  readLeadSourceDisplayNames,
+  textForLead
+} from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -1260,6 +1266,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   }
   if (scope.vars.claimed_agent_eta_minutes === undefined) {
     scope.vars.claimed_agent_eta_minutes = "0";
+  }
+  // Same rule for the business's lead-source display names: a tenant that
+  // sets one (tenant A: ReferralExchange shows as "Realestateagents.com")
+  // has it seeded into the run vars once, so every render path in the run
+  // reads the same map without its own database read. Only seed when
+  // missing, so a resume keeps the value already persisted into
+  // run.context.vars. A failed read leaves the var unset and the run keeps
+  // the built-in spelling.
+  if (scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] === undefined) {
+    const displayNames = await readLeadSourceDisplayNames(supabase, run.business_id);
+    if (displayNames) {
+      scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] = JSON.stringify(displayNames);
+    }
   }
   // Same rule for a calendar guest: "none" / "" until a per-guest enqueue
   // wrote this run's attendee, so a phone-vs-email branch stays closed on
@@ -6203,6 +6222,23 @@ function appendActionTaken(scope: Scope, description: string): void {
  */
 
 /**
+ * Repair a logo-read garble filed as web_source at extract time. The browse
+ * extractor reads the referral portal's "Web Source" row, which is often a
+ * site logo, and files "RealRealEstateAgents.com". Filed raw, that garble
+ * reaches every surface that reads vars.web_source directly (emails,
+ * summaries, speech). Other fields pass through untouched. With no display
+ * name override the garble still collapses to the built-in spelling.
+ */
+function canonicalizeExtractedWebSource(out: Record<string, string>, scope: Scope): void {
+  if (typeof out.web_source !== "string" || !out.web_source.trim()) return;
+  out.web_source = canonicalizeExtractedSourceField(
+    "web_source",
+    out.web_source,
+    overridesFromVars(scope.vars)
+  );
+}
+
+/**
  * Run extraction output through the self-number scrub and record what was
  * discarded. A cleared field goes back to "" so email_extract's
  * fillOnlyEmpty backfill gets its chance, and the owner's outcome line says
@@ -6507,6 +6543,7 @@ async function browseStep(
   // Scrub BEFORE the link/screenshot passthroughs join the map, so the
   // actions_taken note only ever names real extraction fields.
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_extract");
+  canonicalizeExtractedWebSource(out, scope);
   // The page wins over the model. A phrase still on the page overwrites the
   // extracted value (a swallowed click that left the original button up).
   const forced = applyForceWhenText([pageText, page.html], action.forceWhenText, out);
@@ -6612,6 +6649,7 @@ async function extractTextStep(
     });
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "extract_text");
+  canonicalizeExtractedWebSource(out, scope);
 
   Object.assign(scope.vars, out);
   rememberReferralId(scope.vars, [action.text]);
@@ -6737,6 +6775,7 @@ async function emailExtractStep(
     );
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   return { kind: "ok", result: { found: true, vars: out } };
@@ -6825,6 +6864,7 @@ async function docExtractStep(
   const raw: Record<string, string> = {};
   for (const f of action.fields) raw[f.name] = payload.data?.vars?.[f.name] ?? "";
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "doc_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   return {
     kind: "ok",
@@ -7690,6 +7730,7 @@ async function browseActionStepAttempt(
       raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
     }
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+    canonicalizeExtractedWebSource(out, scope);
     const readsClaim = action.fields.some((field) => field.name === "claim_state");
     if (readsClaim) {
       const decided = confirmClaimState({
@@ -9211,7 +9252,9 @@ async function sendWhatsAppStep(
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
   // Contact-ref bodies are rendered in this function, after the planner.
   // Teammate WhatsApp keeps the internal vendor name.
-  if (!internalAgentSend) bodyText = textForLead(bodyText, true);
+  if (!internalAgentSend) {
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
+  }
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -9699,9 +9742,13 @@ async function sendSmsStep(
   // The planner left the vendor name in place. Rewrite only once the
   // recipient is known to be a lead (or a group the lead is in).
   if (!internalAgentSend || groupSend) {
-    bodyText = textForLead(bodyText, true);
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
     if (action.quiet) {
-      action.quiet.emailSubject = textForLead(action.quiet.emailSubject, true);
+      action.quiet.emailSubject = textForLead(
+        action.quiet.emailSubject,
+        true,
+        overridesFromVars(scope.vars)
+      );
     }
   }
   // Lead-contact quiet hours: inside the configured overnight window the lead

@@ -25,9 +25,12 @@ import { smsSegmentCount } from "./sms-text-units.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
+  applyOwnerFacingSourceNames,
   canonicalizeLeadSourceMentions,
   canonicalLeadSourceName,
-  leadSourceSpeechInstruction
+  leadSourceSpeechInstruction,
+  overridesFromVars,
+  type PublicLeadSourceOverrides
 } from "./public-lead-source.js";
 
 export const DEFAULT_INTAKE_CAPTURE_FIELDS = ["name", "phone", "address", "timeframe", "notes"];
@@ -46,12 +49,13 @@ export type CapturedLead = Record<string, string>;
 export function intakeOpener(
   businessName: string,
   persona: string | undefined,
-  mode: "inbound" | "outbound"
+  mode: "inbound" | "outbound",
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null
 ): string {
   const configured = persona && persona.trim();
   // The opener is read aloud. An internal vendor name in the script
   // (ReferralExchange) becomes the site the lead actually inquired on.
-  if (configured) return applyLeadFacingSourceNames(configured).text;
+  if (configured) return applyLeadFacingSourceNames(configured, leadSourceDisplayNames).text;
   return mode === "outbound"
     ? `Hi, this is ${businessName}'s office, reaching out with a quick follow-up, do you have a moment?`
     : `Hi, this is ${businessName}'s office. I'd love to grab a few details so we can call you right back about selling your home.`;
@@ -421,12 +425,18 @@ export function intakeSystemInstruction(
    * Sales-mode block from the platform. Empty leaves this intake prompt
    * unchanged. The flow script still wins where the block says so.
    */
-  salesModeNote?: string
+  salesModeNote?: string,
+  /**
+   * The business's lead-source display names (tenant A: ReferralExchange
+   * shows as "Realestateagents.com"). Null keeps the built-in spelling.
+   */
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null
 ): string {
   const opener = intakeOpener(
     businessName,
     persona,
-    outboundCall || transfer ? "outbound" : "inbound"
+    outboundCall || transfer ? "outbound" : "inbound",
+    leadSourceDisplayNames
   );
   const allFields = captureFields.length > 0 ? captureFields : DEFAULT_INTAKE_CAPTURE_FIELDS;
   // On a call WE placed, "phone" must not be in the collect list either,
@@ -467,9 +477,10 @@ export function intakeSystemInstruction(
   // A garbled source in the briefing ("RealRealEstateAgents com") is
   // canonicalized first, so the model hears the site name and never repeats
   // the garble into a capture or a note.
-  const personaSources = applyLeadFacingSourceNames(persona ?? "");
+  const personaSources = applyLeadFacingSourceNames(persona ?? "", leadSourceDisplayNames);
   const contextSources = applyLeadFacingSourceNames(
-    canonicalizeLeadSourceMentions(contextNote ?? "")
+    canonicalizeLeadSourceMentions(contextNote ?? "", leadSourceDisplayNames),
+    leadSourceDisplayNames
   );
   const sourceInstruction = leadSourceSpeechInstruction([
     ...personaSources.mentions,
@@ -2292,9 +2303,13 @@ export function composeIntakeLeadSms(input: {
   const knownEmail = input.known?.email?.trim() ?? "";
   if (knownEmail) lines.push(`Lead email: ${knownEmail}`);
   // A garbled source files as "RealRealEstateAgents com"; the line shows
-  // the canonical site instead. Clean values pass through unchanged.
+  // the canonical site instead. Clean values pass through unchanged. A
+  // business with a display-name override shows its own spelling here.
   const knownSource = input.known?.leadSource?.trim() ?? "";
-  if (knownSource) lines.push(`Lead source: ${canonicalLeadSourceName(knownSource)}`);
+  const sourceOverrides = overridesFromVars(input.runVars);
+  if (knownSource) {
+    lines.push(`Lead source: ${canonicalLeadSourceName(knownSource, sourceOverrides)}`);
+  }
   // Render known fields first in a stable order, then any custom captured
   // fields (capture_lead honors the chain's ai_takeover.capture_fields, so the
   // SMS must surface whatever the AI stored, not just the standard five).
@@ -2311,8 +2326,18 @@ export function composeIntakeLeadSms(input: {
   const note = outbound ? input.flowContextNote?.trim() ?? "" : "";
   // The briefing renders as the flow wrote it, with one exception: a
   // garbled source name inside it is canonicalized, so the owner never
-  // reads "RealRealEstateAgents com" where the flow meant the site.
-  if (note) lines.push(`Call briefing: ${canonicalizeLeadSourceMentions(note)}`);
+  // reads "RealRealEstateAgents com" where the flow meant the site. A
+  // business with a display-name override sees its own spelling here, and
+  // the bare vendor name ("(source: ReferralExchange)") becomes the display
+  // name too, so the model-facing briefing never carries the internal name.
+  if (note) {
+    lines.push(
+      `Call briefing: ${applyOwnerFacingSourceNames(
+        canonicalizeLeadSourceMentions(note, sourceOverrides),
+        sourceOverrides
+      )}`
+    );
+  }
   if (input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
@@ -2356,6 +2381,12 @@ export function composeIntakeLeadSms(input: {
   // A captured field or briefing can still hold a flow reason code. Replace
   // it before the length cap so a sliced token cannot leak through.
   const guarded = guardOwnerFacingAlertText(withDigest);
+  // Safety net: a business with a display-name override never sees the
+  // internal vendor name anywhere in its owner-facing output, in whatever
+  // spelling the flow or the transcript used. A tenant with no override
+  // is unchanged. A second pass is a no-op, so the briefing line above
+  // already carrying the display name is untouched.
+  const named = applyOwnerFacingSourceNames(guarded, sourceOverrides);
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
@@ -2366,7 +2397,7 @@ export function composeIntakeLeadSms(input: {
   // briefing, and digest survive.
   const frame = (text: string): string =>
     input.starFrame ? `${STAR_ROW}\n${text.trim()}\n${STAR_ROW}` : text;
-  const trimmed = trimIntakeTranscriptMiddle(guarded, frame);
+  const trimmed = trimIntakeTranscriptMiddle(named, frame);
   const body = trimmed.length > budget ? trimmed.slice(0, budget) : trimmed;
   return frame(body);
 }

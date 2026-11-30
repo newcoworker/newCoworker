@@ -167,6 +167,33 @@ describe("placeholder addresses and garbled sources", () => {
       applyStandardLeadHeader("Hello", { web_source: "HomeLight" }, { extraFields: ["source"] })
     ).toContain("Source: HomeLight");
   });
+
+  it("shows the tenant display name on the Source line when the run vars carry it", () => {
+    const seeded = {
+      __lead_source_display_names: JSON.stringify({ ReferralExchange: "Realestateagents.com" })
+    };
+    const added = applyStandardLeadHeader(
+      "Hello",
+      { web_source: "RealRealEstateAgents.com", ...seeded },
+      { extraFields: ["source"] }
+    );
+    expect(added).toContain("Source: Realestateagents.com");
+    expect(added).not.toContain("RealEstateAgents.com");
+    const rewritten = applyStandardLeadHeader(
+      "Lead source: ReferralExchange\nHello",
+      { web_source: "Clever", ...seeded }
+    );
+    expect(rewritten).toContain("Lead source: Realestateagents.com");
+    const garbled = applyStandardLeadHeader(
+      "Lead source: RealRealEstateAgents com\nHello",
+      { web_source: "Clever", ...seeded }
+    );
+    expect(garbled).toContain("Lead source: Realestateagents.com");
+    // No seeded var: the internal vendor name stays as-is on owner text.
+    expect(
+      applyStandardLeadHeader("Lead source: ReferralExchange\nHello", { web_source: "Clever" })
+    ).toContain("Lead source: ReferralExchange");
+  });
 });
 
 describe("hasLeadContext and omitUnknownLeadType", () => {
