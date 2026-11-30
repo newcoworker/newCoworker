@@ -11,6 +11,7 @@ import {
   customerTurnRequestsCalendarEmail,
   customerTurnRequestsReschedule,
   customerTurnSoftBookingAck,
+  offerBody,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
@@ -1802,5 +1803,23 @@ describe("box worker owner paste detector (outage fallback)", () => {
     ]
   ])("%s", (_label, text, expected) => {
     expect(ownerTurnPastesSchedule(text)).toBe(expected);
+  });
+});
+
+describe("offerBody", () => {
+  it("returns the text after an owner or staff prefix", () => {
+    expect(offerBody("Owner: Tue 3pm")).toBe("Tue 3pm");
+    expect(offerBody("staff :  9am ")).toBe("9am");
+    expect(offerBody("owner:")).toBe("");
+    expect(offerBody("owners: x")).toBeNull();
+    expect(offerBody("owner: a\u2028b")).toBeNull();
+  });
+
+  it("parses the line-separator attack string in linear time", () => {
+    const line = "owner:" + " ".repeat(50_000) + "x\u2028y";
+    const started = performance.now();
+    const out = offerBody(line);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(out).toBeNull();
   });
 });

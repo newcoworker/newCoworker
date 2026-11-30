@@ -74,6 +74,29 @@ describe("redactBoxEventBody", () => {
     expect(redactBoxEventBody("cpu_pct=4")).toBe("cpu_pct=4");
     expect(redactBoxEventBody("x".repeat(25_000)).length).toBe(24_000);
   });
+
+  it("redacts fake PEM blocks, two blocks, and an unterminated block", () => {
+    const fake = ["AAAA", "BBBB", "CCCC"].join("\n");
+    const block = `-----BEGIN RSA PRIVATE KEY-----\n${fake}\n-----END RSA PRIVATE KEY-----`;
+    expect(redactBoxEventBody(`prefix ${block} suffix`)).toBe("prefix [redacted key] suffix");
+    expect(redactBoxEventBody(`${block} middle ${block}`)).toBe("[redacted key] middle [redacted key]");
+    expect(redactBoxEventBody(`prefix -----BEGIN RSA PRIVATE KEY-----\n${fake} tail`)).toBe(
+      "prefix [redacted key]"
+    );
+  });
+
+  it("leaves a non-key PEM block alone", () => {
+    const cert = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    expect(redactBoxEventBody(cert)).toBe(cert);
+  });
+
+  it("redacts many unterminated key blocks in linear time", () => {
+    const input = ("-----BEGIN RSA PRIVATE KEY-----\n" + "x".repeat(100)).repeat(5000);
+    const started = performance.now();
+    const out = redactBoxEventBody(input);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(out).toBe("[redacted key]");
+  });
 });
 
 describe("insertBoxEvents", () => {
