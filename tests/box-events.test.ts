@@ -90,6 +90,14 @@ describe("redactBoxEventBody", () => {
     expect(redactBoxEventBody(cert)).toBe(cert);
   });
 
+  it("skips a non-key END line and redacts through the real END", () => {
+    const fake = ["AAAA", "BBBB"].join("\n");
+    const input =
+      `-----BEGIN RSA PRIVATE KEY-----\n${fake}\n-----END CERTIFICATE-----\n${fake}\n` +
+      "-----END RSA PRIVATE KEY-----";
+    expect(redactBoxEventBody(input)).toBe("[redacted key]");
+  });
+
   it("redacts many unterminated key blocks in linear time", () => {
     const input = ("-----BEGIN RSA PRIVATE KEY-----\n" + "x".repeat(100)).repeat(5000);
     const started = performance.now();
