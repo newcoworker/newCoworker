@@ -749,10 +749,22 @@ evaluate_pr() {
 
   echo "All checks green, ${AI_REVIEWER} SUCCESS, mergeStateStatus CLEAN, no unresolved threads. Squash-merging PR #$pr."
   merge_with_retry "$pr" || return 1
+  # evaluate_pr runs as `evaluate_pr || FAILED=1`, which disables set -e
+  # inside it, so its status is its last command. Capture the CI dispatch
+  # exit code before the CodeQL `if` (which always returns 0) can hide
+  # it: a failed CI dispatch must fail the job, or production CI never
+  # starts and main-failure-watch sees no run to retry. The CodeQL
+  # dispatch stays logged and non-fatal by design, and still runs once
+  # for a merge this run performed.
   dispatch_main_ci
+  ci_status=$?
   if [ "$MERGE_DONE_BY_US" = "1" ]; then
     dispatch_main_codeql
   fi
+  if [ "$ci_status" -ne 0 ]; then
+    echo "CI dispatch on main failed (exit $ci_status); failing the job so the missing production CI run is visible."
+  fi
+  return "$ci_status"
 }
 
 PR_NUMBERS=""
