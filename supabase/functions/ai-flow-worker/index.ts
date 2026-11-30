@@ -190,6 +190,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
@@ -290,7 +291,11 @@ import {
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
-import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  findActiveContactRefStep,
+  resolveContactRef,
+  resolveFromMatchesRefValues
+} from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
   persistDetectedContactLanguage,
@@ -1481,7 +1486,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
-
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1700,14 +1704,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // to come. Best-effort, like the phone-key read: no such step leaves the
   // zone unset, and the location, then the business clock decides.
   if (!contactPhoneKey()) {
-    const refEntry = flat.find(
-      (e, i) =>
-        i >= resolvedIndex &&
-        e.step.type === "send_sms" &&
-        e.step.toRef?.source === "contact" &&
-        isOnActivePath(e.branchPath, scope.vars)
-    );
-    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    const ref = findActiveContactRefStep(flat, resolvedIndex, scope.vars);
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
@@ -14352,10 +14349,13 @@ async function routeToTeamStep(
     else delete routing.first_to_claim;
     // After-hours offer window: the offer SMS still goes out now, but inside
     // the quiet window the claim deadline extends to quietEnd + grace so the
-    // countdown effectively starts in the morning. The resolved deadline is
-    // exposed to the template as {{offer.deadline}} in the owner's zone.
+    // countdown effectively starts in the morning. The window resolves on the
+    // offered teammate's own clock (their zone, then the step location, then
+    // the business); the resolved deadline is exposed to the template as
+    // {{offer.deadline}} in that zone.
     const nowMs = Date.now();
-    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
+    const offerWindow = resolveOfferWindow(scope, action.offerWindow, agent.timezone);
+    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
     // Absolute deadline, so a later ladder touch cannot refresh late-claim
     // eligibility by bumping updated_at. respond_by_at is the park column
     // the sweep reads; this stamp is the clock the matcher reads.
@@ -14367,7 +14367,7 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14756,8 +14756,11 @@ async function remindOrOwnerFallback(
   const nowMs = Date.now();
   // Reuse the offer-window helper so a round that would land inside quiet
   // hours is pushed to the morning instead of firing overnight. Each re-park
-  // lands OUTSIDE the window, so the ladder always advances.
-  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, action.offerWindow);
+  // lands OUTSIDE the window, so the ladder always advances. A ladder round
+  // has no single offeree, so the window resolves on the location, then the
+  // business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, offerWindow);
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
@@ -15049,8 +15052,11 @@ async function routeBroadcastStep(
   }
 
   const nowMs = Date.now();
-  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
-  const deadlineText = formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC");
+  // One shared deadline for every recipient, so the window resolves on the
+  // location, then the business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
+  const deadlineText = formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC");
   // One signed MMS URL shared by every recipient (same run, same screenshot).
   const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
 
@@ -15136,9 +15142,9 @@ type RosterSelectionRow = {
   id: string;
   name: string;
   phone_e164: string;
+  timezone?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
-  timezone?: string | null;
   routing_enabled?: boolean | null;
   named_routing_enabled?: boolean | null;
   named_broadcast_enabled?: boolean | null;
@@ -15759,7 +15765,11 @@ async function contactOwnerAgent(
       "rotation"
     );
     if (available.length === 0) return null;
-    return { name: m.name ?? "", phone: m.phone_e164.trim() };
+    // The owner's own zone rides along for the offer window: routeToTeamStep
+    // resolves the claim deadline on the offered teammate's clock, same as a
+    // roster pick from pickRosterAgent.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { name: m.name ?? "", phone: m.phone_e164.trim(), ...(zone ? { timezone: zone } : {}) };
   } catch (e) {
     console.error("contactOwnerAgent", e);
     return null;
@@ -16000,7 +16010,13 @@ async function pickNextAgent(
       }
     }
     const pick = pickRosterAgent(
-      rotationRoster.map((r) => ({ name: r.name, phone: r.phone_e164 })),
+      rotationRoster.map((r) => ({
+        name: r.name,
+        phone: r.phone_e164,
+        ...(typeof r.timezone === "string" && r.timezone.trim()
+          ? { timezone: r.timezone.trim() }
+          : {})
+      })),
       tried,
       leadPhoneE164(scope)
     );
