@@ -2200,7 +2200,14 @@ describe("knowledge-contradiction resolve", () => {
     expect(result.ok).toBe(true);
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
     const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
-    expect(factCall[1]).toMatchObject({ objectValue: "$200/week" });
+    // Round 31 (lupe 4738218457): the rewrite replaces the stale
+    // excerpt inside the longer value instead of overwriting the
+    // whole value with the bare confirmed value.
+    expect(factCall[1]).toMatchObject({ objectValue: "weekly fee of $200/week" });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("weekly fee of $100/week");
+    expect(factEdit?.after).toBe("weekly fee of $200/week");
   });
 
   it("rewrites non-money excerpts by their literal text", async () => {

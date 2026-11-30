@@ -1038,7 +1038,22 @@ async function rewriteMemoryFactLocation(
         (row.source_text ?? "").includes(location.excerpt))
   );
   const already = current.find(
-    (row) => !row.object_entity_id && (row.object_value ?? "") === confirmedValue
+    (row) =>
+      !row.object_entity_id &&
+      ((row.object_value ?? "") === confirmedValue ||
+        // Round 31: the confirmed value may live inside a longer
+        // object value ("weekly fee of $150/week") or only in
+        // source_text (an object value of "Premium" whose source text
+        // carried the price), so exact equality is not the only
+        // already-rewritten shape. A row still holding the excerpt is
+        // never "already": it is the fact to rewrite. Without this, a
+        // retry after a partial confirm fails the location with "The
+        // fact changed since detection" even though the rewrite
+        // already landed.
+        (((row.object_value ?? "").includes(confirmedValue) ||
+          (row.source_text ?? "").includes(confirmedValue)) &&
+          !(row.object_value ?? "").includes(location.excerpt) &&
+          !(row.source_text ?? "").includes(location.excerpt)))
   );
   // Round 8 (lmSN): a fact that already holds the confirmed value only
   // short-circuits to unchanged when no active fact still holds the
@@ -1068,14 +1083,32 @@ async function rewriteMemoryFactLocation(
   if (!matching) {
     return [failedEdit(location, "The fact changed since detection, so it was left unchanged.")];
   }
+  // Round 31 (lupe 4738218457): replace the stale excerpt inside the
+  // value it lives in, instead of overwriting the whole value with
+  // the bare confirmed value. A fact whose price lives in "weekly fee
+  // of $100/week" becomes "weekly fee of $150/week", and a fact whose
+  // excerpt lives only in source_text keeps its object value
+  // ("Premium") and only rewrites source_text. A field that does not
+  // hold the excerpt keeps its text, except an empty object value,
+  // which takes the confirmed value as before.
+  const objectValue = matching.object_value ?? "";
+  const sourceText = matching.source_text ?? "";
+  const newObjectValue = objectValue.includes(location.excerpt)
+    ? objectValue.replace(location.excerpt, confirmedValue)
+    : objectValue === ""
+      ? confirmedValue
+      : objectValue;
+  const newSourceText = sourceText.includes(location.excerpt)
+    ? sourceText.replace(location.excerpt, confirmedValue)
+    : `Owner-confirmed value: ${confirmedValue}`;
   const result = await deps.replaceFact(
     businessId,
     {
       subjectEntityId: ref.subjectEntityId,
       retirePredicate: ref.predicate,
       predicate: ref.predicate,
-      objectValue: confirmedValue,
-      sourceText: `Owner-confirmed value: ${confirmedValue}`,
+      objectValue: newObjectValue,
+      sourceText: newSourceText,
       confirmRemoval: true
     },
     {},
@@ -1091,7 +1124,7 @@ async function rewriteMemoryFactLocation(
       location: location.location,
       source: location.source,
       before: matching.object_value ?? location.excerpt,
-      after: confirmedValue,
+      after: newObjectValue,
       status: "rewritten",
       ref: location.ref
     }
@@ -1435,6 +1468,20 @@ async function revertEdit(
       const read = await deps.readKnowledge(businessId);
       const target = read.sections.find((section) => section.content === edit.after);
       if (!target) {
+        // Round 31 (lupe 4738218440): an earlier undo attempt may
+        // already have put this spot back. Treat the already-reverted
+        // state as a success so a retry can finish instead of failing
+        // on a spot that no longer says edit.after.
+        const already = read.sections.find((section) => section.content === edit.before);
+        if (already) {
+          return {
+            ...edit,
+            status: "rewritten",
+            before: edit.after,
+            after: edit.before,
+            reason: "This location was already put back, so there was nothing left to undo."
+          };
+        }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }
       const result = await deps.updateKnowledge(businessId, {
@@ -1456,6 +1503,18 @@ async function revertEdit(
       const sections = splitIdentitySections(doc);
       const target = sections.find((section) => sectionBody(section) === edit.after);
       if (!target) {
+        // Round 31 (lupe 4738218440): already put back by an earlier
+        // undo attempt; a retry must finish, not fail on the spot.
+        const already = sections.find((section) => sectionBody(section) === edit.before);
+        if (already) {
+          return {
+            ...edit,
+            status: "rewritten",
+            before: edit.after,
+            after: edit.before,
+            reason: "This location was already put back, so there was nothing left to undo."
+          };
+        }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }
       const spliced = replaceIdentitySection(doc, { index: target.index }, edit.before);
@@ -1475,6 +1534,17 @@ async function revertEdit(
       };
       const step = (definition.steps ?? []).find((candidate) => candidate.id === ref.stepId);
       if (!step || step[ref.field] !== edit.after) {
+        // Round 31 (lupe 4738218440): already put back by an earlier
+        // undo attempt; a retry must finish, not fail on the spot.
+        if (step && step[ref.field] === edit.before) {
+          return {
+            ...edit,
+            status: "rewritten",
+            before: edit.after,
+            after: edit.before,
+            reason: "This location was already put back, so there was nothing left to undo."
+          };
+        }
         return { ...edit, status: "failed", reason: "The step changed since the resolution, so the undo refused to touch it." };
       }
       step[ref.field] = edit.before;
@@ -1493,6 +1563,20 @@ async function revertEdit(
         (row) => !row.object_entity_id && (row.object_value ?? "") === edit.after
       );
       if (!matching) {
+        // Round 31 (lupe 4738218440): already put back by an earlier
+        // undo attempt; a retry must finish, not fail on the spot.
+        const already = current.find(
+          (row) => !row.object_entity_id && (row.object_value ?? "") === edit.before
+        );
+        if (already) {
+          return {
+            ...edit,
+            status: "rewritten",
+            before: edit.after,
+            after: edit.before,
+            reason: "This location was already put back, so there was nothing left to undo."
+          };
+        }
         return { ...edit, status: "failed", reason: "The fact changed since the resolution, so the undo refused to touch it." };
       }
       const result = await deps.replaceFact(
@@ -1558,6 +1642,12 @@ export async function revertConflictResolution(
   }
   const failed = edits.filter((edit) => edit.status === "failed");
   if (failed.length > 0) {
+    // Round 31 (lupe 4738218440): a path that wrote anything must
+    // schedule the vault, so the spots already put back reach the
+    // vault even when the undo itself failed partway through.
+    if (edits.some((edit) => edit.status === "rewritten")) {
+      resolved.scheduleVault(businessId);
+    }
     logger.warn("knowledge-contradiction: undo partially applied", {
       businessId,
       conflictId,
@@ -1570,7 +1660,30 @@ export async function revertConflictResolution(
       message: `Some locations could not be put back, so the resolution stays in place. ${summarizeEdits(edits)}.`
     };
   }
-  await resolved.reopen(conflictId);
+  try {
+    await resolved.reopen(conflictId);
+  } catch (error) {
+    // Round 31 (lupe 4738218440): every revert succeeded but the
+    // reopen failed. The text is already restored; return a failed
+    // result instead of throwing, and schedule the vault for the
+    // writes. A retry reverts no-op (the spots already say
+    // edit.before) and reopens.
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn("knowledge-contradiction: undo reopen failed", {
+      businessId,
+      conflictId,
+      error: message
+    });
+    if (edits.some((edit) => edit.status === "rewritten")) {
+      resolved.scheduleVault(businessId);
+    }
+    return {
+      ok: false,
+      conflictId,
+      edits,
+      message: `The locations were put back, but the conflict could not be reopened: ${message}. A retry will finish the undo. ${summarizeEdits(edits)}.`
+    };
+  }
   resolved.scheduleVault(businessId);
   logger.info("knowledge-contradiction: resolution undone", {
     businessId,

@@ -35,6 +35,13 @@ const SWEEP_NAME = "knowledge-contradiction-sweep";
  * cron_sweep_runs summary, or null to start at the top. Fail-open: an
  * unreadable ledger must not fail a sweep, it only loses the resume,
  * so the run starts over and covers the fleet from the top.
+ *
+ * Only finished runs carry a resume position, so the query reads the
+ * latest ok=true row. The current run's own start row (ok false,
+ * empty summary, finished_at equal to started_at) would otherwise win
+ * the finished_at ordering, and a run that threw has an empty summary
+ * too, so without the filter resumeFrom is always null and leftover
+ * tenants are never picked up.
  */
 async function readSweepResume(): Promise<string | null> {
   try {
@@ -43,6 +50,7 @@ async function readSweepResume(): Promise<string | null> {
       .from("cron_sweep_runs")
       .select("summary")
       .eq("sweep", SWEEP_NAME)
+      .eq("ok", true)
       .order("finished_at", { ascending: false })
       .limit(1);
     if (error) {
