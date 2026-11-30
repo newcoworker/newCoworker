@@ -387,6 +387,22 @@ describe("guardedFetch redirects", () => {
     expect(fake.calls()).toBe(1);
   });
 
+  it("returns the 3xx response without following it when manualRedirects is set", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 302, headers: { location: "https://other.example/next" } },
+      { status: 200, body: "never" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      { headers: { Authorization: "Basic dG9rZW4=" } },
+      { lookup, dispatcher: fake.dispatcher, manualRedirects: true },
+    );
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("https://other.example/next");
+    expect(fake.calls()).toBe(1);
+  });
+
   it("throws too_many_redirects after maxRedirects", async () => {
     const { lookup } = makeFakeLookup([[PUBLIC]]);
     const fake = makeFakeDispatcher([

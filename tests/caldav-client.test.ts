@@ -212,6 +212,18 @@ describe("caldavRequest", () => {
     expect(calls).toHaveLength(CALDAV_MAX_REDIRECTS + 1);
   });
 
+  it("maps a too_many_redirects throw to request_failed", async () => {
+    // The default guardedFetch path never throws this (manualRedirects
+    // hands the 3xx back and the loop above enforces the budget), but
+    // the mapping stays as a guard for any transport that does.
+    const impl = vi.fn(async () => {
+      throw new Error("too_many_redirects");
+    }) as unknown as typeof fetch;
+    await expect(
+      caldavRequest(CREDS, { url: "https://caldav.icloud.com/", method: "GET" }, { fetchImpl: impl })
+    ).rejects.toMatchObject({ code: "request_failed" });
+  });
+
   it("maps 401/403 to auth_failed", async () => {
     for (const status of [401, 403]) {
       const { impl } = fetchSequence([response(status)]);
@@ -1043,6 +1055,56 @@ describe("guardedFetch adoption (caldavRequest default fetch)", () => {
     expect(requests[0].origin).toBe("https://caldav.icloud.com");
     expect(requests[0].path).toBe("/");
     expect(requests[0].headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
+    );
+  });
+
+  it("keeps Basic auth across a cross-origin CalDAV redirect (iCloud pNN hop)", async () => {
+    // iCloud bounces principals from caldav.icloud.com onto a
+    // pNN-caldav.icloud.com partition host. That hop is cross-origin, so
+    // a transport that follows redirects itself would strip
+    // Authorization and the partition request would fail auth_failed.
+    // The default path must hand the 302 back to caldavRequest, whose
+    // outer loop rebuilds Basic auth for every hop.
+    const { dispatcher, requests } = makeCaldavDispatcher([
+      {
+        status: 302,
+        headers: { location: "https://p01-caldav.icloud.com/principals/user/" }
+      },
+      { status: 207, body: "<xml/>" }
+    ]);
+    const res = await caldavRequest(
+      CREDS,
+      { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+      { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+    );
+    expect(res).toEqual({ status: 207, body: "<xml/>" });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].origin).toBe("https://p01-caldav.icloud.com");
+    expect(requests[1].path).toBe("/principals/user/");
+    expect(requests[1].headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
+    );
+  });
+
+  it("keeps Basic auth across a same-origin CalDAV redirect", async () => {
+    const { dispatcher, requests } = makeCaldavDispatcher([
+      {
+        status: 302,
+        headers: { location: "https://caldav.icloud.com/principals/user/" }
+      },
+      { status: 207, body: "<xml/>" }
+    ]);
+    const res = await caldavRequest(
+      CREDS,
+      { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+      { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+    );
+    expect(res).toEqual({ status: 207, body: "<xml/>" });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].origin).toBe("https://caldav.icloud.com");
+    expect(requests[1].path).toBe("/principals/user/");
+    expect(requests[1].headers.get("Authorization")).toBe(
       `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
     );
   });
