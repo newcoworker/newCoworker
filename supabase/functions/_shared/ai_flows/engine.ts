@@ -836,7 +836,7 @@ export type LeadIdentity = { name: string | null; email: string | null };
  * placeholder became the AI's durable belief about that person.
  *
  * The email half of the same filing path was already immune: enrichCustomerProfile
- * gates it on LEAD_EMAIL_RE, which is why `lead_email: "none"` was discarded on
+ * gates it on isPlausibleEmail, which is why `lead_email: "none"` was discarded on
  * that same run while the name landed. This is the missing symmetric guard, and
  * it belongs HERE rather than in one flow's wording: prompts are per-flow and
  * owner-editable, so a fix in a field description protects one tenant while a

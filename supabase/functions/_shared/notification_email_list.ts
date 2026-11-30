@@ -12,9 +12,9 @@
  * mailbox is never mailed twice.
  */
 
-export const MAX_NOTIFICATION_EMAILS = 10;
+import { isPlausibleEmail } from "./email_shape.ts";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const MAX_NOTIFICATION_EMAILS = 10;
 
 type NotificationEmailParse =
   | { ok: true; emails: string[] | null }
@@ -22,7 +22,7 @@ type NotificationEmailParse =
 
 function normalizedAddress(raw: string): { key: string; address: string } | null {
   const address = raw.trim().toLowerCase();
-  if (!address || !EMAIL_RE.test(address)) return null;
+  if (!address || !isPlausibleEmail(address)) return null;
   return { key: address, address };
 }
 
