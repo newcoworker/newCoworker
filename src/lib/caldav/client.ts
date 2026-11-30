@@ -92,8 +92,12 @@ export async function caldavRequest(
   // once, refuses any private answer, and pins the connection to the
   // vetted address. `assertSafeCaldavUrl` only inspects the literal
   // hostname and never resolves DNS, so guardedFetch is what closes the
-  // TOCTOU window. The injected fetchImpl path (tests) keeps the manual
-  // redirect loop below, which re-validates every hop.
+  // TOCTOU window. `manualRedirects` hands 3xx responses back instead of
+  // following them, so the loop below sees every hop, re-validates the
+  // Location, and rebuilds Basic auth for it: guardedFetch would strip
+  // Authorization on an origin change, and iCloud's hop from
+  // caldav.icloud.com onto a pNN-caldav partition host is cross-origin.
+  // The loop enforces CALDAV_MAX_REDIRECTS itself.
   const fetchImpl: (url: string, init: RequestInit) => Promise<Response> =
     opts.fetchImpl ??
     ((url, init) =>
@@ -108,6 +112,7 @@ export async function caldavRequest(
           lookup: opts.lookup,
           dispatcher: opts.dispatcher,
           maxRedirects: CALDAV_MAX_REDIRECTS,
+          manualRedirects: true,
           timeoutMs: CALDAV_REQUEST_TIMEOUT_MS
         }
       ));
