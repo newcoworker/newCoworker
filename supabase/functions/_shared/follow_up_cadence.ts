@@ -25,6 +25,7 @@ import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
 import { emailIlikePattern } from "./contact_key.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRows } from "./residency.ts";
 import { inboundSmsBody } from "./telnyx_sms_compliance.ts";
+import { isPlausibleEmail } from "./email_shape.ts";
 
 export const FIRST_WEEK_DELAYS = [180, 1440, 2880, 4320, 5760, 7200, 8640, 10080] as const;
 
@@ -723,7 +724,7 @@ export function usablePhone(raw: string): boolean {
 export function usableEmail(raw: string): boolean {
   const t = raw.trim().toLowerCase();
   if (!t || t === "none") return false;
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t);
+  return isPlausibleEmail(t);
 }
 
 function clockMinutes(hhmm: string): number | null {

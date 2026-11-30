@@ -171,3 +171,29 @@ export function classifyGreetingEvent(
   if (greetingImpliesMachine(value)) return "machine_resolved";
   return "noted";
 }
+
+/**
+ * Verdict for a single-leg warm-transfer (`wt:`) leg's AMD event.
+ *
+ * A carrier voicemail pickup on a blind transfer bridges the caller straight
+ * into the greeting, and the old call.bridged handler read that bridge as a
+ * human answer. The machine verdict is what tells the two apart:
+ *   - "machine" -> the leg is a voicemail: record failed, never success.
+ *   - "human" / "unknown" -> leave the leg alone; a maybe-person is never
+ *     cut off on a verdict Telnyx would not commit to.
+ *   - "ignored" -> not an AMD verdict at all (screening, a greeting pause,
+ *     or a non-AMD event); the leg is untouched.
+ *
+ * A greeting beep counts as machine evidence in its own right, exactly like
+ * the outbound and handoff paths: relying on detection.ended always arriving
+ * first re-introduces the ordering dependency this module exists to remove.
+ */
+export type WtAmdVerdict = "machine" | "human" | "unknown" | "ignored";
+
+export function classifyWtAmdEvent(eventType: string, result: unknown): WtAmdVerdict {
+  const isDetection = AMD_DETECTION_EVENTS.has(eventType);
+  const beepMachine = !isDetection && greetingImpliesMachine(result);
+  if (!isDetection && !beepMachine) return "ignored";
+  if (!isDetection) return "machine";
+  return classifyAmdResult(result);
+}

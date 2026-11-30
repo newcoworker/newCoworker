@@ -16,6 +16,7 @@
  */
 
 import { logger } from "@/lib/logger";
+import { tenantHostLabel } from "@/lib/tenant-host";
 
 export type RenderPdfResult =
   | { ok: true; pdf: Buffer }
@@ -32,7 +33,16 @@ export type RenderPdfDeps = {
 export function resolveRenderPdfUrl(businessId: string): string | null {
   const template = (process.env.AIFLOW_RENDER_URL_TEMPLATE ?? "").trim();
   if (!template) return null;
-  const base = template.replaceAll("{businessId}", businessId);
+  let label: string;
+  try {
+    label = tenantHostLabel(businessId);
+  } catch {
+    // A business id that is not a UUID is null, not a templated host:
+    // tenantHostLabel is the request-forgery barrier, so callers take
+    // their not-configured path instead of reaching a foreign host.
+    return null;
+  }
+  const base = template.replaceAll("{businessId}", label);
   return `${base.replace(/\/render\/?$/, "").replace(/\/+$/, "")}/pdf`;
 }
 

@@ -98,6 +98,7 @@ import {
 } from "@/lib/calendar-tools/handlers";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import { nativeBookingSuppressed } from "@/lib/setmore/link";
 import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import { getBusiness, isGoogleMeetEnabled } from "@/lib/db/businesses";
@@ -863,8 +864,6 @@ export type SubmitPublicBookingResult =
     }
   | BookingPageFailure;
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /** Who is submitting. The write path is shared. The stamp is not. */
 type BookingOrigin = "booking_page" | "dashboard";
 
@@ -1023,8 +1022,7 @@ async function submitResolvedBooking(
   if (
     name.length === 0 ||
     name.length > 200 ||
-    !EMAIL_RE.test(email) ||
-    email.length > 320 ||
+    !isPlausibleEmail(email) ||
     note.length > 1000 ||
     !phoneResult.ok ||
     // Full E.164 only: normalizeContactNumber also passes 3-8 digit short
@@ -1852,7 +1850,7 @@ function dashboardAttendee(input: {
     return { ok: false, detail: "contact_incomplete", missing: "name" };
   }
   const email = input.email?.trim() ?? "";
-  if (!EMAIL_RE.test(email) || email.length > 320) {
+  if (!isPlausibleEmail(email)) {
     return { ok: false, detail: "contact_incomplete", missing: "email" };
   }
   return { ok: true, name, phone, email };
