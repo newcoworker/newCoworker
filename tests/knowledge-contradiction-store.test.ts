@@ -1018,6 +1018,31 @@ describe("knowledge-contradiction store", () => {
     expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(false);
   });
 
+  it("round 30: a stale claim is ignored and a fresh confirm can proceed", async () => {
+    // Round 30 (item 2): the crash case end to end at the store
+    // layer. Owner-1 claims the row and never finishes; eleven
+    // minutes later owner-2 takes the expired claim and records
+    // the resolution against it, and the row resolves with the
+    // claim columns cleared. This pins the full stale-claim to
+    // resolution flow: the round 12 tests prove the re-claim and
+    // the mark separately, but never the two in one confirm.
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true);
+    (db.rows[0] as Row).resolution_claimed_at = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    expect(await claimConflictResolution(row.id, "owner-2", db as never)).toBe(true);
+    await markConflictResolved(
+      row.id,
+      { confirmedValue: "$200/week", confirmedBy: "owner-2", edits: [], resolvedAt: "2026-11-20T16:00:00Z" },
+      db as never
+    );
+    const kept = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
+    expect(kept.status).toBe("resolved");
+    expect(kept.resolved_by).toBe("owner-2");
+    expect(kept.resolution_claimed_by).toBeNull();
+    expect(kept.resolution_claimed_at).toBeNull();
+  });
+
   it("round 12: the late finisher of a taken claim fails at markResolved, and the win clears the claim", async () => {
     // markResolved matches the claim, so the confirmer who lost it
     // fails there instead of recording over the winner. The winner's

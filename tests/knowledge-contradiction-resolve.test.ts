@@ -2078,6 +2078,50 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites only the weekday occurrence in the brief's Weekdays and Saturday sentence", async () => {
+    // Round 30 (item 1): the brief's sentence states the same hours
+    // for two days in one sentence, with the day words spelled out
+    // ("Weekdays" and "Saturday") rather than abbreviated. Confirming
+    // the weekday fact to 8am-6pm must change only the weekday
+    // occurrence; Saturday must stay 9am-5pm. This pins the word-form
+    // variant of the Mon-Fri and Sat test above.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Weekdays 9am-5pm, Saturday 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Weekdays 8am-6pm, Saturday 9am-5pm.");
+    expect(harness.state.memoryDoc).toBe("Open 8am-6pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("rewritten");
+    expect(identityEdit?.before).toBe("Weekdays 9am-5pm, Saturday 9am-5pm.");
+    expect(identityEdit?.after).toBe("Weekdays 8am-6pm, Saturday 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites only the Saturday segment when one sentence states weekday and Saturday hours joined by and", async () => {
     // Round 15 (item 1, tS1d): detection splits "9am-5pm weekdays
     // and 10am-2pm Saturdays" into two segments, but rewrite still
