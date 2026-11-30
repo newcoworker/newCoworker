@@ -10,6 +10,7 @@
  */
 import { greetingFirstName, isNonPersonContactName } from "../greeting_name.ts";
 import { resolveTimezone } from "../timezone.ts";
+import { trimTrailingChars } from "../text_trim.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE_EXTRACTION
@@ -67,7 +68,7 @@ export function lastUrlInText(text: string): string | null {
 
 /** Strip common trailing punctuation that gets glued onto URLs in prose. */
 function trimUrlPunctuation(url: string): string {
-  return url.replace(/[.,;:!?]+$/, "");
+  return trimTrailingChars(url, ".,;:!?");
 }
 
 /** Case-control substring test. */
