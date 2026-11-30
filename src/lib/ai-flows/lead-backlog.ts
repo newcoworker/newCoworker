@@ -33,6 +33,7 @@ import { processWebhookFlowEvent, webhookEventKey } from "@/lib/ai-flows/webhook
 import { webhookTriggerScope } from "@/lib/ai-flows/trigger-eval";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import { recordSystemLog } from "@/lib/db/system-logs";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -169,7 +170,6 @@ function tokensOf(identifier: string): Set<string> {
 }
 
 const PHONE_VALUE_RE = /^\+?\d{7,15}$/;
-const EMAIL_VALUE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** How many sample rows the value-shape fallback scans. */
 const FIT_SAMPLE_ROWS = 20;
@@ -197,7 +197,7 @@ export function missingSheetFields(
       Object.values(row).some((v) => PHONE_VALUE_RE.test(v.replace(/[\s()-]/g, "")))
     );
   const anyEmailValue = (): boolean =>
-    sample.some((row) => Object.values(row).some((v) => EMAIL_VALUE_RE.test(v.trim())));
+    sample.some((row) => Object.values(row).some((v) => isPlausibleEmail(v.trim())));
 
   return expectedFields.filter((field) => {
     const fieldTokens = [...tokensOf(field)].filter((t) => !GENERIC_FIELD_TOKENS.has(t));

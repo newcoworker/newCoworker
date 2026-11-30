@@ -31,6 +31,7 @@ import { residencyModeFor } from "@/lib/residency/read";
 import { syncVaultToVps, type VaultSyncResult } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
 import { connectorLogIds } from "@/lib/privacy/connector-log-ids";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -104,7 +105,7 @@ export function normalizeEndUserIdentifier(ident: EndUserIdentifier): {
   if (e164 && !E164_RE.test(e164)) {
     throw new EndUserDeletionError(`Not a valid E.164 number: ${e164}`, "input");
   }
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (email && !isPlausibleEmail(email)) {
     throw new EndUserDeletionError("Not a valid email address", "input");
   }
   return { e164, email };

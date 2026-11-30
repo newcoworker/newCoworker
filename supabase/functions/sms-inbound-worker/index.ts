@@ -154,7 +154,8 @@ import {
   buildOwnerReplyPromptSms,
   resolveSmsReplyMode
 } from "../_shared/contact_reply_mode.ts";
-import { currentDateTimeLine, usableBusinessTimezone } from "../_shared/datetime_line.ts";
+import { currentDateTimeLine } from "../_shared/datetime_line.ts";
+import { resolveSmsTurnTimezone } from "../_shared/sms_turn_timezone.ts";
 import {
   pickSmsTurn,
   capMicrosForTier,
@@ -297,6 +298,14 @@ async function callOwnerOperatorTurn(args: {
   ownerE164: string;
   ownerName: string | null;
   text: string;
+  /**
+   * The texter's already-resolved zone (the owner's roster zone when they
+   * are on ai_flow_team_members, else the business zone). The route uses
+   * it for the operator turn's date line, so the engine that writes the
+   * reply and the guard below check it on the same clock. Null when no
+   * zone resolved anywhere.
+   */
+  knownZone: string | null;
 }): Promise<OwnerOperatorTurnResult> {
   const fellBack = async (
     reason: OwnerOperatorFallbackReason,
@@ -325,7 +334,8 @@ async function callOwnerOperatorTurn(args: {
         ownerE164: args.ownerE164,
         ownerName: args.ownerName,
         text: args.text,
-        jobId: args.jobId
+        jobId: args.jobId,
+        knownZone: args.knownZone
       }),
       signal: controller.signal
     });
@@ -542,6 +552,30 @@ async function customerTextForAvailability(
   );
   const ownerBodies = await loadOwnerOfferLines(supabase, businessId, fromE164).catch(() => []);
   return availabilityCustomerText({ userText, texterTranscript: prior, ownerBodies });
+}
+
+/** The texter's own roster zone for staff turns, or null. Best-effort: a lookup miss degrades to the business zone, never to silence. Same phone match the webhook used to classify the job as staff. */
+async function fetchStaffMemberTimezone(
+  supabase: SupabaseClient,
+  businessId: string,
+  phoneE164: string
+): Promise<string | null> {
+  if (!phoneE164) return null;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_team_members")
+      .select("timezone")
+      .eq("business_id", businessId)
+      .eq("phone_e164", phoneE164)
+      .eq("active", true)
+      .maybeSingle();
+    if (error || !data) return null;
+    const tz = (data as { timezone?: unknown }).timezone;
+    return typeof tz === "string" ? tz : null;
+  } catch (e) {
+    console.error("staff member timezone lookup", e);
+    return null;
+  }
 }
 
 /** One texter's booking-status preamble line, plus a per-booking reschedule URL. */
@@ -2467,14 +2501,17 @@ serve(async (req: Request) => {
     const groundedActionsLine = SMS_GROUNDED_ACTIONS_LINE;
     const conversationQualityLine = SMS_CONVERSATION_QUALITY_LINE;
     // Date awareness: without this the model cannot resolve "tomorrow at
-    // 2pm" into the ISO times the calendar tools require. Business-local
-    // when the owner set a timezone; UTC fallback otherwise.
-    const knownZone = usableBusinessTimezone(businessTimezone);
-    const dateLine = currentDateTimeLine(new Date(), knownZone);
-    // Null only when the business has no usable timezone. The model does
-    // not notice a missing zone on its own, and the UTC date line is a
+    // 2pm" into the ISO times the calendar tools require. The clock is
+    // the texter's own, pinned per audience in the branches below:
+    // recipient turns use the contact zone, staff turns the team member
+    // zone, each falling back through location to the business zone.
+    // Until a branch pins it, the UTC line stands in.
+    // Null only when no zone resolves anywhere. The model does not
+    // notice a missing zone on its own, and the UTC date line is a
     // tool clock, not permission to name one.
-    const unknownTimezoneLine = knownZone ? null : SMS_UNKNOWN_TIMEZONE_LINE;
+    let knownZone: string | null = null;
+    let dateLine = currentDateTimeLine(new Date());
+    let unknownTimezoneLine: string | null = SMS_UNKNOWN_TIMEZONE_LINE;
 
     // Cached re-sends never start a Rowboat turn, so the mailbox lookup
     // would be pure latency. Staff and customer turns both get the line:
@@ -2497,6 +2534,22 @@ serve(async (req: Request) => {
       const staffName = job.staff_name?.trim();
       const role =
         job.staff_kind === "owner" ? "the business owner" : "a member of the team";
+      // Staff clock: the texter's own roster zone when they are on the
+      // team, else the business zone. Looked up by phone, the same match
+      // the webhook used to classify this job as staff. The owner-operator
+      // guard below uses this same clock.
+      knownZone = resolveSmsTurnTimezone({
+        isStaff: true,
+        teamMemberTimezone: await fetchStaffMemberTimezone(
+          supabase,
+          job.business_id,
+          fromE164
+        ),
+        locationTimezone: null,
+        businessTimezone
+      });
+      dateLine = currentDateTimeLine(new Date(), knownZone);
+      unknownTimezoneLine = knownZone ? null : SMS_UNKNOWN_TIMEZONE_LINE;
       const staffLines = [
         `You are texting with ${staffName ? `${staffName}, ` : ""}${role}. This person is NOT a customer or a lead.`,
         "Talk to them like a trusted colleague. Do NOT run the customer intake script: never ask them for their name, contact info, address, timeline, or budget, and never try to qualify them. If you know their name, use it.",
@@ -2537,7 +2590,7 @@ serve(async (req: Request) => {
       const { data: memoryRow } = await supabase
         .from("contacts")
         .select(
-          "customer_e164, display_name, summary_md, pinned_md, " +
+          "customer_e164, display_name, timezone, summary_md, pinned_md, " +
             "total_interaction_count, last_channel, last_interaction_at, " +
             "preferred_language, language_source"
         )
@@ -2569,6 +2622,21 @@ serve(async (req: Request) => {
         memoryRow == null
           ? null
           : buildCustomerPreambleForEdge(memoryRow as unknown as EdgeCustomerMemoryRow);
+      // Recipient clock: the texter's own contact zone when one is on
+      // file, falling back through location to the business zone. The
+      // booking line and the availability guard below use this same
+      // clock, so "tomorrow" means the same day everywhere on the turn.
+      const contactRow = memoryRow as { timezone?: unknown } | null;
+      const contactTimezone =
+        typeof contactRow?.timezone === "string" ? contactRow.timezone : null;
+      knownZone = resolveSmsTurnTimezone({
+        isStaff: false,
+        contactTimezone,
+        locationTimezone: null,
+        businessTimezone
+      });
+      dateLine = currentDateTimeLine(new Date(), knownZone);
+      unknownTimezoneLine = knownZone ? null : SMS_UNKNOWN_TIMEZONE_LINE;
       // Booking-status line: the texter's booking-provider state (upcoming
       // booking, reschedule, recent cancel) so the model can answer "was my
       // reschedule received?" honestly instead of denying what it can't see.
@@ -2579,7 +2647,7 @@ serve(async (req: Request) => {
       // round-trip would be pure added latency.
       const booking = cachedResend
         ? { line: null, rescheduleUrl: null }
-        : await fetchContactBookingLine(job.business_id, fromE164, businessTimezone);
+        : await fetchContactBookingLine(job.business_id, fromE164, knownZone);
       const bookingStatus = booking.line ? `Booking status: ${booking.line}` : null;
       // Knowledge document and soul win over a memory escalation line on
       // this turn, even before the next vault sync rewrites Rowboat's
@@ -2888,7 +2956,8 @@ serve(async (req: Request) => {
             jobId: job.id,
             ownerE164: fromE164,
             ownerName: job.staff_name?.trim() || null,
-            text: userText
+            text: userText,
+            knownZone
           });
           if (operator.kind === "accepted") {
             // The platform still owns the job. The next claim sends the
@@ -2912,7 +2981,7 @@ serve(async (req: Request) => {
                 operator.reply,
                 userText
               ),
-              timezone: businessTimezone
+              timezone: knownZone
             });
             // Cache BEFORE the send path can run (same contract as the Rowboat
           // branch below): a Telnyx-send retry must re-deliver the CACHED
@@ -3291,7 +3360,7 @@ serve(async (req: Request) => {
             reply,
             userText
           ),
-          timezone: businessTimezone,
+          timezone: knownZone,
           // Only a lead turn carries the lead's number: on a staff turn
           // or the owner fallback, fromE164 is the texter's own number,
           // and the guard must not look bookings up against it.

@@ -81,6 +81,49 @@ describe("loadOwnerSurfaceContext", () => {
     expect(ctx.timezone).toBe("America/Toronto");
   });
 
+  it("prefers the speaker's resolved zone over the business zone", async () => {
+    // Owner roster zone America/Phoenix, business zone America/New_York:
+    // the operator turn runs on the owner's clock, so the date line must
+    // name Phoenix and never New_York.
+    const d = deps({
+      fetchMeta: async () => ({
+        timezone: "America/New_York",
+        tier: "standard" as never,
+        ownerEmail: "james@kypads.com"
+      })
+    });
+    const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d, {
+      knownZone: "America/Phoenix"
+    });
+    expect(ctx.timezone).toBe("America/Phoenix");
+  });
+
+  it("falls back to the business zone when no speaker zone was resolved", async () => {
+    const d = deps({
+      fetchMeta: async () => ({
+        timezone: "America/New_York",
+        tier: "standard" as never,
+        ownerEmail: "james@kypads.com"
+      })
+    });
+    const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d);
+    expect(ctx.timezone).toBe("America/New_York");
+  });
+
+  it("treats a blank resolved zone as no zone at all", async () => {
+    const d = deps({
+      fetchMeta: async () => ({
+        timezone: "America/New_York",
+        tier: "standard" as never,
+        ownerEmail: "james@kypads.com"
+      })
+    });
+    const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d, {
+      knownZone: "   "
+    });
+    expect(ctx.timezone).toBe("America/New_York");
+  });
+
   it("appends recent lead facts when a run has them", async () => {
     vi.mocked(loadRecentLeadFactsBlock).mockResolvedValueOnce("RECENT LEAD FACTS\n- Seller");
     const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("whatsapp"), OWNER, deps());

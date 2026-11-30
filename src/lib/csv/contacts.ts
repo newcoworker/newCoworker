@@ -48,6 +48,7 @@ import {
   contactKeyEmail,
   emailContactKey
 } from "../../../supabase/functions/_shared/contact_key";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import { parseCsv, serializeCsv } from "./csv";
 import { CONTACTS_EXPORT_HEADERS } from "./contacts-export-shape";
 
@@ -152,8 +153,6 @@ export function contactsCsvTemplate(): string {
   ]);
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /**
  * Import a contacts CSV. Applies row-by-row (good rows land even when others
  * fail) and returns the per-row outcome summary.
@@ -207,7 +206,7 @@ export async function importContactsCsv(
 
     // Address validation runs FIRST because the address can be the row's
     // identity, not just one of its fields.
-    if (email && !EMAIL_RE.test(email)) {
+    if (email && !isPlausibleEmail(email)) {
       summary.errors.push({ row: fileRow, message: `email: "${email}" is not a valid address.` });
       summary.skipped += 1;
       continue;

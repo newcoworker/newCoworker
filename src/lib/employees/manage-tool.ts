@@ -35,6 +35,7 @@ import { normalizeDialableNumber } from "@/lib/telnyx/format";
 import { smsReachability } from "@/lib/phone/deliverability";
 import { PG_UNIQUE_VIOLATION } from "@/lib/customer-memory/db";
 import { logger } from "@/lib/logger";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 /** Postgres's wording for a unique violation, as PostgREST relays it. */
 const DUPLICATE_KEY_MESSAGE = "duplicate key value violates unique constraint";
@@ -298,7 +299,7 @@ export async function manageEmployee(
   }
   if (args.email !== undefined) {
     const email = args.email.trim();
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (email && !isPlausibleEmail(email)) {
       return { ok: false, message: `invalid_email, "${email}" is not a valid address.` };
     }
     patch.email = email ? email.slice(0, 254) : null;
@@ -387,7 +388,7 @@ async function addMember(
   }
 
   const email = (args.email ?? "").trim();
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (email && !isPlausibleEmail(email)) {
     return { ok: false, message: `invalid_email, "${email}" is not a valid address.` };
   }
 

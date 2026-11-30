@@ -25,6 +25,7 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
+import { isPlausibleEmail } from "../email_shape.ts";
 import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames, overridesFromVars } from "../leads/public_lead_source.ts";
@@ -1048,8 +1049,6 @@ function agentNameVarValue(varName: string, scope: StepScope): string {
 
 /** Max cc (and, separately, bcc) recipients on one send. Mirrors the schema. */
 const MAX_CC_BCC_RECIPIENTS = 10;
-// Same strictness class as the Node senders and the chat-worker regex.
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * The tokens a field extraction produces when the lead simply has no value:
@@ -1086,7 +1085,7 @@ function normalizeFlowRecipients(templates: string[] | undefined, scope: StepSco
     const rendered = renderTemplate(template, scope);
     for (const part of rendered.split(/[,;\s]+/)) {
       const addr = part.trim().toLowerCase();
-      if (!addr || seen.has(addr) || !EMAIL_RE.test(addr)) continue;
+      if (!addr || seen.has(addr) || !isPlausibleEmail(addr)) continue;
       seen.add(addr);
       out.push(addr);
       if (out.length >= MAX_CC_BCC_RECIPIENTS) return out;
@@ -2068,7 +2067,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           responseMinutes,
           ownerFallbackTemplate,
           claimedNotifyTemplate: claimed ? claimed : undefined,
-          ...(EMAIL_RE.test(claimedEmail) ? { claimedNotifyEmail: claimedEmail } : {}),
+          ...(isPlausibleEmail(claimedEmail) ? { claimedNotifyEmail: claimedEmail } : {}),
           ...(agentName ? { agentName } : {}),
           ...(step.agentNameVar ? { agentNameVar: step.agentNameVar } : {}),
           ...(step.agentRef ? { agentRef: step.agentRef } : {}),

@@ -23,6 +23,7 @@
 import { removalConfirmationMessage } from "@/lib/knowledge-tools/removal-confirm";
 import type { ExtractedEntity, GraphExtraction } from "./graph-extract";
 import type { KgSource, KgTrust } from "./kg-sources";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import {
   insertMemoryEntity,
   insertMemoryFact,
@@ -43,7 +44,7 @@ export function normalizePhone(raw: string): string | null {
 
 export function normalizeEmail(raw: string): string | null {
   const cleaned = raw.trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned) ? cleaned : null;
+  return isPlausibleEmail(cleaned) ? cleaned : null;
 }
 
 function normalizedName(raw: string): string {
