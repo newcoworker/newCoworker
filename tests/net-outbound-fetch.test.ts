@@ -1053,3 +1053,210 @@ describe("pinned lookup", () => {
     }
   });
 });
+
+describe("guardedFetch null-body statuses", () => {
+  it("returns a 204 response with a null body instead of throwing", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 204, body: "ignored" }]);
+    const response = await guardedFetch(
+      "https://example.com/empty",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(204);
+    expect(response.body).toBeNull();
+    expect(await response.text()).toBe("");
+  });
+
+  it("returns a 205 response with a null body instead of throwing", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 205, body: "ignored" }]);
+    const response = await guardedFetch(
+      "https://example.com/empty",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(205);
+    expect(response.body).toBeNull();
+    expect(await response.text()).toBe("");
+  });
+
+  it("returns a 304 response with a null body instead of throwing", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 304, body: "ignored" }]);
+    const response = await guardedFetch(
+      "https://example.com/empty",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(304);
+    expect(response.body).toBeNull();
+    expect(await response.text()).toBe("");
+  });
+
+  it("still returns a short body on 200", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("ok");
+  });
+});
+
+describe("guardedFetch DNS timeout", () => {
+  it("rejects with TimeoutError when the lookup never resolves", async () => {
+    const lookup = (): Promise<LookupAnswer[]> =>
+      new Promise<LookupAnswer[]>(() => {});
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    const start = Date.now();
+    let error: unknown;
+    try {
+      await guardedFetch(
+        "https://example.com/ok",
+        {},
+        { lookup, dispatcher: fake.dispatcher, timeoutMs: 50 },
+      );
+    } catch (err) {
+      error = err;
+    }
+    const elapsed = Date.now() - start;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe("TimeoutError");
+    expect(elapsed).toBeLessThan(2000);
+    expect(fake.calls()).toBe(0);
+  });
+
+  it("still resolves when the lookup finishes in time", async () => {
+    const lookup = async (): Promise<LookupAnswer[]> => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return [PUBLIC];
+    };
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher: fake.dispatcher, timeoutMs: 1000 },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("ok");
+  });
+});
+
+describe("guardedFetch redirect body headers", () => {
+  it("drops content-type and content-length when a 303 downgrades POST to GET", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 303, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      {
+        method: "POST",
+        body: "payload",
+        headers: { "content-type": "application/json", "content-length": "7" },
+      },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1].method).toBe("GET");
+    expect(fake.requests[1].body).toBeNull();
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("content-type")).toBeNull();
+    expect(second.get("content-length")).toBeNull();
+  });
+
+  it("drops content-type and content-length when a 301 downgrades POST to GET", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 301, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      {
+        method: "POST",
+        body: "payload",
+        headers: { "content-type": "application/json", "content-length": "7" },
+      },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1].method).toBe("GET");
+    expect(fake.requests[1].body).toBeNull();
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("content-type")).toBeNull();
+    expect(second.get("content-length")).toBeNull();
+  });
+
+  it("drops content-type and content-length when a 302 downgrades POST to GET", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 302, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      {
+        method: "POST",
+        body: "payload",
+        headers: { "content-type": "application/json", "content-length": "7" },
+      },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1].method).toBe("GET");
+    expect(fake.requests[1].body).toBeNull();
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("content-type")).toBeNull();
+    expect(second.get("content-length")).toBeNull();
+  });
+
+  it("keeps a HEAD request as HEAD on 303 with no body", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 303, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      { method: "HEAD" },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1].method).toBe("HEAD");
+    expect(fake.requests[1].body).toBeNull();
+  });
+
+  it("keeps content-type and content-length when 307 preserves the POST body", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 307, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://example.com/start",
+      {
+        method: "POST",
+        body: "payload",
+        headers: { "content-type": "application/json", "content-length": "7" },
+      },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1].method).toBe("POST");
+    expect(fake.requests[1].body).toBe("payload");
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("content-type")).toBe("application/json");
+    expect(second.get("content-length")).toBe("7");
+  });
+});
