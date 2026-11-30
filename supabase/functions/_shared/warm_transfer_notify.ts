@@ -179,6 +179,44 @@ export function shouldSendDelayedSuccess(machineMarked: boolean): boolean {
   return !machineMarked;
 }
 
+/** The session row the delayed handoff-chain success send re-reads. */
+export type DelayedHlSession = {
+  status?: string;
+  current_step?: number;
+  context?: {
+    amd_machine_steps?: Record<string, boolean>;
+    /** The ladder targets; the bridged step's target is the success text's recipient. */
+    steps?: { to_e164?: string }[];
+  } | null;
+};
+
+/**
+ * Should the delayed handoff-chain success text go out for the step that
+ * bridged? Decided from facts, not from the session still being bridged:
+ * a real connect that ends before the delay flips the session "done", and
+ * the old status check dropped its success text. Send unless this step was
+ * machine-marked, or the session went back to "ringing" for a later step
+ * (the machine yank advanced the chain). A missing session sends nothing.
+ */
+export function shouldSendDelayedHlSuccess(
+  sess: DelayedHlSession | null,
+  step: number
+): boolean {
+  if (!sess) return false;
+  if (sess.context?.amd_machine_steps?.[String(step)] === true) return false;
+  if (sess.status === "ringing" && sess.current_step !== step) return false;
+  return true;
+}
+
+/**
+ * The dedup key for a handoff-chain success text, shared by the delayed
+ * send and the hangup branch so a redelivered webhook texts once: the
+ * claim admits only the first writer.
+ */
+export function hlSuccessDedupeKey(aLegCallId: string): string {
+  return `hl:success:${aLegCallId}`;
+}
+
 /** The dedup key for a single-leg transfer, shared by its success/failure claims. */
 export function wtMachineDedupeKey(legCallControlId: string): string {
   return `${WT_CS_PREFIX}:${legCallControlId}`;

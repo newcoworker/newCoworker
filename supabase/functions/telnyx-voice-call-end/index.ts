@@ -86,6 +86,7 @@ import {
   decideWtHangup,
   formatBusinessTime,
   HANDOFF_AMD_YANK_WINDOW_MS,
+  hlSuccessDedupeKey,
   labelFor,
   MISSED_CALLBACK_MESSAGE,
   MISSED_CALLBACK_WAIT_MS,
@@ -95,7 +96,7 @@ import {
   planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
-  shouldSendDelayedSuccess,
+  shouldSendDelayedHlSuccess,
   type WtClientState,
   type WtOutcome,
   WT_SUCCESS_DELAY_MS,
@@ -2408,7 +2409,7 @@ async function handleHandoffLifecycle(
             callerE164: done.from_e164 ?? "",
             recipientE164,
             outcome: "success",
-            dedupeKey: `hl:success:${parsed.aLegCallId}`,
+            dedupeKey: hlSuccessDedupeKey(parsed.aLegCallId),
             starFrame: done.context?.star_alerts === true
           });
         }
@@ -2919,9 +2920,12 @@ function scheduleDelayedWtSuccess(deps: HandoffDeps, wt: WtClientState, legId: s
  * Success text for a bridged handoff-chain leg, delayed the same way. The
  * machine verdict for a handoff leg stamps amd_machine_steps on the session
  * (and may flip it back to ringing), so the delayed send re-reads the
- * session and stays silent unless it is still bridged with no machine mark.
- * The shared hl:success dedup key makes this a no-op when the hangup branch
- * already sent success.
+ * session and decides from facts, not from the session still being
+ * bridged: a real connect that ends before the delay flips the session
+ * "done", and it still gets its success text. It stays silent when this
+ * step was machine-marked or the session went back to ringing for a later
+ * step. The shared hl:success dedup key makes this a no-op when the hangup
+ * branch already sent success.
  */
 function scheduleDelayedHlSuccess(
   deps: HandoffDeps,
@@ -2938,19 +2942,17 @@ function scheduleDelayedHlSuccess(
     await new Promise<void>((resolve) => setTimeout(resolve, WT_SUCCESS_DELAY_MS));
     const { data } = await deps.supabase
       .from("voice_handoff_sessions")
-      .select("status, context")
+      .select("status, context, current_step")
       .eq("call_control_id", args.aLegCallId)
       .maybeSingle();
-    const sess = data as { status?: string; context?: HandoffContext } | null;
-    if (!sess || sess.status !== "bridged") return;
-    const machineMarked = sess.context?.amd_machine_steps?.[String(args.step)] === true;
-    if (!shouldSendDelayedSuccess(machineMarked)) return;
+    const sess = data as { status?: string; context?: HandoffContext; current_step?: number } | null;
+    if (!shouldSendDelayedHlSuccess(sess, args.step)) return;
     await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
       businessId: args.businessId,
       callerE164: args.callerE164,
       recipientE164: args.recipientE164,
       outcome: "success",
-      dedupeKey: `hl:success:${args.aLegCallId}`,
+      dedupeKey: hlSuccessDedupeKey(args.aLegCallId),
       starFrame: args.starFrame
     });
   })();
