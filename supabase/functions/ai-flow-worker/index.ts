@@ -15094,7 +15094,6 @@ type RosterSelectionRow = {
   timezone?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
-  timezone?: string | null;
   routing_enabled?: boolean | null;
   named_routing_enabled?: boolean | null;
   named_broadcast_enabled?: boolean | null;
