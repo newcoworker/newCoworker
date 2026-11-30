@@ -17,7 +17,7 @@ import {
   decryptIntegrationSecret,
   encryptIntegrationSecret
 } from "@/lib/integrations/secrets";
-import { isPrivateIpv4, isPrivateIpv6 } from "@/lib/net/ip-classification";
+import { isBlockedAddress, isBlockedHostname } from "../../../supabase/functions/_shared/net/outbound_url";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -232,23 +232,23 @@ export class CustomIntegrationValidationError extends Error {
  * Exported so the proxy route can re-validate at call time (defense in
  * depth: a row written before this guard existed must still be blocked).
  *
- * IPv4 / IPv6 range classification is delegated to
- * `@/lib/net/ip-classification`, same module `website-ingest` uses,
- * so the two layers of defense can never drift on multicast / reserved
- * range coverage.
+ * IPv4 / IPv6 range classification is delegated to the shared
+ * classifier in `supabase/functions/_shared/net/outbound_url.ts`,
+ * same module `website-ingest` uses, so the two layers of defense
+ * can never drift on multicast / reserved range coverage.
  */
 /**
  * Strict IPv4 dotted-quad shape check. We use this as the
- * gate before consulting the shared `isPrivateIpv4` helper, which
- * conservatively classifies "anything that doesn't parse as four
- * 0–255 octets" as private. That conservative behavior is correct
+ * gate before consulting the shared `isBlockedAddress` classifier,
+ * which conservatively classifies "anything that doesn't parse as four
+ * 0-255 octets" as blocked. That conservative behavior is correct
  * for `website-ingest`'s post-DNS-lookup check, but here we feed in
  * arbitrary user-supplied hostnames, `api.acme.com` would be
  * misclassified without this regex gate.
  *
  * `256.256.256.256` and similar invalid-octet inputs DO match this
- * shape regex but the shared helper still classifies them as
- * private (defensive); that's the right answer at registration time
+ * shape regex but the shared classifier still classifies them as
+ * blocked (defensive); that's the right answer at registration time
  * too, refusing nonsense addresses costs nothing and removes a
  * potential obfuscation vector.
  */
@@ -262,19 +262,11 @@ export function isPrivateOrLoopbackHost(host: string): boolean {
   // to loopback via systemd-resolved / dnsmasq / mDNS depending on the
   // environment; the proxy's call-time `assertSafeHostname` rejects
   // them too, so we MUST refuse them at registration.
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
-  if (looksLikeIpv4Literal(h) && isPrivateIpv4(h)) return true;
+  if (isBlockedHostname(h)) return true;
+  if (looksLikeIpv4Literal(h)) return isBlockedAddress(h);
   // IPv6 literals, note that `URL.hostname` strips brackets, so we see
   // e.g. "::1" not "[::1]".
-  if (h.includes(":") && isPrivateIpv6(h)) return true;
-  // Common cloud-metadata hostnames worth blocking explicitly.
-  if (
-    h === "metadata.google.internal" ||
-    h === "metadata" ||
-    h.endsWith(".internal")
-  ) {
-    return true;
-  }
+  if (h.includes(":")) return isBlockedAddress(h);
   return false;
 }
 
