@@ -26,7 +26,7 @@ import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
-import { resolveTimezone } from "../timezone.ts";
+import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames, overridesFromVars } from "../leads/public_lead_source.ts";
 import { scrubUnsourcedIndustry } from "./industry_source.ts";
@@ -112,6 +112,35 @@ export function resolveStaffZone(
       businessTimezone: scope.businessTimezone
     }).zone ?? ""
   );
+}
+
+/**
+ * Resolve a place_ai_call window against the contact's own clock (Nov 23
+ * rule): the contact zone wins over a zone typed into the step. With no
+ * contact zone the normal recipient resolution applies (typed zone, then
+ * location, then business). Sleep/wait steps keep the zone typed into the
+ * step, so they do not use this helper. No step carries a "locked" flag
+ * today, so the locked-keeps-typed-zone clause has no carrier yet.
+ */
+export function resolveCallWindowZone(scope: StepScope, explicit?: string | null): string {
+  const contact = normalizeIanaTimezone(scope.contactTimezone);
+  if (contact) return contact;
+  return resolveRecipientZone(scope, explicit);
+}
+
+/**
+ * Resolve a route_to_team offer window against the staff clock, with the
+ * offered teammate's own zone first when the caller knows it (single-offer
+ * path). A shared deadline (broadcast / ladder rounds) passes no member, so
+ * the location, then the business, decides. Undefined in, undefined out.
+ */
+export function resolveOfferWindow(
+  scope: StepScope,
+  window: RouteOfferWindow | undefined,
+  teamMemberTimezone?: string | null
+): RouteOfferWindow | undefined {
+  if (!window) return undefined;
+  return { ...window, timezone: resolveStaffZone(scope, window.timezone, teamMemberTimezone) };
 }
 
 export type StepScope = {
@@ -2224,7 +2253,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? { minutes: Math.min(Math.max(1, Math.round(step.minutes)), MAX_WAIT_MINUTES) }
             : {}),
           ...(step.untilTime ? { untilTime: step.untilTime } : {}),
-          ...(step.timezone ? { timezone: step.timezone } : {}),
+          // A literal zone stays literal; blank or "recipient" resolves
+          // against the run contact / step location / business.
+          ...(step.timezone ? { timezone: resolveRecipientZone(scope, step.timezone) } : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
         }
@@ -2359,7 +2390,18 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),
-        ...(step.callWindow ? { callWindow: step.callWindow } : {}),
+        // The worker enforces this window against the recipient clock; the
+        // planner resolves it here (same scope, same claim) so the resolved
+        // zone is what the worker sees. Nov 23 rule: the contact's own zone
+        // wins over a zone typed into the step.
+        ...(step.callWindow
+          ? {
+              callWindow: {
+                ...step.callWindow,
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
+              }
+            }
+          : {}),
         ...(typeof step.waitMinutes === "number" ? { waitMinutes: step.waitMinutes } : {}),
         saveAs,
         marker
