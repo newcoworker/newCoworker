@@ -22,6 +22,13 @@
 //   - src/app/api/dashboard/chat/route.ts (EMAIL_SEND_OPEN/CLOSE + prompt)
 //   - src/app/api/voice/tools/dashboard-email/route.ts (zod field caps)
 
+// Linear-time shape check, lockstep with the platform helper
+// (supabase/functions/_shared/email_shape.ts). The old
+// /^[^\s@]+@[^\s@]+\.[^\s@]+$/ regex is gone: it backtracks (CodeQL
+// js/polynomial-redos) and has no length cap, so addresses over 320
+// characters were accepted here and refused on the inline path.
+import { isPlausibleEmail } from "./email-shape.mjs";
+
 export const EMAIL_SEND_OPEN = "<<EMAIL_SEND>>";
 export const EMAIL_SEND_CLOSE = "<<END_EMAIL_SEND>>";
 
@@ -30,9 +37,6 @@ export const SUBJECT_MAX_CHARS = 150;
 export const BODY_MAX_CHARS = 4000;
 // Cap cc (and, separately, bcc) recipients so a runaway model can't blast mail.
 export const MAX_CC_BCC_RECIPIENTS = 10;
-
-// Pragmatic RFC-5322-ish check, same strictness class as zod's z.string().email().
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * Normalize a cc/bcc value (array of strings or a comma/semicolon/whitespace
@@ -52,7 +56,7 @@ function parseRecipients(value) {
   const out = [];
   for (const part of parts) {
     const addr = part.trim().toLowerCase();
-    if (!addr || seen.has(addr) || !EMAIL_RE.test(addr)) continue;
+    if (!addr || seen.has(addr) || !isPlausibleEmail(addr)) continue;
     seen.add(addr);
     out.push(addr);
     if (out.length >= MAX_CC_BCC_RECIPIENTS) break;
@@ -134,7 +138,7 @@ function parseEmailRequest(inner) {
   const body =
     typeof obj.body === "string" ? obj.body : typeof obj.bodyText === "string" ? obj.bodyText : "";
   const toTrimmed = to.trim();
-  if (!EMAIL_RE.test(toTrimmed)) return null;
+  if (!isPlausibleEmail(toTrimmed)) return null;
   if (subject.length < 1 || subject.length > SUBJECT_MAX_CHARS) return null;
   const bodyTrimmed = body.trim();
   if (bodyTrimmed.length < 1 || bodyTrimmed.length > BODY_MAX_CHARS) return null;
