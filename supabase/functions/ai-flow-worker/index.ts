@@ -108,7 +108,7 @@ import {
   type BroadcastMember,
   type BroadcastMemberRow
 } from "../_shared/team_broadcast.ts";
-import { resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
+import { resolveAssignedAgentMember, resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
 import {
   sendOwnerNotifyFallback,
   type OwnerNotifyFallbackReason,
@@ -157,6 +157,8 @@ import {
   extractLeadIdentity,
   extractLinkByText,
   filterRosterByAvailability,
+  attachMemberClocks,
+  memberOffIds,
   flowTriggers,
   groupLeadPhone,
   htmlToText,
@@ -206,12 +208,18 @@ import {
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import {
+  prependAssignedAgentToLadder,
+  selectReachStampMemberId,
+  type ReachLadderTarget
+} from "../_shared/ai_flows/reach_assigned_agent.ts";
+import {
   availableHandoffTargets,
   availableSummaryRecipients,
   flowAlertRecipients,
   handoffTargetAvailable,
   loadRosterAvailability
 } from "../_shared/ai_flows/roster_availability.ts";
+import { resolveAssignedAgentCopy } from "../_shared/ai_flows/assigned_agent_copy.ts";
 import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
@@ -440,7 +448,13 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
-import { textForLead } from "../_shared/leads/public_lead_source.ts";
+import {
+  canonicalizeExtractedSourceField,
+  LEAD_SOURCE_DISPLAY_NAMES_VAR,
+  overridesFromVars,
+  readLeadSourceDisplayNames,
+  textForLead
+} from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -1253,6 +1267,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   }
   if (scope.vars.claimed_agent_eta_minutes === undefined) {
     scope.vars.claimed_agent_eta_minutes = "0";
+  }
+  // Same rule for the business's lead-source display names: a tenant that
+  // sets one (tenant A: ReferralExchange shows as "Realestateagents.com")
+  // has it seeded into the run vars once, so every render path in the run
+  // reads the same map without its own database read. Only seed when
+  // missing, so a resume keeps the value already persisted into
+  // run.context.vars. A failed read leaves the var unset and the run keeps
+  // the built-in spelling.
+  if (scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] === undefined) {
+    const displayNames = await readLeadSourceDisplayNames(supabase, run.business_id);
+    if (displayNames) {
+      scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] = JSON.stringify(displayNames);
+    }
   }
   // Same rule for a calendar guest: "none" / "" until a per-guest enqueue
   // wrote this run's attendee, so a phone-vs-email branch stays closed on
@@ -6193,6 +6220,23 @@ function appendActionTaken(scope: Scope, description: string): void {
  */
 
 /**
+ * Repair a logo-read garble filed as web_source at extract time. The browse
+ * extractor reads the referral portal's "Web Source" row, which is often a
+ * site logo, and files "RealRealEstateAgents.com". Filed raw, that garble
+ * reaches every surface that reads vars.web_source directly (emails,
+ * summaries, speech). Other fields pass through untouched. With no display
+ * name override the garble still collapses to the built-in spelling.
+ */
+function canonicalizeExtractedWebSource(out: Record<string, string>, scope: Scope): void {
+  if (typeof out.web_source !== "string" || !out.web_source.trim()) return;
+  out.web_source = canonicalizeExtractedSourceField(
+    "web_source",
+    out.web_source,
+    overridesFromVars(scope.vars)
+  );
+}
+
+/**
  * Run extraction output through the self-number scrub and record what was
  * discarded. A cleared field goes back to "" so email_extract's
  * fillOnlyEmpty backfill gets its chance, and the owner's outcome line says
@@ -6497,6 +6541,7 @@ async function browseStep(
   // Scrub BEFORE the link/screenshot passthroughs join the map, so the
   // actions_taken note only ever names real extraction fields.
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_extract");
+  canonicalizeExtractedWebSource(out, scope);
   // The page wins over the model. A phrase still on the page overwrites the
   // extracted value (a swallowed click that left the original button up).
   const forced = applyForceWhenText([pageText, page.html], action.forceWhenText, out);
@@ -6602,6 +6647,7 @@ async function extractTextStep(
     });
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "extract_text");
+  canonicalizeExtractedWebSource(out, scope);
 
   Object.assign(scope.vars, out);
   rememberReferralId(scope.vars, [action.text]);
@@ -6727,6 +6773,7 @@ async function emailExtractStep(
     );
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   return { kind: "ok", result: { found: true, vars: out } };
@@ -6815,6 +6862,7 @@ async function docExtractStep(
   const raw: Record<string, string> = {};
   for (const f of action.fields) raw[f.name] = payload.data?.vars?.[f.name] ?? "";
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "doc_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   return {
     kind: "ok",
@@ -7680,6 +7728,7 @@ async function browseActionStepAttempt(
       raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
     }
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+    canonicalizeExtractedWebSource(out, scope);
     const readsClaim = action.fields.some((field) => field.name === "claim_state");
     if (readsClaim) {
       const decided = confirmClaimState({
@@ -9201,7 +9250,9 @@ async function sendWhatsAppStep(
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
   // Contact-ref bodies are rendered in this function, after the planner.
   // Teammate WhatsApp keeps the internal vendor name.
-  if (!internalAgentSend) bodyText = textForLead(bodyText, true);
+  if (!internalAgentSend) {
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
+  }
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -9689,9 +9740,13 @@ async function sendSmsStep(
   // The planner left the vendor name in place. Rewrite only once the
   // recipient is known to be a lead (or a group the lead is in).
   if (!internalAgentSend || groupSend) {
-    bodyText = textForLead(bodyText, true);
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
     if (action.quiet) {
-      action.quiet.emailSubject = textForLead(action.quiet.emailSubject, true);
+      action.quiet.emailSubject = textForLead(
+        action.quiet.emailSubject,
+        true,
+        overridesFromVars(scope.vars)
+      );
     }
   }
   // Lead-contact quiet hours: inside the configured overnight window the lead
@@ -13170,12 +13225,7 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: {
-      name: string;
-      e164: string;
-      refId: string;
-      source: "employee" | "contact";
-    }[] = [];
+    let targets: ReachLadderTarget[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -13229,11 +13279,36 @@ async function placeAiCallStep(
         );
       }
     }
+    // reachAssignedAgentFirst: the dialed contact's owning employee rings
+    // FIRST, ahead of the authored ladder, so the teammate who already owns
+    // the lead gets the first chance at the live transfer. Moved AFTER
+    // rotation on purpose: rotateFirst still orders the authored refs
+    // exactly as before, and the moved target then passes through the same
+    // availability filter as every other rung (time off still skips them).
+    // When the owner is already an employee ref they move to the front
+    // (dropping the later copy) instead of keeping their position, so they
+    // ring exactly once and first. A contact with no assigned agent leaves
+    // the authored order untouched. The move never takes the rotation cursor
+    // stamp: selectReachStampMemberId below still stamps the authored
+    // rotation winner, from the authored order captured before the move.
+    const authoredOrder = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164
+    }));
+    if (action.reachAssignedAgentFirst === true) {
+      const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
+      if (agent) {
+        targets = prependAssignedAgentToLadder(targets, agent);
+      }
+    }
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
-    // order. The stamp goes to whoever actually rings first, and only when
-    // rotation itself succeeded. An empty ladder still places the call.
+    // order. The stamp goes to the first available AUTHORED rung (the
+    // rotation winner, or the next authored rung when the winner was
+    // filtered out), never to a rung only because it moved to the front,
+    // and only when rotation itself succeeded. An empty ladder still places
+    // the call.
     // memberId only for employees. A saved contact's id is a contacts row,
     // which is never on the roster, so passing it would drop the contact
     // every time. Contacts are matched by phone: no roster match means keep
@@ -13249,7 +13324,9 @@ async function placeAiCallStep(
       availability.offIds,
       availability.clock
     );
-    if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
+    if (reachStampRefId) {
+      reachStampRefId = selectReachStampMemberId(rung, authoredOrder);
+    }
     const kept = new Set<typeof tagged[number]>(rung);
     for (const target of tagged) {
       if (!kept.has(target)) skippedE164.push(target.e164);
@@ -13330,6 +13407,20 @@ async function placeAiCallStep(
     return { kind: "fail", error: "place_ai_call: no notify number configured" };
   }
 
+  // Copy the summary to the contact's assigned agent when the step asks
+  // for it. Resolved from the callee's owner_employee_id against the
+  // availability already loaded above; a missing, unavailable, or
+  // already-primary agent means no copy, and the call still places.
+  let copyNotifyE164 = "";
+  if (action.copySummaryToAssignedAgent === true) {
+    copyNotifyE164 =
+      (await resolveAssignedAgentCopy(supabase, run.business_id, {
+        calleeE164: action.to,
+        notifyE164,
+        availability
+      })) ?? "";
+  }
+
   // The park ceiling is the LOST-WEBHOOK backstop only: a call that ends
   // normally resumes on hangup and a transferred one resumes the moment the
   // bridge connects. A step lowers it when something time-sensitive waits
@@ -13388,6 +13479,7 @@ async function placeAiCallStep(
       noAnswerSummaryNote: action.noAnswerSummaryNote,
       captureFields: action.captureFields,
       notifyE164,
+      copyNotifyE164,
       transfer,
       reach,
       flowRun: { runId: run.id, saveAs: action.saveAs, marker: action.marker, stepIndex: index }
@@ -15025,7 +15117,7 @@ const BROADCAST_ALL_MAX_RECIPIENTS = 10;
  * feature switched off.
  */
 const ROSTER_SELECTION_COLUMNS =
-  "id, name, phone_e164, weekly_schedule, preferred_windows, " +
+  "id, name, phone_e164, weekly_schedule, preferred_windows, timezone, " +
   "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled, tags";
 
 /**
@@ -15043,6 +15135,7 @@ type RosterSelectionRow = {
   phone_e164: string;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
+  timezone?: string | null;
   routing_enabled?: boolean | null;
   named_routing_enabled?: boolean | null;
   named_broadcast_enabled?: boolean | null;
@@ -15085,7 +15178,6 @@ async function resolveBroadcastAgents(
   if (rosterErr) {
     throw new Error(`route_to_team: roster query failed: ${rosterErr.message}`);
   }
-  const roster = asRosterRows(rosterRows);
   const [tzRes, offRes] = await Promise.all([
     supabase.from("businesses").select("timezone").eq("id", run.business_id).maybeSingle(),
     supabase
@@ -15097,11 +15189,15 @@ async function resolveBroadcastAgents(
     throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
   }
   const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-  const clock = localClock(new Date(), tz);
-  const offIds = new Set(
-    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-      .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-      .map((t) => t.member_id)
+  const now = new Date();
+  const clock = localClock(now, tz);
+  // Each member's schedule and time off are evaluated in their own zone
+  // (team member, then business); the roster rows carry their clock.
+  const roster = attachMemberClocks(asRosterRows(rosterRows), now, tz);
+  const offIds = memberOffIds(
+    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+    roster,
+    clock
   );
   // Which opt-out applies: a flow that NAMES people reads
   // named_broadcast_enabled, a whole-roster fan-out reads
@@ -15614,7 +15710,7 @@ async function contactOwnerAgent(
       .maybeSingle();
     const m = member as unknown as (RosterSelectionRow & { active?: boolean }) | null;
     if (!m?.id || !m.active || !m.phone_e164?.trim()) return null;
-    // Availability (business-local): the owner on time off today, outside
+    // Availability (in the owner's own zone): the owner on time off today, outside
     // their weekly schedule, or opted out of rotation is skipped, same as in
     // pickNextAgent.
     const [tzRes, offRes] = await Promise.all([
@@ -15626,13 +15722,11 @@ async function contactOwnerAgent(
         .eq("member_id", m.id)
     ]);
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
-    );
-    const available = filterRosterByAvailability(
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // The owner's schedule and time off are evaluated in their own zone
+    // (team member, then business), not the business clock.
+    const [candidate] = attachMemberClocks(
       [
         {
           id: m.id,
@@ -15640,12 +15734,23 @@ async function contactOwnerAgent(
           phone_e164: m.phone_e164.trim(),
           weekly_schedule: m.weekly_schedule,
           preferred_windows: m.preferred_windows,
+          timezone: m.timezone ?? null,
           routing_enabled: m.routing_enabled,
           named_routing_enabled: m.named_routing_enabled,
           named_broadcast_enabled: m.named_broadcast_enabled,
           team_broadcast_enabled: m.team_broadcast_enabled
         }
       ],
+      now,
+      tz
+    );
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      candidate ? [candidate] : [],
+      clock
+    );
+    const available = filterRosterByAvailability(
+      candidate ? [candidate] : [],
       offIds,
       clock,
       "rotation"
@@ -15785,7 +15890,7 @@ async function pickNextAgent(
     }
   }
   if (roster.length > 0) {
-    // Working-info rules (evaluated business-local): time off covering today
+    // Working-info rules (each member evaluated in their own zone): time off covering today
     // and out-of-schedule members are hard skips, applied AFTER the pin
     // filter so time off supersedes pinned routing too. Preferred windows
     // only reorder. When every roster member is unavailable the offer falls
@@ -15802,17 +15907,21 @@ async function pickNextAgent(
       throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
     }
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // Each member's schedule and time off are evaluated in their own zone
+    // (team member, then business); the roster rows carry their clock.
+    const clockedRoster = attachMemberClocks(roster, now, tz);
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      clockedRoster,
+      clock
     );
     // A pin is the flow NAMING someone, which is a different permission from
     // taking leads off the rotation: an owner who wants no rotation leads can
     // still be the person a flow asks for by name.
     const mode: AvailabilityMode = pinnedAgentName ? "named_routing" : "rotation";
-    const availableRoster = filterRosterByAvailability(roster, offIds, clock, mode);
+    const availableRoster = filterRosterByAvailability(clockedRoster, offIds, clock, mode);
     if (availableRoster.length === 0) {
       // Two different causes end up here and the owner fixes them in
       // different places, so name the one that applies: a standing opt-out is
@@ -15866,7 +15975,7 @@ async function pickNextAgent(
         teamTag,
         { vars: scope.vars, trigger: scope.trigger }
       );
-      rotationRoster = filterRosterByLeadTag(availableRoster, tag, roster);
+      rotationRoster = filterRosterByLeadTag(availableRoster, tag, clockedRoster);
       if (rotationRoster.length === 0) {
         await systemLog(supabase, {
           businessId: run.business_id,

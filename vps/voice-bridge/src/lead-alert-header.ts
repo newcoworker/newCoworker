@@ -6,7 +6,7 @@
  * shared module. tests/lead-alert-header-lockstep.test.ts compares outputs.
  */
 
-import { canonicalLeadSourceName } from "./public-lead-source.js";
+import { canonicalLeadSourceName, overridesFromVars } from "./public-lead-source.js";
 
 const SENTINELS = new Set([
   "",
@@ -210,6 +210,10 @@ export function applyStandardLeadHeader(
   const desiredType = readCanonicalLeadType(vars);
   const desiredAddress = readLeadAddress(vars);
   const desiredStreet = desiredAddress !== "" && !isCoarsePostalAddress(desiredAddress);
+  // A business's lead-source display names, seeded into the run vars at run
+  // start: the owner summary shows the tenant's spelling (tenant A:
+  // "Realestateagents.com"), a tenant with no setting keeps the built-in one.
+  const overrides = overridesFromVars(vars);
 
   const typeIdx = lines.findIndex((line) => LEAD_TYPE_LINE.test(line.trim()));
   if (typeIdx >= 0) {
@@ -243,7 +247,7 @@ export function applyStandardLeadHeader(
   const sourceIdx = lines.findIndex((line) => SOURCE_LINE.test(line.trim()));
   if (sourceIdx >= 0) {
     const current = labelValue(lines[sourceIdx], SOURCE_LINE);
-    const canonical = canonicalLeadSourceName(current);
+    const canonical = canonicalLeadSourceName(current, overrides);
     if (canonical !== current) {
       lines[sourceIdx] = lines[sourceIdx].replace(
         /^(\s*(?:source|lead source)\s*:\s*).*$/i,
@@ -292,7 +296,7 @@ export function applyStandardLeadHeader(
     if (!value) continue;
     // A garbled source files as "RealRealEstateAgents com"; the extra line
     // shows the canonical site instead. Other fields pass through as-is.
-    const display = field === "source" ? canonicalLeadSourceName(value) : value;
+    const display = field === "source" ? canonicalLeadSourceName(value, overrides) : value;
     missing.push(`${spec.label}: ${display}`);
   }
 

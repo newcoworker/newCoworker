@@ -30,6 +30,8 @@ type BuildArgs = {
   flowContext?: string;
   recentInteractions?: string;
   bookingStatusNote?: string;
+  /** Resolved turn clock (contact/location/business); null keeps the UTC line. */
+  callTimezone?: string | null;
 };
 
 function build(args: BuildArgs = {}): string {
@@ -39,7 +41,7 @@ function build(args: BuildArgs = {}): string {
     args.hasVoiceTools ?? false,
     undefined, // vault: composition covered by vault-loader tests
     args.memory,
-    "America/New_York",
+    args.callTimezone === undefined ? "America/New_York" : args.callTimezone,
     args.callerIdentity,
     args.hasEndCall ?? false,
     args.flowContext,
@@ -59,8 +61,33 @@ describe("customer persona", () => {
     expect(text).toContain("Never pull a first name out of a business");
     // Grounded-actions honesty line (kept in sync with the SMS worker).
     expect(text).toContain("saying you did something does not do it");
-    // Business-local date awareness.
-    expect(text).toContain("Current date/time for this business:");
+    // Local date awareness (the zone may be the caller's, not the business's).
+    expect(text).toContain("Current date/time:");
+    expect(text).toContain("timezone: America/New_York");
+    expect(text).not.toContain("for this business");
+  });
+
+  describe("datetime line runs on the caller's resolved clock", () => {
+    it("uses the contact zone when one is present, not the business zone", () => {
+      const text = build({ callTimezone: "America/Los_Angeles" });
+      expect(text).toContain("timezone: America/Los_Angeles");
+      expect(text).not.toContain("timezone: America/New_York");
+    });
+
+    it("uses the same resolved clock for a staff caller", () => {
+      const text = build({
+        callerIdentity: { kind: "owner", name: "Amy" },
+        callTimezone: "America/Chicago"
+      });
+      expect(text).toContain("timezone: America/Chicago");
+    });
+
+    it("keeps the UTC wording when nothing resolves", () => {
+      const text = build({ callTimezone: null });
+      expect(text).toContain("Current date/time:");
+      expect(text).toContain(", UTC)");
+      expect(text).not.toContain("Current date/time for this business:");
+    });
   });
 
   // Jul 30 2026: a real prospect finished a whole demo-line call unnamed.

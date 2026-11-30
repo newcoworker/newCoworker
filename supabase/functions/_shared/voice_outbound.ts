@@ -69,6 +69,13 @@ export type OutboundCallPlan = {
   toE164: string;
   /** Where the post-call summary + transcript text is sent. */
   notifyE164: string;
+  /**
+   * place_ai_call only: the assigned-agent copy recipient, resolved by the
+   * worker from the callee's owner_employee_id. Carried into the session as
+   * ai_takeover.also_notify_e164, which the bridge already appends to the
+   * summary recipients (deduped against notifyE164).
+   */
+  copyNotifyE164?: string;
   persona: string | null;
   /** place_ai_call only: rendered known-details note for the call prompt. */
   contextNote?: string;
@@ -173,6 +180,12 @@ export type OutboundSessionContext = {
   /** Same shape the VPS bridge reads for HomeLight intake mode. */
   ai_takeover: {
     notify_e164: string;
+    /**
+     * Second recipient of the same summary (place_ai_call's assigned-agent
+     * copy). The bridge appends it to the recipients, deduped against
+     * notify_e164; the ring-out send does the same.
+     */
+    also_notify_e164?: string;
     persona?: string;
     capture_fields?: string[];
     /** Known details about the callee, injected with a never-re-ask rule. */
@@ -238,6 +251,7 @@ export type OutboundSessionContext = {
  */
 export function outboundSessionContext(plan: OutboundCallPlan): OutboundSessionContext {
   const ai_takeover: OutboundSessionContext["ai_takeover"] = { notify_e164: plan.notifyE164 };
+  if (plan.copyNotifyE164) ai_takeover.also_notify_e164 = plan.copyNotifyE164;
   if (plan.persona) ai_takeover.persona = plan.persona;
   if (plan.captureFields && plan.captureFields.length > 0) {
     ai_takeover.capture_fields = plan.captureFields;
@@ -414,6 +428,9 @@ export function parsePlaceCallPayload(raw: unknown): OutboundCallPlan | null {
     persona,
     captureFields: captureFields && captureFields.length > 0 ? captureFields : null
   };
+  if (typeof c.copyNotifyE164 === "string" && c.copyNotifyE164.trim()) {
+    plan.copyNotifyE164 = c.copyNotifyE164.trim();
+  }
   if (typeof c.contextNote === "string" && c.contextNote.trim()) {
     plan.contextNote = c.contextNote.trim();
   }
@@ -489,6 +506,8 @@ export function buildPlaceCallOriginatePayload(input: {
   noAnswerSummaryNote?: string;
   captureFields?: string[];
   notifyE164: string;
+  /** Assigned-agent copy number, resolved by the worker. Omitted when unset. */
+  copyNotifyE164?: string;
   transfer?: OutboundCallTransfer;
   reach?: OutboundCallPlan["reach"];
   flowRun: OutboundFlowRunLink;
@@ -500,6 +519,7 @@ export function buildPlaceCallOriginatePayload(input: {
   noAnswerSummaryNote?: string;
   captureFields?: string[];
   notifyE164: string;
+  copyNotifyE164?: string;
   transfer?: OutboundCallTransfer;
   reach?: OutboundCallPlan["reach"];
   flowRun: OutboundFlowRunLink;
@@ -515,6 +535,7 @@ export function buildPlaceCallOriginatePayload(input: {
       ? { captureFields: input.captureFields }
       : {}),
     notifyE164: input.notifyE164,
+    ...(input.copyNotifyE164 ? { copyNotifyE164: input.copyNotifyE164 } : {}),
     ...(input.transfer ? { transfer: input.transfer } : {}),
     ...(input.reach ? { reach: input.reach } : {}),
     flowRun: input.flowRun
@@ -531,6 +552,11 @@ export function buildPlaceCallOriginatePayload(input: {
  */
 export type RingoutOwnerContextRead = {
   notifyE164: string;
+  /**
+   * Assigned-agent copy recipient (ai_takeover.also_notify_e164), "" when
+   * none or when it is the primary recipient: one text, not two.
+   */
+  copyE164: string;
   noAnswerSummaryNote: string;
   transferred: boolean;
   /** Machine verdict, a voicemail speak, or a held voicemail claim. */
@@ -542,11 +568,15 @@ export function readRingoutOwnerContext(ctx: unknown): RingoutOwnerContextRead {
   const aiRaw = c.ai_takeover;
   const ai = aiRaw && typeof aiRaw === "object" ? (aiRaw as Record<string, unknown>) : {};
   const notifyRaw = ai.notify_e164;
+  const copyRaw = ai.also_notify_e164;
   const noteRaw = c.no_answer_summary_note;
   const started = c.voicemail_speak_started_at;
   const speakStarted = typeof started === "string" && started.trim().length > 0;
+  const notifyE164 = typeof notifyRaw === "string" ? notifyRaw.trim() : "";
+  const copyE164 = typeof copyRaw === "string" ? copyRaw.trim() : "";
   return {
-    notifyE164: typeof notifyRaw === "string" ? notifyRaw.trim() : "",
+    notifyE164,
+    copyE164: copyE164 && copyE164 !== notifyE164 ? copyE164 : "",
     noAnswerSummaryNote: typeof noteRaw === "string" ? noteRaw.trim() : "",
     transferred: c.transfer_initiated === true,
     machineOrVoicemail:

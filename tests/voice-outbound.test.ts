@@ -29,7 +29,7 @@ function outboundDef(
   return {
     version: 1,
     trigger: { channel: "voice", direction: "outbound" },
-    steps: [{ id: "c", type: "outbound_call", notifyE164: "+16026951142", ...step }]
+    steps: [{ id: "c", type: "outbound_call", notifyE164: "+16025550104", ...step }]
   } as AiFlowDefinition;
 }
 
@@ -68,15 +68,15 @@ describe("resolveOutboundCallPlan", () => {
   it("reads the outbound_call step config", () => {
     const plan = resolveOutboundCallPlan(
       outboundDef({
-        toE164: "+19178628675",
-        persona: "Amy's assistant",
+        toE164: "+16025550105",
+        persona: "Pat's assistant",
         captureFields: ["name", "timeline"]
       })
     );
     expect(plan).toEqual({
-      toE164: "+19178628675",
-      notifyE164: "+16026951142",
-      persona: "Amy's assistant",
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
+      persona: "Pat's assistant",
       captureFields: ["name", "timeline"]
     });
   });
@@ -85,7 +85,7 @@ describe("resolveOutboundCallPlan", () => {
     const plan = resolveOutboundCallPlan(outboundDef());
     expect(plan).toEqual({
       toE164: "",
-      notifyE164: "+16026951142",
+      notifyE164: "+16025550104",
       persona: null,
       captureFields: null
     });
@@ -102,8 +102,8 @@ describe("resolveOutboundCallPlan", () => {
   it("returns null for an inbound voice flow", () => {
     const inbound = {
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
-      steps: [{ id: "r", type: "ring_handoff", toE164: "+16025245719" }]
+      trigger: { channel: "voice", fromE164: "+16025550107" },
+      steps: [{ id: "r", type: "ring_handoff", toE164: "+16025550101" }]
     } as AiFlowDefinition;
     expect(resolveOutboundCallPlan(inbound)).toBeNull();
   });
@@ -130,16 +130,16 @@ describe("resolveOutboundCallPlan", () => {
 describe("outboundSessionContext", () => {
   it("includes persona + capture_fields when present", () => {
     const ctx = outboundSessionContext({
-      toE164: "+19178628675",
-      notifyE164: "+16026951142",
-      persona: "Amy's assistant",
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
+      persona: "Pat's assistant",
       captureFields: ["name", "timeline"]
     });
     expect(ctx).toEqual({
       outbound: true,
       ai_takeover: {
-        notify_e164: "+16026951142",
-        persona: "Amy's assistant",
+        notify_e164: "+16025550104",
+        persona: "Pat's assistant",
         capture_fields: ["name", "timeline"]
       }
     });
@@ -148,11 +148,11 @@ describe("outboundSessionContext", () => {
   it("omits persona + capture_fields when null/empty (bridge uses defaults)", () => {
     const ctx = outboundSessionContext({
       toE164: "",
-      notifyE164: "+16026951142",
+      notifyE164: "+16025550104",
       persona: null,
       captureFields: null
     });
-    expect(ctx).toEqual({ outbound: true, ai_takeover: { notify_e164: "+16026951142" } });
+    expect(ctx).toEqual({ outbound: true, ai_takeover: { notify_e164: "+16025550104" } });
     expect(ctx.ai_takeover).not.toHaveProperty("persona");
     expect(ctx.ai_takeover).not.toHaveProperty("capture_fields");
   });
@@ -160,7 +160,7 @@ describe("outboundSessionContext", () => {
   it("omits capture_fields for an empty array", () => {
     const ctx = outboundSessionContext({
       toE164: "",
-      notifyE164: "+16026951142",
+      notifyE164: "+16025550104",
       persona: null,
       captureFields: []
     });
@@ -169,23 +169,23 @@ describe("outboundSessionContext", () => {
 
   it("carries a place_ai_call transfer config + parked-run link into the session", () => {
     const ctx = outboundSessionContext({
-      toE164: "+19178628675",
-      notifyE164: "+16026951142",
-      persona: "Amy's assistant",
-      contextNote: "Their name: Bryan.",
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
+      persona: "Pat's assistant",
+      contextNote: "Their name: Pat Example.",
       captureFields: null,
       transfer: {
-        toE164: "+16025245719",
+        toE164: "+16025550101",
         preSmsBody: "LIVE TRANSFER incoming, pick up!",
-        agentName: "Dave Lane"
+        agentName: "Sam Rivera"
       },
       flowRun: { runId: "run-1", saveAs: "call_outcome", marker: "__called_c1", stepIndex: 4 }
     });
-    expect(ctx.ai_takeover.context_note).toBe("Their name: Bryan.");
+    expect(ctx.ai_takeover.context_note).toBe("Their name: Pat Example.");
     expect(ctx.transfer).toEqual({
-      to_e164: "+16025245719",
+      to_e164: "+16025550101",
       pre_sms_body: "LIVE TRANSFER incoming, pick up!",
-      agent_name: "Dave Lane"
+      agent_name: "Sam Rivera"
     });
     expect(ctx.flow_run).toEqual({
       run_id: "run-1",
@@ -197,40 +197,61 @@ describe("outboundSessionContext", () => {
 
   it("a bare transfer target omits the optional pre-alert/name keys", () => {
     const ctx = outboundSessionContext({
-      toE164: "+19178628675",
-      notifyE164: "+16026951142",
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
       persona: null,
       captureFields: null,
-      transfer: { toE164: "+16025245719" }
+      transfer: { toE164: "+16025550101" }
     });
-    expect(ctx.transfer).toEqual({ to_e164: "+16025245719" });
+    expect(ctx.transfer).toEqual({ to_e164: "+16025550101" });
     expect(ctx).not.toHaveProperty("flow_run");
+  });
+
+  it("stamps the assigned-agent copy onto also_notify_e164, and omits it when unset", () => {
+    // The bridge already appends also_notify_e164 to the summary recipients
+    // (deduped against notify_e164), so carrying the resolved copy number
+    // here is the whole bridge side of the option.
+    const ctx = outboundSessionContext({
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: "+16025550101"
+    });
+    expect(ctx.ai_takeover.also_notify_e164).toBe("+16025550101");
+    const without = outboundSessionContext({
+      toE164: "+16025550105",
+      notifyE164: "+16025550104",
+      persona: null,
+      captureFields: null
+    });
+    expect(without.ai_takeover).not.toHaveProperty("also_notify_e164");
   });
 });
 
 describe("parsePlaceCallPayload", () => {
-  const BASE = { toE164: "+17572390150", notifyE164: "+16026951142" };
+  const BASE = { toE164: "+16025550106", notifyE164: "+16025550104" };
 
   it("parses a full payload", () => {
     const plan = parsePlaceCallPayload({
       ...BASE,
-      persona: "Hi, Amy's office!",
-      contextNote: "Their name: Bryan.",
+      persona: "Hi, Pat's office!",
+      contextNote: "Their name: Pat Example.",
       captureFields: ["best time", " ", 7],
       transfer: {
-        toE164: "+16025245719",
+        toE164: "+16025550101",
         preSmsBody: "pick up!",
-        agentName: "Dave Lane"
+        agentName: "Sam Rivera"
       },
       flowRun: { runId: "run-1", saveAs: "call_outcome", marker: "__called_c1", stepIndex: 4 }
     });
     expect(plan).toEqual({
-      toE164: "+17572390150",
-      notifyE164: "+16026951142",
-      persona: "Hi, Amy's office!",
-      contextNote: "Their name: Bryan.",
+      toE164: "+16025550106",
+      notifyE164: "+16025550104",
+      persona: "Hi, Pat's office!",
+      contextNote: "Their name: Pat Example.",
       captureFields: ["best time"],
-      transfer: { toE164: "+16025245719", preSmsBody: "pick up!", agentName: "Dave Lane" },
+      transfer: { toE164: "+16025550101", preSmsBody: "pick up!", agentName: "Sam Rivera" },
       flowRun: { runId: "run-1", saveAs: "call_outcome", marker: "__called_c1", stepIndex: 4 }
     });
   });
@@ -246,8 +267,8 @@ describe("parsePlaceCallPayload", () => {
   // the session and gets spoken at a stranger's recording.
   it("carries a trimmed voicemail script, and drops a blank one", () => {
     expect(
-      parsePlaceCallPayload({ ...BASE, voicemailScript: "  Hi, Amy's office.  " })
-    ).toMatchObject({ voicemailScript: "Hi, Amy's office." });
+      parsePlaceCallPayload({ ...BASE, voicemailScript: "  Hi, Pat's office.  " })
+    ).toMatchObject({ voicemailScript: "Hi, Pat's office." });
     expect(parsePlaceCallPayload({ ...BASE, voicemailScript: "   " })).not.toHaveProperty(
       "voicemailScript"
     );
@@ -267,10 +288,23 @@ describe("parsePlaceCallPayload", () => {
     expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("noAnswerSummaryNote");
   });
 
+  it("carries a trimmed assigned-agent copy number, and drops a blank or non-string one", () => {
+    expect(
+      parsePlaceCallPayload({ ...BASE, copyNotifyE164: "  +16025550101  " })
+    ).toMatchObject({ copyNotifyE164: "+16025550101" });
+    expect(parsePlaceCallPayload({ ...BASE, copyNotifyE164: "   " })).not.toHaveProperty(
+      "copyNotifyE164"
+    );
+    expect(parsePlaceCallPayload({ ...BASE, copyNotifyE164: 16025245719 })).not.toHaveProperty(
+      "copyNotifyE164"
+    );
+    expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("copyNotifyE164");
+  });
+
   it("parses a minimal payload (no persona/captureFields/transfer/flowRun)", () => {
     expect(parsePlaceCallPayload(BASE)).toEqual({
-      toE164: "+17572390150",
-      notifyE164: "+16026951142",
+      toE164: "+16025550106",
+      notifyE164: "+16025550104",
       persona: null,
       captureFields: null
     });
@@ -280,17 +314,17 @@ describe("parsePlaceCallPayload", () => {
     const plan = parsePlaceCallPayload({
       ...BASE,
       captureFields: ["  "],
-      transfer: { toE164: "+16025245719", preSmsBody: "  ", agentName: "" }
+      transfer: { toE164: "+16025550101", preSmsBody: "  ", agentName: "" }
     });
     expect(plan?.captureFields).toBeNull();
-    expect(plan?.transfer).toEqual({ toE164: "+16025245719" });
+    expect(plan?.transfer).toEqual({ toE164: "+16025550101" });
   });
 
   it("rejects non-objects and missing callee/notify", () => {
     expect(parsePlaceCallPayload(null)).toBeNull();
     expect(parsePlaceCallPayload("x")).toBeNull();
-    expect(parsePlaceCallPayload({ notifyE164: "+16026951142" })).toBeNull();
-    expect(parsePlaceCallPayload({ toE164: "+17572390150" })).toBeNull();
+    expect(parsePlaceCallPayload({ notifyE164: "+16025550104" })).toBeNull();
+    expect(parsePlaceCallPayload({ toE164: "+16025550106" })).toBeNull();
   });
 
   it("rejects a transfer without a target (half-read configs must not dial)", () => {
@@ -313,11 +347,11 @@ describe("parsePlaceCallPayload", () => {
 });
 
 describe("reach ladder payload and context", () => {
-  const BASE = { toE164: "+17572390150", notifyE164: "+16026951142" };
+  const BASE = { toE164: "+16025550106", notifyE164: "+16025550104" };
   const REACH = {
     targets: [
-      { name: "Dave Lane", e164: "+16025245719" },
-      { name: "Amy Laidlaw", e164: "+16026951142" }
+      { name: "Sam Rivera", e164: "+16025550101" },
+      { name: "Pat Example", e164: "+16025550104" }
     ],
     ringSeconds: 20,
     preSmsBody: "Seller on the line NOW. Pick up!"
@@ -331,16 +365,16 @@ describe("reach ladder payload and context", () => {
   it("parses a minimal ladder (targets only)", () => {
     const plan = parsePlaceCallPayload({
       ...BASE,
-      reach: { targets: [{ name: "", e164: "+16025245719" }], preSmsBody: "  " }
+      reach: { targets: [{ name: "", e164: "+16025550101" }], preSmsBody: "  " }
     });
-    expect(plan?.reach).toEqual({ targets: [{ name: "", e164: "+16025245719" }] });
+    expect(plan?.reach).toEqual({ targets: [{ name: "", e164: "+16025550101" }] });
   });
 
   it("rejects a ladder with a numberless rung: the ORDER is the feature", () => {
     expect(
       parsePlaceCallPayload({
         ...BASE,
-        reach: { targets: [{ name: "Dave Lane", e164: "+16025245719" }, { name: "Amy" }] }
+        reach: { targets: [{ name: "Sam Rivera", e164: "+16025550101" }, { name: "Pat" }] }
       })
     ).toBeNull();
     expect(parsePlaceCallPayload({ ...BASE, reach: { targets: [] } })).toBeNull();
@@ -361,11 +395,11 @@ describe("reach ladder payload and context", () => {
     const plan = parsePlaceCallPayload({
       ...BASE,
       // A rung whose name is not a string keeps its number and gets "".
-      reach: { targets: [{ name: 7, e164: "+16025245719" }] }
+      reach: { targets: [{ name: 7, e164: "+16025550101" }] }
     });
-    expect(plan?.reach).toEqual({ targets: [{ name: "", e164: "+16025245719" }] });
+    expect(plan?.reach).toEqual({ targets: [{ name: "", e164: "+16025550101" }] });
     const ctx = outboundSessionContext(plan!);
-    expect(ctx.reach_targets).toEqual({ targets: [{ name: "", e164: "+16025245719" }] });
+    expect(ctx.reach_targets).toEqual({ targets: [{ name: "", e164: "+16025550101" }] });
     expect(ctx.reach_targets).not.toHaveProperty("ring_seconds");
     expect(ctx.reach_targets).not.toHaveProperty("pre_sms_body");
   });
@@ -382,11 +416,11 @@ describe("reach ladder payload and context", () => {
  * the row it can already reach.
  */
 describe("outboundSessionContext: voicemail", () => {
-  const base = { toE164: "+14805551212", notifyE164: "+16025245719", persona: "Hi.", captureFields: null };
+  const base = { toE164: "+14805551212", notifyE164: "+16025550101", persona: "Hi.", captureFields: null };
 
   it("carries a trimmed script when one was rendered", () => {
-    const ctx = outboundSessionContext({ ...base, voicemailScript: "  Hi Marla, Amy's office.  " });
-    expect(ctx.voicemail).toEqual({ script: "Hi Marla, Amy's office." });
+    const ctx = outboundSessionContext({ ...base, voicemailScript: "  Hi Pat, Pat's office.  " });
+    expect(ctx.voicemail).toEqual({ script: "Hi Pat, Pat's office." });
   });
 
   // Absence is the off switch, and the off state is the pre-#1214 behavior:
@@ -421,21 +455,21 @@ describe("buildPlaceCallOriginatePayload", () => {
     const withNote = buildPlaceCallOriginatePayload({
       toE164: "+14805551212",
       persona: "Hi.",
-      contextNote: "Their name: Marla.",
+      contextNote: "Their name: Pat.",
       voicemailScript: "Please call us back.",
       noAnswerSummaryNote: "and sent text",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       flowRun
     });
     expect(withNote.noAnswerSummaryNote).toBe("and sent text");
-    expect(withNote.contextNote).toBe("Their name: Marla.");
+    expect(withNote.contextNote).toBe("Their name: Pat.");
     expect(withNote.voicemailScript).toBe("Please call us back.");
 
     const without = buildPlaceCallOriginatePayload({
       toE164: "+14805551212",
       persona: "Hi.",
       contextNote: "",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       flowRun
     });
     expect(without).not.toHaveProperty("noAnswerSummaryNote");
@@ -444,7 +478,7 @@ describe("buildPlaceCallOriginatePayload", () => {
     expect(without).toEqual({
       toE164: "+14805551212",
       persona: "Hi.",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       flowRun
     });
   });
@@ -463,27 +497,43 @@ describe("buildPlaceCallOriginatePayload", () => {
   it("keeps transfer, ladder, and capture fields, and drops an empty capture list", () => {
     const full = buildPlaceCallOriginatePayload({
       toE164: "+14805551212",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       captureFields: ["name"],
-      transfer: { toE164: "+16025245719", preSmsBody: "pick up" },
-      reach: { targets: [{ name: "Dave", e164: "+16025550100" }], ringSeconds: 20 },
+      transfer: { toE164: "+16025550101", preSmsBody: "pick up" },
+      reach: { targets: [{ name: "Sam", e164: "+16025550100" }], ringSeconds: 20 },
       flowRun
     });
     expect(full).not.toHaveProperty("persona");
     expect(full.captureFields).toEqual(["name"]);
-    expect(full.transfer).toEqual({ toE164: "+16025245719", preSmsBody: "pick up" });
-    expect(full.reach?.targets).toEqual([{ name: "Dave", e164: "+16025550100" }]);
+    expect(full.transfer).toEqual({ toE164: "+16025550101", preSmsBody: "pick up" });
+    expect(full.reach?.targets).toEqual([{ name: "Sam", e164: "+16025550100" }]);
     expect(full.reach?.ringSeconds).toBe(20);
 
     const emptyCaps = buildPlaceCallOriginatePayload({
       toE164: "+14805551212",
-      notifyE164: "+16025245719",
+      notifyE164: "+16025550101",
       captureFields: [],
       flowRun
     });
     expect(emptyCaps).not.toHaveProperty("captureFields");
     expect(emptyCaps).not.toHaveProperty("transfer");
     expect(emptyCaps).not.toHaveProperty("reach");
+  });
+
+  it("carries the assigned-agent copy number, and omits it when unset", () => {
+    const withCopy = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025550101",
+      copyNotifyE164: "+16025550101",
+      flowRun
+    });
+    expect(withCopy.copyNotifyE164).toBe("+16025550101");
+    const without = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025550101",
+      flowRun
+    });
+    expect(without).not.toHaveProperty("copyNotifyE164");
   });
 });
 
@@ -629,48 +679,48 @@ describe("originateAttemptRetryable", () => {
 });
 
 const RING_LEAD = "+14805551212";
-const RING_OWNER = "+16025245719";
-const RING_PLAIN = `AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer.`;
+const RING_OWNER = "+16025550101";
+const RING_PLAIN = `AI follow-up call to Pat Example (${RING_LEAD}): rang out, no answer.`;
 
 describe("composeRingoutOwnerSms", () => {
   it("names the lead and the phone, and appends the note before the period", () => {
     expect(
       composeRingoutOwnerSms({
-        leadName: "Thuy Le",
+        leadName: "Pat Example",
         leadE164: RING_LEAD,
         noAnswerSummaryNote: "and sent text"
       })
-    ).toBe(`AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, and sent text.`);
+    ).toBe(`AI follow-up call to Pat Example (${RING_LEAD}): rang out, no answer, and sent text.`);
   });
 
   it("strips a leading comma and a trailing period so the sentence has one of each", () => {
     expect(
       composeRingoutOwnerSms({
-        leadName: "Thuy Le",
+        leadName: "Pat Example",
         leadE164: RING_LEAD,
         noAnswerSummaryNote: ", and sent text."
       })
-    ).toBe(`AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, and sent text.`);
+    ).toBe(`AI follow-up call to Pat Example (${RING_LEAD}): rang out, no answer, and sent text.`);
   });
 
   it("omits the clause when the note is blank, punctuation, or null", () => {
     expect(
       composeRingoutOwnerSms({
-        leadName: " Thuy Le ",
+        leadName: " Pat Example ",
         leadE164: ` ${RING_LEAD} `,
         noAnswerSummaryNote: "   "
       })
     ).toBe(RING_PLAIN);
     expect(
       composeRingoutOwnerSms({
-        leadName: "Thuy Le",
+        leadName: "Pat Example",
         leadE164: RING_LEAD,
         noAnswerSummaryNote: "..."
       })
     ).toBe(RING_PLAIN);
     expect(
       composeRingoutOwnerSms({
-        leadName: "Thuy Le",
+        leadName: "Pat Example",
         leadE164: RING_LEAD,
         noAnswerSummaryNote: null
       })
@@ -681,23 +731,23 @@ describe("composeRingoutOwnerSms", () => {
     expect(composeRingoutOwnerSms({ leadE164: RING_LEAD })).toBe(
       `AI follow-up call to ${RING_LEAD}: rang out, no answer.`
     );
-    expect(composeRingoutOwnerSms({ leadName: "Thuy Le", leadE164: "  " })).toBe(
-      "AI follow-up call to Thuy Le: rang out, no answer."
+    expect(composeRingoutOwnerSms({ leadName: "Pat Example", leadE164: "  " })).toBe(
+      "AI follow-up call to Pat Example: rang out, no answer."
     );
     expect(composeRingoutOwnerSms({})).toBe("AI follow-up call: rang out, no answer.");
   });
 
   it("clips a long note at 200 characters, and drops punctuation the clip lands on", () => {
     const clipped = composeRingoutOwnerSms({
-      leadName: "Thuy Le",
+      leadName: "Pat Example",
       leadE164: RING_LEAD,
       noAnswerSummaryNote: "a".repeat(250)
     });
     expect(clipped).toBe(
-      `AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, ${"a".repeat(200)}.`
+      `AI follow-up call to Pat Example (${RING_LEAD}): rang out, no answer, ${"a".repeat(200)}.`
     );
     const punct = composeRingoutOwnerSms({
-      leadName: "Thuy Le",
+      leadName: "Pat Example",
       leadE164: RING_LEAD,
       noAnswerSummaryNote: `${"b".repeat(199)}.${"q".repeat(20)}`
     });
@@ -723,10 +773,38 @@ describe("readRingoutOwnerContext", () => {
     });
     expect(readRingoutOwnerContext(ctx)).toEqual({
       notifyE164: RING_OWNER,
+      copyE164: "",
       noAnswerSummaryNote: "and sent text",
       transferred: false,
       machineOrVoicemail: false
     });
+  });
+
+  it("reads the assigned-agent copy from also_notify_e164, and dedupes it against the owner", () => {
+    const ctx = outboundSessionContext({
+      toE164: RING_LEAD,
+      notifyE164: RING_OWNER,
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: "+16025550102"
+    });
+    expect(readRingoutOwnerContext(ctx).copyE164).toBe("+16025550102");
+    // The copy is the same number as the primary recipient: one text, not two.
+    const same = outboundSessionContext({
+      toE164: RING_LEAD,
+      notifyE164: RING_OWNER,
+      persona: null,
+      captureFields: null,
+      copyNotifyE164: RING_OWNER
+    });
+    expect(readRingoutOwnerContext(same).copyE164).toBe("");
+    expect(readRingoutOwnerContext({}).copyE164).toBe("");
+    expect(readRingoutOwnerContext({ ai_takeover: { also_notify_e164: 1602 } }).copyE164).toBe(
+      ""
+    );
+    expect(
+      readRingoutOwnerContext({ ai_takeover: { also_notify_e164: "  +16025550101  " } }).copyE164
+    ).toBe("+16025550101");
   });
 
   it("treats a missing or non-string recipient as none", () => {

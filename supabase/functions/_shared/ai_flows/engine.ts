@@ -9,6 +9,7 @@
  * decide what to do and to transform fetched page text.
  */
 import { greetingFirstName, isNonPersonContactName } from "../greeting_name.ts";
+import { resolveTimezone } from "../timezone.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE_EXTRACTION
@@ -1212,9 +1213,10 @@ export function pickRosterAgent(
 // --- Employee availability (route_to_team working-info rules) -----------------
 //
 // Pure evaluation of `ai_flow_team_members.weekly_schedule` /
-// `.preferred_windows` and `employee_time_off` against a business-local
-// clock. The worker fetches the rows; everything date/time lives here so it
-// is unit-testable and identical across Deno/Node.
+// `.preferred_windows` and `employee_time_off` against each member's own
+// local clock (team member zone, then business). The worker fetches the
+// rows; everything date/time lives here so it is unit-testable and identical
+// across Deno/Node.
 
 export const WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 export type Weekday = (typeof WEEKDAY_KEYS)[number];
@@ -1464,6 +1466,13 @@ export type AvailabilityInput = {
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
   /**
+   * This member's own local clock, resolved in their zone (team member,
+   * then business) by `attachMemberClocks`. When absent the caller-passed
+   * clock applies, so rows from a caller that never selected a member
+   * timezone keep the old business-local behavior.
+   */
+  clock?: LocalClock;
+  /**
    * Per-mode opt-outs. Absent/null reads as available, so a caller that did
    * not select these columns (and a pre-migration row) behaves as before.
    */
@@ -1506,15 +1515,82 @@ export function filterRosterByAvailability<T extends AvailabilityInput>(
   const available = roster.filter((m) => {
     if (!allowsMode(m, mode)) return false;
     if (offIds.has(m.id)) return false;
+    // A member's own clock when the caller attached one: their schedule is
+    // written in their zone, not the business's. The shared clock is the
+    // fallback for rows without one.
+    const memberClock = m.clock ?? clock;
     const schedule = parseWeeklyWindows(m.weekly_schedule);
-    if (schedule && !isWithinWeeklyWindows(schedule, clock)) return false;
+    if (schedule && !isWithinWeeklyWindows(schedule, memberClock)) return false;
     return true;
   });
   const preferredNow = (m: T): boolean => {
     const preferred = parseWeeklyWindows(m.preferred_windows);
-    return preferred !== null && isWithinWeeklyWindows(preferred, clock);
+    return preferred !== null && isWithinWeeklyWindows(preferred, m.clock ?? clock);
   };
   return [...available.filter(preferredNow), ...available.filter((m) => !preferredNow(m))];
+}
+
+/** A roster row carrying the member's stored zone, for `attachMemberClocks`. */
+export type MemberTimezoneRow = AvailabilityInput & { timezone?: string | null };
+
+/**
+ * Attach each member's own local clock: their weekly schedule and preferred
+ * windows are evaluated in their zone (team member, then business), never
+ * in another member's zone. An unusable member zone falls back to the
+ * business zone; an unusable business zone falls back to UTC, the same
+ * forgiving posture as `localClock`.
+ */
+export function attachMemberClocks<T extends MemberTimezoneRow>(
+  roster: readonly T[],
+  now: Date,
+  businessTimezone?: string | null
+): (T & { clock: LocalClock })[] {
+  return roster.map((m) => {
+    const resolved = resolveTimezone({
+      audience: "staff",
+      teamMemberTimezone: m.timezone ?? null,
+      businessTimezone: businessTimezone ?? null
+    });
+    return { ...m, clock: localClock(now, resolved.zone) };
+  });
+}
+
+/** One `employee_time_off` row, as the worker selects it. */
+export type TimeOffRow = {
+  member_id?: unknown;
+  starts_on?: unknown;
+  ends_on?: unknown;
+};
+
+function timeOffText(value: unknown): string {
+  return [value].join("").trim();
+}
+
+/**
+ * Member ids whose time off covers their own local today. A member whose
+ * zone sits a day ahead of or behind the business is off only when the
+ * absence covers the date where they are, not the date where the business
+ * is. Rows for ids not on the roster are ignored: they cannot ring either
+ * way, and `offIds` is only ever consulted for roster members.
+ */
+export function memberOffIds(
+  timeOff: readonly TimeOffRow[],
+  roster: readonly { id: string; clock?: LocalClock }[],
+  fallbackClock: LocalClock
+): Set<string> {
+  const off = new Set<string>();
+  const clocks = new Map(roster.map((m) => [m.id, m.clock ?? fallbackClock]));
+  for (const row of timeOff) {
+    if (!row) continue;
+    const memberId = timeOffText(row.member_id);
+    if (!memberId) continue;
+    const clock = clocks.get(memberId);
+    if (!clock) continue;
+    const starts = timeOffText(row.starts_on);
+    const ends = timeOffText(row.ends_on);
+    if (starts <= clock.isoDate && ends >= clock.isoDate) off.add(memberId);
+  }
+  return off;
 }
 
 /** Every balanced JSON object in `raw`. A slice that does not parse is skipped. */
