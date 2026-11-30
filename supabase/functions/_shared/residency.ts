@@ -34,6 +34,8 @@
  * so the choice is visible in the call rather than buried in this module.
  */
 
+import { tenantHostLabel } from "./tenant_host.ts";
+
 /**
  * Tenant content that moves to the box. Lockstep mirror of
  * RESIDENCY_MOVED_TABLES in src/lib/residency/tables.ts, same order.
@@ -115,12 +117,21 @@ function env(name: string): string | undefined {
 }
 
 /**
- * `https://data-<businessId>.<suffix>`. Mirrors residencyDataBaseUrl in
- * src/lib/residency/client.ts, INCLUDING the blank-coercion: an env var set
- * to an empty string must fall through to the next candidate, not produce
- * `https://data-<id>.`.
+ * `https://data-<businessId>.<suffix>`, or null when the business id is
+ * not a UUID. Mirrors residencyDataBaseUrl in src/lib/residency/client.ts,
+ * INCLUDING the blank-coercion: an env var set to an empty string must fall
+ * through to the next candidate, not produce `https://data-<id>.`.
+ *
+ * tenantHostLabel is the request-forgery barrier: a non-UUID value never
+ * reaches the hostname, and callers take their error path instead.
  */
-export function edgeResidencyDataBaseUrl(businessId: string): string {
+export function edgeResidencyDataBaseUrl(businessId: string): string | null {
+  let label: string;
+  try {
+    label = tenantHostLabel(businessId);
+  } catch {
+    return null;
+  }
   const blank = (v: string | undefined): string | undefined => {
     if (typeof v !== "string") return undefined;
     const t = v.trim();
@@ -130,7 +141,7 @@ export function edgeResidencyDataBaseUrl(businessId: string): string {
     blank(env("CLOUDFLARE_TUNNEL_HOSTNAME_SUFFIX")) ??
     blank(env("CLOUDFLARE_TUNNEL_ZONE")) ??
     "newcoworker.com";
-  return `https://data-${businessId}.${suffix}`;
+  return `https://data-${label}.${suffix}`;
 }
 
 /** Minimal structural client, the convention _shared/gateway_token.ts uses. */
@@ -305,6 +316,12 @@ export async function edgeReadMovedRows<Row = Record<string, unknown>>(
     );
   }
   const baseUrl = deps.baseUrl ?? edgeResidencyDataBaseUrl(businessId);
+  if (!baseUrl) {
+    throw new EdgeResidencyReadError(
+      businessId,
+      `residency read of ${request.table} has no data URL: business id is not a UUID`
+    );
+  }
   /* v8 ignore next -- bare global fetch is the production default; tests always inject fetchImpl */
   const doFetch = deps.fetchImpl ?? fetch;
   const controller = new AbortController();
@@ -368,7 +385,9 @@ export async function edgeReadMovedRowsOrNull<Row = Record<string, unknown>>(
     // failure, including a non-Error throw, before it escapes. So there is no
     // non-Error branch to handle here, and adding one would be dead code.
     console.warn(
-      `[residency] box read of ${request.table} for ${businessId} failed, using the safe default:`,
+      "[residency] box read of %s for %s failed, using the safe default: %s",
+      request.table,
+      businessId,
       (err as Error).message
     );
     return null;

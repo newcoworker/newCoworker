@@ -65,7 +65,7 @@ describe("buildRowboatChatUrl", () => {
 
   it("encodes a project id that needs it", () => {
     expect(buildRowboatChatUrl(BIZ, "a+b")).toBe(
-      `https://${BIZ}.newcoworker.com/api/v1/a%2B/chat`
+      `https://${BIZ}.newcoworker.com/api/v1/a%2Bb/chat`
     );
   });
 

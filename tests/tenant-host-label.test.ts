@@ -78,7 +78,7 @@ describe("tenantHostLabel", () => {
 describe("rowboatProjectLabel", () => {
   it("returns a plain project id unchanged and encodes what encodeURIComponent encodes", () => {
     expect(rowboatProjectLabel("proj-42")).toBe("proj-42");
-    expect(rowboatProjectLabel("a+b")).toBe("a%2B");
+    expect(rowboatProjectLabel("a+b")).toBe("a%2Bb");
   });
 
   it("refuses an empty id or one containing / ? # @ or whitespace", () => {

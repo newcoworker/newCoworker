@@ -139,6 +139,14 @@ describe("DataApiClient", () => {
     expect(calls[1].url).toContain("/v1/health");
   });
 
+  it("throws instead of fetching when the business id is not a UUID (post + health)", async () => {
+    const { fetchImpl, calls } = okFetch({ ok: true, rows: [] });
+    const client = new DataApiClient("evil.example/x#", { token: "t", fetchImpl });
+    await expect(client.select({ table: "contacts" })).rejects.toThrow(/not a UUID/);
+    await expect(client.health()).rejects.toThrow(/not a UUID/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("stringifies non-Error fetch rejections (post + health)", async () => {
     const weirdFetch = (async () => {
       throw "socket exploded";

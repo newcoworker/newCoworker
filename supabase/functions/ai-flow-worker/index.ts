@@ -53,6 +53,7 @@ import {
   recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import { rowboatProjectLabel, tenantHostLabel } from "../_shared/tenant_host.ts";
 import {
   resolveFlowEmailScreenshot,
   sendFlowEmailAfterScreenshot,
@@ -15961,7 +15962,16 @@ async function pickNextAgent(
     cfg?.rowboat_project_id && String(cfg.rowboat_project_id).length > 0
       ? String(cfg.rowboat_project_id)
       : defaultProjectId;
-  if (!projectId || !bearer) {
+  let rowboatLabel: string | null = null;
+  let rowboatProject: string | null = null;
+  try {
+    rowboatLabel = tenantHostLabel(run.business_id);
+    rowboatProject = rowboatProjectLabel(projectId);
+  } catch {
+    // An id that cannot go in a URL is the same as Rowboat not configured:
+    // the legacy path falls back to the owner below.
+  }
+  if (!projectId || !bearer || !rowboatLabel || !rowboatProject) {
     console.error("route_to_team: Rowboat not configured; falling back to owner");
     await systemLog(supabase, {
       businessId: run.business_id,
@@ -15974,8 +15984,8 @@ async function pickNextAgent(
     return null;
   }
   const chatUrl = template
-    .replace(/\{businessId\}/g, run.business_id)
-    .replace(/\{projectId\}/g, projectId);
+    .replace(/\{businessId\}/g, rowboatLabel)
+    .replace(/\{projectId\}/g, rowboatProject);
 
   const lead = {
     name: typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : "",
