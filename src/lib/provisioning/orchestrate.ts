@@ -638,6 +638,13 @@ export type VpsAdopter = (input: {
   tier: "starter" | "standard";
   vpsSize: VpsSize;
   virtualMachineId: number;
+  /**
+   * True when the caller verified this VM is a fresh purchase our order
+   * just created (reconciler-matched orphan), so the adopt may skip the
+   * destructive recreate when the key already authenticates. Never set
+   * for pooled boxes: their disks may hold a previous tenant.
+   */
+  freshPurchase?: boolean;
 }) => Promise<ProvisionVpsForBusinessResult>;
 
 /**
@@ -682,9 +689,9 @@ export type TenantVoiceInfraProvisioner = (input: {
 
 /* c8 ignore start -- production-only default factory; tests inject vpsAdopter */
 function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
-  return ({ businessId, tier, vpsSize, virtualMachineId }) =>
+  return ({ businessId, tier, vpsSize, virtualMachineId, freshPurchase }) =>
     adoptVpsForBusiness(
-      { businessId, tier, vpsSize, virtualMachineId },
+      { businessId, tier, vpsSize, virtualMachineId, freshPurchase },
       {
         client,
         // Same heartbeat as the purchase path: a slow adopt (20+ min
@@ -1816,6 +1823,13 @@ async function tryAdoptSpecificVm(args: {
   vpsAdopter: VpsAdopter;
   notes: string;
   /**
+   * True when the VM is a reconciled orphan this attempt's purchase just
+   * created (never pooled, never had a tenant). Passed through to the
+   * adopter so it may skip the destructive recreate when the key already
+   * authenticates. Never set for kept pooled boxes.
+   */
+  freshPurchase?: boolean;
+  /**
    * Fail-but-charge recovery retires a box whose adopt setup failed, then
    * surfaces the purchase error. An explicit already-paid adopt must leave
    * that box in inventory: retiring it and falling through would buy again.
@@ -1832,7 +1846,8 @@ async function tryAdoptSpecificVm(args: {
     hostingerBillingSubscriptionId,
     vpsPool,
     vpsAdopter,
-    notes
+    notes,
+    freshPurchase
   } = args;
 
   let claimed: Awaited<ReturnType<typeof claimSpecificAvailableVps>>;
@@ -1864,7 +1879,8 @@ async function tryAdoptSpecificVm(args: {
       businessId,
       tier,
       vpsSize,
-      virtualMachineId
+      virtualMachineId,
+      freshPurchase
     });
     try {
       await vpsPool.record({
@@ -2086,6 +2102,7 @@ async function acquireVps(args: {
       vpsPool,
       vpsAdopter,
       notes: `adopted already-paid term box ${args.adoptVmId} for ${businessId}`,
+      freshPurchase: true,
       retireOnFailure: false,
       getVmState: args.getVmState
     });
@@ -2268,6 +2285,7 @@ async function acquireVps(args: {
               vpsPool,
               vpsAdopter,
               notes: `adopted fresh pending-order orphan for ${businessId}`,
+              freshPurchase: true,
               retireOnFailure: false,
               getVmState: args.getVmState
             });
@@ -2339,6 +2357,7 @@ async function acquireVps(args: {
             vpsPool,
             vpsAdopter,
             notes: `adopted stale pending-order orphan for ${businessId}`,
+            freshPurchase: true,
             retireOnFailure: false,
             getVmState: args.getVmState
           });
@@ -2508,6 +2527,7 @@ async function acquireVps(args: {
               vpsPool,
               vpsAdopter,
               notes: `adopted fail-but-charge term orphan for ${businessId}`,
+              freshPurchase: true,
               getVmState: args.getVmState
             });
             if (adopted) {

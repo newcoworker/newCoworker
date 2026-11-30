@@ -3982,7 +3982,11 @@ describe("provisioning/orchestrate", () => {
         businessId: "biz-adopt-paid",
         tier: "standard",
         vpsSize: "kvm2",
-        virtualMachineId: 2071799
+        virtualMachineId: 2071799,
+        // Already-paid term box: a reconciled orphan this purchase just
+        // created, so the adopt may skip the destructive recreate when the
+        // key already authenticates.
+        freshPurchase: true
       });
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(countAssignedFor).not.toHaveBeenCalled();
@@ -4983,6 +4987,16 @@ describe("provisioning/orchestrate", () => {
       expect(result.vpsId).toBe("1863856");
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-16");
+      // Stale pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-16",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
       // The stale branch adopts by id and returns before the pool adopt
       // runs, so no pool claim happens.
       expect(pool.claim).not.toHaveBeenCalled();
@@ -5405,6 +5419,16 @@ describe("provisioning/orchestrate", () => {
       );
       expect(result.vpsId).toBe("1863856");
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-21");
+      // Fresh pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-21",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
       expect(orphanReconciler).toHaveBeenCalledWith(
         expect.objectContaining({
           hostnameOnly: true,
@@ -6654,7 +6678,7 @@ describe("provisioning/orchestrate", () => {
       expect(orphanReconciler).toHaveBeenCalledTimes(1);
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-orphan-skip");
       expect(vpsAdopter).toHaveBeenCalledWith(
-        expect.objectContaining({ virtualMachineId: 1863856 })
+        expect.objectContaining({ virtualMachineId: 1863856, freshPurchase: true })
       );
       // Must NOT use the oldest-available pool claim (could hand back a monthly box).
       expect(pool.claim).not.toHaveBeenCalled();
