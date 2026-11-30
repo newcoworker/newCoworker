@@ -120,9 +120,11 @@ describe("terminal no-answer: missed callback", () => {
 
 describe("round 1: missed-callback terminal branch", () => {
   // Slice of advanceHandoff starting at the terminal missed-callback branch.
+  // Anchored on its claim comment, not on the first `missed_callback === true`
+  // (round 4 added the same gate to the transfer branch's failure exits).
   function terminalBlock(): string {
-    const blk = block(callEnd, "async function advanceHandoff", 12000);
-    const at = blk.indexOf("if (ctx.missed_callback === true)");
+    const blk = block(callEnd, "async function advanceHandoff", 16000);
+    const at = blk.indexOf("Claim the terminal step FIRST");
     expect(at, "terminal missed-callback branch missing").toBeGreaterThan(-1);
     return blk.slice(at);
   }

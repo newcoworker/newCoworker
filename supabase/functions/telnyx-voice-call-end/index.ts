@@ -82,6 +82,7 @@ import {
   buildMissedTransferMessage,
   buildOwnerMessage,
   buildRecipientMessage,
+  cueALegHangupTarget,
   decideWtHangup,
   formatBusinessTime,
   HANDOFF_AMD_YANK_WINDOW_MS,
@@ -98,7 +99,8 @@ import {
   type WtClientState,
   type WtOutcome,
   WT_SUCCESS_DELAY_MS,
-  wtMachineDedupeKey
+  wtMachineDedupeKey,
+  wtMachineMarkerKey
 } from "../_shared/warm_transfer_notify.ts";
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
@@ -781,6 +783,69 @@ async function endHandoff(deps: HandoffDeps, aLeg: string): Promise<void> {
   }
 }
 
+/**
+ * Terminal missed texts for a missed_callback ladder: the rungs reached so
+ * far plus the owner, with the same body as a full ring-out. Shared by the
+ * A-leg hangup branch (the caller hung up mid-ladder) and the advance
+ * failure branch (the next rung could not be dialled because the A-leg is
+ * gone): both use the same dedupe keys, so whichever path ends the session
+ * first texts once and the other finds the keys taken. Rungs past the given
+ * step never rang, so they get no text.
+ */
+async function sendMidLadderMissedTexts(
+  deps: HandoffDeps,
+  args: {
+    businessId: string;
+    fromE164: string;
+    steps: Array<{ to_e164: string }>;
+    currentStep: number;
+    aLeg: string;
+    starFrame?: boolean;
+  }
+): Promise<void> {
+  const { data: bizRow } = await deps.supabase
+    .from("businesses")
+    .select("timezone")
+    .eq("id", args.businessId)
+    .maybeSingle();
+  const timeZone = (bizRow as { timezone?: string } | null)?.timezone ?? "UTC";
+  const callerName = await wtLookupName(deps.supabase, "contacts", {
+    business_id: args.businessId,
+    customer_e164: args.fromE164
+  }, "display_name");
+  const callerLabel = labelFor(callerName, args.fromE164);
+  const timeLabel = formatBusinessTime(new Date(), timeZone);
+  const missedText = buildMissedTransferMessage(callerLabel, timeLabel);
+  let ownerE164 = "";
+  try {
+    const { data: settingsRow } = await deps.supabase
+      .from("business_telnyx_settings")
+      .select("forward_to_e164")
+      .eq("business_id", args.businessId)
+      .maybeSingle();
+    ownerE164 = normE164((settingsRow as { forward_to_e164?: string | null } | null)?.forward_to_e164);
+  } catch (err) {
+    console.error("handoff: mid-ladder missed owner settings load failed", err);
+  }
+  for (const recipient of planMidLadderMissedTexts({
+    steps: args.steps,
+    currentStep: args.currentStep,
+    ownerE164,
+    aLeg: args.aLeg
+  })) {
+    await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
+      businessId: args.businessId,
+      callerE164: args.fromE164,
+      recipientE164: recipient.toE164,
+      outcome: "failed",
+      dedupeKey: recipient.dedupeKey,
+      starFrame: args.starFrame === true,
+      recipientTextOverride: missedText,
+      skipOwnerCopy: true
+    });
+  }
+}
+
 /** Advance a handoff session after the current step rang out with no answer. */
 async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<Response> {
   const { apiKey } = deps;
@@ -846,12 +911,41 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
       });
       if (!tf.ok) {
         console.error("handoff: advance transfer failed", tf.status, (await tf.text()).slice(0, 300));
+        // The next rung could not be dialled: the A-leg is gone (the caller
+        // hung up while the ladder was still ringing). The session is ending,
+        // so the terminal missed texts go out from here; the A-leg hangup
+        // branch uses the same helper and dedupe keys, so whichever path
+        // ends the session first texts once and the other finds the keys
+        // taken.
+        if (ctx.missed_callback === true) {
+          await sendMidLadderMissedTexts(deps, {
+            businessId: sess.business_id,
+            fromE164: sess.from_e164 ?? "",
+            steps: ctx.steps ?? [],
+            currentStep: failedStep,
+            aLeg,
+            starFrame: ctx.star_alerts === true
+          });
+        }
         await endHandoff(deps, aLeg);
         return jsonOk("handoff_advance_failed");
       }
       return jsonOk("handoff_advance", { step: plan.step });
     } catch (err) {
       console.error("handoff: advance transfer threw", err);
+      // Same as the non-OK exit above: the next rung could not be dialled,
+      // so the terminal missed texts go out from here on a missed_callback
+      // ladder (same helper, same dedupe keys as the A-leg hangup branch).
+      if (ctx.missed_callback === true) {
+        await sendMidLadderMissedTexts(deps, {
+          businessId: sess.business_id,
+          fromE164: sess.from_e164 ?? "",
+          steps: ctx.steps ?? [],
+          currentStep: failedStep,
+          aLeg,
+          starFrame: ctx.star_alerts === true
+        });
+      }
       await endHandoff(deps, aLeg);
       return jsonOk("handoff_advance_failed");
     }
@@ -1478,6 +1572,27 @@ async function handleWtAmd(
   });
   if (verdict === "ignored") return jsonOk("amd_wt_ignored");
   if (verdict !== "machine") return jsonOk(`amd_wt_${verdict}`);
+  // Persist the machine verdict BEFORE any SMS work and before the hangup
+  // command. The failure notice's claim is written only when SMS can send
+  // (preference on, messaging profile present, send succeeds), so in the
+  // four no-claim cases (SMS off, no profile, settings error, send failure)
+  // the hangup would otherwise read the leg as a human answer. The marker
+  // is a separate dedup row, so the SMS path's delete-on-send-failure can
+  // never remove it. A failed stamp aborts: hanging up without it would
+  // manufacture the exact false success this exists to prevent (the handoff
+  // path's amd_machine_steps rule). A duplicate stamp (a redelivered AMD
+  // event) proceeds: the verdict is already recorded.
+  const { error: markErr } = await supabase
+    .from("voice_transfer_notifications")
+    .insert({
+      dedupe_key: wtMachineMarkerKey(bLegCallControlId),
+      business_id: wt.businessId,
+      outcome: "failed"
+    });
+  if (markErr && (markErr as { code?: string }).code !== "23505") {
+    console.error("wt: machine marker failed; leaving the leg alone", markErr);
+    return jsonOk("amd_wt_machine_mark_failed");
+  }
   // Failure first: the claim is what blocks the delayed success send, and it
   // must land before the hangup the leg is about to receive.
   await sendWarmTransferNotifications(supabase, Deno.env.get("TELNYX_API_KEY") ?? "", {
@@ -2339,47 +2454,14 @@ async function handleHandoffLifecycle(
   ) {
     try {
       if (await claimStep(deps, callControlId, sessEnd.current_step, { status: "done" })) {
-        const { data: bizRow } = await supabase
-          .from("businesses")
-          .select("timezone")
-          .eq("id", sessEnd.business_id ?? "")
-          .maybeSingle();
-        const timeZone = (bizRow as { timezone?: string } | null)?.timezone ?? "UTC";
-        const callerName = await wtLookupName(supabase, "contacts", {
-          business_id: sessEnd.business_id ?? "",
-          customer_e164: sessEnd.from_e164 ?? ""
-        }, "display_name");
-        const callerLabel = labelFor(callerName, sessEnd.from_e164 ?? "");
-        const timeLabel = formatBusinessTime(new Date(), timeZone);
-        const missedText = buildMissedTransferMessage(callerLabel, timeLabel);
-        let ownerE164 = "";
-        try {
-          const { data: settingsRow } = await supabase
-            .from("business_telnyx_settings")
-            .select("forward_to_e164")
-            .eq("business_id", sessEnd.business_id ?? "")
-            .maybeSingle();
-          ownerE164 = normE164((settingsRow as { forward_to_e164?: string | null } | null)?.forward_to_e164);
-        } catch (err) {
-          console.error("handoff: mid-ladder missed owner settings load failed", err);
-        }
-        for (const recipient of planMidLadderMissedTexts({
+        await sendMidLadderMissedTexts(deps, {
+          businessId: sessEnd.business_id ?? "",
+          fromE164: sessEnd.from_e164 ?? "",
           steps: sessCtx.steps ?? [],
           currentStep: sessEnd.current_step,
-          ownerE164,
-          aLeg: callControlId
-        })) {
-          await sendWarmTransferNotifications(supabase, deps.apiKey, {
-            businessId: sessEnd.business_id ?? "",
-            callerE164: sessEnd.from_e164 ?? "",
-            recipientE164: recipient.toE164,
-            outcome: "failed",
-            dedupeKey: recipient.dedupeKey,
-            starFrame: sessCtx.star_alerts === true,
-            recipientTextOverride: missedText,
-            skipOwnerCopy: true
-          });
-        }
+          aLeg: callControlId,
+          starFrame: sessCtx.star_alerts === true
+        });
       }
     } catch (err) {
       console.error("handoff: mid-ladder missed texts failed", err);
@@ -2813,6 +2895,15 @@ function scheduleBackground(work: Promise<unknown>): void {
 function scheduleDelayedWtSuccess(deps: HandoffDeps, wt: WtClientState, legId: string): void {
   const work = (async (): Promise<void> => {
     await new Promise<void>((resolve) => setTimeout(resolve, WT_SUCCESS_DELAY_MS));
+    // A machine verdict inside the window stamps the marker even when the
+    // failure SMS could not claim the dedup key; without this check the
+    // delayed send would text success for a machine leg.
+    const { data: machineMarker } = await deps.supabase
+      .from("voice_transfer_notifications")
+      .select("outcome")
+      .eq("dedupe_key", wtMachineMarkerKey(legId))
+      .maybeSingle();
+    if ((machineMarker as { outcome?: string } | null)?.outcome === "failed") return;
     await sendWarmTransferNotifications(deps.supabase, deps.apiKey, {
       businessId: wt.businessId,
       callerE164: wt.callerE164,
@@ -2914,14 +3005,28 @@ async function handleWarmTransferLifecycle(
   // alone: a machine verdict claims "failed" (and even a normal_clearing
   // hangup after it stays missed, because an API hangup on an answered leg
   // also clears normally), a delayed success claim means a human answered,
-  // and only when neither fired does the cause decide, as before.
+  // and only when neither fired does the cause decide, as before. The
+  // machine verdict lives on the leg's marker row, not only on the SMS
+  // claim: the claim is never written when SMS is off, unconfigured, or
+  // fails, so a no-claim hangup would otherwise read as a human answer.
+  // The marker is stamped before the hangup command, so this read can never
+  // observe it missing.
   const cause = String(payload["hangup_cause"] ?? "");
   const { data: claim } = await deps.supabase
     .from("voice_transfer_notifications")
     .select("outcome")
     .eq("dedupe_key", dedupeKey)
     .maybeSingle();
-  const notified = (claim as { outcome?: string } | null)?.outcome ?? null;
+  const { data: machineMarker } = await deps.supabase
+    .from("voice_transfer_notifications")
+    .select("outcome")
+    .eq("dedupe_key", wtMachineMarkerKey(legId))
+    .maybeSingle();
+  const machineMarked =
+    (machineMarker as { outcome?: string } | null)?.outcome === "failed";
+  const notified = machineMarked
+    ? "failed"
+    : ((claim as { outcome?: string } | null)?.outcome ?? null);
   const decision = decideWtHangup({
     notifiedOutcome: notified === "success" || notified === "failed" ? notified : null,
     hangupCause: cause
@@ -2966,6 +3071,25 @@ async function handleWarmTransferLifecycle(
       reportedSeconds: parseCallDurationSeconds(payload),
       context: "warm_transfer"
     });
+  }
+  // A Clever cue leg that ended with no human answer leaves the caller on
+  // dead air: the B-leg timeout or hangup never touches the already-answered
+  // inbound A-leg. End it cleanly. The claim admits only the first writer,
+  // so a redelivered hangup webhook cannot hang the A-leg up twice; any
+  // other claim error still hangs up (the caller must not be stranded on a
+  // transient ledger failure). A human-answered leg never reaches this: the
+  // helper returns null for it, and bridge / caller_rule legs never do.
+  const aLegTarget = cueALegHangupTarget(wt, decision.recordOutcome);
+  if (aLegTarget) {
+    const { error: aLegClaimErr } = await deps.supabase
+      .from("voice_transfer_notifications")
+      .insert({ dedupe_key: `wt-a-leg:${legId}`, business_id: wt.businessId, outcome: "failed" });
+    const aLegAlreadyHungUp =
+      (aLegClaimErr as { code?: string } | null)?.code === "23505";
+    if (!aLegAlreadyHungUp) {
+      if (aLegClaimErr) console.error("wt: A-leg hangup claim failed", aLegClaimErr);
+      await telnyxHangupCall(deps.apiKey, aLegTarget);
+    }
   }
   return {
     handled: true,

@@ -1061,7 +1061,10 @@ serve(async (req: Request) => {
     // Clever cue claim transfer; a caller-rule transfer follows the AI
     // receptionist path, so it omits the cap (the Telnyx default applies) and
     // marks the leg caller_rule, which tells the edge to leave it up on a
-    // machine verdict so the caller can still leave a voicemail.
+    // machine verdict so the caller can still leave a voicemail. The cue leg
+    // carries kind "cue" plus the inbound A-leg id, so the hangup path can
+    // end the A-leg when the cue leg ends with no human answer instead of
+    // leaving the caller on dead air.
     const transferRes = await telnyxTransferCall(apiKey, callControlId, toDst, {
       ...(opts?.callerRule ? {} : { timeoutSecs: 20 }),
       answeringMachineDetection: "premium",
@@ -1069,7 +1072,9 @@ serve(async (req: Request) => {
         businessId,
         callerE164: fromE164Informational ?? "",
         recipientE164: toDst,
-        ...(opts?.callerRule ? { kind: "caller_rule" as const } : {})
+        ...(opts?.callerRule
+          ? { kind: "caller_rule" as const }
+          : { kind: "cue" as const, aLegCallControlId: callControlId })
       })
     });
     if (!transferRes.ok) {

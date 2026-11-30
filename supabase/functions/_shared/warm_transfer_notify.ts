@@ -28,22 +28,35 @@ export type WtClientState = {
   // bridge leg (voice-bridge transfer_to_owner) or a caller_rule leg
   // (caller-rule transfer from the inbound edge) records the failure but
   // leaves the leg up so the caller can leave a voicemail; every other leg
-  // is hung up. Omitted for ladder, ring_handoff, and Clever cue legs,
-  // which the edge builds without a kind.
-  kind?: "bridge" | "caller_rule";
+  // is hung up. A Clever cue claim transfer leg carries kind "cue": when it
+  // ends with no human answer, the hangup path ends the already-answered
+  // inbound A-leg too, so the caller is never left on dead air. Ladder and
+  // ring_handoff legs never carry a wt: client_state (they use handoff:).
+  kind?: "bridge" | "caller_rule" | "cue";
+  /**
+   * Inbound A-leg call_control_id, carried only on cue legs. The hangup
+   * path needs it to end the A-leg when the cue leg ends unanswered.
+   * Encoded only alongside a kind: a bare fifth segment would be
+   * ambiguous with the kind, so an A-leg id without a kind is not encoded.
+   */
+  aLegCallControlId?: string;
 };
 
 /**
  * Plain-text client_state we attach to a warm-transfer leg:
  * `wt:<businessId>:<callerE164>:<recipientE164>` (plus `:bridge` for a voice
- * bridge receptionist leg, `:caller_rule` for a caller-rule transfer leg).
+ * bridge receptionist leg, `:caller_rule` for a caller-rule transfer leg,
+ * `:cue:<aLegCallControlId>` for a Clever cue claim transfer leg).
  * Telnyx requires client_state to be base64; the transfer helpers
  * base64-encode it, so this returns plain text (mirrors
  * `encodeHandoffClientState`).
  */
 export function encodeWtClientState(state: WtClientState): string {
   const base = `${WT_CS_PREFIX}:${state.businessId}:${state.callerE164}:${state.recipientE164}`;
-  return state.kind ? `${base}:${state.kind}` : base;
+  const withKind = state.kind ? `${base}:${state.kind}` : base;
+  return state.aLegCallControlId && state.kind
+    ? `${withKind}:${state.aLegCallControlId}`
+    : withKind;
 }
 
 /**
@@ -63,17 +76,29 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
   }
   if (!text.startsWith(`${WT_CS_PREFIX}:`)) return null;
   // businessId is a uuid and both numbers are E.164, none contain ':', so a
-  // plain split yields 4 segments, or 5 when the leg carries a kind.
+  // plain split yields 4 segments, 5 when the leg carries a kind, or 6 when
+  // it also carries the A-leg id.
   const parts = text.split(":");
-  if (parts.length !== 4 && parts.length !== 5) return null;
+  if (parts.length !== 4 && parts.length !== 5 && parts.length !== 6) return null;
   const [, businessId, callerE164, recipientE164] = parts;
   if (!businessId || !recipientE164) return null;
-  if (parts.length === 5 && parts[4] !== "bridge" && parts[4] !== "caller_rule") return null;
+  if (parts.length === 4) return { businessId, callerE164, recipientE164 };
+  if (parts[4] !== "bridge" && parts[4] !== "caller_rule" && parts[4] !== "cue") return null;
+  if (parts.length === 5) {
+    return {
+      businessId,
+      callerE164,
+      recipientE164,
+      kind: parts[4] as "bridge" | "caller_rule" | "cue"
+    };
+  }
+  if (!parts[5]) return null;
   return {
     businessId,
     callerE164,
     recipientE164,
-    kind: parts.length === 5 ? (parts[4] as "bridge" | "caller_rule") : undefined
+    kind: parts[4] as "bridge" | "caller_rule" | "cue",
+    aLegCallControlId: parts[5]
   };
 }
 
@@ -151,6 +176,34 @@ export function shouldSendDelayedSuccess(machineMarked: boolean): boolean {
 /** The dedup key for a single-leg transfer, shared by its success/failure claims. */
 export function wtMachineDedupeKey(legCallControlId: string): string {
   return `${WT_CS_PREFIX}:${legCallControlId}`;
+}
+
+/**
+ * The dedup key for a wt: leg's machine-verdict marker row. It is a separate
+ * row from the SMS claim (wt:<leg>): the failure notice's claim is written
+ * only when SMS can send, and the send path deletes it on a send failure, so
+ * the marker is what the hangup reads when no claim exists. Same table, same
+ * unique-key claim pattern, a different key so the two can never collide.
+ */
+export function wtMachineMarkerKey(legCallControlId: string): string {
+  return `${WT_CS_PREFIX}-machine:${legCallControlId}`;
+}
+
+/**
+ * Which A-leg to end when a wt: leg hangs up, or null when no A-leg hangup
+ * applies: only a Clever cue leg that ended with no human answer ends its
+ * A-leg. A human-answered leg never does (the caller is talking to the
+ * person who picked up), and bridge / caller_rule legs never do (the
+ * receptionist legs stay up for voicemail). A cue leg whose client_state
+ * predates the A-leg id has nothing to hang up.
+ */
+export function cueALegHangupTarget(
+  wt: WtClientState,
+  recordOutcome: "answered" | "missed"
+): string | null {
+  if (wt.kind !== "cue") return null;
+  if (recordOutcome === "answered") return null;
+  return wt.aLegCallControlId ? wt.aLegCallControlId : null;
 }
 
 /**
