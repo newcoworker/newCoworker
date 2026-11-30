@@ -413,6 +413,54 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("undoes the ISO-timestamped row, not a row with no resolved_at", async () => {
+    // Bugbot thread PRRT_kwDOOKLE_c69w6YA: the undo-by-fact sort was
+    // String(b.resolved_at).localeCompare(String(a.resolved_at)), and
+    // String(null) is the word "null", which compares greater than any
+    // ISO timestamp, so a row with no resolved_at sorted first and was
+    // picked as the most recent. A null resolved_at sorts after every
+    // real timestamp instead.
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: "55555555-5555-4555-8555-555555555555",
+      edits: [],
+      message: "Undone."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
+        listResolvedConflicts: vi.fn(async () => [
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "resolved",
+            resolved_at: null
+          }),
+          openRow({
+            id: "55555555-5555-4555-8555-555555555555",
+            status: "resolved",
+            resolved_at: "2026-11-21T16:00:00Z"
+          })
+        ]) as never
+      }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledWith(
+      BIZ,
+      "55555555-5555-4555-8555-555555555555",
+      ACTOR,
+      undefined
+    );
+    expect(result.ok).toBe(true);
+  });
+
   it("finds nothing to undo when only an open row matches the fact", async () => {
     // McKG: an open row for the fact is a disagreement still waiting
     // for an answer, not a settlement to undo.
