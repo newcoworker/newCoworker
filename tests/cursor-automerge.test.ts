@@ -96,6 +96,10 @@ apply_jq() {
 
 if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
   printf '%s\\n' "$*" >> "$STUB_DIR/workflow-runs.txt"
+  if [ -f "$STUB_DIR/workflow-run-fail-codeql" ] && [ "\${3:-}" = "CodeQL" ]; then
+    echo "gh: HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -1059,6 +1063,64 @@ describe("cursor-automerge.sh", () => {
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
+  // A GITHUB_TOKEN squash-merge emits no push event, so CodeQL on main
+  // never starts on its own. The merger dispatches it after a merge it
+  // performed, at most once per merge, and a dispatch failure is logged,
+  // never fatal.
+  function codeqlDispatches(workflows: string): string[] {
+    return workflows.split("\n").filter((line) => line.includes("workflow run CodeQL"));
+  }
+
+  it("dispatches CodeQL on main exactly once after a direct squash-merge", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 100);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 100 /);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    const codeql = codeqlDispatches(res.workflows);
+    expect(codeql).toHaveLength(1);
+    expect(codeql[0]).toMatch(/--ref main/);
+  });
+
+  it("dispatches CodeQL on main once after an async merge", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 102);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.\n"
+    );
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/via asynchronous merge/);
+    const codeql = codeqlDispatches(res.workflows);
+    expect(codeql).toHaveLength(1);
+    expect(codeql[0]).toMatch(/--ref main/);
+  });
+
+  it("does not dispatch CodeQL when the merge was already done by another run", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 101);
+    writeFileSync(join(sb.dir, "merge-fail-until"), "1");
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/PR #101 is now MERGED/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    expect(codeqlDispatches(res.workflows)).toHaveLength(0);
+  });
+
+  it("logs a CodeQL dispatch failure and still exits 0", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 103);
+    writeFileSync(join(sb.dir, "workflow-run-fail-codeql"), "");
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 103 /);
+    expect(res.out).toMatch(/CodeQL dispatch on main failed/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
   it("does not retry a non-retryable merge error", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 25);
@@ -1761,6 +1823,16 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("MAIN_DEPLOY:");
     expect(src).toContain("github.event_name == 'workflow_dispatch'");
     expect(src).toContain(".parents[0].sha");
+  });
+
+  it("CodeQL on main accepts workflow_dispatch so a GITHUB_TOKEN merge can still scan", () => {
+    const src = readFileSync(join(__dirname, "..", ".github/workflows/codeql.yml"), "utf8");
+    expect(src).toContain("workflow_dispatch:");
+    // The other triggers stay as they are: push and pull_request run the
+    // scan on PRs, schedule is the weekly backstop.
+    expect(src).toContain("push:");
+    expect(src).toContain("pull_request:");
+    expect(src).toContain("schedule:");
   });
 
   it("main-failure-watch retries dispatched CI on main, not only push runs", () => {
