@@ -212,6 +212,7 @@ import {
   handoffTargetAvailable,
   loadRosterAvailability
 } from "../_shared/ai_flows/roster_availability.ts";
+import { resolveAssignedAgentCopy } from "../_shared/ai_flows/assigned_agent_copy.ts";
 import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
@@ -13332,6 +13333,20 @@ async function placeAiCallStep(
     return { kind: "fail", error: "place_ai_call: no notify number configured" };
   }
 
+  // Copy the summary to the contact's assigned agent when the step asks
+  // for it. Resolved from the callee's owner_employee_id against the
+  // availability already loaded above; a missing, unavailable, or
+  // already-primary agent means no copy, and the call still places.
+  let copyNotifyE164 = "";
+  if (action.copySummaryToAssignedAgent === true) {
+    copyNotifyE164 =
+      (await resolveAssignedAgentCopy(supabase, run.business_id, {
+        calleeE164: action.to,
+        notifyE164,
+        availability
+      })) ?? "";
+  }
+
   // The park ceiling is the LOST-WEBHOOK backstop only: a call that ends
   // normally resumes on hangup and a transferred one resumes the moment the
   // bridge connects. A step lowers it when something time-sensitive waits
@@ -13390,6 +13405,7 @@ async function placeAiCallStep(
       noAnswerSummaryNote: action.noAnswerSummaryNote,
       captureFields: action.captureFields,
       notifyE164,
+      copyNotifyE164,
       transfer,
       reach,
       flowRun: { runId: run.id, saveAs: action.saveAs, marker: action.marker, stepIndex: index }

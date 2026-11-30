@@ -1631,6 +1631,16 @@ const nonBranchStepMembers = [
      * Only the literal `true` is accepted: absence IS the off state.
      */
     notifyFirstReachTarget: z.literal(true).optional(),
+    /**
+     * Copy the post-call summary to the contact's assigned agent
+     * (contacts.owner_employee_id), when one is assigned, available, and
+     * not already the primary recipient. A COPY, not a fifth notify
+     * source: the exactly-one rule still counts only notifyE164 /
+     * notifyRef / notifyOwner / notifyFirstReachTarget, and the owner
+     * still always gets the summary. Only the literal `true` is accepted:
+     * absence IS the off state.
+     */
+    copySummaryToAssignedAgent: z.literal(true).optional(),
     transfer: z
       .object({
         // Exactly one of toE164 / toRef (validateDefinitionSemantics).

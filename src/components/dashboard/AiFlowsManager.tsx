@@ -6779,6 +6779,21 @@ function StepFields({
             Text the summary to whichever teammate rang first on this call
           </label>
         )}
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={Boolean(step.copySummaryToAssignedAgent)}
+            onChange={(ev) =>
+              patchStep(
+                index,
+                ev.target.checked
+                  ? { copySummaryToAssignedAgent: true }
+                  : { copySummaryToAssignedAgent: undefined }
+              )
+            }
+          />
+          Also text the call summary to the contact&apos;s assigned agent
+        </label>
         {!step.notifyOwner && !step.notifyFirstReachTarget && (
           <ContactRefPicker
             label="Text the summary to (E.164, e.g. +16025551234)"
