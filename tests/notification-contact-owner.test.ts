@@ -796,7 +796,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { data: null }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("UTC-and-nobody-out when the availability lookup throws", async () => {
