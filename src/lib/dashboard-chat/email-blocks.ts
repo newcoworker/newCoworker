@@ -15,6 +15,7 @@
  * the INLINE (platform-Gemini) turn path, which can call the send stack
  * directly. Parsing/normalization semantics MUST stay in lockstep with:
  *   - vps/chat-worker/email-tool.mjs (the worker-side twin)
+ *   - vps/chat-worker/email-shape.mjs (the worker-side shape check twin)
  *   - src/app/api/voice/tools/dashboard-email/route.ts (zod field caps)
  */
 

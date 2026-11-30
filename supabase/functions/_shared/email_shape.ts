@@ -13,7 +13,9 @@
  * string longer than 320 characters is not plausible as an address.
  *
  * Dependency-free on purpose: the root Vitest suite and the Deno edge
- * functions both import this file.
+ * functions both import this file. The chat-worker twin
+ * (vps/chat-worker/email-shape.mjs) must stay identical; the parity test
+ * in tests/email-shape.test.ts runs the same table through both.
  */
 
 const MAX_PLAUSIBLE_EMAIL_LENGTH = 320;
