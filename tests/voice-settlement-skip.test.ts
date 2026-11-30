@@ -250,7 +250,7 @@ describe("voice-settlement-sweep pages when it closes a stuck reservation", () =
 describe("telnyx-voice-call-end resumes wait_for_call on inbound AI hangup", () => {
   it("selects the session context and resumes when flow_run is present", () => {
     expect(callEndSrc).toContain(
-      'select("call_control_id, status, business_id, from_e164, context")'
+      'select("call_control_id, status, business_id, from_e164, context, current_step")'
     );
     expect(callEndSrc).toContain("priorStatus === \"ai_intake\" && sessEnd.context?.flow_run");
     expect(callEndSrc).toContain(

@@ -15,6 +15,19 @@ export type TelnyxTransferOptions = {
   fromE164?: string;
   /** Optional AMD / record flags; left empty for now, we don't want recording by default. */
   timeLimitSecs?: number;
+  /**
+   * Ring timeout (seconds) for the transfer target. Without it the target
+   * rings forever and a carrier voicemail pickup bridges the caller straight
+   * into the greeting. Lockstep with the Edge telnyxTransferCall option.
+   */
+  timeoutSecs?: number;
+  /**
+   * Answering-machine detection on the transfer's new leg. A target whose
+   * phone is off reaches carrier voicemail within a couple of seconds, which
+   * answers the leg; without a verdict the call-end handler reads the bridge
+   * as a human answer. "premium" is what the ladder uses.
+   */
+  answeringMachineDetection?: string;
   /** Optional spoken line before the transfer connects; Telnyx uses this as a whisper greeting. */
   audioUrl?: string;
   /**
@@ -46,6 +59,12 @@ export async function telnyxTransferCall(
   const body: Record<string, unknown> = { to: opts.toE164 };
   if (opts.fromE164) body.from = opts.fromE164;
   if (opts.timeLimitSecs && opts.timeLimitSecs > 0) body.time_limit_secs = opts.timeLimitSecs;
+  if (typeof opts.timeoutSecs === "number" && opts.timeoutSecs > 0) {
+    body.timeout_secs = Math.floor(opts.timeoutSecs);
+  }
+  if (opts.answeringMachineDetection) {
+    body.answering_machine_detection = opts.answeringMachineDetection;
+  }
   if (opts.audioUrl) body.audio_url = opts.audioUrl;
   if (opts.clientState) body.client_state = Buffer.from(opts.clientState, "utf8").toString("base64");
 
