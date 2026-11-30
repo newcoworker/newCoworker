@@ -31,6 +31,23 @@ describe("resolveRenderProbeUrl", () => {
     expect(resolveRenderProbeUrl(BIZ)).toBe(`https://render-${BIZ}.example.com/render`);
   });
 
+  it("returns the exact tenant URL for a UUID business id", () => {
+    expect(resolveRenderProbeUrl("11111111-2222-4333-8444-555555555555")).toBe(
+      "https://render-11111111-2222-4333-8444-555555555555.example.com/render"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-2222-4333-8444-555555555555\n"
+    ]) {
+      expect(resolveRenderProbeUrl(bad)).toBeNull();
+    }
+  });
+
   it("is null when the platform has no render template configured", () => {
     delete process.env.AIFLOW_RENDER_URL_TEMPLATE;
     expect(resolveRenderProbeUrl(BIZ)).toBeNull();
@@ -151,6 +168,15 @@ describe("probePageControls", () => {
     delete process.env.AIFLOW_RENDER_URL_TEMPLATE;
     const fetchImpl = vi.fn();
     const result = await probePageControls(BIZ, "https://example.com/", {
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+    expect(result).toEqual({ ok: false, error: "not_configured" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("reports not_configured for a non-UUID business id without calling the sidecar", async () => {
+    const fetchImpl = vi.fn();
+    const result = await probePageControls("evil.example/x#", "https://example.com/", {
       fetchImpl: fetchImpl as unknown as typeof fetch
     });
     expect(result).toEqual({ ok: false, error: "not_configured" });

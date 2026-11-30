@@ -36,6 +36,23 @@ describe("residencyDataBaseUrl", () => {
     expect(residencyDataBaseUrl(BIZ, {})).toBe(`https://data-${BIZ}.newcoworker.com`);
   });
 
+  it("returns the exact tenant URL for a UUID business id", () => {
+    expect(residencyDataBaseUrl("11111111-2222-4333-8444-555555555555", {})).toBe(
+      "https://data-11111111-2222-4333-8444-555555555555.newcoworker.com"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-2222-4333-8444-555555555555\n"
+    ]) {
+      expect(residencyDataBaseUrl(bad, {})).toBeNull();
+    }
+  });
+
   it("coerces blank env values like the tunnel provisioner does", () => {
     expect(
       residencyDataBaseUrl(BIZ, {

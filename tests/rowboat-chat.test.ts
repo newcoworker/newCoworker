@@ -37,7 +37,36 @@ describe("buildRowboatChatUrl", () => {
   it("uses ROWBOAT_CHAT_URL_TEMPLATE override and replaces every placeholder occurrence", () => {
     process.env.ROWBOAT_CHAT_URL_TEMPLATE =
       "https://rb.test/{businessId}/{projectId}/{businessId}";
-    expect(buildRowboatChatUrl("b1", "p1")).toBe("https://rb.test/b1/p1/b1");
+    expect(buildRowboatChatUrl(BIZ, PROJ)).toBe(`https://rb.test/${BIZ}/${PROJ}/${BIZ}`);
+  });
+
+  it("returns the exact tenant URL for a UUID business id", () => {
+    expect(buildRowboatChatUrl("11111111-2222-4333-8444-555555555555", PROJ)).toBe(
+      "https://11111111-2222-4333-8444-555555555555.newcoworker.com/api/v1/proj-42/chat"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-2222-4333-8444-555555555555\n"
+    ]) {
+      expect(buildRowboatChatUrl(bad, PROJ)).toBeNull();
+    }
+  });
+
+  it("returns null for an empty project id or one containing / ? # @ or whitespace", () => {
+    for (const bad of ["", "a/b", "a?b", "a#b", "a@b", "a b", "a\tb"]) {
+      expect(buildRowboatChatUrl(BIZ, bad)).toBeNull();
+    }
+  });
+
+  it("encodes a project id that needs it", () => {
+    expect(buildRowboatChatUrl(BIZ, "a+b")).toBe(
+      `https://${BIZ}.newcoworker.com/api/v1/a%2B/chat`
+    );
   });
 
   it("exports the known default template so tests can assert routing shape", () => {
@@ -237,6 +266,34 @@ describe("callRowboatChat", () => {
         messages: [{ role: "user", content: "x" }]
       })
     ).rejects.toThrow("rowboat_http_503");
+  });
+
+  it("throws rowboat_invalid_id for a non-UUID business id without fetching", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(
+      callRowboatChat({
+        businessId: "evil.example/x#",
+        projectId: PROJ,
+        bearer: "B",
+        messages: [{ role: "user", content: "x" }]
+      })
+    ).rejects.toThrow("rowboat_invalid_id");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("throws rowboat_invalid_id for a refused project id without fetching", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(
+      callRowboatChat({
+        businessId: BIZ,
+        projectId: "a/b",
+        bearer: "B",
+        messages: [{ role: "user", content: "x" }]
+      })
+    ).rejects.toThrow("rowboat_invalid_id");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("throws rowboat_invalid_json when the body is not JSON", async () => {
@@ -646,6 +703,19 @@ describe("callRowboatChatStream", () => {
     };
     expect(lastEv.conversationId).toBe("c1");
     expect(lastEv.state).toEqual({ x: 1 });
+  });
+
+  it("yields rowboat_invalid_id for a non-UUID business id without fetching", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const events = await collect({
+      businessId: "evil.example/x#",
+      projectId: PROJ,
+      bearer: "B",
+      messages: [{ role: "user", content: "hi" }]
+    });
+    expect(events).toEqual([{ type: "error", message: "rowboat_invalid_id" }]);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("includes conversationId + state in the request body when continuing a thread", async () => {
