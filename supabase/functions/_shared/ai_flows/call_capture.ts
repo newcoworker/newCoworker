@@ -13,6 +13,8 @@
  */
 
 /** The bridge writes a flat map of capture-field name to spoken value. */
+import { trimEdgeChars } from "../text_trim.ts";
+
 export type CapturedCall = Record<string, unknown>;
 
 /**
@@ -41,11 +43,10 @@ export const ALWAYS_PUBLISHED_CAPTURE_FIELDS = [
  * Returns "" for a name with nothing usable in it.
  */
 export function capturedVarSuffix(rawKey: string): string {
-  return rawKey
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+  return trimEdgeChars(
+    rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+    "_"
+  );
 }
 
 /**

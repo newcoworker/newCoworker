@@ -33,6 +33,7 @@ import {
   deriveWhatsAppRegistrationPin,
   exchangeEmbeddedSignupCode,
   fetchWhatsAppTemplateStatuses,
+  GRAPH_PATH_ID_PATTERN,
   registerWhatsAppPhoneNumber,
   registerWhatsAppTemplates,
   whatsappTemplateStateKey,
@@ -46,8 +47,8 @@ const businessIdSchema = z.string().uuid();
 const connectSchema = z.object({
   businessId: z.string().uuid(),
   code: z.string().min(1).max(2048),
-  wabaId: z.string().min(1).max(64),
-  phoneNumberId: z.string().min(1).max(64),
+  wabaId: z.string().min(1).max(64).regex(GRAPH_PATH_ID_PATTERN),
+  phoneNumberId: z.string().min(1).max(64).regex(GRAPH_PATH_ID_PATTERN),
   displayPhoneNumber: z.string().max(32).optional()
 });
 

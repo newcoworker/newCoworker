@@ -38,6 +38,7 @@ import { resendApiBase } from "../_shared/resend_api_base.ts";
 import { telnyxApiBase } from "../_shared/telnyx_sms_compliance.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { truncateAtWord } from "../_shared/text_truncate.ts";
+import { trimTrailingChars } from "../_shared/text_trim.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
 import {
@@ -530,9 +531,10 @@ serve(async (req: Request) => {
   // summary template below appends its own, which used to yield
   // "follow-up.. Reply from Messages". Trim trailing periods here (and on
   // aiflowReason, same interpolation shape).
-  const needsHumanReason = String(record.log_payload?.reason ?? "")
-    .trim()
-    .replace(/\.+$/, "");
+  const needsHumanReason = trimTrailingChars(
+    String(record.log_payload?.reason ?? "").trim(),
+    "."
+  );
   // Quote what the contact actually wrote (needs_human.ts always records the
   // preview): a label like "Clever Group Intro" alone tells the owner nothing
   // about WHO needs them when the contact is a shared vendor line or group
@@ -999,7 +1001,7 @@ serve(async (req: Request) => {
     // "dashboard.. Details:" (mirrors dispatch.ts). Built before the meter
     // so the counted units match the exact body sent.
     const alertLine =
-      phiFree?.smsBody ?? `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      phiFree?.smsBody ?? `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     const smsText = alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine;
     // Owner alerts are METERED against the tenant's monthly pool like all
     // traffic (Jul 14 2026 policy: nothing is exempt). Since the Nov 6 2026
@@ -1461,7 +1463,7 @@ serve(async (req: Request) => {
           to: targets.phone,
           text:
             phiFree?.smsBody ??
-            `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`,
+            `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`,
           audience: "owner"
         })
       });
@@ -1602,7 +1604,7 @@ serve(async (req: Request) => {
           businessId: record.business_id,
           text:
             phiFree?.smsBody ??
-            `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`,
+            `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`,
           // Same compact card buildSlackAlertBlocks renders on the Node
           // path, kept in lockstep so both pipelines look identical.
           blocks: [
@@ -2119,7 +2121,7 @@ serve(async (req: Request) => {
           title: "New Coworker",
           // The banner sits on a lock screen, so it takes the phiFree copy on
           // the same terms as every other leg here.
-          body: phiFree?.summary ?? summary.replace(/\.+$/, ""),
+          body: phiFree?.summary ?? trimTrailingChars(summary, "."),
           // No ctaPath in this pipeline, so send the two inputs and let the
           // bridge resolve the destination with notificationLink, the same
           // function the Node dispatcher and the dashboard's notification

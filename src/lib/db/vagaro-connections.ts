@@ -18,6 +18,7 @@ import {
   encryptIntegrationSecret
 } from "@/lib/integrations/secrets";
 import { clearedReauthFields, withReauthColumnDefaults } from "@/lib/connections/reauth-copy";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -170,7 +171,7 @@ export class VagaroConnectionValidationError extends Error {
 
 /** Mirrors the DB CHECK: https, host[:port], NO path/query/fragment. */
 export function validateVagaroApiBaseUrl(input: string): string {
-  const trimmed = input.trim().replace(/\/+$/, "");
+  const trimmed = trimTrailingChars(input.trim(), "/");
   if (!/^https:\/\/[a-zA-Z0-9.-]+(:[0-9]+)?$/.test(trimmed)) {
     throw new VagaroConnectionValidationError(
       "api_base_url_invalid",

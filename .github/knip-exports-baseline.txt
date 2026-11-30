@@ -1315,6 +1315,7 @@ src/lib/meta/client.ts :: WhatsAppStockTemplateName
 src/lib/meta/client.ts :: flattenLeadFields
 src/lib/meta/client.ts :: getTokenUserId
 src/lib/meta/client.ts :: getUserName
+src/lib/meta/client.ts :: graphPathId
 src/lib/meta/token-health.ts :: META_TOKEN_ALERT_EVENT
 src/lib/meta/webhook.ts :: CommentPlatform
 src/lib/meta/webhook.ts :: FACEBOOK_COMMENT_FLOW_SOURCE
@@ -1337,6 +1338,9 @@ src/lib/microsoft/oauth.ts :: MicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: buildMicrosoftAdminConsentUrl
 src/lib/microsoft/oauth.ts :: getMicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: microsoftOAuthConfigured
+src/lib/net/outbound-fetch.ts :: LookupAddress
+src/lib/net/outbound-fetch.ts :: buildPinnedAgent
+src/lib/net/outbound-fetch.ts :: createPinnedLookup
 src/lib/notes/core.ts :: NOTE_AUTHOR_LABEL_MAX
 src/lib/notes/db.ts :: CONTACT_NOTES_LIST_LIMIT
 src/lib/notifications/dispatch.ts :: DispatchChannelResult
@@ -1774,6 +1778,7 @@ src/lib/website-ingest.ts :: WEBSITE_INGEST_SITEMAP_MAX_BYTES
 src/lib/website-ingest.ts :: WEBSITE_INGEST_SITEMAP_MAX_CHILDREN
 src/lib/website-ingest.ts :: WebsiteIngestFailure
 src/lib/website-ingest.ts :: WebsiteIngestSuccess
+src/lib/website-ingest.ts :: assertSafeHostname
 src/lib/website-ingest.ts :: extractReadableText
 src/lib/website-ingest.ts :: extractSameOriginLinks
 src/lib/website-ingest.ts :: humanizeFetchError

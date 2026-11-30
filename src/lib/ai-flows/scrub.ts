@@ -15,6 +15,7 @@
  * coverage gate and both the refresh job and the duplicate route can share it.
  */
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 /** Placeholder a scrubbed literal phone becomes; refilled on duplicate. */
 export const OWNER_PHONE_PLACEHOLDER = "{{owner_phone}}";
@@ -350,9 +351,11 @@ export function hasUnresolvedPlaceholders(value: unknown): boolean {
  * original.
  */
 export function templateKeyFromName(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/\s*\(copy(?:\s*\d+)?\)\s*$/i, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  return trimEdgeChars(
+    name
+      .toLowerCase()
+      .replace(/\s*\(copy(?:\s*\d+)?\)\s*$/i, "")
+      .replace(/[^a-z0-9]+/g, "-"),
+    "-"
+  );
 }

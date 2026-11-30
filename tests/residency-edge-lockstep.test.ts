@@ -51,10 +51,21 @@ describe("edge residency mirror", () => {
   });
 
   it("uses the contract's own hostname builder shape", () => {
-    const biz = "biz-1";
+    const biz = "8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d";
     expect(edgeResidencyDataBaseUrl(biz)).toBe(
       `https://${dataApiHostname(biz, "newcoworker.com")}`
     );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d\n"
+    ]) {
+      expect(edgeResidencyDataBaseUrl(bad)).toBeNull();
+    }
   });
 
   it("declares no filter op the platform contract does not have", async () => {

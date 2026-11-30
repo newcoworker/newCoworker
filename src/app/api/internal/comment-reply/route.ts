@@ -21,6 +21,7 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import { getMetaConnection } from "@/lib/db/meta-connections";
 import {
   INSTAGRAM_COMMENT_MAX_LENGTH,
+  GRAPH_PATH_ID_PATTERN,
   MetaApiError,
   isMetaPermissionDenied,
   replyToFacebookComment,
@@ -35,7 +36,7 @@ export const dynamic = "force-dynamic";
 
 const bodySchema = z.object({
   businessId: z.string().uuid(),
-  commentId: z.string().min(1).max(200),
+  commentId: z.string().min(1).max(200).regex(GRAPH_PATH_ID_PATTERN),
   text: z.string().min(1).max(INSTAGRAM_COMMENT_MAX_LENGTH),
   mode: z.enum(["public", "private"]),
   // Older workers predate this field; Instagram was the only surface then.

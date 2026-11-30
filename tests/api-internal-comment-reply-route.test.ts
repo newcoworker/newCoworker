@@ -69,7 +69,7 @@ function metaError(metaCode?: number, status = 400): MetaApiError {
   return new MetaApiError("request_failed", "Meta said no", status, metaCode);
 }
 
-const body = { businessId: BIZ, commentId: "c-9", text: "Thanks!", mode: "public" };
+const body = { businessId: BIZ, commentId: "17841400000000000_12345678901234567", text: "Thanks!", mode: "public" };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -99,7 +99,7 @@ describe("POST /api/internal/comment-reply", () => {
     const res = await POST(req(body));
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ data: { ok: true, mode: "public", id: "reply-1" } });
-    expect(publicReply).toHaveBeenCalledWith("c-9", "page-tok", "Thanks!");
+    expect(publicReply).toHaveBeenCalledWith("17841400000000000_12345678901234567", "page-tok", "Thanks!");
     expect(privateReply).not.toHaveBeenCalled();
   });
 
@@ -108,7 +108,7 @@ describe("POST /api/internal/comment-reply", () => {
     // /{comment_id}/replies and Facebook's on /{comment_id}/comments.
     const res = await POST(req({ ...body, platform: "facebook" }));
     expect(await res.json()).toMatchObject({ data: { ok: true, id: "fb-reply-1" } });
-    expect(fbReply).toHaveBeenCalledWith("c-9", "page-tok", "Thanks!");
+    expect(fbReply).toHaveBeenCalledWith("17841400000000000_12345678901234567", "page-tok", "Thanks!");
     expect(publicReply).not.toHaveBeenCalled();
   });
 
@@ -123,13 +123,13 @@ describe("POST /api/internal/comment-reply", () => {
   it("uses the SAME private-reply call on both surfaces", async () => {
     // Private replies are the Messenger Send API on the Page node either way.
     await POST(req({ ...body, mode: "private", platform: "facebook" }));
-    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "c-9", "Thanks!");
+    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "17841400000000000_12345678901234567", "Thanks!");
   });
 
   it("routes a private reply through the PAGE node", async () => {
     const res = await POST(req({ ...body, mode: "private" }));
     expect(await res.json()).toMatchObject({ data: { ok: true, mode: "private", id: "m-1" } });
-    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "c-9", "Thanks!");
+    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "17841400000000000_12345678901234567", "Thanks!");
     expect(publicReply).not.toHaveBeenCalled();
   });
 

@@ -9,11 +9,10 @@
  * additions to a send, never the reason a requested email fails.
  */
 
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
+
 /** Max cc (and, separately, max bcc) recipients accepted on a single send. */
 export const MAX_CC_BCC_RECIPIENTS = 10;
-
-// Same strictness class as zod's z.string().email() and the chat-worker regex.
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * Normalize a raw cc/bcc value into a capped array of valid email addresses.
@@ -34,7 +33,7 @@ export function normalizeRecipients(
   const out: string[] = [];
   for (const entry of raw) {
     const addr = entry.trim().toLowerCase();
-    if (!addr || seen.has(addr) || !EMAIL_RE.test(addr)) continue;
+    if (!addr || seen.has(addr) || !isPlausibleEmail(addr)) continue;
     seen.add(addr);
     out.push(addr);
     if (out.length >= cap) break;

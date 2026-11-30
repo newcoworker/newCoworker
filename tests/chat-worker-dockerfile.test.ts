@@ -12,19 +12,41 @@ const WORKER_DIR = join(__dirname, "..", "vps", "chat-worker");
  * worker.mjs imports must appear in a Dockerfile COPY instruction.
  */
 describe("chat-worker Dockerfile", () => {
-  it("copies every local .mjs module imported by worker.mjs", () => {
-    const workerSrc = readFileSync(join(WORKER_DIR, "worker.mjs"), "utf8");
-    const dockerfile = readFileSync(join(WORKER_DIR, "Dockerfile"), "utf8");
+  const workerSrc = readFileSync(join(WORKER_DIR, "worker.mjs"), "utf8");
+  const dockerfile = readFileSync(join(WORKER_DIR, "Dockerfile"), "utf8");
+  const copied = new Set(
+    dockerfile
+      .split("\n")
+      .filter((line) => line.trimStart().startsWith("COPY"))
+      .flatMap((line) => line.split(/\s+/))
+      .filter((t) => t.endsWith(".mjs"))
+  );
 
+  it("copies every local .mjs module imported by worker.mjs", () => {
     const imported = [...workerSrc.matchAll(/from\s+"\.\/([\w-]+\.mjs)"/g)].map((m) => m[1]);
     expect(imported.length).toBeGreaterThan(0);
 
-    const copyLines = dockerfile
-      .split("\n")
-      .filter((line) => line.trimStart().startsWith("COPY"));
     for (const file of ["worker.mjs", ...imported]) {
-      const copied = copyLines.some((line) => line.includes(file));
-      expect(copied, `${file} missing from Dockerfile COPY`).toBe(true);
+      expect(copied.has(file), `${file} missing from Dockerfile COPY`).toBe(true);
     }
+  });
+
+  it("copies every local .mjs those modules import in turn", () => {
+    // One level deeper, because a helper module pulled in by email-tool.mjs
+    // (or any other copied sibling) would fail exactly the same way at
+    // container startup with ERR_MODULE_NOT_FOUND.
+    const missing: string[] = [];
+    for (const entry of [...copied]) {
+      let source: string;
+      try {
+        source = readFileSync(join(WORKER_DIR, entry), "utf8");
+      } catch {
+        continue; // a copied file that does not exist is a build failure, not a runtime one
+      }
+      for (const dep of [...source.matchAll(/from\s+"\.\/([\w-]+\.mjs)"/g)].map((m) => m[1])) {
+        if (!copied.has(dep)) missing.push(`${entry} -> ${dep}`);
+      }
+    }
+    expect(missing, `transitively imported but not copied: ${missing.join(", ")}`).toEqual([]);
   });
 });
