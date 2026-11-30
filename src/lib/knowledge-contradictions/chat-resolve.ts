@@ -107,6 +107,22 @@ export type ChatResolveResult =
     };
 
 /**
+ * Compare two resolved_at values newest-first, with a row that has no
+ * resolved_at sorting after every real timestamp. ISO timestamps
+ * compare lexicographically, so the later one wins; null never wins
+ * over a real timestamp, and two nulls tie.
+ */
+function compareResolvedAtDesc(
+  a: string | null,
+  b: string | null
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b.localeCompare(a);
+}
+
+/**
  * Resolve (or undo) one open conflict as the owner speaking in chat.
  *
  * `conflictId` names the conflict from the dashboard card; `fact` names
@@ -179,9 +195,11 @@ export async function resolveKnowledgeConflictFromChat(
       // Several resolved rows can share one fact (settled, re-detected,
       // settled again): the undo takes the most recently resolved one.
       // ISO timestamps sort lexicographically; a row with no resolved_at
-      // ("null") sorts after every real timestamp, so it is never picked
-      // as the most recent.
-      matches.sort((a, b) => String(b.resolved_at).localeCompare(String(a.resolved_at)));
+      // sorts after every real timestamp, so it is never picked as the
+      // most recent. (String(null) is the word "null", which compares
+      // greater than any ISO timestamp, so a plain string sort would
+      // put the null row first.)
+      matches.sort((a, b) => compareResolvedAtDesc(a.resolved_at, b.resolved_at));
     }
     if (matches.length === 0) {
       // Name the labels the model can retry with, so a miss is a
