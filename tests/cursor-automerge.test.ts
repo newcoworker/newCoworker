@@ -28,6 +28,8 @@ const DEV_WORKFLOW = join(__dirname, "..", ".cursor/rules/dev-workflow.mdc");
 const MERGE_POLICY = join(__dirname, "..", ".cursor/rules/pr-merge-policy.mdc");
 
 const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MERGE_SHA = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
+const AUTHOR_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com";
 const REPO = "owner/repo";
 
 const sandboxes: string[] = [];
@@ -51,6 +53,7 @@ interface PrView {
   isCrossRepository?: boolean;
   headRepository?: { nameWithOwner?: string };
   author?: { login?: string };
+  mergeCommit?: { oid?: string };
 }
 
 function makeSandbox(): Sandbox {
@@ -233,6 +236,27 @@ if [[ "\$endpoint" == *"/actions/runs/"* ]]; then
     apply_jq "\$(cat "$STUB_DIR/workflow-run.json")"
   else
     apply_jq '{"id":999,"run_attempt":1,"status":"completed"}'
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/actions/runs"* ]]; then
+  # List workflow runs (e.g. ?head_sha=...): the post-merge CI check polls
+  # this until a CI run for the merge commit appears.
+  if [ -f "$STUB_DIR/actions-runs.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/actions-runs.json")"
+  else
+    apply_jq '{"total_count":0,"workflow_runs":[]}'
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/branches/"* ]]; then
+  # Default-branch read for the post-merge main-SHA wait.
+  if [ -f "$STUB_DIR/branch.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/branch.json")"
+  else
+    apply_jq '{"name":"main","commit":{"sha":""}}'
   fi
   exit 0
 fi
@@ -462,7 +486,7 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb, { HEAD_BRANCH: "fix-something" });
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #11/);
-    expect(res.merges).toMatch(/pr merge 11 .*--squash.*--delete-branch/);
+    expect(res.merges).toMatch(/pr merge 11 .*--squash.*--delete-branch.*--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
@@ -484,7 +508,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #42/);
     expect(res.out).toMatch(/lupe SUCCESS/);
-    expect(res.merges).toMatch(/pr merge 42 .*--squash.*--delete-branch/);
+    expect(res.merges).toMatch(/pr merge 42 .*--squash.*--delete-branch.*--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     expect(res.workflows).toMatch(/--ref main/);
   });
@@ -619,7 +643,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/merge state is not computed yet/);
     expect(res.out).toMatch(/merge state computed: mergeStateStatus=CLEAN/);
     expect(res.out).toMatch(/Squash-merging PR #50/);
-    expect(res.merges).toMatch(/pr merge 50 .*--squash.*--delete-branch/);
+    expect(res.merges).toMatch(/pr merge 50 .*--squash.*--delete-branch.*--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
     expect(Number(views)).toBeGreaterThanOrEqual(3);
@@ -706,7 +730,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/lupe SUCCESS/);
     expect(res.out).not.toMatch(/fallback/);
-    expect(res.merges).toMatch(/pr merge 30 .*--squash/);
+    expect(res.merges).toMatch(/pr merge 30 .*--squash.*--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
@@ -919,6 +943,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toMatch(/pr merge 18 /);
     expect(res.merges).toMatch(/--squash/);
     expect(res.merges).toMatch(/--delete-branch/);
+    expect(res.merges).toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     expect(res.workflows).toMatch(/--ref main/);
   });
@@ -960,7 +985,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/lupe SUCCESS/);
     expect(res.out).not.toMatch(/fallback/);
     expect(res.out).not.toMatch(/Bugbot SUCCESS,/);
-    expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch/);
+    expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch.*--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
     expect(Number(views)).toBeGreaterThanOrEqual(2);
@@ -1169,6 +1194,149 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/Non-retryable merge error/);
     expect(res.merges).toBe("");
     expect(res.workflows).toBe("");
+  });
+
+  // Bot-authored squash merges: the squash commit must be authored by
+  // github-actions[bot], not the human PR author, or Vercel's private-repo
+  // author check blocks about one in five production deploys. gh pr merge
+  // --author-email maps to GraphQL mergePullRequest.authorEmail; if GitHub
+  // rejects it, the job fails loudly instead of silently falling back to
+  // a human-authored squash.
+  it("squash-merges with --author-email set to the github-actions[bot] address", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 110);
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(
+      /pr merge 110 .*--squash.*--delete-branch.*--author-email 41898282\+github-actions\[bot\]@users\.noreply\.github\.com/
+    );
+  });
+
+  it("fails the job with a clear message when GitHub rejects the bot author email", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 111);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "GraphQL: authorEmail must be a verified email address\n"
+    );
+    const res = run(sb);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/author email/);
+    expect(res.out).toMatch(/refusing to fall back/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toBe("");
+    expect(readFileSyncExists(join(sb.dir, "merge-attempts")).trim()).toBe("1");
+  });
+
+  // #2365 (Nov 30): the auto-merge run's `gh pr merge` returned
+  // "non-200 OK status code: 504 Gateway Timeout" AFTER GitHub had
+  // recorded the merge, so merge_with_retry called it non-retryable,
+  // returned 1, and never dispatched CI on main. A gateway error is
+  // retryable, and after every failed attempt the PR state is re-read:
+  // when the PR is MERGED, the merge counts as success.
+  it("treats a 504 Gateway Timeout as retryable and dispatches CI when the PR is already MERGED", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 112);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "non-200 OK status code: 504 Gateway Timeout\n"
+    );
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/now MERGED/);
+    expect(res.out).toMatch(/gateway error/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toMatch(/workflow run CI /);
+    expect(codeqlDispatches(res.workflows)).toHaveLength(1);
+  });
+
+  it("retries a 504 when the PR is still OPEN, then fails after exhausting attempts", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 113);
+    writeFileSync(
+      join(sb.dir, "merge-error.txt"),
+      "non-200 OK status code: 504 Gateway Timeout\n"
+    );
+    writeJson(sb, "pr-state-late.json", { state: "OPEN" });
+    const res = run(sb);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/Exhausted 5 merge attempts/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toBe("");
+    expect(readFileSyncExists(join(sb.dir, "merge-attempts")).trim()).toBe("5");
+  });
+
+  it("retries 502 and 503 gateway errors", () => {
+    for (const [pr, error] of [
+      [114, "non-200 OK status code: 502 Bad Gateway\n"],
+      [115, "non-200 OK status code: 503 Service Unavailable\n"]
+    ] as const) {
+      const sb = makeSandbox();
+      seedGreenPr(sb, pr);
+      writeFileSync(join(sb.dir, "merge-error.txt"), error);
+      writeJson(sb, "pr-state-late.json", { state: "OPEN" });
+      const res = run(sb);
+      expect(res.status, error).toBe(1);
+      expect(res.out, error).toMatch(/Exhausted 5 merge attempts/);
+      expect(res.merges, error).toBe("");
+      expect(res.workflows, error).toBe("");
+      expect(readFileSyncExists(join(sb.dir, "merge-attempts")).trim(), error).toBe("5");
+    }
+  });
+
+  it("re-reads PR state after a non-retryable 403 and dispatches CI when the PR is already MERGED", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 116);
+    writeFileSync(join(sb.dir, "merge-error.txt"), "HTTP 403: Resource not accessible by integration\n");
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/now MERGED/);
+    expect(res.merges).toBe("");
+    expect(res.workflows).toMatch(/workflow run CI /);
+    // Another run landed this merge, so CodeQL is not dispatched again.
+    expect(codeqlDispatches(res.workflows)).toHaveLength(0);
+  });
+
+  // After a successful merge, CI on main is dispatched only once the
+  // default branch is at the merge commit, and the job fails if no CI
+  // run appears for that SHA, so a missed production deploy is visible.
+  it("waits for main to reach the merge commit and verifies a CI run for it before finishing", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 117, { mergeCommit: { oid: MERGE_SHA } });
+    writeJson(sb, "branch.json", { name: "main", commit: { sha: MERGE_SHA } });
+    writeJson(sb, "actions-runs.json", {
+      total_count: 1,
+      workflow_runs: [{ id: 1, name: "CI", head_sha: MERGE_SHA, status: "completed", conclusion: "success" }]
+    });
+    const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0", CI_RUN_WAIT_SECONDS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 117 /);
+    expect(res.log).toMatch(/branches\/main/);
+    expect(res.log).toMatch(/actions\/runs\?head_sha=/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("fails the job when main never reaches the merge commit", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 118, { mergeCommit: { oid: MERGE_SHA } });
+    writeJson(sb, "branch.json", { name: "main", commit: { sha: "dddddddddddddddddddddddddddddddddddddddd" } });
+    const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0" });
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/not at the merge commit/);
+    expect(res.workflows).not.toMatch(/workflow run CI /);
+  });
+
+  it("fails the job when no CI run appears for the merge commit", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 119, { mergeCommit: { oid: MERGE_SHA } });
+    writeJson(sb, "branch.json", { name: "main", commit: { sha: MERGE_SHA } });
+    writeJson(sb, "actions-runs.json", { total_count: 0, workflow_runs: [] });
+    const res = run(sb, { CI_RUN_WAIT_SECONDS: "0" });
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/No CI run appeared/);
+    expect(res.workflows).toMatch(/workflow run CI /);
   });
 
   it("merges when an earlier lupe FAILURE is superseded by a later lupe SUCCESS on the same head", () => {
