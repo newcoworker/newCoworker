@@ -496,18 +496,25 @@ jobs:
           # masks the CLI exit code, and a blocked deployment (Vercel
           # "commit author doesn't have access") prints an error and no URL
           # while the step still reports success, so validate the URL.
-          npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" > /tmp/vercel-deploy-stdout.txt 2> /tmp/vercel-deploy-stderr.txt
+          # Capture the exit code with || RC=$? instead of letting bash -e
+          # abort the step: a failed deploy must still reach the summary,
+          # the stdout/stderr dump, and the URL validation below.
+          npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" > /tmp/vercel-deploy-stdout.txt 2> /tmp/vercel-deploy-stderr.txt || RC=$?
           URL=$(tail -1 /tmp/vercel-deploy-stdout.txt)
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "Deployed: $URL"
+          echo "Deployed: $URL (exit ${RC:-0})"
           case "$URL" in
             https://*)
+              # Only a validated https URL is ever posted as the preview
+              # URL: on the failure branch no url output is written, so the
+              # comment step is skipped instead of posting an error line.
+              echo "url=$URL" >> "$GITHUB_OUTPUT"
               echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
               echo "$URL" >> "$GITHUB_STEP_SUMMARY"
               ;;
             *)
               {
                 echo "### Vercel deployment failed"
+                echo "Deploy exit code: ${RC:-0}"
                 echo "The deploy produced no URL. CLI stdout:"
                 echo '```'
                 cat /tmp/vercel-deploy-stdout.txt
