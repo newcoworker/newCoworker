@@ -38,6 +38,13 @@ describe("isPlausibleEmail", () => {
     expect(isPlausibleEmail("a@.c.d")).toBe(true);
   });
 
+  it.each([
+    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0x00a0, 0x1680, 0x2000, 0x2003,
+    0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+  ])("rejects the JS whitespace code U+%04X anywhere in the address", (code) => {
+    expect(isPlausibleEmail(`a${String.fromCharCode(code)}@b.c`)).toBe(false);
+  });
+
   it("rejects an empty string", () => {
     expect(isPlausibleEmail("")).toBe(false);
   });
