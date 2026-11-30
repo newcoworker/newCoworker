@@ -873,7 +873,7 @@ function makeReplyDb(
   return { db: { from }, calls };
 }
 
-const REPLY_BIZ = "00000000-0000-0000-0000-000000000001";
+const REPLY_BIZ = "11111111-1111-4111-8111-111111111111";
 const REPLY_PHONE = "+16025550111";
 const REPLY_EMAIL = "sam@example.com";
 
@@ -931,7 +931,7 @@ function replyDb(
 // never the central table. A separate business id keeps the residency mode
 // cache (30s, per business) from handing this test the supabase mode an
 // earlier test cached for REPLY_BIZ.
-const REPLY_BIZ_VPS = "00000000-0000-0000-0000-000000000002";
+const REPLY_BIZ_VPS = "22222222-2222-4222-8222-222222222222";
 
 function vpsReplyDb() {
   return makeReplyDb({
