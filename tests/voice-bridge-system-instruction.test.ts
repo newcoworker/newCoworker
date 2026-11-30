@@ -61,8 +61,10 @@ describe("customer persona", () => {
     expect(text).toContain("Never pull a first name out of a business");
     // Grounded-actions honesty line (kept in sync with the SMS worker).
     expect(text).toContain("saying you did something does not do it");
-    // Business-local date awareness.
-    expect(text).toContain("Current date/time for this business:");
+    // Local date awareness (the zone may be the caller's, not the business's).
+    expect(text).toContain("Current date/time:");
+    expect(text).toContain("timezone: America/New_York");
+    expect(text).not.toContain("for this business");
   });
 
   describe("datetime line runs on the caller's resolved clock", () => {
