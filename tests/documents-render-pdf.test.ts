@@ -37,6 +37,23 @@ describe("resolveRenderPdfUrl", () => {
     expect(resolveRenderPdfUrl(BIZ)).toBe(`https://render-${BIZ}.example.com/pdf`);
   });
 
+  it("returns the exact tenant URL for a UUID business id", () => {
+    expect(resolveRenderPdfUrl("11111111-2222-4333-8444-555555555555")).toBe(
+      "https://render-11111111-2222-4333-8444-555555555555.example.com/pdf"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-2222-4333-8444-555555555555\n"
+    ]) {
+      expect(resolveRenderPdfUrl(bad)).toBeNull();
+    }
+  });
+
   it("handles static templates, trailing slashes, and no /render suffix", () => {
     process.env.AIFLOW_RENDER_URL_TEMPLATE = "http://127.0.0.1:8080/render/";
     expect(resolveRenderPdfUrl(BIZ)).toBe("http://127.0.0.1:8080/pdf");
@@ -57,6 +74,13 @@ describe("renderHtmlToPdf", () => {
     delete process.env.AIFLOW_RENDER_URL_TEMPLATE;
     const fetchImpl = fetchOk({});
     const result = await renderHtmlToPdf(BIZ, "<html></html>", { fetchImpl });
+    expect(result).toEqual({ ok: false, error: "not_configured" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns not_configured for a non-UUID business id without calling the sidecar", async () => {
+    const fetchImpl = fetchOk({});
+    const result = await renderHtmlToPdf("evil.example/x#", "<html></html>", { fetchImpl });
     expect(result).toEqual({ ok: false, error: "not_configured" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });

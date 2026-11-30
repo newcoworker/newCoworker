@@ -24,6 +24,7 @@ import {
   type DataApiUpdateRequest
 } from "@/lib/residency/contract";
 import { getActiveGatewayTokenForBusiness } from "@/lib/db/vps-gateway-tokens";
+import { tenantHostLabel } from "@/lib/tenant-host";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -44,15 +45,25 @@ export class DataApiTransportError extends Error {
 }
 
 /**
- * Resolve the tenant's data-API base URL. Mirrors the voice/render hostname
- * conventions: `https://data-<businessId>.<suffix>` where the suffix is
+ * Resolve the tenant's data-API base URL, or null when the business id is
+ * not a UUID. Mirrors the voice/render hostname conventions:
+ * `https://data-<businessId>.<suffix>` where the suffix is
  * CLOUDFLARE_TUNNEL_HOSTNAME_SUFFIX (blank-coerced) falling back to
  * CLOUDFLARE_TUNNEL_ZONE, falling back to newcoworker.com.
+ *
+ * tenantHostLabel is the request-forgery barrier: a non-UUID value never
+ * reaches the hostname, and callers take their error path instead.
  */
 export function residencyDataBaseUrl(
   businessId: string,
   env: Record<string, string | undefined> = process.env
-): string {
+): string | null {
+  let label: string;
+  try {
+    label = tenantHostLabel(businessId);
+  } catch {
+    return null;
+  }
   const blank = (v: string | undefined): string | undefined => {
     if (typeof v !== "string") return undefined;
     const t = v.trim();
@@ -62,7 +73,7 @@ export function residencyDataBaseUrl(
     blank(env.CLOUDFLARE_TUNNEL_HOSTNAME_SUFFIX) ??
     blank(env.CLOUDFLARE_TUNNEL_ZONE) ??
     "newcoworker.com";
-  return `https://${dataApiHostname(businessId, suffix)}`;
+  return `https://${dataApiHostname(label, suffix)}`;
 }
 
 export class DataApiClient {
@@ -104,6 +115,11 @@ export class DataApiClient {
       | DataApiDeleteRequest
   ): Promise<DataApiResponse<Row>> {
     const base = this.baseUrl ?? residencyDataBaseUrl(this.businessId);
+    if (!base) {
+      throw new DataApiTransportError(
+        `data-api ${path} for ${this.businessId} has no data URL: business id is not a UUID`
+      );
+    }
     const bearer = await this.bearer();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -162,6 +178,11 @@ export class DataApiClient {
   /** GET /v1/health, unauthenticated; ok:false means datastore unreachable. */
   async health(): Promise<DataApiHealthResponse> {
     const base = this.baseUrl ?? residencyDataBaseUrl(this.businessId);
+    if (!base) {
+      throw new DataApiTransportError(
+        `data-api health for ${this.businessId} has no data URL: business id is not a UUID`
+      );
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {

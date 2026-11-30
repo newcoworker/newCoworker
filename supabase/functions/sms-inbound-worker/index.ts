@@ -38,6 +38,7 @@ import {
   resolveRowboatBearerForBusiness,
   sharedEnvRowboatBearer
 } from "../_shared/gateway_token.ts";
+import { rowboatProjectLabel, tenantHostLabel } from "../_shared/tenant_host.ts";
 import { buildCustomerPreambleForEdge, type EdgeCustomerMemoryRow } from "../_shared/customer_memory_preamble.ts";
 import {
   REASONING_PROMPT_INSTRUCTION,
@@ -2444,7 +2445,17 @@ serve(async (req: Request) => {
       rawProjectId && String(rawProjectId).length > 0 ? String(rawProjectId) : defaultProjectId;
     const bearer = await bearerFor(job.business_id);
 
-    if (!projectId || !bearer) {
+    let rowboatLabel: string | null = null;
+    let rowboatProject: string | null = null;
+    try {
+      rowboatLabel = tenantHostLabel(job.business_id);
+      rowboatProject = rowboatProjectLabel(projectId);
+    } catch {
+      // An id that cannot go in a URL is the same as Rowboat not configured:
+      // the job dead-letters below.
+    }
+
+    if (!projectId || !bearer || !rowboatLabel || !rowboatProject) {
       await supabase.rpc("complete_sms_inbound_job", {
         p_job_id: job.id,
         p_status: "dead_letter",
@@ -2466,8 +2477,8 @@ serve(async (req: Request) => {
     }
 
     const chatUrl = template
-      .replace(/\{businessId\}/g, job.business_id)
-      .replace(/\{projectId\}/g, projectId);
+      .replace(/\{businessId\}/g, rowboatLabel)
+      .replace(/\{projectId\}/g, rowboatProject);
 
     const { data: threadRow } = await supabase
       .from("sms_rowboat_threads")
