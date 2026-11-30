@@ -20,6 +20,7 @@ import {
 import { fetchIcsFeed, type FeedLookup } from "@/lib/setmore/feed";
 import { parseIcs } from "@/lib/setmore/ics";
 import { logger } from "@/lib/logger";
+import type { Dispatcher } from "undici";
 
 const SETMORE_ICAL_POLL_MS = 15 * 60 * 1000;
 
@@ -42,14 +43,15 @@ async function zoneFor(businessId: string): Promise<string> {
 
 export async function refreshSetmoreFeed(
   row: Pick<SetmoreSettingsRow, "business_id" | "ical_feed_url" | "ical_etag">,
-  opts: { fetchImpl?: FetchImpl; lookup?: FeedLookup } = {}
+  opts: { fetchImpl?: FetchImpl; lookup?: FeedLookup; dispatcher?: Dispatcher } = {}
 ): Promise<FeedRefreshResult> {
   const url = row.ical_feed_url?.trim() ?? "";
   if (!url) return { kind: "error", detail: "no calendar feed" };
   const fetched = await fetchIcsFeed(url, {
     etag: row.ical_etag,
     fetchImpl: opts.fetchImpl,
-    lookup: opts.lookup
+    lookup: opts.lookup,
+    dispatcher: opts.dispatcher
   });
   if (fetched.kind === "error") return fetched;
   if (fetched.kind === "not_modified") {
@@ -86,7 +88,7 @@ export async function refreshSetmoreFeed(
 
 export async function refreshDueSetmoreFeeds(
   now = new Date(),
-  opts: { fetchImpl?: FetchImpl; lookup?: FeedLookup } = {}
+  opts: { fetchImpl?: FetchImpl; lookup?: FeedLookup; dispatcher?: Dispatcher } = {}
 ): Promise<{ checked: number; refreshed: number; errors: string[] }> {
   const due = await listSetmoreFeedsDue(new Date(now.getTime() - SETMORE_ICAL_POLL_MS));
   let refreshed = 0;

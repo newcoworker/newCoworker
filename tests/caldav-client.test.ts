@@ -1,8 +1,86 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() }
 }));
+
+import type { Dispatcher } from "undici";
+import type { DnsLookupFn } from "@/lib/net/outbound-fetch";
+
+type CaldavLookupAnswer = { address: string; family: number };
+
+/** Stateful fake DNS for the guardedFetch path: one answer list per call. */
+function makeCaldavLookup(answers: CaldavLookupAnswer[][]): DnsLookupFn {
+  let calls = 0;
+  return async (_hostname: string, _options: { all: true }) => {
+    const answer = answers[Math.min(calls, answers.length - 1)];
+    calls += 1;
+    return answer.map((a) => ({ ...a }));
+  };
+}
+
+type CannedCaldavResponse = {
+  status: number;
+  headers?: Record<string, string>;
+  body?: string;
+};
+
+/**
+ * Minimal fake undici dispatcher for the guardedFetch path. Drives the
+ * dispatch handler the same way the real agent would (request start,
+ * response start, data, end) so guardedFetch sees a faithful hop.
+ */
+function makeCaldavDispatcher(canned: CannedCaldavResponse[]) {
+  const requests: Array<{
+    origin: string;
+    path: string;
+    method: string;
+    headers: Headers;
+  }> = [];
+  let calls = 0;
+  const dispatcher = {
+    dispatch(
+      options: Dispatcher.DispatchOptions,
+      handler: Dispatcher.DispatchHandler
+    ): boolean {
+      requests.push({
+        origin: String(options.origin ?? ""),
+        path: options.path,
+        method: options.method,
+        headers: new Headers((options.headers ?? {}) as HeadersInit)
+      });
+      const response = canned[Math.min(calls, canned.length - 1)];
+      calls += 1;
+      const controller = { abort: (_reason?: unknown) => undefined };
+      handler.onRequestStart?.(
+        controller as unknown as Dispatcher.DispatchController,
+        null
+      );
+      handler.onResponseStart?.(
+        controller as unknown as Dispatcher.DispatchController,
+        response.status,
+        response.headers ?? {},
+        "OK"
+      );
+      if (response.body !== undefined) {
+        handler.onResponseData?.(
+          controller as unknown as Dispatcher.DispatchController,
+          Buffer.from(response.body)
+        );
+      }
+      handler.onResponseEnd?.(
+        controller as unknown as Dispatcher.DispatchController,
+        {}
+      );
+      return true;
+    }
+  };
+  return {
+    dispatcher: dispatcher as unknown as Dispatcher,
+    requests,
+    calls: () => calls
+  };
+}
 
 import {
   CALDAV_MAX_REDIRECTS,
@@ -134,6 +212,18 @@ describe("caldavRequest", () => {
     expect(calls).toHaveLength(CALDAV_MAX_REDIRECTS + 1);
   });
 
+  it("maps a too_many_redirects throw to request_failed", async () => {
+    // The default guardedFetch path never throws this (manualRedirects
+    // hands the 3xx back and the loop above enforces the budget), but
+    // the mapping stays as a guard for any transport that does.
+    const impl = vi.fn(async () => {
+      throw new Error("too_many_redirects");
+    }) as unknown as typeof fetch;
+    await expect(
+      caldavRequest(CREDS, { url: "https://caldav.icloud.com/", method: "GET" }, { fetchImpl: impl })
+    ).rejects.toMatchObject({ code: "request_failed" });
+  });
+
   it("maps 401/403 to auth_failed", async () => {
     for (const status of [401, 403]) {
       const { impl } = fetchSequence([response(status)]);
@@ -143,15 +233,23 @@ describe("caldavRequest", () => {
     }
   });
 
-  it("falls back to global fetch when no fetchImpl is injected", async () => {
-    const { impl } = fetchSequence([response(200, "global")]);
-    vi.stubGlobal("fetch", impl);
+  it("does not fall back to global fetch when no fetchImpl is injected", async () => {
+    // The default transport is guardedFetch, not the global fetch, so a
+    // stubbed global fetch is never called even when no fetchImpl is given.
+    const { dispatcher } = makeCaldavDispatcher([{ status: 200, body: "global" }]);
+    const globalFetch = vi.fn(async () => new Response("global", { status: 200 }));
+    vi.stubGlobal("fetch", globalFetch);
     try {
-      const res = await caldavRequest(CREDS, {
-        url: "https://caldav.icloud.com/",
-        method: "GET"
-      });
+      const res = await caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "GET" },
+        {
+          lookup: makeCaldavLookup([[{ address: "93.184.216.34", family: 4 }]]),
+          dispatcher
+        }
+      );
       expect(res).toEqual({ status: 200, body: "global" });
+      expect(globalFetch).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -198,6 +296,15 @@ describe("caldavRequest", () => {
     }) as unknown as typeof fetch;
     await expect(
       caldavRequest(CREDS, { url: "https://caldav.icloud.com/", method: "GET" }, { fetchImpl: down })
+    ).rejects.toMatchObject({ code: "upstream_unreachable" });
+  });
+
+  it("maps a non-Error rejection to upstream_unreachable", async () => {
+    const impl = vi.fn(async () => {
+      throw "kaboom";
+    }) as unknown as typeof fetch;
+    await expect(
+      caldavRequest(CREDS, { url: "https://caldav.icloud.com/", method: "GET" }, { fetchImpl: impl })
     ).rejects.toMatchObject({ code: "upstream_unreachable" });
   });
 });
@@ -844,5 +951,161 @@ describe("verifyCaldavConnection", () => {
       ok: false,
       reason: "request_failed"
     });
+  });
+});
+
+describe("guardedFetch adoption (caldavRequest default fetch)", () => {
+  const CALDAV_PUBLIC = [{ address: "93.184.216.34", family: 4 }];
+  const CALDAV_PRIVATE = [{ address: "10.0.0.5", family: 4 }];
+  const ORIGINAL_FETCH = globalThis.fetch;
+
+  // The old code path falls back to the global fetch when no fetchImpl
+  // is injected. Stub it to a harmless 207 so the fail-first run never
+  // touches the real network; the guardedFetch path ignores it.
+  beforeEach(() => {
+    globalThis.fetch = vi.fn(
+      async () => new Response("<xml/>", { status: 207 })
+    ) as never;
+  });
+  afterEach(() => {
+    globalThis.fetch = ORIGINAL_FETCH;
+  });
+
+  it("refuses a public-looking host that resolves to 10.0.0.5", async () => {
+    const { dispatcher, calls } = makeCaldavDispatcher([{ status: 207, body: "<xml/>" }]);
+    await expect(
+      caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+        { lookup: makeCaldavLookup([CALDAV_PRIVATE]), dispatcher }
+      )
+    ).rejects.toMatchObject({ code: "blocked_url" });
+    expect(calls()).toBe(0);
+  });
+
+  it("refuses a redirect to http://169.254.169.254/", async () => {
+    const { dispatcher, calls } = makeCaldavDispatcher([
+      { status: 302, headers: { location: "http://169.254.169.254/steal" } }
+    ]);
+    await expect(
+      caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "GET" },
+        { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+      )
+    ).rejects.toMatchObject({ code: "blocked_url" });
+    expect(calls()).toBe(1);
+  });
+
+  it("refuses a redirect to a host that resolves private on the second lookup", async () => {
+    const { dispatcher, calls } = makeCaldavDispatcher([
+      { status: 302, headers: { location: "https://evil.example.com/dav" } }
+    ]);
+    await expect(
+      caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "GET" },
+        {
+          lookup: makeCaldavLookup([CALDAV_PUBLIC, CALDAV_PRIVATE]),
+          dispatcher
+        }
+      )
+    ).rejects.toMatchObject({ code: "blocked_url" });
+    expect(calls()).toBe(1);
+  });
+
+  it("maps a guardedFetch redirect loop to request_failed", async () => {
+    const { dispatcher, calls } = makeCaldavDispatcher([
+      { status: 302, headers: { location: "https://caldav.icloud.com/loop" } }
+    ]);
+    await expect(
+      caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "GET" },
+        { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+      )
+    ).rejects.toMatchObject({ code: "request_failed" });
+    expect(calls()).toBe(CALDAV_MAX_REDIRECTS + 1);
+  });
+
+  it("maps a guardedFetch timeout to upstream_timeout", async () => {
+    const throwingDispatcher = {
+      dispatch() {
+        throw new DOMException("guardedFetch timed out", "TimeoutError");
+      }
+    } as unknown as Dispatcher;
+    await expect(
+      caldavRequest(
+        CREDS,
+        { url: "https://caldav.icloud.com/", method: "GET" },
+        { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher: throwingDispatcher }
+      )
+    ).rejects.toMatchObject({ code: "upstream_timeout" });
+  });
+
+  it("sends basic auth through guardedFetch when the host stays public", async () => {
+    const { dispatcher, requests } = makeCaldavDispatcher([{ status: 207, body: "<xml/>" }]);
+    const res = await caldavRequest(
+      CREDS,
+      { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+      { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+    );
+    expect(res).toEqual({ status: 207, body: "<xml/>" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].origin).toBe("https://caldav.icloud.com");
+    expect(requests[0].path).toBe("/");
+    expect(requests[0].headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
+    );
+  });
+
+  it("keeps Basic auth across a cross-origin CalDAV redirect (iCloud pNN hop)", async () => {
+    // iCloud bounces principals from caldav.icloud.com onto a
+    // pNN-caldav.icloud.com partition host. That hop is cross-origin, so
+    // a transport that follows redirects itself would strip
+    // Authorization and the partition request would fail auth_failed.
+    // The default path must hand the 302 back to caldavRequest, whose
+    // outer loop rebuilds Basic auth for every hop.
+    const { dispatcher, requests } = makeCaldavDispatcher([
+      {
+        status: 302,
+        headers: { location: "https://p01-caldav.icloud.com/principals/user/" }
+      },
+      { status: 207, body: "<xml/>" }
+    ]);
+    const res = await caldavRequest(
+      CREDS,
+      { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+      { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+    );
+    expect(res).toEqual({ status: 207, body: "<xml/>" });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].origin).toBe("https://p01-caldav.icloud.com");
+    expect(requests[1].path).toBe("/principals/user/");
+    expect(requests[1].headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
+    );
+  });
+
+  it("keeps Basic auth across a same-origin CalDAV redirect", async () => {
+    const { dispatcher, requests } = makeCaldavDispatcher([
+      {
+        status: 302,
+        headers: { location: "https://caldav.icloud.com/principals/user/" }
+      },
+      { status: 207, body: "<xml/>" }
+    ]);
+    const res = await caldavRequest(
+      CREDS,
+      { url: "https://caldav.icloud.com/", method: "PROPFIND" },
+      { lookup: makeCaldavLookup([CALDAV_PUBLIC]), dispatcher }
+    );
+    expect(res).toEqual({ status: 207, body: "<xml/>" });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].origin).toBe("https://caldav.icloud.com");
+    expect(requests[1].path).toBe("/principals/user/");
+    expect(requests[1].headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from("owner@icloud.com:app-pass").toString("base64")}`
+    );
   });
 });

@@ -54,7 +54,7 @@ import {
   parseBaseUrl,
   type CustomIntegrationRow
 } from "@/lib/db/custom-integrations";
-import { assertSafeHostname } from "@/lib/website-ingest";
+import { guardedFetch } from "@/lib/net/outbound-fetch";
 
 /** Hard cap on the response body we forward back to the agent. 100 KB
  * is enough for a single CRM record / list page; anything bigger is
@@ -308,21 +308,17 @@ export async function POST(request: Request) {
 
   // SSRF defense: a public-looking hostname can resolve to a private IP
   // (DNS rebinding, accidental misconfig, attacker-controlled CNAMEs).
-  // `isPrivateOrLoopbackHost` only inspects the literal hostname, so we
-  // additionally resolve the name and reject if any returned address is
-  // private/loopback. Note: this still has a TOCTOU window with the
-  // subsequent `fetch()` resolving the name a second time; pinning the
-  // IP would close it but break TLS SNI for vhosted upstreams. The
-  // DNS pre-check is the same defense `website-ingest` uses for owner-
-  // submitted URLs, and it stops the high-impact bypasses.
-  try {
-    await assertSafeHostname(outUrl.hostname);
-  } catch (err) {
-    const code = err instanceof Error ? err.message : "private_address";
-    /* c8 ignore next -- defensive: assertSafeHostname only throws those two codes */
-    const detail = code === "dns_failure" ? "upstream_unreachable" : "private_host_blocked";
-    return voiceToolResponse({ ok: false, detail }, code === "dns_failure" ? 502 : 200);
-  }
+  // `isPrivateOrLoopbackHost` only inspects the literal hostname, so the
+  // outbound call goes through `guardedFetch`, which resolves the name
+  // once, refuses any private answer, and pins the connection to the
+  // vetted address. That closes the TOCTOU window a separate pre-check
+  // and a second resolve would leave open.
+  //
+  // `guardedFetch` follows redirects (up to 5 hops) and re-validates
+  // every hop the same way, so a redirect to a private or non-https
+  // URL is refused before connecting. The old `redirect: "manual"`
+  // behavior (returning 3xx to the agent) is gone by design; the agent
+  // now sees the final response or a refusal detail.
 
   // Merge agent's `query` first; auth-scheme query wins via `set` below.
   if (parsed.query) {
@@ -349,8 +345,7 @@ export async function POST(request: Request) {
 
   const init: RequestInit = {
     method: parsed.method,
-    headers: outHeaders,
-    redirect: "manual"
+    headers: outHeaders
   };
   if (hasBody) {
     init.body =
@@ -366,21 +361,42 @@ export async function POST(request: Request) {
 
   let upstream: Response;
   try {
-    upstream = await fetch(outUrl.toString(), { ...init, signal: ac.signal });
+    upstream = await guardedFetch(
+      outUrl.toString(),
+      {
+        method: init.method,
+        headers: init.headers,
+        body: init.body as string | undefined,
+        signal: ac.signal
+      },
+      { timeoutMs: REQUEST_TIMEOUT_MS }
+    );
   } catch (err) {
     clearTimeout(timeout);
-    const aborted = (err as Error)?.name === "AbortError";
+    const errName = (err as Error)?.name;
+    const errMessage = err instanceof Error ? err.message : String(err);
+    const aborted = errName === "AbortError" || errName === "TimeoutError";
+    // guardedFetch refuses a private address before connecting; keep the
+    // same 200 + private_host_blocked shape the old pre-check returned.
+    const isPrivate = errMessage === "private_address";
+    const detail = isPrivate
+      ? "private_host_blocked"
+      : errMessage === "body_too_large"
+        ? "upstream_body_failed"
+        : aborted
+          ? "upstream_timeout"
+          : "upstream_unreachable";
     logger.warn("custom-integration call: upstream failed", {
       businessId,
       label: parsed.label,
       host: outUrl.hostname,
       method: parsed.method,
       aborted,
-      errorMessage: err instanceof Error ? err.message : String(err)
+      errorMessage: errMessage
     });
     return voiceToolResponse(
-      { ok: false, detail: aborted ? "upstream_timeout" : "upstream_unreachable" },
-      502
+      { ok: false, detail },
+      isPrivate ? 200 : 502
     );
   }
 
