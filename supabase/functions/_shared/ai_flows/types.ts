@@ -1636,6 +1636,13 @@ export type FlowStep =
       notifyOwner?: true;
       /** Summary goes to the resolved FIRST reach-ladder target of this call. */
       notifyFirstReachTarget?: true;
+      /**
+       * Copy the post-call summary to the contact's assigned agent
+       * (contacts.owner_employee_id). A copy, not a fifth notify source:
+       * the exactly-one rule ignores it, and the owner still always gets
+       * the summary. The worker resolves the number at plan time.
+       */
+      copySummaryToAssignedAgent?: true;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
@@ -1652,6 +1659,16 @@ export type FlowStep =
         preSmsTemplate?: string;
         /** Round-robin the first N refs by last_reach_first_at (see schema). */
         rotateFirst?: number;
+        /**
+         * Ring the dialed contact's assigned agent first: at dial time the
+         * worker rings the assigned agent first; if they are already in
+         * refs they move to the front (dropping the later copy), otherwise
+         * the worker prepends the contact's owning employee
+         * (contacts.owner_employee_id, ACTIVE roster row with a phone) to
+         * the ladder. Absence IS the off state; a contact with no assigned agent
+         * leaves the ladder unchanged.
+         */
+        reachAssignedAgentFirst?: true;
       };
       /** Optional lead fields the AI captures during the call. */
       captureFields?: string[];

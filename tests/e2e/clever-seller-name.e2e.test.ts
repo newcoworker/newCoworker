@@ -132,6 +132,9 @@ describe("Clever second intro template: Donna 2026-07-31", () => {
   it(
     "the self-name retry hint yields the seller on the new template",
     async () => {
+      // The hint must name the opening greeting. On this template the last
+      // line addresses Amy, and the old "only if the text clearly shows"
+      // hedge came back "" (the worker then keeps the first answer, "Amy").
       const [hinted] = withSelfNameRetryHint(
         [ORIGINAL_FIELD],
         ["seller_first_name"],

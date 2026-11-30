@@ -971,26 +971,59 @@ async function sendIntakeLeadSms(params: {
     }
 
     let transcript = "";
+    let callerTurns: number | undefined;
+    let callDurationSec: number | undefined;
     try {
       const { data: t } = await supabase
         .from("voice_call_transcripts")
-        .select("id")
+        .select("id, started_at, ended_at")
         .eq("call_control_id", callControlId)
         .maybeSingle();
-      const transcriptId = (t as { id?: string } | null)?.id;
+      const transcriptRow = t as {
+        id?: string;
+        started_at?: string | null;
+        ended_at?: string | null;
+      } | null;
+      const transcriptId = transcriptRow?.id;
+      // The call duration is the transcript row's own span. finalizeTranscript
+      // stamps ended_at during geminiTeardown, which the close handler awaits
+      // before this read, so a missing end means the finalize never landed
+      // and the duration is honestly unknown: leave it unset and the live
+      // Outcome line stays off rather than guessing a number.
+      if (transcriptRow?.started_at && transcriptRow?.ended_at) {
+        const durationMs =
+          new Date(transcriptRow.ended_at).getTime() -
+          new Date(transcriptRow.started_at).getTime();
+        if (Number.isFinite(durationMs) && durationMs >= 0) {
+          callDurationSec = Math.round(durationMs / 1000);
+        }
+      }
       if (transcriptId) {
-        const { data: turns } = await supabase
+        const { data: turns, error: turnsError } = await supabase
           .from("voice_call_transcript_turns")
           .select("role, content, turn_index")
           .eq("transcript_id", transcriptId)
           .order("turn_index", { ascending: true });
-        transcript = (turns ?? [])
-          .map((r) => {
-            const row = r as { role?: string; content?: string };
-            const who = row.role === "assistant" ? "AI" : "Client";
-            return `${who}: ${row.content ?? ""}`;
-          })
-          .join("\n");
+        if (turnsError) {
+          // A failed turns read must not guess at zero caller turns: that
+          // would render a silent "answered, nobody spoke" Outcome line on
+          // a call where the turns simply could not be read. Leave
+          // callerTurns undefined so the live Outcome line stays off.
+          console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);
+        } else {
+          // Caller turns are the same rows the transcript renders as "Client":
+          // every turn that is not the assistant.
+          callerTurns = (turns ?? []).filter(
+            (r) => (r as { role?: string }).role !== "assistant"
+          ).length;
+          transcript = (turns ?? [])
+            .map((r) => {
+              const row = r as { role?: string; content?: string };
+              const who = row.role === "assistant" ? "AI" : "Client";
+              return `${who}: ${row.content ?? ""}`;
+            })
+            .join("\n");
+        }
       }
     } catch (err) {
       console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
@@ -1009,6 +1042,8 @@ async function sendIntakeLeadSms(params: {
       flowContextNote: params.flowContextNote,
       voicemail: params.voicemail,
       noAnswerSummaryNote: params.noAnswerSummaryNote,
+      callerTurns,
+      callDurationSec,
       runVars: params.runVars
     });
 
@@ -1875,7 +1910,7 @@ async function bootGeminiCall(args: {
            * The end_call plausibility gate refused to confirm the read: the
            * script handover happened too close to hangup for the message to
            * have played. Stamp the refusal so the close handler does not
-           * render the still-held claim as "being left" (Brittnee Smith,
+           * render the still-held claim as "being left" (Sam Rivera,
            * Nov 17 2026). Best-effort like confirmSpoken, and errs toward
            * understating: a missing stamp only re-opens the old "being
            * left" hedge, it never claims a message that was not left.

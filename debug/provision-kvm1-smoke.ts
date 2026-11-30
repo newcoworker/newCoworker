@@ -70,6 +70,9 @@ const KVM1_ITEM_ID = "hostingercom-vps-kvm1-usd-1m";
 
 const { provisionVpsForBusiness, buildDefaultPostInstallScript } =
   await import("../src/lib/hostinger/provision.ts");
+const { createHostingerPurchaseLockStore } = await import(
+  "../src/lib/db/hostinger-purchase-locks.ts"
+);
 const { createSupabaseServiceClient } = await import("../src/lib/supabase/server.ts");
 
 const hostinger = makeHostingerClient();
@@ -207,6 +210,7 @@ if (ADOPT_VM_ID !== null) {
     },
     {
       client: hostinger,
+      purchaseLock: createHostingerPurchaseLockStore(),
       onProgress: (phase, detail) => console.log(`  [${phase}] ${JSON.stringify(detail)}`)
     }
   );

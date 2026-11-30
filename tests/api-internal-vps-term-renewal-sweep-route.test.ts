@@ -95,6 +95,13 @@ describe("api/internal/vps-term-renewal-sweep route", () => {
     const json = await res.json();
     expect(json.data).toEqual({ checked: 3, skippedEconomics: 2, migrated: 0, findings: [], failures: [] });
     expect(runTermRenewalSweep).toHaveBeenCalledOnce();
+    // KYP, Nov 27 2026: the daily sweep runs chunked (one phase per
+    // invocation) so no single run can hit the 30-minute Vercel cap the way
+    // the all-in-one migration did; the watchdog resumes the next phase.
+    expect(runTermRenewalSweep).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ chunked: true })
+    );
   });
 
   it("surfaces unexpected failures via handleRouteError", async () => {

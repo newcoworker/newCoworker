@@ -53,3 +53,7 @@ style line; do not "fix" that for consistency without measuring first. See
 [[feedback_score_prompt_changes_against_outcomes]] and
 [[feedback_prove_prompt_fixes_against_deployed]] for the method, and
 [[project_inquiry_spelling_ban]] for what #1701 was solving.
+
+A later empty retry (Donna's second intro, 2026-11-14) was not this spelling
+line. The scoped line was already in place, and Pamela's retry still scored
+clean. See [[project_clever_v2_seller_retry_hint]].

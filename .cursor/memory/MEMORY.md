@@ -191,6 +191,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Telnyx voice rate deck zones](project_telnyx_voice_rate_deck_zones.md) - zoned per Terminating LRN, not always dialed NPA; US Zone 5 is 14x; weighted voice units (short-leg cap 20, full raw past 60 billable seconds) meter the tenant pool like SMS; Aug 28 dialed-NPA history read 100% Zone 1; Sep 2026 MDR showed Payson LRN Zone 5; flat 0.9c/min holds; #1809 closed
 - [Channel liveness detection](project_channel_liveness_detection.md) - daily "is a HUMAN still there" check; reply not receipt; owner WhatsApp thread by psid; neq drops NULLs
 - [Extraction prompt style lines](project_extraction_prompt_style_lines.md) - a global style rule broke person-role extraction; extraction takes its own scoped spelling line
+- [Clever v2 seller retry hint](project_clever_v2_seller_retry_hint.md) - second intro retry returned "" about 1 in 7 and the worker kept Amy; the greeting anchor replaced the "clearly shows" hedge
 - [Translator interpret flake](project_translator_interpret_flake.md) - the cue scores 79/80; the nightly went red because this file had no retry
 - [Truly reply3 interest flake](project_truly_reply3_interest_flake.md) - bare "yes I'm still interested" is 25% off the else arm; the quote detail pins gave_info; do not accept not_interested
 - [Companion sweep empty reply](project_companion_sweep_empty_reply.md) - scenario 8 empty live reply is the harness step budget, not a blank owner message; do not relax the judge or raise the tool budget

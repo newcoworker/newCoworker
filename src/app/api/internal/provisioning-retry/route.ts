@@ -26,10 +26,18 @@ import {
   alertFromWatchdogResult,
   scanAndAlertStuckProvisioning
 } from "@/lib/provisioning/stuck-alert";
-import { resumeMigrationDeploy } from "@/lib/provisioning/resume-migration-deploy";
-import { getLatestProvisioningStatus } from "@/lib/provisioning/progress";
+import { resumeMigration } from "@/lib/vps/term-renewal-sweep";
 import { getBusiness } from "@/lib/db/businesses";
 import { getSubscription, updateSubscription } from "@/lib/db/subscriptions";
+import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
+import {
+  tryClaimVpsMigration,
+  releaseVpsMigrationLock
+} from "@/lib/db/vps-migration-locks";
+import { releaseVpsToPool, markVpsNeverRenew } from "@/lib/db/vps-inventory";
+import { backupBusinessData, restoreBusinessData } from "@/lib/hostinger/data-migration";
+import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
+import { sendOpsHardwareMigrationEmail } from "@/lib/email/ops-notify";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { healPlanChangeAftereffects } from "@/lib/billing/heal-plan-change-aftereffects";
 import { resumePendingSwapsLive } from "@/lib/vps/swap-live";
@@ -47,14 +55,39 @@ async function runSweep(request: Request): Promise<Response> {
   try {
     // Same 1800s route budget as term-renewal. Captured here, before the
     // claim, so a full re-provision gives the deploy poll what is left
-    // rather than a flat 28 minutes. The mid-deploy resume path below does
-    // not use this clock: it does not restore or tear down, so it keeps the
-    // 28-minute deploy poll default.
+    // rather than a flat 28 minutes. A migration resume uses the budget
+    // persisted in its own migration state instead (the 8-minute cutover
+    // reserve is computed from the original sweep start, never reset per
+    // tick).
     const budgetStartedAtMs = Date.now();
+    const hostinger = new HostingerClient({
+      /* c8 ignore next 2 -- trivial env-default fallbacks */
+      baseUrl: process.env.HOSTINGER_API_BASE_URL ?? DEFAULT_HOSTINGER_BASE_URL,
+      token: process.env.HOSTINGER_API_TOKEN ?? ""
+    });
     const result = await retryStalledProvisioningJob({
       getBusinessStatus: async (businessId) => (await getBusiness(businessId))?.status ?? null,
-      getLatestProgress: getLatestProvisioningStatus,
-      resumeMigrationDeploy: async ({ businessId }) => resumeMigrationDeploy({ businessId }),
+      // KYP, Nov 27 2026: a stalled migration resumes its persisted
+      // phases (deploy, restore, verify, cutover) instead of failing
+      // closed on deploy-complete. The migrate deps below are the
+      // production defaults for everything else (ledger, progress,
+      // lock renew, owner email).
+      resumeMigration: async (input) =>
+        resumeMigration(input, {
+          tryClaimVpsMigration,
+          releaseVpsMigrationLock,
+          getBusiness,
+          getSubscription,
+          updateSubscription,
+          getActiveVpsSshKey,
+          hostinger,
+          backupBusinessData,
+          restoreBusinessData,
+          orchestrateProvisioning,
+          releaseVpsToPool,
+          markVpsNeverRenew,
+          sendOpsEmail: sendOpsHardwareMigrationEmail
+        }),
       orchestrate: async (input) => {
         const out = await orchestrateProvisioning({
           businessId: input.businessId,

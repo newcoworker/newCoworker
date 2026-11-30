@@ -979,8 +979,12 @@ export type StepAction =
       reachPreSmsBody?: string;
       /** Round-robin window: the worker reorders the first N resolved targets. */
       reachRotateFirst?: number;
+      /** Ring the dialed contact's assigned agent before the ladder. */
+      reachAssignedAgentFirst?: true;
       /** Summary recipient follows the resolved first ladder target. */
       notifyFirstReachTarget?: true;
+      /** Copy the summary to the contact's assigned agent (worker-resolved). */
+      copySummaryToAssignedAgent?: true;
       captureFields?: string[];
       /** Per-step calling window, passed through for the worker to evaluate. */
       callWindow?: CallWindow;
@@ -2338,10 +2342,16 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
               ...(typeof step.reachTeammate.rotateFirst === "number"
                 ? { reachRotateFirst: step.reachTeammate.rotateFirst }
                 : {}),
+              ...(step.reachTeammate.reachAssignedAgentFirst === true
+                ? { reachAssignedAgentFirst: true as const }
+                : {}),
               reachPreSmsBody
             }
           : {}),
         ...(step.notifyFirstReachTarget === true ? { notifyFirstReachTarget: true as const } : {}),
+        ...(step.copySummaryToAssignedAgent === true
+          ? { copySummaryToAssignedAgent: true as const }
+          : {}),
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),

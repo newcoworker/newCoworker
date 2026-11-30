@@ -31,7 +31,10 @@ vi.mock("@/lib/provisioning/progress", () => ({
   }),
   // No purchase-lifecycle row by default, so the no-second-purchase
   // refusal stays out of the way unless a test injects one.
-  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null),
+  // No other business has an unresolved purchase by default, so the
+  // pending-order poll's guard stays clear unless a test injects one.
+  listUnresolvedPurchasesAtSize: vi.fn().mockResolvedValue([])
 }));
 
 import {
@@ -55,6 +58,7 @@ import {
   VPS_REPO_PATH
 } from "@/lib/hostinger/provision";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import type { SshExecResult } from "@/lib/hostinger/ssh";
 
 vi.mock("@/lib/db/businesses", () => ({
@@ -103,10 +107,21 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 
 // The live-SMS durable log (sms_outbound_log) writes through the service
 // client; capture inserts so tests can assert the owner notice is logged.
+// The rpc stub answers the Hostinger purchase lock claim/renew/release:
+// defaultVpsProvisioner wires the real store, and the claim must grant
+// for the two tests that drive the real provisioner. The claim returns
+// the per-claim holder id (a uuid string); renew and release answer true.
 const outboundLogInsert = vi.fn().mockResolvedValue({ error: null });
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn().mockResolvedValue({
-    from: vi.fn(() => ({ insert: outboundLogInsert }))
+    from: vi.fn(() => ({ insert: outboundLogInsert })),
+    rpc: vi.fn(async (fn: string) => ({
+      data:
+        fn === "try_claim_hostinger_purchase_lock"
+          ? "11111111-1111-4111-8111-111111111111"
+          : true,
+      error: null
+    }))
   })
 }));
 
@@ -484,6 +499,29 @@ describe("provisioning/orchestrate", () => {
         phase: "deploy_failed",
         message: `deploy-client.sh did not finish within ${expectedDeadlineMs}ms`
       })
+    );
+  });
+
+  // KYP, Nov 27 2026: the migration's ready wait is bounded by the remaining
+  // route budget, so the sweep can yield and resume on the next watchdog tick
+  // instead of blocking inside the 1800s route. The bound must reach the
+  // provisioner: a dropped value silently restores the flat ready timeout.
+  it("threads readyTimeoutMs through acquireVps to the provisioner", async () => {
+    const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+    const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+    await orchestrateProvisioning(
+      {
+        businessId: "biz-uuid-1",
+        tier: "standard",
+        ownerEmail: "owner@test.com",
+        readyTimeoutMs: 600_000
+      },
+      { vpsProvisioner, remoteExec, sleep: async () => undefined }
+    );
+
+    expect(vpsProvisioner).toHaveBeenCalledWith(
+      expect.objectContaining({ readyTimeoutMs: 600_000 })
     );
   });
 
@@ -3944,7 +3982,11 @@ describe("provisioning/orchestrate", () => {
         businessId: "biz-adopt-paid",
         tier: "standard",
         vpsSize: "kvm2",
-        virtualMachineId: 2071799
+        virtualMachineId: 2071799,
+        // Already-paid term box: a reconciled orphan this purchase just
+        // created, so the adopt may skip the destructive recreate when the
+        // key already authenticates.
+        freshPurchase: true
       });
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(countAssignedFor).not.toHaveBeenCalled();
@@ -4926,7 +4968,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.parse(pendingAt) + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -4945,11 +4987,30 @@ describe("provisioning/orchestrate", () => {
       expect(result.vpsId).toBe("1863856");
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-16");
+      // Stale pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-16",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
       // The stale branch adopts by id and returns before the pool adopt
       // runs, so no pool claim happens.
       expect(pool.claim).not.toHaveBeenCalled();
       expect(orphanReconciler).toHaveBeenCalledWith(
-        expect.objectContaining({ hostnameOnly: true })
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the stale scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
+        })
       );
     });
 
@@ -5025,7 +5086,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5067,7 +5128,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5170,7 +5231,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5213,7 +5274,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5256,13 +5317,13 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863857,
           plan: "kvm1",
-          createdAtMs: Date.now() - 46 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 2 * 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-10"
         },
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000,
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
           hostingerBillingSubscriptionId: "hsub-9"
         }
       ]);
@@ -5301,7 +5362,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 47 * 60 * 60 * 1000
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000
         }
       ]);
 
@@ -5332,15 +5393,16 @@ describe("provisioning/orchestrate", () => {
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const pendingAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
       const latestPurchaseStatus = vi.fn().mockResolvedValue({
         phase: "purchase_pending",
-        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+        updatedAt: pendingAt
       });
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -5357,8 +5419,27 @@ describe("provisioning/orchestrate", () => {
       );
       expect(result.vpsId).toBe("1863856");
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-21");
+      // Fresh pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-21",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
       expect(orphanReconciler).toHaveBeenCalledWith(
-        expect.objectContaining({ hostnameOnly: true })
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the fresh scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
+        })
       );
       expect(vpsProvisioner).not.toHaveBeenCalled();
     });
@@ -5479,7 +5560,7 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -5518,12 +5599,12 @@ describe("provisioning/orchestrate", () => {
         {
           vmId: 1863857,
           plan: "kvm1",
-          createdAtMs: Date.now() - 10 * 60 * 1000
+          createdAtMs: Date.now() - 54 * 60 * 1000
         },
         {
           vmId: 1863856,
           plan: "kvm1",
-          createdAtMs: Date.now() - 30 * 60 * 1000
+          createdAtMs: Date.now() - 55 * 60 * 1000
         }
       ]);
 
@@ -6146,6 +6227,54 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
+    it("rethrows a purchase-lock yield before the fail-but-charge branch", async () => {
+      // A yield means no purchase POST ran, so no charge was made and
+      // there is nothing to reconcile: the error must surface unchanged
+      // so the resumable flow retries, not route through the orphan
+      // reconciler as if a box had been paid for.
+      const pool = makePool();
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(new HostingerPurchaseLockYieldError("biz-yield", 300_000));
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+        )
+      ).rejects.toThrow(/purchase lock/);
+      expect(orphanReconciler).not.toHaveBeenCalled();
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows a duck-typed purchase-lock yield before the fail-but-charge branch", async () => {
+      // Bugbot thread on orchestrate.ts:2382 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // error falls into the fail-but-charge branch, reconciling a box
+      // that was never bought.
+      const pool = makePool();
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+      expect(orphanReconciler).not.toHaveBeenCalled();
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
     it("rethrows the still-building error when the recovery adopt times out", async () => {
       // Coverage for the still-building rethrow in the fail-but-charge
       // recovery: the purchase charged, the reconciler found the box, but
@@ -6549,7 +6678,7 @@ describe("provisioning/orchestrate", () => {
       expect(orphanReconciler).toHaveBeenCalledTimes(1);
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-orphan-skip");
       expect(vpsAdopter).toHaveBeenCalledWith(
-        expect.objectContaining({ virtualMachineId: 1863856 })
+        expect.objectContaining({ virtualMachineId: 1863856, freshPurchase: true })
       );
       // Must NOT use the oldest-available pool claim (could hand back a monthly box).
       expect(pool.claim).not.toHaveBeenCalled();
@@ -7071,6 +7200,118 @@ describe("provisioning/orchestrate", () => {
       // catch block doesn't suppress the upfront recording, only adds
       // a terminal `failed` row after.
       expect(recordMock.mock.calls[0][0].phase).toBe("started");
+    });
+
+    it("records a non-terminal thinking row when vpsProvisioner yields the purchase lock", async () => {
+      // A yield is not a failure: another purchase holds the lock, so
+      // the dashboard must keep showing the provision in progress, not
+      // a terminal failure. The top-level catch writes a thinking row
+      // ("Waiting for another Hostinger purchase to finish; will retry
+      // automatically") and rethrows, so the job stays running and the
+      // watchdog re-claims it on a later tick.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-1", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-1", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
+    });
+
+    it("records a non-terminal thinking row for a duck-typed purchase-lock yield", async () => {
+      // Bugbot thread on orchestrate.ts:1329 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // top-level catch records a terminal failed row instead of the
+      // thinking row, taking the job out of the watchdog's retry set.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield-1 waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield-1", tier: "starter" },
+        { vpsProvisioner, remoteExec: vi.fn() }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
+    });
+
+    it("does not mask the yield when the thinking-row write itself fails", async () => {
+      // Companion to the failed-row tests above, for the yield branch:
+      // the first call (the upfront `started` row) succeeds, the second
+      // (the catch-block thinking row) blows up. The orchestrator must
+      // still surface the original yield to the caller.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce(new Error("supabase down"));
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-2", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-2", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    });
+
+    it("stringifies non-Error rejections from the thinking-row write", async () => {
+      // Covers the `String(logErr)` half of the guard inside the
+      // yield catch-block's logger.warn.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce("supabase string-thrown");
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-3", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-3", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
     });
 
     it("includes endpoint, status, and body in the failure message when the error is a HostingerApiError", async () => {

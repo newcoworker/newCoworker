@@ -73,6 +73,8 @@ import {
 } from "../_shared/voice_voicemail_timing.ts";
 import { parseReachClientState } from "../_shared/voice_reach.ts";
 import {
+  callerSpokeOnCall,
+  derivePlaceCallOutcome,
   resumeFlowRunWithCallOutcome,
   type FlowRunLink
 } from "../_shared/ai_flows/call_outcome.ts";
@@ -2170,13 +2172,20 @@ async function handleHandoffLifecycle(
           endedAtIso
         });
       }
-      const outcome = obCtx.transfer_initiated === true
-        ? "transferred"
-        : machine
-          ? "no_answer"
-          : answered
-            ? "answered"
-            : "no_answer";
+      // A connected leg with no caller speech is a no-answer for cadence
+      // purposes: the lead never engaged. Only read turns when the answer
+      // could change it: an answered leg with no machine verdict and no
+      // transfer. A missing transcript row reads as unknown, never silence.
+      const callerSpoke =
+        answered && !machine && obCtx.transfer_initiated !== true
+          ? await callerSpokeOnCall(supabase, callControlId)
+          : null;
+      const outcome = derivePlaceCallOutcome({
+        transferInitiated: obCtx.transfer_initiated === true,
+        machine,
+        answered,
+        callerSpoke
+      });
       await resumeFlowRunWithCallOutcome(
         supabase,
         obCtx.flow_run,

@@ -9,6 +9,7 @@ import {
   HOSTINGER_FLAKE_WINDOW_MINUTES,
   isHostingerListFlakeMessage
 } from "@/lib/hostinger/flake";
+import { SWEEP_RUN_STARTED_MESSAGE } from "@/lib/cron/sweep-run";
 
 /**
  * The cron sweep watchdog: decides whether the fleet is healthy, and says
@@ -21,9 +22,11 @@ import {
  *    inside it". A sweep writes its own row, so this is the only place the
  *    silent-200 case (HTTP 200 with a populated errors[] array) is visible.
  *  - net._http_response answers "what happened at the HTTP layer". A sweep
- *    killed by a timeout never reaches the recorder, so its failure exists
- *    only here. Read through the cron_http_failures RPC, since the net
- *    schema is not exposed to PostgREST.
+ *    killed by a timeout leaves only its start row behind (ok=false, the
+ *    "no finish recorded" error), never a finish row, so the ledger can say
+ *    it started but not how it ended; the HTTP layer is still the witness
+ *    for the kill itself. Read through the cron_http_failures RPC, since the
+ *    net schema is not exposed to PostgREST.
  *
  * Everything in this module is pure. The route does the IO and hands the
  * rows in, so the whole decision surface is testable without a database.
@@ -318,6 +321,24 @@ function minutesAgo(iso: string, now: number): number {
   return (now - Date.parse(iso)) / 60_000;
 }
 
+/**
+ * True when a ledger row is the placeholder a run writes at entry, not a
+ * finished run: ok=false, zero duration, and the single "no finish
+ * recorded" error. The run is either still going or was killed before the
+ * finish write; either way its outcome is unknown, so it must never read
+ * as a crash. A killed run surfaces as "missing" once the row ages past
+ * the sweep's gap, the same verdict a run that left no row at all gets.
+ * (Without this, the watchdog flags its own in-progress run every night:
+ * its start row is the latest row for its own sweep while it reads.)
+ */
+function isSweepRunStartRow(run: SweepRunRow): boolean {
+  return (
+    run.duration_ms === 0 &&
+    run.errors.length === 1 &&
+    run.errors[0] === SWEEP_RUN_STARTED_MESSAGE
+  );
+}
+
 function isHostingerFlakeRun(run: SweepRunRow): boolean {
   return run.errors.length > 0 && run.errors.every((line) => isHostingerListFlakeMessage(line));
 }
@@ -353,7 +374,9 @@ function hostingerFlakeFinding(sweep: string, detail: string): Finding {
 
 /**
  * Newest not-ok run for one sweep that is still inside its gap, excluding
- * the latest row and Hostinger list flakes.
+ * the latest row, Hostinger list flakes, and run-start placeholders (a
+ * start row is an unfinished run, not a crash: without the exclusion, a
+ * killed attempt followed by a healthy tick would read as a crash).
  *
  * usage-pack-auto-reload-sweep is two cron jobs under one name. The fast
  * job clears `needs_check_at` before it works, so the minute after a throw
@@ -372,7 +395,13 @@ function recentSharedSweepCrash(
   let best: SweepRunRow | undefined;
   let bestTs = Number.NEGATIVE_INFINITY;
   for (const row of runs) {
-    if (row.sweep !== sweep || row.ok || isHostingerFlakeRun(row)) continue;
+    if (
+      row.sweep !== sweep ||
+      row.ok ||
+      isHostingerFlakeRun(row) ||
+      isSweepRunStartRow(row)
+    )
+      continue;
     const ts = Date.parse(row.finished_at);
     if (!(ts < latestTs) || ts < floor || ts < bestTs) continue;
     best = row;
@@ -468,7 +497,15 @@ export function evaluateSweepHealth(input: WatchdogInput): WatchdogResult {
 
     let flagged = false;
     if (!run.ok) {
-      if (isHostingerFlakeRun(run)) {
+      if (isSweepRunStartRow(run)) {
+        // The sweep started but has not finished: this row is the entry
+        // placeholder, not a crash. No finding; flagged stays false, so the
+        // sweep reads healthy until tomorrow's run sees its finish row (or
+        // the same row stale enough for the age check above to page it as
+        // missing). The watchdog's own start row is the latest row for its
+        // own sweep on every run, so without this it would email about
+        // itself every night.
+      } else if (isHostingerFlakeRun(run)) {
         const prior = priorHostingerFlakeCrash(input.runs, sweep, run.finished_at);
         if (prior && withinHostingerFlakeWindow(prior.finished_at, run.finished_at)) {
           hostingerFlake.push(
@@ -483,17 +520,18 @@ export function evaluateSweepHealth(input: WatchdogInput): WatchdogResult {
         // The clock is the Hostinger timeout, not a hang. Do not also page SLOW,
         // and do not call this healthy: there is nothing a human here can flip.
         continue;
+      } else {
+        flagged = true;
+        failed.push({
+          kind: "failed",
+          sweep,
+          detail: `last run threw: ${run.errors[0] ?? "no error recorded"}`,
+          action:
+            `The sweep crashed rather than completing. Read the Vercel logs for ` +
+            `/api/internal/${sweep} around ${run.finished_at}; the row's errors column carries the ` +
+            `thrown message.`
+        });
       }
-      flagged = true;
-      failed.push({
-        kind: "failed",
-        sweep,
-        detail: `last run threw: ${run.errors[0] ?? "no error recorded"}`,
-        action:
-          `The sweep crashed rather than completing. Read the Vercel logs for ` +
-          `/api/internal/${sweep} around ${run.finished_at}; the row's errors column carries the ` +
-          `thrown message.`
-      });
     } else if (run.error_count > 0 && isHostingerFlakeRun(run)) {
       // Repeat list flake: the sweep finished ok:true and the route copied
       // the line into failures[] after recordFailure returned error. Not a

@@ -6779,6 +6779,21 @@ function StepFields({
             Text the summary to whichever teammate rang first on this call
           </label>
         )}
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={Boolean(step.copySummaryToAssignedAgent)}
+            onChange={(ev) =>
+              patchStep(
+                index,
+                ev.target.checked
+                  ? { copySummaryToAssignedAgent: true }
+                  : { copySummaryToAssignedAgent: undefined }
+              )
+            }
+          />
+          Also text the call summary to the contact&apos;s assigned agent
+        </label>
         {!step.notifyOwner && !step.notifyFirstReachTarget && (
           <ContactRefPicker
             label="Text the summary to (E.164, e.g. +16025551234)"
@@ -6915,6 +6930,22 @@ function StepFields({
                 Teammates in the rotating window take turns ringing first; anyone after it keeps their spot (the last resort stays last).
               </p>
             </div>
+            <label className="flex items-center gap-2 text-xs text-parchment/70">
+              <input
+                type="checkbox"
+                checked={Boolean(step.reachTeammate?.reachAssignedAgentFirst)}
+                onChange={(ev) =>
+                  patchStep(index, {
+                    reachTeammate: {
+                      refs: [],
+                      ...step.reachTeammate,
+                      reachAssignedAgentFirst: ev.target.checked ? true : undefined
+                    }
+                  })
+                }
+              />
+              Ring the contact&apos;s assigned agent first
+            </label>
             <Field
               label="Each phone rings for (seconds, optional)"
               value={
