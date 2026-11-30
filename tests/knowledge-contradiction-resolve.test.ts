@@ -785,6 +785,320 @@ describe("knowledge-contradiction resolve", () => {
     expect(factEdit?.after).toBe("Premium");
   });
 
+  /**
+   * A conflict whose only live rewrite is a memory fact: the identity
+   * location already says the confirmed value, so the memory fact is
+   * the one spot the confirm touches.
+   */
+  function memoryFactPriceConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  /** A replaceFact that actually moves the fact row, like the live one. */
+  function movingReplaceFact(facts: Array<Record<string, unknown>>) {
+    return vi.fn(async (_biz: string, args: Record<string, unknown>) => {
+      const row = facts[0];
+      if (row) {
+        facts[0] = {
+          ...row,
+          object_value: args.objectValue as string,
+          source_text: args.sourceText as string
+        };
+      }
+      return { factId: "fact-2", retired: 1, inserted: true };
+    });
+  }
+
+  it("restores the original source text on undo of a source_text-only memory fact, and a second confirm succeeds", async () => {
+    // Round 32 (lupe 4738666921): the forward rewrite leaves
+    // object_value "Premium" alone and only rewrites source_text, so
+    // the edit record gets before === after === "Premium" and stores
+    // no copy of the original source text. The undo then writes the
+    // canned "Undo of owner-confirmed value: Premium" and the original
+    // sentence is lost; a later confirm cannot find the excerpt and
+    // fails with "The fact changed since detection", so the conflict
+    // can never be resolved after that undo. On the parent head the
+    // record carries no source text and the undo loses the sentence.
+    const factConflict = memoryFactPriceConflict();
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "Premium",
+        object_entity_id: null,
+        source_text: "The premium plan costs $100/week."
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      })),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    expect(harness.deps.replaceFact.mock.calls[0]?.[1]).toMatchObject({
+      objectValue: "Premium",
+      sourceText: "The premium plan costs $150/week."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Premium");
+    expect(factEdit?.after).toBe("Premium");
+    // The record must carry the source text both ways, so the undo
+    // can put the original sentence back.
+    expect(factEdit?.sourceTextBefore).toBe("The premium plan costs $100/week.");
+    expect(factEdit?.sourceTextAfter).toBe("The premium plan costs $150/week.");
+    expect(facts[0]?.source_text).toBe("The premium plan costs $150/week.");
+
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    // The undo restores the original source text, not the canned
+    // "Undo of owner-confirmed value: Premium".
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
+    expect(harness.deps.replaceFact.mock.calls[1]?.[1]).toMatchObject({
+      objectValue: "Premium",
+      sourceText: "The premium plan costs $100/week."
+    });
+    expect(facts[0]?.object_value).toBe("Premium");
+    expect(facts[0]?.source_text).toBe("The premium plan costs $100/week.");
+
+    // A second confirm of the same value must succeed now that the
+    // original source text is back.
+    const confirmDeps = { ...harness.deps, getConflict: vi.fn(async () => factConflict) };
+    const second = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, confirmDeps);
+    expect(second.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(3);
+    expect(facts[0]?.source_text).toBe("The premium plan costs $150/week.");
+  });
+
+  it("restores both fields on undo when a memory fact rewrite touched both", async () => {
+    // Round 32 (lupe 4738666921): the same lost source text, the
+    // other way round: both fields held the stale excerpt, so the
+    // undo must put both back, not the object value plus a canned
+    // source string. On the parent head the undo writes "Undo of
+    // owner-confirmed value: weekly fee of $100/week" and the
+    // original source sentence is lost.
+    const factConflict = memoryFactPriceConflict();
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "weekly fee of $100/week",
+        object_entity_id: null,
+        source_text: "Our weekly rate is $100/week."
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      })),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("weekly fee of $100/week");
+    expect(factEdit?.after).toBe("weekly fee of $150/week");
+    expect(factEdit?.sourceTextBefore).toBe("Our weekly rate is $100/week.");
+    expect(factEdit?.sourceTextAfter).toBe("Our weekly rate is $150/week.");
+
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
+    expect(harness.deps.replaceFact.mock.calls[1]?.[1]).toMatchObject({
+      objectValue: "weekly fee of $100/week",
+      sourceText: "Our weekly rate is $100/week."
+    });
+    expect(facts[0]?.object_value).toBe("weekly fee of $100/week");
+    expect(facts[0]?.source_text).toBe("Our weekly rate is $100/week.");
+  });
+
+  it("lets a retry finish after a source_text-only spot was already put back", async () => {
+    // Round 32 (lupe 4738666921): the object value alone cannot tell
+    // an already-reverted source_text-only spot from a rewritten one,
+    // because before === after === "Premium", so the retry writes the
+    // undo a second time. That write is identical (the stored
+    // original source text, not the canned string), so nothing is lost
+    // and the retry finishes instead of failing. On the parent head
+    // the first undo already wrote the canned string, so the original
+    // was lost before the retry even ran.
+    const factConflict = memoryFactPriceConflict();
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "Premium",
+        object_entity_id: null,
+        source_text: "The premium plan costs $100/week."
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      })),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    undoDeps.reopen.mockRejectedValueOnce(new Error("reopen failed"));
+    const first = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(first.ok).toBe(false);
+    expect(first.edits.map((e) => e.status)).toEqual(["rewritten"]);
+    expect(facts[0]?.source_text).toBe("The premium plan costs $100/week.");
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
+
+    const second = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(second.ok).toBe(true);
+    expect(second.edits.map((e) => e.status)).toEqual(["rewritten"]);
+    // The retry writes the undo again (the object value alone still
+    // matches), but it writes the stored original, not the canned
+    // string, so the fact keeps the original sentence.
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(3);
+    expect(harness.deps.replaceFact.mock.calls[2]?.[1]).toMatchObject({
+      objectValue: "Premium",
+      sourceText: "The premium plan costs $100/week."
+    });
+    expect(facts[0]?.source_text).toBe("The premium plan costs $100/week.");
+    expect(undoDeps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  it("writes the canned undo source text for a record written before the source text was stored", async () => {
+    // Round 32 (lupe 4738666921): the undo restores the stored
+    // original source text when the record carries it. A record
+    // written before this round carries no copy, so the undo falls
+    // back to the canned "Undo of owner-confirmed value: ..." string
+    // instead of failing. The record is hand-built here because the
+    // current code always stores the source text: there is no other
+    // way to produce a pre-fix record.
+    const factConflict = memoryFactPriceConflict();
+    const resolution: ConflictResolution = {
+      confirmedValue: "$150/week",
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-20T16:00:00Z",
+      edits: [
+        {
+          location: "memory fact weekly_price",
+          source: "memory_fact",
+          before: "Premium",
+          after: "Premium",
+          status: "rewritten",
+          ref: {
+            kind: "memory_fact",
+            factId: "fact-1",
+            predicate: "weekly_price",
+            subjectEntityId: "entity-1"
+          }
+        }
+      ]
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "Premium",
+        object_entity_id: null,
+        source_text: "The premium plan costs $150/week."
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => resolvedRow),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, harness.deps);
+    expect(undone.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    expect(harness.deps.replaceFact.mock.calls[0]?.[1]).toMatchObject({
+      objectValue: "Premium",
+      sourceText: "Undo of owner-confirmed value: Premium"
+    });
+    expect(facts[0]?.source_text).toBe("Undo of owner-confirmed value: Premium");
+  });
+
   it("records a memory fact already holding the confirmed value inside a longer value as unchanged", async () => {
     // Round 31: the retry after a partial confirm. The fact already
     // holds "weekly fee of $150/week" from an earlier rewrite, so the

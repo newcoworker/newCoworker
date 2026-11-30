@@ -142,4 +142,85 @@ describe("KnowledgeConflictCard", () => {
     expect(buttonByText(container, "undo")).toBeUndefined();
     expect(buttonByText(container, "confirm")).toBeDefined();
   });
+
+  it("re-enables the Confirm button and shows an error when fetch rejects on confirm", async () => {
+    // Round 32 (lupe 4738057818): confirm calls setBusy(true) and then
+    // awaits post(), and post has no catch. When fetch rejects, the
+    // rejection escapes, setBusy(false) never runs, no error is shown,
+    // and the Confirm button stays disabled until the page is reloaded.
+    // On the parent head the button stays "confirming" and disabled,
+    // and no error appears.
+    fetchMock.mockReset();
+    fetchMock.mockRejectedValueOnce(new Error("Network error"));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(KnowledgeConflictCard, { conflict: CONFLICT }));
+    });
+    await act(async () => {
+      buttonByText(container, "$200/week")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+    });
+    await act(async () => {
+      buttonByText(container, "confirm")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const confirmButton = buttonByText(container, "confirm");
+    expect(confirmButton).toBeDefined();
+    expect(confirmButton?.disabled).toBe(false);
+    expect(container.textContent).toContain("Network error");
+  });
+
+  it("re-enables the Undo button and shows an error when res.json() throws on undo", async () => {
+    // Round 32 (lupe 4738057818): the same stuck-busy failure on the
+    // undo path. When res.json() throws (an HTML 504 or an empty
+    // body), setBusy(false) never runs and the Undo button stays
+    // disabled. On the parent head the button stays "undoing" and
+    // disabled, and no error appears.
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: { message: "Confirmed $200/week. 1 location updated.", edits: [] }
+        })
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => {
+          throw new Error("Unexpected token '<'");
+        }
+      });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(KnowledgeConflictCard, { conflict: CONFLICT }));
+    });
+    await act(async () => {
+      buttonByText(container, "$200/week")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+    });
+    await act(async () => {
+      buttonByText(container, "confirm")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(buttonByText(container, "undo")).toBeDefined();
+    await act(async () => {
+      buttonByText(container, "undo")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const undoButton = buttonByText(container, "undo");
+    expect(undoButton).toBeDefined();
+    expect(undoButton?.disabled).toBe(false);
+    expect(container.textContent).toContain("Unexpected token '<'");
+  });
 });
