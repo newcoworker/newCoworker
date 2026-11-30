@@ -239,10 +239,10 @@ function dispatchRequest(
       controller?.abort(reason);
       fail(reason);
     };
-    if (signal && signal.aborted) {
-      fail(signal.reason);
-      return;
-    }
+    // No already-aborted pre-check here: guardedFetch races the lookup
+    // against this same signal before dispatching, so a call that
+    // reaches dispatchRequest with an aborted signal cannot happen;
+    // an abort mid-flight is handled by onAbort above.
     signal?.addEventListener("abort", onAbort, { once: true });
     const handler: Dispatcher.DispatchHandler = {
       onRequestStart(c) {
