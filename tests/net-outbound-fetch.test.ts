@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { describe, expect, it } from "vitest";
 import type { Dispatcher } from "undici";
 import {
@@ -12,7 +13,7 @@ type LookupAnswer = { address: string; family: number };
 type CannedResponse = {
   status: number;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Uint8Array | (string | Uint8Array)[];
 };
 
 type RecordedRequest = {
@@ -20,7 +21,13 @@ type RecordedRequest = {
   path: string;
   method: string;
   body: unknown;
+  headers: unknown;
 };
+
+/** Read the headers a fake dispatcher recorded for one request. */
+function sentHeaders(request: RecordedRequest): Headers {
+  return new Headers((request.headers ?? {}) as HeadersInit);
+}
 
 const PUBLIC = { address: "93.184.216.34", family: 4 };
 const PRIVATE = { address: "10.0.0.5", family: 4 };
@@ -54,6 +61,7 @@ function makeFakeDispatcher(
         path: options.path,
         method: options.method,
         body: options.body ?? null,
+        headers: options.headers ?? null,
       };
       requests.push(request);
       const response =
@@ -72,10 +80,16 @@ function makeFakeDispatcher(
         response.headers ?? {},
         "OK",
       );
-      if (response.body) {
+      const chunks =
+        response.body === undefined
+          ? []
+          : Array.isArray(response.body)
+            ? response.body
+            : [response.body];
+      for (const chunk of chunks) {
         handler.onResponseData?.(
           controller as unknown as Dispatcher.DispatchController,
-          Buffer.from(response.body),
+          Buffer.from(chunk),
         );
       }
       handler.onResponseEnd?.(
@@ -188,6 +202,40 @@ describe("guardedFetch happy path", () => {
       ),
     ).rejects.toThrowError(expect.objectContaining({ name: "TimeoutError" }));
   });
+
+  it("rejects within timeoutMs when the server accepts and never answers", async () => {
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => undefined);
+      socket.on("close", () => sockets.delete(socket));
+      // Accept the connection and never answer: the request hangs
+      // until the timeout fires.
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const agent = buildPinnedAgent([{ address: "127.0.0.1", family: 4 }]);
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const start = Date.now();
+    let error: unknown;
+    try {
+      await guardedFetch(`http://guarded-test.invalid:${port}/`, {}, {
+        lookup,
+        dispatcher: agent,
+        timeoutMs: 1000,
+        allowHttp: true,
+      });
+    } catch (err) {
+      error = err;
+    }
+    const elapsed = Date.now() - start;
+    await agent.destroy();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe("TimeoutError");
+    expect(elapsed).toBeLessThan(1200);
+  }, 10000);
 
   it("passes an external signal through to the fetch", async () => {
     const { lookup } = makeFakeLookup([[PUBLIC]]);
@@ -424,6 +472,136 @@ describe("guardedFetch redirects", () => {
     expect(fake.requests[1].body).toBe("payload");
     expect(fake.requests[2].method).toBe("POST");
     expect(fake.requests[2].body).toBe("payload");
+  });
+});
+
+describe("guardedFetch credential stripping on cross-origin redirects", () => {
+  const CREDENTIALS: Record<string, string> = {
+    authorization: "Basic c3ludGhldGljOnZhbHVl",
+    "proxy-authorization": "Basic cHJveHk6dmFs",
+    cookie: "session=synthetic",
+    "x-keep": "yes",
+  };
+
+  it("strips Authorization, Proxy-Authorization and Cookie on a cross-origin redirect", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 302, headers: { location: "https://other.example/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://a.example/start",
+      { headers: CREDENTIALS },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    const first = sentHeaders(fake.requests[0]);
+    expect(first.get("authorization")).toBe("Basic c3ludGhldGljOnZhbHVl");
+    expect(first.get("proxy-authorization")).toBe("Basic cHJveHk6dmFs");
+    expect(first.get("cookie")).toBe("session=synthetic");
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("authorization")).toBeNull();
+    expect(second.get("proxy-authorization")).toBeNull();
+    expect(second.get("cookie")).toBeNull();
+    expect(second.get("x-keep")).toBe("yes");
+  });
+
+  it("keeps Authorization and Cookie on a same-origin redirect", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 302, headers: { location: "/next" } },
+      { status: 200, body: "landed" },
+    ]);
+    const response = await guardedFetch(
+      "https://a.example/start",
+      { headers: new Headers(CREDENTIALS) },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(fake.requests).toHaveLength(2);
+    const second = sentHeaders(fake.requests[1]);
+    expect(second.get("authorization")).toBe("Basic c3ludGhldGljOnZhbHVl");
+    expect(second.get("proxy-authorization")).toBe("Basic cHJveHk6dmFs");
+    expect(second.get("cookie")).toBe("session=synthetic");
+    expect(second.get("x-keep")).toBe("yes");
+  });
+});
+
+describe("guardedFetch binary bodies and size limits", () => {
+  it("returns binary response bytes intact instead of decoding them as UTF-8", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const bytes = new Uint8Array([0xff, 0xd8, 0x00, 0x80, 0xfe]);
+    const fake = makeFakeDispatcher([{ status: 200, body: bytes }]);
+    const response = await guardedFetch(
+      "https://example.com/img",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    const out = new Uint8Array(await response.arrayBuffer());
+    expect([...out]).toEqual([0xff, 0xd8, 0x00, 0x80, 0xfe]);
+  });
+
+  it("rejects with body_too_large when a single chunk exceeds maxBytes", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 200, body: "0123456789ABCDEF" }]);
+    await expect(
+      guardedFetch(
+        "https://example.com/big",
+        {},
+        { lookup, dispatcher: fake.dispatcher, maxBytes: 10 },
+      ),
+    ).rejects.toThrow("body_too_large");
+  });
+
+  it("rejects with body_too_large when chunks accumulate past maxBytes", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([
+      { status: 200, body: ["0123456789", "ABCDEF", "GHIJKL"] },
+    ]);
+    await expect(
+      guardedFetch(
+        "https://example.com/big",
+        {},
+        { lookup, dispatcher: fake.dispatcher, maxBytes: 10 },
+      ),
+    ).rejects.toThrow("body_too_large");
+  });
+
+  it("accepts a body exactly at maxBytes", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 200, body: "0123456789" }]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher: fake.dispatcher, maxBytes: 10 },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("0123456789");
+  });
+
+  it("does not send Accept-Encoding even when the caller passes one", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    const response = await guardedFetch(
+      "https://example.com/ok",
+      { headers: { "accept-encoding": "gzip, br" } },
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(response.status).toBe(200);
+    expect(sentHeaders(fake.requests[0]).get("accept-encoding")).toBeNull();
+  });
+
+  it("does not send Accept-Encoding by default", async () => {
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const fake = makeFakeDispatcher([{ status: 200, body: "ok" }]);
+    await guardedFetch(
+      "https://example.com/ok",
+      {},
+      { lookup, dispatcher: fake.dispatcher },
+    );
+    expect(sentHeaders(fake.requests[0]).get("accept-encoding")).toBeNull();
   });
 });
 
@@ -792,22 +970,50 @@ describe("guardedFetch dispatcher edge cases", () => {
     }
   });
 
+  it("fetches from a local server through a pinned agent", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("local-ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const agent = buildPinnedAgent([{ address: "127.0.0.1", family: 4 }]);
+    const { lookup } = makeFakeLookup([[PUBLIC]]);
+    try {
+      const response = await guardedFetch(`http://guarded-test.invalid:${port}/`, {}, {
+        lookup,
+        dispatcher: agent,
+        allowHttp: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("local-ok");
+    } finally {
+      await agent.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("builds a pinned agent when no dispatcher is injected", async () => {
     const { lookup } = makeFakeLookup([[PUBLIC]]);
+    const start = Date.now();
     let error: unknown;
     try {
       // example.com:8443 is closed: the connection is refused, the
       // TLS handshake fails where a proxy answers plain TCP, or the
       // request times out where direct egress is blocked. Either way
-      // the request reached the network stage past the guards.
-      await guardedFetch("https://example.com:8443/", {}, { lookup, timeoutMs: 5000 });
+      // the request reached the network stage past the guards, and the
+      // short timeout keeps the no-egress case prompt instead of
+      // waiting out the undici connect timeout.
+      await guardedFetch("https://example.com:8443/", {}, { lookup, timeoutMs: 500 });
     } catch (err) {
       error = err;
     }
+    const elapsed = Date.now() - start;
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).not.toBe("invalid_url");
     expect((error as Error).message).not.toBe("private_address");
     expect((error as Error).message).not.toBe("dns_failure");
+    expect(elapsed).toBeLessThan(2000);
   }, 10000);
 });
 
