@@ -157,6 +157,8 @@ import {
   extractLeadIdentity,
   extractLinkByText,
   filterRosterByAvailability,
+  attachMemberClocks,
+  memberOffIds,
   flowTriggers,
   groupLeadPhone,
   htmlToText,
@@ -15043,7 +15045,7 @@ const BROADCAST_ALL_MAX_RECIPIENTS = 10;
  * feature switched off.
  */
 const ROSTER_SELECTION_COLUMNS =
-  "id, name, phone_e164, weekly_schedule, preferred_windows, " +
+  "id, name, phone_e164, weekly_schedule, preferred_windows, timezone, " +
   "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled, tags";
 
 /**
@@ -15061,6 +15063,7 @@ type RosterSelectionRow = {
   phone_e164: string;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
+  timezone?: string | null;
   routing_enabled?: boolean | null;
   named_routing_enabled?: boolean | null;
   named_broadcast_enabled?: boolean | null;
@@ -15103,7 +15106,6 @@ async function resolveBroadcastAgents(
   if (rosterErr) {
     throw new Error(`route_to_team: roster query failed: ${rosterErr.message}`);
   }
-  const roster = asRosterRows(rosterRows);
   const [tzRes, offRes] = await Promise.all([
     supabase.from("businesses").select("timezone").eq("id", run.business_id).maybeSingle(),
     supabase
@@ -15115,11 +15117,15 @@ async function resolveBroadcastAgents(
     throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
   }
   const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-  const clock = localClock(new Date(), tz);
-  const offIds = new Set(
-    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-      .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-      .map((t) => t.member_id)
+  const now = new Date();
+  const clock = localClock(now, tz);
+  // Each member's schedule and time off are evaluated in their own zone
+  // (team member, then business); the roster rows carry their clock.
+  const roster = attachMemberClocks(asRosterRows(rosterRows), now, tz);
+  const offIds = memberOffIds(
+    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+    roster,
+    clock
   );
   // Which opt-out applies: a flow that NAMES people reads
   // named_broadcast_enabled, a whole-roster fan-out reads
@@ -15632,7 +15638,7 @@ async function contactOwnerAgent(
       .maybeSingle();
     const m = member as unknown as (RosterSelectionRow & { active?: boolean }) | null;
     if (!m?.id || !m.active || !m.phone_e164?.trim()) return null;
-    // Availability (business-local): the owner on time off today, outside
+    // Availability (in the owner's own zone): the owner on time off today, outside
     // their weekly schedule, or opted out of rotation is skipped, same as in
     // pickNextAgent.
     const [tzRes, offRes] = await Promise.all([
@@ -15644,13 +15650,11 @@ async function contactOwnerAgent(
         .eq("member_id", m.id)
     ]);
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
-    );
-    const available = filterRosterByAvailability(
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // The owner's schedule and time off are evaluated in their own zone
+    // (team member, then business), not the business clock.
+    const [candidate] = attachMemberClocks(
       [
         {
           id: m.id,
@@ -15658,12 +15662,23 @@ async function contactOwnerAgent(
           phone_e164: m.phone_e164.trim(),
           weekly_schedule: m.weekly_schedule,
           preferred_windows: m.preferred_windows,
+          timezone: m.timezone ?? null,
           routing_enabled: m.routing_enabled,
           named_routing_enabled: m.named_routing_enabled,
           named_broadcast_enabled: m.named_broadcast_enabled,
           team_broadcast_enabled: m.team_broadcast_enabled
         }
       ],
+      now,
+      tz
+    );
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      candidate ? [candidate] : [],
+      clock
+    );
+    const available = filterRosterByAvailability(
+      candidate ? [candidate] : [],
       offIds,
       clock,
       "rotation"
@@ -15803,7 +15818,7 @@ async function pickNextAgent(
     }
   }
   if (roster.length > 0) {
-    // Working-info rules (evaluated business-local): time off covering today
+    // Working-info rules (each member evaluated in their own zone): time off covering today
     // and out-of-schedule members are hard skips, applied AFTER the pin
     // filter so time off supersedes pinned routing too. Preferred windows
     // only reorder. When every roster member is unavailable the offer falls
@@ -15820,17 +15835,21 @@ async function pickNextAgent(
       throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
     }
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // Each member's schedule and time off are evaluated in their own zone
+    // (team member, then business); the roster rows carry their clock.
+    const clockedRoster = attachMemberClocks(roster, now, tz);
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      clockedRoster,
+      clock
     );
     // A pin is the flow NAMING someone, which is a different permission from
     // taking leads off the rotation: an owner who wants no rotation leads can
     // still be the person a flow asks for by name.
     const mode: AvailabilityMode = pinnedAgentName ? "named_routing" : "rotation";
-    const availableRoster = filterRosterByAvailability(roster, offIds, clock, mode);
+    const availableRoster = filterRosterByAvailability(clockedRoster, offIds, clock, mode);
     if (availableRoster.length === 0) {
       // Two different causes end up here and the owner fixes them in
       // different places, so name the one that applies: a standing opt-out is
@@ -15884,7 +15903,7 @@ async function pickNextAgent(
         teamTag,
         { vars: scope.vars, trigger: scope.trigger }
       );
-      rotationRoster = filterRosterByLeadTag(availableRoster, tag, roster);
+      rotationRoster = filterRosterByLeadTag(availableRoster, tag, clockedRoster);
       if (rotationRoster.length === 0) {
         await systemLog(supabase, {
           businessId: run.business_id,

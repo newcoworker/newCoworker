@@ -785,6 +785,19 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
     expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
   });
 
+  it("still pages the tagged team when the time-off lookup returns no rows object", async () => {
+    const { db } = makeDb([
+      unowned,
+      noPark,
+      { data: amyRoster },
+      { data: [{ context: { vars: { lead_type: "seller" } } }] },
+      { data: { timezone: "UTC" } },
+      { data: null }
+    ]);
+    const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
+    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+  });
+
   it("UTC-and-nobody-out when the availability lookup throws", async () => {
     const { db } = makeDb([
       unowned,
@@ -880,6 +893,20 @@ describe("filterUnownedBroadcastTeam", () => {
   it("returns empty when the roster itself is empty", () => {
     const out = filterUnownedBroadcastTeam([], "seller", new Set(), clock);
     expect(out).toEqual([]);
+  });
+
+  it("evaluates a tagged teammate's schedule in their own clock, not the shared one", () => {
+    // Shared clock: Monday 08:00, outside the 09:00-17:00 schedule. The
+    // member's own clock is Monday 10:00, inside it, so they stay.
+    const ownClock = { isoDate: "2026-09-07", weekday: "mon" as const, minutes: 10 * 60 };
+    const scheduled = roster({
+      tags: ["seller"],
+      weekly_schedule: { mon: [["09:00", "17:00"]] },
+      clock: ownClock
+    });
+    const morning = { ...clock, minutes: 8 * 60 };
+    const out = filterUnownedBroadcastTeam([scheduled], "seller", new Set(), morning);
+    expect(out.map((m) => m.phone)).toEqual([DAVE]);
   });
 });
 
