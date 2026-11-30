@@ -246,10 +246,36 @@ function run(sb: Sandbox): { status: number | null; out: string; merges: string;
 }
 
 function topLevelPermissions(yaml: string): string {
-  const start = yaml.search(/^permissions:\s*$/m);
-  const jobs = yaml.search(/^jobs:\s*$/m);
+  const lines = yaml.split("\n");
+  const start = lines.findIndex((line) => /^permissions:/.test(line));
+  const jobs = lines.findIndex((line) => /^jobs:\s*$/.test(line));
   if (start < 0 || jobs < 0 || jobs < start) throw new Error("permissions block not found");
-  return yaml.slice(start, jobs);
+  // Inline empty block: `permissions: {}` carries no scopes.
+  if (/^permissions:\s*\{\s*\}\s*$/.test(lines[start])) return lines[start];
+  return lines.slice(start, jobs).join("\n");
+}
+
+// The permissions block on one job, sliced by indentation: entries sit at
+// 6 spaces, the next key at 4 spaces or less ends the block.
+function jobPermissions(yaml: string, job: string): string {
+  const lines = yaml.split("\n");
+  const jobs = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  if (jobs < 0) throw new Error("jobs block not found");
+  const jobIdx = lines.findIndex((line, i) => i > jobs && new RegExp(`^  ${job}:\\s*$`).test(line));
+  if (jobIdx < 0) throw new Error(`job ${job} not found`);
+  const permIdx = lines.findIndex((line, i) => i > jobIdx && /^    permissions:\s*$/.test(line));
+  if (permIdx < 0) throw new Error(`permissions block not found on job ${job}`);
+  const out: string[] = [lines[permIdx]];
+  for (let i = permIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().length === 0) {
+      out.push("");
+      continue;
+    }
+    if ((line.match(/^ */)?.[0].length ?? 0) <= 4) break;
+    out.push(line);
+  }
+  return out.join("\n");
 }
 
 describe("dependabot auto-merge check-runs errors", () => {
@@ -367,13 +393,24 @@ describe("dependabot auto-merge check-runs errors", () => {
 });
 
 describe("dependabot auto-merge workflow permissions", () => {
-  it("grants checks and statuses read alongside the existing write scopes", () => {
-    const perms = topLevelPermissions(readFileSync(WORKFLOW, "utf8"));
-    expect(perms).toMatch(/contents:\s*write/);
-    expect(perms).toMatch(/pull-requests:\s*write/);
-    expect(perms).toMatch(/checks:\s*read/);
-    expect(perms).toMatch(/statuses:\s*read/);
+  it("grants the auto-merge job the scopes it needs, and no write scope at workflow level", () => {
+    const yaml = readFileSync(WORKFLOW, "utf8");
+    // Workflow level is empty: a job added later starts with no write scopes.
+    expect(topLevelPermissions(yaml)).not.toMatch(/:\s*write/);
+    const job = jobPermissions(yaml, "auto-merge");
+    expect(job).toMatch(/contents:\s*write/);
+    expect(job).toMatch(/pull-requests:\s*write/);
+    expect(job).toMatch(/checks:\s*read/);
+    expect(job).toMatch(/statuses:\s*read/);
     // gh workflow run needs actions: write to dispatch CodeQL on main.
-    expect(perms).toMatch(/actions:\s*write/);
+    expect(job).toMatch(/actions:\s*write/);
+  });
+
+  it("grants actions: write only on the auto-merge job", () => {
+    const yaml = readFileSync(WORKFLOW, "utf8");
+    expect(topLevelPermissions(yaml)).not.toMatch(/actions:\s*write/);
+    expect(jobPermissions(yaml, "auto-merge")).toMatch(/actions:\s*write/);
+    // Exactly one permission entry grants it; prose mentions in comments do not count.
+    expect(yaml.match(/^ +actions:\s*write\s*$/gm)).toHaveLength(1);
   });
 });
