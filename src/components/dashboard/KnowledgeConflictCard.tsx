@@ -62,31 +62,48 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
     if (!chosenValue || busy) return;
     setBusy(true);
     setError(null);
-    const result = await post({ conflictId: conflict.id, confirmedValue: chosenValue });
-    setBusy(false);
-    if (!result.ok) {
-      setError(result.message ?? "Something went wrong.");
-      return;
+    try {
+      // Round 32 (lupe 4738057818): a fetch rejection or a res.json()
+      // throw used to escape here, so setBusy(false) never ran, no
+      // error was shown, and the Confirm button stayed disabled until
+      // the page was reloaded. The finally always releases the button,
+      // and the catch surfaces the error.
+      const result = await post({ conflictId: conflict.id, confirmedValue: chosenValue });
+      if (!result.ok) {
+        setError(result.message ?? "Something went wrong.");
+        return;
+      }
+      setDone({ message: result.message ?? "", edits: result.edits ?? [] });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Something went wrong.");
+    } finally {
+      setBusy(false);
     }
-    setDone({ message: result.message ?? "", edits: result.edits ?? [] });
   }
 
   async function undo(): Promise<void> {
     if (busy) return;
     setBusy(true);
     setError(null);
-    const result = await post({ conflictId: conflict.id, revert: true });
-    setBusy(false);
-    if (!result.ok) {
-      setError(result.message ?? "Something went wrong.");
-      return;
+    try {
+      // Round 32 (lupe 4738057818): same stuck-busy failure on the
+      // undo path; the finally always releases the button.
+      const result = await post({ conflictId: conflict.id, revert: true });
+      if (!result.ok) {
+        setError(result.message ?? "Something went wrong.");
+        return;
+      }
+      // A successful undo re-opens the conflict, so the card goes back to
+      // the question: the owner can answer it again instead of staring at
+      // an Undo button for a resolution that no longer exists.
+      setDone(null);
+      setSelected(null);
+      setCustomValue("");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Something went wrong.");
+    } finally {
+      setBusy(false);
     }
-    // A successful undo re-opens the conflict, so the card goes back to
-    // the question: the owner can answer it again instead of staring at
-    // an Undo button for a resolution that no longer exists.
-    setDone(null);
-    setSelected(null);
-    setCustomValue("");
   }
 
   if (done) {

@@ -873,7 +873,8 @@ describe("knowledge-contradiction resolve", () => {
     const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
     expect(result.ok).toBe(true);
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
-    expect(harness.deps.replaceFact.mock.calls[0]?.[1]).toMatchObject({
+    const confirmCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(confirmCall[1]).toMatchObject({
       objectValue: "Premium",
       sourceText: "The premium plan costs $150/week."
     });
@@ -901,7 +902,8 @@ describe("knowledge-contradiction resolve", () => {
     // The undo restores the original source text, not the canned
     // "Undo of owner-confirmed value: Premium".
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
-    expect(harness.deps.replaceFact.mock.calls[1]?.[1]).toMatchObject({
+    const undoCall = harness.deps.replaceFact.mock.calls[1] as unknown[];
+    expect(undoCall[1]).toMatchObject({
       objectValue: "Premium",
       sourceText: "The premium plan costs $100/week."
     });
@@ -966,7 +968,8 @@ describe("knowledge-contradiction resolve", () => {
     const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
     expect(undone.ok).toBe(true);
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
-    expect(harness.deps.replaceFact.mock.calls[1]?.[1]).toMatchObject({
+    const undoCall = harness.deps.replaceFact.mock.calls[1] as unknown[];
+    expect(undoCall[1]).toMatchObject({
       objectValue: "weekly fee of $100/week",
       sourceText: "Our weekly rate is $100/week."
     });
@@ -1029,7 +1032,8 @@ describe("knowledge-contradiction resolve", () => {
     // matches), but it writes the stored original, not the canned
     // string, so the fact keeps the original sentence.
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(3);
-    expect(harness.deps.replaceFact.mock.calls[2]?.[1]).toMatchObject({
+    const retryCall = harness.deps.replaceFact.mock.calls[2] as unknown[];
+    expect(retryCall[1]).toMatchObject({
       objectValue: "Premium",
       sourceText: "The premium plan costs $100/week."
     });
@@ -1092,7 +1096,8 @@ describe("knowledge-contradiction resolve", () => {
     const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, harness.deps);
     expect(undone.ok).toBe(true);
     expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
-    expect(harness.deps.replaceFact.mock.calls[0]?.[1]).toMatchObject({
+    const undoCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(undoCall[1]).toMatchObject({
       objectValue: "Premium",
       sourceText: "Undo of owner-confirmed value: Premium"
     });

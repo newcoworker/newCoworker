@@ -31,6 +31,16 @@ export type ConflictEditRecord = {
   after: string;
   status: "rewritten" | "skipped" | "failed" | "unchanged";
   reason?: string;
+  /**
+   * Memory facts only: the source_text before and after the rewrite.
+   * `before`/`after` carry the object value, so without these the undo
+   * cannot put a source_text-only rewrite back: it would write a
+   * canned string and the original sentence would be lost. Records
+   * written before round 32 carry neither; the undo falls back to the
+   * canned string for those.
+   */
+  sourceTextBefore?: string;
+  sourceTextAfter?: string;
   /** Write-back address, so the undo can find the same spot again. */
   ref: ConflictLocationRef;
 };

@@ -1125,6 +1125,12 @@ async function rewriteMemoryFactLocation(
       source: location.source,
       before: matching.object_value ?? location.excerpt,
       after: newObjectValue,
+      // Round 32 (lupe 4738666921): the record must carry the source
+      // text both ways. `before`/`after` are the object value, so a
+      // source_text-only rewrite would leave the undo with no copy of
+      // the original sentence and it would write a canned string.
+      sourceTextBefore: sourceText,
+      sourceTextAfter: newSourceText,
       status: "rewritten",
       ref: location.ref
     }
@@ -1586,7 +1592,14 @@ async function revertEdit(
           retirePredicate: ref.predicate,
           predicate: ref.predicate,
           objectValue: edit.before,
-          sourceText: `Undo of owner-confirmed value: ${edit.before}`,
+          // Round 32 (lupe 4738666921): restore the stored original
+          // source text when the record carries it. The canned string
+          // is only for records written before the fix, which stored
+          // no copy of the original.
+          sourceText:
+            edit.sourceTextBefore !== undefined
+              ? edit.sourceTextBefore
+              : `Undo of owner-confirmed value: ${edit.before}`,
           confirmRemoval: true
         },
         {},
