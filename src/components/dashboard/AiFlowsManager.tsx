@@ -6930,6 +6930,22 @@ function StepFields({
                 Teammates in the rotating window take turns ringing first; anyone after it keeps their spot (the last resort stays last).
               </p>
             </div>
+            <label className="flex items-center gap-2 text-xs text-parchment/70">
+              <input
+                type="checkbox"
+                checked={Boolean(step.reachTeammate?.reachAssignedAgentFirst)}
+                onChange={(ev) =>
+                  patchStep(index, {
+                    reachTeammate: {
+                      refs: [],
+                      ...step.reachTeammate,
+                      reachAssignedAgentFirst: ev.target.checked ? true : undefined
+                    }
+                  })
+                }
+              />
+              Ring the contact&apos;s assigned agent first
+            </label>
             <Field
               label="Each phone rings for (seconds, optional)"
               value={
