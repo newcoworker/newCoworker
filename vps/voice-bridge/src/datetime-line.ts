@@ -4,8 +4,8 @@
  * the VPS standalone, so it can't import across the repo), keep the two in
  * sync (tests/datetime-line.test.ts asserts equality). Without this the
  * model can't resolve "tomorrow at 2pm" into the ISO times the calendar
- * tools require. Business-local when `businesses.timezone` is set; UTC
- * fallback otherwise.
+ * tools require. Local time in the provided zone when one is set (the zone
+ * may be the caller's, not the business's); UTC fallback otherwise.
  *
  * Kept dependency-free in its own module so repo-root tests and typecheck
  * can import it without pulling the bridge's runtime deps (@google/genai,
@@ -38,10 +38,10 @@ export function currentDateTimeLine(now: Date = new Date(), timeZone?: string | 
         timeZoneName: "short"
       }).format(now);
       return (
-        `Current date/time for this business: ${local} (timezone: ${tz}). ` +
+        `Current date/time: ${local} (timezone: ${tz}). ` +
         `The UTC instant is ${now.toISOString()}. ` +
-        `Resolve relative dates like "today", "tomorrow", or "next Tuesday" against the ` +
-        `business-local time above, and speak to people in their local time. When calling ` +
+        `Resolve relative dates like today, tomorrow, or next Tuesday against the ` +
+        `local time above, and speak to people in their local time. When calling ` +
         `calendar or scheduling tools, pass ISO 8601 times and the ${tz} timezone unless ` +
         `another timezone is explicitly requested.`
       );
