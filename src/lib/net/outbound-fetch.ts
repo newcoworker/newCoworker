@@ -345,6 +345,13 @@ export async function guardedFetch(
         headers: responseHeaders
       });
     }
+  } catch (err) {
+    // Destroying the agents on abort errors a pending request with
+    // ClientDestroyedError, which would mask why the call ended. When
+    // the abort fired, the abort reason is the contract: TimeoutError
+    // for the deadline, the caller's reason for an external abort.
+    if (aborter.signal.aborted) throw aborter.signal.reason;
+    throw err;
   } finally {
     clearTimeout(timer);
     init.signal?.removeEventListener("abort", onExternalAbort);
