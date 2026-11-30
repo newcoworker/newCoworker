@@ -25,9 +25,9 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
-import { resolveTimezone } from "../timezone.ts";
+import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
-import { applyLeadFacingSourceNames } from "../leads/public_lead_source.ts";
+import { applyLeadFacingSourceNames, overridesFromVars } from "../leads/public_lead_source.ts";
 import { scrubUnsourcedIndustry } from "./industry_source.ts";
 import {
   WARM_CALL_DEFAULT_RESPONSE_MINUTES,
@@ -111,6 +111,35 @@ export function resolveStaffZone(
       businessTimezone: scope.businessTimezone
     }).zone ?? ""
   );
+}
+
+/**
+ * Resolve a place_ai_call window against the contact's own clock (Nov 23
+ * rule): the contact zone wins over a zone typed into the step. With no
+ * contact zone the normal recipient resolution applies (typed zone, then
+ * location, then business). Sleep/wait steps keep the zone typed into the
+ * step, so they do not use this helper. No step carries a "locked" flag
+ * today, so the locked-keeps-typed-zone clause has no carrier yet.
+ */
+export function resolveCallWindowZone(scope: StepScope, explicit?: string | null): string {
+  const contact = normalizeIanaTimezone(scope.contactTimezone);
+  if (contact) return contact;
+  return resolveRecipientZone(scope, explicit);
+}
+
+/**
+ * Resolve a route_to_team offer window against the staff clock, with the
+ * offered teammate's own zone first when the caller knows it (single-offer
+ * path). A shared deadline (broadcast / ladder rounds) passes no member, so
+ * the location, then the business, decides. Undefined in, undefined out.
+ */
+export function resolveOfferWindow(
+  scope: StepScope,
+  window: RouteOfferWindow | undefined,
+  teamMemberTimezone?: string | null
+): RouteOfferWindow | undefined {
+  if (!window) return undefined;
+  return { ...window, timezone: resolveStaffZone(scope, window.timezone, teamMemberTimezone) };
 }
 
 export type StepScope = {
@@ -1103,9 +1132,9 @@ function emailGoesToLead(to: string, scope: StepScope): boolean {
   return false;
 }
 
-/** Lead-facing prose: internal vendor names become the public site name. */
-function leadFacingCopy(text: string): string {
-  return applyLeadFacingSourceNames(text).text;
+/** Lead-facing prose: internal vendor names become the public site name. A business's display-name overrides (seeded into the run vars at run start) rewrite the built-in spelling to the tenant's spelling. */
+function leadFacingCopy(text: string, scope: StepScope): string {
+  return applyLeadFacingSourceNames(text, overridesFromVars(scope.vars ?? {})).text;
 }
 
 /**
@@ -1473,7 +1502,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
     }
     case "reply_to_comment": {
       const replyBody = leadFacingCopy(
-        renderTemplate(step.body, scope, { collapseEmpty: true }).trim()
+        renderTemplate(step.body, scope, { collapseEmpty: true }).trim(),
+        scope
       );
       if (!replyBody) {
         return { ok: false, error: "reply_to_comment: body is empty after templating" };
@@ -1638,7 +1668,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         renderTemplate(shielded, scope, { collapseEmpty: true })
           .split(SHARE_URL_SENTINEL)
           .join(SHARE_URL_TOKEN)
-          .trim()
+          .trim(),
+        scope
       );
       const toRaw = renderTemplate(step.to, scope).trim();
       // Same lead-data-gap semantics as send_sms: a TEMPLATED recipient that
@@ -1739,10 +1770,12 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       let subject = renderTemplate(step.subject, scope).trim();
       let body = renderTemplate(step.body, scope).trim();
       // Only mail whose recipient is the lead. A QT email to the owner keeps
-      // the internal source name in the body.
-      if (emailGoesToLead(to, scope)) {
-        subject = leadFacingCopy(subject);
-        body = leadFacingCopy(body);
+      // the internal source name in the body. A business with a display-name
+      // override is the exception: the tenant chose that spelling for every
+      // surface, owner mail included, so the override rewrites both.
+      if (emailGoesToLead(to, scope) || overridesFromVars(scope.vars ?? {})) {
+        subject = leadFacingCopy(subject, scope);
+        body = leadFacingCopy(body, scope);
       }
       // Same lead-data-gap semantics as send_sms / send_whatsapp /
       // share_document: a TEMPLATED recipient that resolved to nothing usable
@@ -2221,7 +2254,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? { minutes: Math.min(Math.max(1, Math.round(step.minutes)), MAX_WAIT_MINUTES) }
             : {}),
           ...(step.untilTime ? { untilTime: step.untilTime } : {}),
-          ...(step.timezone ? { timezone: step.timezone } : {}),
+          // A literal zone stays literal; blank or "recipient" resolves
+          // against the run contact / step location / business.
+          ...(step.timezone ? { timezone: resolveRecipientZone(scope, step.timezone) } : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
         }
@@ -2311,7 +2346,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // sentence at a stranger's voicemail is not.
       const voicemailScript = step.voicemailTemplate
         ? leadFacingCopy(
-            renderTemplate(step.voicemailTemplate, scope, { collapseEmpty: true }).trim()
+            renderTemplate(step.voicemailTemplate, scope, { collapseEmpty: true }).trim(),
+            scope
           )
         : "";
       // An all-empty render is dropped, same as the voicemail script: a note
@@ -2355,7 +2391,18 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),
-        ...(step.callWindow ? { callWindow: step.callWindow } : {}),
+        // The worker enforces this window against the recipient clock; the
+        // planner resolves it here (same scope, same claim) so the resolved
+        // zone is what the worker sees. Nov 23 rule: the contact's own zone
+        // wins over a zone typed into the step.
+        ...(step.callWindow
+          ? {
+              callWindow: {
+                ...step.callWindow,
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
+              }
+            }
+          : {}),
         ...(typeof step.waitMinutes === "number" ? { waitMinutes: step.waitMinutes } : {}),
         saveAs,
         marker

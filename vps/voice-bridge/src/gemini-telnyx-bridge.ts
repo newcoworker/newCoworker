@@ -23,7 +23,7 @@ import {
   intakeSystemInstruction,
   type CapturedLead
 } from "./intake.js";
-import { midCallLeadBrief } from "./public-lead-source.js";
+import { midCallLeadBrief, type PublicLeadSourceOverrides } from "./public-lead-source.js";
 import {
   createTranscriptRecorder,
   extractTranscriptionFrame,
@@ -487,8 +487,18 @@ export type GeminiBridgeOptions = {
   /** Second, firmer coordinator prompt this many ms before `sessionMaxMs`. */
   finalNudgeBeforeMs: number;
   businessName: string;
-  /** Business IANA timezone for the date/time prompt line; undefined/null = UTC. */
+  /** Business IANA timezone for the availability guard; undefined/null = UTC. */
   businessTimezone?: string | null;
+  /**
+   * Resolved clock for this call's datetime line (contact, then location,
+   * then business for a recipient; team member, then location, then
+   * business for staff), resolved once per call in index.ts. Null keeps
+   * the UTC wording. Falls back to businessTimezone for a caller that
+   * predates the resolved clock. The availability guard above keeps
+   * reading businessTimezone until its own follow-up wires it to this
+   * clock, so the two must stay separate options.
+   */
+  callTimezone?: string | null;
   /** When set, registers a `transfer_to_owner` function tool on the Live session. */
   transfer?: TransferCapability;
   /** When set, registers an `end_call` tool so the assistant can hang up when done. */
@@ -526,6 +536,12 @@ export type GeminiBridgeOptions = {
    * is off, so the system instruction stays byte-identical.
    */
   salesModeNote?: string;
+  /**
+   * The business's lead-source display names (tenant A: ReferralExchange
+   * shows as "Realestateagents.com"). Read once per call in index.ts. Null
+   * when the business sets none, which keeps the built-in spelling.
+   */
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null;
   /**
    * When set, the session runs the HomeLight lead-intake persona instead of the
    * normal receptionist/staff personas (the live client was connected after both
@@ -1507,7 +1523,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     intakeOpener(
       opts.businessName,
       opts.intake?.persona,
-      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound"
+      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound",
+      opts.leadSourceDisplayNames
     );
 
   /**
@@ -1652,14 +1669,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       const greetIsStaff = greetIdentity != null && greetIdentity.kind !== "customer";
       let greetingText: string;
       if (intake) {
-        const outboundIntake = intake.allowTransfer || opts.direction === "outbound";
         // Shared with intakeSystemInstruction so the cue can never quote a
-        // different opening line than the system prompt scripted.
-        const opener = intakeOpener(
-          opts.businessName,
-          intake.persona,
-          outboundIntake ? "outbound" : "inbound"
-        );
+        // different opening line than the system prompt scripted. Goes
+        // through intakeOpenerText (the one shared helper) so the greeting
+        // cue, the post-accept cue, and the system prompt all read the same
+        // line, including the tenant display-name map.
+        const opener = intakeOpenerText();
         // "Only once / never restart" mirrors the system instruction's
         // barge-in guard on every variant. A transfer-enabled session
         // follows its call script; a plain outbound call runs its capture
@@ -2012,13 +2027,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // voicemail script's callback number) before the model can speak one.
   if (opts.listenOnly) declarations.length = 0;
 
+  // The datetime line speaks on the call's resolved clock. A caller that
+  // predates it still gets the business zone, the historical behaviour.
+  const callTimezone = opts.callTimezone ?? opts.businessTimezone ?? null;
+
   const systemInstructionText = opts.listenOnly
     ? WARM_CALL_LISTEN_INSTRUCTION
     : intake
     ? intakeSystemInstruction(
         opts.businessName,
         intake.persona,
-        opts.businessTimezone,
+        callTimezone,
         intakeCaptureFields,
         hasEndCall,
         intake.allowTransfer ? { agentName: intake.transferAgentName } : undefined,
@@ -2029,7 +2048,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         Boolean(ivrGate),
         intake.voicemailScript,
         Boolean(opts.deterministicVoicemail),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -2037,7 +2057,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         voiceToolsReady,
         opts.vault,
         opts.customerMemorySummary,
-        opts.businessTimezone,
+        callTimezone,
         opts.callerIdentity,
         hasEndCall,
         opts.flowContextNote,
@@ -2046,7 +2066,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         opts.languagePrefs,
         // Only teach the tool when it was actually declared above.
         declarations.some((d) => d.name === "start_translator_mode"),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       );
   numberGuard?.allowText(systemInstructionText);
 
@@ -3258,7 +3279,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             briefedNote = next;
             if (!delta) return;
             session.sendRealtimeInput({
-              text: midCallLeadBrief(delta)
+              text: midCallLeadBrief(delta, opts.leadSourceDisplayNames)
             });
             console.log("gemini-bridge: mid-call brief delivered", {
               callControlId: opts.callControlId,

@@ -189,6 +189,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
@@ -289,7 +290,11 @@ import {
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
-import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  findActiveContactRefStep,
+  resolveContactRef,
+  resolveFromMatchesRefValues
+} from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
   persistDetectedContactLanguage,
@@ -448,7 +453,13 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
-import { textForLead } from "../_shared/leads/public_lead_source.ts";
+import {
+  canonicalizeExtractedSourceField,
+  LEAD_SOURCE_DISPLAY_NAMES_VAR,
+  overridesFromVars,
+  readLeadSourceDisplayNames,
+  textForLead
+} from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -1261,6 +1272,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   if (scope.vars.claimed_agent_eta_minutes === undefined) {
     scope.vars.claimed_agent_eta_minutes = "0";
   }
+  // Same rule for the business's lead-source display names: a tenant that
+  // sets one (tenant A: ReferralExchange shows as "Realestateagents.com")
+  // has it seeded into the run vars once, so every render path in the run
+  // reads the same map without its own database read. Only seed when
+  // missing, so a resume keeps the value already persisted into
+  // run.context.vars. A failed read leaves the var unset and the run keeps
+  // the built-in spelling.
+  if (scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] === undefined) {
+    const displayNames = await readLeadSourceDisplayNames(supabase, run.business_id);
+    if (displayNames) {
+      scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] = JSON.stringify(displayNames);
+    }
+  }
   // Same rule for a calendar guest: "none" / "" until a per-guest enqueue
   // wrote this run's attendee, so a phone-vs-email branch stays closed on
   // every other run and a resume keeps the guest already stored.
@@ -1461,7 +1485,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
-
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1680,14 +1703,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // to come. Best-effort, like the phone-key read: no such step leaves the
   // zone unset, and the location, then the business clock decides.
   if (!contactPhoneKey()) {
-    const refEntry = flat.find(
-      (e, i) =>
-        i >= resolvedIndex &&
-        e.step.type === "send_sms" &&
-        e.step.toRef?.source === "contact" &&
-        isOnActivePath(e.branchPath, scope.vars)
-    );
-    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    const ref = findActiveContactRefStep(flat, resolvedIndex, scope.vars);
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
@@ -6203,6 +6219,23 @@ function appendActionTaken(scope: Scope, description: string): void {
  */
 
 /**
+ * Repair a logo-read garble filed as web_source at extract time. The browse
+ * extractor reads the referral portal's "Web Source" row, which is often a
+ * site logo, and files "RealRealEstateAgents.com". Filed raw, that garble
+ * reaches every surface that reads vars.web_source directly (emails,
+ * summaries, speech). Other fields pass through untouched. With no display
+ * name override the garble still collapses to the built-in spelling.
+ */
+function canonicalizeExtractedWebSource(out: Record<string, string>, scope: Scope): void {
+  if (typeof out.web_source !== "string" || !out.web_source.trim()) return;
+  out.web_source = canonicalizeExtractedSourceField(
+    "web_source",
+    out.web_source,
+    overridesFromVars(scope.vars)
+  );
+}
+
+/**
  * Run extraction output through the self-number scrub and record what was
  * discarded. A cleared field goes back to "" so email_extract's
  * fillOnlyEmpty backfill gets its chance, and the owner's outcome line says
@@ -6507,6 +6540,7 @@ async function browseStep(
   // Scrub BEFORE the link/screenshot passthroughs join the map, so the
   // actions_taken note only ever names real extraction fields.
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_extract");
+  canonicalizeExtractedWebSource(out, scope);
   // The page wins over the model. A phrase still on the page overwrites the
   // extracted value (a swallowed click that left the original button up).
   const forced = applyForceWhenText([pageText, page.html], action.forceWhenText, out);
@@ -6612,6 +6646,7 @@ async function extractTextStep(
     });
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "extract_text");
+  canonicalizeExtractedWebSource(out, scope);
 
   Object.assign(scope.vars, out);
   rememberReferralId(scope.vars, [action.text]);
@@ -6737,6 +6772,7 @@ async function emailExtractStep(
     );
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   return { kind: "ok", result: { found: true, vars: out } };
@@ -6825,6 +6861,7 @@ async function docExtractStep(
   const raw: Record<string, string> = {};
   for (const f of action.fields) raw[f.name] = payload.data?.vars?.[f.name] ?? "";
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "doc_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   return {
     kind: "ok",
@@ -7690,6 +7727,7 @@ async function browseActionStepAttempt(
       raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
     }
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+    canonicalizeExtractedWebSource(out, scope);
     const readsClaim = action.fields.some((field) => field.name === "claim_state");
     if (readsClaim) {
       const decided = confirmClaimState({
@@ -9211,7 +9249,9 @@ async function sendWhatsAppStep(
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
   // Contact-ref bodies are rendered in this function, after the planner.
   // Teammate WhatsApp keeps the internal vendor name.
-  if (!internalAgentSend) bodyText = textForLead(bodyText, true);
+  if (!internalAgentSend) {
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
+  }
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -9699,9 +9739,13 @@ async function sendSmsStep(
   // The planner left the vendor name in place. Rewrite only once the
   // recipient is known to be a lead (or a group the lead is in).
   if (!internalAgentSend || groupSend) {
-    bodyText = textForLead(bodyText, true);
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
     if (action.quiet) {
-      action.quiet.emailSubject = textForLead(action.quiet.emailSubject, true);
+      action.quiet.emailSubject = textForLead(
+        action.quiet.emailSubject,
+        true,
+        overridesFromVars(scope.vars)
+      );
     }
   }
   // Lead-contact quiet hours: inside the configured overnight window the lead
@@ -14304,10 +14348,13 @@ async function routeToTeamStep(
     else delete routing.first_to_claim;
     // After-hours offer window: the offer SMS still goes out now, but inside
     // the quiet window the claim deadline extends to quietEnd + grace so the
-    // countdown effectively starts in the morning. The resolved deadline is
-    // exposed to the template as {{offer.deadline}} in the owner's zone.
+    // countdown effectively starts in the morning. The window resolves on the
+    // offered teammate's own clock (their zone, then the step location, then
+    // the business); the resolved deadline is exposed to the template as
+    // {{offer.deadline}} in that zone.
     const nowMs = Date.now();
-    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
+    const offerWindow = resolveOfferWindow(scope, action.offerWindow, agent.timezone);
+    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
     // Absolute deadline, so a later ladder touch cannot refresh late-claim
     // eligibility by bumping updated_at. respond_by_at is the park column
     // the sweep reads; this stamp is the clock the matcher reads.
@@ -14319,7 +14366,7 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14708,8 +14755,11 @@ async function remindOrOwnerFallback(
   const nowMs = Date.now();
   // Reuse the offer-window helper so a round that would land inside quiet
   // hours is pushed to the morning instead of firing overnight. Each re-park
-  // lands OUTSIDE the window, so the ladder always advances.
-  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, action.offerWindow);
+  // lands OUTSIDE the window, so the ladder always advances. A ladder round
+  // has no single offeree, so the window resolves on the location, then the
+  // business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, offerWindow);
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
@@ -15001,8 +15051,11 @@ async function routeBroadcastStep(
   }
 
   const nowMs = Date.now();
-  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
-  const deadlineText = formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC");
+  // One shared deadline for every recipient, so the window resolves on the
+  // location, then the business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
+  const deadlineText = formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC");
   // One signed MMS URL shared by every recipient (same run, same screenshot).
   const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
 
@@ -15088,9 +15141,9 @@ type RosterSelectionRow = {
   id: string;
   name: string;
   phone_e164: string;
+  timezone?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
-  timezone?: string | null;
   routing_enabled?: boolean | null;
   named_routing_enabled?: boolean | null;
   named_broadcast_enabled?: boolean | null;
@@ -15711,7 +15764,11 @@ async function contactOwnerAgent(
       "rotation"
     );
     if (available.length === 0) return null;
-    return { name: m.name ?? "", phone: m.phone_e164.trim() };
+    // The owner's own zone rides along for the offer window: routeToTeamStep
+    // resolves the claim deadline on the offered teammate's clock, same as a
+    // roster pick from pickRosterAgent.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { name: m.name ?? "", phone: m.phone_e164.trim(), ...(zone ? { timezone: zone } : {}) };
   } catch (e) {
     console.error("contactOwnerAgent", e);
     return null;
@@ -15952,7 +16009,13 @@ async function pickNextAgent(
       }
     }
     const pick = pickRosterAgent(
-      rotationRoster.map((r) => ({ name: r.name, phone: r.phone_e164 })),
+      rotationRoster.map((r) => ({
+        name: r.name,
+        phone: r.phone_e164,
+        ...(typeof r.timezone === "string" && r.timezone.trim()
+          ? { timezone: r.timezone.trim() }
+          : {})
+      })),
       tried,
       leadPhoneE164(scope)
     );
