@@ -15,6 +15,7 @@
  * steps). An empty page stays empty.
  */
 import { isPlaceholderLeadName, renderTemplate } from "./engine.ts";
+import { trimEdgeChars } from "../text_trim.ts";
 
 /** Appended to the extraction prompt on the single empty-answer retry. */
 export const EMPTY_EXTRACT_RETRY_HINT =
@@ -139,10 +140,10 @@ function sourceHasLeadIdentity(sourceText: string): boolean {
 }
 
 function normKey(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+  return trimEdgeChars(
+    raw.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+    "_"
+  );
 }
 
 function stripPrefix(norm: string): string {

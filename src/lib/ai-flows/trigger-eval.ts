@@ -10,6 +10,7 @@
 import { tenantEmailDomain } from "@/lib/email/tenant-mailbox";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
 import { OUTREACH_REPLY_MARKER } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 const URL_RE = /https?:\/\/[^\s<>"')]+/i;
 
@@ -17,7 +18,7 @@ const URL_RE = /https?:\/\/[^\s<>"')]+/i;
 export function firstUrlInText(text: string): string | null {
   const m = URL_RE.exec(text);
   if (!m) return null;
-  return m[0].replace(/[.,;:!?]+$/, "");
+  return trimTrailingChars(m[0], ".,;:!?");
 }
 
 /** Safe regex test, an invalid pattern never throws, it just fails to match. */

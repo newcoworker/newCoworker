@@ -2,16 +2,20 @@
  * URL slugs for blog posts: lowercase ASCII words joined by hyphens.
  * Diacritics fold to their base letters so Spanish titles slug cleanly.
  */
+import { trimEdgeChars, trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 export function slugifyBlogTitle(title: string): string {
-  return title
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80)
-    .replace(/-+$/g, "");
+  return trimTrailingChars(
+    trimEdgeChars(
+      title
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-"),
+      "-"
+    ).slice(0, 80),
+    "-"
+  );
 }
 
 /**
