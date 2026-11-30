@@ -26,8 +26,10 @@
  * who is the only recipient and is on time off does not silence the alert.
  */
 import {
+  attachMemberClocks,
   filterRosterByAvailability,
   localClock,
+  memberOffIds,
   type AvailabilityInput,
   type LocalClock
 } from "./engine.ts";
@@ -36,6 +38,8 @@ import type { HandoffAiTakeover, HandoffContext } from "../voice_handoff.ts";
 export type RosterPhoneRow = AvailabilityInput & {
   name?: string | null;
   phone_e164?: string | null;
+  /** The member's own IANA zone (ai_flow_team_members.timezone). */
+  timezone?: string | null;
 };
 
 export type RosterAvailability = {
@@ -60,7 +64,7 @@ export type AvailabilityDb = {
 type RowResult = { data: unknown; error: { message: string } | null };
 
 const ROSTER_COLUMNS =
-  "id, name, phone_e164, weekly_schedule, preferred_windows, " +
+  "id, name, phone_e164, weekly_schedule, preferred_windows, timezone, " +
   "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled, tags";
 
 /** Coerce a phone or id without a branch the coverage set cannot hit. */
@@ -234,10 +238,11 @@ async function must(query: PromiseLike<RowResult>): Promise<unknown> {
 }
 
 /**
- * Active roster, time off covering the business-local today, and the owner
- * alert number. Throws on any lookup error so a flow run retries instead of
- * ringing someone whose time off we failed to read. Callers on a live
- * inbound leg catch that and leave the existing targets in place.
+ * Active roster (each row carrying its own local clock), time off covering
+ * each member's own local today, and the owner alert number. Throws on any
+ * lookup error so a flow run retries instead of ringing someone whose time
+ * off we failed to read. Callers on a live inbound leg catch that and leave
+ * the existing targets in place.
  */
 export async function loadRosterAvailability(
   db: AvailabilityDb,
@@ -268,7 +273,8 @@ export async function loadRosterAvailability(
       .maybeSingle()
   );
 
-  const clock = localClock(now, (bizData as { timezone?: string | null }).timezone ?? null);
+  const businessTimezone = (bizData as { timezone?: string | null }).timezone ?? null;
+  const clock = localClock(now, businessTimezone);
   const roster: RosterPhoneRow[] = [];
   for (const row of asList(rosterData)) {
     if (!row) continue;
@@ -276,17 +282,19 @@ export async function loadRosterAvailability(
     if (!id) continue;
     roster.push({ ...(row as RosterPhoneRow), id });
   }
-  const offIds = new Set<string>();
-  for (const row of asList(offData)) {
-    if (!row) continue;
-    const rec = row as { member_id?: unknown; starts_on?: unknown; ends_on?: unknown };
-    const memberId = text(rec.member_id);
-    if (!memberId) continue;
-    const starts = text(rec.starts_on);
-    const ends = text(rec.ends_on);
-    if (starts <= clock.isoDate && ends >= clock.isoDate) offIds.add(memberId);
-  }
+  // Each member's schedule, preferred windows, and time-off dates are
+  // evaluated in their own zone (team member, then business). The roster
+  // rows carry their clock, so every consumer below (handoff targets,
+  // summary recipients, flow alerts, handoff context) uses it without
+  // changing its call shape; `clock` stays the business clock for callers
+  // that still pass a single clock.
+  const clockedRoster = attachMemberClocks(roster, now, businessTimezone);
+  const offIds = memberOffIds(
+    asList(offData) as { member_id?: unknown; starts_on?: unknown; ends_on?: unknown }[],
+    clockedRoster,
+    clock
+  );
   const ownerE164 =
     text((ownerData as { forward_to_e164?: string | null } | null)?.forward_to_e164) || null;
-  return { roster, offIds, clock, ownerE164 };
+  return { roster: clockedRoster, offIds, clock, ownerE164 };
 }
