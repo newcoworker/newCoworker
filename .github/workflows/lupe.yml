@@ -12,12 +12,12 @@ name: lupe
 # the ref that is running, which for pull_request is the PR head.
 # workflow_dispatch may set profile (chill or assertive), thorough (true
 # or false), and max_cost (USD, default 10). pull_request stays chill,
-# thorough false, and the three dollar cap. The old cap of 2 failed PR
-# 2301 (and any similar large diff) on a projected $2.18 before review,
-# while the actual review of that head cost about $2.02. The cap is a
-# projection guard, not a charge. Dispatch is unchanged.
+# thorough false, and the two dollar cap, except PR 2206. That diff
+# projects over 2 dollars after the first chunk, and a second dispatched
+# run leaves a cancelled lupe check that blocks auto-merge. Remove the
+# 2206 clause after that pull request merges.
 # v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
-# cap. The pull_request cap stays 3. Dispatch still uses max_cost
+# cap. The pull_request cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run checks out the target PR head from the API. The ref that
 # contains this file is not that head, and the gate skips when SHA is not
@@ -173,7 +173,7 @@ jobs:
 
       # Same shell exports GITHUB_EVENT_PATH and starts node. A uses: step
       # does not see a path set earlier. Loupe is public: fetch with no
-      # Authorization header. pull_request stays chill / thorough false / $3.
+      # Authorization header. pull_request stays chill / thorough false / $2.
       # Dispatch passes the inputs. thorough must be the string true.
       - name: Loupe review
         id: loupe
@@ -190,7 +190,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
           LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
-          LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '3' }}
+          LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}
           LUPE_SHA: c415d82aa3fa57dfdace26eeec9011425d09713f
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
