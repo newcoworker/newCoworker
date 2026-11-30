@@ -1513,7 +1513,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     intakeOpener(
       opts.businessName,
       opts.intake?.persona,
-      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound"
+      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound",
+      opts.leadSourceDisplayNames
     );
 
   /**
@@ -1658,14 +1659,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       const greetIsStaff = greetIdentity != null && greetIdentity.kind !== "customer";
       let greetingText: string;
       if (intake) {
-        const outboundIntake = intake.allowTransfer || opts.direction === "outbound";
         // Shared with intakeSystemInstruction so the cue can never quote a
-        // different opening line than the system prompt scripted.
-        const opener = intakeOpener(
-          opts.businessName,
-          intake.persona,
-          outboundIntake ? "outbound" : "inbound"
-        );
+        // different opening line than the system prompt scripted. Goes
+        // through intakeOpenerText (the one shared helper) so the greeting
+        // cue, the post-accept cue, and the system prompt all read the same
+        // line, including the tenant display-name map.
+        const opener = intakeOpenerText();
         // "Only once / never restart" mirrors the system instruction's
         // barge-in guard on every variant. A transfer-enabled session
         // follows its call script; a plain outbound call runs its capture
