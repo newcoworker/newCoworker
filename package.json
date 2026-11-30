@@ -74,6 +74,7 @@
     "ssh2": "^1.17.0",
     "stripe": "^23.2.0",
     "tailwindcss": "^4.2.2",
+    "undici": "^8.13.1",
     "web-push": "^3.6.7",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "zod": "^4.6.7"
@@ -99,7 +100,6 @@
     "sharp": "^0.35.5",
     "tsx": "^4.23.15",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "undici": "^8.13.1",
     "vitest": "^5.1.1"
   },
   "optionalDependencies": {

@@ -42,7 +42,10 @@ describe("isBlockedIp", () => {
       "::ffff:a9fe:a9fe",
       "0:0:0:0:0:ffff:192.168.0.1",
       "::ffff:not-an-ip",
-      "ff02::1"
+      "ff02::1",
+      // Documentation range 2001:db8::/32, blocked by the shared
+      // classifier (used to be allowed by this helper alone).
+      "2001:db8::1"
     ]) {
       expect(isBlockedIp(blocked), blocked).toBe(true);
     }
@@ -59,7 +62,6 @@ describe("isBlockedIp", () => {
       "100.63.0.1",
       "100.128.0.1",
       "169.253.1.1",
-      "2001:db8::1",
       "fe7f::1",
       "::ffff:8.8.8.8",
       "::ffff:808:808"
@@ -137,8 +139,8 @@ describe("normalizeSetmoreUrl", () => {
   });
 
   it("allows a public IPv6 literal", () => {
-    expect(normalizeSetmoreUrl("https://[2001:db8::1]/feed.ics", { label: "Calendar feed" })).toBe(
-      "https://[2001:db8::1]/feed.ics"
+    expect(normalizeSetmoreUrl("https://[2606:4700::1111]/feed.ics", { label: "Calendar feed" })).toBe(
+      "https://[2606:4700::1111]/feed.ics"
     );
   });
 });

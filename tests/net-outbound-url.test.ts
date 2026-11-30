@@ -175,6 +175,19 @@ describe("isBlockedAddress IPv6 ranges", () => {
     expect(isBlockedAddress("FF02::1")).toBe(true);
     expect(isBlockedAddress(" 2606:4700::1111 ")).toBe(false);
   });
+
+  it("blocks a compressed form with more than seven groups", () => {
+    // "::" can only stand in for at most seven groups; eight named
+    // groups around it do not parse, so the input is blocked.
+    expect(isBlockedAddress("1:2:3:4:5:6:7::8")).toBe(true);
+  });
+
+  it("blocks non-string input", () => {
+    expect(isBlockedAddress(undefined as unknown as string)).toBe(true);
+    expect(isBlockedAddress(null as unknown as string)).toBe(true);
+    expect(isBlockedAddress(123 as unknown as string)).toBe(true);
+    expect(isBlockedAddress({} as unknown as string)).toBe(true);
+  });
 });
 
 describe("isBlockedHostname", () => {
@@ -204,6 +217,12 @@ describe("isBlockedHostname", () => {
     "metadata.google.com",
   ])("allows %s", (host) => {
     expect(isBlockedHostname(host)).toBe(false);
+  });
+
+  it("blocks non-string input", () => {
+    expect(isBlockedHostname(undefined as unknown as string)).toBe(true);
+    expect(isBlockedHostname(null as unknown as string)).toBe(true);
+    expect(isBlockedHostname(123 as unknown as string)).toBe(true);
   });
 });
 
@@ -256,8 +275,10 @@ describe("parsePublicUrl", () => {
     expect(parsePublicUrl("https://2130706433/")).toBeNull();
   });
 
-  it("allows a short dotted hostname that is not a four-octet IP", () => {
-    expect(parsePublicUrl("https://1.2.3/")?.hostname).toBe("1.2.3");
+  it("rejects a short dotted form the URL parser canonicalizes into a bare IP", () => {
+    // WHATWG URL reads "1.2.3" as 1.2.0.3, a bare IP host, so it is
+    // rejected like any other bare IP; it is never kept as "1.2.3".
+    expect(parsePublicUrl("https://1.2.3/")).toBeNull();
   });
 
   it("rejects unparseable input and non-strings", () => {
