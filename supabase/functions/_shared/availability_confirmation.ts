@@ -605,13 +605,17 @@ function cuesFromEarlier(lines: string[], index: number): InstantCues {
  * time ambiguous. The carried zone is applied to the clock itself, so a long
  * follow-up does not fall back to the business timezone.
  */
-const OFFER_LINE_RE = /^(?:owner|staff)\s*:\s*(.*)$/i;
+const OFFER_LINE_PREFIX_RE = /^(?:owner|staff)\s*:/i;
 const UNAVAILABLE_RE =
   /\b(?:not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|is(?:n't| not) (?:open|free|available))\b/i;
 
-function offerBody(line: string): string | null {
-  const match = line.trim().match(OFFER_LINE_RE);
-  return match ? match[1].trim() : null;
+export function offerBody(line: string): string | null {
+  const trimmed = line.trim();
+  const match = OFFER_LINE_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rest = trimmed.slice(match[0].length).replace(/^\s+/, "");
+  if (/[\n\r\u2028\u2029]/.test(rest)) return null;
+  return rest.trim();
 }
 
 /**
