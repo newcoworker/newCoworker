@@ -443,3 +443,37 @@ describe("context loading", () => {
     });
   });
 });
+
+describe("the speaker's resolved zone is the turn's clock", () => {
+  it("writes the operator date line on the resolved zone, not the business zone", async () => {
+    // Owner roster zone America/Phoenix, business zone America/New_York.
+    // The mock stands in for the real context load, whose override the
+    // context suite pins: the clock it returns is the resolved zone when
+    // the runner hands one over, else the business zone.
+    vi.mocked(loadOwnerSurfaceContext).mockImplementation(
+      async (_businessId, _surface, _speaker, _deps, opts) =>
+        context({ timezone: opts?.knownZone ?? "America/New_York" })
+    );
+    await runOwnerSurfaceTurn(args({ knownZone: "America/Phoenix" }));
+    const systemInstruction = vi.mocked(runInlineChatTurn).mock.calls[0][0].systemInstruction;
+    expect(systemInstruction).toContain("timezone: America/Phoenix");
+    expect(systemInstruction).not.toContain("timezone: America/New_York");
+  });
+
+  it("hands the resolved zone to the context load", async () => {
+    await runOwnerSurfaceTurn(args({ knownZone: "America/Phoenix" }));
+    const opts = vi.mocked(loadOwnerSurfaceContext).mock.calls[0][4];
+    expect(opts).toMatchObject({ knownZone: "America/Phoenix" });
+  });
+
+  it("falls back to the business zone when no zone was resolved", async () => {
+    vi.mocked(loadOwnerSurfaceContext).mockImplementation(
+      async (_businessId, _surface, _speaker, _deps, opts) =>
+        context({ timezone: opts?.knownZone ?? "America/New_York" })
+    );
+    await runOwnerSurfaceTurn(args());
+    const systemInstruction = vi.mocked(runInlineChatTurn).mock.calls[0][0].systemInstruction;
+    expect(systemInstruction).toContain("timezone: America/New_York");
+    expect(systemInstruction).not.toContain("timezone: America/Phoenix");
+  });
+});

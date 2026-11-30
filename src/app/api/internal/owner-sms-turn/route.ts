@@ -81,7 +81,12 @@ const bodySchema = z.object({
   ownerE164: z.string().min(5).max(32),
   ownerName: z.string().max(200).nullish(),
   text: z.string().trim().min(1).max(4000),
-  jobId: z.string().uuid()
+  jobId: z.string().uuid(),
+  // The texter's already-resolved zone, sent by the SMS worker (the
+  // owner's roster zone when they are on ai_flow_team_members, else the
+  // business zone). Absent on older callers, which keep the business
+  // zone exactly as before.
+  knownZone: z.string().max(100).nullish()
 });
 
 type OwnerSmsTurnBody = z.infer<typeof bodySchema>;
@@ -262,7 +267,10 @@ async function runAcceptedOwnerSmsTurn(body: OwnerSmsTurnBody): Promise<OwnerSms
       // silently split the audit trail at the deploy.
       bridgeUserId: "owner-sms-operator",
       budgetMs: OWNER_SMS_TURN_BUDGET_MS,
-      retryEmptyOnce: true
+      retryEmptyOnce: true,
+      // The worker's resolved clock for this texter, so the engine that
+      // writes the reply and the guard that checks it use the same zone.
+      knownZone: body.knownZone ?? null
     });
     return {
       outcome,
