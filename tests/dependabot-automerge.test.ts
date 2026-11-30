@@ -102,13 +102,36 @@ fail_like_gh() {
   exit 1
 }
 
+if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
+  printf '%s\\n' "$*" >> "$STUB_DIR/workflow-runs.txt"
+  if [ -f "$STUB_DIR/workflow-run-fail-codeql" ] && [ "\${3:-}" = "CodeQL" ]; then
+    echo "gh: HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "merge" ]; then
+  n=\$(cat "$STUB_DIR/merge-attempts" 2>/dev/null || echo 0)
+  n=\$((n + 1))
+  echo "\$n" > "$STUB_DIR/merge-attempts"
+  if [ -f "$STUB_DIR/merge-fail-until" ]; then
+    until=\$(cat "$STUB_DIR/merge-fail-until")
+    if [ "\$n" -le "\$until" ]; then
+      echo "GraphQL: Base branch was modified. Review and try the merge again." >&2
+      exit 1
+    fi
+  fi
   printf '%s\\n' "$*" >> "$STUB_DIR/merges.txt"
   exit 0
 fi
 
 if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   pr="\${3:-}"
+  if [ "\$jq_filter" = ".state" ] && [ -f "$STUB_DIR/pr-state-late.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/pr-state-late.json")"
+    exit 0
+  fi
   apply_jq "\$(cat "$STUB_DIR/pr-\${pr}.json")"
   exit 0
 fi
@@ -187,7 +210,7 @@ function greenChecks() {
   };
 }
 
-function run(sb: Sandbox): { status: number | null; out: string; merges: string } {
+function run(sb: Sandbox): { status: number | null; out: string; merges: string; workflows: string } {
   const script = extractRunScript(readFileSync(WORKFLOW, "utf8"));
   const scriptPath = join(sb.dir, "automerge.sh");
   writeFileSync(scriptPath, script);
@@ -213,14 +236,46 @@ function run(sb: Sandbox): { status: number | null; out: string; merges: string 
   } catch {
     merges = "";
   }
-  return { status: res.status, out: `${res.stdout ?? ""}${res.stderr ?? ""}`, merges };
+  let workflows = "";
+  try {
+    workflows = readFileSync(join(sb.dir, "workflow-runs.txt"), "utf8");
+  } catch {
+    workflows = "";
+  }
+  return { status: res.status, out: `${res.stdout ?? ""}${res.stderr ?? ""}`, merges, workflows };
 }
 
 function topLevelPermissions(yaml: string): string {
-  const start = yaml.search(/^permissions:\s*$/m);
-  const jobs = yaml.search(/^jobs:\s*$/m);
+  const lines = yaml.split("\n");
+  const start = lines.findIndex((line) => /^permissions:/.test(line));
+  const jobs = lines.findIndex((line) => /^jobs:\s*$/.test(line));
   if (start < 0 || jobs < 0 || jobs < start) throw new Error("permissions block not found");
-  return yaml.slice(start, jobs);
+  // Inline empty block: `permissions: {}` carries no scopes.
+  if (/^permissions:\s*\{\s*\}\s*$/.test(lines[start])) return lines[start];
+  return lines.slice(start, jobs).join("\n");
+}
+
+// The permissions block on one job, sliced by indentation: entries sit at
+// 6 spaces, the next key at 4 spaces or less ends the block.
+function jobPermissions(yaml: string, job: string): string {
+  const lines = yaml.split("\n");
+  const jobs = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  if (jobs < 0) throw new Error("jobs block not found");
+  const jobIdx = lines.findIndex((line, i) => i > jobs && new RegExp(`^  ${job}:\\s*$`).test(line));
+  if (jobIdx < 0) throw new Error(`job ${job} not found`);
+  const permIdx = lines.findIndex((line, i) => i > jobIdx && /^    permissions:\s*$/.test(line));
+  if (permIdx < 0) throw new Error(`permissions block not found on job ${job}`);
+  const out: string[] = [lines[permIdx]];
+  for (let i = permIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().length === 0) {
+      out.push("");
+      continue;
+    }
+    if ((line.match(/^ */)?.[0].length ?? 0) <= 4) break;
+    out.push(line);
+  }
+  return out.join("\n");
 }
 
 describe("dependabot auto-merge check-runs errors", () => {
@@ -282,6 +337,49 @@ describe("dependabot auto-merge check-runs errors", () => {
     expect(res.merges).toMatch(/pr merge 1970 /);
   });
 
+  // A GITHUB_TOKEN squash-merge emits no push event, so CodeQL on main
+  // never starts on its own. The merger dispatches it after a merge it
+  // performed, at most once per merge, and a dispatch failure is logged,
+  // never fatal.
+  function codeqlDispatches(workflows: string): string[] {
+    return workflows.split("\n").filter((line) => line.includes("workflow run CodeQL"));
+  }
+
+  it("dispatches CodeQL on main exactly once after a squash-merge", () => {
+    const sb = makeSandbox();
+    seedEligiblePr(sb);
+    writeJson(sb, "check-runs.json", greenChecks());
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 1970 /);
+    const codeql = codeqlDispatches(res.workflows);
+    expect(codeql).toHaveLength(1);
+    expect(codeql[0]).toMatch(/--ref main/);
+  });
+
+  it("does not dispatch CodeQL when the merge was already done by another run", () => {
+    const sb = makeSandbox();
+    seedEligiblePr(sb);
+    writeJson(sb, "check-runs.json", greenChecks());
+    writeFileSync(join(sb.dir, "merge-fail-until"), "1");
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/PR #1970 is now MERGED/);
+    expect(codeqlDispatches(res.workflows)).toHaveLength(0);
+  });
+
+  it("logs a CodeQL dispatch failure and still exits 0", () => {
+    const sb = makeSandbox();
+    seedEligiblePr(sb);
+    writeJson(sb, "check-runs.json", greenChecks());
+    writeFileSync(join(sb.dir, "workflow-run-fail-codeql"), "");
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 1970 /);
+    expect(res.out).toMatch(/CodeQL dispatch on main failed/);
+  });
+
   it("fails the run when the legacy commit-status read is denied", () => {
     const sb = makeSandbox();
     seedEligiblePr(sb);
@@ -295,11 +393,24 @@ describe("dependabot auto-merge check-runs errors", () => {
 });
 
 describe("dependabot auto-merge workflow permissions", () => {
-  it("grants checks and statuses read alongside the existing write scopes", () => {
-    const perms = topLevelPermissions(readFileSync(WORKFLOW, "utf8"));
-    expect(perms).toMatch(/contents:\s*write/);
-    expect(perms).toMatch(/pull-requests:\s*write/);
-    expect(perms).toMatch(/checks:\s*read/);
-    expect(perms).toMatch(/statuses:\s*read/);
+  it("grants the auto-merge job the scopes it needs, and no write scope at workflow level", () => {
+    const yaml = readFileSync(WORKFLOW, "utf8");
+    // Workflow level is empty: a job added later starts with no write scopes.
+    expect(topLevelPermissions(yaml)).not.toMatch(/:\s*write/);
+    const job = jobPermissions(yaml, "auto-merge");
+    expect(job).toMatch(/contents:\s*write/);
+    expect(job).toMatch(/pull-requests:\s*write/);
+    expect(job).toMatch(/checks:\s*read/);
+    expect(job).toMatch(/statuses:\s*read/);
+    // gh workflow run needs actions: write to dispatch CodeQL on main.
+    expect(job).toMatch(/actions:\s*write/);
+  });
+
+  it("grants actions: write only on the auto-merge job", () => {
+    const yaml = readFileSync(WORKFLOW, "utf8");
+    expect(topLevelPermissions(yaml)).not.toMatch(/actions:\s*write/);
+    expect(jobPermissions(yaml, "auto-merge")).toMatch(/actions:\s*write/);
+    // Exactly one permission entry grants it; prose mentions in comments do not count.
+    expect(yaml.match(/^ +actions:\s*write\s*$/gm)).toHaveLength(1);
   });
 });

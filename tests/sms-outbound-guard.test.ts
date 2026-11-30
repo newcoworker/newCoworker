@@ -312,6 +312,53 @@ describe("guardLeadOutboundSms", () => {
     expect(await leadThreadHasOptOutFooter(stringThrow, "biz-string-throw", "+15551212000")).toBeNull();
   });
 
+  it("returns null and warns when the outbound history read itself throws an Error", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const throwing = {
+        from(table: string) {
+          if (table === "sms_outbound_log") {
+            return {
+              select() {
+                throw new Error("outbound store down");
+              }
+            };
+          }
+          return chain({ data: [], error: null });
+        }
+      };
+      expect(await leadThreadHasOptOutFooter(throwing, biz, "+15551212000")).toBeNull();
+      expect(warn).toHaveBeenCalledWith(
+        "opt-out footer history: outbound read failed",
+        "outbound store down"
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("returns null and warns with the thrown value when the outbound read throws a non-Error", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const throwing = {
+        from(table: string) {
+          if (table === "sms_outbound_log") {
+            return {
+              select() {
+                throw "boom";
+              }
+            };
+          }
+          return chain({ data: [], error: null });
+        }
+      };
+      expect(await leadThreadHasOptOutFooter(throwing, biz, "+15551212000")).toBeNull();
+      expect(warn).toHaveBeenCalledWith("opt-out footer history: outbound read failed", "boom");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("reads a preferred language stored as one object", async () => {
     const out = await guardLeadOutboundSms(
       db({ contacts: { data: { preferred_language: "en" }, error: null } }),
@@ -375,7 +422,7 @@ describe("guardLeadOutboundSms", () => {
   });
 
   it("reads a vps tenant's outbound log from the box, matching the opt-out phrase", async () => {
-    const vpsId = "biz-vps-footer";
+    const vpsId = "33333333-3333-4333-8333-333333333333";
     const seen: unknown[] = [];
     vi.stubGlobal(
       "fetch",

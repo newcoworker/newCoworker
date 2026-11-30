@@ -22,6 +22,7 @@ import { logger } from "@/lib/logger";
 import { isBareIpHost, isPrivateOrLoopbackHost } from "@/lib/db/custom-integrations";
 import { digestPageControls, type PageDigest } from "@/lib/ai-flows/page-controls";
 import type { PageDiagnostics } from "@/lib/ai-flows/action-check-view";
+import { tenantHostLabel } from "@/lib/tenant-host";
 
 /** Every way a probe can fail. Exported so callers must name each one. */
 export type ProbePageFailure =
@@ -56,11 +57,21 @@ export type ProbePageDeps = {
  * The tenant's `/render` endpoint, or null when the platform has no render
  * URL template configured. Same env the ai-flow-worker and the PDF printer
  * resolve through, so a tenant whose flows can browse can also probe.
+ *
+ * A business id that is not a UUID is null too: tenantHostLabel is the
+ * request-forgery barrier, so a non-UUID value never reaches the host
+ * template and callers take their not-configured path instead.
  */
 export function resolveRenderProbeUrl(businessId: string): string | null {
   const template = (process.env.AIFLOW_RENDER_URL_TEMPLATE ?? "").trim();
   if (!template) return null;
-  return template.replaceAll("{businessId}", businessId);
+  let label: string;
+  try {
+    label = tenantHostLabel(businessId);
+  } catch {
+    return null;
+  }
+  return template.replaceAll("{businessId}", label);
 }
 
 /**

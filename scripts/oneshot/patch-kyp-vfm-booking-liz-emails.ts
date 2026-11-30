@@ -56,6 +56,7 @@ import { pathToFileURL } from "node:url";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { parseAiFlowDefinition, AiFlowValidationError } from "@/lib/ai-flows/schema";
 import { recordOneshotApplied } from "./_ledger";
+import { isPlausibleEmail } from "../../supabase/functions/_shared/email_shape.ts";
 
 /** The saved draft's unreachable trigger value (the scheduling link). */
 export const INERT_BOOKING_CONDITION = "calendly.com/elizabethastone/30min";
@@ -176,7 +177,6 @@ function parseArgs(argv: string[]): Args {
 }
 
 const UUID_RE = /^[0-9a-f-]{36}$/i;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function validateDefinition(patched: Definition, label: string): Definition {
   try {
@@ -236,7 +236,7 @@ async function main(): Promise<void> {
     ["--platform-email", args.platformEmail],
     ["--retired-email", args.retiredEmail]
   ] as const) {
-    if (!EMAIL_RE.test(value)) {
+    if (!isPlausibleEmail(value)) {
       console.error(`Pass ${flag} <address> (addresses are argv-only, never hard-coded here)`);
       process.exit(2);
     }

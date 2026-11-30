@@ -988,6 +988,20 @@ serve(async (req: Request) => {
       });
       return jsonOk("handoff_answer_failed");
     }
+    // A transfer ladder's whisper is spoken to the caller before the first
+    // ring (the old blind transfer spoke it before the bridge); same pacing
+    // so the line finishes playing before the transfer lands.
+    if (briefed.transfer_whisper) {
+      const sp = await telnyxSpeak(apiKey, callControlId, briefed.transfer_whisper);
+      if (!sp.ok) {
+        console.error("handoff: whisper failed", sp.status, (await sp.text()).slice(0, 300));
+      }
+      const delayRaw = Deno.env.get("VOICE_SAFE_MODE_TRANSFER_DELAY_MS");
+      const delayMs = delayRaw ? Number(delayRaw) : 2500;
+      if (Number.isFinite(delayMs) && delayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
     return await transferToFirstStep(briefed, "first_transfer");
   };
 
@@ -996,7 +1010,11 @@ serve(async (req: Request) => {
    * bridge straight to `toDst`. Always returns a terminal Response (it answered
    * the leg, so we can't fall through after that).
    */
-  const runBlindTransfer = async (toDst: string, whisper: string): Promise<Response> => {
+  const runBlindTransfer = async (
+    toDst: string,
+    whisper: string,
+    opts?: { callerRule?: boolean }
+  ): Promise<Response> => {
     // A warm transfer bridges an *answered* leg. Answer first and gate the
     // whisper + transfer on it, transferring an unanswered call is rejected by
     // Telnyx and strands the caller on dead air.
@@ -1037,11 +1055,26 @@ serve(async (req: Request) => {
     }
     // Tag the transfer's B leg so telnyx-voice-call-end can text the recipient
     // (and owner) the warm-transfer outcome on call.bridged / no-answer hangup.
+    // Ring timeout + premium AMD: without them a carrier voicemail pickup
+    // bridges the caller straight into the greeting and the call-end webhook
+    // reads the bridge as a human answer. The 20 s cap applies only to the
+    // Clever cue claim transfer; a caller-rule transfer follows the AI
+    // receptionist path, so it omits the cap (the Telnyx default applies) and
+    // marks the leg caller_rule, which tells the edge to leave it up on a
+    // machine verdict so the caller can still leave a voicemail. The cue leg
+    // carries kind "cue" plus the inbound A-leg id, so the hangup path can
+    // end the A-leg when the cue leg ends with no human answer instead of
+    // leaving the caller on dead air.
     const transferRes = await telnyxTransferCall(apiKey, callControlId, toDst, {
+      ...(opts?.callerRule ? {} : { timeoutSecs: 20 }),
+      answeringMachineDetection: "premium",
       clientState: encodeWtClientState({
         businessId,
         callerE164: fromE164Informational ?? "",
-        recipientE164: toDst
+        recipientE164: toDst,
+        ...(opts?.callerRule
+          ? { kind: "caller_rule" as const }
+          : { kind: "cue" as const, aLegCallControlId: callControlId })
       })
     });
     if (!transferRes.ok) {
@@ -1143,27 +1176,9 @@ serve(async (req: Request) => {
       } catch (e) {
         console.error("compileVoiceFlow", e);
       }
-      if (plan?.kind === "transfer") {
-        const availability = await rosterAvailability();
-        if (availability && !handoffTargetAvailable(plan.toE164, availability)) {
-          await systemLog(supabase, {
-            businessId,
-            source: "voice",
-            level: "warn",
-            event: "voice_handoff_unavailable",
-            message: `Live transfer to ${plan.toE164} skipped: not on the active, available roster`,
-            payload: { call_control_id: callControlId, to: plan.toE164, flow_id: flowRow.id }
-          });
-        } else {
-          await telemetryRecord(supabase, "voice_flow_matched", {
-            business_id: businessId,
-            call_control_id: callControlId,
-            flow_id: flowRow.id,
-            kind: "transfer"
-          });
-          return await runBlindTransfer(plan.toE164, plan.whisper);
-        }
-      }
+      // A voice_transfer flow compiles to a handoff plan too (its targets are
+      // the ladder steps), so it runs through the same branch below; the
+      // ladder's ring timeout + premium AMD replace the old blind transfer.
       if (plan?.kind === "handoff") {
         const availability = await rosterAvailability();
         const ctx = availability ? filterHandoffContext(plan.context, availability) : plan.context;
@@ -1267,7 +1282,13 @@ serve(async (req: Request) => {
           payload: { call_control_id: callControlId, to: rule.to_e164 }
         });
       } else {
-        return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim());
+        // Caller-rule transfers follow the AI receptionist path: no ring
+        // cap (the Telnyx default applies, so the caller can still leave a
+        // voicemail) and a machine verdict leaves the leg up. Only the
+        // Clever cue claim transfer keeps the 20 s cap plus hang-up on
+        // voicemail. The callerRule flag at the call site tells the two
+        // apart; it defaults to false (the Clever cue path).
+        return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim(), { callerRule: true });
       }
     }
   }
@@ -1322,7 +1343,9 @@ serve(async (req: Request) => {
           message: `Expected-call window claimed by ${fromE164Informational || "an unknown caller"}; transferring to ${claimed.to_e164}`,
           payload: { call_control_id: callControlId, from: fromE164Informational, to: claimed.to_e164 }
         });
-        const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim());
+        // Clever cue claim transfer: keeps the 20 s cap plus hang-up on a
+  // machine verdict (callerRule false), unlike caller-rule transfers.
+  const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim(), { callerRule: false });
         // A refused answer/bridge must not burn the one-shot window, the
         // concierge may retry within the armed period, and that retry should
         // still reach a human. Re-open the window on failure (keyed to OUR
