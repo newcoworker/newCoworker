@@ -1150,7 +1150,7 @@ export function parseClassifyChoice(
   return match ? match.value : CLASSIFY_UNCLEAR;
 }
 
-export type RoutedAgent = { name: string; phone: string };
+export type RoutedAgent = { name: string; phone: string; timezone?: string };
 
 /** True for a syntactically valid E.164 number (+ then 7-15 digits, no leading 0). */
 export function isE164(value: string): boolean {
@@ -1179,7 +1179,7 @@ export function parseRoutedAgent(raw: string): RoutedAgent | null {
 }
 
 /** A persisted `ai_flow_team_members` roster row, as the worker selects from it. */
-export type RosterMember = { name: string; phone: string };
+export type RosterMember = { name: string; phone: string; timezone?: string };
 
 /**
  * Deterministic `route_to_team` selection from a persisted roster. `members`
@@ -1206,7 +1206,10 @@ export function pickRosterAgent(
     if (!phone) continue;
     if (tried.includes(phone)) continue;
     if (leadPhone && phone === leadPhone) continue;
-    return { index: i, agent: { name: m.name, phone } };
+    // The member's own zone rides along for the offer window: the worker
+    // resolves the claim deadline on the offered teammate's clock.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { index: i, agent: { name: m.name, phone, ...(zone ? { timezone: zone } : {}) } };
   }
   return null;
 }
