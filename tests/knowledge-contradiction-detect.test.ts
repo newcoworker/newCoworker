@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   conflictQuestion,
   detectConflicts,
+  factValuesAgree,
   groundingSentence,
   type ConflictSource
 } from "@/lib/knowledge-contradictions/detect";
@@ -547,5 +548,37 @@ describe("knowledge-contradiction detect", () => {
       source("Sundays 11am-3pm.", "memory.md")
     ]);
     expect(own.map((c) => c.factKey)).toEqual(["hours:sunday"]);
+  });
+});
+
+describe("factValuesAgree: policy claims agree only on a word boundary", () => {
+  const policy = (normalized: string) => ({ kind: "policy" as const, normalized });
+
+  it("disagrees on numeric prefixes: save $10 is not save $100", () => {
+    // Bugbot thread PRRT_kwDOOKLE_c69w6X2: raw substring agreement let
+    // "save $10" agree with "save $100", because the shorter claim
+    // sits inside the longer one. A numeric prefix is a different
+    // amount, not a vaguer spelling of it.
+    expect(factValuesAgree(policy("save $10"), policy("save $100"))).toBe(false);
+    expect(factValuesAgree(policy("save $100"), policy("save $10"))).toBe(false);
+  });
+
+  it("disagrees on numeric prefixes: within 1 is not within 14 days", () => {
+    expect(factValuesAgree(policy("within 1"), policy("within 14 days"))).toBe(false);
+    expect(factValuesAgree(policy("within 14 days"), policy("within 1"))).toBe(false);
+  });
+
+  it("still agrees when a vague claim is a word-boundary substring of a specific one", () => {
+    expect(factValuesAgree(policy("full refund"), policy("full refund within 30 days"))).toBe(
+      true
+    );
+    expect(factValuesAgree(policy("full refund within 30 days"), policy("full refund"))).toBe(
+      true
+    );
+  });
+
+  it("still disagrees on polarity: refunds beside no refunds", () => {
+    expect(factValuesAgree(policy("refunds"), policy("no refunds"))).toBe(false);
+    expect(factValuesAgree(policy("no refunds"), policy("refunds"))).toBe(false);
   });
 });
