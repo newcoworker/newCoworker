@@ -32,6 +32,7 @@
  *     --real +1XXXXXXXXXX --name <name> [--email <email>] [--junk +XXXXXXXXX] --apply  # write
  */
 import { loadEnv } from "../../debug/_shared.ts";
+import { isPlausibleEmail } from "../../supabase/functions/_shared/email_shape.ts";
 
 loadEnv();
 
@@ -65,7 +66,7 @@ if (NAME.length === 0) {
   console.error("[oneshot] pass --name <display name>");
   process.exit(1);
 }
-if (EMAIL.length > 0 && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(EMAIL)) {
+if (EMAIL.length > 0 && !isPlausibleEmail(EMAIL)) {
   console.error("[oneshot] --email does not look like an email address");
   process.exit(1);
 }

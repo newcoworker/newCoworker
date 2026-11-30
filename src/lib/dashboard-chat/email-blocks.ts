@@ -15,6 +15,7 @@
  * the INLINE (platform-Gemini) turn path, which can call the send stack
  * directly. Parsing/normalization semantics MUST stay in lockstep with:
  *   - vps/chat-worker/email-tool.mjs (the worker-side twin)
+ *   - vps/chat-worker/email-shape.mjs (the worker-side shape check twin)
  *   - src/app/api/voice/tools/dashboard-email/route.ts (zod field caps)
  */
 
@@ -22,6 +23,7 @@ import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { sendCoworkerEmail } from "@/lib/email/coworker-send";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { rememberSentThread } from "@/lib/email-coworker/threads";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 export const EMAIL_SEND_OPEN = "<<EMAIL_SEND>>";
 export const EMAIL_SEND_CLOSE = "<<END_EMAIL_SEND>>";
@@ -31,9 +33,6 @@ export const SUBJECT_MAX_CHARS = 150;
 export const BODY_MAX_CHARS = 4000;
 /** Cap cc (and, separately, bcc) recipients so a runaway model can't blast mail. */
 export const MAX_CC_BCC_RECIPIENTS = 10;
-
-// Pragmatic RFC-5322-ish check, same strictness class as zod's z.string().email().
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export type EmailSendRequest = {
   to: string;
@@ -72,7 +71,7 @@ function parseRecipients(value: unknown): string[] {
   const out: string[] = [];
   for (const part of parts) {
     const addr = part.trim().toLowerCase();
-    if (!addr || seen.has(addr) || !EMAIL_RE.test(addr)) continue;
+    if (!addr || seen.has(addr) || !isPlausibleEmail(addr)) continue;
     seen.add(addr);
     out.push(addr);
     if (out.length >= MAX_CC_BCC_RECIPIENTS) break;
@@ -101,7 +100,7 @@ function parseEmailRequest(inner: string): EmailSendRequest | null {
   const body =
     typeof rec.body === "string" ? rec.body : typeof rec.bodyText === "string" ? rec.bodyText : "";
   const toTrimmed = to.trim();
-  if (!EMAIL_RE.test(toTrimmed)) return null;
+  if (!isPlausibleEmail(toTrimmed)) return null;
   if (subject.length < 1 || subject.length > SUBJECT_MAX_CHARS) return null;
   const bodyTrimmed = body.trim();
   if (bodyTrimmed.length < 1 || bodyTrimmed.length > BODY_MAX_CHARS) return null;

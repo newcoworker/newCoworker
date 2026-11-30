@@ -16,6 +16,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { ingestLeadSubmission } from "@/lib/memory/graph-deterministic";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import {
   isE164,
   isPhoneFieldName,
@@ -31,8 +32,6 @@ export const MAX_SUBMISSION_VALUE_LENGTH = 500;
 
 /** Meta lead ids are 15-17 digit numbers; accept a little slack. */
 const LEADGEN_ID_RE = /^\d{10,20}$/;
-
-const EMAIL_VALUE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Does this field name denote an email address? (token-wise, like phones) */
 function isEmailFieldName(name: string): boolean {
@@ -102,14 +101,14 @@ export function extractSubmissionIdentifiers(
     if (!phoneE164 && isPhoneFieldName(key)) {
       phoneE164 = isE164(value) ? value : normalizeNanpToE164(value);
     }
-    if (!email && isEmailFieldName(key) && EMAIL_VALUE_RE.test(value)) {
+    if (!email && isEmailFieldName(key) && isPlausibleEmail(value)) {
       email = value.toLowerCase();
     }
   }
   if (!email) {
     for (const raw of Object.values(fields)) {
       const value = raw.trim();
-      if (EMAIL_VALUE_RE.test(value)) {
+      if (isPlausibleEmail(value)) {
         email = value.toLowerCase();
         break;
       }
