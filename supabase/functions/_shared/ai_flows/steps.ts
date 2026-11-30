@@ -981,6 +981,8 @@ export type StepAction =
       reachRotateFirst?: number;
       /** Summary recipient follows the resolved first ladder target. */
       notifyFirstReachTarget?: true;
+      /** Copy the summary to the contact's assigned agent (worker-resolved). */
+      copySummaryToAssignedAgent?: true;
       captureFields?: string[];
       /** Per-step calling window, passed through for the worker to evaluate. */
       callWindow?: CallWindow;
@@ -2342,6 +2344,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             }
           : {}),
         ...(step.notifyFirstReachTarget === true ? { notifyFirstReachTarget: true as const } : {}),
+        ...(step.copySummaryToAssignedAgent === true
+          ? { copySummaryToAssignedAgent: true as const }
+          : {}),
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),

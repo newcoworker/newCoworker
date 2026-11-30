@@ -20,23 +20,25 @@ const callEndSrc = readFileSync(
 
 const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const CALL = "v3:ringout-test";
-const OWNER = "+16025245719";
+const OWNER = "+16025550101";
+const COPY = "+16025550102";
 const LEAD = "+14805551212";
 const FROM = "+16025550999";
 const PROFILE = "40000000-0000-4000-8000-000000000001";
 
-const WITH_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer, and sent text.`;
-const NO_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer.`;
+const WITH_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer, and sent text.`;
+const NO_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer.`;
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
-function sessionContext(note?: string) {
+function sessionContext(note?: string, copyE164?: string) {
   return outboundSessionContext({
     toE164: LEAD,
     notifyE164: OWNER,
     persona: null,
     captureFields: null,
-    ...(note ? { noAnswerSummaryNote: note } : {})
+    ...(note ? { noAnswerSummaryNote: note } : {}),
+    ...(copyE164 ? { copyNotifyE164: copyE164 } : {})
   });
 }
 
@@ -50,19 +52,28 @@ function harness(over: {
   fetchStatus?: number;
   fetchBody?: string;
   fetchThrow?: boolean;
+  /** Throw from the nth Telnyx send attempt (1-based), instead of the first. */
+  fetchThrowOn?: number;
+  /** Return the error status from the nth Telnyx send attempt (1-based). */
+  fetchStatusOn?: number;
   /** Monthly cap: the reserve refuses instead of granting a slot. */
   reserve?: "capped";
+  /** Cap the nth try_reserve_sms_outbound_slot call (1-based), instead of all. */
+  reserveCappedOn?: number;
 } = {}) {
   const inserts: Record<string, unknown>[] = [];
   const contactFilters: string[] = [];
   const rpcs: string[] = [];
   let claimed = over.alreadyClaimed === true;
   let fetchAttempts = 0;
+  let reserveAttempts = 0;
   const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
     fetchAttempts += 1;
-    const first = fetchAttempts === 1;
-    if (over.fetchThrow && first) throw new Error("network down");
-    if (first && over.fetchStatus && over.fetchStatus >= 400) {
+    if (over.fetchThrowOn === fetchAttempts || (over.fetchThrow && fetchAttempts === 1)) {
+      throw new Error("network down");
+    }
+    const errorAttempt = over.fetchStatusOn ?? 1;
+    if (fetchAttempts === errorAttempt && over.fetchStatus && over.fetchStatus >= 400) {
       return new Response(over.fetchBody ?? "nope", { status: over.fetchStatus });
     }
     return new Response(over.fetchBody ?? JSON.stringify({ data: { id: "msg_1" } }), {
@@ -86,7 +97,8 @@ function harness(over: {
         return { data: null, error: null };
       }
       if (fn === "try_reserve_sms_outbound_slot") {
-        if (over.reserve === "capped") {
+        reserveAttempts += 1;
+        if (over.reserve === "capped" || over.reserveCappedOn === reserveAttempts) {
           return {
             data: { ok: false, reason: "monthly_sms_limit", window_start: "2026-11-01T00:00:00Z" },
             error: null
@@ -116,7 +128,7 @@ function harness(over: {
         },
         async limit(): Promise<QueryResult> {
           if (over.contact === "throw") throw new Error("contacts down");
-          return over.contact ?? { data: [{ display_name: "Thuy Le" }], error: null };
+          return over.contact ?? { data: [{ display_name: "Pat Example" }], error: null };
         },
         async maybeSingle(): Promise<QueryResult> {
           if (over.settings === "throw") throw new Error("settings down");
@@ -163,7 +175,11 @@ async function send(h: ReturnType<typeof harness>, a = args()) {
 }
 
 function sentText(h: ReturnType<typeof harness>): string {
-  const init = h.fetchImpl.mock.calls[0]?.[1] as RequestInit | undefined;
+  return sentTextAt(h, 0);
+}
+
+function sentTextAt(h: ReturnType<typeof harness>, index: number): string {
+  const init = h.fetchImpl.mock.calls[index]?.[1] as RequestInit | undefined;
   const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
   return body.text ?? "";
 }
@@ -200,6 +216,94 @@ describe("sendRingoutOwnerSms", () => {
     expect(h.rpcs.filter((fn) => fn === "voice_claim_ringout_owner_sms")).toHaveLength(2);
     expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
     expect(h.rpcs).toContain("try_reserve_sms_outbound_slot");
+  });
+
+  it("texts the assigned-agent copy too, with its own idempotency key and log row", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sentTextAt(h, 0)).toBe(WITH_NOTE);
+    expect(sentTextAt(h, 1)).toBe(WITH_NOTE);
+    const copyInit = h.fetchImpl.mock.calls[1][1] as RequestInit;
+    expect((copyInit.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "ringout-copy-v3-ringout-test"
+    );
+    expect(h.inserts).toEqual([
+      {
+        business_id: BIZ,
+        to_e164: OWNER,
+        from_e164: FROM,
+        body: WITH_NOTE,
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "msg_1",
+        channel: "sms"
+      },
+      {
+        business_id: BIZ,
+        to_e164: COPY,
+        from_e164: FROM,
+        body: WITH_NOTE,
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "msg_1",
+        channel: "sms"
+      }
+    ]);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("does not double-text when the copy number equals the owner number", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext("and sent text", OWNER) }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.inserts).toHaveLength(1);
+  });
+
+  it("keeps the claim when the copy send throws, so a redelivery cannot re-text the owner", async () => {
+    const h = harness({ fetchThrowOn: 2 });
+    const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("a redelivery after a copy failure does not text the owner again", async () => {
+    const h = harness({ fetchThrowOn: 2 });
+    const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+  });
+
+  it("reports sent_copy_failed and keeps the claim when the cap refuses the copy send", async () => {
+    const h = harness({ reserveCappedOn: 2 });
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("keeps the claim when Telnyx rejects the copy send, so a later event is a duplicate", async () => {
+    const h = harness({ fetchStatusOn: 2, fetchStatus: 500, fetchBody: "nope" });
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
   });
 
   it("texts once without the trailing clause when the session has no note", async () => {
@@ -301,7 +405,7 @@ describe("sendRingoutOwnerSms", () => {
     const cases: Array<QueryResult | "throw"> = [
       "throw",
       { data: null, error: { message: "contacts db" } },
-      { data: { display_name: "Thuy Le" }, error: null },
+      { data: { display_name: "Pat Example" }, error: null },
       { data: [], error: null },
       { data: [{ display_name: 12 }], error: null },
       { data: [{ display_name: "   " }], error: null }
@@ -322,7 +426,7 @@ describe("sendRingoutOwnerSms", () => {
   });
 
   it("keeps a spaced display name, trimmed", async () => {
-    const h = harness({ contact: { data: [{ display_name: "  Thuy Le  " }], error: null } });
+    const h = harness({ contact: { data: [{ display_name: "  Pat Example  " }], error: null } });
     expect(await send(h, args({ context: sessionContext() }))).toEqual({ sent: true, reason: "sent" });
     expect(sentText(h)).toBe(NO_NOTE);
   });
