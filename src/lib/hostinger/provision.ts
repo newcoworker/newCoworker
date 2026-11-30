@@ -58,6 +58,7 @@ import { insertVpsSshKey, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import { resolveVpsSize, type VpsSize } from "@/lib/vps/size";
 import type { BillingPeriod } from "@/lib/plans/tier";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 /**
  * Hostinger billing-cycle suffix baked into every VPS price-item id
@@ -1843,10 +1844,10 @@ export function truncateBusinessId(id: string): string {
   // canonical UUID is safe by luck (slice(0, 12) lands on hex), but any id
   // whose 12-char prefix ends in `-` would build `nc-xxxx-.newcoworker.com`
   // and buy us an orphan. Cheaper to not generate it than to detect it.
-  const truncated = id
-    .replace(/[^A-Za-z0-9-]/g, "")
-    .slice(0, 12)
-    .replace(/-+$/, "");
+  const truncated = trimTrailingChars(
+    id.replace(/[^A-Za-z0-9-]/g, "").slice(0, 12),
+    "-"
+  );
   return truncated || "unknown";
 }
 

@@ -16,6 +16,7 @@
  * no policies), so callers must be server-side.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { trimEdgeChars, trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -156,12 +157,13 @@ export function normalizePersonalizedLocalPart(raw: string): string {
  * UUID default). NOT guaranteed unique, the availability check owns that.
  */
 export function suggestLocalPartFromName(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, LOCAL_PART_MAX_LENGTH)
-    .replace(/-+$/g, "");
+  const slug = trimTrailingChars(
+    trimEdgeChars(
+      name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      "-"
+    ).slice(0, LOCAL_PART_MAX_LENGTH),
+    "-"
+  );
   if (slug.length < PERSONALIZED_MIN_LENGTH) return "";
   if (RESERVED_LOCAL_PARTS.has(slug)) return "";
   return slug;

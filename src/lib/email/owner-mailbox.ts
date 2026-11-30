@@ -169,11 +169,7 @@ function encodeRfc2822(args: OwnerMailboxSendArgs): string {
   } else {
     lines.push("Content-Type: text/plain; charset=UTF-8", "", args.bodyText);
   }
-  return Buffer.from(lines.join("\r\n"), "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+  return Buffer.from(lines.join("\r\n"), "utf8").toString("base64url");
 }
 
 /** Microsoft Graph recipient array shape from a list of addresses. */

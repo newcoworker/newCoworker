@@ -12,6 +12,22 @@ import {
   trimTrailingChars
 } from "../supabase/functions/_shared/text_trim";
 
+/**
+ * Time `fn` over several runs and return the fastest: on shared CI the
+ * wall clock of any single run includes scheduling noise, so the minimum
+ * is the honest measure of the helper's own cost.
+ */
+function minMillis(fn: () => void, runs = 5): number {
+  fn();
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < runs; i += 1) {
+    const start = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+
 describe("trimTrailingChars", () => {
   it("trims trailing periods: 'Hello...' to 'Hello'", () => {
     expect(trimTrailingChars("Hello...", ".")).toBe("Hello");
@@ -45,16 +61,12 @@ describe("trimTrailingChars", () => {
 
   it("timing: 200,000 repeats plus one other char finishes under 50 ms", () => {
     const adversarial = ".".repeat(200000) + "x";
-    const start = performance.now();
-    const out = trimTrailingChars(adversarial, ".");
-    const elapsed = performance.now() - start;
-    expect(out).toBe(adversarial);
-    expect(elapsed).toBeLessThan(50);
+    expect(trimTrailingChars(adversarial, ".")).toBe(adversarial);
+    expect(minMillis(() => trimTrailingChars(adversarial, "."))).toBeLessThan(50);
     // The trimmable run is linear too: 200,000 trailing dots stripped fast.
     const trimmable = "x" + ".".repeat(200000);
-    const start2 = performance.now();
     expect(trimTrailingChars(trimmable, ".")).toBe("x");
-    expect(performance.now() - start2).toBeLessThan(50);
+    expect(minMillis(() => trimTrailingChars(trimmable, "."))).toBeLessThan(50);
   });
 });
 
@@ -82,16 +94,12 @@ describe("trimEdgeChars", () => {
     // The leading run strips, so the result is "x", not the input: the
     // point is the 200,000-char scan stays linear and fast.
     const adversarial = "_".repeat(200000) + "x";
-    const start = performance.now();
-    const out = trimEdgeChars(adversarial, "_");
-    const elapsed = performance.now() - start;
-    expect(out).toBe("x");
-    expect(elapsed).toBeLessThan(50);
+    expect(trimEdgeChars(adversarial, "_")).toBe("x");
+    expect(minMillis(() => trimEdgeChars(adversarial, "_"))).toBeLessThan(50);
     // The trimmable run is linear too: 200,000 edge dashes stripped fast.
     const trimmable = "-" + "-".repeat(200000);
-    const start2 = performance.now();
     expect(trimEdgeChars(trimmable, "-")).toBe("");
-    expect(performance.now() - start2).toBeLessThan(50);
+    expect(minMillis(() => trimEdgeChars(trimmable, "-"))).toBeLessThan(50);
   });
 });
 

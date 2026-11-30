@@ -16,6 +16,7 @@
  */
 
 import PptxGenJS from "pptxgenjs";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 /** Deck-wide caps, an export is a convenience, not a data dump. */
 export const PPTX_MAX_SLIDES = 30;
@@ -185,9 +186,9 @@ export async function renderPptxBuffer(deck: SlideDeck): Promise<Buffer> {
 
 /** Sanitized download filename for a deck. */
 export function pptxFilename(title: string): string {
-  const base = title
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80);
+  const base = trimEdgeChars(
+    title.replace(/[^A-Za-z0-9._-]+/g, "_"),
+    "_"
+  ).slice(0, 80);
   return `${base || "presentation"}.pptx`;
 }
