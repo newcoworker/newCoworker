@@ -21,12 +21,12 @@ type RecordedRequest = {
   path: string;
   method: string;
   body: unknown;
-  headers: unknown;
+  headers: Headers;
 };
 
 /** Read the headers a fake dispatcher recorded for one request. */
 function sentHeaders(request: RecordedRequest): Headers {
-  return new Headers((request.headers ?? {}) as HeadersInit);
+  return request.headers;
 }
 
 const PUBLIC = { address: "93.184.216.34", family: 4 };
@@ -61,7 +61,10 @@ function makeFakeDispatcher(
         path: options.path,
         method: options.method,
         body: options.body ?? null,
-        headers: options.headers ?? null,
+        // Snapshot the headers at dispatch time: guardedFetch owns one
+        // Headers object and mutates it on a cross-origin redirect, so
+        // recording the reference would show the later hop's state.
+        headers: new Headers((options.headers ?? {}) as HeadersInit),
       };
       requests.push(request);
       const response =
@@ -814,8 +817,8 @@ describe("guardedFetch dispatcher edge cases", () => {
     );
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("hi");
-    // No dispatcher headers were sent (the Response itself adds a
-    // default content-type for the string body, which is not ours).
+    // No dispatcher headers were sent, and a Buffer body adds no
+    // default content-type of its own.
     expect(response.headers.get("x-never-sent")).toBeNull();
   });
 

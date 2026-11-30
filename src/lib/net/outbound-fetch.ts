@@ -16,10 +16,20 @@
  *     301/302/303 downgrade a POST to GET with no body; 307/308 keep
  *     method and body.
  *
- * The response body is buffered and returned as a standard Response.
- * `lookup` and `dispatcher` are injectable for tests; the timeout is
- * one overall deadline for the whole call, and an external signal is
- * forwarded (an already-aborted signal rejects before any lookup).
+ * The response body is buffered as raw bytes and returned as a standard
+ * Response, so binary bodies come back intact. Bodies are capped by
+ * maxBytes (default 5 MB); a larger body stops reading and rejects with
+ * a body_too_large error. No Accept-Encoding header is ever sent, so
+ * servers answer with an unencoded body. `lookup` and `dispatcher` are
+ * injectable for tests; the timeout is one overall deadline for the whole
+ * call, and an external signal is forwarded (an already-aborted signal
+ * rejects before any lookup).
+ *
+ * On abort or error, the agents guardedFetch built are destroyed (not
+ * closed: close would wait out a pending connect), which also aborts a
+ * request still in its connect phase, before onRequestStart ever runs.
+ * A redirect that changes origin drops Authorization, Proxy-Authorization
+ * and Cookie from the next hop, the way standard fetch does.
  */
 
 import dns from "node:dns";
@@ -49,11 +59,30 @@ export type GuardedFetchOptions = {
   allowHttp?: boolean;
   maxRedirects?: number;
   timeoutMs?: number;
+  maxBytes?: number;
 };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_MAX_BYTES = 5_000_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/** Headers that must not travel to a different origin on a redirect. */
+const CROSS_ORIGIN_STRIP_HEADERS = [
+  "authorization",
+  "proxy-authorization",
+  "cookie"
+];
+
+/**
+ * Destroy agents without waiting for their pending work. Agent.close()
+ * waits out a pending connect (up to the undici connect timeout), so a
+ * timed-out fetch would only settle long after its deadline; destroy
+ * tears the connection down at once. Never rejects.
+ */
+function destroyAgents(agents: Agent[]): Promise<PromiseSettledResult<void>[]> {
+  return Promise.allSettled(agents.map((agent) => agent.destroy()));
+}
 
 /**
  * A dns.lookup-shaped function that always answers with the vetted
@@ -99,7 +128,9 @@ export function buildPinnedAgent(addresses: LookupAddress[]): Agent {
 
 function toHeaders(raw: unknown): Headers {
   const headers = new Headers();
-  if (Array.isArray(raw)) {
+  if (raw instanceof Headers) {
+    raw.forEach((value, name) => headers.append(name, value));
+  } else if (Array.isArray(raw)) {
     for (let i = 0; i + 1 < raw.length; i += 2) {
       headers.append(String(raw[i]), String(raw[i + 1]));
     }
@@ -115,13 +146,16 @@ function toHeaders(raw: unknown): Headers {
   return headers;
 }
 
-type RawHopResponse = { statusCode: number; headers: unknown; text: string };
+type RawHopResponse = { statusCode: number; headers: unknown; body: Buffer };
 
 /**
  * One request through a dispatcher, driving the low-level dispatch
  * handler directly so the body is passed through verbatim (undici's
  * web fetch would stream it) and an abort is honored even by a
- * dispatcher whose controller ignores aborts.
+ * dispatcher whose controller ignores aborts. The body is kept as raw
+ * bytes, never decoded as text, and capped at maxBytes: once the cap
+ * is passed the request is aborted and the call rejects with
+ * body_too_large.
  */
 function dispatchRequest(
   dispatcher: Dispatcher,
@@ -132,12 +166,14 @@ function dispatchRequest(
     headers?: Record<string, string> | [string, string][] | Headers;
     body?: string | Uint8Array | null;
     signal?: AbortSignal;
+    maxBytes: number;
   }
 ): Promise<RawHopResponse> {
   return new Promise((resolve, reject) => {
     let statusCode = 0;
     let headers: unknown = {};
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let controller: Dispatcher.DispatchController | null = null;
     let done = false;
     const signal = input.signal;
@@ -166,13 +202,20 @@ function dispatchRequest(
         headers = responseHeaders;
       },
       onResponseData(_c, chunk) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        if (done) return;
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        chunks.push(buffer);
+        totalBytes += buffer.length;
+        if (totalBytes > input.maxBytes) {
+          controller?.abort(new Error("body_too_large"));
+          fail(new Error("body_too_large"));
+        }
       },
       onResponseEnd() {
         if (done) return;
         done = true;
         signal?.removeEventListener("abort", onAbort);
-        resolve({ statusCode, headers, text: Buffer.concat(chunks).toString("utf8") });
+        resolve({ statusCode, headers, body: Buffer.concat(chunks) });
       },
       onResponseError(_c, err) {
         fail(err);
@@ -203,6 +246,7 @@ export async function guardedFetch(
   const allowHttp = opts.allowHttp ?? false;
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const lookup: DnsLookupFn =
     opts.lookup ??
     ((hostname: string, options: { all: true }) =>
@@ -220,6 +264,15 @@ export async function guardedFetch(
   init.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   const agents: Agent[] = [];
+  // On abort, destroy the agents built so far at once: that aborts a
+  // request still in its connect phase, before onRequestStart ever runs
+  // and hands dispatchRequest a controller to abort with. The finally
+  // below destroys them again on every exit path.
+  const onAbortDestroy = () => {
+    void destroyAgents(agents);
+  };
+  aborter.signal.addEventListener("abort", onAbortDestroy, { once: true });
+
   try {
     let current = parsePublicUrl(typeof input === "string" ? input : input.toString(), {
       allowHttp
@@ -227,7 +280,11 @@ export async function guardedFetch(
     if (!current) throw new Error("invalid_url");
     let method = (init.method ?? "GET").toUpperCase();
     let body: string | Uint8Array | null = init.body ?? null;
-    const headers = init.headers;
+    // One owned copy of the request headers, so a redirect can drop
+    // sensitive headers without touching the caller's object. No
+    // Accept-Encoding is ever sent, so servers answer unencoded.
+    const headers = toHeaders(init.headers);
+    headers.delete("accept-encoding");
     let redirectsUsed = 0;
 
     while (true) {
@@ -252,7 +309,8 @@ export async function guardedFetch(
         method,
         headers,
         body,
-        signal: aborter.signal
+        signal: aborter.signal,
+        maxBytes
       });
       const responseHeaders = toHeaders(hop.headers);
       const location = responseHeaders.get("location");
@@ -266,6 +324,9 @@ export async function guardedFetch(
         }
         const next = parsePublicUrl(nextUrl.toString(), { allowHttp });
         if (!next) throw new Error("invalid_url");
+        if (next.origin !== current.origin) {
+          for (const name of CROSS_ORIGIN_STRIP_HEADERS) headers.delete(name);
+        }
         if (
           hop.statusCode === 303 ||
           ((hop.statusCode === 301 || hop.statusCode === 302) && method === "POST")
@@ -277,11 +338,17 @@ export async function guardedFetch(
         redirectsUsed += 1;
         continue;
       }
-      return new Response(hop.text, { status: hop.statusCode, headers: responseHeaders });
+      // A plain Uint8Array copy: Buffer itself is not a BodyInit in the
+      // DOM types, and the copy keeps the raw bytes intact.
+      return new Response(new Uint8Array(hop.body), {
+        status: hop.statusCode,
+        headers: responseHeaders
+      });
     }
   } finally {
     clearTimeout(timer);
     init.signal?.removeEventListener("abort", onExternalAbort);
-    await Promise.allSettled(agents.map((a) => a.close()));
+    aborter.signal.removeEventListener("abort", onAbortDestroy);
+    await destroyAgents(agents);
   }
 }
