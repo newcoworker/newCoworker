@@ -189,6 +189,10 @@ stack_merge() {
     poll_async_merge "$pr" "$uuid"
     return $?
   fi
+  # The PUT succeeded, so this run initiated the merge request. The 409
+  # branch above returns before this point: that merge belongs to the run
+  # that started it, which dispatches CodeQL when it completes.
+  MERGE_DONE_BY_US=1
   status=$(printf '%s' "$body" | jq -r '.status // empty' 2>/dev/null || true)
   if [ "$status" = "merged" ]; then
     echo "Merged PR #$pr via asynchronous merge."
@@ -210,10 +214,12 @@ merge_with_retry() {
   local attempt=1
   local max=5
   local out state
+  MERGE_DONE_BY_US=0
 
   while [ "$attempt" -le "$max" ]; do
     if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch 2>&1); then
       echo "Merged PR #$pr (attempt $attempt/$max)."
+      MERGE_DONE_BY_US=1
       return 0
     fi
 
@@ -260,6 +266,23 @@ merge_with_retry() {
 dispatch_main_ci() {
   echo "Dispatching CI on main (GITHUB_TOKEN merge created no push run)."
   gh workflow run CI --repo "$REPO" --ref main
+}
+
+# Set to 1 when this run performed the merge itself. A second sweep that
+# finds the PR already merged must not dispatch CodeQL again: at most one
+# dispatch per merge.
+MERGE_DONE_BY_US=0
+
+# Same gap as CI: a GITHUB_TOKEN merge emits no push event, so CodeQL on
+# main never starts after a bot merge and fixed alerts stay open until the
+# weekly schedule. Dispatch CodeQL on main after a merge this run
+# performed. A dispatch failure is logged, never fatal: the weekly
+# schedule still scans main.
+dispatch_main_codeql() {
+  echo "Dispatching CodeQL on main (GITHUB_TOKEN merge created no push run)."
+  if ! gh workflow run CodeQL --repo "$REPO" --ref main; then
+    echo "Warning: CodeQL dispatch on main failed; the weekly schedule will still scan main."
+  fi
 }
 
 # Load the pull request fields gate_reasons decides on. Assignments update
@@ -727,6 +750,9 @@ evaluate_pr() {
   echo "All checks green, ${AI_REVIEWER} SUCCESS, mergeStateStatus CLEAN, no unresolved threads. Squash-merging PR #$pr."
   merge_with_retry "$pr" || return 1
   dispatch_main_ci
+  if [ "$MERGE_DONE_BY_US" = "1" ]; then
+    dispatch_main_codeql
+  fi
 }
 
 PR_NUMBERS=""
