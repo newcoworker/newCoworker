@@ -75,11 +75,15 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
     }
   }
   if (!text.startsWith(`${WT_CS_PREFIX}:`)) return null;
-  // businessId is a uuid and both numbers are E.164, none contain ':', so a
-  // plain split yields 4 segments, 5 when the leg carries a kind, or 6 when
-  // it also carries the A-leg id.
+  // businessId is a uuid and both numbers are E.164, so the first four
+  // segments never contain ':'. The kind segment is one of bridge,
+  // caller_rule, or cue. The A-leg id (cue legs only) is a Telnyx
+  // call_control_id and CAN contain ':' (real ids start with "v3:"), so
+  // for a cue leg it is everything after the kind segment. Bridge and
+  // caller_rule legs never carry an A-leg id, so any extra segment on
+  // them is rejected.
   const parts = text.split(":");
-  if (parts.length !== 4 && parts.length !== 5 && parts.length !== 6) return null;
+  if (parts.length < 4) return null;
   const [, businessId, callerE164, recipientE164] = parts;
   if (!businessId || !recipientE164) return null;
   if (parts.length === 4) return { businessId, callerE164, recipientE164 };
@@ -92,13 +96,15 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
       kind: parts[4] as "bridge" | "caller_rule" | "cue"
     };
   }
-  if (!parts[5]) return null;
+  if (parts[4] !== "cue") return null;
+  const aLegCallControlId = parts.slice(5).join(":");
+  if (!aLegCallControlId) return null;
   return {
     businessId,
     callerE164,
     recipientE164,
-    kind: parts[4] as "bridge" | "caller_rule" | "cue",
-    aLegCallControlId: parts[5]
+    kind: "cue",
+    aLegCallControlId
   };
 }
 
