@@ -1613,6 +1613,40 @@ describe("planStep: send_email", () => {
       }
     });
   });
+  it("rewrites the lead source to the tenant display name when the run vars carry it", () => {
+    const seeded = {
+      __lead_source_display_names: JSON.stringify({ ReferralExchange: "Realestateagents.com" })
+    };
+    const r = planStep(
+      {
+        ...step,
+        subject: "New lead via ReferralExchange",
+        body: "Lead came through RealEstateAgents.com."
+      },
+      { vars: { lead_name: "Jane", ...seeded } }
+    );
+    expect(r.ok && r.action.kind === "send_email" && r.action.subject).toBe(
+      "New lead via Realestateagents.com"
+    );
+    expect(r.ok && r.action.kind === "send_email" && r.action.body).toBe(
+      "Lead came through Realestateagents.com."
+    );
+    // No seeded var: an owner email keeps the internal name (the #2292 rule).
+    const plain = planStep(
+      {
+        ...step,
+        subject: "New lead via ReferralExchange",
+        body: "Lead came through RealEstateAgents.com."
+      },
+      { vars: { lead_name: "Jane" } }
+    );
+    expect(plain.ok && plain.action.kind === "send_email" && plain.action.subject).toBe(
+      "New lead via ReferralExchange"
+    );
+    expect(plain.ok && plain.action.kind === "send_email" && plain.action.body).toBe(
+      "Lead came through RealEstateAgents.com."
+    );
+  });
   it("carries attachScreenshot through", () => {
     const r = planStep({ ...step, attachScreenshot: true }, { vars: { lead_name: "Jane" } });
     expect(r.ok && r.action.kind === "send_email" && r.action.attachScreenshot).toBe(true);

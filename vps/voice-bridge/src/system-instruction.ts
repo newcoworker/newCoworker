@@ -27,7 +27,9 @@ import {
 } from "./customer-language-line.js";
 import {
   applyLeadFacingSourceNames,
-  leadSourceSpeechInstruction
+  canonicalizeLeadSourceMentions,
+  leadSourceSpeechInstruction,
+  type PublicLeadSourceOverrides
 } from "./public-lead-source.js";
 import { GREETING_NAME_PROMPT_LINE } from "./greeting-name.js";
 
@@ -132,7 +134,12 @@ export function systemInstructionForBusiness(
    * leaves the instruction byte-identical. Ignored for staff callers: sales
    * mode is a customer conversation, not an owner assistant turn.
    */
-  salesModeNote?: string
+  salesModeNote?: string,
+  /**
+   * The business's lead-source display names (tenant A: ReferralExchange
+   * shows as "Realestateagents.com"). Null keeps the built-in spelling.
+   */
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null
 ): string {
   // Identity: present as a member of the team, never as software. The owner
   // wants callers to hear "the assistant", not "the AI assistant". Shared by
@@ -343,7 +350,10 @@ export function systemInstructionForBusiness(
     // The summary is spoken to the caller. An internal vendor name in it
     // becomes the site they know, and the never-say line stays outside the
     // note so it survives the clip.
-    const spoken = applyLeadFacingSourceNames(customerMemorySummary);
+    const spoken = applyLeadFacingSourceNames(
+      canonicalizeLeadSourceMentions(customerMemorySummary, leadSourceDisplayNames),
+      leadSourceDisplayNames
+    );
     const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
@@ -368,7 +378,10 @@ export function systemInstructionForBusiness(
   if (!isStaff && flowContextNote) {
     // Customer calls say the public site name. Staff calls skip this block,
     // so an owner on the phone still hears the internal vendor name.
-    const spoken = applyLeadFacingSourceNames(flowContextNote);
+    const spoken = applyLeadFacingSourceNames(
+      canonicalizeLeadSourceMentions(flowContextNote, leadSourceDisplayNames),
+      leadSourceDisplayNames
+    );
     const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
@@ -389,7 +402,10 @@ export function systemInstructionForBusiness(
     // Prior texts in this window may still name the internal vendor. The
     // caller hears a paraphrase of them, so the public site name is what
     // the model is given.
-    const spoken = applyLeadFacingSourceNames(recentInteractionsNote);
+    const spoken = applyLeadFacingSourceNames(
+      canonicalizeLeadSourceMentions(recentInteractionsNote, leadSourceDisplayNames),
+      leadSourceDisplayNames
+    );
     const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
