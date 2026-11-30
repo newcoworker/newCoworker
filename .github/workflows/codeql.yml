@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # GITHUB_TOKEN merges emit no push event, so no CodeQL run starts on
+  # main after a bot merge. The auto-merge scripts dispatch this workflow
+  # on main after a merge they performed.
+  workflow_dispatch:
   schedule:
     - cron: "22 3 * * 1"
 

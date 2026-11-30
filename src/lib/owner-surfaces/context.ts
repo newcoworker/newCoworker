@@ -138,6 +138,16 @@ export type OwnerSurfaceContextOptions = {
    * `<surface>-owner-operator` below.
    */
   bridgeUserId?: string;
+  /**
+   * The speaker's already-resolved zone, when the caller resolved it
+   * before the turn began (the SMS worker's knownZone: the owner's roster
+   * zone when they are on ai_flow_team_members, else the business zone).
+   * It wins over the business zone for the turn's date line, so the engine
+   * that writes the reply and the guard that checks it use the same clock.
+   * Absent or blank means the business zone, which is what older callers
+   * get.
+   */
+  knownZone?: string | null;
 };
 
 async function withLeadFacts(
@@ -169,6 +179,14 @@ export async function loadOwnerSurfaceContext(
   /* c8 ignore stop */
 
   const meta = opts.meta ?? (await fetchMeta(businessId));
+
+  // The speaker's resolved zone wins over the business zone for the date
+  // line. A blank string counts as absent, so a caller that sends one
+  // cannot silently drop the turn onto the UTC fallback line.
+  const timezone =
+    typeof opts.knownZone === "string" && opts.knownZone.trim() !== ""
+      ? opts.knownZone.trim()
+      : meta.timezone;
 
   const [states, integrationsLine, businessContextBlock, bookingLinkLine, connection, spend, mailSenders] =
     await Promise.all([
@@ -210,7 +228,7 @@ export async function loadOwnerSurfaceContext(
       : null;
 
   return {
-    timezone: meta.timezone,
+    timezone,
     tier: meta.tier,
     ownerEmail: meta.ownerEmail,
     knowledgeToolEnabled: states.business_knowledge_lookup,

@@ -153,6 +153,15 @@ export type OwnerSurfaceTurnArgs = {
    * the owner's UI locale before the turn begins.
    */
   businessMeta?: BusinessMetaRow;
+  /**
+   * The speaker's already-resolved zone, when the caller resolved it
+   * before the turn began (the SMS worker's knownZone: the owner's roster
+   * zone when they are on ai_flow_team_members, else the business zone).
+   * It overrides the business zone for the turn's date line, so the engine
+   * that writes the reply and the guard that checks it use the same clock.
+   * Absent means the business zone, which is what older callers get.
+   */
+  knownZone?: string | null;
 };
 
 export type OwnerSurfaceTurnDeps = {
@@ -220,7 +229,8 @@ export async function runOwnerSurfaceTurn(
   try {
     context = await loadContext(businessId, surface, speaker, {}, {
       bridgeUserId: args.bridgeUserId,
-      meta: args.businessMeta
+      meta: args.businessMeta,
+      ...(args.knownZone ? { knownZone: args.knownZone } : {})
     });
   } catch (err) {
     return {
