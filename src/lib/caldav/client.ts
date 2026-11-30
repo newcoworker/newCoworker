@@ -22,6 +22,8 @@
 import { isPrivateOrLoopbackHost } from "@/lib/db/custom-integrations";
 import { escapeICalText, icalUtcStamp } from "@/lib/calendar-tools/ics";
 import { logger } from "@/lib/logger";
+import type { Dispatcher } from "undici";
+import { guardedFetch, type DnsLookupFn } from "@/lib/net/outbound-fetch";
 
 export const CALDAV_REQUEST_TIMEOUT_MS = 20_000;
 /** Manual-redirect budget (iCloud principal discovery uses 1-2 hops). */
@@ -51,6 +53,8 @@ export type CaldavCredentials = {
 
 export type CaldavRequestOptions = {
   fetchImpl?: typeof fetch;
+  lookup?: DnsLookupFn;
+  dispatcher?: Dispatcher;
 };
 
 /** Throws CaldavApiError("blocked_url") unless https + public host. */
@@ -84,7 +88,34 @@ export async function caldavRequest(
   req: { url: string; method: string; headers?: Record<string, string>; body?: string },
   opts: CaldavRequestOptions = {}
 ): Promise<{ status: number; body: string }> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  // The default fetch goes through guardedFetch, which resolves the host
+  // once, refuses any private answer, and pins the connection to the
+  // vetted address. `assertSafeCaldavUrl` only inspects the literal
+  // hostname and never resolves DNS, so guardedFetch is what closes the
+  // TOCTOU window. `manualRedirects` hands 3xx responses back instead of
+  // following them, so the loop below sees every hop, re-validates the
+  // Location, and rebuilds Basic auth for it: guardedFetch would strip
+  // Authorization on an origin change, and iCloud's hop from
+  // caldav.icloud.com onto a pNN-caldav partition host is cross-origin.
+  // The loop enforces CALDAV_MAX_REDIRECTS itself.
+  const fetchImpl: (url: string, init: RequestInit) => Promise<Response> =
+    opts.fetchImpl ??
+    ((url, init) =>
+      guardedFetch(
+        url,
+        {
+          method: init.method,
+          headers: init.headers,
+          body: init.body as string | undefined
+        },
+        {
+          lookup: opts.lookup,
+          dispatcher: opts.dispatcher,
+          maxRedirects: CALDAV_MAX_REDIRECTS,
+          manualRedirects: true,
+          timeoutMs: CALDAV_REQUEST_TIMEOUT_MS
+        }
+      ));
   let currentUrl = assertSafeCaldavUrl(req.url);
 
   for (let hop = 0; hop <= CALDAV_MAX_REDIRECTS; hop += 1) {
@@ -104,7 +135,18 @@ export async function caldavRequest(
         signal: ac.signal
       });
     } catch (err) {
-      const aborted = (err as Error)?.name === "AbortError";
+      const errName = (err as Error)?.name;
+      const errMessage = err instanceof Error ? err.message : String(err);
+      const aborted = errName === "AbortError" || errName === "TimeoutError";
+      // guardedFetch refuses a private or non-public URL before
+      // connecting; surface that as a blocked URL, the same code the
+      // manual redirect re-check uses.
+      if (errMessage === "private_address" || errMessage === "invalid_url") {
+        throw new CaldavApiError("blocked_url", "CalDAV URL is not a public address");
+      }
+      if (errMessage === "too_many_redirects") {
+        throw new CaldavApiError("request_failed", "CalDAV request failed");
+      }
       throw new CaldavApiError(
         aborted ? "upstream_timeout" : "upstream_unreachable",
         aborted ? "CalDAV server timed out" : "CalDAV server unreachable"

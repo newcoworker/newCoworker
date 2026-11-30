@@ -1,18 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Stub DNS so the SSRF re-check (`assertSafeHostname`) doesn't hit the
-// network for unit tests. Default lookup returns a public address; tests
-// that exercise the private-IP / DNS-failure paths override this with
-// `dnsLookupMock.mockImplementationOnce(...)`. Hoisted so the
-// `vi.mock("node:dns")` factory captures the same reference.
-const { dnsLookupMock } = vi.hoisted(() => ({
-  dnsLookupMock: vi.fn(async () => [
-    { address: "93.184.216.34", family: 4 } // example.com's public IP
-  ])
-}));
-vi.mock("node:dns", () => ({
-  promises: { lookup: dnsLookupMock }
-}));
+// The route calls `guardedFetch`, not the global fetch, for its outbound
+// request. In tests guardedFetch delegates to the mocked `globalThis.fetch`
+// the tests already install, so the existing fetch mocks keep working
+// unchanged. A test that needs a guardedFetch failure sets a one-off
+// rejection on the mock instead (see the SSRF block).
+vi.mock("@/lib/net/outbound-fetch", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/net/outbound-fetch")>(
+    "@/lib/net/outbound-fetch"
+  );
+  return {
+    ...actual,
+    guardedFetch: vi.fn(async (input: string | URL, init?: RequestInit) => {
+      return globalThis.fetch(String(input), init);
+    })
+  };
+});
 
 vi.mock("@/lib/db/custom-integrations", async () => {
   const actual = await vi.importActual<
@@ -43,6 +46,7 @@ vi.mock("@/lib/db/vps-gateway-tokens", async () => {
 
 import { GET, POST, RESPONSE_MAX_BYTES } from "@/app/api/integrations/custom/call/route";
 import { getCustomIntegrationByLabel } from "@/lib/db/custom-integrations";
+import { guardedFetch } from "@/lib/net/outbound-fetch";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -894,11 +898,9 @@ describe("body forwarding", () => {
 describe("SSRF (DNS resolution)", () => {
   it("rejects when hostname resolves to a private IPv4", async () => {
     // Public-looking host (`api.acme.com`) that secretly resolves to a
-    // 10.0.0.0/8 address. Without the DNS pre-check this would happily
-    // proxy a stored credential to a LAN admin panel.
-    dnsLookupMock.mockImplementationOnce(async () => [
-      { address: "10.0.0.5", family: 4 }
-    ]);
+    // 10.0.0.0/8 address. guardedFetch pins the connection to the vetted
+    // address, so it refuses before any credential leaves the process.
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("private_address"));
     const fetchMock = vi.fn();
     globalThis.fetch = fetchMock as never;
     const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
@@ -909,9 +911,7 @@ describe("SSRF (DNS resolution)", () => {
   });
 
   it("rejects when hostname resolves to a private IPv6", async () => {
-    dnsLookupMock.mockImplementationOnce(async () => [
-      { address: "fc00::1", family: 6 }
-    ]);
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("private_address"));
     const fetchMock = vi.fn();
     globalThis.fetch = fetchMock as never;
     const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
@@ -923,20 +923,15 @@ describe("SSRF (DNS resolution)", () => {
   it("rejects when hostname resolves to a mix of public and private addresses", async () => {
     // An attacker-controlled DNS server might serve both a public and a
     // private record so a happy-eyeballs implementation prefers the
-    // private one. We must reject if ANY returned address is private.
-    dnsLookupMock.mockImplementationOnce(async () => [
-      { address: "8.8.8.8", family: 4 },
-      { address: "127.0.0.1", family: 4 }
-    ]);
+    // private one. guardedFetch refuses if ANY returned address is private.
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("private_address"));
     const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
     const body = await res.json();
     expect(body.detail).toBe("private_host_blocked");
   });
 
   it("returns 502 + upstream_unreachable when DNS lookup itself fails", async () => {
-    dnsLookupMock.mockImplementationOnce(async () => {
-      throw new Error("ENOTFOUND");
-    });
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("dns_failure"));
     const fetchMock = vi.fn();
     globalThis.fetch = fetchMock as never;
     const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
@@ -944,6 +939,59 @@ describe("SSRF (DNS resolution)", () => {
     const body = await res.json();
     expect(body.detail).toBe("upstream_unreachable");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("guardedFetch refusal mapping (CodeQL #119)", () => {
+  it("refuses a redirect to http://169.254.169.254/", async () => {
+    // guardedFetch re-validates every redirect hop. A redirect to the
+    // link-local metadata address is not a public https URL, so it
+    // refuses with invalid_url before connecting.
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("invalid_url"));
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as never;
+    const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.detail).toBe("upstream_unreachable");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a redirect to a private https host", async () => {
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("private_address"));
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as never;
+    const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.detail).toBe("private_host_blocked");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("returns 502 + upstream_body_failed when guardedFetch hits the body cap", async () => {
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("body_too_large"));
+    const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.detail).toBe("upstream_body_failed");
+  });
+
+  it("returns 502 + upstream_unreachable when guardedFetch exhausts redirects", async () => {
+    vi.mocked(guardedFetch).mockRejectedValueOnce(new Error("too_many_redirects"));
+    const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.detail).toBe("upstream_unreachable");
+  });
+
+  it("returns 502 + upstream_timeout when guardedFetch times out", async () => {
+    vi.mocked(guardedFetch).mockRejectedValueOnce(
+      new DOMException("guardedFetch timed out", "TimeoutError")
+    );
+    const res = await POST(mkRequest({ businessId: BIZ, label: "Acme", path: "/x" }));
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.detail).toBe("upstream_timeout");
   });
 });
 

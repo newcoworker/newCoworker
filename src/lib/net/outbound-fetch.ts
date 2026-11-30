@@ -18,6 +18,9 @@
  *     describe the body (content-type, content-length and the rest),
  *     so the next hop never carries a content-length with no body.
  *     307/308 keep method and body.
+ *     Pass manualRedirects to get 3xx responses back instead of
+ *     following them (fetch's `redirect: "manual"`), for callers that
+ *     re-validate the Location and rebuild per-hop headers themselves.
  *
  * The response body is buffered as raw bytes and returned as a standard
  * Response, so binary bodies come back intact. Bodies are capped by
@@ -63,6 +66,16 @@ export type GuardedFetchOptions = {
   maxRedirects?: number;
   timeoutMs?: number;
   maxBytes?: number;
+  /**
+   * Hand 3xx responses back to the caller instead of following them,
+   * like fetch with `redirect: "manual"`. For callers that re-validate
+   * the Location and rebuild per-hop headers themselves: following a
+   * redirect here would strip Authorization on an origin change, which
+   * is wrong when the caller must authenticate every hop (CalDAV's
+   * outer redirect loop, iCloud's cross-origin pNN-caldav hop).
+   * The other sites keep the default follow behavior.
+   */
+  manualRedirects?: boolean;
 };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -200,6 +213,24 @@ function toHeaders(raw: unknown): Headers {
 type RawHopResponse = { statusCode: number; headers: unknown; body: Buffer };
 
 /**
+ * A standard Response for one hop: the raw body bytes verbatim, with a
+ * null body for statuses the Response constructor forbids one on. A
+ * plain Uint8Array copy: Buffer itself is not a BodyInit in the DOM
+ * types, and the copy keeps the raw bytes intact. Null-body statuses
+ * get a null body: the constructor throws a TypeError on any body for
+ * 204/205/304, even an empty one.
+ */
+function buildResponse(hop: RawHopResponse, headers: Headers): Response {
+  return new Response(
+    NULL_BODY_STATUSES.has(hop.statusCode) ? null : new Uint8Array(hop.body),
+    {
+      status: hop.statusCode,
+      headers,
+    },
+  );
+}
+
+/**
  * One request through a dispatcher, driving the low-level dispatch
  * handler directly so the body is passed through verbatim (undici's
  * web fetch would stream it) and an abort is honored even by a
@@ -296,6 +327,7 @@ export async function guardedFetch(
 ): Promise<Response> {
   const allowHttp = opts.allowHttp ?? false;
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const manualRedirects = opts.manualRedirects ?? false;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const lookup: DnsLookupFn =
@@ -374,6 +406,12 @@ export async function guardedFetch(
       const responseHeaders = toHeaders(hop.headers);
       const location = responseHeaders.get("location");
       if (REDIRECT_STATUSES.has(hop.statusCode) && location) {
+        if (manualRedirects) {
+          // Hand the 3xx back: the caller re-validates the Location
+          // and decides the next hop itself. Following it here would
+          // strip Authorization on an origin change.
+          return buildResponse(hop, responseHeaders);
+        }
         if (redirectsUsed >= maxRedirects) throw new Error("too_many_redirects");
         let nextUrl: URL;
         try {
@@ -404,17 +442,7 @@ export async function guardedFetch(
         redirectsUsed += 1;
         continue;
       }
-      // A plain Uint8Array copy: Buffer itself is not a BodyInit in the
-      // DOM types, and the copy keeps the raw bytes intact. Null-body
-      // statuses get a null body: the constructor throws a TypeError on
-      // any body for 204/205/304, even an empty one.
-      return new Response(
-        NULL_BODY_STATUSES.has(hop.statusCode) ? null : new Uint8Array(hop.body),
-        {
-          status: hop.statusCode,
-          headers: responseHeaders,
-        },
-      );
+      return buildResponse(hop, responseHeaders);
     }
   } catch (err) {
     // Destroying the agents on abort errors a pending request with
