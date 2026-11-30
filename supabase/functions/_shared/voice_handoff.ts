@@ -230,6 +230,20 @@ export type HandoffContext = {
    * `voice_handoff_chains` rows, flows that never opted in) = plain text.
    */
   star_alerts?: boolean;
+  /**
+   * Whisper spoken to the caller after answering, before the first ring
+   * (voice_transfer ladders only). Absent on ring_handoff chains, which
+   * never had a whisper.
+   */
+  transfer_whisper?: string;
+  /**
+   * Missed-callback at the end of the ladder (voice_transfer ladders only,
+   * default-on): when no target answers, speak a short callback message to
+   * the caller and text every ladder target that the transfer was missed.
+   * Absent (legacy chains, ring_handoff flows, opted-out steps) = the legacy
+   * terminal path (per-step failed notices, then hang up).
+   */
+  missed_callback?: boolean;
 };
 
 export const HANDOFF_CS_PREFIX = "hl";
@@ -291,6 +305,16 @@ export function planHandoffAdvance(args: {
   return { kind: "hangup" };
 }
 
+// Whether advanceHandoff sends the per-step failed notice when a step fails.
+// A missed_callback ladder ends in a terminal broadcast that texts every
+// target once, so a per-step notice on top of it would double-text the ladder
+// for one missed call. Every other chain keeps per-step notices: a ring
+// chain has no terminal broadcast, and a ladder that takes the AI takeover
+// never reaches one.
+export function shouldSendPerStepMiss(ctx: { missed_callback?: boolean }): boolean {
+  return ctx.missed_callback !== true;
+}
+
 /**
  * Coerce a step's `ring_secs` to a positive integer, defaulting to 20. JSONB
  * values can arrive as numbers OR numeric strings (e.g. `"45"`), so accept both;
@@ -308,6 +332,10 @@ export function buildHandoffContext(input: {
   aiTakeover: unknown;
   /** Flow opt-in (options.starAlerts). Legacy chain rows never pass it. */
   starAlerts?: boolean;
+  /** Whisper spoken after answering, before the first ring (transfer ladders). */
+  transferWhisper?: string;
+  /** Missed-callback at the end of the ladder (transfer ladders, default-on). */
+  missedCallback?: boolean;
 }): HandoffContext {
   const steps: HandoffStep[] = Array.isArray(input.steps)
     ? (input.steps as unknown[])
@@ -375,10 +403,13 @@ export function buildHandoffContext(input: {
   }
   // Omitted rather than stored as false so an opted-out chain's persisted
   // context stays byte-identical to what it was before star alerts existed.
+  const whisper = typeof input.transferWhisper === "string" ? input.transferWhisper.trim() : "";
   return {
     to_e164: input.toE164,
     steps,
     ai_takeover: ai,
-    ...(input.starAlerts === true ? { star_alerts: true } : {})
+    ...(input.starAlerts === true ? { star_alerts: true } : {}),
+    ...(whisper ? { transfer_whisper: whisper } : {}),
+    ...(input.missedCallback === true ? { missed_callback: true } : {})
   };
 }

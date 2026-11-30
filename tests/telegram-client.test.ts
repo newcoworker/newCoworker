@@ -32,7 +32,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
 /** Telegram's own ceiling, same reasoning as the timeout above. */
 const MESSAGE_MAX_CHARS = 4096;
 
-const TOKEN = "123456:AAbbCC-secret";
+const TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQrrSS";
 
 function ok(result: unknown) {
   return vi.fn(async () => new Response(JSON.stringify({ ok: true, result })));
@@ -88,6 +88,35 @@ describe("the request timeout", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("bot token validation", () => {
+  it("builds the bot segment from a valid key, unchanged", async () => {
+    const fetchMock = ok({ id: 42, username: "acme_bot", first_name: "Acme" });
+    vi.stubGlobal("fetch", fetchMock);
+    await telegramGetMe(TOKEN);
+    const url = ((fetchMock.mock.calls[0] as never)[0] as string);
+    expect(url).toBe(`https://api.telegram.org/bot${TOKEN}/getMe`);
+  });
+
+  it("rejects keys that are not BotFather-shaped, without naming the key", async () => {
+    const fetchMock = ok({ id: 42 });
+    vi.stubGlobal("fetch", fetchMock);
+    const badKeys = [
+      "not-a-token",
+      "123:short",
+      "12345678901234567:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "123456:AAA BBBCCCCDDDDDEEEEFFFFGGGGHHHH",
+      "123:MARKERAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    ];
+    for (const key of badKeys) {
+      const err = await telegramGetMe(key).catch((e) => e as TelegramApiError);
+      expect(err).toBeInstanceOf(TelegramApiError);
+      expect((err as Error).message).not.toContain("MARKER");
+      expect((err as Error).message).not.toContain(key);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
