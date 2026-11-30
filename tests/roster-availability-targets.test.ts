@@ -446,7 +446,10 @@ describe("loadRosterAvailability", () => {
   it("uses the business-local date, so a Phoenix evening is still the previous UTC day", async () => {
     const { db } = scriptedDb({
       businesses: { data: { timezone: "America/Phoenix" }, error: null },
-      ai_flow_team_members: { data: [], error: null },
+      ai_flow_team_members: {
+        data: [{ id: "gabby", name: "Gabrielle Mota", phone_e164: GABBY }],
+        error: null
+      },
       employee_time_off: {
         data: [{ member_id: "gabby", starts_on: "2026-10-19", ends_on: "2026-10-19" }],
         error: null
@@ -471,6 +474,93 @@ describe("loadRosterAvailability", () => {
     expect(loaded.clock.isoDate).toBe("2026-10-20");
     expect(loaded.offIds.size).toBe(0);
     expect(loaded.ownerE164).toBeNull();
+  });
+
+  it("evaluates a member's schedule and time off in their own zone, not the business zone", async () => {
+    // 2026-10-20T15:00:00Z is 08:00 Tuesday in Phoenix and 11:00 Tuesday in
+    // New York. Both members work Tue 09:00-17:00: the New York member is
+    // in-window at 11:00, the Phoenix member is not yet at 08:00. The
+    // Phoenix member also holds a one-day absence on Oct 20; the New York
+    // member holds none.
+    const { db } = scriptedDb({
+      businesses: { data: { timezone: "America/Phoenix" }, error: null },
+      ai_flow_team_members: {
+        data: [
+          {
+            id: "ny",
+            name: "Nora York",
+            phone_e164: "+12125550101",
+            timezone: "America/New_York",
+            weekly_schedule: { tue: [["09:00", "17:00"]] }
+          },
+          {
+            id: "phx",
+            name: "Pete Phoenix",
+            phone_e164: "+16025550102",
+            weekly_schedule: { tue: [["09:00", "17:00"]] }
+          }
+        ],
+        error: null
+      },
+      employee_time_off: {
+        data: [{ member_id: "phx", starts_on: "2026-10-20", ends_on: "2026-10-20" }],
+        error: null
+      },
+      business_telnyx_settings: { data: null, error: null }
+    });
+    const loaded = await loadRosterAvailability(db, "biz-1", now);
+    expect(loaded.roster.find((r) => r.id === "ny")?.clock).toEqual({
+      isoDate: "2026-10-20",
+      weekday: "tue",
+      minutes: 11 * 60
+    });
+    expect(loaded.roster.find((r) => r.id === "phx")?.clock).toEqual({
+      isoDate: "2026-10-20",
+      weekday: "tue",
+      minutes: 8 * 60
+    });
+    expect([...loaded.offIds]).toEqual(["phx"]);
+    expect(
+      availableHandoffTargets(
+        [
+          { memberId: "ny", e164: "+12125550101" },
+          { memberId: "phx", e164: "+16025550102" }
+        ],
+        loaded.roster,
+        loaded.offIds,
+        loaded.clock
+      ).map((t) => t.memberId)
+    ).toEqual(["ny"]);
+  });
+
+  it("checks time off against the member's own date when the zones straddle midnight", async () => {
+    // 2026-10-20T04:00:00Z is 21:00 Monday Oct 19 in Phoenix and 00:00
+    // Tuesday Oct 20 in New York. A one-day absence on Oct 19 covers the
+    // Phoenix member's today but not the New York member's.
+    const { db } = scriptedDb({
+      businesses: { data: { timezone: "America/Phoenix" }, error: null },
+      ai_flow_team_members: {
+        data: [
+          { id: "ny", name: "Nora York", phone_e164: "+12125550101", timezone: "America/New_York" },
+          { id: "phx", name: "Pete Phoenix", phone_e164: "+16025550102" }
+        ],
+        error: null
+      },
+      employee_time_off: {
+        data: [
+          { member_id: "ny", starts_on: "2026-10-19", ends_on: "2026-10-19" },
+          { member_id: "phx", starts_on: "2026-10-19", ends_on: "2026-10-19" }
+        ],
+        error: null
+      },
+      business_telnyx_settings: { data: null, error: null }
+    });
+    const loaded = await loadRosterAvailability(
+      db,
+      "biz-1",
+      new Date("2026-10-20T04:00:00Z")
+    );
+    expect([...loaded.offIds]).toEqual(["phx"]);
   });
 
   it("throws when the roster, time off, timezone, or owner lookup fails", async () => {
