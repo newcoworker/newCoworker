@@ -1875,6 +1875,427 @@ describe("knowledge-contradiction resolve", () => {
     expect(deps.scheduleVault).toHaveBeenCalledTimes(3);
   });
 
+  it("lets a retry finish when flow and memory-fact spots were already put back", async () => {
+    // Round 31 (lupe 4738218440): the flow and memory_fact
+    // already-put-back branches in revertEdit had no test hitting
+    // them, so the coverage thresholds failed in CI even though every
+    // test passed. A resolution with a flow step and a memory fact,
+    // undone once with a throwing reopen, must finish on the retry
+    // through the already-put-back path for both kinds.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "$100/week",
+              ref: {
+                kind: "flow",
+                flowId: FLOW_ID,
+                flowName: "KYP Leads",
+                stepId: "send_sms",
+                field: "body"
+              }
+            },
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    // The fake replaceFact does not move the fact row; mirror the
+    // live replace so the undo can find the fact by its new value
+    // and put it back by its old one. Swap in a new row object
+    // instead of mutating the old one: the forward rewrite reads
+    // the matched row's object_value after the replace returns, and
+    // an in-place edit would rewrite the edit record's before.
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "weekly fee of $100/week",
+        object_entity_id: null,
+        source_text: "Our weekly rate is $100/week."
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => conflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      })),
+      replaceFact: vi.fn(async (_biz: string, args: Record<string, unknown>) => {
+        const row = facts[0];
+        if (row) {
+          facts[0] = {
+            ...row,
+            object_value: args.objectValue as string,
+            source_text: args.sourceText as string
+          };
+        }
+        return { factId: "fact-2", retired: 1, inserted: true };
+      })
+    });
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
+      "Your first week is just $100/week.";
+    harness.state.facts = facts;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(resolved.ok).toBe(true);
+    const flowEdit = resolved.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("rewritten");
+    expect(flowEdit?.before).toBe("Your first week is just $100/week.");
+    expect(flowEdit?.after).toBe("Your first week is just $150/week.");
+    const factEdit = resolved.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("weekly fee of $100/week");
+    expect(factEdit?.after).toBe("weekly fee of $150/week");
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...conflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    undoDeps.reopen.mockRejectedValueOnce(new Error("reopen failed"));
+    const first = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(first.ok).toBe(false);
+    expect(first.edits.map((e) => e.status)).toEqual(["rewritten", "rewritten"]);
+    expect(
+      (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body
+    ).toBe("Your first week is just $100/week.");
+    expect(harness.state.facts[0]?.object_value).toBe("weekly fee of $100/week");
+    // The reverts wrote, so the vault is scheduled even though the
+    // reopen failed. (One call already happened on the resolve.)
+    expect(harness.deps.scheduleVault).toHaveBeenCalledTimes(2);
+
+    const second = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(second.ok).toBe(true);
+    expect(second.edits.map((e) => e.status)).toEqual(["rewritten", "rewritten"]);
+    expect(second.edits.map((e) => e.reason)).toEqual([
+      "This location was already put back, so there was nothing left to undo.",
+      "This location was already put back, so there was nothing left to undo."
+    ]);
+    expect(undoDeps.reopen).toHaveBeenCalledTimes(2);
+    expect(harness.deps.scheduleVault).toHaveBeenCalledTimes(3);
+  });
+
+  it("records a source_text-only memory fact already holding the confirmed value as unchanged", async () => {
+    // Round 31: the retry after a partial confirm, the source_text
+    // shape. The fact already holds "$150/week" in its source text
+    // from an earlier rewrite ("Premium" object value, excerpt only
+    // in source_text), so the excerpt is gone and the confirmed value
+    // is in place. The already-holds check must match on source_text
+    // too, or the retry fails with "The fact changed since
+    // detection". This also covers the source_text arms of that
+    // check, which no other test evaluates.
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "Premium",
+        object_entity_id: null,
+        source_text: "The premium plan costs $150/week."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("unchanged");
+    expect(factEdit?.before).toBe("$150/week");
+    expect(factEdit?.after).toBe("$150/week");
+  });
+
+  it("records a memory fact with no object value already holding the confirmed value as unchanged", async () => {
+    // Round 31: the same already-holds match with no object value:
+    // the confirmed value lives only in source_text. This also
+    // covers the null object_value arm of that check, which no other
+    // test evaluates.
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: null,
+        object_entity_id: null,
+        source_text: "The premium plan costs $150/week."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("unchanged");
+    expect(factEdit?.before).toBe("$150/week");
+    expect(factEdit?.after).toBe("$150/week");
+  });
+
+  it("records a memory fact with no source text already holding the confirmed value as unchanged", async () => {
+    // Round 31: the same already-holds match, the other null arm:
+    // the confirmed value lives in a longer object value and the
+    // fact has no source text.
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150/week",
+          displayValues: ["$150/week"],
+          normalized: (150 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "weekly fee of $150/week",
+        object_entity_id: null,
+        source_text: null
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("unchanged");
+    expect(factEdit?.before).toBe("$150/week");
+    expect(factEdit?.after).toBe("$150/week");
+  });
+
+  it("reports a non-Error reopen failure instead of throwing", async () => {
+    // Round 31: the reopen-failure path stringifies a non-Error
+    // throw. A string rejection must land in the failed result's
+    // message, and the retry must still finish the undo.
+    const { state, deps } = makeHarness();
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...kypConflict(),
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    undoDeps.reopen.mockRejectedValueOnce("reopen failed");
+    const first = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(first.ok).toBe(false);
+    expect(first.message).toContain("reopen failed");
+    expect(first.edits.map((e) => e.status)).toEqual(["rewritten", "rewritten"]);
+    expect(state.identityDoc).toContain("$100/week");
+    expect(state.memoryDoc).toContain("$100/week");
+
+    const second = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(second.ok).toBe(true);
+    expect(deps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  it("reopens a resolution with no rewritten edits without scheduling the vault on a failed reopen", async () => {
+    // Round 31: the reopen-failure path schedules the vault only
+    // when a revert wrote something. A resolution whose locations
+    // all already agreed has no rewritten edits, so a throwing
+    // reopen must not schedule the vault, and the retry must still
+    // reopen. This also covers the no-rewrite arm of that guard.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$200/week", ref: { kind: "identity" } },
+            { source: "memory", location: "memory.md", excerpt: "$200/week", ref: { kind: "memory" } },
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "$200/week",
+              ref: {
+                kind: "flow",
+                flowId: FLOW_ID,
+                flowName: "KYP Leads",
+                stepId: "send_sms",
+                field: "body"
+              }
+            }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => conflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $200/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.memoryDoc = "The owner confirmed the price is $200/week.";
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    expect(resolved.ok).toBe(true);
+    expect(resolved.edits.length).toBeGreaterThan(0);
+    // Every spot already says the confirmed value, so nothing is
+    // rewritten (the spots come back "skipped").
+    expect(resolved.edits.every((edit) => edit.status !== "rewritten")).toBe(true);
+    expect(harness.deps.scheduleVault).toHaveBeenCalledTimes(1);
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...conflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    undoDeps.reopen.mockRejectedValueOnce(new Error("reopen failed"));
+    const first = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(first.ok).toBe(false);
+    expect(first.edits).toEqual([]);
+    // Nothing was written, so the vault is not scheduled on the
+    // failed reopen. (One call already happened on the resolve.)
+    expect(harness.deps.scheduleVault).toHaveBeenCalledTimes(1);
+
+    const second = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(second.ok).toBe(true);
+    expect(undoDeps.reopen).toHaveBeenCalledTimes(2);
+    expect(harness.deps.scheduleVault).toHaveBeenCalledTimes(2);
+  });
+
   it("fails the fact undo when the fact changed since the resolution", async () => {
     const factConflict: KnowledgeConflictRow = {
       ...kypConflict(),
