@@ -422,3 +422,38 @@ describe("round 4: mid-ladder hangup never skips the missed texts (fix 3)", () =
     expect(callEnd.slice(aLeg, aLeg + 6000)).toContain("sendMidLadderMissedTexts");
   });
 });
+
+describe("round 6: short handoff successes keep the SMS", () => {
+  // Brief #16: the delayed handoff-chain success text bailed when the
+  // session had already gone "done" (a real connect that ends before the
+  // delay), so short real connects got no success text at all. The
+  // delayed send now decides from facts, not from the session still being
+  // bridged.
+  function delayedHlBlock(): string {
+    return block(callEnd, "function scheduleDelayedHlSuccess", 3000);
+  }
+
+  it("no longer bails when the session went done after bridging", () => {
+    // The old gate required the session to still be bridged after the
+    // delay; a real connect that ends first flips it "done" and lost its
+    // success text. The status check is gone from the delayed send.
+    expect(delayedHlBlock()).not.toContain('sess.status !== "bridged"');
+  });
+
+  it("decides from facts via the shared helper and re-reads current_step", () => {
+    // Send unless this step is machine-marked or the session went back to
+    // "ringing" for a later step. The re-read selects current_step so the
+    // helper can tell whether the chain advanced past the bridged step.
+    const blk = delayedHlBlock();
+    expect(blk).toContain("shouldSendDelayedHlSuccess(sess, args.step)");
+    expect(blk).toContain('"status, context, current_step"');
+  });
+
+  it("keeps the shared hl:success dedupe key so a redelivery texts once", () => {
+    // The delayed send and the hangup branch claim the same key, so a
+    // redelivered webhook finds it taken and sends nothing more.
+    expect(delayedHlBlock()).toContain("hlSuccessDedupeKey(args.aLegCallId)");
+    const hangup = block(callEnd, "The shared hl:success key makes", 3000);
+    expect(hangup).toContain("hlSuccessDedupeKey(parsed.aLegCallId)");
+  });
+});

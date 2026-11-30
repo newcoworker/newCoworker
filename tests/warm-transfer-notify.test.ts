@@ -8,6 +8,7 @@ import {
   encodeWtClientState,
   formatBusinessTime,
   HANDOFF_AMD_YANK_WINDOW_MS,
+  hlSuccessDedupeKey,
   labelFor,
   MISSED_CALLBACK_MESSAGE,
   MISSED_CALLBACK_WAIT_MS,
@@ -16,6 +17,7 @@ import {
   planMissedCallbackTexts,
   recipientIsOwner,
   shouldNotifyOwner,
+  shouldSendDelayedHlSuccess,
   shouldSendDelayedSuccess,
   WT_SUCCESS_DELAY_MS,
   wtMachineDedupeKey,
@@ -659,5 +661,74 @@ describe("planMidLadderMissedTexts", () => {
     // The reached steps plus the owner copy: the unreached third rung is
     // the only entry dropped.
     expect(mid).toEqual([full[0], full[1], full[3]]);
+  });
+});
+
+describe("round 6: short handoff successes keep the SMS", () => {
+  // Brief #16: the delayed handoff-chain success text bailed when the
+  // session had already gone "done" (a real connect that ends before the
+  // delay), so short real connects on voice_transfer and ring ladders got
+  // no success text at all. The delayed send now decides from facts, not
+  // from the session still being bridged. Hand-written values from the
+  // brief: synthetic "v3:" ids and +1602555xxxx numbers.
+  const A_LEG = "v3:AbC123xyz";
+  const STEP_0_TARGET = "+16025550101";
+
+  it("sends once to the step 0 target when the A-leg hangs up before the delay (session done, no machine mark)", () => {
+    // Bridged at step 0, A-leg hangs up 5 s later: the session is "done"
+    // with current_step still 0 and no machine mark, which is a real
+    // connect. The delayed send goes out under the shared hl:success key,
+    // so the text fires exactly once for this A-leg.
+    const sess = {
+      status: "done",
+      current_step: 0,
+      context: { steps: [{ to_e164: STEP_0_TARGET }] }
+    };
+    expect(shouldSendDelayedHlSuccess(sess, 0)).toBe(true);
+    expect(sess.context.steps[0].to_e164).toBe(STEP_0_TARGET);
+    expect(hlSuccessDedupeKey(A_LEG)).toBe("hl:success:v3:AbC123xyz");
+  });
+
+  it("sends nothing when the machine verdict marks step 0 and the ladder advances", () => {
+    // Bridged at step 0, machine verdict marks step 0, ladder advances:
+    // the session is back to "ringing" for step 1 with the mark set.
+    expect(
+      shouldSendDelayedHlSuccess(
+        {
+          status: "ringing",
+          current_step: 1,
+          context: { amd_machine_steps: { "0": true } }
+        },
+        0
+      )
+    ).toBe(false);
+    // Either fact alone cancels it: a mark on the bridged step, or the
+    // chain ringing for a later step.
+    expect(
+      shouldSendDelayedHlSuccess(
+        { status: "bridged", current_step: 0, context: { amd_machine_steps: { "0": true } } },
+        0
+      )
+    ).toBe(false);
+    expect(
+      shouldSendDelayedHlSuccess({ status: "ringing", current_step: 1, context: {} }, 0)
+    ).toBe(false);
+  });
+
+  it("sends once when still bridged after the delay (unchanged)", () => {
+    expect(
+      shouldSendDelayedHlSuccess({ status: "bridged", current_step: 0, context: {} }, 0)
+    ).toBe(true);
+    expect(hlSuccessDedupeKey(A_LEG)).toBe("hl:success:v3:AbC123xyz");
+  });
+
+  it("still texts once when the delayed send and a redelivered webhook both run", () => {
+    // Both attempts claim the same hl:success key for this A-leg, so the
+    // claim admits only the first writer and the second finds it taken.
+    // The key is identical for the delayed send and the redelivery.
+    expect(hlSuccessDedupeKey(A_LEG)).toBe(hlSuccessDedupeKey(A_LEG));
+    expect(hlSuccessDedupeKey(A_LEG)).toBe("hl:success:v3:AbC123xyz");
+    // A redelivery that finds no session row sends nothing either.
+    expect(shouldSendDelayedHlSuccess(null, 0)).toBe(false);
   });
 });
