@@ -25,7 +25,7 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
-import { resolveTimezone } from "../timezone.ts";
+import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames } from "../leads/public_lead_source.ts";
 import { scrubUnsourcedIndustry } from "./industry_source.ts";
@@ -111,6 +111,20 @@ export function resolveStaffZone(
       businessTimezone: scope.businessTimezone
     }).zone ?? ""
   );
+}
+
+/**
+ * Resolve a place_ai_call window against the contact's own clock (Nov 23
+ * rule): the contact zone wins over a zone typed into the step. With no
+ * contact zone the normal recipient resolution applies (typed zone, then
+ * location, then business). Sleep/wait steps keep the zone typed into the
+ * step, so they do not use this helper. No step carries a "locked" flag
+ * today, so the locked-keeps-typed-zone clause has no carrier yet.
+ */
+export function resolveCallWindowZone(scope: StepScope, explicit?: string | null): string {
+  const contact = normalizeIanaTimezone(scope.contactTimezone);
+  if (contact) return contact;
+  return resolveRecipientZone(scope, explicit);
 }
 
 /**
@@ -2369,12 +2383,13 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           : {}),
         // The worker enforces this window against the recipient clock; the
         // planner resolves it here (same scope, same claim) so the resolved
-        // zone is what the worker sees. A literal zone stays literal.
+        // zone is what the worker sees. Nov 23 rule: the contact's own zone
+        // wins over a zone typed into the step.
         ...(step.callWindow
           ? {
               callWindow: {
                 ...step.callWindow,
-                timezone: resolveRecipientZone(scope, step.callWindow.timezone)
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
               }
             }
           : {}),

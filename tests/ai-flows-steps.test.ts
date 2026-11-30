@@ -3847,7 +3847,7 @@ describe("planStep: place_ai_call callWindow resolves the recipient zone", () =>
     expect(windowZone(biz)).toBe("America/New_York");
   });
 
-  it("lets an explicit IANA zone win over the contact zone", () => {
+  it("lets the contact zone win over a typed zone (Nov 23 rule: callWindow follows the contact's own clock)", () => {
     const explicit = {
       ...base,
       callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
@@ -3855,6 +3855,18 @@ describe("planStep: place_ai_call callWindow resolves the recipient zone", () =>
     const r = planStep(explicit, {
       vars: { lead_phone: "+16025550100" },
       contactTimezone: "America/Chicago"
+    });
+    expect(windowZone(r)).toBe("America/Chicago");
+  });
+
+  it("keeps a typed zone when the contact has none", () => {
+    const explicit = {
+      ...base,
+      callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
+    } as FlowStep;
+    const r = planStep(explicit, {
+      vars: { lead_phone: "+16025550100" },
+      businessTimezone: "America/New_York"
     });
     expect(windowZone(r)).toBe("America/Denver");
   });
@@ -3883,6 +3895,17 @@ describe("planStep: sleep untilTime resolves the recipient zone", () => {
   it("keeps a literal zone unchanged when the scope carries no zones", () => {
     const literal = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "America/Phoenix" } as FlowStep;
     const r = planStep(literal, { vars: {} });
+    expect(sleepZone(r)).toBe("America/Phoenix");
+  });
+
+  it("keeps a typed zone even when the contact has one (Nov 23 rule: sleep keeps the zone typed into the step)", () => {
+    const literal = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "America/Phoenix" } as FlowStep;
+    const r = planStep(literal, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
     expect(sleepZone(r)).toBe("America/Phoenix");
   });
 
