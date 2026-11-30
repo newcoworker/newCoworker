@@ -138,7 +138,9 @@ describe("withSelfNameRetryHint", () => {
     const out = withSelfNameRetryHint(FIELDS, ["seller_first_name"], ["Amy Laidlaw"]);
     expect(out[0].description).toContain("The seller's first name. ");
     expect(out[0].description).toContain("Amy Laidlaw is our own agent/business owner");
-    expect(out[0].description).toContain("genuinely has the same name");
+    // Same-name escape: a lead can genuinely share the owner's name, and
+    // the retry must be allowed to confirm it instead of inventing someone.
+    expect(out[0].description).toContain("genuinely has that same name");
     // Non-suspect fields pass through untouched (same object shape).
     expect(out[1]).toEqual(FIELDS[1]);
     expect(out[2]).toEqual(FIELDS[2]);
@@ -147,6 +149,23 @@ describe("withSelfNameRetryHint", () => {
   it("hints a description-less suspect field and joins multiple self names", () => {
     const out = withSelfNameRetryHint(FIELDS, ["no_desc_name"], ["Amy Laidlaw", "Dave Lane"]);
     expect(out[2].description).toMatch(/^IMPORTANT: Amy Laidlaw, Dave Lane is our own/);
+  });
+
+  it("anchors the retry on the opening greeting so a second intro does not come back blank", () => {
+    // Clever's second intro (Donna, 2026-07-31) greets the seller and then
+    // addresses the agent by name. The old hedge ("only answer with that
+    // name if the text clearly shows...") plus the prompt's empty-string
+    // rule made gemini-3.5-flash-lite return "" on that retry: 2/14 local
+    // draws, and the 2026-11-14 nightlies on two unrelated branches. An
+    // empty retry keeps the first answer, so the seller stayed "Amy".
+    // The greeting anchor is the sentence that scored 24/24 Donna and
+    // 14/14 Pamela, while still returning Amy when the seller really is
+    // Amy and staying empty when the text names nobody else.
+    const out = withSelfNameRetryHint(FIELDS, ["seller_first_name"], ["Amy Laidlaw", "Dave Lane"]);
+    const hint = out[0].description ?? "";
+    expect(hint).toContain('person greeted at the START of the message ("Hi <name>")');
+    expect(hint).toContain("Answer with that person's first name");
+    expect(hint).not.toContain("clearly shows");
   });
 
   it("does not mutate the input field list", () => {

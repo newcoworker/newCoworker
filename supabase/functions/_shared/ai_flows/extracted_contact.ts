@@ -133,6 +133,18 @@ export function acceptSelfNameRetryValue(
  * the SUSPECT fields' descriptions (the ones whose first-pass answer matched
  * a self name). Other fields pass through untouched. Pure, so the exact
  * retry-prompt shape stays under unit test.
+ *
+ * The greeting anchor is load-bearing on Clever's second intro (Donna,
+ * 2026-07-31). That template greets the seller and then addresses the agent
+ * ("Amy, when is the soonest you can give Donna a quick call?"). The previous
+ * hedge, "only answer with that name if the text clearly shows...", together
+ * with the extraction prompt's empty-string rule, made gemini-3.5-flash-lite
+ * return "" on about 1 in 7 of those retries (2/14 local draws, and the
+ * 2026-11-14 nightlies). An empty retry is rejected, so the first answer
+ * ("Amy") stayed. Measured the same day, thinking minimal, Gemini 3 default
+ * sampling: this wording was 24/24 Donna, 14/14 Pamela, 6/6 Amy when the
+ * seller really is Amy, and 6/6 empty when the text names nobody else. Do
+ * not put the "clearly shows" hedge back.
  */
 export function withSelfNameRetryHint<F extends { name: string; description?: string }>(
   fields: readonly F[],
@@ -142,9 +154,10 @@ export function withSelfNameRetryHint<F extends { name: string; description?: st
   const suspects = new Set(suspectFieldNames);
   const hint =
     `IMPORTANT: ${selfNames.join(", ")} is our own agent/business owner, ` +
-    "NOT the subject of this field. Only answer with that name if the text " +
-    "clearly shows the subject genuinely has the same name; otherwise " +
-    "answer the actual subject's name.";
+    "NOT the subject of this field. The subject is the person greeted at " +
+    'the START of the message ("Hi <name>"). Answer with that person\'s ' +
+    "first name. Use our own name only when the text shows the subject " +
+    "genuinely has that same name.";
   return fields.map((f) =>
     suspects.has(f.name)
       ? { ...f, description: f.description ? `${f.description}. ${hint}` : hint }
