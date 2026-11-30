@@ -13,8 +13,11 @@
  *     hostname.
  *  4. Redirects are followed manually (maxRedirects, default 5) and
  *     every Location is re-validated and re-resolved the same way.
- *     301/302/303 downgrade a POST to GET with no body; 307/308 keep
- *     method and body.
+ *     301/302/303 downgrade a POST to GET with no body; a 303 leaves a
+ *     HEAD request as HEAD. A downgrade also strips the headers that
+ *     describe the body (content-type, content-length and the rest),
+ *     so the next hop never carries a content-length with no body.
+ *     307/308 keep method and body.
  *
  * The response body is buffered as raw bytes and returned as a standard
  * Response, so binary bodies come back intact. Bodies are capped by
@@ -67,6 +70,28 @@ const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_MAX_BYTES = 5_000_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+/**
+ * Statuses that must carry a null body: the Response constructor throws
+ * a TypeError on any body for these, even an empty one. 101 is not a
+ * valid Response status (only 200-599), so it is not listed.
+ */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+/**
+ * Headers that describe a request body. When a redirect drops the body,
+ * these must go with it: a leftover content-length with no body can make
+ * the next hop fail, and the rest describe a body that is no longer
+ * there. This is the fetch spec's removal set (content-encoding,
+ * content-language, content-location, content-type) plus content-length.
+ */
+const BODY_HEADERS = [
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-location",
+  "content-type",
+];
+
 /** Headers that must not travel to a different origin on a redirect. */
 const CROSS_ORIGIN_STRIP_HEADERS = [
   "authorization",
@@ -82,6 +107,32 @@ const CROSS_ORIGIN_STRIP_HEADERS = [
  */
 function destroyAgents(agents: Agent[]): Promise<PromiseSettledResult<void>[]> {
   return Promise.allSettled(agents.map((agent) => agent.destroy()));
+}
+
+/**
+ * Race a promise against an AbortSignal: when the signal aborts, the
+ * race rejects with the signal's reason. The listener is removed when
+ * the promise settles, so a promise that outlives the call (a hanging
+ * DNS lookup cannot be cancelled) cannot leak listeners. A rejection of
+ * the raced promise after the race already settled is still handled by
+ * the attached handlers, so no unhandled rejection escapes.
+ */
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -291,8 +342,16 @@ export async function guardedFetch(
       aborter.signal.throwIfAborted();
       let answers: LookupAddress[];
       try {
-        answers = await lookup(current.hostname, { all: true });
+        // Race the lookup against the deadline: a hanging lookup must
+        // not keep the call pending past timeoutMs (or past a caller
+        // abort). The abort reason is the contract when it fires, so
+        // it is rethrown here rather than folded into dns_failure.
+        answers = await raceWithSignal(
+          lookup(current.hostname, { all: true }),
+          aborter.signal,
+        );
       } catch {
+        if (aborter.signal.aborted) throw aborter.signal.reason;
         throw new Error("dns_failure");
       }
       if (answers.length === 0) throw new Error("dns_failure");
@@ -331,19 +390,31 @@ export async function guardedFetch(
           hop.statusCode === 303 ||
           ((hop.statusCode === 301 || hop.statusCode === 302) && method === "POST")
         ) {
-          method = "GET";
+          // A 303 leaves HEAD alone (it has no body to drop); every
+          // other method becomes GET. The body is dropped, so the
+          // headers that describe it go too, or the next hop would
+          // carry a content-length with no body.
+          if (method !== "HEAD") {
+            method = "GET";
+          }
           body = null;
+          for (const name of BODY_HEADERS) headers.delete(name);
         }
         current = next;
         redirectsUsed += 1;
         continue;
       }
       // A plain Uint8Array copy: Buffer itself is not a BodyInit in the
-      // DOM types, and the copy keeps the raw bytes intact.
-      return new Response(new Uint8Array(hop.body), {
-        status: hop.statusCode,
-        headers: responseHeaders
-      });
+      // DOM types, and the copy keeps the raw bytes intact. Null-body
+      // statuses get a null body: the constructor throws a TypeError on
+      // any body for 204/205/304, even an empty one.
+      return new Response(
+        NULL_BODY_STATUSES.has(hop.statusCode) ? null : new Uint8Array(hop.body),
+        {
+          status: hop.statusCode,
+          headers: responseHeaders,
+        },
+      );
     }
   } catch (err) {
     // Destroying the agents on abort errors a pending request with
