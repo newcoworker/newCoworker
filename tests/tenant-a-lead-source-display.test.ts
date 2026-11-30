@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import {
   composeIntakeLeadSms,
+  coordinatorGreetingCue,
   intakeOpener,
   intakeSystemInstruction
 } from "../vps/voice-bridge/src/intake";
@@ -169,5 +173,63 @@ describe("tenant A per-business display name on voice surfaces", () => {
     expect(builtIn).toContain("(source: RealEstateAgents.com)");
     expect(builtIn).toContain('When you tell them where they inquired, say "RealEstateAgents.com"');
     expect(builtIn).toContain('Never say "ReferralExchange"');
+  });
+
+  it("coordinator greeting cue speaks the tenant spelling, never the internal or built-in name", () => {
+    const opener = intakeOpener(
+      "Amy Laidlaw Real Estate",
+      "They inquired through ReferralExchange.",
+      "inbound",
+      TENANT_A
+    );
+    const cue = coordinatorGreetingCue(opener, "inbound");
+    expect(cue).toContain("Realestateagents.com");
+    expect(cue).not.toContain("ReferralExchange");
+    expect(cue).not.toContain("RealEstateAgents.com");
+    // The cue quotes the opener verbatim: the string read aloud must be the
+    // same string intakeOpener builds with the same map.
+    expect(cue).toContain(opener);
+    expect(opener).toBe(
+      intakeOpener(
+        "Amy Laidlaw Real Estate",
+        "They inquired through ReferralExchange.",
+        "inbound",
+        TENANT_A
+      )
+    );
+  });
+
+  it("bridge spoken cues pass the tenant display-name map (source pin)", async () => {
+    // Static source check, not a runtime one: intakeOpenerText and
+    // sendGreetingCue are private closures inside createGeminiTelnyxBridge,
+    // so no unit test can reach them. The pin asserts both spoken paths go
+    // through the one shared helper and that the helper passes the map.
+    const bridgePath = resolve(
+      fileURLToPath(new URL(".", import.meta.url)),
+      "../vps/voice-bridge/src/gemini-telnyx-bridge.ts"
+    );
+    const src = await readFile(bridgePath, "utf8");
+    const stripped = src
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|\s)\/\/[^\n]*/g, "$1");
+    expect(
+      /const intakeOpenerText[\s\S]*?intakeOpener\(\s*opts\.businessName,\s*opts\.intake\?\.\persona,\s*[^)]*opts\.leadSourceDisplayNames\s*\)/.test(
+        stripped
+      ),
+      "intakeOpenerText must pass opts.leadSourceDisplayNames into intakeOpener"
+    ).toBe(true);
+    const greetingStart = stripped.indexOf("const sendGreetingCue");
+    const greetingEnd = stripped.indexOf("const teardown", greetingStart);
+    expect(greetingStart).toBeGreaterThan(-1);
+    expect(greetingEnd).toBeGreaterThan(greetingStart);
+    const greetingBody = stripped.slice(greetingStart, greetingEnd);
+    expect(
+      greetingBody.includes("intakeOpenerText()"),
+      "sendGreetingCue must use the shared intakeOpenerText helper so it cannot drift from the post-accept cue"
+    ).toBe(true);
+    expect(
+      greetingBody.includes("intakeOpener("),
+      "sendGreetingCue must not call intakeOpener directly"
+    ).toBe(false);
   });
 });
