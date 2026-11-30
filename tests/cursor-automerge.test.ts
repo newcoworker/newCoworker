@@ -100,6 +100,10 @@ if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
     echo "gh: HTTP 403: Resource not accessible by integration" >&2
     exit 1
   fi
+  if [ -f "$STUB_DIR/workflow-run-fail-ci" ] && [ "\${3:-}" = "CI" ]; then
+    echo "gh: HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -1119,6 +1123,41 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toMatch(/pr merge 103 /);
     expect(res.out).toMatch(/CodeQL dispatch on main failed/);
     expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  // Bugbot High (PR #2363): evaluate_pr is invoked as
+  // `evaluate_pr || FAILED=1`, which disables set -e inside it, so the
+  // function's status is its last command. dispatch_main_ci used to be
+  // last; the new CodeQL `if` always returns 0 and now hides a failed CI
+  // dispatch, so the merge job succeeds without starting production CI
+  // and main-failure-watch never sees a run to retry. The CI dispatch
+  // exit code is captured and returned, while a CodeQL dispatch failure
+  // stays logged and non-fatal by design.
+  it("fails the job when the CI dispatch fails after a direct squash-merge", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 104);
+    writeFileSync(join(sb.dir, "workflow-run-fail-ci"), "");
+    const res = run(sb);
+    expect(res.status).toBe(1);
+    expect(res.merges).toMatch(/pr merge 104 /);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    expect(res.out).toMatch(/CI dispatch on main failed/);
+    // The merge still happened, so CodeQL is still dispatched once.
+    expect(codeqlDispatches(res.workflows)).toHaveLength(1);
+  });
+
+  it("fails the job when the CI dispatch fails and the merge was already done by another run", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 105);
+    writeFileSync(join(sb.dir, "merge-fail-until"), "1");
+    writeJson(sb, "pr-state-late.json", { state: "MERGED" });
+    writeFileSync(join(sb.dir, "workflow-run-fail-ci"), "");
+    const res = run(sb);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/PR #105 is now MERGED/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    expect(res.out).toMatch(/CI dispatch on main failed/);
+    expect(codeqlDispatches(res.workflows)).toHaveLength(0);
   });
 
   it("does not retry a non-retryable merge error", () => {
