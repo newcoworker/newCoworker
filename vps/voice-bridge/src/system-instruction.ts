@@ -41,6 +41,8 @@ export type CallerIdentity = {
   kind: "owner" | "team" | "customer";
   /** Best-known name (businesses.owner_name or ai_flow_team_members.name). */
   name?: string;
+  /** ai_flow_team_members.timezone for a team caller; drives their staff clock. */
+  timezone?: string | null;
 };
 
 /**
@@ -102,7 +104,14 @@ export function systemInstructionForBusiness(
   hasVoiceTools: boolean,
   vault?: VaultSnapshot,
   customerMemorySummary?: string,
-  businessTimezone?: string | null,
+  /**
+   * Resolved clock for this call's datetime line (contact, then location,
+   * then business for a recipient; team member, then location, then
+   * business for staff), resolved once per call in index.ts. Null keeps
+   * the UTC wording. Named for the clock it carries, not the business
+   * column it usually falls back to.
+   */
+  callTimezone?: string | null,
   callerIdentity?: CallerIdentity,
   hasEndCall = false,
   flowContextNote?: string,
@@ -189,7 +198,7 @@ export function systemInstructionForBusiness(
   NO_INVENTED_FIGURE_LINE,
   noEmDashLine,
   usSpellingLine,
-  currentDateTimeLine(new Date(), businessTimezone)
+  currentDateTimeLine(new Date(), callTimezone)
     );
   } else {
     base.push(
@@ -228,7 +237,7 @@ export function systemInstructionForBusiness(
       NO_INVENTED_FIGURE_LINE,
       noEmDashLine,
       usSpellingLine,
-      currentDateTimeLine(new Date(), businessTimezone)
+      currentDateTimeLine(new Date(), callTimezone)
     );
   }
   if (hasTransfer) {

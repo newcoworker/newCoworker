@@ -487,8 +487,18 @@ export type GeminiBridgeOptions = {
   /** Second, firmer coordinator prompt this many ms before `sessionMaxMs`. */
   finalNudgeBeforeMs: number;
   businessName: string;
-  /** Business IANA timezone for the date/time prompt line; undefined/null = UTC. */
+  /** Business IANA timezone for the availability guard; undefined/null = UTC. */
   businessTimezone?: string | null;
+  /**
+   * Resolved clock for this call's datetime line (contact, then location,
+   * then business for a recipient; team member, then location, then
+   * business for staff), resolved once per call in index.ts. Null keeps
+   * the UTC wording. Falls back to businessTimezone for a caller that
+   * predates the resolved clock. The availability guard above keeps
+   * reading businessTimezone until its own follow-up wires it to this
+   * clock, so the two must stay separate options.
+   */
+  callTimezone?: string | null;
   /** When set, registers a `transfer_to_owner` function tool on the Live session. */
   transfer?: TransferCapability;
   /** When set, registers an `end_call` tool so the assistant can hang up when done. */
@@ -2012,13 +2022,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // voicemail script's callback number) before the model can speak one.
   if (opts.listenOnly) declarations.length = 0;
 
+  // The datetime line speaks on the call's resolved clock. A caller that
+  // predates it still gets the business zone, the historical behaviour.
+  const callTimezone = opts.callTimezone ?? opts.businessTimezone ?? null;
+
   const systemInstructionText = opts.listenOnly
     ? WARM_CALL_LISTEN_INSTRUCTION
     : intake
     ? intakeSystemInstruction(
         opts.businessName,
         intake.persona,
-        opts.businessTimezone,
+        callTimezone,
         intakeCaptureFields,
         hasEndCall,
         intake.allowTransfer ? { agentName: intake.transferAgentName } : undefined,
@@ -2037,7 +2051,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         voiceToolsReady,
         opts.vault,
         opts.customerMemorySummary,
-        opts.businessTimezone,
+        callTimezone,
         opts.callerIdentity,
         hasEndCall,
         opts.flowContextNote,

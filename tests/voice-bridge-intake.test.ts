@@ -82,6 +82,19 @@ describe("intakeSystemInstruction", () => {
     expect(instr).not.toContain("RealRealEstateAgents com");
   });
 
+  it("runs the datetime line on the callee's resolved clock, not the business zone", () => {
+    const instr = intakeSystemInstruction("Acme", undefined, "America/Los_Angeles", []);
+    expect(instr).toContain("timezone: America/Los_Angeles");
+    expect(instr).not.toContain("timezone: America/New_York");
+  });
+
+  it("keeps the UTC wording when nothing resolves", () => {
+    const instr = intakeSystemInstruction("Acme", undefined, null, []);
+    expect(instr).toContain("Current date/time:");
+    expect(instr).toContain(", UTC)");
+    expect(instr).not.toContain("Current date/time for this business:");
+  });
+
   it("transfer mode pivots to the good-time script and names the agent", () => {
     const persona = "Hi, I'm calling with Amy Laidlaw's office. How are you?";
     const instr = intakeSystemInstruction(

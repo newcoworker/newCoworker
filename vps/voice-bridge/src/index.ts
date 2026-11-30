@@ -59,6 +59,7 @@ import {
   loadContactPreferredLanguage,
   resolveVoiceLanguagePrefs
 } from "./language-prefs.js";
+import { resolveVoiceTurnTimezone } from "./voice-turn-timezone.js";
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
 import { loadVoiceMailSenders } from "./mail-senders.js";
@@ -317,14 +318,15 @@ async function resolveCallerIdentity(
   try {
     const { data: member } = await supabase
       .from("ai_flow_team_members")
-      .select("name")
+      .select("name, timezone")
       .eq("business_id", businessId)
       .eq("phone_e164", callerNorm)
       .eq("active", true)
       .maybeSingle();
     if (member) {
       const name = (member as { name?: string | null }).name?.trim();
-      return { kind: "team", name: name || undefined };
+      const timezone = (member as { timezone?: string | null }).timezone;
+      return { kind: "team", name: name || undefined, timezone: timezone ?? null };
     }
   } catch (err) {
     console.warn("voice-bridge: team member lookup failed (non-fatal)", err);
@@ -2364,6 +2366,10 @@ async function bootGeminiCall(args: {
       // again, a degraded prompt is acceptable, a refused call is
       // not.
       let customerMemorySummary: string | undefined;
+      // The caller's own contact zone, when one is on file. Read off the
+      // same memory row (no extra query), exactly like the SMS worker.
+      // Drives the datetime line for recipient calls below.
+      let contactTimezone: string | null = null;
       // Staff (owner/team) are not customers, don't pull a customer
       // continuity note for them (mirrors the SMS gate not treating them
       // as a customer profile).
@@ -2377,11 +2383,15 @@ async function bootGeminiCall(args: {
           // table would, swallowed below, degraded prompt.
           const { data: memRow } = await supabase
             .from("contacts")
-            .select("summary_md, pinned_md, display_name, total_interaction_count")
+            .select("summary_md, pinned_md, display_name, timezone, total_interaction_count")
             .eq("business_id", businessId)
             .or(`customer_e164.eq.${trustedFromE164},alias_e164s.cs.{${trustedFromE164}}`)
             .maybeSingle();
           if (memRow) {
+            const storedTimezone = (memRow as { timezone?: string | null }).timezone;
+            if (typeof storedTimezone === "string" && storedTimezone) {
+              contactTimezone = storedTimezone;
+            }
             const segments: string[] = [];
             const name = (memRow as { display_name?: string | null }).display_name?.trim();
             if (name) segments.push(callerSavedNameLine(name));
@@ -2495,6 +2505,20 @@ async function bootGeminiCall(args: {
           ?.default_customer_language
       });
 
+      // Datetime line clock: the caller's own zone when one is on file
+      // (contact for a recipient call, team member for a staff call),
+      // falling back through location to the business zone. No location
+      // is known on a voice call yet, so that step passes null. Nothing
+      // resolved keeps the UTC date line. The availability guard keeps
+      // reading businessTimezone until its own follow-up wires it here.
+      const callTimezone = resolveVoiceTurnTimezone({
+        isStaff: callerIsStaff,
+        contactTimezone,
+        teamMemberTimezone: callerIdentity.timezone ?? null,
+        locationTimezone: null,
+        businessTimezone
+      });
+
       // SPOKEN-NUMBER FIREWALL seeds: every number the model could
       // legitimately speak that does NOT already ride the system
       // instruction or a tool response. The guard fails toward allowing
@@ -2563,6 +2587,7 @@ async function bootGeminiCall(args: {
         finalNudgeBeforeMs,
         businessName,
         businessTimezone,
+        callTimezone,
         listenOnly,
         transfer: listenOnly ? undefined : transfer,
         hangup: listenOnly ? undefined : hangup,
