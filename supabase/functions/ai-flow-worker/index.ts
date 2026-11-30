@@ -108,7 +108,7 @@ import {
   type BroadcastMember,
   type BroadcastMemberRow
 } from "../_shared/team_broadcast.ts";
-import { resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
+import { resolveAssignedAgentMember, resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
 import {
   sendOwnerNotifyFallback,
   type OwnerNotifyFallbackReason,
@@ -207,6 +207,11 @@ import {
   originateAttemptRetryable
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
+import {
+  prependAssignedAgentToLadder,
+  selectReachStampMemberId,
+  type ReachLadderTarget
+} from "../_shared/ai_flows/reach_assigned_agent.ts";
 import {
   availableHandoffTargets,
   availableSummaryRecipients,
@@ -13175,12 +13180,7 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: {
-      name: string;
-      e164: string;
-      refId: string;
-      source: "employee" | "contact";
-    }[] = [];
+    let targets: ReachLadderTarget[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -13234,11 +13234,36 @@ async function placeAiCallStep(
         );
       }
     }
+    // reachAssignedAgentFirst: the dialed contact's owning employee rings
+    // FIRST, ahead of the authored ladder, so the teammate who already owns
+    // the lead gets the first chance at the live transfer. Moved AFTER
+    // rotation on purpose: rotateFirst still orders the authored refs
+    // exactly as before, and the moved target then passes through the same
+    // availability filter as every other rung (time off still skips them).
+    // When the owner is already an employee ref they move to the front
+    // (dropping the later copy) instead of keeping their position, so they
+    // ring exactly once and first. A contact with no assigned agent leaves
+    // the authored order untouched. The move never takes the rotation cursor
+    // stamp: selectReachStampMemberId below still stamps the authored
+    // rotation winner, from the authored order captured before the move.
+    const authoredOrder = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164
+    }));
+    if (action.reachAssignedAgentFirst === true) {
+      const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
+      if (agent) {
+        targets = prependAssignedAgentToLadder(targets, agent);
+      }
+    }
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
-    // order. The stamp goes to whoever actually rings first, and only when
-    // rotation itself succeeded. An empty ladder still places the call.
+    // order. The stamp goes to the first available AUTHORED rung (the
+    // rotation winner, or the next authored rung when the winner was
+    // filtered out), never to a rung only because it moved to the front,
+    // and only when rotation itself succeeded. An empty ladder still places
+    // the call.
     // memberId only for employees. A saved contact's id is a contacts row,
     // which is never on the roster, so passing it would drop the contact
     // every time. Contacts are matched by phone: no roster match means keep
@@ -13254,7 +13279,9 @@ async function placeAiCallStep(
       availability.offIds,
       availability.clock
     );
-    if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
+    if (reachStampRefId) {
+      reachStampRefId = selectReachStampMemberId(rung, authoredOrder);
+    }
     const kept = new Set<typeof tagged[number]>(rung);
     for (const target of tagged) {
       if (!kept.has(target)) skippedE164.push(target.e164);
