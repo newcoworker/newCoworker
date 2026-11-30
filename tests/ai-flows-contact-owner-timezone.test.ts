@@ -37,9 +37,15 @@ describe("contactOwnerAgent: preferred-owner offers carry the teammate timezone"
     // The conditional spread means a blank or missing m.timezone yields no
     // timezone key at all, so resolveOfferWindow falls through to the
     // location, then the business, exactly as a roster pick with no zone
-    // does.
-    expect(fnBody).toContain("...(zone ? { timezone: zone } : {})");
-    expect(fnBody).not.toContain("timezone: m.timezone");
+    // does. The return carries the zone only through the trimmed `zone`
+    // variable, never the raw row value (the function's availability block
+    // passes m.timezone to attachMemberClocks separately, which is not the
+    // return).
+    const retIdx = fnBody.indexOf("return { name: m.name");
+    expect(retIdx).toBeGreaterThan(-1);
+    const ret = fnBody.slice(retIdx, fnBody.indexOf(";", retIdx));
+    expect(ret).not.toContain("timezone: m.timezone");
+    expect(ret).toContain("...(zone ? { timezone: zone } : {})");
   });
 });
 

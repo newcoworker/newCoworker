@@ -285,7 +285,11 @@ import {
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
-import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  findActiveContactRefStep,
+  resolveContactRef,
+  resolveFromMatchesRefValues
+} from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
   persistDetectedContactLanguage,
@@ -1457,27 +1461,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
-  // Contact-ref fallback for the recipient clock: when no phone key named
-  // the contact above, the first send_sms step pointing at a saved contact
-  // still identifies them. Best-effort, like the phone-key read. A phone key
-  // names the recipient even when its row has no stored zone, so the toRef
-  // contact's clock is never borrowed while one exists (#2262: a phone key
-  // beats the toRef clock).
-  if (!scope.contactTimezone && !contactZonePhoneKey) {
-    const refStep = flat.find(
-      (e) => e.step.type === "send_sms" && e.step.toRef?.source === "contact"
-    );
-    const ref = refStep?.step.type === "send_sms" ? refStep.step.toRef : undefined;
-    if (ref) {
-      try {
-        const hit = await resolveContactRef(supabase, run.business_id, ref);
-        if (hit?.timezone) scope.contactTimezone = hit.timezone;
-      } catch (e) {
-        console.error("executeRun contact-ref timezone", e);
-      }
-    }
-  }
-
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1696,14 +1679,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // to come. Best-effort, like the phone-key read: no such step leaves the
   // zone unset, and the location, then the business clock decides.
   if (!contactPhoneKey()) {
-    const refEntry = flat.find(
-      (e, i) =>
-        i >= resolvedIndex &&
-        e.step.type === "send_sms" &&
-        e.step.toRef?.source === "contact" &&
-        isOnActivePath(e.branchPath, scope.vars)
-    );
-    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    const ref = findActiveContactRefStep(flat, resolvedIndex, scope.vars);
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
@@ -15714,7 +15690,11 @@ async function contactOwnerAgent(
       "rotation"
     );
     if (available.length === 0) return null;
-    return { name: m.name ?? "", phone: m.phone_e164.trim() };
+    // The owner's own zone rides along for the offer window: routeToTeamStep
+    // resolves the claim deadline on the offered teammate's clock, same as a
+    // roster pick from pickRosterAgent.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { name: m.name ?? "", phone: m.phone_e164.trim(), ...(zone ? { timezone: zone } : {}) };
   } catch (e) {
     console.error("contactOwnerAgent", e);
     return null;
