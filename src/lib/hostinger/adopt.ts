@@ -26,7 +26,11 @@
  *   4. `recreate` with the same payload, standalone setup 422s on
  *      bare-label hostnames and IGNORES `public_key_ids`; recreate is what
  *      runs the PIS (and with it the embedded key write). We still PROBE
- *      ssh auth and re-run the recreate once before failing.
+ *      ssh auth and re-run the recreate once before failing. Exception:
+ *      skip the recreate when the box is a verified fresh purchase (a VM
+ *      our order just created, never pooled, never had a tenant, so there
+ *      is nothing to wipe) or a same-business retry, AND the key already
+ *      authenticates; a failed probe still recreates.
  *   5. Wait for the box's own post-install run to go quiescent (Hostinger
  *      runs the PIS through its own runner, not cloud-init, so the
  *      orchestrator's `cloud-init status --wait` can't see it), otherwise
@@ -65,6 +69,15 @@ export type AdoptVpsForBusinessInput = {
   vpsSize?: VpsSize | null;
   /** The pooled Hostinger VM to adopt. */
   virtualMachineId: number;
+  /**
+   * True when the caller verified this VM is a fresh purchase our order
+   * just created (reconciler-matched: created after the order, absent from
+   * inventory, wearing our purchase hostname), so it never had a tenant and
+   * there is no previous tenant data to wipe. The recreate is then skipped
+   * only when the freshly minted key already authenticates (see step 4);
+   * a failed probe still recreates. Pooled boxes must never set this.
+   */
+  freshPurchase?: boolean;
   /** Poll interval while waiting for state transitions. Default 10s. */
   pollIntervalMs?: number;
   /** Time budget for each setup/recreate wait. Default 25 min. */
@@ -296,9 +309,13 @@ export async function adoptVpsForBusiness(
     };
 
     // 3. A box stuck in `initial` was never set up, run setup first.
+    //    Track whether THIS attempt ran setup: the freshPurchase fast
+    //    path below is honored only for a box this attempt set up.
     const initialState = (await client.getVirtualMachine(vmId)).state;
+    let ranSetupThisAttempt = false;
     if (initialState === "initial") {
       await client.setupVirtualMachine(vmId, setupPayload);
+      ranSetupThisAttempt = true;
       await waitRunning("setup");
     }
 
@@ -336,14 +353,31 @@ export async function adoptVpsForBusiness(
     // 4. Skip the destructive recreate ONLY when a previous adopt attempt FOR
     //    THIS SAME BUSINESS already attached our key (the box is a freshly
     //    recreated image; the orchestrator's idempotent SSH bootstrap
-    //    follows). A key inherited from a previous tenant authenticating is
-    //    NOT sufficient, skipping recreate there would hand the new tenant
-    //    the previous tenant's live filesystem. Otherwise recreate (which
-    //    wipes the disk), probe, retry once.
+    //    follows), OR when the caller verified this is a fresh purchase our
+    //    order just created AND this attempt proves it: the key was minted
+    //    by THIS attempt (no reused row) and this attempt ran /setup
+    //    because the box was initial (never pooled, never had a tenant, so
+    //    there is no previous tenant data to wipe). The flag alone proves
+    //    nothing: the already-paid adoptVmId site passes freshPurchase for
+    //    VMs taken from inventory rows that were never reconciler-verified,
+    //    and a reused key row may belong to a previous tenant. In both
+    //    cases the key must already authenticate: the probe is the safety
+    //    net, and a failed probe still recreates. A key inherited from a
+    //    previous tenant authenticating is NOT sufficient, skipping
+    //    recreate there would hand the new tenant the previous tenant's
+    //    live filesystem. Otherwise recreate (which wipes the disk),
+    //    probe, retry once.
+    const freshPurchaseVerified =
+      input.freshPurchase === true && mintedThisAttempt && ranSetupThisAttempt;
     const preState = await client.getVirtualMachine(vmId);
     const preIp = preState.ipv4?.[0]?.address ?? null;
     let publicIp: string;
-    if (sameBusinessRetry && preState.state === "running" && preIp && (await sshAuthOk(preIp))) {
+    if (
+      (sameBusinessRetry || freshPurchaseVerified) &&
+      preState.state === "running" &&
+      preIp &&
+      (await sshAuthOk(preIp))
+    ) {
       logger.info("adoptVps: key from this business's prior attempt already attached, skipping recreate", {
         virtualMachineId: vmId
       });
