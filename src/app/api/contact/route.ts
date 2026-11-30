@@ -8,6 +8,7 @@ import {
   rateLimitDurable,
   rateLimitIdentifierFromRequest
 } from "@/lib/rate-limit";
+import { isPlausibleEmail } from "../../../../supabase/functions/_shared/email_shape";
 
 export const runtime = "nodejs";
 
@@ -26,10 +27,6 @@ const MAX_EMAIL = 254;
 const MAX_BUSINESS = 160;
 const MAX_SUBJECT = 200;
 const MAX_MESSAGE = 5000;
-
-// Same permissive shape the rest of the app uses at input boundaries:
-// something@something.tld, no whitespace.
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const CONTACT_RATE_LIMIT = { interval: 10 * 60 * 1000, maxRequests: 5 };
 
@@ -94,7 +91,7 @@ export async function POST(request: Request) {
       { status: 400 }
     );
   }
-  if (!EMAIL_RE.test(payload.email)) {
+  if (!isPlausibleEmail(payload.email)) {
     return NextResponse.json(
       { error: "Please enter a valid email address." },
       { status: 400 }

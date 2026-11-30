@@ -11,7 +11,7 @@ import {
   edgeResidencyMode
 } from "../supabase/functions/_shared/residency";
 
-const BIZ = "biz-1";
+const BIZ = "11111111-1111-4111-8111-111111111111";
 
 /** Structural stub for the `businesses` mode lookup. */
 function modeDb(result: { data: unknown; error: { message: string } | null } | (() => never)) {
@@ -70,14 +70,29 @@ describe("edge base URL", () => {
     (globalThis as { Deno?: unknown }).Deno = {
       env: { get: (n: string) => (n === "CLOUDFLARE_TUNNEL_HOSTNAME_SUFFIX" ? "edge.test" : undefined) }
     };
-    expect(edgeResidencyDataBaseUrl(BIZ)).toBe("https://data-biz-1.edge.test");
+    expect(edgeResidencyDataBaseUrl(BIZ)).toBe(
+      "https://data-11111111-1111-4111-8111-111111111111.edge.test"
+    );
   });
 
   it("falls through a blank env var instead of building a trailing-dot host", () => {
     (globalThis as { Deno?: unknown }).Deno = {
       env: { get: (n: string) => (n === "CLOUDFLARE_TUNNEL_HOSTNAME_SUFFIX" ? "  " : undefined) }
     };
-    expect(edgeResidencyDataBaseUrl(BIZ)).toBe("https://data-biz-1.newcoworker.com");
+    expect(edgeResidencyDataBaseUrl(BIZ)).toBe(
+      "https://data-11111111-1111-4111-8111-111111111111.newcoworker.com"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-1111-4111-8111-111111111111\n"
+    ]) {
+      expect(edgeResidencyDataBaseUrl(bad)).toBeNull();
+    }
   });
 });
 
@@ -231,8 +246,21 @@ describe("edgeReadMovedRows", () => {
       { fetchImpl: fetchImpl as never }
     );
     expect((fetchImpl.mock.calls[0] as unknown as [string])[0]).toBe(
-      "https://data-biz-1.newcoworker.com/v1/select"
+      "https://data-11111111-1111-4111-8111-111111111111.newcoworker.com/v1/select"
     );
+  });
+
+  it("throws when the business id is not a UUID and no base URL is injected", async () => {
+    const fetchImpl = okFetch([]);
+    await expect(
+      edgeReadMovedRows(
+        tokenDb({ data: { token: "t1" }, error: null }),
+        "evil.example/x#",
+        { table: "contacts" },
+        { fetchImpl: fetchImpl as never }
+      )
+    ).rejects.toThrow(/business id is not a UUID/);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("survives a non-Error throw without printing [object Object]", async () => {
@@ -312,6 +340,22 @@ describe("edgeReadMovedRowsOrNull", () => {
     warn.mockRestore();
   });
 
+  it("returns NULL for a non-UUID business id without fetching", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchImpl = okFetch([]);
+    expect(
+      await edgeReadMovedRowsOrNull(
+        tokenDb({ data: { token: "t1" }, error: null }),
+        "evil.example/x#",
+        { table: "notifications" },
+        { fetchImpl: fetchImpl as never }
+      )
+    ).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it("still logs readably when the underlying throw was not an Error", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const weird = vi.fn(async () => {
@@ -325,7 +369,15 @@ describe("edgeReadMovedRowsOrNull", () => {
         { fetchImpl: weird as never, baseUrl: "https://box.test" }
       )
     ).toBeNull();
-    expect(String(warn.mock.calls[0][1])).toContain("just a string");
+    // The tainted values travel as separate arguments, never inside the
+    // format string: a table or business id can no longer inject format
+    // specifiers into the log line.
+    expect(warn.mock.calls[0][0]).toBe(
+      "[residency] box read of %s for %s failed, using the safe default: %s"
+    );
+    expect(warn.mock.calls[0][1]).toBe("notifications");
+    expect(warn.mock.calls[0][2]).toBe(BIZ);
+    expect(String(warn.mock.calls[0][3])).toContain("just a string");
     warn.mockRestore();
   });
 });

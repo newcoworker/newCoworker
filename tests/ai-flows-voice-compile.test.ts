@@ -9,20 +9,125 @@ function def(steps: AiFlowDefinition["steps"], fromE164 = "+14159851909"): AiFlo
 }
 
 describe("compileVoiceFlow", () => {
-  it("compiles a single voice_transfer into a blind-transfer plan", () => {
+  it("compiles a single voice_transfer into a one-step ring-ladder handoff plan", () => {
+    // A blind transfer rings forever with no AMD and no second target, so a
+    // carrier voicemail pickup reads as a human answer. The ladder gives it a
+    // ring timeout, premium AMD, and a next-target path instead.
     const plan = compileVoiceFlow(
       def([{ id: "t", type: "voice_transfer", toE164: "+16026951142", whisper: "Connecting you now." }]),
       TO
     );
-    expect(plan).toEqual({ kind: "transfer", toE164: "+16026951142", whisper: "Connecting you now." });
+    expect(plan?.kind).toBe("handoff");
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.to_e164).toBe(TO);
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 20 }]);
+    expect(plan.context.ai_takeover).toBeNull();
+    expect(plan.context.transfer_whisper).toBe("Connecting you now.");
+    // Missed-callback is default-on for a transfer ladder.
+    expect(plan.context.missed_callback).toBe(true);
   });
 
-  it("defaults whisper to an empty string when absent", () => {
+  it("defaults whisper to absent and the ring window to 20s", () => {
     const plan = compileVoiceFlow(
       def([{ id: "t", type: "voice_transfer", toE164: "+16026951142" }]),
       TO
     );
-    expect(plan).toEqual({ kind: "transfer", toE164: "+16026951142", whisper: "" });
+    expect(plan?.kind).toBe("handoff");
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 20 }]);
+    expect(Object.keys(plan.context)).not.toContain("transfer_whisper");
+    expect(plan.context.missed_callback).toBe(true);
+  });
+
+  it("honors an authored ringSeconds on the single target", () => {
+    const plan = compileVoiceFlow(
+      def([{ id: "t", type: "voice_transfer", toE164: "+16026951142", ringSeconds: 45 }]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 45 }]);
+  });
+
+  it("compiles an ordered targets list into ladder steps, in order", () => {
+    const plan = compileVoiceFlow(
+      def([
+        {
+          id: "t",
+          type: "voice_transfer",
+          targets: [
+            { toE164: "+16025245719", ringSeconds: 25 },
+            { toE164: "+16026951142" },
+            { toE164: "+14805550199", ringSeconds: 10 }
+          ],
+          whisper: "Connecting you now."
+        }
+      ]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([
+      { to_e164: "+16025245719", ring_secs: 25 },
+      { to_e164: "+16026951142", ring_secs: 20 },
+      { to_e164: "+14805550199", ring_secs: 10 }
+    ]);
+    expect(plan.context.transfer_whisper).toBe("Connecting you now.");
+    expect(plan.context.missed_callback).toBe(true);
+  });
+
+  it("opts out of the missed callback per step when missedCallback is false", () => {
+    const plan = compileVoiceFlow(
+      def([{ id: "t", type: "voice_transfer", toE164: "+16026951142", missedCallback: false }]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(Object.keys(plan.context)).not.toContain("missed_callback");
+  });
+
+  it("drops blank targets and returns null when none survive", () => {
+    const plan = compileVoiceFlow(
+      def([
+        {
+          id: "t",
+          type: "voice_transfer",
+          targets: [{ toE164: "" } as never, { toE164: "+16026951142", ringSeconds: 30 }]
+        }
+      ]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 30 }]);
+
+    const empty = compileVoiceFlow(
+      def([{ id: "t", type: "voice_transfer", targets: [] }]),
+      TO
+    );
+    expect(empty).toBeNull();
+  });
+
+  it("drops a target with no number at all (a ref that never resolved)", () => {
+    // A target whose toE164 is not a string (a stale toRef the resolver left
+    // in place) maps to an undefined number and is dropped like a blank one.
+    const plan = compileVoiceFlow(
+      def([
+        {
+          id: "t",
+          type: "voice_transfer",
+          targets: [
+            { ringSeconds: 30 } as never,
+            { toE164: "+16026951142", ringSeconds: 30 }
+          ]
+        }
+      ]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.steps).toEqual([{ to_e164: "+16026951142", ring_secs: 30 }]);
+
+    const allNumberless = compileVoiceFlow(
+      def([{ id: "t", type: "voice_transfer", targets: [{ ringSeconds: 30 } as never] }]),
+      TO
+    );
+    expect(allNumberless).toBeNull();
   });
 
   it("compiles ring_handoff steps + voice_ai_intake into a handoff context", () => {

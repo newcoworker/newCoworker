@@ -53,6 +53,7 @@ import {
   recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import { rowboatProjectLabel, tenantHostLabel } from "../_shared/tenant_host.ts";
 import {
   resolveFlowEmailScreenshot,
   sendFlowEmailAfterScreenshot,
@@ -526,6 +527,7 @@ import {
 import { parseEtaMinutes } from "../_shared/ai_flows/claim_timeframe.ts";
 import { capturedCallVars, capturedSpoken } from "../_shared/ai_flows/call_capture.ts";
 import { isRunsOnlyRequest } from "../_shared/ai_flows/worker_kick.ts";
+import { isPlausibleEmail } from "../_shared/email_shape.ts";
 import {
   WARM_CALL_PARK_MS,
   alertWarmCallFailed,
@@ -5114,9 +5116,6 @@ async function logFlowEmail(
   if (error) console.error("email_log insert", error);
 }
 
-/** Conservative email shape check for lead-supplied addresses (no whitespace, one @). */
-const LEAD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /**
  * Which flow run filed a lead. Supplied by the two filing call sites so the
  * contact can record where it came from (`lead_source`) and advance onto the
@@ -5224,7 +5223,7 @@ async function enrichCustomerProfile(
   const profile = Array.isArray(interaction) ? interaction[0] : interaction;
   const targetE164 =
     profile && typeof profile.customer_e164 === "string" ? profile.customer_e164 : null;
-  if (email && LEAD_EMAIL_RE.test(email) && targetE164) {
+  if (email && isPlausibleEmail(email) && targetE164) {
     const { error: emailErr } = await supabase
       .from("contacts")
       .update({ email, updated_at: new Date().toISOString() })
@@ -10669,10 +10668,10 @@ async function sendEmailStep(
   // has no address. A non-deliverable `to` 4xxs at Resend and would fail the
   // whole run after a successful claim, so skip the send instead: the owner
   // still learns the outcome via actions_taken / notify_owner. cc/bcc are
-  // already EMAIL_RE-validated in the planner, so this is the address-shape
+  // already isPlausibleEmail-validated in the planner, so this is the address-shape
   // check the send_sms email fallback also applies (it requires an "@"), and
   // the backstop for a LITERAL bad address the planner lets through.
-  if (!LEAD_EMAIL_RE.test(action.to)) {
+  if (!isPlausibleEmail(action.to)) {
     appendActionTaken(scope, `skipped email to "${action.to}" (no valid address)`);
     return { kind: "ok", skipped: true, result: { skipped: "invalid_recipient", to: action.to } };
   }
@@ -16051,7 +16050,16 @@ async function pickNextAgent(
     cfg?.rowboat_project_id && String(cfg.rowboat_project_id).length > 0
       ? String(cfg.rowboat_project_id)
       : defaultProjectId;
-  if (!projectId || !bearer) {
+  let rowboatLabel: string | null = null;
+  let rowboatProject: string | null = null;
+  try {
+    rowboatLabel = tenantHostLabel(run.business_id);
+    rowboatProject = rowboatProjectLabel(projectId);
+  } catch {
+    // An id that cannot go in a URL is the same as Rowboat not configured:
+    // the legacy path falls back to the owner below.
+  }
+  if (!projectId || !bearer || !rowboatLabel || !rowboatProject) {
     console.error("route_to_team: Rowboat not configured; falling back to owner");
     await systemLog(supabase, {
       businessId: run.business_id,
@@ -16064,8 +16072,8 @@ async function pickNextAgent(
     return null;
   }
   const chatUrl = template
-    .replace(/\{businessId\}/g, run.business_id)
-    .replace(/\{projectId\}/g, projectId);
+    .replace(/\{businessId\}/g, rowboatLabel)
+    .replace(/\{projectId\}/g, rowboatProject);
 
   const lead = {
     name: typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : "",

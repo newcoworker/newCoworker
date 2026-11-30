@@ -227,6 +227,24 @@ export function buildMetaLoginUrl(input: { redirectUri: string; state: string })
 /* Graph transport                                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Graph object ids are digits, and comment ids are two digit groups joined
+ * by an underscore. Anything else in a path segment is not an id: a value
+ * like '../me/accounts' is normalized by URL into a different Graph
+ * endpoint under the tenant's own Meta access. Every id interpolated into
+ * a Graph path goes through here, so no caller can smuggle a traversal in
+ * through an id. The thrown error never names the value: it is request
+ * data, and MetaApiError messages reach logs.
+ */
+export const GRAPH_PATH_ID_PATTERN = /^[0-9]+(_[0-9]+)*$/;
+
+export function graphPathId(id: string): string {
+  if (!GRAPH_PATH_ID_PATTERN.test(id)) {
+    throw new MetaApiError("request_failed", "Invalid Meta Graph object id");
+  }
+  return encodeURIComponent(id);
+}
+
 async function graphRequest(
   path: string,
   params: Record<string, string>,
@@ -457,7 +475,7 @@ export async function subscribePageToLeadgen(
   pageToken: string
 ): Promise<void> {
   const payload = await graphRequest(
-    `/${pageId}/subscribed_apps`,
+    `/${graphPathId(pageId)}/subscribed_apps`,
     { subscribed_fields: META_PAGE_SUBSCRIBED_FIELDS.join(","), access_token: pageToken },
     { method: "POST" }
   );
@@ -483,7 +501,7 @@ export async function createInstagramMediaContainer(
   caption: string
 ): Promise<string> {
   const payload = await graphRequest(
-    `/${igUserId}/media`,
+    `/${graphPathId(igUserId)}/media`,
     { image_url: imageUrl, caption, access_token: pageToken },
     { method: "POST" }
   );
@@ -504,7 +522,7 @@ export async function getInstagramContainerStatus(
   creationId: string,
   pageToken: string
 ): Promise<string> {
-  const payload = await graphRequest(`/${creationId}`, {
+  const payload = await graphRequest(`/${graphPathId(creationId)}`, {
     fields: "status_code",
     access_token: pageToken
   });
@@ -522,7 +540,7 @@ export async function publishInstagramMedia(
   creationId: string
 ): Promise<string> {
   const payload = await graphRequest(
-    `/${igUserId}/media_publish`,
+    `/${graphPathId(igUserId)}/media_publish`,
     { creation_id: creationId, access_token: pageToken },
     { method: "POST" }
   );
@@ -546,7 +564,7 @@ export async function publishFacebookPagePhoto(
   caption: string
 ): Promise<{ photoId: string; postId: string }> {
   const payload = await graphRequest(
-    `/${pageId}/photos`,
+    `/${graphPathId(pageId)}/photos`,
     { url: imageUrl, caption, published: "true", access_token: pageToken },
     { method: "POST" }
   );
@@ -620,7 +638,7 @@ export async function getInstagramMediaPermalink(
   pageToken: string
 ): Promise<string | null> {
   try {
-    const payload = await graphRequest(`/${mediaId}`, {
+    const payload = await graphRequest(`/${graphPathId(mediaId)}`, {
       fields: "permalink",
       access_token: pageToken
     });
@@ -650,7 +668,7 @@ export async function getInstagramMediaState(
   pageToken: string
 ): Promise<"exists" | "missing" | "unknown"> {
   try {
-    const payload = await graphRequest(`/${mediaId}`, {
+    const payload = await graphRequest(`/${graphPathId(mediaId)}`, {
       fields: "id",
       access_token: pageToken
     });
@@ -687,7 +705,7 @@ export async function getInstagramMediaState(
 export async function unsubscribePage(pageId: string, pageToken: string): Promise<void> {
   try {
     await graphRequest(
-      `/${pageId}/subscribed_apps`,
+      `/${graphPathId(pageId)}/subscribed_apps`,
       { access_token: pageToken },
       { method: "DELETE" }
     );
@@ -724,7 +742,7 @@ export async function sendMessengerMessage(
     ? `${text.slice(0, MESSENGER_MAX_TEXT_LENGTH - 1)}…`
     : text;
   const payload = await graphRequest(
-    `/${pageId}/messages`,
+    `/${graphPathId(pageId)}/messages`,
     {
       recipient: JSON.stringify({ id: recipientId }),
       messaging_type: "RESPONSE",
@@ -767,7 +785,7 @@ export async function replyToInstagramComment(
       ? `${message.slice(0, INSTAGRAM_COMMENT_MAX_LENGTH - 1)}…`
       : message;
   const payload = await graphRequest(
-    `/${commentId}/replies`,
+    `/${graphPathId(commentId)}/replies`,
     { message: trimmed, access_token: pageToken },
     { method: "POST" }
   );
@@ -792,7 +810,7 @@ export async function replyToFacebookComment(
       ? `${message.slice(0, INSTAGRAM_COMMENT_MAX_LENGTH - 1)}…`
       : message;
   const payload = await graphRequest(
-    `/${commentId}/comments`,
+    `/${graphPathId(commentId)}/comments`,
     { message: trimmed, access_token: pageToken },
     { method: "POST" }
   );
@@ -830,7 +848,7 @@ export async function sendInstagramPrivateReply(
       ? `${text.slice(0, MESSENGER_MAX_TEXT_LENGTH - 1)}…`
       : text;
   const payload = await graphRequest(
-    `/${pageId}/messages`,
+    `/${graphPathId(pageId)}/messages`,
     {
       recipient: JSON.stringify({ comment_id: commentId }),
       message: JSON.stringify({ text: trimmed }),
@@ -854,7 +872,7 @@ export async function getMessengerProfile(
 ): Promise<{ name: string | null }> {
   try {
     const fields = platform === "instagram" ? "name,username" : "first_name,last_name";
-    const payload = (await graphRequest(`/${userId}`, {
+    const payload = (await graphRequest(`/${graphPathId(userId)}`, {
       fields,
       access_token: pageToken
     })) as {
@@ -892,7 +910,7 @@ export async function getLinkedInstagramAccount(
   pageId: string
 ): Promise<{ id: string; username: string | null } | null> {
   try {
-    const payload = (await graphRequest(`/${pageId}`, {
+    const payload = (await graphRequest(`/${graphPathId(pageId)}`, {
       fields: "instagram_business_account{id,username}",
       access_token: pageToken
     })) as { instagram_business_account?: { id?: unknown; username?: unknown } } | null;
@@ -1030,7 +1048,7 @@ export async function sendWhatsAppMessage(
       ? `${text.slice(0, WHATSAPP_MAX_TEXT_LENGTH - 1)}…`
       : text;
   const payload = (await graphRequest(
-    `/${phoneNumberId}/messages`,
+    `/${graphPathId(phoneNumberId)}/messages`,
     {},
     {
       method: "POST",
@@ -1068,7 +1086,7 @@ export async function sendWhatsAppTemplate(
   template: { name: string; language: string; bodyParams: string[] }
 ): Promise<{ messageId: string | null }> {
   const payload = (await graphRequest(
-    `/${phoneNumberId}/messages`,
+    `/${graphPathId(phoneNumberId)}/messages`,
     {},
     {
       method: "POST",
@@ -1145,7 +1163,7 @@ export async function registerWhatsAppPhoneNumber(
   pin: string
 ): Promise<void> {
   const payload = (await graphRequest(
-    `/${phoneNumberId}/register`,
+    `/${graphPathId(phoneNumberId)}/register`,
     {},
     { method: "POST", bearerToken: token, jsonBody: { messaging_product: "whatsapp", pin } }
   )) as { success?: unknown } | null;
@@ -1157,7 +1175,7 @@ export async function registerWhatsAppPhoneNumber(
 /** Subscribe our app to the WABA's webhooks (inbound message delivery). */
 export async function subscribeWabaToApp(wabaId: string, token: string): Promise<void> {
   const payload = await graphRequest(
-    `/${wabaId}/subscribed_apps`,
+    `/${graphPathId(wabaId)}/subscribed_apps`,
     {},
     { method: "POST", bearerToken: token }
   );
@@ -1171,7 +1189,7 @@ export async function subscribeWabaToApp(wabaId: string, token: string): Promise
 export async function unsubscribeWabaFromApp(wabaId: string, token: string): Promise<void> {
   try {
     await graphRequest(
-      `/${wabaId}/subscribed_apps`,
+      `/${graphPathId(wabaId)}/subscribed_apps`,
       {},
       { method: "DELETE", bearerToken: token }
     );
@@ -1210,7 +1228,7 @@ export async function registerWhatsAppTemplates(
   for (const template of WHATSAPP_STOCK_TEMPLATES) {
     try {
       const payload = (await graphRequest(
-        `/${wabaId}/message_templates`,
+        `/${graphPathId(wabaId)}/message_templates`,
         {},
         {
           method: "POST",
@@ -1272,7 +1290,7 @@ export async function fetchWhatsAppTemplateStatuses(
   token: string
 ): Promise<WhatsAppTemplateStatus[]> {
   const payload = (await graphRequest(
-    `/${wabaId}/message_templates`,
+    `/${graphPathId(wabaId)}/message_templates`,
     { fields: "name,language,status", limit: "100" },
     { bearerToken: token }
   )) as { data?: Array<{ name?: unknown; language?: unknown; status?: unknown }> } | null;
@@ -1327,7 +1345,7 @@ export function flattenLeadFields(fieldData: unknown): Record<string, string> {
 
 /** Fetch a lead's submitted answers by the webhook's `leadgen_id`. */
 export async function fetchLead(leadgenId: string, pageToken: string): Promise<MetaLead> {
-  const payload = await graphRequest(`/${leadgenId}`, {
+  const payload = await graphRequest(`/${graphPathId(leadgenId)}`, {
     fields: "id,created_time,field_data,form_id,ad_id,platform",
     access_token: pageToken
   });

@@ -15,6 +15,7 @@
  * 100% coverage gate, and imported by BOTH the Deno ai-flow-worker and the
  * Node voice-tools route (same pattern as cap_alerts.ts).
  */
+import { trimTrailingChars } from "./text_trim.ts";
 
 export const SHORT_CODE_LENGTH = 8;
 
@@ -62,7 +63,7 @@ export function generateShortCode(randomBytes: RandomBytes = defaultRandomBytes)
 }
 
 function trimBase(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, "");
+  return trimTrailingChars(baseUrl, "/");
 }
 
 export function shortLinkUrl(baseUrl: string, code: string): string {
@@ -116,7 +117,7 @@ export function normalizeNeverShortenDomain(value: unknown): string | null {
   if (atAt >= 0) host = host.slice(atAt + 1);
   const colonAt = host.indexOf(":");
   if (colonAt >= 0) host = host.slice(0, colonAt);
-  host = host.replace(/^www\./, "").replace(/\.+$/, "");
+  host = trimTrailingChars(host.replace(/^www\./, ""), ".");
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
     return null;
   }

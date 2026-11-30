@@ -18,6 +18,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { IntakeQuestionsEditor, type IntakeQuestion } from "@/components/dashboard/IntakeQuestionsEditor";
 import { ContactBookDialog } from "@/components/dashboard/ContactBookDialog";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 export type MeetingTypeRow = {
   id: string;
@@ -51,11 +52,10 @@ type CatalogVariation = { id: string; name: string };
 
 /** "Discovery call" -> "discovery-call", the link owners never have to type. */
 function slugify(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
+  return trimEdgeChars(
+    name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    "-"
+  ).slice(0, 60);
 }
 
 export function MeetingTypesCard({

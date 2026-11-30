@@ -16,6 +16,7 @@
  * Everything here is pure (compose + parse); the Gemini call lives in
  * graph-ingest.ts so tests can pin behavior without a model.
  */
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 export const MEMORY_ENTITY_KINDS = [
   "person",
@@ -290,11 +291,10 @@ export function parseGraphExtraction(content: unknown, bulletCount: number): Gra
       if (!raw || typeof raw !== "object") continue;
       const f = raw as Record<string, unknown>;
       const subjectRef = cleanString(f.subject_ref);
-      const predicate = cleanString(f.predicate)
-        .toLowerCase()
-        .replace(/[^a-z0-9_]+/g, "_")
-        .replace(/^_+|_+$/g, "")
-        .slice(0, 60);
+      const predicate = trimEdgeChars(
+        cleanString(f.predicate).toLowerCase().replace(/[^a-z0-9_]+/g, "_"),
+        "_"
+      ).slice(0, 60);
       const objectRef = cleanString(f.object_ref);
       const objectValue = cleanString(f.object_value);
       const sourceIndexRaw = f.source_index;

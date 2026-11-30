@@ -87,13 +87,61 @@ function boxEventCutoffIso(nowMs: number, days = BOX_EVENT_RETENTION_DAYS): stri
   return new Date(nowMs - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
+const PRIVATE_KEY_BEGIN = "-----BEGIN ";
+const PRIVATE_KEY_END = "-----END ";
+const PRIVATE_KEY_HEADER_RE = /^-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
+const PRIVATE_KEY_END_RE = /^-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
+const PRIVATE_KEY_HEADER_SLICE = 80;
+
+/**
+ * Redact PEM private-key blocks in linear time. The old global regex
+ * rescanned to the end of input for every BEGIN without an END, so cost
+ * grew with the square of the marker count, and an unterminated block
+ * was left un-redacted. This loop finds each BEGIN with indexOf, checks
+ * the header on a bounded slice, then finds the next matching END line;
+ * an unterminated block redacts from BEGIN to end of input.
+ */
+function redactPrivateKeys(input: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const begin = input.indexOf(PRIVATE_KEY_BEGIN, from);
+    if (begin < 0) break;
+    const beginMatch = PRIVATE_KEY_HEADER_RE.exec(input.slice(begin, begin + PRIVATE_KEY_HEADER_SLICE));
+    if (!beginMatch) {
+      out += input.slice(from, begin + PRIVATE_KEY_BEGIN.length);
+      from = begin + PRIVATE_KEY_BEGIN.length;
+      continue;
+    }
+    let endEnd = -1;
+    let search = begin + PRIVATE_KEY_BEGIN.length;
+    for (;;) {
+      const candidate = input.indexOf(PRIVATE_KEY_END, search);
+      if (candidate < 0) break;
+      const endMatch = PRIVATE_KEY_END_RE.exec(
+        input.slice(candidate, candidate + PRIVATE_KEY_HEADER_SLICE)
+      );
+      if (endMatch) {
+        endEnd = candidate + endMatch[0].length;
+        break;
+      }
+      search = candidate + PRIVATE_KEY_END.length;
+    }
+    if (endEnd < 0) {
+      return out + input.slice(from, begin) + "[redacted key]";
+    }
+    out += input.slice(from, begin) + "[redacted key]";
+    from = endEnd;
+  }
+  return out + input.slice(from);
+}
+
 /**
  * Strip credentials before a body is stored or shown. The collector is
  * supposed to do this too. This is the copy that actually lands.
  */
 export function redactBoxEventBody(input: string): string {
-  return input
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[redacted key]")
+  return redactPrivateKeys(input)
     .replace(/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
     .replace(
       /\b(api[_-]?key|token|secret|password|private_key|authorization)\b(\s*[:=]\s*|\s+)(["']?)[^\s"',}]{6,}/gi,
