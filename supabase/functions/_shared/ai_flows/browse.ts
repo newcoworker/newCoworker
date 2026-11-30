@@ -16,34 +16,19 @@
  * cloud metadata / LAN hosts.
  */
 
-/** IPv4 dotted-quad classification: true = private/loopback/reserved (unsafe). */
-function isPrivateIpv4Literal(host: string): boolean {
-  // Caller gates on a 4-octet dotted-quad regex, so split always yields 4 parts.
-  const parts = host.split(".").map((n) => Number(n));
-  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
-}
+import { isBlockedAddress, isBlockedHostname } from "../net/outbound_url.ts";
 
 /**
  * True when a hostname must NOT be fetched: loopback/localhost, cloud-metadata
  * names, `*.internal`, private IPv4 literals, and ALL IPv6 literals (blocked
- * conservatively, public browsing always has a DNS name).
+ * conservatively, public browsing always has a DNS name). Hostname and
+ * IPv4 classification delegate to the shared classifier; the blanket
+ * IPv6-literal refusal is browse-specific policy on top of it.
  */
 export function isUnsafeBrowseHost(host: string): boolean {
-  const h = host.toLowerCase();
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
-  if (h === "metadata" || h === "metadata.google.internal" || h.endsWith(".internal")) {
-    return true;
-  }
-  if (h.includes(":")) return true; // IPv6 literal (URL.hostname is bracketless)
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return isPrivateIpv4Literal(h);
+  if (isBlockedHostname(host)) return true;
+  if (host.includes(":")) return true; // IPv6 literal (URL.hostname is bracketless)
+  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return isBlockedAddress(host);
   return false;
 }
 
