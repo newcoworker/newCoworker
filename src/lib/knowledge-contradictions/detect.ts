@@ -73,13 +73,42 @@ export function factValuesAgree(
  * ("refunds" beside "no refunds") disagrees, even though one is a
  * substring of the other. Anything else that differs is a clear
  * disagreement, because the model was told to canonicalize spellings
- * of the same claim to one form.
+ * of the same claim to one form. The substring must sit on a word
+ * boundary at both ends, so a numeric prefix is a different amount,
+ * not a vaguer spelling: "save $10" beside "save $100" and "within 1"
+ * beside "within 14 days" disagree, because the shorter claim ends
+ * mid-number in the longer one.
  */
 function policyClaimsAgree(a: string, b: string): boolean {
   if (a === b) return true;
   if (a.length === 0 || b.length === 0) return false;
   if (polarityFlipped(a, b)) return false;
-  return a.includes(b) || b.includes(a);
+  return substringAtWordBoundary(a, b) || substringAtWordBoundary(b, a);
+}
+
+/** Whether a character is part of a word (a letter, a digit, or an underscore). */
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[a-z0-9_]/i.test(ch);
+}
+
+/**
+ * Whether `shorter` occurs in `longer` with a word boundary on both
+ * sides of the match: the character before it (if any) and the
+ * character after it (if any) must not be word characters. Every
+ * occurrence is tried, so a match that ends mid-word does not hide a
+ * later boundary match.
+ */
+function substringAtWordBoundary(shorter: string, longer: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = longer.indexOf(shorter, from);
+    if (at === -1) return false;
+    const beforeOk = at === 0 || !isWordChar(longer[at - 1]);
+    const afterAt = at + shorter.length;
+    const afterOk = afterAt === longer.length || !isWordChar(longer[afterAt]);
+    if (beforeOk && afterOk) return true;
+    from = at + 1;
+  }
 }
 
 /**
