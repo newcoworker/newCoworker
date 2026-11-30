@@ -45,18 +45,25 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  # check-runs is the Checks API. The legacy commit-status call is the
-  # Statuses API. An explicit permissions block denies every scope not
-  # listed, so without these two reads both calls 403.
-  checks: read
-  statuses: read
+# Permissions live on the auto-merge job, not here: a job added later must
+# start with no write scopes. An explicit empty block denies everything
+# the job does not grant itself.
+permissions: {}
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      # check-runs is the Checks API. The legacy commit-status call is the
+      # Statuses API. An explicit permissions block denies every scope not
+      # listed, so without these two reads both calls 403.
+      checks: read
+      statuses: read
+      # gh workflow run needs actions: write to dispatch CodeQL on main after
+      # a merge. Without it the dispatch 403s and no scan ever starts.
+      actions: write
     # For status events we can't filter on branch here: the payload's
     # `branches` array is often empty (e.g. commits pushed to an existing
     # branch), so the job runs for every successful status and the script's
@@ -99,15 +106,33 @@ jobs:
           # it is safe (and necessary) to retry. Every other merge error is a
           # real refusal and must not be retried.
           # ---------------------------------------------------------------
+          # Set to 1 when this run performed the merge itself. A second sweep
+          # that finds the PR already merged must not dispatch CodeQL again:
+          # at most one dispatch per merge.
+          MERGE_DONE_BY_US=0
+
+          # Same gap as CI: a GITHUB_TOKEN merge emits no push event, so
+          # CodeQL on main never starts after a bot merge. Dispatch CodeQL
+          # on main after a merge this run performed. A dispatch failure is
+          # logged, never fatal: the weekly schedule still scans main.
+          dispatch_main_codeql() {
+            echo "Dispatching CodeQL on main (GITHUB_TOKEN merge created no push run)."
+            if ! gh workflow run CodeQL --repo "$REPO" --ref main; then
+              echo "Warning: CodeQL dispatch on main failed; the weekly schedule will still scan main."
+            fi
+          }
+
           merge_with_retry() {
             local pr="$1"
             local attempt=1
             local max=5
             local out state
+            MERGE_DONE_BY_US=0
 
             while [ "$attempt" -le "$max" ]; do
               if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch 2>&1); then
                 echo "Merged PR #$pr (attempt $attempt/$max)."
+                MERGE_DONE_BY_US=1
                 return 0
               fi
 
@@ -281,7 +306,10 @@ jobs:
             fi
 
             echo "All checks green and no unresolved threads. Squash-merging PR #$pr."
-            merge_with_retry "$pr"
+            merge_with_retry "$pr" || return 1
+            if [ "${MERGE_DONE_BY_US:-0}" = "1" ]; then
+              dispatch_main_codeql
+            fi
           }
 
           # ---------------------------------------------------------------
