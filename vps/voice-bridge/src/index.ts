@@ -931,7 +931,17 @@ async function sendIntakeLeadSms(params: {
   /** The flow's briefing note for the call, rendered under "Call briefing:". */
   flowContextNote?: string;
   /** Machine verdict stamps read off the session context. */
-  voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
+  voicemail?: {
+    detected: boolean;
+    messageLeft: boolean;
+    messageBeingLeft?: boolean;
+    /** A voicemail speak was claimed (edge, sweep, or model path). */
+    claimed?: boolean;
+    /** The end_call plausibility gate refused to confirm the read. */
+    cutShort?: boolean;
+    /** Telnyx delivered greeting.ended with beep_detected. */
+    beepDetected?: boolean;
+  };
   /** Outbound place_ai_call clause for a voicemail outcome line. */
   noAnswerSummaryNote?: string;
   /** Flow-run vars. The summary prints lead type and address from these. */
@@ -3222,7 +3232,9 @@ function main(): void {
             machineDetected: false,
             voicemailSpoken: false,
             voicemailBeingLeft: false,
-            voicemailCutShort: false
+            voicemailCutShort: false,
+            voicemailClaimed: false,
+            voicemailBeepDetected: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3332,7 +3344,14 @@ function main(): void {
                     messageBeingLeft: voicemailMessageBeingLeft(
                       alertCtx,
                       deterministicVoicemail
-                    )
+                    ),
+                    // Proof of a mailbox, not just the provisional stamp:
+                    // a claim, a cut-short read, or a beep. Without one
+                    // the composer says a screener answered instead of
+                    // claiming a voicemail (Pat Example, Nov 30 2026).
+                    claimed: alertCtx.voicemailClaimed,
+                    cutShort: alertCtx.voicemailCutShort,
+                    beepDetected: alertCtx.voicemailBeepDetected
                   },
                   // Prefer the live session (the originate write). The attach
                   // copy covers a re-read that failed before the note was seen.
