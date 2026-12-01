@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  collapsedExcerptSpans,
   dayQualifiedExcerptOffsets,
+  dayQualifiedExcerptSpans,
   daySegmentOccurrenceKinds,
   daySentenceSpans,
   extractFacts,
@@ -1419,5 +1421,37 @@ describe("knowledge-contradiction extract", () => {
     expect(dayQualifiedExcerptOffsets("Mon-Fri 9am-5pm, Sat 9am-5pm", "9am-5pm", "weekday")).toEqual([
       8
     ]);
+  });
+});
+
+describe("collapsedExcerptSpans", () => {
+  it("finds a collapsed excerpt across extra spaces and line breaks", () => {
+    // Round 36 (Job A): extractFacts stores the collapsed excerpt, but
+    // the raw source can hold the same value with a double space or a
+    // line break inside it. The spans are the raw spellings.
+    const text = "Hours: Mon-Fri 9  AM to 5 PM. Call us at 480\n555-0199.";
+    expect(collapsedExcerptSpans(text, "9 AM to 5 PM")).toEqual([{ start: 15, end: 28 }]);
+    expect(collapsedExcerptSpans(text, "480 555-0199")).toEqual([{ start: 41, end: 53 }]);
+  });
+
+  it("returns no spans for a blank excerpt", () => {
+    // Without the guard, an empty pattern would match between every
+    // character of the text.
+    expect(collapsedExcerptSpans("Open 9am-5pm.", "")).toEqual([]);
+    expect(collapsedExcerptSpans("Open 9am-5pm.", "   ")).toEqual([]);
+  });
+});
+
+describe("dayQualifiedExcerptSpans", () => {
+  it("returns the raw spans for the disputed day, even with extra spaces", () => {
+    // Round 36 (Job A): the day-qualified redaction splices to the span
+    // end, not the collapsed excerpt length, so the double space inside
+    // the raw hours is redacted whole.
+    expect(
+      dayQualifiedExcerptSpans("Hours: Mon-Fri 9  AM to 5 PM.", "9 AM to 5 PM", "weekday")
+    ).toEqual([{ start: 15, end: 28 }]);
+    expect(
+      dayQualifiedExcerptSpans("Hours: Mon-Fri 9  AM to 5 PM.", "9 AM to 5 PM", "saturday")
+    ).toEqual([]);
   });
 });

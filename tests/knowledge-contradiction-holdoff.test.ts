@@ -219,6 +219,142 @@ describe("knowledge-contradiction holdoff", () => {
     );
   });
 
+  it("redacts a day-qualified hours spelling when the raw source has extra spaces", async () => {
+    // Round 36 (Job A, Bugbot Low thread PRRT_kwDOOKLE_c690Hm2): extractFacts
+    // stores the collapsed excerpt "9 AM to 5 PM", but the raw source has
+    // a double space ("9  AM"), so the exact indexOf lookup misses and the
+    // disputed hours reach the model unredacted. The phone in the same
+    // sentence is a different conflict and stays quotable here.
+    const weekday = row({
+      fact_key: "hours:weekday",
+      fact_label: "weekday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9 AM to 5 PM",
+          displayValues: ["9 AM to 5 PM"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9 AM to 5 PM", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(
+      redactContestedValues("Hours: Mon-Fri 9  AM to 5 PM. Call us at 480\n555-0199.", [weekday])
+    ).toBe("Hours: Mon-Fri [unconfirmed]. Call us at 480\n555-0199.");
+  });
+
+  it("redacts a phone excerpt split by a line break in the raw source", async () => {
+    // Round 36 (Job A): the stored phone excerpt is collapsed
+    // ("480 555-0199") but the raw source breaks the number across a
+    // line, so the split/join lookup misses and the disputed number
+    // reaches the model unredacted.
+    const phone = row({
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(
+      redactContestedValues("Hours: Mon-Fri 9  AM to 5 PM. Call us at 480\n555-0199.", [phone])
+    ).toBe("Hours: Mon-Fri 9  AM to 5 PM. Call us at [unconfirmed].");
+  });
+
+  it("redacts an address excerpt split by a line break in the raw source", async () => {
+    // Round 36 (Job A): same collapsed-excerpt miss for an address.
+    const address = row({
+      fact_key: "address",
+      fact_label: "street address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "123 Main St",
+          displayValues: ["123 Main St"],
+          normalized: "123 main st",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "123 Main St", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Our office is at 123\nMain St, Tempe.", [address])).toBe(
+      "Our office is at [unconfirmed], Tempe."
+    );
+  });
+
+  it("redacts both values from the brief's hand-written case", async () => {
+    // Round 36 (Job A): the exact case from the brief, both conflicts
+    // together — double space in the hours, line break in the phone.
+    const weekday = row({
+      fact_key: "hours:weekday",
+      fact_label: "weekday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9 AM to 5 PM",
+          displayValues: ["9 AM to 5 PM"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9 AM to 5 PM", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    const phone = row({
+      id: "conflict-2",
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(
+      redactContestedValues("Hours: Mon-Fri 9  AM to 5 PM. Call us at 480\n555-0199.", [
+        weekday,
+        phone
+      ])
+    ).toBe("Hours: Mon-Fri [unconfirmed]. Call us at [unconfirmed].");
+  });
+
+  it("leaves text alone when a non-money contested spelling is nowhere in it", async () => {
+    // Round 36 (Job A): the plain redaction path finds no raw spelling
+    // of the excerpt, so the text passes through untouched.
+    const hours = row({
+      fact_key: "hours",
+      fact_label: "business hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "9am-5pm",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    });
+    expect(redactContestedValues("Open 10am-6pm.", [hours])).toBe("Open 10am-6pm.");
+  });
+
   it("redacts only the day-qualified occurrence of a contested hours spelling", async () => {
     // Round 11 (o0P7): the contested Saturday hours "9am-5pm" also
     // appear as the undisputed weekday hours, and the plain

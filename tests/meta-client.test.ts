@@ -1228,6 +1228,37 @@ describe("graphPathId", () => {
     ).rejects.toBeInstanceOf(MetaApiError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("rejects an itest-shaped non-numeric phone number id before any fetch happens", async () => {
+    // Round 36 (Job B): the worker-integration seed used `itest-pn-<8 hex>`
+    // as the phone_number_id, which graphPathId rejects before any HTTP,
+    // so deliverWhatsApp surfaced send_failed and the fake app never saw
+    // the request. The id check itself is correct for real Meta ids.
+    expect(() => graphPathId("itest-pn-1a2b3c4d")).toThrow(MetaApiError);
+    await expect(
+      sendWhatsAppTemplate("itest-pn-1a2b3c4d", "biz-tok", "15551234567", {
+        name: "nc_owner_alert",
+        language: "en_US",
+        bodyParams: ["hi"]
+      })
+    ).rejects.toBeInstanceOf(MetaApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts a numeric phone number id and posts the template", async () => {
+    // Round 36 (Job B): the numeric id the seed now uses passes the same
+    // check the itest-shaped id fails.
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { messages: [{ id: "wamid-t" }] }));
+    const result = await sendWhatsAppTemplate("123456789012345", "biz-tok", "15551234567", {
+      name: "nc_owner_alert",
+      language: "en_US",
+      bodyParams: ["hi"]
+    });
+    expect(result).toEqual({ messageId: "wamid-t" });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url).pathname).toBe("/v25.0/123456789012345/messages");
+    expect(init.method).toBe("POST");
+  });
 });
 
 describe("pageTokenGrantsPermission", () => {
