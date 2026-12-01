@@ -262,11 +262,24 @@ fi
 
 if [[ "\$endpoint" == *"/compare/"* ]]; then
   # Default-branch compare for the post-merge main-SHA wait: status is
-  # identical, ahead, behind, or diverged; head_commit.sha is the main tip.
+  # identical, ahead, behind, or diverged. The real compare payload has
+  # no head_commit key, so the stub must not invent one: the main tip
+  # comes from the branches read below.
   if [ -f "$STUB_DIR/compare.json" ]; then
     apply_jq "\$(cat "$STUB_DIR/compare.json")"
   else
-    apply_jq '{"status":"identical","ahead_by":0,"behind_by":0,"head_commit":{"sha":""}}'
+    apply_jq '{"status":"identical","ahead_by":0,"behind_by":0}'
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/branches/"* ]]; then
+  # Default-branch read for the main tip, once the compare status is
+  # accepted. The branches endpoint is the source of the dispatch SHA.
+  if [ -f "$STUB_DIR/branch.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/branch.json")"
+  else
+    apply_jq '{"name":"main","commit":{"sha":""}}'
   fi
   exit 0
 fi
@@ -1315,12 +1328,16 @@ describe("cursor-automerge.sh", () => {
   // commit, and the CI-run lookup must use the SHA main had at dispatch
   // time (the tip the wait just confirmed), not only the merge commit.
   function seedCompare(sb: Sandbox, value: { status: string; headSha: string }) {
+    // The real compare payload has no head_commit key (verified against
+    // the live API): status, ahead_by, behind_by, base_commit,
+    // merge_base_commit, commits, and files only. The main tip comes
+    // from the branches read, seeded here as branch.json.
     writeJson(sb, "compare.json", {
       status: value.status,
       ahead_by: value.status === "ahead" ? 1 : 0,
-      behind_by: value.status === "behind" ? 1 : 0,
-      head_commit: { sha: value.headSha }
+      behind_by: value.status === "behind" ? 1 : 0
     });
+    writeJson(sb, "branch.json", { name: "main", commit: { sha: value.headSha } });
   }
 
   // After a successful merge, CI on main is dispatched only once the
@@ -1338,6 +1355,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.status).toBe(0);
     expect(res.merges).toMatch(/pr merge 117 /);
     expect(res.log).toMatch(/compare\//);
+    expect(res.log).toMatch(/branches\/main/);
     expect(res.log).toMatch(/actions\/runs\?head_sha=mmmm/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
@@ -1361,6 +1379,7 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb, { CI_RUN_WAIT_SECONDS: "0" });
     expect(res.status).toBe(1);
     expect(res.out).toMatch(/No CI run appeared/);
+    expect(res.log).toMatch(/branches\/main/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
@@ -1380,6 +1399,7 @@ describe("cursor-automerge.sh", () => {
     // The CI-run lookup must use the dispatch SHA (the main tip), not
     // the merge commit: a run for the merge SHA alone would not satisfy
     // it once main has moved on.
+    expect(res.log).toMatch(/branches\/main/);
     expect(res.log).toMatch(/actions\/runs\?head_sha=nnnn/);
     expect(res.log).not.toMatch(/actions\/runs\?head_sha=mmmm/);
   });
@@ -1397,6 +1417,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toMatch(/pr merge 121 /);
     expect(res.out).toMatch(/No CI run appeared/);
     expect(res.out).toMatch(/nnnn/);
+    expect(res.log).toMatch(/branches\/main/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
