@@ -461,6 +461,180 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("undoes the ISO-timestamped row when two other rows have no resolved_at", async () => {
+    // Round 35 coverage: the undo-by-fact sort compares the two null
+    // rows against each other, so compareResolvedAtDesc takes the
+    // both-null tie ("if (a === null && b === null) return 0") before
+    // the ISO row wins over each null. Two nulls tie; a null never
+    // wins over a real timestamp.
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: "55555555-5555-4555-8555-555555555555",
+      edits: [],
+      message: "Undone."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
+        listResolvedConflicts: vi.fn(async () => [
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "resolved",
+            resolved_at: null
+          }),
+          openRow({
+            id: "44444444-4444-4444-8444-444444444444",
+            status: "resolved",
+            resolved_at: null
+          }),
+          openRow({
+            id: "55555555-5555-4555-8555-555555555555",
+            status: "resolved",
+            resolved_at: "2026-11-21T16:00:00Z"
+          })
+        ]) as never
+      }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledWith(
+      BIZ,
+      "55555555-5555-4555-8555-555555555555",
+      ACTOR,
+      undefined
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("undoes the ISO-timestamped row when it is listed before the null row", async () => {
+    // Round 35 coverage: with the ISO row listed first, the sort
+    // compares the null row as the first argument against the ISO row,
+    // so compareResolvedAtDesc takes the "if (a === null) return 1"
+    // path. The ISO row still wins.
+    const revert = vi.fn(async () => ({
+      ok: true,
+      conflictId: "55555555-5555-4555-8555-555555555555",
+      edits: [],
+      message: "Undone."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true,
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never,
+        listResolvedConflicts: vi.fn(async () => [
+          openRow({
+            id: "55555555-5555-4555-8555-555555555555",
+            status: "resolved",
+            resolved_at: "2026-11-21T16:00:00Z"
+          }),
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "resolved",
+            resolved_at: null
+          })
+        ]) as never
+      }
+    );
+    expect(revert).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledWith(
+      BIZ,
+      "55555555-5555-4555-8555-555555555555",
+      ACTOR,
+      undefined
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("confirms an open row by fact when no conflict id is given", async () => {
+    // Round 35 coverage: a confirm by fact (revert not set) takes the
+    // else path of the "if (args.revert === true)" sort gate. The sort
+    // gate's else counter is only positive when a fact-based confirm
+    // reaches it, and the two new undo tests above each run the sort,
+    // so this confirm (and the label one below) keep the branch gate
+    // at 100%.
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: CONFLICT_ID,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never
+      }
+    );
+    expect(result.ok).toBe(true);
+    expect(resolve).toHaveBeenCalledWith(
+      BIZ,
+      CONFLICT_ID,
+      "$150/week",
+      ACTOR,
+      undefined
+    );
+  });
+
+  it("confirms an open row by fact label when the key differs", async () => {
+    // Round 35 coverage: same sort-gate else path as the confirm
+    // above, with the row matching by fact_label rather than fact_key.
+    const resolve = vi.fn(async () => ({
+      ok: true,
+      conflictId: "66666666-6666-4666-8666-666666666666",
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        resolve: resolve as never,
+        listConflicts: vi.fn(async () => [
+          openRow({
+            id: "66666666-6666-4666-8666-666666666666",
+            fact_key: "cost",
+            fact_label: "price"
+          })
+        ]) as never
+      }
+    );
+    expect(result.ok).toBe(true);
+    expect(resolve).toHaveBeenCalledWith(
+      BIZ,
+      "66666666-6666-4666-8666-666666666666",
+      "$150/week",
+      ACTOR,
+      undefined
+    );
+  });
+
   it("finds nothing to undo when only an open row matches the fact", async () => {
     // McKG: an open row for the fact is a disagreement still waiting
     // for an answer, not a settlement to undo.
