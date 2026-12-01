@@ -119,11 +119,21 @@ type SeedOpts = {
 
 type SeededTenant = { biz: string; ownerEmail: string; phoneNumberId: string | null };
 
+/** Per-seed counter for WhatsApp phone_number_ids: keeps every tenant unique. */
+let whatsappPhoneNumberSeq = 0;
+
 async function seedTenant(opts: SeedOpts): Promise<SeededTenant> {
   const biz = await seedBusiness(db, opts.name);
   const ownerEmail = `owner+${biz.slice(0, 8)}@example.com`;
   // phone_number_id is globally unique, so each tenant gets its own.
-  const phoneNumberId = opts.whatsapp ? `itest-pn-${biz.slice(0, 8)}` : null;
+  // Meta Graph ids are digits only: graphPathId rejects anything else
+  // before any HTTP, so the old `itest-pn-<8 hex>` id failed every
+  // WhatsApp send with "Invalid Meta Graph object id" and the fake app
+  // never saw the request. Digits from the business id plus a
+  // fixed-width counter keep every tenant unique without a letter.
+  const phoneNumberId = opts.whatsapp
+    ? `${biz.replace(/\D/g, "")}${String(whatsappPhoneNumberSeq++).padStart(4, "0")}`
+    : null;
   const { error: cfgErr } = await db.from("business_configs").insert({
     business_id: biz,
     identity_md: opts.identity,
