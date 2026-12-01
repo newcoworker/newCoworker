@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   collapsedExcerptSpans,
-  dayQualifiedExcerptOffsets,
   dayQualifiedExcerptSpans,
   daySegmentOccurrenceKinds,
   daySentenceSpans,
@@ -1146,8 +1145,8 @@ describe("knowledge-contradiction extract", () => {
       bothDays: [],
       ambiguous: [5]
     });
-    expect(dayQualifiedExcerptOffsets("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "saturday")).toEqual([5]);
-    expect(dayQualifiedExcerptOffsets("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "weekday")).toEqual([5]);
+    expect(dayQualifiedExcerptSpans("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "saturday").map((span) => span.start)).toEqual([5]);
+    expect(dayQualifiedExcerptSpans("Open 9am-5pm, Saturdays 10am-2pm", "9am-5pm", "weekday").map((span) => span.start)).toEqual([5]);
   });
 
   it("marks a day-less part ambiguous when the later segment closes or excepts a day", () => {
@@ -1398,27 +1397,27 @@ describe("knowledge-contradiction extract", () => {
       bothDays: [],
       ambiguous: []
     });
-    expect(dayQualifiedExcerptOffsets("Monday through Saturday 9am-5pm", "9am-5pm", "weekday")).toEqual([
+    expect(dayQualifiedExcerptSpans("Monday through Saturday 9am-5pm", "9am-5pm", "weekday").map((span) => span.start)).toEqual([
       24
     ]);
-    expect(dayQualifiedExcerptOffsets("Weekends 9am-5pm", "9am-5pm", "saturday")).toEqual([9]);
-    expect(dayQualifiedExcerptOffsets("Weekends 9am-5pm", "9am-5pm", "weekend")).toEqual([9]);
-    expect(dayQualifiedExcerptOffsets("Weekdays 9am-5pm", "9am-5pm", "monday")).toEqual([9]);
+    expect(dayQualifiedExcerptSpans("Weekends 9am-5pm", "9am-5pm", "saturday").map((span) => span.start)).toEqual([9]);
+    expect(dayQualifiedExcerptSpans("Weekends 9am-5pm", "9am-5pm", "weekend").map((span) => span.start)).toEqual([9]);
+    expect(dayQualifiedExcerptSpans("Weekdays 9am-5pm", "9am-5pm", "monday").map((span) => span.start)).toEqual([9]);
     // A bound set that is only part of the target still hides: a
     // Saturday occurrence states Saturday hours inside a weekend
     // dispute, so it is not left quotable.
-    expect(dayQualifiedExcerptOffsets("Weekends 9am-5pm. Saturday 9am-5pm.", "9am-5pm", "weekend")).toEqual([
+    expect(dayQualifiedExcerptSpans("Weekends 9am-5pm. Saturday 9am-5pm.", "9am-5pm", "weekend").map((span) => span.start)).toEqual([
       9, 27
     ]);
     // Only an occurrence bound to days that never touch the target
     // stays quotable: a Saturday occurrence is not disputed for
     // weekday, and a weekday occurrence is not disputed for
     // Saturday.
-    expect(dayQualifiedExcerptOffsets("Saturday 9am-5pm", "9am-5pm", "weekday")).toEqual([]);
-    expect(dayQualifiedExcerptOffsets("Mon-Fri 9am-5pm, Sat 9am-5pm", "9am-5pm", "saturday")).toEqual([
+    expect(dayQualifiedExcerptSpans("Saturday 9am-5pm", "9am-5pm", "weekday").map((span) => span.start)).toEqual([]);
+    expect(dayQualifiedExcerptSpans("Mon-Fri 9am-5pm, Sat 9am-5pm", "9am-5pm", "saturday").map((span) => span.start)).toEqual([
       21
     ]);
-    expect(dayQualifiedExcerptOffsets("Mon-Fri 9am-5pm, Sat 9am-5pm", "9am-5pm", "weekday")).toEqual([
+    expect(dayQualifiedExcerptSpans("Mon-Fri 9am-5pm, Sat 9am-5pm", "9am-5pm", "weekday").map((span) => span.start)).toEqual([
       8
     ]);
   });

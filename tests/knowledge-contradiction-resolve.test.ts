@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
 import { detectConflicts, spanHash } from "@/lib/knowledge-contradictions/detect";
 import {
-  dayQualifiedExcerptOffsets,
+  dayQualifiedExcerptSpans,
   daySegmentOccurrenceKinds,
   extractFacts,
   plainHoursOccurrences
@@ -5981,7 +5981,7 @@ describe("knowledge-contradiction resolve", () => {
         // the key. Bare hours names no day, so there is no qualifier
         // to redact for.
         if (qualifier !== null) {
-          const offsets = dayQualifiedExcerptOffsets(sentence, excerpt, qualifier);
+          const offsets = dayQualifiedExcerptSpans(sentence, excerpt, qualifier).map((span) => span.start);
           for (const found of plainHoursOccurrences(sentence, excerpt)) {
             if ([...found.days].some((day) => targetDays.has(day))) {
               expect(offsets, `${sentence} / ${key} offset ${found.index}`).toContain(found.index);

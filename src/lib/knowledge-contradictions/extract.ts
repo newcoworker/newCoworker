@@ -1700,25 +1700,6 @@ export function dayQualifiedExcerptSpans(
 }
 
 /**
- * The offsets, in `text`, of the occurrences of `excerpt` that are
- * disputed for `dayQualifier`: the bound days overlap the target
- * set, or the occurrence binds to no day at all (fail safe: the
- * hours could be that day's). Redaction hides on overlap, so a
- * disputed weekday value in a Mon-Sat sentence is redacted even
- * though the rewrite keeps the equal-set rule and cannot rewrite
- * it for one day alone. An occurrence in a segment stating the
- * hours for a different day only is not disputed for this day, so
- * it stays quotable.
- */
-export function dayQualifiedExcerptOffsets(
-  text: string,
-  excerpt: string,
-  dayQualifier: string
-): number[] {
-  return dayQualifiedExcerptSpans(text, excerpt, dayQualifier).map((span) => span.start);
-}
-
-/**
  * Every distinct spelling in `text` of the money value with this
  * exact form: "$100/week" and "$100 per week" are the same value
  * written twice, and a rewrite must catch both. Only exact alternate
