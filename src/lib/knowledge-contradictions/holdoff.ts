@@ -19,8 +19,9 @@
  */
 
 import {
+  collapsedExcerptSpans,
+  dayQualifiedExcerptSpans,
   dayQualifierForConflict,
-  dayQualifiedExcerptOffsets,
   extractFacts,
   replaceExactMoneySpellings
 } from "./extract";
@@ -75,16 +76,37 @@ function contestedSentences(conflicts: KnowledgeConflictRow[]): Array<{
 /**
  * Replace only the occurrences of `excerpt` in `text` that state the
  * hours for `dayQualifier` with the unconfirmed marker, leaving an
- * identical hours string for another day quotable.
+ * identical hours string for another day quotable. The spans are the
+ * raw spellings: the stored excerpt is whitespace-collapsed, so a raw
+ * occurrence can be longer than it (extra spaces, line breaks) and
+ * the splice runs to the span end, not the excerpt length.
  */
 function redactDayQualifiedExcerpt(text: string, excerpt: string, dayQualifier: string): string {
-  const offsets = dayQualifiedExcerptOffsets(text, excerpt, dayQualifier);
-  if (offsets.length === 0) return text;
+  const spans = dayQualifiedExcerptSpans(text, excerpt, dayQualifier);
+  if (spans.length === 0) return text;
   let redacted = "";
   let cursor = 0;
-  for (const offset of offsets) {
-    redacted += text.slice(cursor, offset) + UNCONFIRMED_MARKER;
-    cursor = offset + excerpt.length;
+  for (const span of spans) {
+    redacted += text.slice(cursor, span.start) + UNCONFIRMED_MARKER;
+    cursor = span.end;
+  }
+  return redacted + text.slice(cursor);
+}
+
+/**
+ * Replace every raw spelling of the collapsed `excerpt` with the
+ * unconfirmed marker: the stored excerpt is whitespace-collapsed,
+ * so the raw source can hold it with extra spaces or a line break
+ * inside it, and an exact split misses those spellings.
+ */
+function redactCollapsedExcerpt(text: string, excerpt: string): string {
+  const spans = collapsedExcerptSpans(text, excerpt);
+  if (spans.length === 0) return text;
+  let redacted = "";
+  let cursor = 0;
+  for (const span of spans) {
+    redacted += text.slice(cursor, span.start) + UNCONFIRMED_MARKER;
+    cursor = span.end;
   }
   return redacted + text.slice(cursor);
 }
@@ -126,7 +148,7 @@ export function redactContestedValues(text: string, conflicts: KnowledgeConflict
     } else if (dayQualifier) {
       redacted = redactDayQualifiedExcerpt(redacted, sentence, dayQualifier);
     } else {
-      redacted = redacted.split(sentence).join(UNCONFIRMED_MARKER);
+      redacted = redactCollapsedExcerpt(redacted, sentence);
     }
   }
   return redacted;

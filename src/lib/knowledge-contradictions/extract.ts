@@ -1637,6 +1637,68 @@ export function plainHoursOccurrences(
   return found;
 }
 
+/** Escape a literal for a RegExp: excerpts carry $, /, ., and other regex syntax. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The raw spans in `text` that state the collapsed `excerpt`: the
+ * excerpt's tokens in order, with any whitespace run (spaces, tabs,
+ * line breaks) where the stored excerpt has a single space.
+ * extractFacts stores excerpts after trim and collapsing every
+ * whitespace run to a single space, so the raw source can hold the
+ * same value with extra spaces or a line break inside it ("9  AM",
+ * "480\n555-0199") and an exact indexOf still misses it. A span
+ * runs from the first token's start to the last token's end, so the
+ * caller replaces the raw spelling, not the stored one.
+ */
+export function collapsedExcerptSpans(
+  text: string,
+  excerpt: string
+): Array<{ start: number; end: number }> {
+  const tokens = excerpt.split(" ").filter((token) => token.length > 0);
+  if (tokens.length === 0) return [];
+  const pattern = new RegExp(tokens.map(escapeRegExp).join("\\s+"), "g");
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(pattern)) {
+    /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
+    const start = match.index ?? 0;
+    spans.push({ start, end: start + match[0].length });
+  }
+  return spans;
+}
+
+/**
+ * The raw spans, in `text`, of the occurrences of `excerpt` that are
+ * disputed for `dayQualifier`: the bound days overlap the target
+ * set, or the occurrence binds to no day at all (fail safe: the
+ * hours could be that day's). Redaction hides on overlap, so a
+ * disputed weekday value in a Mon-Sat sentence is redacted even
+ * though the rewrite keeps the equal-set rule and cannot rewrite
+ * it for one day alone. An occurrence in a segment stating the
+ * hours for a different day only is not disputed for this day, so
+ * it stays quotable. The spans are the raw spellings: the stored
+ * excerpt is collapsed, so a raw occurrence can be longer than it
+ * (extra spaces, line breaks) and the caller must splice to the
+ * span end, not the excerpt length.
+ */
+export function dayQualifiedExcerptSpans(
+  text: string,
+  excerpt: string,
+  dayQualifier: string
+): Array<{ start: number; end: number }> {
+  const target = daySetForQualifier(dayQualifier);
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const span of collapsedExcerptSpans(text, excerpt)) {
+    const { days } = bindRangeDays(text, span.start, span.end);
+    if (days.size === 0 || [...days].some((day) => target.has(day))) {
+      spans.push(span);
+    }
+  }
+  return spans;
+}
+
 /**
  * The offsets, in `text`, of the occurrences of `excerpt` that are
  * disputed for `dayQualifier`: the bound days overlap the target
@@ -1653,19 +1715,7 @@ export function dayQualifiedExcerptOffsets(
   excerpt: string,
   dayQualifier: string
 ): number[] {
-  const target = daySetForQualifier(dayQualifier);
-  const offsets: number[] = [];
-  let from = 0;
-  while (true) {
-    const index = text.indexOf(excerpt, from);
-    if (index === -1) break;
-    const { days } = bindRangeDays(text, index, index + excerpt.length);
-    if (days.size === 0 || [...days].some((day) => target.has(day))) {
-      offsets.push(index);
-    }
-    from = index + excerpt.length;
-  }
-  return offsets;
+  return dayQualifiedExcerptSpans(text, excerpt, dayQualifier).map((span) => span.start);
 }
 
 /**
