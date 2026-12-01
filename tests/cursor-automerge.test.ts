@@ -29,6 +29,8 @@ const MERGE_POLICY = join(__dirname, "..", ".cursor/rules/pr-merge-policy.mdc");
 
 const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MERGE_SHA = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
+// A main tip one commit past the merge commit: main is ahead of it.
+const NEW_TIP = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";
 const AUTHOR_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com";
 const REPO = "owner/repo";
 
@@ -242,21 +244,29 @@ fi
 
 if [[ "\$endpoint" == *"/actions/runs"* ]]; then
   # List workflow runs (e.g. ?head_sha=...): the post-merge CI check polls
-  # this until a CI run for the merge commit appears.
+  # this until a CI run for the dispatch SHA appears. Filter by the
+  # head_sha in the query, the way the real API does, so a run for a
+  # different SHA does not satisfy the wait.
   if [ -f "$STUB_DIR/actions-runs.json" ]; then
-    apply_jq "\$(cat "$STUB_DIR/actions-runs.json")"
+    raw="\$(cat "$STUB_DIR/actions-runs.json")"
+    head_sha=\$(printf '%s' "\$endpoint" | sed -n 's/.*head_sha=\\([^&]*\\).*/\\1/p')
+    if [ -n "\$head_sha" ]; then
+      raw=\$(printf '%s' "\$raw" | jq -c --arg sha "\$head_sha" '{total_count: ([.workflow_runs[]? | select(.head_sha == \$sha)] | length), workflow_runs: [.workflow_runs[]? | select(.head_sha == \$sha)]}')
+    fi
+    apply_jq "\$raw"
   else
     apply_jq '{"total_count":0,"workflow_runs":[]}'
   fi
   exit 0
 fi
 
-if [[ "\$endpoint" == *"/branches/"* ]]; then
-  # Default-branch read for the post-merge main-SHA wait.
-  if [ -f "$STUB_DIR/branch.json" ]; then
-    apply_jq "\$(cat "$STUB_DIR/branch.json")"
+if [[ "\$endpoint" == *"/compare/"* ]]; then
+  # Default-branch compare for the post-merge main-SHA wait: status is
+  # identical, ahead, behind, or diverged; head_commit.sha is the main tip.
+  if [ -f "$STUB_DIR/compare.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/compare.json")"
   else
-    apply_jq '{"name":"main","commit":{"sha":""}}'
+    apply_jq '{"status":"identical","ahead_by":0,"behind_by":0,"head_commit":{"sha":""}}'
   fi
   exit 0
 fi
@@ -1299,13 +1309,27 @@ describe("cursor-automerge.sh", () => {
     expect(codeqlDispatches(res.workflows)).toHaveLength(0);
   });
 
+  // #2367 lupe follow-up (main-sha-exact-match-wait): main may move past
+  // the merge commit before the post-merge wait finishes, when another
+  // PR merges first. The wait must accept main at or ahead of the merge
+  // commit, and the CI-run lookup must use the SHA main had at dispatch
+  // time (the tip the wait just confirmed), not only the merge commit.
+  function seedCompare(sb: Sandbox, value: { status: string; headSha: string }) {
+    writeJson(sb, "compare.json", {
+      status: value.status,
+      ahead_by: value.status === "ahead" ? 1 : 0,
+      behind_by: value.status === "behind" ? 1 : 0,
+      head_commit: { sha: value.headSha }
+    });
+  }
+
   // After a successful merge, CI on main is dispatched only once the
   // default branch is at the merge commit, and the job fails if no CI
   // run appears for that SHA, so a missed production deploy is visible.
   it("waits for main to reach the merge commit and verifies a CI run for it before finishing", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 117, { mergeCommit: { oid: MERGE_SHA } });
-    writeJson(sb, "branch.json", { name: "main", commit: { sha: MERGE_SHA } });
+    seedCompare(sb, { status: "identical", headSha: MERGE_SHA });
     writeJson(sb, "actions-runs.json", {
       total_count: 1,
       workflow_runs: [{ id: 1, name: "CI", head_sha: MERGE_SHA, status: "completed", conclusion: "success" }]
@@ -1313,17 +1337,18 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0", CI_RUN_WAIT_SECONDS: "0" });
     expect(res.status).toBe(0);
     expect(res.merges).toMatch(/pr merge 117 /);
-    expect(res.log).toMatch(/branches\/main/);
-    expect(res.log).toMatch(/actions\/runs\?head_sha=/);
+    expect(res.log).toMatch(/compare\//);
+    expect(res.log).toMatch(/actions\/runs\?head_sha=mmmm/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
   it("fails the job when main never reaches the merge commit", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 118, { mergeCommit: { oid: MERGE_SHA } });
-    writeJson(sb, "branch.json", { name: "main", commit: { sha: "dddddddddddddddddddddddddddddddddddddddd" } });
+    seedCompare(sb, { status: "behind", headSha: "dddddddddddddddddddddddddddddddddddddddd" });
     const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0" });
     expect(res.status).toBe(1);
+    expect(res.merges).toMatch(/pr merge 118 /);
     expect(res.out).toMatch(/not at the merge commit/);
     expect(res.workflows).not.toMatch(/workflow run CI /);
   });
@@ -1331,11 +1356,47 @@ describe("cursor-automerge.sh", () => {
   it("fails the job when no CI run appears for the merge commit", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 119, { mergeCommit: { oid: MERGE_SHA } });
-    writeJson(sb, "branch.json", { name: "main", commit: { sha: MERGE_SHA } });
+    seedCompare(sb, { status: "identical", headSha: MERGE_SHA });
     writeJson(sb, "actions-runs.json", { total_count: 0, workflow_runs: [] });
     const res = run(sb, { CI_RUN_WAIT_SECONDS: "0" });
     expect(res.status).toBe(1);
     expect(res.out).toMatch(/No CI run appeared/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("dispatches CI when main is ahead of the merge commit and a CI run for the current main SHA exists", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 120, { mergeCommit: { oid: MERGE_SHA } });
+    seedCompare(sb, { status: "ahead", headSha: NEW_TIP });
+    writeJson(sb, "actions-runs.json", {
+      total_count: 1,
+      workflow_runs: [{ id: 1, name: "CI", head_sha: NEW_TIP, status: "completed", conclusion: "success" }]
+    });
+    const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0", CI_RUN_WAIT_SECONDS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.merges).toMatch(/pr merge 120 /);
+    expect(res.out).not.toMatch(/not at the merge commit/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+    // The CI-run lookup must use the dispatch SHA (the main tip), not
+    // the merge commit: a run for the merge SHA alone would not satisfy
+    // it once main has moved on.
+    expect(res.log).toMatch(/actions\/runs\?head_sha=nnnn/);
+    expect(res.log).not.toMatch(/actions\/runs\?head_sha=mmmm/);
+  });
+
+  it("fails the job when main is ahead but no CI run appears for the dispatch SHA, even when one exists for the merge commit", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 121, { mergeCommit: { oid: MERGE_SHA } });
+    seedCompare(sb, { status: "ahead", headSha: NEW_TIP });
+    writeJson(sb, "actions-runs.json", {
+      total_count: 1,
+      workflow_runs: [{ id: 1, name: "CI", head_sha: MERGE_SHA, status: "completed", conclusion: "success" }]
+    });
+    const res = run(sb, { MAIN_SHA_WAIT_SECONDS: "0", CI_RUN_WAIT_SECONDS: "0" });
+    expect(res.status).toBe(1);
+    expect(res.merges).toMatch(/pr merge 121 /);
+    expect(res.out).toMatch(/No CI run appeared/);
+    expect(res.out).toMatch(/nnnn/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
