@@ -316,14 +316,45 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     );
     expect(src).not.toContain("telnyxSendPlainSms");
     expect(src).toContain('source: "voice_owner_summary"');
-    // The alert source is now the default of a parameterized sender: the
-    // voicemail correction reuses the same send site with its own tag.
-    expect(src).toContain('params.source ?? "voice_transfer_alert"');
-    expect(src).toContain('source: "voice_transfer_correction"');
+    expect(src).toContain('source: "voice_transfer_alert"');
     expect(src).toContain('source: "voice_missed_live"');
     expect(src.match(/reloadAppUrl: SMS_RELOAD_APP_URL/g)).toHaveLength(3);
     expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(3);
     expect(src).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET");
     expect(src).not.toContain("INTERNAL_CRON_SECRET");
+  });
+
+  it("every bridge SMS source is allowed by the sms_outbound_log check constraint", () => {
+    // The constraint lives in the latest migration that defines it
+    // (20261003044047 as of this PR). If a later migration widens the
+    // constraint, point this test at that migration instead. recordBridgeOutboundSms
+    // is best-effort, so a source outside this list sends the text but
+    // silently never lands in the dashboard Texts thread.
+    const migration = readFileSync(
+      join(
+        __dirname,
+        "../supabase/migrations/20261003044047_sms_outbound_voice_and_autotext_sources.sql"
+      ),
+      "utf8"
+    );
+    const checkStart = migration.indexOf("check (source in (");
+    const check = migration.slice(checkStart, migration.indexOf("));", checkStart));
+    const allowed = [...check.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+    expect(allowed).toHaveLength(15);
+    // Every source string the bridge sends with (index.ts send sites).
+    const src = readFileSync(join(__dirname, "../vps/voice-bridge/src/index.ts"), "utf8");
+    const used = [...src.matchAll(/source: "([a-z_]+)"/g)].map((m) => m[1]);
+    expect(used.length).toBeGreaterThan(0);
+    for (const s of new Set(used)) expect(allowed).toContain(s);
+    // And the union type in telnyx-call-actions.ts lists only allowed sources.
+    const actions = readFileSync(
+      join(__dirname, "../vps/voice-bridge/src/telnyx-call-actions.ts"),
+      "utf8"
+    );
+    const unionStart = actions.indexOf("export type BridgeOperationalSmsSource");
+    const union = actions.slice(unionStart, actions.indexOf(";", unionStart));
+    const members = [...union.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+    expect(members.length).toBeGreaterThan(0);
+    for (const s of members) expect(allowed).toContain(s);
   });
 });

@@ -168,6 +168,25 @@ describe("assessALegLiveState", () => {
     expect(assessALegLiveState({}).machineUnwithdrawn).toBe(false);
   });
 
+  it("a beep stamp is voicemail proof: a script-less voicemail has only the beep", () => {
+    // Sibling PR #2368 stamps greeting_beep_detected_at at call end on a
+    // Telnyx greeting.ended beep_detected. A voicemail with no script has
+    // no claim, no speak start, and no spoken stamp: only the beep.
+    expect(
+      assessALegLiveState({ greeting_beep_detected_at: "2026-11-30T15:31:01Z" }).voicemailProven
+    ).toBe(true);
+    expect(assessALegLiveState({ greeting_beep_detected_at: "" }).voicemailProven).toBe(false);
+  });
+
+  it("the first pause is not the beep: greeting_prompt_ended_at alone proves nothing", () => {
+    const state = assessALegLiveState({
+      machine_detected: true,
+      greeting_prompt_ended_at: "2026-11-30T15:31:01Z"
+    });
+    expect(state.voicemailProven).toBe(false);
+    expect(state.machineUnwithdrawn).toBe(true);
+  });
+
   it("live means screening or a cleared machine stamp, never an absent verdict", () => {
     expect(assessALegLiveState({ ios_screening: true }).live).toBe(true);
     expect(assessALegLiveState({ machine_detected: false }).live).toBe(true);
@@ -197,6 +216,20 @@ describe("readALegTransferGate", () => {
     expect(
       await readALegTransferGate(gateSession([{ machine_detected: false }]), A_LEG)
     ).toBe("proceed");
+  });
+
+  it("refuses a beep-only voicemail: machine stamp plus greeting_beep_detected_at", async () => {
+    const supa = gateSession([
+      { machine_detected: true, greeting_beep_detected_at: "2026-11-30T15:31:01Z" }
+    ]);
+    expect(await readALegTransferGate(supa, A_LEG)).toBe("voicemail");
+  });
+
+  it("a first pause is not a beep: machine stamp plus greeting_prompt_ended_at stays machine", async () => {
+    const supa = gateSession([
+      { machine_detected: true, greeting_prompt_ended_at: "2026-11-30T15:31:01Z" }
+    ]);
+    expect(await readALegTransferGate(supa, A_LEG)).toBe("machine");
   });
 
   it("fails open on no verdict and on a read failure, so a late stamp never blocks a live lead", async () => {
@@ -311,6 +344,52 @@ describe("case 4: a proven voicemail refuses before any dial or text", () => {
     expect(calls.dial).toEqual([]);
     expect(calls.preSms).toEqual([]);
     expect(calls.correctionSms).toEqual([]);
+  });
+});
+
+describe("case 4b: a beep-only voicemail refuses before any dial or text", () => {
+  it("machine stamp plus greeting_beep_detected_at: zero dials, zero SMS", async () => {
+    const { telnyx, calls } = gateDeps();
+    const supa = gateSession([
+      { machine_detected: true, greeting_beep_detected_at: "2026-11-30T15:31:01Z" }
+    ]);
+    const result = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: realGate
+    });
+    expect(result).toEqual({ ok: false, detail: "lead_not_live" });
+    expect(calls.dial).toEqual([]);
+    expect(calls.preSms).toEqual([]);
+    expect(calls.correctionSms).toEqual([]);
+  });
+});
+
+describe("case 5b: a beep landing mid-ladder aborts and corrects", () => {
+  it("Sam hung up once, Lee never dialed, one correction to Sam", async () => {
+    const { telnyx, calls } = gateDeps();
+    // Gate read: no verdict yet. Outcome poll: the lead's line is now proven
+    // a voicemail by the beep alone (script-less voicemail).
+    const beepCtx = {
+      machine_detected: true,
+      greeting_beep_detected_at: "2026-11-30T15:31:01Z"
+    };
+    const supa = gateSession([{}, beepCtx]);
+    const result = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: realGate
+    });
+    expect(result).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(calls.dial).toHaveLength(1);
+    expect(calls.preSms).toEqual([{ to: SAM, body: PRE_SMS_BODY }]);
+    expect(calls.hangup).toEqual(["b-leg-1"]);
+    expect(calls.bridge).toEqual([]);
+    expect(calls.correctionSms).toEqual([{ to: SAM, body: REACH_CORRECTION_SMS_BODY }]);
   });
 });
 
