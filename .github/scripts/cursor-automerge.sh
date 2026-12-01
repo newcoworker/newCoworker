@@ -330,22 +330,37 @@ merge_commit_sha() {
   printf '%s' "$sha"
 }
 
-# Wait until the default branch is at the merge commit, so the CI dispatch
-# below runs on the merged code and not on the pre-merge main. A zero
-# budget takes a single read. Fails when the budget elapses without the
-# branch reaching the merge commit.
+# Wait until the default branch contains the merge commit, so the CI
+# dispatch below runs on the merged code (or on a later main that
+# includes it) and not on the pre-merge main. Main is ready when the
+# merge commit equals the default branch HEAD, or is an ancestor of it:
+# another PR may merge first and move main past the merge commit, and
+# that must not fail the dispatch. The compare status decides: accept
+# identical or ahead, keep waiting on behind (main has not reached the
+# merge yet) or on a failed read. A zero budget takes a single read.
+# Fails when the budget elapses without the branch reaching the merge
+# commit. Records the main tip the wait just confirmed in DISPATCH_SHA,
+# so the CI-run lookup uses the SHA main had at dispatch time.
 wait_for_main_sha() {
   local merge_sha="$1"
   local budget="${MAIN_SHA_WAIT_SECONDS:-60}"
   local elapsed=0
-  local sha
+  local compare status tip
   while :; do
-    sha=$(gh api "repos/$REPO/branches/$DEFAULT_BRANCH" --jq '.commit.sha' 2>/dev/null || echo "")
-    if [ "$sha" = "$merge_sha" ]; then
+    compare=$(gh api "repos/$REPO/compare/$merge_sha...$DEFAULT_BRANCH" 2>/dev/null || echo "")
+    status=$(printf '%s' "$compare" | jq -r '.status // empty' 2>/dev/null || true)
+    if [ "$status" = "identical" ] || [ "$status" = "ahead" ]; then
+      tip=$(printf '%s' "$compare" | jq -r '.head_commit.sha // empty' 2>/dev/null || true)
+      if [ -n "$tip" ]; then
+        DISPATCH_SHA="$tip"
+      fi
+      if [ "$status" = "ahead" ]; then
+        echo "Main is ahead of the merge commit $merge_sha (main is at ${tip:-<unknown>}); the merge is an ancestor, proceeding."
+      fi
       return 0
     fi
     if [ "$elapsed" -ge "$budget" ]; then
-      echo "Main is not at the merge commit $merge_sha after ${budget}s (main is at ${sha:-<unknown>})."
+      echo "Main is not at the merge commit $merge_sha after ${budget}s (compare status ${status:-<unknown>})."
       return 1
     fi
     sleep 5
@@ -353,21 +368,22 @@ wait_for_main_sha() {
   done
 }
 
-# Wait until a CI run appears for the merge commit. A zero budget takes a
-# single read. Fails when the budget elapses with no CI run, so a missed
-# production deploy is visible instead of silent.
+# Wait until a CI run appears for the dispatch SHA (the main tip at
+# dispatch time). A zero budget takes a single read. Fails when the
+# budget elapses with no CI run, so a missed production deploy is
+# visible instead of silent.
 wait_for_ci_run() {
-  local merge_sha="$1"
+  local dispatch_sha="$1"
   local budget="${CI_RUN_WAIT_SECONDS:-60}"
   local elapsed=0
   local found
   while :; do
-    found=$(gh api "repos/$REPO/actions/runs?head_sha=$merge_sha&per_page=10" --jq '[.workflow_runs[]? | select(.name == "CI")] | length' 2>/dev/null || echo "0")
+    found=$(gh api "repos/$REPO/actions/runs?head_sha=$dispatch_sha&per_page=10" --jq '[.workflow_runs[]? | select(.name == "CI")] | length' 2>/dev/null || echo "0")
     if [ "${found:-0}" -gt 0 ] 2>/dev/null; then
       return 0
     fi
     if [ "$elapsed" -ge "$budget" ]; then
-      echo "No CI run appeared for $merge_sha after ${budget}s."
+      echo "No CI run appeared for $dispatch_sha after ${budget}s."
       return 1
     fi
     sleep 5
@@ -377,15 +393,17 @@ wait_for_ci_run() {
 
 # GITHUB_TOKEN squash-merges do not emit a push event, so CI on main never
 # starts on its own. workflow_dispatch is the documented exception. After
-# a successful merge, wait until the default branch is at the merge
-# commit, dispatch CI, and verify a CI run appears for that SHA. Fails the
-# job when the branch never reaches the merge commit or no CI run appears,
-# so a missed production deploy is visible. When the merge commit cannot
-# be read, the waits are skipped and CI is dispatched as before.
+# a successful merge, wait until the default branch contains the merge
+# commit, dispatch CI, and verify a CI run appears for the SHA main had
+# at dispatch time. Fails the job when the branch never reaches the merge
+# commit or no CI run appears, so a missed production deploy is visible.
+# When the merge commit cannot be read, the waits are skipped and CI is
+# dispatched as before.
 dispatch_main_ci() {
   local pr="$1"
-  local merge_sha
+  local merge_sha dispatch_sha
   merge_sha=$(merge_commit_sha "$pr")
+  DISPATCH_SHA=""
   if [ -n "$merge_sha" ]; then
     if ! wait_for_main_sha "$merge_sha"; then
       echo "CI dispatch on main failed: main never reached the merge commit $merge_sha for PR #$pr."
@@ -399,8 +417,12 @@ dispatch_main_ci() {
     return 1
   fi
   if [ -n "$merge_sha" ]; then
-    if ! wait_for_ci_run "$merge_sha"; then
-      echo "CI dispatch on main failed: no CI run appeared for $merge_sha."
+    # The dispatch ran on the main tip the wait just confirmed, which may
+    # be ahead of the merge commit when another PR merged first. Look for
+    # the CI run on that SHA, not only on the merge commit.
+    dispatch_sha="${DISPATCH_SHA:-$merge_sha}"
+    if ! wait_for_ci_run "$dispatch_sha"; then
+      echo "CI dispatch on main failed: no CI run appeared for $dispatch_sha."
       return 1
     fi
   fi
@@ -411,6 +433,11 @@ dispatch_main_ci() {
 # finds the PR already merged must not dispatch CodeQL again: at most one
 # dispatch per merge.
 MERGE_DONE_BY_US=0
+
+# The main tip confirmed by wait_for_main_sha, set when the wait
+# succeeds. dispatch_main_ci uses it as the CI-run lookup SHA, so the
+# lookup follows the SHA main had at dispatch time.
+DISPATCH_SHA=""
 
 # Same gap as CI: a GITHUB_TOKEN merge emits no push event, so CodeQL on
 # main never starts after a bot merge and fixed alerts stay open until the
