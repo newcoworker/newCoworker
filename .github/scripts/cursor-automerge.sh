@@ -339,8 +339,10 @@ merge_commit_sha() {
 # identical or ahead, keep waiting on behind (main has not reached the
 # merge yet) or on a failed read. A zero budget takes a single read.
 # Fails when the budget elapses without the branch reaching the merge
-# commit. Records the main tip the wait just confirmed in DISPATCH_SHA,
-# so the CI-run lookup uses the SHA main had at dispatch time.
+# commit. Records the main tip the wait just confirmed in DISPATCH_SHA
+# by reading the branches endpoint once the status is accepted, so the
+# CI-run lookup uses the SHA main had at dispatch time. The compare
+# response has no head_commit field, so the tip never comes from there.
 wait_for_main_sha() {
   local merge_sha="$1"
   local budget="${MAIN_SHA_WAIT_SECONDS:-60}"
@@ -350,7 +352,14 @@ wait_for_main_sha() {
     compare=$(gh api "repos/$REPO/compare/$merge_sha...$DEFAULT_BRANCH" 2>/dev/null || echo "")
     status=$(printf '%s' "$compare" | jq -r '.status // empty' 2>/dev/null || true)
     if [ "$status" = "identical" ] || [ "$status" = "ahead" ]; then
-      tip=$(printf '%s' "$compare" | jq -r '.head_commit.sha // empty' 2>/dev/null || true)
+      # The compare response carries no head_commit: the real API
+      # returns status, ahead_by, behind_by, base_commit,
+      # merge_base_commit, commits, and files. Read the main tip from
+      # the branches endpoint once the status is accepted. Do not use
+      # .commits[-1].sha: that list is paginated, capped at 250, and
+      # empty when the status is identical. An empty read leaves
+      # DISPATCH_SHA unset and dispatch_main_ci falls back to merge_sha.
+      tip=$(gh api "repos/$REPO/branches/$DEFAULT_BRANCH" --jq '.commit.sha' 2>/dev/null || echo "")
       if [ -n "$tip" ]; then
         DISPATCH_SHA="$tip"
       fi
