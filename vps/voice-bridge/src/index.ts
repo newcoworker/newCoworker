@@ -28,8 +28,7 @@ import {
   deliverBridgeOperationalSms,
   telnyxHangupCall,
   telnyxSendDtmf,
-  telnyxStreamingStop,
-  type BridgeOperationalSmsSource
+  telnyxStreamingStop
 } from "./telnyx-call-actions.js";
 import { speakVoicemailDeterministic as speakVoicemailOnBridge } from "./voicemail-speak.js";
 import {
@@ -1121,8 +1120,6 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
-  /** SMS source tag; the voicemail correction uses "voice_transfer_correction". */
-  source?: BridgeOperationalSmsSource;
 }): Promise<void> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
@@ -1139,7 +1136,7 @@ async function sendTransferPreAlertSms(params: {
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
       text: body,
-      source: params.source ?? "voice_transfer_alert",
+      source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
       reloadAppUrl: SMS_RELOAD_APP_URL,
@@ -2199,7 +2196,9 @@ async function bootGeminiCall(args: {
             },
             // The correction for a pre-SMS that went out and whose ladder
             // then ended with the lead's line proven a voicemail. Same
-            // sender as the alert, tagged as a correction.
+            // sender and source as the alert (voice_transfer_alert: the
+            // correction needs no new source value, and the body already
+            // says it is a correction).
             sendCorrectionSms: async (toE164, body) => {
               await sendTransferPreAlertSms({
                 supabase,
@@ -2207,8 +2206,7 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId,
-                source: "voice_transfer_correction"
+                callControlId
               });
             }
           },

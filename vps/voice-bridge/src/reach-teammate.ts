@@ -132,11 +132,14 @@ export type ReachTelnyxDeps = {
  * What the A leg's session context says about whether a live person is on
  * the line. Mirrors the edge's own predicates (voice_amd_resolution.ts
  * already_resolved, voice_outbound.ts machineOrVoicemail): a voicemail is
- * proven by the claim, the speak start, or the spoken stamp. There is no
- * separate "beep" key to read: a beep lands as machine_detected (the edge
- * stamps it on Telnyx beep_detected) and, when the platform speaks the
- * message, as voicemail_speak_started_at, so both halves of a beep are
- * already covered by these two checks.
+ * proven by the claim, the speak start, or the spoken stamp. A script-less
+ * voicemail has none of those, only the beep: sibling PR #2368 stamps
+ * greeting_beep_detected_at at call end on a Telnyx greeting.ended
+ * beep_detected, and a non-empty one is proof too. greeting_prompt_ended_at
+ * is NOT proof: it is the first pause, not the beep. A beep also lands as
+ * machine_detected (the edge stamps it on Telnyx beep_detected) and, when
+ * the platform speaks the message, as voicemail_speak_started_at, so the
+ * machine half of a beep is covered by the machine check as well.
  *
  * A "human" verdict needs no new stamp: call-end's clearProvisionalMachine
  * writes machine_detected: false (and ios_screening: true on the screening
@@ -156,7 +159,8 @@ export function assessALegLiveState(ctx: Record<string, unknown> | null): ALegLi
   const voicemailProven =
     c.voicemail_claimed === true ||
     typeof c.voicemail_speak_started_at === "string" ||
-    c.voicemail_spoken === true;
+    c.voicemail_spoken === true ||
+    (typeof c.greeting_beep_detected_at === "string" && c.greeting_beep_detected_at !== "");
   const live = c.ios_screening === true || c.machine_detected === false;
   const machineUnwithdrawn = c.machine_detected === true && !live;
   return { voicemailProven, machineUnwithdrawn, live };
