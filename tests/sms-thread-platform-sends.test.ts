@@ -316,7 +316,10 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     );
     expect(src).not.toContain("telnyxSendPlainSms");
     expect(src).toContain('source: "voice_owner_summary"');
-    expect(src).toContain('source: "voice_transfer_alert"');
+    // The alert source is now the default of a parameterized sender: the
+    // voicemail correction reuses the same send site with its own tag.
+    expect(src).toContain('params.source ?? "voice_transfer_alert"');
+    expect(src).toContain('source: "voice_transfer_correction"');
     expect(src).toContain('source: "voice_missed_live"');
     expect(src.match(/reloadAppUrl: SMS_RELOAD_APP_URL/g)).toHaveLength(3);
     expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(3);

@@ -45,6 +45,28 @@ export const DEFAULT_REACH_RING_SECONDS = 20;
 export const MIN_REACH_RING_SECONDS = 5;
 export const MAX_REACH_RING_SECONDS = 45;
 
+/**
+ * The one-line correction sent to a teammate who got a pre-SMS and whose
+ * ladder then ended with the lead's line proven a voicemail. Once per
+ * teammate per call (dedupe key: call id + attempt).
+ */
+export const REACH_CORRECTION_SMS_BODY =
+  "Never mind, the lead's line went to voicemail. No need to pick up.";
+
+/**
+ * Tool detail when the A leg is not confirmed live at the gate: keep
+ * identifying, wait for a person, retry when one answers.
+ */
+export const LEAD_NOT_LIVE_DETAIL =
+  "the lead's line is not confirmed live right now; keep identifying yourself and wait for a person to answer. Do not transfer yet; you may retry this tool when a person answers";
+
+/**
+ * Tool detail when the lead's line went to voicemail mid-ladder: the team
+ * was told not to pick up, so the model closes out instead of retrying.
+ */
+export const LEAD_VOICEMAIL_DETAIL =
+  "the lead's line went to voicemail; the team was told not to pick up. Do not call this tool again on this call; close out honestly";
+
 export function clampReachRingSeconds(value: unknown): number {
   const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : NaN;
   if (!Number.isFinite(n)) return DEFAULT_REACH_RING_SECONDS;
@@ -98,7 +120,86 @@ export type ReachTelnyxDeps = {
   hangup: (callControlId: string) => Promise<{ ok: boolean; status: number; body?: string }>;
   /** Best-effort pre-alert SMS; a failure must never block the dial. */
   sendPreSms?: (toE164: string, body: string) => Promise<void>;
+  /**
+   * Best-effort correction SMS, sent when a pre-SMS went out and the ladder
+   * then ended with the lead's line proven a voicemail. Same best-effort
+   * contract as sendPreSms; a failure must never block the abort.
+   */
+  sendCorrectionSms?: (toE164: string, body: string) => Promise<void>;
 };
+
+/**
+ * What the A leg's session context says about whether a live person is on
+ * the line. Mirrors the edge's own predicates (voice_amd_resolution.ts
+ * already_resolved, voice_outbound.ts machineOrVoicemail): a voicemail is
+ * proven by the claim, the speak start, or the spoken stamp. There is no
+ * separate "beep" key to read: a beep lands as machine_detected (the edge
+ * stamps it on Telnyx beep_detected) and, when the platform speaks the
+ * message, as voicemail_speak_started_at, so both halves of a beep are
+ * already covered by these two checks.
+ *
+ * A "human" verdict needs no new stamp: call-end's clearProvisionalMachine
+ * writes machine_detected: false (and ios_screening: true on the screening
+ * path), so a cleared stamp IS the later human verdict.
+ */
+export type ALegLiveState = {
+  /** A voicemail is proven on the A leg (claim, speak started, spoken). */
+  voicemailProven: boolean;
+  /** machine_detected is true and nothing withdrew it (no screening, not cleared). */
+  machineUnwithdrawn: boolean;
+  /** A person is confirmed (screening, or the machine stamp was cleared). */
+  live: boolean;
+};
+
+export function assessALegLiveState(ctx: Record<string, unknown> | null): ALegLiveState {
+  const c = ctx ?? {};
+  const voicemailProven =
+    c.voicemail_claimed === true ||
+    typeof c.voicemail_speak_started_at === "string" ||
+    c.voicemail_spoken === true;
+  const live = c.ios_screening === true || c.machine_detected === false;
+  const machineUnwithdrawn = c.machine_detected === true && !live;
+  return { voicemailProven, machineUnwithdrawn, live };
+}
+
+/** The A leg's session context, or null when the read fails or is empty. */
+export async function readALegSessionContext(
+  supabase: SupabaseClient,
+  aLegCallControlId: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const { data, error } = await supabase
+      .from("voice_handoff_sessions")
+      .select("context")
+      .eq("call_control_id", aLegCallControlId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const ctx = (data as { context?: unknown }).context;
+    return ctx && typeof ctx === "object" ? (ctx as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export type ALegTransferGate = "proceed" | "voicemail" | "machine";
+
+/**
+ * The transfer gate: read the A leg's session context once and decide
+ * whether a dial or a pre-SMS may go out. Fails OPEN on a missing verdict
+ * or a failed read: no stamp means the AMD verdict has not landed yet, and
+ * refusing would block legitimate transfers on a late verdict. The abort
+ * poll inside the ladder is the backstop when voicemail proof lands after
+ * the gate passes.
+ */
+export async function readALegTransferGate(
+  supabase: SupabaseClient,
+  aLegCallControlId: string
+): Promise<ALegTransferGate> {
+  const state = assessALegLiveState(await readALegSessionContext(supabase, aLegCallControlId));
+  if (state.voicemailProven) return "voicemail";
+  if (state.machineUnwithdrawn) return "machine";
+  return "proceed";
+}
 
 export type ReachLadderResult =
   | { ok: true; connectedName: string; bLeg: string }
@@ -117,9 +218,70 @@ export type ReachLadderResult =
        *     while this ladder was still ringing. Stop dialing; there is
        *     nobody left to bridge to (Amy Laidlaw, 2026-09-06: 13 team
        *     dials after the seller hung up).
+       *   - "lead_voicemail": the A leg was proven a voicemail while the
+       *     ladder ran (claim, speak start, or spoken stamp). The ringing
+       *     B leg was hung up, nobody else was dialed, and every teammate
+       *     who got a pre-SMS got the correction. Do not retry this tool
+       *     on this call.
+       *   - "lead_not_live": the gate refused before the first dial: the
+       *     A leg is not confirmed live (unwithdrawn machine stamp or a
+       *     proven voicemail). Zero dials, zero SMS. The model may retry
+       *     when a person answers.
        */
-      detail: "nobody_answered" | "dials_refused" | "caller_gone";
+      detail: "nobody_answered" | "dials_refused" | "caller_gone" | "lead_voicemail" | "lead_not_live";
     };
+
+/**
+ * Tell every teammate who got a pre-SMS that the lead's line went to
+ * voicemail, so they stop picking up a phone that is ringing for a
+ * recording. Returns the e164s actually corrected.
+ *
+ * Once per teammate per call (dedupe key: call id + attempt). The
+ * in-memory set covers a redelivery inside this run; the persisted
+ * reach_voicemail_correction_sent stamp on the session context covers the
+ * next ladder on the same call (a model retry, a redelivered abort). Only
+ * teammates with a pre-SMS on record are corrected, and only before any
+ * bridge: once the ladder has returned with a bridged leg this never runs.
+ * Best-effort throughout: a failed correction or stamp must not block the
+ * abort itself.
+ */
+async function sendLeadVoicemailCorrections(
+  supabase: SupabaseClient,
+  telnyx: ReachTelnyxDeps,
+  aLegCallControlId: string,
+  preSmsSent: Array<{ attempt: number; e164: string }>,
+  correctionSent: Set<number>
+): Promise<string[]> {
+  if (preSmsSent.length === 0 || !telnyx.sendCorrectionSms) return [];
+  const ctx = await readALegSessionContext(supabase, aLegCallControlId);
+  const stamped = (ctx?.reach_voicemail_correction_sent ?? {}) as Record<string, unknown>;
+  const toCorrect = preSmsSent.filter(
+    (r) => !correctionSent.has(r.attempt) && stamped[String(r.attempt)] !== true
+  );
+  if (toCorrect.length === 0) return [];
+  const corrected: string[] = [];
+  const newly: Record<string, boolean> = {};
+  for (const r of toCorrect) {
+    try {
+      await telnyx.sendCorrectionSms(r.e164, REACH_CORRECTION_SMS_BODY);
+      correctionSent.add(r.attempt);
+      corrected.push(r.e164);
+      newly[String(r.attempt)] = true;
+    } catch {
+      // Best-effort: a failed correction must not block the abort.
+    }
+  }
+  if (Object.keys(newly).length === 0) return corrected;
+  try {
+    await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: aLegCallControlId,
+      p_patch: { reach_voicemail_correction_sent: { ...stamped, ...newly } }
+    });
+  } catch {
+    // Best-effort: the in-memory set still dedupes inside this run.
+  }
+  return corrected;
+}
 
 /**
  * Walk the ladder: for each target in order, dial a B leg tagged with the
@@ -169,6 +331,13 @@ export async function runReachLadder(
      * the team into an empty A leg.
      */
     signal?: AbortSignal;
+    /**
+     * The A-leg live gate, read once before the first dial. Production
+     * always passes it (index.ts wires readALegTransferGate); omitting it
+     * is test-only and means "proceed". A refusal returns lead_not_live
+     * with zero dials and zero SMS.
+     */
+    gate?: (supabase: SupabaseClient, aLegCallControlId: string) => Promise<ALegTransferGate>;
   }
 ): Promise<ReachLadderResult> {
   const { businessId, aLegCallControlId, config } = args;
@@ -176,6 +345,18 @@ export async function runReachLadder(
   const telemetry = args.telemetry ?? (() => undefined);
   const signal = args.signal;
   let anyDialSucceeded = false;
+  /** Teammates who got a pre-SMS this run, keyed by attempt, for the correction. */
+  const preSmsSent: Array<{ attempt: number; e164: string }> = [];
+  /** Attempts already corrected this run (the in-memory half of the dedupe). */
+  const correctionSent = new Set<number>();
+  if (args.gate) {
+    const gate = await args.gate(supabase, aLegCallControlId);
+    if (gate !== "proceed") {
+      log("reach: lead line not confirmed live, refusing transfer", { gate });
+      telemetry("voice_reach_gate_refused", { gate });
+      return { ok: false, detail: "lead_not_live" };
+    }
+  }
   for (let attempt = 0; attempt < config.targets.length; attempt += 1) {
     if (signal?.aborted) {
       return { ok: false, detail: "caller_gone" };
@@ -220,6 +401,7 @@ export async function runReachLadder(
     if (config.preSmsBody && telnyx.sendPreSms) {
       try {
         await telnyx.sendPreSms(target.e164, config.preSmsBody);
+        preSmsSent.push({ attempt, e164: target.e164 });
       } catch {
         // Best-effort by contract.
       }
@@ -236,6 +418,20 @@ export async function runReachLadder(
     if (outcome.status === "aborted") {
       await telnyx.hangup(expectedBLeg);
       return { ok: false, detail: "caller_gone" };
+    }
+    if (outcome.status === "lead_voicemail") {
+      // The lead's line is a recording: hang the ringing leg up, dial
+      // nobody else, and correct any pre-SMS that already went out.
+      await telnyx.hangup(expectedBLeg);
+      const corrected = await sendLeadVoicemailCorrections(
+        supabase,
+        telnyx,
+        aLegCallControlId,
+        preSmsSent,
+        correctionSent
+      );
+      telemetry("voice_reach_lead_voicemail", { attempt, corrected });
+      return { ok: false, detail: "lead_voicemail" };
     }
     if (outcome.status === "answered") {
       const bLeg = outcome.bLeg || expectedBLeg;
@@ -256,6 +452,20 @@ export async function runReachLadder(
       if (clearance === "aborted") {
         await telnyx.hangup(bLeg);
         return { ok: false, detail: "caller_gone" };
+      }
+      if (clearance === "lead_voicemail") {
+        // The lead's line proved a voicemail after the answer: hang the
+        // leg up instead of bridging it, and correct the pre-SMS.
+        await telnyx.hangup(bLeg);
+        const corrected = await sendLeadVoicemailCorrections(
+          supabase,
+          telnyx,
+          aLegCallControlId,
+          preSmsSent,
+          correctionSent
+        );
+        telemetry("voice_reach_lead_voicemail", { attempt, corrected });
+        return { ok: false, detail: "lead_voicemail" };
       }
       if (clearance === "machine") {
         log("reach: voicemail answered, next target", { attempt });
@@ -372,24 +582,15 @@ function reachAborted(signal?: AbortSignal): boolean {
 /**
  * The AMD verdict the webhook stamped for this attempt, or null while none
  * has landed. Attempt-checked like readReachOutcome, so a stale verdict from
- * a torn-down earlier leg can never gate the current one.
+ * a torn-down earlier leg can never gate the current one. Derived from an
+ * already-read session context so one poll iteration costs one read.
  */
-export async function readReachAmd(
-  supabase: SupabaseClient,
-  aLegCallControlId: string,
+export function readReachAmdFromContext(
+  ctx: Record<string, unknown> | null,
   attempt: number,
   expectedBLeg?: string
-): Promise<"human" | "machine" | null> {
-  const { data, error } = await supabase
-    .from("voice_handoff_sessions")
-    .select("context")
-    .eq("call_control_id", aLegCallControlId)
-    .maybeSingle();
-  if (error) return null;
-  const amd = (
-    (data as { context?: { reach_amd?: Record<string, unknown> } } | null)?.context?.reach_amd ??
-    null
-  ) as Record<string, unknown> | null;
+): "human" | "machine" | null {
+  const amd = (ctx?.reach_amd ?? null) as Record<string, unknown> | null;
   if (!amd) return null;
   if (typeof amd.attempt !== "number" || amd.attempt !== attempt) return null;
   const stampedBLeg = typeof amd.b_leg === "string" ? amd.b_leg : "";
@@ -400,11 +601,26 @@ export async function readReachAmd(
   return amd.verdict === "human" ? "human" : amd.verdict === "machine" ? "machine" : null;
 }
 
+export async function readReachAmd(
+  supabase: SupabaseClient,
+  aLegCallControlId: string,
+  attempt: number,
+  expectedBLeg?: string
+): Promise<"human" | "machine" | null> {
+  return readReachAmdFromContext(
+    await readALegSessionContext(supabase, aLegCallControlId),
+    attempt,
+    expectedBLeg
+  );
+}
+
 /**
  * Wait briefly for the AMD verdict on an ANSWERED leg. "human" and "timeout"
  * both mean bridge (fail open); "machine" means skip the rung silently. The
  * poll runs tighter than the ring poll (250ms vs 1s) because the whole budget
- * is a few seconds and a person is waiting on both sides of it.
+ * is a few seconds and a person is waiting on both sides of it. A voicemail
+ * proof landing here aborts instead of bridging: the lead's line is a
+ * recording, not a person, even though the B leg answered.
  */
 export async function awaitReachAmdClearance(
   supabase: SupabaseClient,
@@ -417,13 +633,15 @@ export async function awaitReachAmdClearance(
     expectedBLeg?: string;
     signal?: AbortSignal;
   } = {}
-): Promise<"human" | "machine" | "timeout" | "aborted"> {
+): Promise<"human" | "machine" | "timeout" | "aborted" | "lead_voicemail"> {
   const pollMs = opts.pollMs ?? 250;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const deadline = Date.now() + (opts.capMs ?? REACH_AMD_CLEAR_MS);
   for (;;) {
     if (reachAborted(opts.signal)) return "aborted";
-    const verdict = await readReachAmd(supabase, aLegCallControlId, attempt, opts.expectedBLeg);
+    const ctx = await readALegSessionContext(supabase, aLegCallControlId);
+    if (assessALegLiveState(ctx).voicemailProven) return "lead_voicemail";
+    const verdict = readReachAmdFromContext(ctx, attempt, opts.expectedBLeg);
     if (verdict) return verdict;
     if (Date.now() >= deadline) return "timeout";
     await sleep(pollMs);
@@ -433,23 +651,15 @@ export async function awaitReachAmdClearance(
 /**
  * What the webhook stamped for this attempt, or null when nothing landed
  * yet. The stamp carries the attempt number so a slow prior attempt's late
- * event can never be read as the current one's answer.
+ * event can never be read as the current one's answer. Derived from an
+ * already-read session context so one poll iteration costs one read.
  */
-export async function readReachOutcome(
-  supabase: SupabaseClient,
-  aLegCallControlId: string,
+export function readReachOutcomeFromContext(
+  ctx: Record<string, unknown> | null,
   attempt: number,
   expectedBLeg?: string
-): Promise<{ status: "answered" | "no_answer"; bLeg: string } | null> {
-  const { data, error } = await supabase
-    .from("voice_handoff_sessions")
-    .select("context")
-    .eq("call_control_id", aLegCallControlId)
-    .maybeSingle();
-  if (error) return null;
-  const reach = (
-    (data as { context?: { reach?: Record<string, unknown> } } | null)?.context?.reach ?? null
-  ) as Record<string, unknown> | null;
+): { status: "answered" | "no_answer"; bLeg: string } | null {
+  const reach = (ctx?.reach ?? null) as Record<string, unknown> | null;
   if (!reach) return null;
   if (typeof reach.attempt !== "number" || reach.attempt !== attempt) return null;
   const status = reach.status === "answered" ? "answered" : reach.status === "no_answer" ? "no_answer" : null;
@@ -463,11 +673,26 @@ export async function readReachOutcome(
   return { status, bLeg: stampedBLeg || expectedBLeg || "" };
 }
 
+export async function readReachOutcome(
+  supabase: SupabaseClient,
+  aLegCallControlId: string,
+  attempt: number,
+  expectedBLeg?: string
+): Promise<{ status: "answered" | "no_answer"; bLeg: string } | null> {
+  return readReachOutcomeFromContext(
+    await readALegSessionContext(supabase, aLegCallControlId),
+    attempt,
+    expectedBLeg
+  );
+}
+
 /**
  * Wait for this attempt's outcome: answered, rang out, or the ring window
  * elapsing with no webhook at all (network loss), which counts as no_answer
  * so the ladder always advances and the caller is never stranded listening
- * to the assistant stall.
+ * to the assistant stall. The single context read per iteration carries the
+ * voicemail proof too, so a lead whose line turns out to be a voicemail
+ * aborts here instead of ringing on.
  */
 export async function pollReachOutcome(
   supabase: SupabaseClient,
@@ -481,7 +706,7 @@ export async function pollReachOutcome(
     signal?: AbortSignal;
     graceMs?: number;
   } = {}
-): Promise<{ status: "answered" | "no_answer" | "aborted"; bLeg: string }> {
+): Promise<{ status: "answered" | "no_answer" | "aborted" | "lead_voicemail"; bLeg: string }> {
   const pollMs = opts.pollMs ?? 1000;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const graceMs = opts.graceMs ?? REACH_OUTCOME_GRACE_MS;
@@ -493,17 +718,20 @@ export async function pollReachOutcome(
   const deadline = Date.now() + ringSeconds * 1000 + graceMs;
   while (Date.now() < deadline) {
     if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
-    const outcome = await readReachOutcome(
-      supabase,
-      aLegCallControlId,
-      attempt,
-      opts.expectedBLeg
-    );
+    const ctx = await readALegSessionContext(supabase, aLegCallControlId);
+    if (assessALegLiveState(ctx).voicemailProven) {
+      return { status: "lead_voicemail", bLeg: "" };
+    }
+    const outcome = readReachOutcomeFromContext(ctx, attempt, opts.expectedBLeg);
     if (outcome) return outcome;
     await sleep(pollMs);
   }
   if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
-  const last = await readReachOutcome(supabase, aLegCallControlId, attempt, opts.expectedBLeg);
+  const lastCtx = await readALegSessionContext(supabase, aLegCallControlId);
+  if (assessALegLiveState(lastCtx).voicemailProven) {
+    return { status: "lead_voicemail", bLeg: "" };
+  }
+  const last = readReachOutcomeFromContext(lastCtx, attempt, opts.expectedBLeg);
   if (last) return last;
   return { status: "no_answer", bLeg: "" };
 }

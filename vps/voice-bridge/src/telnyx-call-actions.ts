@@ -530,6 +530,7 @@ export async function meterBridgeOperationalSms(
 export type BridgeOperationalSmsSource =
   | "voice_owner_summary"
   | "voice_transfer_alert"
+  | "voice_transfer_correction"
   | "voice_missed_live";
 
 /** Supabase slice deliverBridgeOperationalSms needs (injectable in tests). */

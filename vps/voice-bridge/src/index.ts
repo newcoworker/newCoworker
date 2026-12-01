@@ -28,7 +28,8 @@ import {
   deliverBridgeOperationalSms,
   telnyxHangupCall,
   telnyxSendDtmf,
-  telnyxStreamingStop
+  telnyxStreamingStop,
+  type BridgeOperationalSmsSource
 } from "./telnyx-call-actions.js";
 import { speakVoicemailDeterministic as speakVoicemailOnBridge } from "./voicemail-speak.js";
 import {
@@ -40,7 +41,10 @@ import {
   releaseOwnerSummary
 } from "./owner-summary.js";
 import {
+  LEAD_NOT_LIVE_DETAIL,
+  LEAD_VOICEMAIL_DETAIL,
   parseReachLadderConfig,
+  readALegTransferGate,
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
@@ -1117,6 +1121,8 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
+  /** SMS source tag; the voicemail correction uses "voice_transfer_correction". */
+  source?: BridgeOperationalSmsSource;
 }): Promise<void> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
@@ -1133,7 +1139,7 @@ async function sendTransferPreAlertSms(params: {
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
       text: body,
-      source: "voice_transfer_alert",
+      source: params.source ?? "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
       reloadAppUrl: SMS_RELOAD_APP_URL,
@@ -2075,6 +2081,19 @@ async function bootGeminiCall(args: {
           console.warn("voice-bridge: flow transfer requested but TELNYX_API_KEY missing");
           return { ok: false, detail: "transfer not configured" };
         }
+        // The reach gate: never dial or text on a line that is not
+        // confirmed live. A provisional machine stamp (a phone call
+        // screener) or a proven voicemail refuses here, BEFORE the
+        // pre-alert SMS goes out, so no teammate gets a false pickup
+        // alert for a recording.
+        const gate = await readALegTransferGate(supabase, callControlId);
+        if (gate !== "proceed") {
+          console.log("voice-bridge: flow transfer refused, lead line not confirmed live", {
+            callControlId,
+            gate
+          });
+          return { ok: false, detail: LEAD_NOT_LIVE_DETAIL };
+        }
         if (flowTransfer.preSmsBody) {
           await sendTransferPreAlertSms({
             supabase,
@@ -2177,6 +2196,20 @@ async function bootGeminiCall(args: {
                 body,
                 callControlId
               });
+            },
+            // The correction for a pre-SMS that went out and whose ladder
+            // then ended with the lead's line proven a voicemail. Same
+            // sender as the alert, tagged as a correction.
+            sendCorrectionSms: async (toE164, body) => {
+              await sendTransferPreAlertSms({
+                supabase,
+                businessId,
+                settings: tenantSettings,
+                toE164,
+                body,
+                callControlId,
+                source: "voice_transfer_correction"
+              });
             }
           },
           {
@@ -2188,7 +2221,11 @@ async function bootGeminiCall(args: {
             // instead of stdout-only lines (a Telnyx capacity 403 on
             // every rung used to read as "nobody answered").
             telemetry: recordDiag,
-            signal
+            signal,
+            // The reach gate: refuse before the first dial when the A leg
+            // is not confirmed live (an unwithdrawn machine stamp, a
+            // proven voicemail). Zero dials, zero SMS on a refusal.
+            gate: (s, id) => readALegTransferGate(s, id)
           }
         );
         if (!result.ok) {
@@ -2199,6 +2236,18 @@ async function bootGeminiCall(args: {
           });
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
+          }
+          if (result.detail === "lead_voicemail") {
+            // The lead's line went to voicemail mid-ladder: the team was
+            // told not to pick up, so the model closes out instead of
+            // retrying the tool on this call.
+            return { ok: false, detail: LEAD_VOICEMAIL_DETAIL };
+          }
+          if (result.detail === "lead_not_live") {
+            // The gate refused before any dial: the line is not confirmed
+            // live, so the model keeps identifying itself and waits; it
+            // may retry when a person answers.
+            return { ok: false, detail: LEAD_NOT_LIVE_DETAIL };
           }
           if (result.detail === "dials_refused") {
             // Every dial was refused before a phone rang (for example a
