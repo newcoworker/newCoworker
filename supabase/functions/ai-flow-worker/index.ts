@@ -1495,7 +1495,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // while the run waited uses the new layout (same as the resume marker).
   const leadFacingSmsStepIndexes = new Set<number>();
   flat.forEach((s, i) => {
-    if (isLeadFacingSmsStep(s)) leadFacingSmsStepIndexes.add(i);
+    if (isLeadFacingSmsStep(s.step)) leadFacingSmsStepIndexes.add(i);
   });
   scope.leadFacingSmsStepIndexes = leadFacingSmsStepIndexes;
 

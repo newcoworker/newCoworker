@@ -451,6 +451,9 @@ describe("runStep first-touch gate wiring", () => {
       "runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes)"
     );
     expect(worker).toContain("isLeadFacingSmsStep");
+    // The flat list holds entries ({ step, branchPath }), so the helper
+    // takes the entry's step, not the entry itself.
+    expect(worker).toContain("isLeadFacingSmsStep(s.step)");
     // executeRun computes the set once from the flattened steps, before
     // the step loop runs.
     const flat = worker.indexOf("flattenSteps(def.steps)");
