@@ -405,6 +405,121 @@ describe("parseAgreedCallback brief 8 gaps", () => {
   });
 });
 
+describe("parseAgreedCallback brief 9 gaps", () => {
+  // NCPO's hand cases use now = 1 PM Phoenix, business zone America/Phoenix.
+  const NOW_1PM = new Date("2026-11-23T20:00:00.000Z");
+  // Morning, so a "today at noon" callback is still in the future.
+  const NOW_MORNING = new Date("2026-11-23T15:00:00.000Z");
+
+  it("a zone word far from the clock is not the callback zone", () => {
+    // "Central Ave" is a street, "Mountain View" a listing, "PT" physical
+    // therapy: none of them is attached to the clock, so all three fall
+    // through to the business zone.
+    const central = parseAgreedCallback(
+      ["I'll call you tomorrow at 3pm about the Central Ave property."],
+      NOW_1PM,
+      TZ
+    );
+    expect(central?.dueAt).toBe("2026-11-24T22:00:00.000Z");
+    expect(central?.zoneUsed).toBe(TZ);
+    const mountain = parseAgreedCallback(
+      ["We'll call you tomorrow at 10am to go over the Mountain View listing."],
+      NOW_1PM,
+      TZ
+    );
+    expect(mountain?.dueAt).toBe("2026-11-24T17:00:00.000Z");
+    expect(mountain?.zoneUsed).toBe(TZ);
+    const pt = parseAgreedCallback(
+      ["I'll call you tomorrow at 2pm to talk about PT options."],
+      NOW_1PM,
+      TZ
+    );
+    expect(pt?.dueAt).toBe("2026-11-24T21:00:00.000Z");
+    expect(pt?.zoneUsed).toBe(TZ);
+  });
+
+  it("'et cetera' after the clock is not the Eastern zone", () => {
+    const parsed = parseAgreedCallback(
+      ["I'll call you tomorrow at 3pm, et cetera."],
+      NOW_1PM,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T22:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe(TZ);
+  });
+
+  it("a zone word attached to the clock is honored", () => {
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 3pm Eastern."], NOW, TZ)
+        ?.dueAt
+    ).toBe("2026-11-24T20:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 3 PM ET."], NOW, TZ)?.zoneUsed
+    ).toBe("America/New_York");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 3pm (PT)."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T23:00:00.000Z");
+    expect(
+      parseAgreedCallback(
+        ["I will call you tomorrow at 3pm Mountain time."],
+        NOW,
+        TZ
+      )?.zoneUsed
+    ).toBe("America/Denver");
+  });
+
+  it("a zone word attached to the day-part anchor is honored", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you tomorrow morning Eastern."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T14:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe("America/New_York");
+  });
+
+  it("a zone word attached to a noon anchor is honored", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you tomorrow at noon Eastern."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T17:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe("America/New_York");
+  });
+
+  it("maps 'tomorrow at 3 p.m.', 'tomorrow at noon', 'tomorrow at 15:00'", () => {
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 3 p.m."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T22:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at noon."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T19:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 15:00."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T22:00:00.000Z");
+  });
+
+  it("maps the same clock forms for 'today'", () => {
+    expect(
+      parseAgreedCallback(["I will call you today at 3 p.m."], NOW_MORNING, TZ)
+        ?.dueAt
+    ).toBe("2026-11-23T22:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you today at noon."], NOW_MORNING, TZ)
+        ?.dueAt
+    ).toBe("2026-11-23T19:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you today at 15:00."], NOW_MORNING, TZ)
+        ?.dueAt
+    ).toBe("2026-11-23T22:00:00.000Z");
+  });
+
+  it("a bare 12-hour clock with no am/pm is still out of v1", () => {
+    expect(parseAgreedCallback(["I will call you tomorrow at 9:00."], NOW, TZ)).toBeNull();
+  });
+});
+
 describe("recordAgreedCallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
