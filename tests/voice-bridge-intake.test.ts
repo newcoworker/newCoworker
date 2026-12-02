@@ -539,6 +539,32 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Lead type: Seller");
   });
 
+  it("prefers the file address over a garbled captured address (Stanislaw Kopec)", () => {
+    // The referral has 4155 North Lomond, Mesa on file; the call captured
+    // the garbled "4155 North Loma Mesa" from speech. The alert must show
+    // the file address, never the transcript one.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Stanislaw Kopec", address: "4155 North Loma Mesa" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "4155 North Lomond, Mesa" }
+    });
+    expect(text).toContain("Address: 4155 North Lomond, Mesa");
+    expect(text).not.toContain("4155 North Loma Mesa");
+  });
+
+  it("labels a captured address as heard on the call when nothing is on file", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", address: "123 Main St" },
+      transcript: "",
+      maxChars: 3000
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
+  });
+
   it("upgrades a coarse captured address when the run has a street", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",

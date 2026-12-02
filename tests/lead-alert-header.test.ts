@@ -81,6 +81,19 @@ describe("applyStandardLeadHeader", () => {
     );
   });
 
+  it("treats a heard-on-the-call Address line as the Address line", () => {
+    // The bridge labels a captured street "Address (heard on the call): ...".
+    // The header must still see it as the Address line, so a coarse run
+    // address is not added as a second line next to it.
+    expect(
+      applyStandardLeadHeader("Address (heard on the call): 123 Main St\n\nHello", {
+        city: "Mesa",
+        state: "AZ",
+        zip: "85209"
+      })
+    ).toBe("Lead type: Unknown\nAddress (heard on the call): 123 Main St\n\nHello");
+  });
+
   it("keeps a recognizable lead type already on the line when the run does not know, and rewrites it when the run does", () => {
     expect(applyStandardLeadHeader("Lead type: seller", {})).toBe("Lead type: seller");
     expect(applyStandardLeadHeader("Lead type: Buyer", {})).toBe("Lead type: Buyer");
