@@ -504,6 +504,60 @@ describe("emailTriggerScope", () => {
       expect("thread_id" in scope).toBe(false);
     }
   });
+
+  it("renders an invite start in the business timezone (Nov 20 2026)", () => {
+    // The bug: the triage text said "Wednesday 25 Nov 2026" because it
+    // copied the invite's GMT+8 wall time. The scope now carries the
+    // converted time, so the alert reads Tue Nov 24, 9:00 AM MST.
+    const scope = emailTriggerScope(
+      {
+        id: "m-invite",
+        fromEmail: "calendar@kypads.com",
+        subject: "Invitation: KYP Ads Free Strategy Call",
+        bodyText: "Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)"
+      },
+      { businessTimezone: "America/Phoenix" }
+    );
+    expect(scope.invite_start_local).toBe("Invite: Tue Nov 24, 9:00 AM MST");
+  });
+
+  it("prefers the ICS DTSTART over body prose", () => {
+    const scope = emailTriggerScope(
+      {
+        id: "m-ics",
+        fromEmail: "calendar@kypads.com",
+        subject: "Invitation: KYP Ads Free Strategy Call",
+        bodyText: "Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)",
+        icsText:
+          "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261125T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR"
+      },
+      { businessTimezone: "America/Phoenix" }
+    );
+    expect(scope.invite_start_local).toBe("Invite: Tue Nov 24, 5:00 PM MST");
+  });
+
+  it("omits invite_start_local when the business timezone is unknown", () => {
+    const scope = emailTriggerScope({
+      id: "m-no-tz",
+      fromEmail: "calendar@kypads.com",
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)"
+    });
+    expect("invite_start_local" in scope).toBe(false);
+  });
+
+  it("omits invite_start_local for ordinary mail", () => {
+    const scope = emailTriggerScope(
+      {
+        id: "m-plain",
+        fromEmail: "a@b.c",
+        subject: "Quick question",
+        bodyText: "Can we meet Wed 25 Nov 2026 at 9am? No zone attached."
+      },
+      { businessTimezone: "America/Phoenix" }
+    );
+    expect("invite_start_local" in scope).toBe(false);
+  });
 });
 
 describe("tenantEmailTriggerScope", () => {
