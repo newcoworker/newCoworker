@@ -16,6 +16,7 @@ import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
 import { MAX_CONTACT_TAGS, normalizeContactTags } from "@/lib/customer-memory/types";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { recordAgreedCallback } from "@/lib/ai-flows/agreed-callback";
 import { evaluateTriggerConditions } from "@/lib/ai-flows/trigger-eval";
 import {
   assessInboundCallFollowup,
@@ -137,16 +138,31 @@ async function loadTranscript(
   return (data as TranscriptRow | null) ?? null;
 }
 
-async function loadCallerTurns(db: AnyClient, transcriptId: string): Promise<string[]> {
+/**
+ * Both sides of the transcript in one read: the caller's turns drive the
+ * follow-up facts, the AI's turns feed the agreed-callback hook. One
+ * query, not two, so the hook never costs a second read (and the
+ * scripted-query tests keep their exact counts). A row's role decides its
+ * side; a non-string body reads as empty, same as the old caller-only
+ * load. A row with no role, or any role but assistant, is a caller turn.
+ */
+async function loadTranscriptTurns(
+  db: AnyClient,
+  transcriptId: string
+): Promise<{ caller: string[]; assistant: string[] }> {
   const { data, error } = await db
     .from("voice_call_transcript_turns")
     .select("content, role")
-    .eq("transcript_id", transcriptId)
-    .eq("role", "caller");
+    .eq("transcript_id", transcriptId);
   if (error) throw new Error(error.message);
-  return ((data ?? []) as Array<{ content?: string | null }>).map((row) =>
-    typeof row.content === "string" ? row.content : ""
-  );
+  const caller: string[] = [];
+  const assistant: string[] = [];
+  for (const row of (data ?? []) as Array<{ content?: string | null; role?: string | null }>) {
+    const content = typeof row.content === "string" ? row.content : "";
+    if (row.role === "assistant") assistant.push(content);
+    else caller.push(content);
+  }
+  return { caller, assistant };
 }
 
 function phoneList(rows: Array<Record<string, unknown>>, key: string): Array<string | null> {
@@ -443,8 +459,11 @@ export async function handleInboundCallCompleted(
   if (!phone.startsWith("+")) return skipped("no_caller_phone");
 
   let turns: string[];
+  let aiTurns: string[] = [];
   try {
-    turns = await loadCallerTurns(db, input.transcriptId);
+    const loaded = await loadTranscriptTurns(db, input.transcriptId);
+    turns = loaded.caller;
+    aiTurns = loaded.assistant;
   } catch (err) {
     console.error("inbound-call-completed: turns", errText(err));
     return skipped("turns_unreadable");
@@ -525,6 +544,29 @@ export async function handleInboundCallCompleted(
   } catch (err) {
     console.error("inbound-call-completed: contact reread", errText(err));
     if (decision.action === "enroll") return skipped("contact_unreadable");
+  }
+
+  // A callback the AI agreed to is a dated to-do, whatever the follow-up
+  // decision is: enroll, alert-owner, and the fall-through skips all
+  // reach here with a contact. Best-effort; a failure here never blocks
+  // the call-end flow. Early skips (staff, opted out) return before the
+  // re-read and never reach this hook, which is correct: those callers
+  // get no callback task.
+  if (fresh) {
+    try {
+      await recordAgreedCallback(db, {
+        businessId: input.businessId,
+        contactId: fresh.id,
+        contactE164: phone,
+        contactName: realName(fresh.displayName),
+        aiTexts: aiTurns,
+        source: "call",
+        sourceId: input.transcriptId,
+        now: new Date(nowMs)
+      });
+    } catch (err) {
+      console.error("inbound-call-completed: agreed callback", errText(err));
+    }
   }
 
   if (decision.action === "alert_owner") {

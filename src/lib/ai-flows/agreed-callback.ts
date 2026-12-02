@@ -1,0 +1,156 @@
+/**
+ * Record a callback the AI agreed to as a dated to-do plus an owner alert.
+ *
+ * The Thuy Le case (Amy 621a5b0d, Nov 23 2026): the AI told her "Tomorrow
+ * morning works", no task or alert was created, and nobody called her the
+ * next day. This is the write path both surfaces share: the inbound-call
+ * hook calls it directly, the SMS worker posts to the agreed-callback
+ * route, which calls it too.
+ *
+ * One task per agreed callback: the dedupe query (business + contact +
+ * due instant + open + the [agreed-callback] marker) means a repeated
+ * agreement, or a retried post, never writes a second row. The assignee
+ * is the contact's lead owner when that roster member is active, else
+ * null. Never throws: any read or write failure returns created false so
+ * a to-do problem can never break the call or the text that triggered it.
+ */
+import { createTodo } from "@/lib/todos/db";
+import { formatTodoDueAt } from "@/lib/todos/core";
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import {
+  hasAgreedCallback,
+  parseAgreedCallback
+} from "../../../supabase/functions/_shared/ai_flows/agreed_callback";
+
+// Structural client, same idea as the contact-event enqueue.
+type AnyClient = any;
+
+export type AgreedCallbackInput = {
+  businessId: string;
+  contactId: string;
+  contactE164: string;
+  contactName: string | null;
+  aiTexts: string[];
+  source: "call" | "sms";
+  sourceId: string;
+  now?: Date;
+};
+
+export type AgreedCallbackResult = {
+  created: boolean;
+  todoId?: string;
+  dueAt?: string;
+  reason?: string;
+};
+
+/** The marker that makes an agreed-callback to-do findable for dedupe. */
+const AGREED_CALLBACK_MARKER = "[agreed-callback]";
+
+function asString(row: unknown, key: string): string | null {
+  if (row === null || typeof row !== "object") return null;
+  const value = (row as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : null;
+}
+
+export async function recordAgreedCallback(
+  db: AnyClient,
+  input: AgreedCallbackInput
+): Promise<AgreedCallbackResult> {
+  const now = input.now ?? new Date();
+  try {
+    // No agreement, no queries: the common path (and every existing
+    // call-end test) costs nothing here. The full parse below still runs
+    // once an agreement is in shape, to resolve the due instant.
+    if (!hasAgreedCallback(input.aiTexts)) {
+      return { created: false, reason: "no_agreement" };
+    }
+
+    // The business zone decides what "tomorrow morning" means.
+    const { data: biz, error: bizError } = await db
+      .from("businesses")
+      .select("timezone")
+      .eq("id", input.businessId)
+      .maybeSingle();
+    if (bizError) return { created: false, reason: "business_lookup_failed" };
+    const timeZone = asString(biz, "timezone");
+
+    const parsed = parseAgreedCallback(input.aiTexts, now, timeZone);
+    if (!parsed) return { created: false, reason: "no_agreement" };
+    const dueAt = parsed.dueAt;
+
+    // The lead owner, when the contact has one and that roster member is
+    // still active. An inactive owner, or no owner at all, leaves the
+    // to-do unassigned rather than pointing at someone who cannot act.
+    const { data: contact, error: contactError } = await db
+      .from("contacts")
+      .select("owner_employee_id")
+      .eq("business_id", input.businessId)
+      .eq("id", input.contactId)
+      .maybeSingle();
+    if (contactError) return { created: false, reason: "contact_lookup_failed" };
+    const ownerId = asString(contact, "owner_employee_id");
+    let assignee: string | null = null;
+    if (ownerId) {
+      const { data: memberRow, error: memberError } = await db
+        .from("ai_flow_team_members")
+        .select("id, active")
+        .eq("business_id", input.businessId)
+        .eq("id", ownerId)
+        .maybeSingle();
+      if (!memberError && memberRow && (memberRow as { active?: unknown }).active === true) {
+        assignee = ownerId;
+      }
+    }
+
+    // One task per agreed callback: same business, contact, due instant,
+    // still open, and carrying this marker. A repeated agreement (or a
+    // retried post) stops here instead of writing a second row.
+    const { data: dupes, error: dupeError } = await db
+      .from("todos")
+      .select("id")
+      .eq("business_id", input.businessId)
+      .eq("contact_id", input.contactId)
+      .eq("due_at", dueAt)
+      .is("completed_at", null)
+      .ilike("details", `%${AGREED_CALLBACK_MARKER}%`);
+    if (dupeError) return { created: false, reason: "dedupe_lookup_failed" };
+    if ((dupes ?? []).length > 0) return { created: false, reason: "duplicate" };
+
+    const name = (input.contactName ?? "").trim() || "the lead";
+    const todo = await createTodo(
+      input.businessId,
+      {
+        title: `Call ${name} back`,
+        details: `${AGREED_CALLBACK_MARKER} ${parsed.agreedText}. (via ${input.source})`,
+        contactId: input.contactId,
+        assigneeEmployeeId: assignee,
+        dueAt
+      },
+      null,
+      db
+    );
+
+    const dueLabel = formatTodoDueAt(dueAt, timeZone, now) ?? dueAt;
+    await dispatchUrgentNotification({
+      businessId: input.businessId,
+      summary: `Callback agreed with ${name}: ${parsed.agreedText} - due ${dueLabel}.`,
+      kind: "agreed_callback",
+      payload: {
+        todoId: todo.id,
+        contactId: input.contactId,
+        dueAt,
+        source: input.source,
+        sourceId: input.sourceId
+      },
+      contactE164: input.contactE164,
+      ctaPath: "/dashboard/todos"
+    });
+    return { created: true, todoId: todo.id, dueAt };
+  } catch (err) {
+    console.error(
+      "recordAgreedCallback",
+      err instanceof Error ? err.message : String(err)
+    );
+    return { created: false, reason: "error" };
+  }
+}
