@@ -190,6 +190,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveCallWindowZone,
   resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
@@ -396,8 +397,11 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
-  timeWindowDecision
+  timeWindowDecision,
+  FIRST_TOUCH_DEFER_REASON,
+  firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
+import { firstTouchGateApplies, isLeadFacingSmsStep, runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
 import {
   capacityRetryCountVar,
   capacityRetryPlan
@@ -816,6 +820,13 @@ type Scope = {
    * id. Never persisted (buildContext keeps vars/trigger only).
    */
   locationTimezoneCache?: Map<string, string | null>;
+  /**
+   * Flat step indexes whose send_sms step is lead-facing (not an internal
+   * teammate/employee/owner send), computed once per claim from the current
+   * flow definition. The first-touch lookup uses it to count only lead
+   * texts as a first touch. Derived only; buildContext omits it.
+   */
+  leadFacingSmsStepIndexes?: ReadonlySet<number>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1488,6 +1499,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // _shared/ai_flows/branching.ts). For flows without branch steps this is
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
+
+  // Flat step indexes whose send_sms step is lead-facing: the first-touch
+  // lookup counts only those as a first touch on the lead, so a done
+  // internal teammate text does not consume the lead's first text.
+  // Computed from the current definition each claim, so a flow edited
+  // while the run waited uses the new layout (same as the resume marker).
+  const leadFacingSmsStepIndexes = new Set<number>();
+  flat.forEach((s, i) => {
+    if (isLeadFacingSmsStep(s.step)) leadFacingSmsStepIndexes.add(i);
+  });
+  scope.leadFacingSmsStepIndexes = leadFacingSmsStepIndexes;
 
   // The booking precheck gate (options.skipIfBooked, default true). A flow
   // that opts out never runs the check and never jumps or suppresses on a
@@ -4787,6 +4809,106 @@ async function runStep(
           resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
           reason: "flow_time_window"
         };
+      }
+    }
+  }
+  // Platform default first-touch window (9 AM to 8 PM lead local), scoped to
+  // cold outreach: only a run whose trigger is a new-lead intake (webhook /
+  // contact_created) holds its first outbound text / first outbound AI call
+  // to 9 AM when the lead's local time is before 9 AM or after 8 PM, unless
+  // the step carries a window of its own (a step window fully inside 9-8
+  // governs on its own, a step window with no 9-8 overlap governs on its
+  // own, and an overlapping one is narrowed to the intersection for the
+  // first touch only). Inbound-triggered replies and booking/reminder-triggered flows
+  // (calendar) are exempt: those sends are transactional (a BA Fitness
+  // appointment reminder, a KYP pre-call reminder, a VFM booking follow-up
+  // confirmation, a reply to an inbound text/call), and the gate must never
+  // delay them. A run whose trigger type cannot classify (no channel, e.g.
+  // the sms-inbound hook stores none) fails open the same way. Owner and
+  // staff alerts are exempt by construction (they are not send_sms or
+  // place_ai_call steps), and internal teammate texts are exempt (they are
+  // staff notifications, not a first touch on the lead). The zone is the
+  // lead's resolved clock (contact, then location, then business). The
+  // dynamic roster-phone internal case is not detectable from the step
+  // (the planner resolves it to a plain phone), so it gates like a lead
+  // text; that only delays it, it never sends early, and the flow window
+  // has the same limitation.
+  if (
+    firstTouchGateApplies(scope.trigger) &&
+    (step.type === "send_sms" || step.type === "place_ai_call")
+  ) {
+    const internalSend =
+      step.type === "send_sms" &&
+      (Boolean(step.toAgentName) ||
+        Boolean(step.toAgentNameVar) ||
+        step.toRef?.source === "employee" ||
+        step.ownerFacing === true);
+    if (!internalSend) {
+      const stepWindow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? { start: step.quietHours.resumeAt, end: step.quietHours.noSendAfter }
+            : null
+          : step.callWindow
+            ? { start: step.callWindow.start, end: step.callWindow.end }
+            : null;
+      // The step window's own zone: the zone its own gate reads it in.
+      // send_sms quietHours resolve like the planner (a typed zone wins);
+      // place_ai_call callWindows resolve with the contact's own zone
+      // winning (resolveCallWindowZone, the Nov 23 rule), the same
+      // resolution the call's own enforcement uses. The first-touch
+      // decision reads the step window in this zone and the 9-8 default
+      // in the lead zone; without it a window like 20:30-22:00
+      // America/Phoenix with a lead in Eastern ping-pongs between the
+      // two gates.
+      const stepWindowZone =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? resolveRecipientZone(scope, step.quietHours.timezone)
+            : undefined
+          : step.callWindow
+            ? resolveCallWindowZone(scope, step.callWindow.timezone)
+            : undefined;
+      // The step's own window runs first when it would defer right now: the
+      // tenant-authored window keeps its own reason and resume, and the
+      // first-touch decision agrees with it (a disjoint step window governs
+      // on its own, an overlapping one resumes at the later open), so the
+      // two gates never ping-pong the run between 9 AM and the step's open.
+      // Without this the first-touch reason shadows the step's own reason
+      // whenever the run happens outside 9-8, which flips existing
+      // quiet-hours and call-window tests by time of day.
+      const stepDefersNow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? !smsQuietDecision(Date.now(), {
+                timezone: resolveRecipientZone(scope, step.quietHours.timezone),
+                noSendAfter: step.quietHours.noSendAfter,
+                resumeAt: step.quietHours.resumeAt
+              }).allowed
+            : false
+          : step.callWindow
+            ? !timeWindowDecision(Date.now(), {
+                ...step.callWindow,
+                // The call's own window enforcement resolves the same way
+                // (resolveCallWindowZone, Nov 23 rule: the contact's own
+                // zone wins over a zone typed into the step). The
+                // stand-aside check must agree with it, or a typed zone
+                // and a contact zone would defer at different times for
+                // the same window.
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
+              }).allowed
+            : false;
+      if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes))) {
+        const zone = resolveRecipientZone(scope);
+        const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone);
+        if (!decision.allowed) {
+          return {
+            kind: "defer",
+            resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+            reason: FIRST_TOUCH_DEFER_REASON,
+            event: "ai_flow_run_deferred_first_touch"
+          };
+        }
       }
     }
   }

@@ -65,7 +65,7 @@ export const ALREADY_BOOKED_SKIP = "already_booked";
  * missing reason) fails closed. The voice-budget and carrier-capacity
  * reasons carry a parenthetical detail, so they match by prefix.
  */
-export const PRE_SEND_DEFER_REASONS = ["flow_time_window", "sms_quiet_hours", "call_window"] as const;
+export const PRE_SEND_DEFER_REASONS = ["flow_time_window", "sms_quiet_hours", "call_window", "first_touch_window"] as const;
 
 export function isPreSendDeferReason(reason: unknown): boolean {
   if (typeof reason !== "string") return false;

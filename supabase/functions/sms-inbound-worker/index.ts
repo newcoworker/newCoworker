@@ -81,6 +81,7 @@ import {
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   smsGuardCustomerPhone
@@ -494,8 +495,14 @@ async function guardSmsReply(args: {
   customerPhone?: string;
 }): Promise<string> {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
+  // voice path must not change). The SMS-only trigger lives here: an
+  // asserted time still routes to the platform guard, where it is
+  // verified against live bookings instead of slots.
   const needsRoute =
     replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    replyAssertsExistingBooking(args.reply) ||
     (mentionsBookingPage && Boolean(args.customerPhone?.trim()));
   if (!needsRoute) return args.reply;
   const base = platformBaseUrl();
@@ -550,7 +557,11 @@ async function customerTextForAvailability(
   reply: string,
   userText: string
 ): Promise<string> {
-  if (!replyNeedsAvailabilityCheck(reply, userText) && !replyMentionsBookingPage(reply)) {
+  if (
+    !replyNeedsAvailabilityCheck(reply, userText) &&
+    !replyAssertsExistingBooking(reply) &&
+    !replyMentionsBookingPage(reply)
+  ) {
     return userText;
   }
   const prior = texterLines(
