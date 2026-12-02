@@ -315,6 +315,46 @@ describe("availability confirmation guard", () => {
     }
   });
 
+  it("drops hours-range clocks with at/from, weekday, and dash separators (fix brief 6)", () => {
+    // The range arm only covered "open [from] <clock> to <clock>": an
+    // "at" after open, a weekday or day range before the first clock,
+    // or a hyphen/en dash/em dash between the clocks left the hours
+    // clocks behind, so an unbacked asserted time could pass on the
+    // closing clock. Every form below must leave only the asserted
+    // 2 PM clock (2026-12-03T21:00Z, 2 PM Phoenix). The dash forms
+    // use unicode escapes so the source carries no literal dash glyph.
+    const now = new Date("2026-12-02T18:00:00.000Z");
+    const expected = ["2026-12-03T21:00:00.000Z"];
+    const variants = [
+      "We open at 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "See you tomorrow at 2 PM, we open 9am-5pm.",
+      "See you tomorrow at 2 PM, we open 9 AM - 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2013 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2014 5 PM.",
+      "See you tomorrow at 2 PM, we are open Mon 9am to 5pm.",
+      "See you tomorrow at 2 PM, we are open Mon-Fri 9am to 5pm.",
+      "We are open from 9 to 5, see you tomorrow at 2 PM.",
+      "We are open 9-5, see you tomorrow at 2 PM.",
+      "The office opens at 9am to 5pm, see you tomorrow at 2 PM."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstantsBySentence(reply, "America/Phoenix", now);
+      expect(parsed.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+        expected
+      ]);
+    }
+    // An appointment range that is not part of an open phrase still
+    // counts: "see you at 9 AM to 10 AM" is the booking, not hours.
+    const appointment = assertedBookingInstantsBySentence(
+      "See you tomorrow at 9 AM to 10 AM.",
+      "America/Phoenix",
+      now
+    );
+    expect(
+      appointment.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))
+    ).toEqual([["2026-12-03T16:00:00.000Z", "2026-12-03T17:00:00.000Z"]]);
+  });
+
   it("groups asserted instants by sentence (fix brief 4)", () => {
     // Each asserted sentence keeps its own clocks, so the guard can
     // require every sentence to pass instead of letting one matching

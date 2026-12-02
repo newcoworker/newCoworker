@@ -592,6 +592,34 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     expect(findSlots).not.toHaveBeenCalled();
   });
 
+  it("does not let a closing-time booking back a wrong asserted time when the range arm misses it (fix brief 6)", async () => {
+    // "We open at 9 AM to 5 PM, see you tomorrow at 2 PM." with only
+    // a 5 PM booking on file: the 5 PM closing clock must not back
+    // the 2 PM assertion. The range arm used to miss "open at", so
+    // the plain "open at" arm blanked only "open at 9 AM" and left
+    // the 5 PM clock behind, and the any-match passed on it.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-27T22:00:00.000Z" }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "We open at 9 AM to 5 PM, see you tomorrow at 2 PM.",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(result.reply).not.toContain("2 PM");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
   it("rewrites when a second asserted sentence has no booking (fix brief 4)", async () => {
     // "See you tomorrow at 11:30 AM. See you Friday at 2 PM." with
     // only 11:30 booked: the first sentence matches, but the second
