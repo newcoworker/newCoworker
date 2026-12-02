@@ -15,17 +15,24 @@
  * "only if", "unless", "would you like") in the anchor's sentence, or in
  * a sentence carrying an agreement phrase, is not a commitment.
  *
- * The due instant is computed in a zone named in the AI text (Eastern,
- * Central, Mountain, Pacific, or ET/CT/MT/PT, EST/PST and the like), else
- * the contact's zone, else the business zone, else UTC. The parse reports
- * which zone it used so the to-do can state it.
+ * The due instant is computed in a zone named in the AI text, else the
+ * contact's zone, else the business zone, else UTC. A zone word counts
+ * only when it is attached to the time: within a few characters after the
+ * clock ("3pm Eastern", "3 PM ET", "at 3pm (PT)", "3pm Mountain time")
+ * or after the day-part anchor ("tomorrow morning Eastern"). A zone word
+ * anywhere else ("Central Ave", "Mountain View", "PT options") is a
+ * street, a listing, or physical therapy, not a zone, and falls through.
+ * The parse reports which zone it used so the to-do can state it.
  *
  * Anchors are tomorrow ("tomorrow morning/afternoon/evening", "tomorrow
- * at H[:MM] am/pm") and today ("today at H[:MM] am/pm", "tonight" at
- * 18:00). A today anchor that is already past returns null rather than a
- * due date in the past. Weekday agreements ("I'll call you Monday"),
- * "in N hours", and a vague "call me later" are not handled in v1, so
- * they return null rather than a guessed date.
+ * at H[:MM] am/pm", "tomorrow at 3 p.m.", "tomorrow at noon", "tomorrow
+ * at 15:00") and today ("today at H[:MM] am/pm", "today at 3 p.m.",
+ * "today at noon", "today at 15:00", "tonight" at 18:00). A bare
+ * 12-hour clock with no am/pm ("tomorrow at 9:00") is ambiguous and
+ * returns null. A today anchor that is already past returns null rather
+ * than a due date in the past. Weekday agreements ("I'll call you
+ * Monday"), "in N hours", and a vague "call me later" are not handled in
+ * v1, so they return null rather than a guessed date.
  *
  * Deno-compatible, no imports: Intl and Date only, so the Node side can
  * import it the same way it imports the other shared ai_flows modules.
@@ -54,8 +61,13 @@ const DAY_PART_HOURS: Array<{ re: RegExp; hour: number }> = [
   { re: /tomorrow\s+evening/i, hour: 18 }
 ];
 
-const TOMORROW_AT_RE = /tomorrow\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i;
-const TODAY_AT_RE = /today\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i;
+const TOMORROW_AT_RE = /tomorrow\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i;
+const TODAY_AT_RE = /today\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i;
+/** 24-hour clock, no am/pm: only 13-23 is unambiguous, a bare 9:00 is not. */
+const TOMORROW_24_RE = /tomorrow\s+at\s+(1[3-9]|2[0-3]):([0-5]\d)\b/i;
+const TODAY_24_RE = /today\s+at\s+(1[3-9]|2[0-3]):([0-5]\d)\b/i;
+const TOMORROW_NOON_RE = /tomorrow\s+at\s+noon\b/i;
+const TODAY_NOON_RE = /today\s+at\s+noon\b/i;
 /** "Tonight" is 18:00 today, the same evening hour as "tomorrow evening". */
 const TONIGHT_RE = /\btonight\b/i;
 
@@ -107,10 +119,25 @@ const NAMED_ZONES: Array<{ re: RegExp; zone: string }> = [
   { re: /\bPT\b/, zone: "America/Los_Angeles" }
 ];
 
-/** The first zone named in the text, or null when none is named. */
-function detectNamedZone(text: string): string | null {
-  for (const named of NAMED_ZONES) {
-    if (named.re.test(text)) return named.zone;
+/**
+ * The zone word, attached to the clock: at most 3 separator chars
+ * (space, "(", "," or "-") after the anchor, then the zone word. A zone
+ * word further out ("about the Central Ave property") is not attached.
+ * The separator is 1-3 chars, so a zone word glued to the clock with no
+ * gap at all ("3pmEastern") does not count either.
+ */
+const ATTACHED_ZONES: Array<{ re: RegExp; zone: string }> = NAMED_ZONES.map(
+  (named) => ({
+    re: new RegExp(`^[\\s(),-]{1,3}${named.re.source}`, named.re.flags),
+    zone: named.zone
+  })
+);
+
+/** The zone named right after `afterIndex` (the anchor's end), or null. */
+function detectNamedZone(text: string, afterIndex: number): string | null {
+  const tail = text.slice(afterIndex);
+  for (const attached of ATTACHED_ZONES) {
+    if (attached.re.test(tail)) return attached.zone;
   }
   return null;
 }
@@ -179,7 +206,9 @@ function relativeIsoDate(now: Date, timeZone: string, daysAhead: number): string
 
 function to24Hour(hour12: number, ampm: string): number | null {
   if (hour12 < 1 || hour12 > 12) return null;
-  if (ampm.toLowerCase() === "pm") return hour12 === 12 ? 12 : hour12 + 12;
+  // "p.m." reads as "pm": the periods are punctuation, not a different word.
+  const norm = ampm.replaceAll(".", "").toLowerCase();
+  if (norm === "pm") return hour12 === 12 ? 12 : hour12 + 12;
   return hour12 === 12 ? 0 : hour12;
 }
 
@@ -215,7 +244,14 @@ function sentenceAround(text: string, index: number): string {
   return stripTrailingPunctuation(text.slice(start, end)).trim();
 }
 
-type Anchor = { hour: number; minute: number; index: number; day: "today" | "tomorrow" };
+type Anchor = {
+  hour: number;
+  minute: number;
+  index: number;
+  /** Index just past the anchor match: a zone word must attach here. */
+  end: number;
+  day: "today" | "tomorrow";
+};
 
 function findAnchor(text: string): Anchor | null {
   const at = TOMORROW_AT_RE.exec(text);
@@ -223,7 +259,7 @@ function findAnchor(text: string): Anchor | null {
     const hour = to24Hour(Number(at[1]), at[3]);
     const minute = at[2] === undefined ? 0 : Number(at[2]);
     if (hour !== null && minute >= 0 && minute <= 59) {
-      return { hour, minute, index: at.index, day: "tomorrow" };
+      return { hour, minute, index: at.index, end: at.index + at[0].length, day: "tomorrow" };
     }
   }
   const todayAt = TODAY_AT_RE.exec(text);
@@ -231,14 +267,58 @@ function findAnchor(text: string): Anchor | null {
     const hour = to24Hour(Number(todayAt[1]), todayAt[3]);
     const minute = todayAt[2] === undefined ? 0 : Number(todayAt[2]);
     if (hour !== null && minute >= 0 && minute <= 59) {
-      return { hour, minute, index: todayAt.index, day: "today" };
+      return { hour, minute, index: todayAt.index, end: todayAt.index + todayAt[0].length, day: "today" };
     }
   }
+  const tomorrow24 = TOMORROW_24_RE.exec(text);
+  if (tomorrow24) {
+    return {
+      hour: Number(tomorrow24[1]),
+      minute: Number(tomorrow24[2]),
+      index: tomorrow24.index,
+      end: tomorrow24.index + tomorrow24[0].length,
+      day: "tomorrow"
+    };
+  }
+  const today24 = TODAY_24_RE.exec(text);
+  if (today24) {
+    return {
+      hour: Number(today24[1]),
+      minute: Number(today24[2]),
+      index: today24.index,
+      end: today24.index + today24[0].length,
+      day: "today"
+    };
+  }
+  const tomorrowNoon = TOMORROW_NOON_RE.exec(text);
+  if (tomorrowNoon) {
+    return {
+      hour: 12,
+      minute: 0,
+      index: tomorrowNoon.index,
+      end: tomorrowNoon.index + tomorrowNoon[0].length,
+      day: "tomorrow"
+    };
+  }
+  const todayNoon = TODAY_NOON_RE.exec(text);
+  if (todayNoon) {
+    return {
+      hour: 12,
+      minute: 0,
+      index: todayNoon.index,
+      end: todayNoon.index + todayNoon[0].length,
+      day: "today"
+    };
+  }
   const tonight = TONIGHT_RE.exec(text);
-  if (tonight) return { hour: 18, minute: 0, index: tonight.index, day: "today" };
+  if (tonight) {
+    return { hour: 18, minute: 0, index: tonight.index, end: tonight.index + tonight[0].length, day: "today" };
+  }
   for (const part of DAY_PART_HOURS) {
     const match = part.re.exec(text);
-    if (match) return { hour: part.hour, minute: 0, index: match.index, day: "tomorrow" };
+    if (match) {
+      return { hour: part.hour, minute: 0, index: match.index, end: match.index + match[0].length, day: "tomorrow" };
+    }
   }
   return null;
 }
@@ -308,11 +388,11 @@ export function hasAgreedCallback(aiTexts: string[], leadTexts: string[] = []): 
 
 /**
  * The first AI turn that both agrees to a callback and anchors it to a
- * time, or null. The due instant is computed in a zone named in the AI
- * text, else the contact's zone, else the business zone (`timeZone`), else
- * UTC; a zone the runtime cannot format falls back to UTC rather than
- * dropping the agreement. A "today" anchor that is already past returns
- * null, and the next turn is tried.
+ * time, or null. The due instant is computed in a zone attached to the
+ * time, else the contact's zone, else the business zone (`timeZone`),
+ * else UTC; a zone the runtime cannot format falls back to UTC rather
+ * than dropping the agreement. A "today" anchor that is already past
+ * returns null, and the next turn is tried.
  */
 export function parseAgreedCallback(
   aiTexts: string[],
@@ -326,7 +406,7 @@ export function parseAgreedCallback(
     if (typeof text !== "string" || text.trim().length === 0) continue;
     const anchor = agreeingAnchor(text, leadTexts);
     if (!anchor) continue;
-    const zone = detectNamedZone(text) ?? contactZone ?? timeZone ?? "UTC";
+    const zone = detectNamedZone(text, anchor.end) ?? contactZone ?? timeZone ?? "UTC";
     const daysAhead = anchor.day === "today" ? 0 : 1;
     let due: Date;
     let zoneUsed = zone;
