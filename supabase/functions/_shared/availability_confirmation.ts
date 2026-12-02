@@ -531,11 +531,12 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
  * ("see you tomorrow at 11:30", "your call is at 11:30", "your appointment
  * is scheduled for tomorrow at 11:30"). These are not availability
  * affirmations ("that time works"), so replyNeedsAvailabilityCheck never
- * fired on them, and the time came from history instead of a live booking
- * (Connor, KYP Ads Nov 26). A question, a denial ("your call is not at
- * 11:30"), an invitation to pick a time, or a proposal ("let's talk
- * tomorrow at 11:30") is not an assertion. A clock is required: "see you
- * then" names no time.
+ * fires on them: the SMS path checks them against live bookings through
+ * this separate predicate instead, and the voice path leaves them alone
+ * (Connor, KYP Ads Nov 26; fix brief 1). A question, a denial ("your call
+ * is not at 11:30"), an invitation to pick a time, or a proposal ("let's
+ * talk tomorrow at 11:30") is not an assertion. A clock is required:
+ * "see you then" names no time.
  */
 const ASSERTED_BOOKING_RES = [
   /\bsee you\b[^.?!]{0,30}\bat\b/i,
@@ -567,13 +568,14 @@ export function replyAssertsExistingBooking(reply: string): boolean {
  * letting a real confirmation through unchecked. A booking link is not
  * evidence, and it is not an affirmation on its own either.
  *
- * An asserted booking time ("see you tomorrow at 11:30") also triggers:
- * the reply claims the lead already holds a booking at that time, so it
- * must be checked against live bookings, not just availability
- * affirmations (Connor, KYP Ads Nov 26).
+ * An asserted booking time ("see you tomorrow at 11:30") does NOT
+ * trigger this function: it is not an availability affirmation, and
+ * the voice path (confirmationViolates) must stay exactly as on main,
+ * since the voice path has no live booking lookup to pass it (fix
+ * brief 1). The SMS path checks asserted times against live bookings
+ * through the separate replyAssertsExistingBooking predicate instead.
  */
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
-  if (replyAssertsExistingBooking(reply)) return true;
   const current = currentCustomerTurn(customerText);
   const scopedNamed = hasClock(current) || hasClock(reply);
   // A "link"/"book" turn is a follow-up only when it is still pursuing
@@ -792,7 +794,19 @@ export function applyAvailabilityEvidence(args: {
   businessTimezone: string | null;
   now: Date;
 }): { reply: string; rewritten: boolean; reason: string } {
-  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) {
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it, but the SMS path
+  // still checks it: this function is the sms-inbound-worker fallback
+  // (unverified evidence) and the guard's slot path, both SMS-only.
+  // The voice path never calls this function (it uses
+  // confirmationViolates), so voice behavior is untouched. An asserted
+  // reply never reaches the slot check below through the guard: the
+  // guard's asserted branch returns first, and this fallback only ever
+  // sees unverified evidence, so it rewrites.
+  if (
+    !replyNeedsAvailabilityCheck(args.reply, args.customerText) &&
+    !replyAssertsExistingBooking(args.reply)
+  ) {
     return { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
   }
   const parsed = confirmedInstants(args.reply, args.customerText, args.businessTimezone, args.now);

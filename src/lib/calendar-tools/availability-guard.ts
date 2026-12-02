@@ -704,7 +704,14 @@ export async function guardOutgoingTimeConfirmation(
 ): Promise<AvailabilityGuardResult> {
   const currentTurn = currentCustomerTurn(args.customerText);
   const claimsExistingBooking = customerTurnClaimsExistingBooking(currentTurn);
-  const needsCheck = replyNeedsAvailabilityCheck(args.reply, args.customerText);
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
+  // voice path must not change). The SMS-only trigger lives here: an
+  // asserted time still enters the guard, where checkAssertedBooking
+  // below verifies it against live bookings instead of slots.
+  const needsCheck =
+    replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    replyAssertsExistingBooking(args.reply);
   const intent = !needsCheck
     ? "not_a_confirmation"
     : claimsExistingBooking
